@@ -194,6 +194,34 @@ fn test_build_revision_ignores_non_numeric_suffix() {
     assert_eq!(best.tag_name, "3.3.11-1");
 }
 
+// A whole release list is searched by tag name alone: the highest numeric
+// `-N` of exactly this version wins, and neither the bare tag, another
+// version sharing the prefix, nor a non-numeric suffix counts.
+#[test]
+fn test_best_numeric_build_revision_tag() {
+    let tags = [
+        "3.3.10-9",
+        "3.3.1-7",
+        "3.3.0-rc1",
+        "3.3.0-6",
+        "3.3.0",
+        "3.3.0-5",
+        "3.3.0-10",
+    ];
+    assert_eq!(
+        best_numeric_build_revision_tag(tags.into_iter(), "3.3.0"),
+        Some("3.3.0-10")
+    );
+    assert_eq!(
+        best_numeric_build_revision_tag(tags.into_iter(), "3.3.1"),
+        Some("3.3.1-7")
+    );
+    assert_eq!(
+        best_numeric_build_revision_tag(["3.3.0", "3.3.0-rc1"].into_iter(), "3.3.0"),
+        None
+    );
+}
+
 // jdx/ruby publishes Ruby previews as GitHub pre-releases. Selection must
 // pick the highest build revision of one without a tag lookup.
 #[tokio::test]
@@ -207,6 +235,7 @@ async fn test_build_revision_selection_accepts_prerelease_flagged_releases() {
         "owner/never-fetched",
         "4.1.0-preview1",
         false,
+        true,
     )
     .await
     .unwrap();
