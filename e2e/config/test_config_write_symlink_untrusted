@@ -369,6 +369,10 @@ assert "cat ../outside/deep/mise.toml" "[env]"
 # a command that only reads the file is not refused, while mise config set still is
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file linked/../mise.toml env"
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config set --file linked/../mise.toml env.CS x 2>&1" "goes up from"
+# nor is a dry run of mise use, while the real run still is
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --dry-run --path linked/../mise.toml tiny@1.0.0" "would update"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --dry-run-code --path linked/../mise.toml tiny@1.0.0 2>&1" "would update"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --path linked/../mise.toml tiny@1.0.0 2>&1" "goes up from"
 assert "cat mise.toml" "[env]"
 assert "cat ../outside/deep/mise.toml" "[env]"
 # a .. out of a regular directory names the file it appears to
