@@ -9441,7 +9441,9 @@ fn failed_app_activation_preserves_caskroom_copy() -> Result<()> {
         std::ffi::OsStr::new("Example.mise-old-test"),
         &caskroom_app,
         &target,
-        true,
+        Replacement::Allow {
+            suggest_adopt: false,
+        },
     );
 
     assert!(result.is_err());
@@ -11717,16 +11719,17 @@ fn activation_refuses_an_app_that_appeared_during_staging() -> Result<()> {
         "an empty placeholder was left at the target"
     );
 
-    // With ownership, replacement is still what happens.
+    // With ownership, replacement is still what happens, and the swap reports
+    // it so the caller warns about the lost Privacy & Security grants.
     file::create_dir_all(target.join("Contents"))?;
     mise_util::file::write(target.join("Contents/marker"), "theirs")?;
-    swap_app_at(
+    assert!(swap_app_at(
         &parent,
         std::ffi::OsStr::new("Example.app"),
         &stage,
         std::ffi::OsStr::new("Example.mise-old-test"),
         true,
-    )?;
+    )?);
     assert_eq!(
         mise_util::file::read_to_string(target.join("Contents/marker"))?,
         "ours"
