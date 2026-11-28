@@ -11815,8 +11815,13 @@ fn replacing_app_warning_suggests_adopt_only_when_it_helps() {
 /// The decision behind the hint: only a first brew-cask install over an app
 /// mise does not own, with `adopt` off, would have kept the app with `adopt`.
 #[test]
-fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() {
-    let target = Path::new("/Applications/WhatsApp.app");
+fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<()> {
+    // Ownership is checked against the filesystem, so use a real bundle in a
+    // temporary directory rather than whatever the host has installed.
+    let tmp = trusted_tempdir()?;
+    let target_buf = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(&target_buf)?;
+    let target = target_buf.as_path();
     let receipt = |apps: Vec<PathBuf>| CaskReceipt {
         schema_version: 3,
         version: "26.43.27".to_string(),
@@ -11834,7 +11839,7 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() {
         prune_blocker: None,
     };
     let owned = receipt(vec![target.to_path_buf()]);
-    let elsewhere = receipt(vec![PathBuf::from("/Applications/Other.app")]);
+    let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
     let brew = CaskManager::BrewCask;
 
     // First install over an app mise does not own, adopt off: the hint helps.
@@ -11879,4 +11884,5 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() {
         None,
         target
     ));
+    Ok(())
 }
