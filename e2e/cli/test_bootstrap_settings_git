@@ -168,6 +168,24 @@ assert "git config --global --get-all user.email" "hard@example.com"
 assert_fail "git config --file ~/.config/git/config user.email"
 assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
 
+# an included file's subsection keeps its dots, and this file's own value wins
+cat >shared-git.toml <<'TOML'
+[bootstrap.settings.git]
+user.email = "shared@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+TOML
+cat >mise.toml <<'TOML'
+include = ["shared-git.toml"]
+
+[bootstrap.settings.git]
+user.email = "own@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global url.git@github.com:.insteadOf" "https://github.com/"
+assert "git config --global user.email" "own@example.com"
+
 # a settings plugin's section is still experimental
 cat >>mise.toml <<'TOML'
 [bootstrap.settings.desk]
