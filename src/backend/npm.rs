@@ -400,7 +400,7 @@ async fn tarball_digest(ba: &BackendArg, url: &str) -> eyre::Result<String> {
     {
         return Ok(digest.clone());
     }
-    super::url_logins::ensure_safe_mode_unscoped_fetch(ba, url)?;
+    super::url_logins::ensure_safe_mode_tool_url_fetch(ba, url, "a tarball from")?;
     let dir = tempfile::tempdir()?;
     let digest = fetch_tarball(url, &dir.path().join("package.tgz")).await?;
     SEEN.lock()
