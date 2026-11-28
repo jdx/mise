@@ -4077,20 +4077,28 @@ fn global_config_spelling(path: &Path) -> Option<PathBuf> {
     let real = resolve_for_write(path)?;
     let dir = real.parent()?;
     let name = real.file_name()?;
+    // The config directory, or its `conf.d`, may not exist yet either, as when it is inside the
+    // project and the write would create it, so it is resolved through the part of it that
+    // exists, the way `dir` is.
     global_config_dirs()
         .flat_map(|config| [config.to_path_buf(), config.join("conf.d")])
-        .find(|candidate| candidate.canonicalize().is_ok_and(|c| c == dir))
+        .find(|candidate| file::same_file(candidate, dir))
         .map(|candidate| candidate.join(name))
         .or_else(|| global_folder_fragment(&real))
 }
 
 /// `path` with every link resolved, for a file that may not exist yet: its own link, if it is a
 /// dangling one, and then its directory, through the part of it that exists, so a folder of
-/// `conf.d` that the write would create is compared where the write creates it.
+/// `conf.d` that the write would create is compared where the write creates it. A directory that
+/// is itself a dangling link, as a project's `.mise` linked to a global config directory that
+/// does not exist yet, is followed the way the write follows it (see
+/// [`config_file::checked_write_destination`]), which creates the directory the link names.
 fn resolve_for_write(path: &Path) -> Option<PathBuf> {
-    path.canonicalize()
-        .ok()
-        .or_else(|| crate::file::atomic_write_target(path).ok())
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let target = crate::file::atomic_write_target(path).ok()?;
+    Some(file::desymlink_path(target.parent()?).join(target.file_name()?))
 }
 
 /// Whether global or system config discovery loads `path` from its config
