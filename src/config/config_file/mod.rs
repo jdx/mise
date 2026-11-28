@@ -1887,9 +1887,16 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // The project is the one a config in this directory would be found in. A file mise does not
     // look for there, such as `.mise/mise.local.toml`, is its own root by name, which would leave
     // a linked `.mise` out of the directories checked; the config mise reads there, here
-    // `.mise/config.toml`, takes it back to the project around it, as for a lockfile.
-    let linked_project =
-        config_root::linked_project(path).or_else(|| config_root::linked_lockfile_project(&abs));
+    // `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are
+    // asked and the outermost project wins: a link at the file alone makes that file's own root,
+    // `.mise`, its project, and `.mise` may itself be a link out of the project.
+    let linked_project = [
+        config_root::linked_project(path),
+        config_root::linked_lockfile_project(&abs),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|project| project.components().count());
     let dir_leads_out = linked_project.is_some_and(|project| {
         let project = project.canonicalize().ok();
         !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
