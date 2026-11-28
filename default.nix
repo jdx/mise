@@ -21,9 +21,11 @@ rustPlatform.buildRustPackage {
     git
   ] ++ lib.optionals stdenv.hostPlatform.isDarwin [ darwin.ps ];
   buildInputs = with pkgs; [
-    # nixpkgs' cargoSetupHook makes aws-lc-sys and zstd-sys link the system
-    # AWS-LC and zstd (AWS_LC_SYS_USE_SYSTEM=1, ZSTD_SYS_USE_PKG_CONFIG=1)
-    # instead of building their vendored copies, so both must be inputs.
+    # Since nixpkgs 44cddf92c4 (2026-10-12), cargoSetupHook makes aws-lc-sys
+    # and zstd-sys link the system AWS-LC and zstd (AWS_LC_SYS_USE_SYSTEM=1,
+    # ZSTD_SYS_USE_PKG_CONFIG=1) instead of their vendored copies. The nixpkgs
+    # pinned in flake.lock predates that, but builds that follow a newer
+    # nixpkgs need both as inputs.
     aws-lc
     bash
     coreutils
