@@ -287,6 +287,7 @@ what it wrote.
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `$MISE_STATE_DIR/dotfiles/`                    | The links each `symlink-each` entry created                                                                                                                                                                                              |
 | `$MISE_STATE_DIR/dotfiles/targets/`            | For each target, a digest of what mise last wrote there and the parent directories it created                                                                                                                                            |
+| `$MISE_STATE_DIR/dotfiles/created_dirs.toml`   | The directories mise created under the target of each `symlink-each` or `copy` directory entry                                                                                                                                           |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | What each [group](/dotfiles/groups.html) deployed, so its files can be found after the group stops deploying them                                                                                                                        |
 | `$MISE_STATE_DIR/history/repo.git`             | The history: a bare Git repository of checkpoints                                                                                                                                                                                        |
 | `$MISE_STATE_DIR/history/`                     | The checkpoint index, which mise can rebuild from Git, operation journals and recovery copies, `health.json`, `watch-schedule.json`, and `machine`, the name generated for [`machine` variants](/dotfiles/history.html#machine-variants) |
@@ -390,6 +391,23 @@ Checkpoints record skipped repositories as omissions, and rollback leaves
 files under those paths alone even if `.git` has since been removed. When a
 shared history contains commit pointers, pull and adoption skip them instead
 of restoring unavailable Git objects or removing an existing checkout.
+
+### Cache directories {#cache-directories}
+
+A directory inside a tracked directory that holds a valid
+[`CACHEDIR.TAG`](https://bford.info/cachedir/) is a cache: Cargo's `target/` is
+one, and many other tools tag theirs. mise does not read or save anything
+inside it, and no `include` or `!glob` rule brings its files back.
+`mise dot files -r` lists them as inside a cache directory. To save one anyway,
+track the cache directory as its own entry.
+
+`node_modules` directories carry no tag. When a save reads 1,000 or more files
+from them, mise suggests excluding them, which also stops it from walking
+them:
+
+```sh
+mise dot exclude node_modules
+```
 
 ### Capture warnings {#capture-warnings}
 
@@ -520,6 +538,14 @@ mise schedules each tracked file on its own:
    fraction of that interval, at most five minutes.
 4. After a quiet period of four intervals, and at least five minutes, the file
    returns to the base interval.
+5. Files at the base interval wait for each other: when several change
+   together, mise saves them in one checkpoint once the last of them is quiet,
+   at most 30 seconds after the first changed.
+6. An automatic save that changes only files the newest checkpoint changed
+   replaces that checkpoint instead of following it, when that checkpoint is
+   also an automatic save, is less than five minutes old, and has not been
+   synced. The replacement keeps its number and its start time. A change to
+   what is tracked, an explicit save, or a sync starts a new checkpoint.
 
 The longer interval affects only that file. Other files save normally, and
 explicit saves and the checkpoints before bootstrap, rollback, or undo still
@@ -625,6 +651,7 @@ that control the watcher and sync, which you can also set with
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[history]`                | `exclude`                                                                                                                                         | Globs that history never saves; see [Global exclude patterns](#global-exclude-patterns)                                                                                     |
 | `[history]`                | `git_email`                                                                                                                                       | Author and committer email for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                          |
+| `[history]`                | `git_name`                                                                                                                                        | Author and committer name for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                           |
 | `[history]`                | `machine`                                                                                                                                         | This machine's name for [`machine` variants](/dotfiles/history.html#machine-variants)                                                                                       |
 | `[history.reload]`         | `"<glob>" = "<command>"`                                                                                                                          | Commands to run after rollback, undo, pull, or apply writes matching files; see [Reload an application](/dotfiles/history.html#reload-an-application-after-restoring-files) |
 | `[history.encryption]`     | `recipients`                                                                                                                                      | Public keys that encrypted files are encrypted to; see [Encrypted files](/dotfiles/encryption.html)                                                                         |
