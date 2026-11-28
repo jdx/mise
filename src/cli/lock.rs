@@ -4446,8 +4446,8 @@ mod tests {
                 .any(|tool| tool.version == "1.0.0")
         );
         let ba = crate::args::BackendArg::new("dummy".to_string(), Some("dummy".to_string()));
-        let request = ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument)
-            .unwrap();
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
         let tools = vec![(ba, ToolVersion::new(request, "2.0.0".to_string()))];
         let platforms = vec![
             Platform::parse("linux-x64").unwrap(),
