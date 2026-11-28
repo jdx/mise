@@ -547,8 +547,8 @@ pub(super) fn untrust_config_file(
 }
 
 /// `text` as one argument for a command printed to the terminal. An argument with a control
-/// character is written in `$'...'` quoting, which bash and zsh decode back to the same value,
-/// so the printed command stays both terminal-safe and pasteable.
+/// character is written in `$'...'` quoting with byte escapes, which bash and zsh decode back to
+/// the same bytes in any locale, so the printed command stays both terminal-safe and pasteable.
 fn shell_arg(text: &str) -> String {
     if !text.chars().any(char::is_control) {
         return shell_words::quote(text).into_owned();
@@ -558,10 +558,13 @@ fn shell_arg(text: &str) -> String {
         match c {
             '\\' => quoted.push_str("\\\\"),
             '\'' => quoted.push_str("\\'"),
-            c if c.is_control() && u32::from(c) < 0x80 => {
-                quoted.push_str(&format!("\\x{:02x}", u32::from(c)))
+            // Each UTF-8 byte gets its own `\xHH`: a `\u` escape decodes per locale, and bash
+            // leaves it as text under `LC_ALL=C`.
+            c if c.is_control() => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    quoted.push_str(&format!("\\x{byte:02x}"));
+                }
             }
-            c if c.is_control() => quoted.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => quoted.push(c),
         }
     }
@@ -1048,7 +1051,7 @@ mod tests {
         assert_eq!(shell_arg("/tmp/plain dir"), "'/tmp/plain dir'");
         assert_eq!(shell_arg("/tmp/a\nb"), "$'/tmp/a\\x0ab'");
         assert_eq!(shell_arg("/tmp/it's\\\u{1b}"), "$'/tmp/it\\'s\\\\\\x1b'");
-        assert_eq!(shell_arg("/tmp/\u{9b}"), "$'/tmp/\\u009b'");
+        assert_eq!(shell_arg("/tmp/\u{9b}"), "$'/tmp/\\xc2\\x9b'");
     }
 
     #[test]
