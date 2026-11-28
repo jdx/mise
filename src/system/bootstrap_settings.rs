@@ -4,6 +4,9 @@
 //! mise owns the comparison. It asks the plugin's `SettingsRead` hook for the current value of
 //! every declared key, and calls `SettingsWrite` only with the keys that differ, so a dry run or a
 //! status check never runs plugin code that can change anything.
+//!
+//! `[bootstrap.settings.git]` is built in rather than a plugin: the same comparison runs over the
+//! global Git configuration (see `git_settings`).
 
 use std::sync::Arc;
 
@@ -12,6 +15,7 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 use vfox::{SettingChange, SettingsReadContext, SettingsWriteContext};
 
+use super::git_settings;
 use crate::config::Config;
 use crate::plugins::PluginType;
 use crate::plugins::mise_plugin_toml::MisePluginToml;
@@ -25,36 +29,84 @@ pub struct SettingsSection {
     pub values: IndexMap<String, Json>,
 }
 
+impl SettingsSection {
+    /// Whether applying this section needs `experimental = true`: a plugin's section does, the
+    /// built-in Git one does not.
+    pub fn is_experimental(&self) -> bool {
+        self.plugin != git_settings::NAME
+    }
+}
+
+/// A section's values by the key they set: key identity -> (key as written, value).
+type KeyedValues = IndexMap<String, (String, Json)>;
+
 /// Every plugin's section, merged across config files: a more local file's value for a key
 /// replaces the others, and tables merge key by key. `desk_plugin` and `desk-plugin` are one
 /// plugin, so their sections merge under the kebab-case name. Independent `[bootstrap].config_roots` must
 /// not set the same key to different values.
+///
+/// Git keys merge by the key Git reads (see `git_settings::identity`), so `init.defaultBranch` in
+/// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
+/// spells it.
 pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
-    let mut sections: IndexMap<String, IndexMap<String, Json>> = IndexMap::new();
+    let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
+        let mut git = KeyedValues::new();
         for cf in config_files.values().rev() {
             let Some(bootstrap) = cf.bootstrap_config() else {
                 continue;
             };
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
-                mise_system::merge_settings_table(merged.entry(plugin).or_default(), table);
+                if plugin == git_settings::NAME {
+                    // Checked here, before another root's value is compared with it: a date
+                    // would otherwise reach Git as its string, and a float could match an
+                    // integer.
+                    if let Some(key) = find_datetime("", &table) {
+                        bail!(
+                            "[bootstrap.settings.git]: {key} is a date; a Git value is a \
+                             string, a boolean, or an integer (quote it)"
+                        );
+                    }
+                    let mut values = vec![];
+                    git_paths(&mut vec![], table, &mut values);
+                    for (path, value) in values {
+                        let key = git_settings::key_from_path(&path)?;
+                        git_settings::check(&key, &value)?;
+                        git.insert(git_settings::identity(&key), (key, value));
+                    }
+                } else {
+                    mise_system::merge_settings_table(merged.entry(plugin).or_default(), table);
+                }
             }
         }
-        for (plugin, table) in merged {
-            let mut values = IndexMap::new();
-            flatten("", table, &mut values);
+        let mut root: Vec<(String, KeyedValues)> = merged
+            .into_iter()
+            .map(|(plugin, table)| {
+                let mut values = IndexMap::new();
+                flatten("", table, &mut values);
+                let values = values
+                    .into_iter()
+                    .map(|(key, value)| (key.clone(), (key, value)))
+                    .collect();
+                (plugin, values)
+            })
+            .collect();
+        if !git.is_empty() {
+            root.push((git_settings::NAME.to_string(), git));
+        }
+        for (plugin, values) in root {
             let section = sections.entry(plugin.clone()).or_default();
-            for (key, value) in values {
-                match section.get(&key) {
-                    Some(existing) if !same_value(existing, &value) => bail!(
+            for (id, (key, value)) in values {
+                match section.get(&id) {
+                    Some((_, existing)) if !same_value(existing, &value) => bail!(
                         "[bootstrap.settings.{plugin}]: {key} is {existing} in one bootstrap \
                          config root and {value} in another",
                     ),
                     Some(_) => {}
                     None => {
-                        section.insert(key, value);
+                        section.insert(id, (key, value));
                     }
                 }
             }
@@ -63,7 +115,10 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
     Ok(sections
         .into_iter()
         .filter(|(_, values)| !values.is_empty())
-        .map(|(plugin, values)| SettingsSection { plugin, values })
+        .map(|(plugin, values)| SettingsSection {
+            plugin,
+            values: values.into_values().collect(),
+        })
         .collect())
 }
 
@@ -81,6 +136,42 @@ fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
             }
         }
     }
+}
+
+/// Each value in a `[bootstrap.settings.git]` table with its path of TOML keys, which
+/// `git_settings::key_from_path` turns into a Git key. A plugin's keys are joined with dots
+/// instead, but a Git subsection may itself hold dots, so the levels are kept apart here.
+fn git_paths(path: &mut Vec<String>, table: toml::Table, out: &mut Vec<(Vec<String>, Json)>) {
+    for (key, value) in table {
+        path.push(key);
+        match value {
+            toml::Value::Table(table) => git_paths(path, table, out),
+            value => out.push((path.clone(), toml_to_json(value))),
+        }
+        path.pop();
+    }
+}
+
+/// The first key in `table` that holds a TOML date, alone or in an array.
+fn find_datetime(prefix: &str, table: &toml::Table) -> Option<String> {
+    fn has_datetime(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Datetime(_) => true,
+            toml::Value::Array(items) => items.iter().any(has_datetime),
+            _ => false,
+        }
+    }
+    table.iter().find_map(|(key, value)| {
+        let key = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            toml::Value::Table(table) => find_datetime(&key, table),
+            value => has_datetime(value).then_some(key),
+        }
+    })
 }
 
 fn toml_to_json(value: toml::Value) -> Json {
@@ -164,6 +255,8 @@ pub struct KeyStatus {
     pub declared: Json,
     /// `None` when the key is unset.
     pub current: Option<Json>,
+    /// The value is likely a credential, so the display methods hide it.
+    pub secret: bool,
 }
 
 impl KeyStatus {
@@ -175,7 +268,18 @@ impl KeyStatus {
     }
 
     pub fn current_display(&self) -> String {
-        display(self.current.as_ref())
+        match &self.current {
+            Some(_) if self.secret => "(hidden)".to_string(),
+            current => display(current.as_ref()),
+        }
+    }
+
+    pub fn declared_display(&self) -> String {
+        if self.secret {
+            "(hidden)".to_string()
+        } else {
+            self.declared.to_string()
+        }
     }
 }
 
@@ -209,17 +313,35 @@ impl std::fmt::Display for Unavailable {
     }
 }
 
-/// An installed bootstrap settings plugin that can run on this machine.
+/// An installed bootstrap settings plugin that can run on this machine, or the built-in `git`.
 pub struct BootstrapSettingsPlugin {
     name: String,
-    plugin: Arc<VfoxPlugin>,
-    /// The environment its hooks run with, including the `PATH` its `requires` were found on.
-    env: IndexMap<String, String>,
+    backend: Backend,
+}
+
+enum Backend {
+    Plugin {
+        plugin: Arc<VfoxPlugin>,
+        /// The environment its hooks run with, including the `PATH` its `requires` were found on.
+        env: IndexMap<String, String>,
+    },
+    Git(git_settings::GitConfig),
 }
 
 impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
+        if name == git_settings::NAME {
+            // The PATH a plugin would get, so a git from global [tools] counts.
+            let env = crate::system::package_plugin::bootstrap_plugin_env()
+                .await
+                .map_err(|err| format!("{err:#}"))?;
+            let git = git_settings::GitConfig::find(env.get("PATH").map(String::as_str))?;
+            return Ok(Self {
+                name: name.to_string(),
+                backend: Backend::Git(git),
+            });
+        }
         let path = system_plugins::resolve(name, &mise_util::dirs::PLUGINS);
         match PluginType::from_plugin_path(&path) {
             Some(PluginType::BootstrapSettings) => {}
@@ -262,33 +384,73 @@ impl BootstrapSettingsPlugin {
             .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
         Ok(Self {
             name: name.to_string(),
-            plugin: Arc::new(VfoxPlugin::new(dir_name, path)),
-            env,
+            backend: Backend::Plugin {
+                plugin: Arc::new(VfoxPlugin::new(dir_name, path)),
+                env,
+            },
         })
     }
 
-    fn vfox(&self) -> Result<vfox::Vfox> {
-        let (mut vfox, _) = self.plugin.vfox();
+    fn vfox(plugin: &VfoxPlugin, env: &IndexMap<String, String>) -> vfox::Vfox {
+        let (mut vfox, _) = plugin.vfox();
         // A system plugin lives outside the user's plugins directory, and vfox finds a plugin by
         // name inside `plugin_dir`.
-        if let Some(dir) = self.plugin.plugin_path.parent() {
+        if let Some(dir) = plugin.plugin_path.parent() {
             vfox.plugin_dir = dir.to_path_buf();
         }
-        vfox.cmd_env = Some(self.env.clone());
-        Ok(vfox)
+        vfox.cmd_env = Some(env.clone());
+        vfox
     }
 
-    async fn read(&self, keys: Vec<String>) -> Result<IndexMap<String, Json>> {
-        let response = self
-            .vfox()?
-            .settings_read(&self.plugin.name, SettingsReadContext { keys })
-            .await?;
-        Ok(response.values)
+    /// The current value of each of the `declared` keys that has one.
+    async fn read(&self, declared: &IndexMap<String, Json>) -> Result<IndexMap<String, Json>> {
+        match &self.backend {
+            Backend::Plugin { plugin, env } => {
+                let keys = declared.keys().cloned().collect();
+                let response = Self::vfox(plugin, env)
+                    .settings_read(&plugin.name, SettingsReadContext { keys })
+                    .await?;
+                Ok(response.values)
+            }
+            Backend::Git(git) => git.read(declared),
+        }
+    }
+
+    /// Writes `changes` and returns the steps the user must take for them to apply.
+    async fn write(&self, changes: &[KeyStatus]) -> Result<Vec<String>> {
+        match &self.backend {
+            Backend::Plugin { plugin, env } => {
+                let response = Self::vfox(plugin, env)
+                    .settings_write(
+                        &plugin.name,
+                        SettingsWriteContext {
+                            changes: changes
+                                .iter()
+                                .map(|status| SettingChange {
+                                    key: status.key.clone(),
+                                    from: status.current.clone(),
+                                    to: status.declared.clone(),
+                                })
+                                .collect(),
+                        },
+                    )
+                    .await?;
+                Ok(response.follow_up)
+            }
+            Backend::Git(git) => {
+                git.write(
+                    changes
+                        .iter()
+                        .map(|status| (status.key.as_str(), &status.declared)),
+                )?;
+                Ok(vec![])
+            }
+        }
     }
 
     /// Each declared key with its current value.
     pub async fn status(&self, section: &SettingsSection) -> Result<Vec<KeyStatus>> {
-        let current = self.read(section.values.keys().cloned().collect()).await?;
+        let current = self.read(&section.values).await?;
         Ok(section
             .values
             .iter()
@@ -296,6 +458,7 @@ impl BootstrapSettingsPlugin {
                 key: key.clone(),
                 declared: declared.clone(),
                 current: current.get(key).cloned(),
+                secret: matches!(self.backend, Backend::Git(_)) && git_settings::is_secret(key),
             })
             .collect())
     }
@@ -315,10 +478,12 @@ impl BootstrapSettingsPlugin {
                 self.name,
                 status.key,
                 status.current_display(),
-                status.declared
+                status.declared_display()
             );
         }
-        if let Some(status) = changed.iter().find(|status| !fits_in_lua(&status.declared)) {
+        if matches!(self.backend, Backend::Plugin { .. })
+            && let Some(status) = changed.iter().find(|status| !fits_in_lua(&status.declared))
+        {
             bail!(
                 "{}: {} is {}, an integer Lua cannot hold exactly; settings plugins see numbers \
                  only up to 2^53",
@@ -333,33 +498,18 @@ impl BootstrapSettingsPlugin {
                 follow_up: vec![],
             });
         }
-        let response = self
-            .vfox()?
-            .settings_write(
-                &self.plugin.name,
-                SettingsWriteContext {
-                    changes: changed
-                        .iter()
-                        .map(|status| SettingChange {
-                            key: status.key.clone(),
-                            from: status.current.clone(),
-                            to: status.declared.clone(),
-                        })
-                        .collect(),
-                },
-            )
-            .await?;
+        let follow_up_items = self.write(&changed).await?;
         // The write may already have taken effect, so a retry would find nothing to change and
         // return no follow-up steps: keep them in any error from here on.
-        let follow_up = response
-            .follow_up
+        let follow_up = follow_up_items
             .iter()
             .map(|item| format!("\n  follow-up: {item}"))
             .collect::<String>();
-        let after = match self
-            .read(changed.iter().map(|status| status.key.clone()).collect())
-            .await
-        {
+        let written = changed
+            .iter()
+            .map(|status| (status.key.clone(), status.declared.clone()))
+            .collect();
+        let after = match self.read(&written).await {
             Ok(after) => after,
             Err(err) if follow_up.is_empty() => return Err(err),
             Err(err) => {
@@ -372,19 +522,23 @@ impl BootstrapSettingsPlugin {
         for status in &changed {
             let current = after.get(&status.key);
             if !current.is_some_and(|current| same_value(current, &status.declared)) {
+                let after = KeyStatus {
+                    current: current.cloned(),
+                    ..status.clone()
+                };
                 // Some changes show only after a step such as logging out; keep those steps.
                 bail!(
                     "{}: {} is {} after writing {}{follow_up}",
                     self.name,
                     status.key,
-                    display(current),
-                    status.declared
+                    after.current_display(),
+                    status.declared_display()
                 );
             }
         }
         Ok(ApplyReport {
             changed,
-            follow_up: response.follow_up,
+            follow_up: follow_up_items,
         })
     }
 }
@@ -471,6 +625,7 @@ mod tests {
             key: "size".into(),
             declared: json!(4),
             current: Some(json!("4")),
+            secret: false,
         };
         assert!(status.differs());
         let unset = KeyStatus {
@@ -479,10 +634,27 @@ mod tests {
         };
         assert!(unset.differs());
         assert_eq!(unset.current_display(), "(unset)");
+        let secret = KeyStatus {
+            secret: true,
+            ..unset.clone()
+        };
+        assert_eq!(secret.current_display(), "(unset)");
+        assert_eq!(secret.declared_display(), "(hidden)");
         let same = KeyStatus {
             current: Some(json!(4.0)),
             ..status
         };
         assert!(!same.differs());
+    }
+
+    #[test]
+    fn dates_are_found_in_tables_and_arrays() {
+        let table: toml::Table = toml::from_str(
+            "a = 1\n[user]\nname = \"x\"\n[safe]\ndirectory = [\"/a\", 2024-01-01]\n",
+        )
+        .unwrap();
+        assert_eq!(find_datetime("", &table).as_deref(), Some("safe.directory"));
+        let table: toml::Table = toml::from_str("[user]\nname = \"x\"\n").unwrap();
+        assert_eq!(find_datetime("", &table), None);
     }
 }
