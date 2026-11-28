@@ -358,6 +358,15 @@ fn test_unescape_template_syntax_skips_raw_blocks() {
     );
     let quoted = r#"{{ version ~ '{{ "{" }}' }}"#;
     assert_eq!(unescape_template_syntax(quoted), quoted);
+    // a tag with no closer runs to the end, so the rest stays as it is, and is scanned once
+    assert_eq!(
+        unescape_template_syntax(r#"{{ "{" }}a{{ b {{ "{" }}"#),
+        r#"{a{{ b {{ "{" }}"#
+    );
+    let many = format!(r#"{{{{ "{{" }}}}{}"#, "{{x\"".repeat(100_000));
+    let started = std::time::Instant::now();
+    assert_eq!(unescape_template_syntax(&many), format!("{{{}", &many[9..]));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(matches!(
         unescape_template_syntax("{{ version }}"),
         std::borrow::Cow::Borrowed(_)
