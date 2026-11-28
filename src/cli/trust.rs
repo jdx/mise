@@ -538,7 +538,7 @@ pub(super) fn untrust_config_file(
             warn!(
                 "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
                 display_path_escaped(&root),
-                shell_arg(&root.to_string_lossy())
+                shell_arg(&root)
             );
         }
     }
@@ -546,26 +546,40 @@ pub(super) fn untrust_config_file(
     Ok(())
 }
 
-/// `text` as one argument for a command printed to the terminal. An argument with a control
-/// character is written in `$'...'` quoting with byte escapes, which bash and zsh decode back to
-/// the same bytes in any locale, so the printed command stays both terminal-safe and pasteable.
-fn shell_arg(text: &str) -> String {
-    if !text.chars().any(char::is_control) {
-        return shell_words::quote(text).into_owned();
+/// `path` as one argument for a command printed to the terminal, decoding back to the same path
+/// when pasted. A plain path is single-quoted, so no part of it, such as a brace expression, is
+/// expanded. A path with a control character or, on Unix, bytes that are not UTF-8 is written in
+/// `$'...'` quoting with a `\xHH` escape for each such byte, which bash and zsh decode to the same
+/// bytes in any locale. Either way the printed command stays terminal-safe.
+fn shell_arg(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    let plain = std::str::from_utf8(&bytes)
+        .ok()
+        .filter(|text| !text.chars().any(char::is_control));
+    if let Some(text) = plain {
+        return format!("'{}'", text.replace('\'', r"'\''"));
     }
     let mut quoted = String::from("$'");
-    for c in text.chars() {
-        match c {
-            '\\' => quoted.push_str("\\\\"),
-            '\'' => quoted.push_str("\\'"),
-            // Each UTF-8 byte gets its own `\xHH`: a `\u` escape decodes per locale, and bash
-            // leaves it as text under `LC_ALL=C`.
-            c if c.is_control() => {
-                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
-                    quoted.push_str(&format!("\\x{byte:02x}"));
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => quoted.push_str(r"\\"),
+                '\'' => quoted.push_str(r"\'"),
+                // Each UTF-8 byte gets its own `\xHH`: a `\u` escape decodes per locale, and bash
+                // leaves it as text under `LC_ALL=C`.
+                c if c.is_control() => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        quoted.push_str(&format!(r"\x{byte:02x}"));
+                    }
                 }
+                c => quoted.push(c),
             }
-            c => quoted.push(c),
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!(r"\x{byte:02x}"));
         }
     }
     quoted.push('\'');
@@ -1047,11 +1061,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_arg_keeps_control_characters_decodable() {
-        assert_eq!(shell_arg("/tmp/plain dir"), "'/tmp/plain dir'");
-        assert_eq!(shell_arg("/tmp/a\nb"), "$'/tmp/a\\x0ab'");
-        assert_eq!(shell_arg("/tmp/it's\\\u{1b}"), "$'/tmp/it\\'s\\\\\\x1b'");
-        assert_eq!(shell_arg("/tmp/\u{9b}"), "$'/tmp/\\xc2\\x9b'");
+    fn shell_arg_keeps_the_path_literal() {
+        assert_eq!(shell_arg(Path::new("/tmp/plain dir")), "'/tmp/plain dir'");
+        assert_eq!(shell_arg(Path::new("/tmp/app{a,b}")), "'/tmp/app{a,b}'");
+        assert_eq!(shell_arg(Path::new("/tmp/it's")), r"'/tmp/it'\''s'");
+        assert_eq!(shell_arg(Path::new("/tmp/a\nb")), r"$'/tmp/a\x0ab'");
+        assert_eq!(
+            shell_arg(Path::new("/tmp/it's\\\u{1b}")),
+            r"$'/tmp/it\'s\\\x1b'"
+        );
+        assert_eq!(shell_arg(Path::new("/tmp/\u{9b}")), r"$'/tmp/\xc2\x9b'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_arg_keeps_bytes_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xffb\xc3\xa9"));
+        assert_eq!(shell_arg(path), r"$'/tmp/a\xffbé'");
     }
 
     #[test]
