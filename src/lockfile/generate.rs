@@ -1263,6 +1263,7 @@ pub async fn generate(
                         Some(pin) => Some(pin),
                         None => match crate::lockfile::pinned_package_provenance(
                             previous_entries,
+                            previous.package_pin(entry.backend.as_deref()),
                             &entry.version,
                             entry.backend.as_deref(),
                         ) {
@@ -1305,6 +1306,10 @@ pub async fn generate(
             }
         }
     }
+    // A package locked again only at a release from before it published
+    // provenance keeps the repository its pruned entries named, so its next
+    // upgrade is still checked against it.
+    candidate.keep_package_pins_of(previous);
     for (short, entries) in &mut candidate.tools {
         for entry in entries.iter_mut().filter(|entry| entry.uv.is_none()) {
             entry.uv = previous

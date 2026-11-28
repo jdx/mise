@@ -75,7 +75,7 @@ newest = "latest"
 "npm:https://pkg.example.invalid/tool.tgz" = "sub-1:newest"
 EOF
 cat <<EOF >mise.lock
-lockfile_version = 4
+lockfile_version = 5
 
 [[tools."npm:https://pkg.example.invalid/tool.tgz"]]
 version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

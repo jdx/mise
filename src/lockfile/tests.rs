@@ -164,7 +164,9 @@ fn test_outdated_lockfile_version_waits_six_months_after_newer_format() {
     assert!(outdated_lockfile_version(2, date(2027, 3, 28)));
     assert!(!outdated_lockfile_version(3, date(2027, 5, 3)));
     assert!(outdated_lockfile_version(3, date(2027, 5, 4)));
-    assert!(!outdated_lockfile_version(4, date(2028, 1, 1)));
+    assert!(!outdated_lockfile_version(4, date(2027, 5, 28)));
+    assert!(outdated_lockfile_version(4, date(2027, 5, 29)));
+    assert!(!outdated_lockfile_version(5, date(2028, 1, 1)));
 }
 
 #[test]
@@ -189,7 +191,7 @@ fn outdated_lockfile_version_reads_local_time_only_around_a_deadline() {
         unread
     ));
     assert!(!outdated_lockfile_version_today(
-        4,
+        5,
         date(2028, 1, 1),
         unread
     ));
@@ -249,8 +251,9 @@ fn test_lockfile_version_at_matches_a_full_read() {
 /// value TOML has in the keys that are kept as a table, since the cache has
 /// to return each one as the parser produced it.
 const EVERY_ENTRY_FIELD: &str = r#"
-lockfile_version = 4
+lockfile_version = 5
 tool-stubs = ["bin/stub"]
+package-pins = { "npm:pinned" = { repository = "github.com/pinned/pkg" } }
 negative = -7
 big = 9007199254740993
 float = 1.5
@@ -1201,7 +1204,7 @@ fn new_lockfiles_write_current_version_and_request_bindings() {
 
     lockfile.save(&path).unwrap();
     let contents = file::read_to_string(&path).unwrap();
-    assert!(contents.contains("lockfile_version = 4"));
+    assert!(contents.contains("lockfile_version = 5"));
     assert!(contents.contains("specifiers = [\"1\"]"));
 
     let reloaded = Lockfile::read(&path).unwrap();
@@ -1252,7 +1255,7 @@ fn forge_ids_require_explicit_upgrade_and_write_inline() {
     lockfile.upgrade();
     lockfile.save(&path).unwrap();
     let contents = file::read_to_string(&path).unwrap();
-    assert!(contents.contains("lockfile_version = 4"), "{contents}");
+    assert!(contents.contains("lockfile_version = 5"), "{contents}");
     assert!(
         contents.contains("repository_ids = { repository = \"922514152\", owner = \"216188\" }"),
         "{contents}"
@@ -1332,7 +1335,7 @@ fn package_provenance_is_written_only_from_revision_four() {
     lockfile.upgrade();
     lockfile.save(&path).unwrap();
     let contents = file::read_to_string(&path).unwrap();
-    assert!(contents.contains("lockfile_version = 4"), "{contents}");
+    assert!(contents.contains("lockfile_version = 5"), "{contents}");
     assert!(
         contents.contains("repository = \"gitlab.com/group/sub/project\""),
         "{contents}"
@@ -1512,12 +1515,12 @@ fn legacy_lockfiles_remain_unversioned_when_rewritten() {
 fn future_lockfile_versions_are_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("mise.lock");
-    file::write(&path, "lockfile_version = 5\n[tools]\n").unwrap();
+    file::write(&path, "lockfile_version = 6\n[tools]\n").unwrap();
 
     let err = Lockfile::read(&path).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported lockfile version 5; this mise supports up to version 4")
+            .contains("unsupported lockfile version 6; this mise supports up to version 5")
     );
 }
 
@@ -2055,6 +2058,7 @@ fn merge_keeps_unsupported_platforms_until_resolved() {
     let (tools, _) = merge_tool_entries(
         vec![entry(&["linux-x64", "macos-arm64"], &[])],
         Some(&existing),
+        &BTreeMap::new(),
         |_, _| None,
     )
     .unwrap();
@@ -2074,6 +2078,7 @@ fn merge_keeps_unsupported_platforms_until_resolved() {
     let (tools, _) = merge_tool_entries(
         vec![entry(&["linux-x64"], &[])],
         Some(&existing),
+        &BTreeMap::new(),
         |_, platform| (platform.to_key() == "windows-x64").then(|| windows_url.clone()),
     )
     .unwrap();
@@ -2595,7 +2600,13 @@ fn merge_keeps_a_provenance_pin_when_install_options_change() {
     let mut fresh = basic_tool("3.1.0", "npm:@sigstore/bundle");
     fresh.options = BTreeMap::from([("allow_builds".to_string(), "x".to_string())]);
 
-    let (merged, _) = merge_tool_entries(vec![fresh], Some(&vec![existing]), |_, _| None).unwrap();
+    let (merged, _) = merge_tool_entries(
+        vec![fresh],
+        Some(&vec![existing]),
+        &BTreeMap::new(),
+        |_, _| None,
+    )
+    .unwrap();
 
     let kept = merged
         .iter()
@@ -2615,7 +2626,13 @@ fn merge_keeps_a_provenance_pin_when_the_version_changes() {
     });
     let fresh = basic_tool("3.2.0", "npm:@sigstore/bundle");
 
-    let (merged, _) = merge_tool_entries(vec![fresh], Some(&vec![existing]), |_, _| None).unwrap();
+    let (merged, _) = merge_tool_entries(
+        vec![fresh],
+        Some(&vec![existing]),
+        &BTreeMap::new(),
+        |_, _| None,
+    )
+    .unwrap();
 
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].version, "3.2.0");
@@ -2691,7 +2708,8 @@ fn merge_leaves_a_locked_version_without_a_provenance_pin_as_it_is() {
     let existing = vec![basic_tool("0.9.0", "npm:example"), pinned.clone()];
     let fresh = vec![basic_tool("0.9.0", "npm:example"), pinned];
 
-    let (merged, _) = merge_tool_entries(fresh, Some(&existing), |_, _| None).unwrap();
+    let (merged, _) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
 
     let pins = merged
         .iter()
@@ -2718,7 +2736,7 @@ fn a_provenance_pin_covers_the_unlocked_versions_of_its_package() {
         pinned("2.0.0", "npm:moved", "github.com/moved/new"),
     ];
     let pin = |version: &str, backend: &str| {
-        pinned_package_provenance(&entries, version, Some(backend))
+        pinned_package_provenance(&entries, None, version, Some(backend))
             .unwrap()
             .map(|p| p.repository)
     };
@@ -2740,7 +2758,7 @@ fn a_provenance_pin_covers_the_unlocked_versions_of_its_package() {
     // Entries that disagree keep their own pins, but a new version is
     // refused rather than installed unpinned.
     assert_eq!(pin("2.0.0", "npm:moved").unwrap(), "github.com/moved/new");
-    let err = pinned_package_provenance(&entries, "3.0.0", Some("npm:moved")).unwrap_err();
+    let err = pinned_package_provenance(&entries, None, "3.0.0", Some("npm:moved")).unwrap_err();
     assert!(
         err.to_string()
             .contains("github.com/moved/old, github.com/moved/new"),
@@ -2748,7 +2766,7 @@ fn a_provenance_pin_covers_the_unlocked_versions_of_its_package() {
     );
     // So is an entry written for it when the lockfile is updated.
     let fresh = vec![basic_tool("3.0.0", "npm:moved")];
-    assert!(merge_tool_entries(fresh, Some(&entries), |_, _| None).is_err());
+    assert!(merge_tool_entries(fresh, Some(&entries), &BTreeMap::new(), |_, _| None).is_err());
 }
 
 #[test]
@@ -2757,6 +2775,7 @@ fn test_preserve_absent_tool_entries_for_monorepo_upsert() {
     let (mut merged, consumed) = merge_tool_entries(
         vec![basic_tool("22.0.0", "core:node")],
         Some(&existing),
+        &BTreeMap::new(),
         |_, _| None,
     )
     .unwrap();
@@ -3063,6 +3082,7 @@ fn test_preserve_absent_does_not_resurrect_rekeyed_empty_options_entry() {
             unsupported_platforms: Default::default(),
         }],
         Some(&existing),
+        &BTreeMap::new(),
         |_, _| Some(options.clone()),
     )
     .unwrap();
@@ -3159,7 +3179,10 @@ fn test_merge_tool_entries_rekeys_empty_options_entry_on_new_options() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), |_, _| Some(new_options.clone())).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+            Some(new_options.clone())
+        })
+        .unwrap();
 
     assert!(consumed.contains(&("26.0.1".to_string(), BTreeMap::new())));
     assert_eq!(
@@ -3260,17 +3283,18 @@ fn test_merge_tool_entries_preserves_disjoint_empty_options_variant() {
         },
     ];
 
-    let (merged, consumed) = merge_tool_entries(fresh, Some(&existing), |_, platform| {
-        if platform.is_windows() {
-            Some(BTreeMap::new())
-        } else {
-            Some(BTreeMap::from([(
-                "compile".to_string(),
-                "false".to_string(),
-            )]))
-        }
-    })
-    .unwrap();
+    let (merged, consumed) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, platform| {
+            if platform.is_windows() {
+                Some(BTreeMap::new())
+            } else {
+                Some(BTreeMap::from([(
+                    "compile".to_string(),
+                    "false".to_string(),
+                )]))
+            }
+        })
+        .unwrap();
 
     assert!(consumed.is_empty());
     assert_eq!(
@@ -3482,7 +3506,10 @@ fn test_merge_tool_entries_does_not_copy_changed_options_data() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), |_, _| Some(new_options.clone())).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+            Some(new_options.clone())
+        })
+        .unwrap();
 
     assert!(consumed.is_empty());
     assert_eq!(merged.len(), 1);
@@ -3523,7 +3550,8 @@ fn test_merge_tool_entries_preserves_data_when_resolution_fails() {
         unsupported_platforms: Default::default(),
     }];
 
-    let (merged, consumed) = merge_tool_entries(fresh, Some(&existing), |_, _| None).unwrap();
+    let (merged, consumed) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
 
     assert!(consumed.is_empty());
     assert_eq!(merged.len(), 2);
@@ -3560,7 +3588,13 @@ fn test_merge_tool_entries_keeps_other_platform_option_variants() {
     let mut fresh_linux = variant("shellcheck-*.tar.xz", "linux-x64", "sha256:LINUX");
     fresh_linux.platforms.clear();
 
-    let (merged, _) = merge_tool_entries(vec![fresh_linux], Some(&existing), |_, _| None).unwrap();
+    let (merged, _) = merge_tool_entries(
+        vec![fresh_linux],
+        Some(&existing),
+        &BTreeMap::new(),
+        |_, _| None,
+    )
+    .unwrap();
 
     assert_eq!(merged.len(), 2);
     assert!(merged.iter().any(|tool| {
@@ -3600,7 +3634,13 @@ fn test_merge_tool_entries_marker_keeps_other_variant_artifact() {
         .unsupported_platforms
         .insert("windows-x64".to_string());
 
-    let (merged, _) = merge_tool_entries(vec![fresh_linux], Some(&existing), |_, _| None).unwrap();
+    let (merged, _) = merge_tool_entries(
+        vec![fresh_linux],
+        Some(&existing),
+        &BTreeMap::new(),
+        |_, _| None,
+    )
+    .unwrap();
 
     assert!(merged.iter().any(|tool| {
         tool.options["asset_pattern"] == "shellcheck-*.zip"
@@ -3644,7 +3684,8 @@ fn test_merge_tool_entries_keeps_unrefreshed_platforms_of_changed_variant() {
         &[("linux-x64", "sha256:NEWLINUX")],
     )];
 
-    let (merged, _) = merge_tool_entries(fresh, Some(&existing), |_, _| None).unwrap();
+    let (merged, _) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
 
     assert_eq!(merged.len(), 2);
     let old = merged
@@ -3680,7 +3721,8 @@ fn test_merge_tool_entries_retained_variants_do_not_count_as_fresh() {
     ];
     let fresh = vec![tool("c", &["linux-x64"])];
 
-    let (merged, _) = merge_tool_entries(fresh, Some(&existing), |_, _| None).unwrap();
+    let (merged, _) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
 
     for pattern in ["a", "b"] {
         let kept = merged
@@ -3773,7 +3815,10 @@ fn test_merge_tool_entries_repairs_empty_non_empty_duplicate() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), |_, _| Some(unix_options.clone())).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+            Some(unix_options.clone())
+        })
+        .unwrap();
 
     assert!(consumed.contains(&("3.4.2".to_string(), BTreeMap::new())));
     assert_eq!(merged.len(), 1);
@@ -3809,7 +3854,8 @@ fn test_preserve_absent_keeps_other_non_empty_monorepo_variant() {
         provenance: None,
         unsupported_platforms: Default::default(),
     }];
-    let (mut merged, consumed) = merge_tool_entries(fresh, Some(&existing), |_, _| None).unwrap();
+    let (mut merged, consumed) =
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
 
     preserve_absent_tool_entries(&mut merged, Some(&existing), &consumed);
 
@@ -6689,6 +6735,7 @@ fn a_new_version_is_not_written_when_the_package_pins_disagree() {
     assert!(
         pinned_package_provenance(
             lockfile.tools_for("npm:moved").unwrap(),
+            None,
             "3.0.0",
             Some("npm:moved")
         )
@@ -6941,4 +6988,142 @@ fn unrecorded_request_keeps_its_legacy_entry() {
     request.locked.as_mut().unwrap().backend = Some("aqua:owner/repo".to_string());
     assert_eq!(versions(&preserved(request)), vec!["1.1.0"]);
     assert_eq!(versions(&preserved(unrecorded_request("2"))), vec!["1.1.0"]);
+}
+
+fn pinned_tool(version: &str, backend: &str, repository: &str) -> LockfileTool {
+    let mut tool = basic_tool(version, backend);
+    tool.provenance = Some(PackageProvenance {
+        repository: repository.to_string(),
+    });
+    tool
+}
+
+#[test]
+fn pruning_back_to_an_unpinned_release_keeps_the_pin_apart_from_the_entries() {
+    let mut old = basic_tool("1.0.0", "npm:pinned");
+    old.specifiers.insert("1".to_string());
+    let mut pinned = pinned_tool("2.0.0", "npm:pinned", "github.com/pinned/pkg");
+    pinned.specifiers.insert("latest".to_string());
+    let mut lockfile = Lockfile::default();
+    lockfile
+        .tools
+        .insert("npm:pinned".to_string(), vec![old, pinned]);
+    let keep = BTreeSet::from(["1.0.0".to_string()]);
+    // The pinned entry is pruned like any other, so no request resolves to it.
+    assert_eq!(lockfile.stale_tool_versions("npm:pinned", &keep), ["2.0.0"]);
+    lockfile.retain_tool_versions("npm:pinned", &keep);
+    let entries = lockfile.tools_for("npm:pinned").unwrap();
+    assert_eq!(
+        entries.iter().map(|t| t.version.as_str()).collect_vec(),
+        ["1.0.0"]
+    );
+    // The old release keeps its lack of a pin, and the next upgrade is still
+    // checked against the pinned repository.
+    let pin = |lockfile: &Lockfile, version: &str| {
+        pinned_package_provenance(
+            lockfile.tools_for("npm:pinned").unwrap(),
+            lockfile.package_pin(Some("npm:pinned")),
+            version,
+            Some("npm:pinned"),
+        )
+        .unwrap()
+        .map(|pin| pin.repository)
+    };
+    assert_eq!(pin(&lockfile, "1.0.0"), None);
+    assert_eq!(
+        pin(&lockfile, "3.0.0").as_deref(),
+        Some("github.com/pinned/pkg")
+    );
+    assert_eq!(
+        lockfile.package_pins_to_write().keys().collect_vec(),
+        [&"npm:pinned"]
+    );
+
+    // A new entry takes the kept pin, which is then no longer written.
+    lockfile.set_platform_info(
+        "npm:pinned",
+        "3.0.0",
+        Some("npm:pinned"),
+        &BTreeMap::new(),
+        "linux-x64",
+        PlatformInfo {
+            checksum: Some("sha256:abc".to_string()),
+            ..Default::default()
+        },
+    );
+    let upgraded = lockfile
+        .tools_for("npm:pinned")
+        .unwrap()
+        .iter()
+        .find(|t| t.version == "3.0.0")
+        .unwrap();
+    assert_eq!(
+        upgraded.provenance.as_ref().map(|p| p.repository.as_str()),
+        Some("github.com/pinned/pkg")
+    );
+    assert!(lockfile.package_pins_to_write().is_empty());
+
+    // A package with no entries left keeps no pin.
+    lockfile.retain_tool_versions("npm:pinned", &BTreeSet::new());
+    assert!(lockfile.package_pins_to_write().is_empty());
+}
+
+#[test]
+fn a_kept_package_pin_round_trips_from_revision_5_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mise.lock");
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "npm:pinned".to_string(),
+        vec![
+            basic_tool("1.0.0", "npm:pinned"),
+            pinned_tool("2.0.0", "npm:pinned", "github.com/pinned/pkg"),
+        ],
+    );
+    lockfile.retain_tool_versions("npm:pinned", &BTreeSet::from(["1.0.0".to_string()]));
+    lockfile.save(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("[package-pins.\"npm:pinned\"]\nrepository = \"github.com/pinned/pkg\""),
+        "{content}"
+    );
+    let reread = Lockfile::read(&path).unwrap();
+    assert_eq!(
+        reread
+            .package_pin(Some("npm:pinned"))
+            .map(|pin| pin.repository.as_str()),
+        Some("github.com/pinned/pkg")
+    );
+
+    // An older revision omits the table on write and refuses it on read.
+    let mut older = reread.clone();
+    older.lockfile_version = 4;
+    older.save(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(!content.contains("package-pins"), "{content}");
+    std::fs::write(
+        &path,
+        content.replace(
+            "[[tools",
+            "[package-pins.\"npm:pinned\"]\nrepository = \"github.com/pinned/pkg\"\n\n[[tools",
+        ),
+    )
+    .unwrap();
+    let err = Lockfile::read(&path).unwrap_err();
+    assert!(
+        err.to_string().contains("require lockfile revision 5"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_package_pin_is_kept_only_when_one_repository_was_pinned() {
+    let mut pins = BTreeMap::new();
+    let previous = vec![
+        pinned_tool("1.0.0", "npm:moved", "github.com/moved/old"),
+        pinned_tool("2.0.0", "npm:moved", "github.com/moved/new"),
+        basic_tool("0.1.0", "npm:moved"),
+    ];
+    record_dropped_package_pins(&mut pins, &previous, &[basic_tool("0.1.0", "npm:moved")]);
+    assert!(pins.is_empty());
 }

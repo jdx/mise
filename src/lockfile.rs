@@ -746,9 +746,10 @@ fn read_parsed_lockfile_in(
     Ok(lockfile)
 }
 
-pub const CURRENT_LOCKFILE_VERSION: u32 = 4;
+pub const CURRENT_LOCKFILE_VERSION: u32 = 5;
 const FORGE_IDS_LOCKFILE_VERSION: u32 = 3;
 const PACKAGE_PROVENANCE_LOCKFILE_VERSION: u32 = 4;
+const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -756,6 +757,7 @@ const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
     (2, jiff::civil::date(2026, 9, 13)),
     (3, jiff::civil::date(2026, 9, 27)),
     (4, jiff::civil::date(2026, 11, 3)),
+    (5, jiff::civil::date(2026, 11, 28)),
 ];
 
 /// Whether `version` is outdated today, in local time. `utc_today` is the
@@ -1091,6 +1093,13 @@ pub struct Lockfile {
     /// Basename includes version+build (e.g., "ncurses-6.4-h7ea286d_0")
     #[serde(skip)]
     conda_packages: BTreeMap<String, BTreeMap<String, CondaPackageInfo>>,
+    /// The repository each npm package, by its backend, stays pinned to after
+    /// pruning removed every entry that named it: a version locked again at a
+    /// release from before the package published provenance keeps no pin of
+    /// its own, and the next upgrade is still checked against this one. No
+    /// request resolves to it. See [`record_dropped_package_pins`].
+    #[serde(skip)]
+    package_pins: BTreeMap<String, PackageProvenance>,
     /// Revision of the source lockfile for each entry in a merged lookup.
     #[serde(skip)]
     entry_lockfile_versions: BTreeMap<LockfileEntryKey, u32>,
@@ -1211,6 +1220,7 @@ impl Default for Lockfile {
             generated_header_url: None,
             tools: BTreeMap::new(),
             conda_packages: BTreeMap::new(),
+            package_pins: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
         }
@@ -2706,6 +2716,15 @@ impl Lockfile {
             );
         }
 
+        if let Some(package_pins) = table.remove("package-pins") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pins require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pins = package_pins.try_into()?;
+        }
+
         if lockfile_version < 2
             && lockfile
                 .tools
@@ -2830,6 +2849,19 @@ impl Lockfile {
             }
         }
 
+        let package_pins = self.package_pins_to_write();
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            let message = format!(
+                "keeping an npm package's pin after its pinned entries are pruned requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+
         if self.lockfile_version > 0 {
             lockfile.insert(
                 "lockfile_version".to_string(),
@@ -2866,6 +2898,13 @@ impl Lockfile {
                 conda_packages.insert(platform.clone(), platform_table.into());
             }
             lockfile.insert("conda-packages".to_string(), conda_packages.into());
+        }
+
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            lockfile.insert(
+                "package-pins".to_string(),
+                toml::Value::try_from(package_pins)?,
+            );
         }
 
         // Write tools section
@@ -3131,6 +3170,46 @@ impl Lockfile {
         &self.tools
     }
 
+    /// The pin kept for `backend`'s package after its pinned entries were
+    /// pruned; see [`record_dropped_package_pins`].
+    pub(crate) fn package_pin(&self, backend: Option<&str>) -> Option<&PackageProvenance> {
+        self.package_pins.get(backend?)
+    }
+
+    /// Keeps the pins `previous` had kept, and records those its entries held
+    /// for packages that `self` still locks but no longer pins, as
+    /// [`record_dropped_package_pins`] does.
+    pub(crate) fn keep_package_pins_of(&mut self, previous: &Lockfile) {
+        for (backend, pin) in &previous.package_pins {
+            self.package_pins
+                .entry(backend.clone())
+                .or_insert_with(|| pin.clone());
+        }
+        for (short, entries) in &self.tools {
+            if let Some(previous_entries) = previous.tools_for(short) {
+                record_dropped_package_pins(&mut self.package_pins, previous_entries, entries);
+            }
+        }
+    }
+
+    /// The kept pins still needed: those of a package that the lockfile locks
+    /// and whose entries name no repository.
+    fn package_pins_to_write(&self) -> BTreeMap<&str, &PackageProvenance> {
+        self.package_pins
+            .iter()
+            .filter(|(backend, _)| {
+                let mut package = self
+                    .tools
+                    .values()
+                    .flatten()
+                    .filter(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+                    .peekable();
+                package.peek().is_some() && package.all(|tool| tool.provenance.is_none())
+            })
+            .map(|(backend, pin)| (backend.as_str(), pin))
+            .collect()
+    }
+
     /// Keep only tools matching configured short names or backend identifiers.
     /// Also removes conda packages that become unreferenced.
     pub fn retain_tools_by_short_or_backend(
@@ -3151,7 +3230,9 @@ impl Lockfile {
         if let Some(key) = self.tool_key(short).cloned()
             && let Some(tools) = self.tools.get_mut(&key)
         {
+            let previous = tools.clone();
             tools.retain(|t| keep_versions.contains(&t.version));
+            record_dropped_package_pins(&mut self.package_pins, &previous, tools);
             if tools.is_empty() {
                 self.tools.remove(&key);
             }
@@ -3367,7 +3448,8 @@ impl Lockfile {
             // old entries does not drop it. When the package's entries pin it to more
             // than one repository, no entry is written: an unpinned one would let the
             // version install unverified.
-            let Some(provenance) = new_entry_provenance(tools, version, backend) else {
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(tools, recorded, version, backend) else {
                 return;
             };
             tools.push(LockfileTool {
@@ -3417,7 +3499,8 @@ impl Lockfile {
             }
         } else {
             // A new entry takes the package's pin, as in `set_platform_info`.
-            let Some(provenance) = new_entry_provenance(tools, version, backend) else {
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(tools, recorded, version, backend) else {
                 return;
             };
             tools.push(LockfileTool {
@@ -4447,6 +4530,9 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
             root_packages.entry(basename).or_insert(info);
         }
     }
+    for (backend, pin) in other.package_pins {
+        root.package_pins.entry(backend).or_insert(pin);
+    }
 }
 
 /// Groups the resolved toolset plus this session's newly installed versions by
@@ -4902,6 +4988,7 @@ pub(crate) async fn update_lockfiles(
             let merged = merge_tool_entries(
                 entries,
                 existing_lockfile.tools_for(&short),
+                &existing_lockfile.package_pins,
                 |version, platform| {
                     rekey_decisions
                         .get(&(version.to_string(), platform.to_key()))
@@ -4950,6 +5037,13 @@ pub(crate) async fn update_lockfiles(
                     &mut merged_tools,
                     existing_lockfile.tools_for(&short),
                     specifiers,
+                );
+            }
+            if let Some(previous) = existing_lockfile.tools_for(&short).cloned() {
+                record_dropped_package_pins(
+                    &mut existing_lockfile.package_pins,
+                    &previous,
+                    &merged_tools,
                 );
             }
             existing_lockfile.tools.insert(
@@ -6396,6 +6490,7 @@ where
 fn merge_tool_entries<F>(
     entries: Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
+    package_pins: &BTreeMap<String, PackageProvenance>,
     mut resolve: F,
 ) -> Result<MergeToolEntriesResult>
 where
@@ -6451,8 +6546,16 @@ where
         // entry written for changed options or for a release not locked before.
         for entry in by_key.values_mut() {
             if entry.provenance.is_none() {
-                entry.provenance =
-                    pinned_package_provenance(existing, &entry.version, entry.backend.as_deref())?;
+                let recorded = entry
+                    .backend
+                    .as_deref()
+                    .and_then(|backend| package_pins.get(backend));
+                entry.provenance = pinned_package_provenance(
+                    existing,
+                    recorded,
+                    &entry.version,
+                    entry.backend.as_deref(),
+                )?;
             }
         }
         for existing_tool in existing {
@@ -8077,7 +8180,12 @@ pub(crate) fn get_locked_npm_provenance(
         None => return Ok(None),
     };
     match lockfile.tools_for(short) {
-        Some(entries) => pinned_package_provenance(entries, version, Some(backend)),
+        Some(entries) => pinned_package_provenance(
+            entries,
+            lockfile.package_pins.get(backend),
+            version,
+            Some(backend),
+        ),
         None => Ok(None),
     }
 }
@@ -8090,9 +8198,12 @@ pub(crate) fn get_locked_npm_provenance(
 /// built anywhere else is refused and its new entry keeps the pin. When those
 /// entries name more than one repository, the package's repository is not
 /// known, so a version with no entry is an error rather than an unpinned
-/// install: the user has to reconcile the pins first.
+/// install: the user has to reconcile the pins first. When no entry is pinned,
+/// the version takes `recorded`, the pin the lockfile kept for the package
+/// after pruning removed its pinned entries.
 pub(crate) fn pinned_package_provenance(
     entries: &[LockfileTool],
+    recorded: Option<&PackageProvenance>,
     version: &str,
     backend: Option<&str>,
 ) -> Result<Option<PackageProvenance>> {
@@ -8112,7 +8223,7 @@ pub(crate) fn pinned_package_provenance(
         .unique()
         .collect_vec();
     match pins.as_slice() {
-        [] => Ok(None),
+        [] => Ok(recorded.cloned()),
         [repository] => Ok(Some(PackageProvenance {
             repository: repository.to_string(),
         })),
@@ -8129,14 +8240,50 @@ pub(crate) fn pinned_package_provenance(
 /// disagree, so the caller writes no entry. The conflict is warned about once.
 fn new_entry_provenance(
     entries: &[LockfileTool],
+    recorded: Option<&PackageProvenance>,
     version: &str,
     backend: Option<&str>,
 ) -> Option<Option<PackageProvenance>> {
-    match pinned_package_provenance(entries, version, backend) {
+    match pinned_package_provenance(entries, recorded, version, backend) {
         Ok(pin) => Some(pin),
         Err(err) => {
             warn_once!("{err:#}");
             None
+        }
+    }
+}
+
+/// Keeps in `pins` the repository a package of `previous` was pinned to when
+/// `current`, the same tool's entries after an update or a prune, still locks
+/// the package but no longer names a repository for it: the pinned entries
+/// went, and the ones left are releases from before the package published
+/// provenance. A pin kept this way only covers versions with no entry, so it
+/// answers no request, and is dropped once an entry names a repository again
+/// or the package has no entries (see [`Lockfile::package_pins_to_write`]).
+/// A package whose entries named more than one repository has none to keep.
+fn record_dropped_package_pins(
+    pins: &mut BTreeMap<String, PackageProvenance>,
+    previous: &[LockfileTool],
+    current: &[LockfileTool],
+) {
+    let previous_pins = previous
+        .iter()
+        .filter_map(|tool| Some((tool.backend.as_deref()?, tool.provenance.as_ref()?)))
+        .into_group_map();
+    for (backend, repositories) in previous_pins {
+        let [pin] = repositories
+            .into_iter()
+            .unique_by(|pin| &pin.repository)
+            .collect_vec()[..]
+        else {
+            continue;
+        };
+        let mut package = current
+            .iter()
+            .filter(|tool| tool.backend.as_deref() == Some(backend))
+            .peekable();
+        if package.peek().is_some() && package.all(|tool| tool.provenance.is_none()) {
+            pins.insert(backend.to_string(), pin.clone());
         }
     }
 }

@@ -20,7 +20,7 @@ TOML
 
   assert "mise -C $mode settings get npm.provenance" "true"
   assert_succeed "mise -C $mode install"
-  assert_contains "cat $mode/mise.lock" "lockfile_version = 4"
+  assert_contains "cat $mode/mise.lock" "lockfile_version = 5"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
   # A reinstall verifies against the recorded repository and keeps the pin,
