@@ -155,7 +155,7 @@ impl TasksRm {
             let written = doc.to_string();
             file::write(destination, &written)?;
             if renew_trust {
-                config_file::trust_after_write(path, before, &written)?;
+                config_file::trust_after_write(before, &written)?;
             }
         }
         Report::new(task, Action::Removed, Kind::Toml, path)

@@ -1006,11 +1006,16 @@ fn resolved_root(path: &Path) -> PathBuf {
 /// comes through here: a command that implies trust, one typed on a terminal, a yes to the
 /// prompt, and the `yes` setting.
 fn granted_by_this_command(config_root: &Path) {
+    granted_resolved_root(resolved_root(config_root));
+}
+
+/// [`granted_by_this_command`] for `root`, resolved already, which is not resolved again.
+fn granted_resolved_root(root: PathBuf) {
     GRANTED_BY_THIS_COMMAND
         .lock()
         .unwrap()
         .get_or_insert_with(HashSet::new)
-        .insert(resolved_root(config_root));
+        .insert(root);
 }
 
 /// Whether this process trusted `config_root`, rather than finding it trusted when it started.
@@ -1461,11 +1466,15 @@ pub fn add_ignored(path: PathBuf) -> Result<()> {
 pub fn rm_ignored(path: PathBuf) -> Result<()> {
     // A path that is gone, such as a nested root `mise untrust` found by its record, still has
     // its records removed: they hold it as it was resolved.
-    let path = record_identity(&path);
-    for ignore_path in records_for(&dirs::IGNORED_CONFIGS, &path) {
+    rm_ignored_record(&record_identity(&path))
+}
+
+/// [`rm_ignored`] for `identity`, a path resolved already, which is not resolved again.
+fn rm_ignored_record(identity: &Path) -> Result<()> {
+    for ignore_path in records_for(&dirs::IGNORED_CONFIGS, identity) {
         file::remove_file(&ignore_path)?;
     }
-    IS_IGNORED.lock().unwrap().remove(&path);
+    IS_IGNORED.lock().unwrap().remove(identity);
     Ok(())
 }
 /// Whether an already-canonicalized path lives under a `trusted_config_paths`
@@ -1722,28 +1731,43 @@ pub fn trust_env_file(path: &Path) -> Result<()> {
 fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
     rm_ignored(path.to_path_buf())?;
     let canonicalized_path = path.canonicalize()?;
-    // Written under the current name: a record under an older name does not say what it approves
-    // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
-    let hashed_path = dirs::TRUSTED_CONFIGS.join(record_name(&canonicalized_path));
-    // What this writes decides the next check, which the memo would answer from the old state.
-    IS_TRUSTED.lock().unwrap().remove(&canonicalized_path);
-    file::create_dir_all(hashed_path.parent().unwrap())?;
-    // The record is written last, after the sidecars that say what it approves: a write that
-    // fails part way leaves no new record, rather than one without its env file marker that
-    // would count as trust in the path as config.
     // The hash is only read for content-bound trust. Record it for an env file too, which is
     // bound to its content when only the `env_files` category is on. A trust root that is a
     // directory is a config trusted the normal way and has no content to hash.
     let paranoid = &Settings::get().paranoid;
-    let trust_hash_path = with_appended_extension(&hashed_path, "hash");
-    let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
     let env_file = kind == TrustAs::EnvFile
         || (paranoid.env_files()
             && !paranoid.config()
             && path.is_file()
             && !looks_like_config_file(path));
-    if env_file || paranoid.config() || (paranoid.env_files() && path.is_file()) {
-        let hash = hash::file_hash_sha256(path, None)?;
+    let hash = if env_file || paranoid.config() || (paranoid.env_files() && path.is_file()) {
+        Some(hash::file_hash_sha256(path, None)?)
+    } else {
+        None
+    };
+    write_trust_record(&canonicalized_path, hash, env_file)
+}
+
+/// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
+/// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
+/// file approval when `env_file` is set.
+fn write_trust_record(
+    canonicalized_path: &Path,
+    hash: Option<String>,
+    env_file: bool,
+) -> Result<()> {
+    // Written under the current name: a record under an older name does not say what it approves
+    // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
+    let hashed_path = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
+    // What this writes decides the next check, which the memo would answer from the old state.
+    IS_TRUSTED.lock().unwrap().remove(canonicalized_path);
+    file::create_dir_all(hashed_path.parent().unwrap())?;
+    // The record is written last, after the sidecars that say what it approves: a write that
+    // fails part way leaves no new record, rather than one without its env file marker that
+    // would count as trust in the path as config.
+    let trust_hash_path = with_appended_extension(&hashed_path, "hash");
+    let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
+    if let Some(hash) = hash {
         file::write(trust_hash_path, hash)?;
     } else if trust_hash_path.exists() {
         // This is trust by path. A hash left by an approval of a file that was at this path
@@ -1756,11 +1780,11 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
     } else if env_file_path.exists() {
         file::remove_file(&env_file_path)?;
     }
-    if !record_points_at(&hashed_path, &canonicalized_path) {
-        file::make_symlink_or_file(&canonicalized_path, &hashed_path)?;
+    if !record_points_at(&hashed_path, canonicalized_path) {
+        file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
     }
     remove_by!("2027.11.0", "legacy-trust-record-names");
-    for legacy in legacy_records(&dirs::TRUSTED_CONFIGS, &canonicalized_path) {
+    for legacy in legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path) {
         // The monorepo marker moves to the new record: settings are read before the root's
         // config loads and writes it again.
         let marker = with_appended_extension(&legacy, "monorepo");
@@ -1798,29 +1822,31 @@ fn has_trust_hash(path: &Path) -> bool {
 /// record, and its trust root is the home directory: a record for it would trust a project
 /// in `~`, and clear a decision to ignore that project.
 ///
-/// `before` is [`trusted_before_write`], taken before the write changed the file. Trust the
-/// record adds is this command's, so a later write in the same root does not count it as trust
-/// from before the command and follow a link out of the project. A record that only renews trust
-/// from before, as paranoid mode's content-bound one does, is not. `written` is what the write
-/// put in the file.
-pub fn trust_after_write(path: &Path, before: TrustBeforeWrite, written: &str) -> Result<()> {
-    if Settings::safe_mode() || config::is_global_config_write(path) {
-        return Ok(());
-    }
-    // A write through a link that leaves the project was approved by that project's trust, which
-    // the guard required before the command. The file it reached belongs to wherever the link
-    // leads, and the trust recorded here would go to that place, so no record is added. One the
-    // file had already, bound to the content the write replaced, is renewed for the new content.
-    if before.leaves_project {
-        if let Some(destination) = before.renew {
-            renew_trust_record(&destination, written)?;
+/// `before` is [`trusted_before_write`], taken before the write changed the file, and it decides
+/// everything done here: which record is written, for which resolved path. Nothing is resolved
+/// again after the write, and nothing is read back from disk: a content-bound record gets the
+/// hash of `written`, what the write put in the file. A link or file swapped in during the save
+/// therefore gets no trust from it. Trust the record adds is this command's, so a later write in
+/// the same root does not count it as trust from before the command and follow a link out of
+/// the project. A record that only renews trust from before, as paranoid mode's content-bound
+/// one does, is not.
+pub fn trust_after_write(before: TrustBeforeWrite, written: &str) -> Result<()> {
+    match before.after {
+        AfterWrite::Nothing => {}
+        // A write through a link that leaves the project was approved by that project's trust,
+        // which the guard required before the command. The file it reached belongs to wherever
+        // the link leads, and the trust recorded here would go to that place, so no record is
+        // added. One the file had already, bound to the content the write replaced, is renewed
+        // for the new content.
+        AfterWrite::Renew(destination) => renew_trust_record(&destination, written)?,
+        AfterWrite::Record { root, file } => {
+            rm_ignored_record(&root)?;
+            let hash = file.then(|| hash::hash_sha256_to_str(written));
+            write_trust_record(&root, hash, false)?;
+            if !before.trusted {
+                granted_resolved_root(root);
+            }
         }
-        return Ok(());
-    }
-    let config_root = config_trust_root(path);
-    trust(&config_root)?;
-    if !before.trusted {
-        granted_by_this_command(&config_root);
     }
     Ok(())
 }
@@ -1828,12 +1854,21 @@ pub fn trust_after_write(path: &Path, before: TrustBeforeWrite, written: &str) -
 /// What [`trusted_before_write`] found before a write, for [`trust_after_write`] to act on.
 pub struct TrustBeforeWrite {
     trusted: bool,
-    /// Whether the destination the write goes to is outside the project the write was checked
-    /// against: see [`write_leaves_its_project`].
-    leaves_project: bool,
-    /// That destination, resolved, when it has a paranoid record of its own approving the content
-    /// the write is about to replace.
-    renew: Option<PathBuf>,
+    after: AfterWrite,
+}
+
+/// The record [`trust_after_write`] writes, decided before the write.
+#[derive(Debug, PartialEq)]
+enum AfterWrite {
+    /// None: safe mode, global config, or a write that leaves its project to a file with no
+    /// record to renew.
+    Nothing,
+    /// Renew the paranoid record of this resolved file outside the project: see
+    /// [`renewable_destination`].
+    Renew(PathBuf),
+    /// Record trust for `root`, the write's trust root resolved. In paranoid mode that is the
+    /// file the write goes to, and the record is bound to its content (`file`).
+    Record { root: PathBuf, file: bool },
 }
 
 impl TrustBeforeWrite {
@@ -1884,20 +1919,30 @@ fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
 /// has to load as trusted, so a nested root of an ignored project, which its directory's trust
 /// does not cover, counts as newly trusted.
 ///
-/// It also notes the record of a file outside the project that [`trust_after_write`] renews
-/// rather than adds: see [`renewable_destination`]. `destination` is the file
-/// [`checked_write_destination`] approved for the write, which is asked about rather than where
-/// `path` leads now.
+/// It also decides, before the write, which record [`trust_after_write`] writes and for which
+/// resolved path. `destination` is the file [`checked_write_destination`] approved for the
+/// write, which is asked about rather than where `path` leads now. In paranoid mode the record
+/// is that file's own; otherwise it is the trust root's, resolved now. A write through a link
+/// out of the project adds no record and only renews one the destination had: see
+/// [`renewable_destination`].
 pub fn trusted_before_write(path: &Path, destination: &Path) -> TrustBeforeWrite {
+    // Asked of the settings first: `config_trust_root` takes the file as the root in paranoid
+    // mode only once they are loaded.
+    let file = Settings::get().paranoid.config();
     let config_root = config_trust_root(path);
-    let leaves_project = write_leaves_its_project(path, destination);
-    TrustBeforeWrite {
-        trusted: is_path_trusted(path) && (config_root == path || is_trusted(&config_root)),
-        leaves_project,
-        renew: leaves_project
-            .then(|| renewable_destination(destination))
-            .flatten(),
-    }
+    let trusted = is_path_trusted(path) && (file || is_trusted(&config_root));
+    let after = if Settings::safe_mode() || config::is_global_config_write(path) {
+        AfterWrite::Nothing
+    } else if write_leaves_its_project(path, destination) {
+        renewable_destination(destination).map_or(AfterWrite::Nothing, AfterWrite::Renew)
+    } else {
+        let root = if file { destination } else { &config_root };
+        AfterWrite::Record {
+            root: record_identity(root),
+            file,
+        }
+    };
+    TrustBeforeWrite { trusted, after }
 }
 
 /// Asks for the trust that [`trust_after_write`] is about to record, before the write.
@@ -3259,7 +3304,7 @@ mod tests {
         let trusted_before = trusted_before_write(&path, &path);
         assert!(!trusted_before.trusted());
         std::fs::write(&path, "[env]\n").unwrap();
-        trust_after_write(&path, trusted_before, "[env]\n").unwrap();
+        trust_after_write(trusted_before, "[env]\n").unwrap();
         assert!(is_trusted(&root));
         assert!(trusted_by_this_command(&root));
         untrust(&root).unwrap();
@@ -3273,7 +3318,7 @@ mod tests {
         assert!(trusted_before.trusted());
         std::fs::write(&renewed, "[env]\n").unwrap();
         assert!(!is_trusted(&renewed));
-        trust_after_write(&renewed, trusted_before, "[env]\n").unwrap();
+        trust_after_write(trusted_before, "[env]\n").unwrap();
         assert!(is_trusted(&renewed));
         assert!(!trusted_by_this_command(&renewed));
         untrust(&renewed).unwrap();
@@ -3323,8 +3368,7 @@ mod tests {
         symlink(&destination, &path).unwrap();
 
         let before = trusted_before_write(&path, &destination);
-        assert!(before.leaves_project);
-        assert_eq!(before.renew.as_deref(), Some(destination.as_path()));
+        assert_eq!(before.after, AfterWrite::Renew(destination.clone()));
         let written = "[env]\nWRITTEN = \"1\"\n";
         std::fs::write(&destination, written).unwrap();
         // Between the write and the renewal the link moves to another trusted file, which
@@ -3333,7 +3377,7 @@ mod tests {
         symlink(&elsewhere, &path).unwrap();
         std::fs::write(&elsewhere, "[env]\nPLANTED = \"1\"\n").unwrap();
         std::fs::write(&destination, "[env]\nREPLACED = \"1\"\n").unwrap();
-        trust_after_write(&path, before, written).unwrap();
+        trust_after_write(before, written).unwrap();
 
         // Only the record of the file the check approved is renewed, and only for what mise
         // wrote there.
@@ -3344,6 +3388,76 @@ mod tests {
         untrust(&destination).unwrap();
         untrust(&elsewhere).unwrap();
         Settings::reset(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_recorded_after_a_write_in_its_project_approves_only_what_mise_wrote_there() {
+        use confique::Layer;
+        use std::os::unix::fs::symlink;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(mise_settings::Paranoid::all());
+        Settings::reset(Some(settings));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        for d in [&proj, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let path = proj.join("mise.toml");
+        let planted = other.join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&planted, "[env]\nPLANTED = \"1\"\n").unwrap();
+        let written = "[env]\nWRITTEN = \"1\"\n";
+
+        // Between the write and the record, the config is swapped for a link to another file.
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        assert_eq!(
+            before.after,
+            AfterWrite::Record {
+                root: destination.clone(),
+                file: true
+            }
+        );
+        std::fs::write(&destination, written).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&planted, &path).unwrap();
+        trust_after_write(before, written).unwrap();
+        assert!(!is_trusted(&planted));
+        assert!(!is_path_trusted(&path));
+
+        // Between the write and the record, the file the write reached gets other content.
+        std::fs::remove_file(&path).unwrap();
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        std::fs::write(&destination, written).unwrap();
+        std::fs::write(&destination, "[env]\nREPLACED = \"1\"\n").unwrap();
+        trust_after_write(before, written).unwrap();
+        assert!(!is_trusted(&path));
+        std::fs::write(&path, written).unwrap();
+        assert!(is_trusted(&path));
+        untrust(&path).unwrap();
+        Settings::reset(None);
+
+        // Without paranoid mode the record is the project's, resolved before the write: a
+        // project directory swapped for a link meanwhile does not move it to where that leads.
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        let decided = AfterWrite::Record {
+            root: proj.clone(),
+            file: false,
+        };
+        assert_eq!(before.after, decided);
+        std::fs::write(&destination, written).unwrap();
+        std::fs::rename(&proj, base.join("moved")).unwrap();
+        symlink(&other, &proj).unwrap();
+        trust_after_write(before, written).unwrap();
+        let record = |root: &Path| dirs::TRUSTED_CONFIGS.join(record_name(root));
+        assert!(record(&proj).symlink_metadata().is_ok());
+        assert!(record(&other).symlink_metadata().is_err());
+        std::fs::remove_file(record(&proj)).unwrap();
     }
 
     #[cfg(unix)]
