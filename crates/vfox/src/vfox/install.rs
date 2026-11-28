@@ -37,7 +37,7 @@ impl Vfox {
         options: IndexMap<String, toml::Value>,
     ) -> Result<InstallResult> {
         self.install_plugin(sdk)?;
-        let sdk = self.get_sdk_with_env(sdk)?;
+        let sdk = self.get_sdk_detached(sdk)?;
         let pre_install = sdk
             .pre_install_with_options(version, options.clone())
             .await?;
@@ -95,9 +95,11 @@ impl Vfox {
         version: &str,
         install_dir: ID,
     ) -> Result<()> {
-        let sdk = self.get_sdk_with_env(sdk)?;
+        let sdk = self.get_sdk_detached(sdk)?;
         if sdk.get_metadata()?.hooks.contains("pre_uninstall") {
-            let sdk_info = sdk.sdk_info(version.to_string(), install_dir.as_ref().to_path_buf())?;
+            // The hook's commands do not run in mise's working directory.
+            let install_dir = std::path::absolute(install_dir)?;
+            let sdk_info = sdk.sdk_info(version.to_string(), install_dir)?;
             sdk.pre_uninstall(PreUninstallContext {
                 main: sdk_info.clone(),
                 sdk_info: BTreeMap::from([(sdk_info.name.clone(), sdk_info)]),
@@ -114,9 +116,11 @@ impl Vfox {
         options: IndexMap<String, toml::Value>,
     ) -> Result<()> {
         if sdk.get_metadata()?.hooks.contains("post_install") {
-            let sdk_info = sdk.sdk_info(version.to_string(), install_dir.to_path_buf())?;
+            // The hook's commands do not run in mise's working directory.
+            let install_dir = std::path::absolute(install_dir)?;
+            let sdk_info = sdk.sdk_info(version.to_string(), install_dir.clone())?;
             sdk.post_install(PostInstallContext {
-                root_path: install_dir.to_path_buf(),
+                root_path: install_dir,
                 runtime_version: version.to_string(),
                 sdk_info: BTreeMap::from([(sdk_info.name.clone(), sdk_info)]),
                 options,
@@ -135,7 +139,7 @@ impl Vfox {
         install_dir: ID,
         options: IndexMap<String, toml::Value>,
     ) -> Result<()> {
-        let sdk = self.get_sdk_with_env(sdk)?;
+        let sdk = self.get_sdk_detached(sdk)?;
         Self::run_post_install(&sdk, version, install_dir.as_ref(), options).await
     }
 
@@ -148,13 +152,14 @@ impl Vfox {
         install_dir: ID,
         options: T,
     ) -> Result<Option<MiseInstallSatisfiedResult>> {
-        let sdk = self.get_sdk_with_env(sdk)?;
+        let sdk = self.get_sdk_detached(sdk)?;
         if !sdk.get_metadata()?.hooks.contains("mise_install_satisfied") {
             return Ok(None);
         }
+        // The hook's commands do not run in mise's working directory.
         let ctx = MiseInstallSatisfiedContext {
             version: version.to_string(),
-            path: install_dir.as_ref().to_path_buf(),
+            path: std::path::absolute(install_dir)?,
             options,
         };
         Ok(Some(sdk.mise_install_satisfied(ctx).await?))
@@ -221,7 +226,7 @@ impl Vfox {
                     None => {
                         let mut request = client.get(request_url.clone());
                         if let Some(resolver) = &self.http_headers_resolver {
-                            request = request.headers(resolver(&request_url));
+                            request = request.headers(resolver(&request_url, url));
                         }
                         request.send().await?
                     }
@@ -252,7 +257,7 @@ impl Vfox {
             let mut headers = self
                 .http_headers_resolver
                 .as_ref()
-                .map(|resolver| resolver(&current))
+                .map(|resolver| resolver(&current, trusted))
                 .unwrap_or_default();
             if current.origin() == trusted.origin() {
                 headers.extend(plugin_headers.clone());
@@ -261,7 +266,7 @@ impl Vfox {
             if !resp.status().is_redirection() {
                 return Ok(Some(resp));
             }
-            let Some(next) = resp
+            let Some(mut next) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|l| l.to_str().ok())
@@ -269,6 +274,7 @@ impl Vfox {
             else {
                 return Ok(Some(resp));
             };
+            carry_login_to_same_origin(&current, &mut next);
             current = next;
         }
         Ok(None)
@@ -472,6 +478,23 @@ impl Vfox {
         }
         Ok(())
     }
+}
+
+/// Give `next`, a redirect from `current`, the login written in `current`
+/// when both are on one origin and `next` names none, as a relative
+/// `Location` already does. Without it, an absolute same-origin `Location`
+/// would drop a mirror URL's explicit password, and the header resolver
+/// would put a netrc login in its place. A redirect to another origin
+/// keeps no login, so the login never leaves the origin it was written for.
+fn carry_login_to_same_origin(current: &Url, next: &mut Url) {
+    if next.origin() != current.origin() || !next.username().is_empty() || next.password().is_some()
+    {
+        return;
+    }
+    // Both setters only fail for a URL that cannot have a login, which
+    // `next` cannot be when it shares an http(s) origin with `current`.
+    let _ = next.set_username(current.username());
+    let _ = next.set_password(current.password());
 }
 
 /// Fails if a symlink under `root` points outside of it. Each target is resolved component
