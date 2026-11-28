@@ -123,3 +123,23 @@ export MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=none
 assert_contains "cd ~/off && MISE_ENV_FILE=none mise trust none 2>&1" "trusted ~/off/none"
 assert_not_contains "cd ~/off && MISE_ENV_FILE=none mise hook-env -s bash 2>&1 || true" "OFF_TEST"
 assert_not_contains "cd ~/off && mise trust --show 2>&1" "off: trusted"
+
+# A project file that links to global config is the project's env file, not global config:
+# approving it approves that file, and does not trust global config's root, the home directory,
+# where an unrelated project config must still ask. This holds for a `.env` and for a
+# `config.toml`, which this project names as an env file.
+unset MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES
+echo '[env]' >~/.config/mise/config.toml
+cat <<'TOML' >~/mise.toml
+[env]
+HOME_TEST = "{{ exec(command='echo loaded') }}"
+TOML
+mkdir ~/glob
+ln -s ~/.config/mise/config.toml ~/glob/.env
+ln -s ~/.config/mise/config.toml ~/glob/config.toml
+for name in .env config.toml; do
+  output="$(cd ~/glob && mise trust $name 2>&1)"
+  assert_contains_text "$output" "trusted ~/.config/mise/config.toml"
+  assert_not_contains "cd ~ && mise trust --show 2>&1" "~: trusted"
+  assert_not_contains "cd ~ && mise hook-env -s bash 2>&1 || true" "HOME_TEST=loaded"
+done
