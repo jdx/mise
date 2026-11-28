@@ -1333,22 +1333,6 @@ pub async fn generate(
             // The package's entries under every alias: a new release of any
             // alias of a locked package takes the pin the package holds.
             let package = previous.package_entries(entry.backend.as_deref());
-            // Entries that pin the package to more than one repository are
-            // what refuses an install of a version they do not cover, so they
-            // are kept until the user reconciles them, even when this lock
-            // moves to a release already locked without a pin, as merge-mode
-            // pruning keeps them.
-            if package
-                .as_deref()
-                .is_some_and(crate::lockfile::package_pins_disagree)
-            {
-                warn!(
-                    "not updating {short} in mise.lock: its entries pin {} to more than one repository",
-                    entry.backend.as_deref().unwrap_or("the package")
-                );
-                unpinnable.push(short.clone());
-                break;
-            }
             let recorded = match package
                 .as_deref()
                 .or(previous.tools_for(short).map(Vec::as_slice))
@@ -1395,6 +1379,25 @@ pub async fn generate(
                 }
                 None => None,
             };
+            // Entries that pin the package to more than one repository are
+            // what refuses an install of a version they do not cover, so they
+            // are kept until the user reconciles them when this request has no
+            // pin of its own (a move to a release locked without one), as
+            // merge-mode pruning keeps them. A request whose release names its
+            // repository is locked as usual.
+            if verified.is_none()
+                && recorded.is_none()
+                && package
+                    .as_deref()
+                    .is_some_and(crate::lockfile::package_pins_disagree)
+            {
+                warn!(
+                    "not updating {short} in mise.lock: its entries pin {} to more than one repository",
+                    entry.backend.as_deref().unwrap_or("the package")
+                );
+                unpinnable.push(short.clone());
+                break;
+            }
             if let (Some(verified), Some(recorded)) = (&verified, &recorded)
                 && verified != recorded
             {

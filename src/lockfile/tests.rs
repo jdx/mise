@@ -7345,14 +7345,14 @@ fn a_new_release_of_an_alias_with_entries_takes_the_pin_of_another_alias() {
 
 #[test]
 fn merging_a_new_release_takes_the_pin_another_alias_holds() {
-    let other_aliases = vec![pinned_tool("1.0.0", "npm:merged", "github.com/merged/pkg")];
+    let other_alias = pinned_tool("1.0.0", "npm:merged", "github.com/merged/pkg");
     let existing = vec![basic_tool("0.9.0", "npm:merged")];
     let fresh = vec![basic_tool("2.0.0", "npm:merged")];
     let (merged, _) = merge_tool_entries(
         fresh,
         Some(&existing),
         &BTreeMap::new(),
-        &other_aliases,
+        &[&other_alias],
         |_, _| None,
     )
     .unwrap();
@@ -7366,7 +7366,7 @@ fn merging_a_new_release_takes_the_pin_another_alias_holds() {
         vec![basic_tool("2.0.0", "npm:merged")],
         None,
         &BTreeMap::new(),
-        &other_aliases,
+        &[&other_alias],
         |_, _| None,
     )
     .unwrap();

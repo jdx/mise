@@ -5134,11 +5134,22 @@ pub(crate) async fn update_lockfiles(
                 .tool_key(&short)
                 .cloned()
                 .unwrap_or_else(|| short.clone());
+            // Only the other keys' entries of a package this request locks,
+            // borrowed: a pin is all the merge reads from them.
+            let backends: HashSet<&str> = entries
+                .iter()
+                .filter_map(|entry| entry.backend.as_deref())
+                .collect();
             let other_aliases = existing_lockfile
                 .tools
                 .iter()
                 .filter(|(other, _)| **other != key)
-                .flat_map(|(_, tools)| tools.iter().cloned())
+                .flat_map(|(_, tools)| tools)
+                .filter(|tool| {
+                    tool.backend
+                        .as_deref()
+                        .is_some_and(|backend| backends.contains(backend))
+                })
                 .collect_vec();
             let merged = merge_tool_entries(
                 entries,
@@ -6657,7 +6668,7 @@ fn merge_tool_entries<F>(
     entries: Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
     package_pins: &BTreeMap<String, PackageProvenance>,
-    other_aliases: &[LockfileTool],
+    other_aliases: &[&LockfileTool],
     mut resolve: F,
 ) -> Result<MergeToolEntriesResult>
 where
@@ -6713,9 +6724,7 @@ where
     let package = existing_tools
         .into_iter()
         .flatten()
-        .chain(other_aliases)
-        .cloned()
-        .collect_vec();
+        .chain(other_aliases.iter().copied());
     for entry in by_key.values_mut() {
         if entry.provenance.is_none() {
             let recorded = entry
@@ -6723,7 +6732,7 @@ where
                 .as_deref()
                 .and_then(|backend| package_pins.get(backend));
             entry.provenance = pinned_package_provenance(
-                &package,
+                package.clone(),
                 recorded,
                 &entry.version,
                 entry.backend.as_deref(),
@@ -8373,15 +8382,16 @@ pub(crate) fn get_locked_npm_provenance(
 /// than one repository: no one of them is taken. When no entry is pinned,
 /// the version takes `recorded`, the pin the lockfile kept for the package
 /// after pruning removed its pinned entries.
-pub(crate) fn pinned_package_provenance(
-    entries: &[LockfileTool],
+pub(crate) fn pinned_package_provenance<'a>(
+    entries: impl IntoIterator<Item = &'a LockfileTool> + Clone,
     recorded: Option<&PackageProvenance>,
     version: &str,
     backend: Option<&str>,
 ) -> Result<Option<PackageProvenance>> {
     let package = || {
         entries
-            .iter()
+            .clone()
+            .into_iter()
             .filter(move |tool| tool.backend.as_deref() == backend)
     };
     let has_version = package().any(|tool| tool.version == version);
