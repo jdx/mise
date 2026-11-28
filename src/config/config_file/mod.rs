@@ -122,8 +122,14 @@ fn ensure_versions_are_not_templates(
 /// ones while keeping the cost of a hostile file to a fraction of a second. The setting is
 /// global-only, so a project cannot raise it for itself.
 fn max_tool_requests() -> usize {
+    const DEFAULT: usize = 1000;
     match Settings::get().tool_request_limit {
         0 => usize::MAX,
+        // Only `0` lifts the limit: a negative value is a mistake, not a request for no bound.
+        limit if limit < 0 => {
+            warn_once!("tool_request_limit is {limit}, using {DEFAULT}; set it to 0 for no limit");
+            DEFAULT
+        }
         limit => usize::try_from(limit).unwrap_or(usize::MAX),
     }
 }
@@ -2239,6 +2245,12 @@ mod tests {
         let mut tools = node();
         effective.add(path, &mut tools, Vec::len);
         assert!(tools.is_empty() && effective.is_full());
+
+        set_limit(-1);
+        let err = ensure_tool_request_count(path, 1001)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may request 1000"), "{err}");
 
         set_limit(0);
         ensure_tool_request_count(path, 1_000_000).unwrap();

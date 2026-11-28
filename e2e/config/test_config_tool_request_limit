@@ -40,3 +40,8 @@ printf '20\n22\n24\n' >.nvmrc
 export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node
 assert_contains "mise ls node" "20"
 assert_fail "MISE_TOOL_REQUEST_LIMIT=2 mise ls" "requests 3 tool versions, a config file may request 2"
+
+# Only 0 lifts the limit: a negative value keeps the default with a warning.
+unset MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS
+rm "$MISE_CONFIG_DIR/config.toml"
+assert_contains "MISE_TOOL_REQUEST_LIMIT=-1 mise ls 2>&1" "tool_request_limit is -1, using 1000; set it to 0 for no limit"
