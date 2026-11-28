@@ -354,6 +354,12 @@ ln -s ../outside/deep/dir linked
 assert_fail_contains "mise edit --force linked/../mise.toml 2>&1" "goes up from"
 assert "cat mise.toml" "[env]"
 assert "cat ../outside/deep/mise.toml" "[env]"
+# so do mise set --file and mise use --path, which make the path absolute before the write, in a
+# trusted project too
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise set --file linked/../mise.toml DD=1 2>&1" "goes up from"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --path linked/../mise.toml tiny@1.0.0 2>&1" "goes up from"
+assert "cat mise.toml" "[env]"
+assert "cat ../outside/deep/mise.toml" "[env]"
 # a .. out of a regular directory names the file it appears to
 mkdir sub
 assert "mise edit --force sub/../mise.toml"
