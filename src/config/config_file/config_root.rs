@@ -153,9 +153,10 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
+    let written = path;
     let path = path.absolutize().ok()?.to_path_buf();
     if is_project_script(&path) {
-        return linked_script_project(&path);
+        return script_link_project(written);
     }
     let project = outer_project(&path);
     path.ancestors()
@@ -187,14 +188,7 @@ fn linked_script_project(path: &Path) -> Option<PathBuf> {
             links.push(dir);
             continue;
         }
-        if dir == path {
-            continue;
-        }
-        let is_project = crate::config::config_files_in_dir(dir)
-            .iter()
-            .any(|file| !is_global_config(file))
-            || crate::config::holds_project_task_dir(dir);
-        if !is_project {
+        if dir == path || !holds_script_project(dir) {
             continue;
         }
         let Ok(root) = dir.canonicalize() else {
@@ -212,6 +206,16 @@ fn linked_script_project(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether `dir` is a project for [`linked_script_project`]: it holds a project config, or a
+/// default task directory such as `mise-tasks`. A directory whose only config is global, such
+/// as the home directory, is not one.
+fn holds_script_project(dir: &Path) -> bool {
+    crate::config::config_files_in_dir(dir)
+        .iter()
+        .any(|file| !is_global_config(file))
+        || crate::config::holds_project_task_dir(dir)
+}
+
 /// [`linked_project`] for `path`, a file the caller knows is a script, such as the one a task
 /// runs: its name does not make it config, so a dot-named script such as `.deploy` is judged
 /// like any other script.
@@ -219,19 +223,49 @@ pub fn linked_project_of_script(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
+    script_link_project(path)
+}
+
+/// [`linked_script_project`] for `path` as written. A `..` that steps back out of a link
+/// leaves where the link leads, as the filesystem resolves it, so the path made absolute,
+/// which drops the link with the `..`, does not name the file a read opens. Such a path is
+/// refused as reached through a link out of the project that holds the link, wherever the
+/// link leads.
+fn script_link_project(path: &Path) -> Option<PathBuf> {
+    if let Some(link) = super::link_left_through_parent_dir(path).ok().flatten() {
+        return link
+            .ancestors()
+            .skip(1)
+            .find(|dir| !is_link(dir) && holds_script_project(dir))
+            .map(Path::to_path_buf);
+    }
     linked_script_project(&path.absolutize().ok()?)
 }
 
 /// Whether the absolute `path` is a file such as a task's script, which [`linked_script_project`]
-/// judges, rather than config. Files the user placed are judged as config, as global config is:
-/// anything under the global or system config directory.
+/// judges, rather than config: a file not named like config, or any file below a default task
+/// directory such as `mise-tasks`, whose files are tasks whatever their names. Files the user
+/// placed are judged as config, as global config is: anything under the global or system config
+/// directory.
 fn is_project_script(path: &Path) -> bool {
-    path.file_name()
+    let named_as_script = path
+        .file_name()
         .is_some_and(|name| !names_project_config(&name.to_string_lossy()))
-        && !super::looks_like_config_file(path)
+        && !super::looks_like_config_file(path);
+    (named_as_script || is_in_default_task_dir(path))
         && ![&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
             .iter()
             .any(|dir| path.starts_with(dir))
+}
+
+/// Whether the absolute `path` is, as written, below a default task directory, such as
+/// `mise-tasks` or `.mise/tasks`, of a directory above it.
+fn is_in_default_task_dir(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| {
+        crate::config::default_task_includes()
+            .iter()
+            .any(|include| dir.ends_with(include))
+    })
 }
 
 /// Whether `path` is a link: a symlink, or on Windows a directory junction too. A junction needs
@@ -693,6 +727,34 @@ mod tests {
         assert_eq!(linked_project_of_script(&project.join(".deploy")), None);
         assert_eq!(
             linked_project_of_script(&project.join("scripts/linked/run.sh")),
+            Some(project.clone())
+        );
+
+        // a `..` after a link leaves where the link leads, not the directory holding it
+        assert_eq!(
+            linked_project(&project.join("scripts/linked/../dir/run.sh")),
+            Some(project.clone())
+        );
+        assert_eq!(
+            linked_project_of_script(&project.join("scripts/near/../plain.sh")),
+            Some(project.clone())
+        );
+        assert_eq!(
+            linked_project(&project.join("scripts/inside/../plain.sh")),
+            None
+        );
+
+        // a file below a task directory is a script whatever its name
+        std::fs::create_dir_all(project.join("mise-tasks")).unwrap();
+        symlink(
+            project.join("scripts/plain.sh"),
+            project.join("mise-tasks/.deploy"),
+        )
+        .unwrap();
+        symlink(outside.join("dir"), project.join("mise-tasks/linked")).unwrap();
+        assert_eq!(linked_project(&project.join("mise-tasks/.deploy")), None);
+        assert_eq!(
+            linked_project(&project.join("mise-tasks/linked/.hidden.sh")),
             Some(project.clone())
         );
     }

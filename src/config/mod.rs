@@ -6285,7 +6285,7 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
     })
 }
 
-fn default_task_includes() -> Vec<String> {
+pub(crate) fn default_task_includes() -> Vec<String> {
     vec![
         "mise-tasks".to_string(),
         ".mise-tasks".to_string(),

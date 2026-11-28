@@ -3148,6 +3148,17 @@ impl TaskExecutor {
             );
             return Ok(());
         }
+        if task.file_is_template() {
+            // Rendering `file` takes the task's full context, its vars and env directives, and
+            // runs an `exec` in the template, none of which may run here. Execution renders the
+            // path and refuses a linked script before it reads it. The raw path is not a file to
+            // read in its place.
+            debug!(
+                "deferring usage validation for task {} with a templated file until execution",
+                task.name
+            );
+            return Ok(());
+        }
         let spec = task.parse_usage_spec_for_preflight(config).await?;
 
         let mut env = crate::env::PRISTINE_ENV.clone();

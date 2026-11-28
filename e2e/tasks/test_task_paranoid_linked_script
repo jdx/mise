@@ -205,6 +205,49 @@ assert_fail_contains "mise run hidden x 2>&1" "reached through a symlink inside"
 assert_not_contains_text "$(press_tab 'mise run hidden ')" 'from-hidden'
 assert_contains "mise run deploy x" "ran x"
 
+# A `..` after a link steps out of where the link leads, as the filesystem resolves
+# it, not back to the directory that holds the link: `linked/../link.sh` is the
+# script beside the directory `linked` leads to, outside the project, even though
+# approved where it lives. A `..` that steps back over a plain directory changes
+# nothing.
+cat <<'TOML' >>mise.toml
+
+[tasks.dotdot]
+file = "linked/../link.sh"
+
+[tasks.updown]
+file = "scripts/../scripts/plain.sh"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run dotdot x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run dotdot ')" 'from-link'
+assert_fail_contains "mise trust linked/../link.sh 2>&1" "reached through a symlink inside"
+assert_contains "mise run updown x" "ran x"
+
+# A templated `file` is judged by the path it renders to: one that renders through a
+# link out of the project is refused before its spec is read.
+cat <<'TOML' >>mise.toml
+
+[tasks.tfile]
+file = "{{ config_root }}/linked/include.sh"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run tfile 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tfile 2>&1 || true" "invalid usage spec"
+
+# `mise trust` judges a file below a task directory such as `mise-tasks` as a script
+# whatever its name, as the run does: a dot-named link to a file in the project is
+# approved, and a dot-named script below a link out of the project is refused.
+mkdir -p ../taskdots/mise-tasks
+cd ../taskdots || exit 1
+touch mise.toml
+write_script scripts/plain.sh plain
+ln -s ../scripts/plain.sh mise-tasks/.deploy
+ln -s "$outside/dir" mise-tasks/linked
+assert_contains "mise trust mise-tasks/.deploy 2>&1" "mise trusted"
+assert_fail_contains "mise trust mise-tasks/linked/.hidden.sh 2>&1" "reached through a symlink inside"
+cd ../paranoid || exit 1
+
 # With a global config, the task directories in the home directory, such as
 # `~/mise-tasks`, hold global tasks, so they do not make the home directory a project:
 # a task linked out of one is not refused as a project's, and trusting it lets it run.

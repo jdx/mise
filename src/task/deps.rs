@@ -220,8 +220,12 @@ impl Deps {
             }
             // Re-render runtime templates with usage values (including defaults)
             // so {{usage.*}} resolves before graph construction and freshness checks. A task
-            // `task.skip` names does not run, so its script is not read for them.
-            if a.has_usage_runtime_templates() && !Settings::get().task.skip.contains(&a.name) {
+            // `task.skip` names does not run, so a run does not read its script for them; a
+            // command that inspects the graph, such as `mise tasks validate`, still shows the
+            // dependencies the task has, with its own trust-checked parser.
+            if a.has_usage_runtime_templates()
+                && (fetcher.is_inspecting() || !Settings::get().task.skip.contains(&a.name))
+            {
                 // A `git::` file left unfetched (experimental is off) can't be read, so its usage
                 // defaults come from the task's TOML alone.
                 let toml_only = TaskFetcher::toml_only(&a);

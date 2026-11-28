@@ -2824,10 +2824,20 @@ impl Task {
         in_task_template_scope(self.is_operators(), self.file_path_unscoped(config)).await
     }
 
+    /// Whether the task's `file` is a template, which [`Self::file_path`] renders. A script
+    /// found in a task directory is named by the path it was found at, whatever is in it.
+    pub(crate) fn file_is_template(&self) -> bool {
+        !self.file_from_discovery
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| contains_template_syntax(&file.to_string_lossy()))
+    }
+
     async fn file_path_unscoped(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
         if let Some(file) = &self.file {
             let file_str = file.to_string_lossy().to_string();
-            let rendered = if !self.file_from_discovery && contains_template_syntax(&file_str) {
+            let rendered = if self.file_is_template() {
                 let config_root = self.config_root.clone().unwrap_or_default();
                 let mut tera = get_tera(Some(&config_root));
                 let tera_ctx = self.tera_ctx(config).await?;
