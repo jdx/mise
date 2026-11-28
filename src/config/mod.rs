@@ -6191,12 +6191,12 @@ async fn apply_task_config_inputs(
         task.tera_ctx_for_usage_preflight(config)
     };
     let keep_failed = !trusted;
-    // In safe mode, entries that global or system config declares for a task only the operator
-    // wrote keep `env` and `vars`, as that task's own templates do (`Task::is_operators`).
-    let operators = task.is_operators();
+    // In safe mode, a task is trusted only when every file it is defined in is the user's own,
+    // as the loader recorded it (`Task::is_trusted`). The entries global or system config
+    // declares for such a task keep the `env` and `vars` of the context built for it above.
     let render = |(entries, root, global): &DeclaredTaskInputs| -> Result<DeclaredTaskInputs> {
         let rendered =
-            render_task_input_entries(entries, root, &tera_ctx, keep_failed, operators && *global)?;
+            render_task_input_entries(entries, root, &tera_ctx, keep_failed, trusted && *global)?;
         Ok((rendered, root.clone(), *global))
     };
     let global_inputs = task_inputs.global_inputs.as_ref().map(render).transpose()?;
@@ -8054,14 +8054,15 @@ pub fn is_task_path_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
 }
 
 /// [`is_task_path_excluded`] by the paths as written, without following links, so that whatever
-/// is below such a path is excluded as well.
+/// is below such a path is excluded as well. A `..` behind the exclude can lead out of it, as in
+/// `vendor/../shared`, and such a path is not below it.
 fn is_task_path_excluded_as_written(path: &Path, excludes: &[PathBuf]) -> bool {
     Settings::get()
         .task
         .disable_paths
         .iter()
         .chain(excludes)
-        .any(|exclude| path.starts_with(exclude))
+        .any(|exclude| file::path_stays_within(path, exclude))
 }
 
 /// Most entries one task directory walk may visit. Links are followed, and links

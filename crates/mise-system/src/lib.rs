@@ -212,6 +212,13 @@ impl BootstrapMerge for BootstrapTomlConfig {
         // of a plugin's name is the same section
         for (plugin, shared) in lower.settings {
             let id = plugin_identity(&plugin);
+            // a Git table key is one Git level, and a subsection such as "git@github.com:" may
+            // hold dots, so Git keys are not split at their dots
+            let merge_settings_table = if id == "git" {
+                merge_nested_tables
+            } else {
+                merge_settings_table
+            };
             let mut merged = toml::Table::new();
             merge_settings_table(&mut merged, shared);
             let own: Vec<String> = self
@@ -2969,6 +2976,29 @@ mod tests {
         // this file's value wins over the include's, whichever spelling each uses
         assert_eq!(merged["size"], toml::Value::Integer(4));
         assert_eq!(merged["blur"], toml::Value::Boolean(true));
+    }
+
+    #[test]
+    fn merge_below_keeps_dots_in_a_git_subsection() {
+        let table = |s: &str| -> toml::Table { s.parse().unwrap() };
+        let mut own = BootstrapTomlConfig::default();
+        own.settings
+            .insert("git".into(), table("user.email = \"own@example.com\""));
+        let mut lower = BootstrapTomlConfig::default();
+        lower.settings.insert(
+            "git".into(),
+            table(
+                "user.email = \"shared@example.com\"\n\
+                 [url.\"git@github.com:\"]\ninsteadOf = \"https://github.com/\"",
+            ),
+        );
+        own.merge_below(lower);
+        let git = &own.settings["git"];
+        assert_eq!(git["user"]["email"].as_str(), Some("own@example.com"));
+        assert_eq!(
+            git["url"]["git@github.com:"]["insteadOf"].as_str(),
+            Some("https://github.com/")
+        );
     }
 
     #[cfg(unix)]

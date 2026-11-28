@@ -1285,6 +1285,13 @@ pub fn is_trusted(path: &Path) -> bool {
     is_trusted_with(path, Settings::get().paranoid.config())
 }
 
+/// Whether `dir` has a trust record of its own, as `mise trust` there writes. Trust it gets from
+/// a trusted directory above it, `trusted_config_paths`, or CI is not counted: those trust every
+/// directory below them, so they do not say that `dir` is a project.
+pub(crate) fn has_own_trust_record(dir: &Path) -> bool {
+    TrustRecord::find(&record_identity(dir)).owned
+}
+
 /// Whether an env file has content-bound trust, which a trusted project config does not give.
 pub fn is_env_file_trusted(path: &Path) -> bool {
     match path.canonicalize() {
@@ -1935,15 +1942,17 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // a linked `.mise` out of the directories checked; the config mise reads there, here
     // `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are
     // asked and the outermost project wins: a link at the file alone makes that file's own root,
-    // `.mise`, its project, and `.mise` may itself be a link out of the project.
+    // `.mise`, its project, and `.mise` may itself be a link out of the project. A root that is
+    // a link, such as a `sub` holding `sub/mise.toml`, is checked from the project around it.
     let linked_project = [
         config_root::linked_project(path),
         config_root::linked_lockfile_project(&abs),
+        config_root::project_around_linked_root(&abs),
     ]
     .into_iter()
     .flatten()
     .min_by_key(|project| project.components().count());
-    let dir_leads_out = linked_project.is_some_and(|project| {
+    let dir_leads_out = linked_project.as_ref().is_some_and(|project| {
         let project = project.canonicalize().ok();
         !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
     });
@@ -2014,8 +2023,15 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // Only trust from before the command started covers a link out of the project. Trust the
     // command granted itself, however it was granted, came before anyone looked at where the
     // project's links lead: the prompt names the directory, not the files its links reach.
-    let project = config_trust_root(path);
-    if is_path_trusted(path) && !trusted_by_this_command(&project) {
+    // The trust asked for is the project's the path was checked against: when a link leaves it,
+    // the config's own root is where the link leads, which may be another project the user
+    // trusted, and an untrusted checkout must not write there on that project's trust.
+    let trusted = match &linked_project {
+        Some(project) => is_trusted(project),
+        None => is_path_trusted(path),
+    };
+    let project = linked_project.unwrap_or_else(|| config_trust_root(path));
+    if trusted && !trusted_by_this_command(&project) {
         return Ok(target);
     }
     Err(eyre!(

@@ -2505,7 +2505,8 @@ impl Lockfile {
     /// The platforms in `excluded` were left out on purpose (see
     /// [`ExcludedPlatforms`]), so their records do not come back, and neither does an
     /// entry that had nothing else. An entry still bound to a request the run did not
-    /// make comes back whole: that request may need what the exclusion names.
+    /// make, or bound to any request while a task file is skipped, comes back whole: that
+    /// request may need what the exclusion names.
     pub fn restore_missing_versions(
         &mut self,
         previous: &Lockfile,
@@ -2539,11 +2540,15 @@ impl Lockfile {
             // A request this run did not make, such as one only a skipped task makes, can share
             // the entry with a request whose `os` option excludes a platform. Its own selector
             // may still need that platform, so the exclusion leaves the entry whole. A request
-            // the run made either is bound again or excluded the entry on some platform.
-            let unseen = entry
-                .specifiers
-                .iter()
-                .any(|specifier| !excluded.made(&key, previous_entry, specifier));
+            // the run made either is bound again or excluded the entry on some platform. While
+            // a task file is skipped, a skipped task can make the same request as one the run
+            // made, with another `os`, and the entry does not record `os`, so a bound entry
+            // stays whole then too.
+            let unseen = (excluded.task_file_skipped && was_bound)
+                || entry
+                    .specifiers
+                    .iter()
+                    .any(|specifier| !excluded.made(&key, previous_entry, specifier));
             let is_excluded =
                 |platform: &String| !unseen && excluded.excludes(&key, previous_entry, platform);
             let recorded = entry.platforms.len() + entry.unsupported_platforms.len();
@@ -6300,6 +6305,7 @@ pub struct ExcludedPlatform {
 /// | names no backend (legacy), has options | with the same options |
 /// | legacy, with no options | with no options, unless a task file was skipped |
 /// | bound to a request the run did not make | never |
+/// | bound to any request, while a task file is skipped | never |
 ///
 /// A legacy entry with no options may have been written before options were recorded, so its
 /// options say nothing about which request it is for. While a task file is skipped, the
@@ -6427,7 +6433,17 @@ pub async fn resolve_tool_lock_info(
             Ok(info) => {
                 let conda_packages = if backend.get_type() == BackendType::Conda {
                     let conda_backend = CondaBackend::from_arg(ba.clone());
-                    match conda_backend.resolve_conda_packages(&tv, &target).await {
+                    // Its dependencies with no published checksum are downloaded to
+                    // hash them, so this runs in the tool's safe mode scope too.
+                    let packages = crate::env::with_install_env(
+                        tv.install_env(),
+                        crate::toolset::with_safe_mode_tool_scope(
+                            backend.ba(),
+                            conda_backend.resolve_conda_packages(&tv, &target),
+                        ),
+                    )
+                    .await;
+                    match packages {
                         Ok(packages) => packages,
                         Err(e) => {
                             return (

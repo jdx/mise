@@ -6846,18 +6846,24 @@ fn restoring_keeps_an_excluded_platform_for_a_request_the_run_did_not_bind() {
         }
         entry
     };
-    let mut excluded = ExcludedPlatforms::new();
-    excluded.set_task_file_skipped(true);
-    excluded.insert(ExcludedPlatform {
-        tool: "widget".to_string(),
-        version: "1.0.0".to_string(),
-        backend: "http:widget".to_string(),
-        options: BTreeMap::new(),
-        platform: "macos-arm64".to_string(),
-        specifier: "latest".to_string(),
-    });
-    // (the previous entry's requests, whether macos-arm64 comes back)
-    for (specifiers, restored) in [(&["1", "latest"][..], true), (&["latest"][..], false)] {
+    // (the previous entry's requests, whether a task file was skipped, whether macos-arm64
+    // comes back). A skipped task can request `latest` too, with another `os` (4728579039).
+    for (specifiers, skipped, restored) in [
+        (&["1", "latest"][..], false, true),
+        (&["1", "latest"][..], true, true),
+        (&["latest"][..], true, true),
+        (&["latest"][..], false, false),
+    ] {
+        let mut excluded = ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(skipped);
+        excluded.insert(ExcludedPlatform {
+            tool: "widget".to_string(),
+            version: "1.0.0".to_string(),
+            backend: "http:widget".to_string(),
+            options: BTreeMap::new(),
+            platform: "macos-arm64".to_string(),
+            specifier: "latest".to_string(),
+        });
         let mut previous = Lockfile::default();
         previous.tools.insert(
             "widget".to_string(),
@@ -6871,17 +6877,20 @@ fn restoring_keeps_an_excluded_platform_for_a_request_the_run_did_not_bind() {
         );
         current.restore_missing_versions(&previous, "widget", &excluded);
         let kept = &current.tools["widget"];
-        assert_eq!(kept.len(), 1, "{specifiers:?}");
+        assert_eq!(kept.len(), 1, "{specifiers:?} skipped={skipped}");
         let expected: BTreeSet<String> = specifiers.iter().map(|s| s.to_string()).collect();
-        assert_eq!(kept[0].specifiers, expected, "{specifiers:?}");
+        assert_eq!(
+            kept[0].specifiers, expected,
+            "{specifiers:?} skipped={skipped}"
+        );
         assert!(
             kept[0].platforms.contains_key("linux-x64"),
-            "{specifiers:?}"
+            "{specifiers:?} skipped={skipped}"
         );
         assert_eq!(
             kept[0].platforms.contains_key("macos-arm64"),
             restored,
-            "{specifiers:?}"
+            "{specifiers:?} skipped={skipped}"
         );
     }
 }

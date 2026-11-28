@@ -108,26 +108,78 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
-    /// settings that bootstrap settings plugins apply, keyed by plugin name; which keys a plugin accepts is up to the plugin
+    /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
+    // `plugin_settings` labels only the plugins' entries experimental.
     #[serde(default)]
-    #[schemars(
-        schema_with = "plugin_settings",
-        transform = crate::experimental::BOOTSTRAP_SETTINGS.labels()
-    )]
+    #[schemars(schema_with = "plugin_settings")]
     pub settings: IndexMap<String, toml::Table>,
 }
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
+    // Each TOML level is one Git level: a section, then a name or a subsection, then a name.
+    // Only a subsection may hold a dot, so a quoted "user.email" is not a section.
+    let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
+    let git_name = serde_json::json!({"pattern": "^[A-Za-z][A-Za-z0-9-]*$"});
+    let subsection = serde_json::json!({
+        "type": "object",
+        "description": "a Git subsection, such as url.\"git@github.com:\"",
+        "propertyNames": git_name,
+        "additionalProperties": git_value
+    });
+    let plugin = crate::experimental::BOOTSTRAP_SETTINGS
+        .label("settings for the bootstrap settings plugin of this name");
     schemars::json_schema!({
         "type": "object",
         "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
-        "properties": {"macos": macos},
+        "properties": {
+            "macos": macos,
+            "git": {
+                "type": "object",
+                "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+                "propertyNames": {"pattern": "^[A-Za-z0-9-]+$"},
+                "additionalProperties": {
+                    "type": "object",
+                    "description": "a Git section, such as user",
+                    "patternProperties": {
+                        "^[A-Za-z][A-Za-z0-9-]*$": {"anyOf": [git_value, subsection]}
+                    },
+                    "additionalProperties": subsection
+                }
+            }
+        },
         "additionalProperties": {
             "type": "object",
-            "description": "settings for the bootstrap settings plugin of this name"
+            "description": plugin
         }
+    })
+}
+
+/// `$defs/bootstrap_git_value`: the value of one Git key, under its section or subsection.
+pub(crate) fn git_value_schema() -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "boolean"},
+            {"type": "integer"},
+            // one array per type: mise rejects an array that mixes them
+            {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+            },
+            {
+                "type": "array",
+                "items": {"type": "boolean"},
+                "description": "every value of a key Git allows more than once"
+            },
+            {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "every value of a key Git allows more than once"
+            }
+        ]
     })
 }
 

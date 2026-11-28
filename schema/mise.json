@@ -116,6 +116,40 @@
       "enum": ["pre-packages", "post-packages"],
       "default": "post-packages"
     },
+    "bootstrap_git_value": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          },
+          "description": "every value of a key Git allows more than once"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "every value of a key Git allows more than once"
+        }
+      ]
+    },
     "bootstrap_hook": {
       "description": "command or commands to run for a bootstrap phase",
       "oneOf": [
@@ -10685,7 +10719,7 @@
         },
         "settings": {
           "type": "object",
-          "description": "[experimental] settings that bootstrap settings plugins apply, keyed by plugin name; which keys a plugin accepts is up to the plugin",
+          "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
           "propertyNames": {
             "pattern": "^[A-Za-z0-9_.-]+$"
           },
@@ -10787,11 +10821,51 @@
                 }
               },
               "additionalProperties": false
+            },
+            "git": {
+              "type": "object",
+              "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9-]+$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "description": "a Git section, such as user",
+                "patternProperties": {
+                  "^[A-Za-z][A-Za-z0-9-]*$": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/bootstrap_git_value"
+                      },
+                      {
+                        "type": "object",
+                        "description": "a Git subsection, such as url.\"git@github.com:\"",
+                        "propertyNames": {
+                          "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                        },
+                        "additionalProperties": {
+                          "$ref": "#/$defs/bootstrap_git_value"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "a Git subsection, such as url.\"git@github.com:\"",
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/$defs/bootstrap_git_value"
+                  }
+                }
+              }
             }
           },
           "additionalProperties": {
             "type": "object",
-            "description": "settings for the bootstrap settings plugin of this name"
+            "description": "[experimental] settings for the bootstrap settings plugin of this name"
           }
         }
       },
