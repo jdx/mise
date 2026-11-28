@@ -731,11 +731,16 @@ impl std::fmt::Display for CondaPackageConflict {
 impl std::error::Error for CondaPackageConflict {}
 
 /// The checksum `lockfile` has for conda package `basename` on `platform`,
-/// carried into `package`, the package recorded again with none, when both
-/// name the same URL (without a login). Replacing the record would otherwise
-/// drop the pin a locked install checks the package against. The archive at
-/// that URL is downloaded and checked against the pin first, so the pin kept
-/// is one the archive matches; an md5 or sha1 pin is replaced by its sha256.
+/// carried into `package`, the package recorded again with none or with a
+/// checksum of another algorithm, when both name the same URL (without a
+/// login). The row is found by its key, or by its URL when it was written
+/// under a key of an older mise ([`existing_conda_row`]). Replacing the record
+/// would otherwise drop the pin a locked install checks the package against:
+/// a checksum `mise lock` computed, or one the channel now gives in another
+/// algorithm, says nothing about the bytes the pin names. The archive at that
+/// URL is downloaded and checked against the pin (and the new checksum) first,
+/// so the pin kept is one the archive matches; an md5 or sha1 pin is replaced
+/// by its sha256.
 /// The archive is downloaded as a locked install of `tool` (short, version
 /// and request) downloads it, with the login of its channel for a package on
 /// the channel's server ([`CondaBackend::locked_download_url`]) and no other.
@@ -750,26 +755,41 @@ async fn keep_conda_pin_of_the_same_url(
     (short, version, request): (&str, &str, &crate::toolset::ToolRequest),
 ) -> Result<()> {
     use crate::backend::static_helpers::is_lock_url;
-    if package.checksum.is_some() {
-        return Ok(());
-    }
-    let Some(existing) = lockfile.get_conda_package(platform, basename) else {
+    let Some(existing) = existing_conda_row(lockfile, platform, basename, &package.url) else {
         return Ok(());
     };
     let Some(pin) = existing.checksum.as_deref() else {
         return Ok(());
     };
-    if !is_lock_url(Some(&existing.url), &package.url) {
+    // A malformed pin pins nothing: it is what `mise lock` repairs.
+    if !crate::hash::is_well_formed_checksum(pin) || !is_lock_url(Some(&existing.url), &package.url)
+    {
         return Ok(());
     }
+    if package
+        .checksum
+        .as_deref()
+        .is_some_and(|new| checksum_algorithm(new) == checksum_algorithm(pin))
+    {
+        // Same algorithm: an equal checksum keeps the pin, a different one is
+        // refused by `conda_pin_conflict`.
+        return Ok(());
+    }
+    let mut expected = vec![(pin, LOCKED_CHECKSUM)];
+    expected.extend(
+        package
+            .checksum
+            .as_deref()
+            .map(|c| (c, "the checksum its channel gives")),
+    );
     let download =
         crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &package.url);
-    let sha256 = artifact_checksum(&download, None, None, &[(pin, LOCKED_CHECKSUM)])
+    let sha256 = artifact_checksum(&download, None, None, &expected)
         .await
         .wrap_err_with(|| {
             format!(
                 "{short}@{version} needs conda package {basename} on {platform}, which \
-                 mise.lock pins and its channel gives no checksum for, and the archive \
+                 mise.lock pins by a checksum its channel no longer gives, and the archive \
                  could not be checked against that pin, so mise.lock was not updated"
             )
         })?;
@@ -1198,7 +1218,9 @@ pub async fn generate(
             let pins = async {
                 // `previous`, not `candidate`: another tool that shares the
                 // package may already have written it there without the login.
-                if let Some(old) = previous.get_conda_package(&platform.to_key(), &key) {
+                if let Some(old) =
+                    existing_conda_row(previous, &platform.to_key(), &key, &value.url)
+                {
                     keep_conda_pin_recorded_with_a_login(old, &mut value).await?;
                 }
                 keep_conda_pin_of_the_same_url(
@@ -1599,6 +1621,34 @@ fn slsa_signer_hint(old: &PlatformInfo, new: &PlatformInfo, backend: &str) -> &'
     }
 }
 
+/// The algorithm of `checksum` (`sha256` in `sha256:<hex>`), in lowercase.
+fn checksum_algorithm(checksum: &str) -> Option<String> {
+    checksum
+        .split_once(':')
+        .map(|(algorithm, _)| algorithm.to_ascii_lowercase())
+}
+
+/// The `[conda-packages]` row on `platform` that pins the package `key` names,
+/// at `url`: the row under `key`, or, when there is none, the row at the same
+/// URL (without a login) under another key. Rows written by an older mise are
+/// keyed by file name alone; resolving the tool again moves them to keys that
+/// name their channel, and their pins move with them.
+fn existing_conda_row<'a>(
+    lockfile: &'a Lockfile,
+    platform: &str,
+    key: &str,
+    url: &str,
+) -> Option<&'a crate::backend::conda::CondaPackageInfo> {
+    use crate::backend::static_helpers::is_lock_url;
+    lockfile.get_conda_package(platform, key).or_else(|| {
+        lockfile
+            .conda_packages
+            .get(platform)?
+            .values()
+            .find(|row| is_lock_url(Some(&row.url), url))
+    })
+}
+
 /// Why the conda dependency rows `conda`, from resolving one tool on `platform`, cannot
 /// go into the shared `conda-packages` section: a row there, from the previous lockfile
 /// or from another tool resolved in this run, pins a different checksum. Rows are keyed
@@ -1611,21 +1661,18 @@ fn conda_pin_conflict(
     conda: &BTreeMap<String, crate::backend::conda::CondaPackageInfo>,
 ) -> Option<String> {
     for (key, package) in conda {
-        let Some(existing) = candidate.get_conda_package(platform, key) else {
+        let Some(existing) = existing_conda_row(candidate, platform, key, &package.url) else {
             continue;
         };
         let (Some(old), Some(new)) = (&existing.checksum, &package.checksum) else {
             continue;
         };
-        let algorithm = |checksum: &str| {
-            checksum
-                .split_once(':')
-                .map(|(algorithm, _)| algorithm.to_ascii_lowercase())
-        };
         // A malformed checksum pins nothing: it is what `mise lock` repairs.
+        // Checksums of different algorithms are compared by downloading the
+        // archive ([`keep_conda_pin_of_the_same_url`]).
         if !crate::hash::is_well_formed_checksum(old)
             || old.eq_ignore_ascii_case(new)
-            || algorithm(old) != algorithm(new)
+            || checksum_algorithm(old) != checksum_algorithm(new)
         {
             continue;
         }
@@ -1654,8 +1701,7 @@ fn keep_stronger_conda_pins(
             .is_some_and(|(algorithm, _)| algorithm.eq_ignore_ascii_case("sha256"))
     };
     for (key, package) in conda.iter_mut() {
-        let Some(old) = candidate
-            .get_conda_package(platform, key)
+        let Some(old) = existing_conda_row(candidate, platform, key, &package.url)
             .and_then(|existing| existing.checksum.as_deref())
         else {
             continue;
@@ -2826,6 +2872,39 @@ mod tests {
         // A malformed pin is repaired, not defended.
         candidate.set_conda_package(platform, &dep, row("sha256:abc".into()));
         assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+    }
+
+    #[test]
+    fn conda_pins_under_an_older_key_are_found_by_their_url() {
+        let platform = "linux-x64";
+        let legacy = "zlib-1.3.1-h_2";
+        let dep = format!("{legacy}@0123456789abcdef0123456789abcdef");
+        let url = "https://conda.example/forge/linux-64/zlib-1.3.1-h_2.conda";
+        let row = |url: &str, checksum: String| crate::backend::conda::CondaPackageInfo {
+            url: url.into(),
+            checksum: Some(checksum),
+        };
+        let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
+        let mut candidate = Lockfile::default();
+        candidate.set_conda_package(platform, legacy, row(url, sha("a")));
+        // The row an older mise wrote under the file name alone still pins the
+        // archive at its URL once the key names the channel.
+        let incoming = BTreeMap::from([(dep.clone(), row(url, sha("b")))]);
+        let error = conda_pin_conflict(&candidate, platform, &incoming).unwrap();
+        assert!(error.contains(&sha("a")), "{error}");
+        let mut weaker =
+            BTreeMap::from([(dep.clone(), row(url, format!("md5:{}", "c".repeat(32))))]);
+        keep_stronger_conda_pins(&candidate, platform, &mut weaker);
+        assert_eq!(weaker[&dep].checksum.as_deref(), Some(sha("a").as_str()));
+        // A row at another URL pins nothing for it.
+        let elsewhere = "https://conda.example/other/linux-64/zlib-1.3.1-h_2.conda";
+        let incoming = BTreeMap::from([(dep.clone(), row(elsewhere, sha("b")))]);
+        assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+        // A login in the recorded URL does not hide the row.
+        let with_login = "https://user:secret@conda.example/forge/linux-64/zlib-1.3.1-h_2.conda";
+        let mut candidate = Lockfile::default();
+        candidate.set_conda_package(platform, legacy, row(with_login, sha("a")));
+        assert!(existing_conda_row(&candidate, platform, &dep, url).is_some());
     }
 
     #[tokio::test]
