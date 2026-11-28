@@ -3437,11 +3437,15 @@ impl TaskExecutor {
                     .collect()
             }
         };
-        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extra_vars)
+        let script = task_file.clone().map(crate::task::TaskScript::read);
+        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extra_vars, script)
             .await?;
         Ok(task_file)
     }
 
+    /// Parse `task`'s usage spec into `env`. `script` is the script [`Task::file_path`]
+    /// resolved and the caller checked, the one the task then runs, so the spec is not read
+    /// from whatever the `file` template renders a second time.
     async fn parse_usage_spec_and_init_env(
         &self,
         config: &Arc<Config>,
@@ -3449,6 +3453,7 @@ impl TaskExecutor {
         env: &mut BTreeMap<String, String>,
         get_args: impl Fn() -> Vec<String>,
         extra_vars: Option<IndexMap<String, String>>,
+        script: Option<crate::task::TaskScript>,
     ) -> Result<()> {
         let bypass_usage_parser = task.should_bypass_usage_parser();
         if !task.raw_args {
@@ -3457,7 +3462,7 @@ impl TaskExecutor {
             crate::task::clear_usage_env(env);
         }
         let parsed = task
-            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extra_vars)
+            .parse_usage_spec_with_file(config, self.cd.clone(), env, extra_vars, script)
             .await;
         if bypass_usage_parser {
             // The spec is not used, so a broken one must not stop the task. Parsing still

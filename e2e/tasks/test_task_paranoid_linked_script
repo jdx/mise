@@ -23,18 +23,41 @@ SH
 }
 write_script "$outside/link.sh" link
 write_script "$outside/dir/indir.sh" indir
+# A spec that reads a file: the warning that the file is missing shows the spec was read.
+cat <<SH >"$outside/dir/include.sh"
+#!/usr/bin/env bash
+#USAGE include file="$outside/never-read.usage.kdl"
+echo ran include
+SH
+chmod +x "$outside/dir/include.sh"
+# Another project, with a script of its own, that a project links to.
+mkdir -p "$outside/other"
+echo '[tasks.own]' >"$outside/other/mise.toml"
+echo 'file = "tasks/run.sh"' >>"$outside/other/mise.toml"
+write_script "$outside/other/tasks/run.sh" other
 
 make_project() {
   mkdir -p "$1/scripts"
   write_script "$1/scripts/plain.sh" plain
   ln -s "$outside/link.sh" "$1/scripts/link.sh"
   ln -s "$outside/dir" "$1/linked"
+  ln -s "$outside" "$1/vendor"
+  ln -s plain.sh "$1/scripts/alias.sh"
   cat <<'TOML' >"$1/mise.toml"
+[tasks.alias]
+file = "scripts/alias.sh"
+
 [tasks.link]
 file = "scripts/link.sh"
 
 [tasks.indir]
 file = "linked/indir.sh"
+
+[tasks.include]
+file = "linked/include.sh"
+
+[tasks.other]
+file = "vendor/other/tasks/run.sh"
 
 [tasks.plain]
 file = "scripts/plain.sh"
@@ -68,12 +91,29 @@ assert_not_contains_text "$(press_tab 'mise run link ')" 'from-link'
 assert_fail_contains "mise run indir x 2>&1" "reached through a symlink inside"
 assert_fail_contains "mise run link x 2>&1" "reached through a symlink inside"
 
+# The refusal comes before anything reads the script's spec, which here reads a file.
+assert_fail_contains "mise run include 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run include 2>&1 || true" "invalid usage spec"
+
+# A project the link leads into does not lend the script its trust: the script is
+# still this project's, even once approved where it lives.
+mise trust "$outside/other/tasks/run.sh"
+assert_fail_contains "mise trust vendor/other/tasks/run.sh 2>&1" "/vendor with a copy of the directory it leads to"
+assert_fail_contains "mise run other x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run other ')" 'from-other'
+
 # A script that is not reached through a link works as before: it runs, and its
 # completion needs its own trust.
 assert_contains "mise run plain x" "ran x"
 assert_not_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
 mise trust scripts/plain.sh
 assert_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
+
+# So does a script linked to another file in the project: the link leads nowhere
+# outside it.
+assert_contains "mise run alias x" "ran x"
+assert_contains "mise trust scripts/alias.sh 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run alias ')" 'from-plain'
 
 # The remedy the refusal names is what the checks accept.
 export MISE_TRUSTED_CONFIG_PATHS="$PWD"

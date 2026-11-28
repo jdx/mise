@@ -139,14 +139,15 @@ pub fn project_by_name(path: &Path) -> PathBuf {
 /// config are exempt, since the user placed them and any link in them.
 ///
 /// A file that is not config, such as the script a task names, has no config root of its own:
-/// [`linked_script_project`] finds the project it is in first.
+/// [`linked_script_project`] decides it alone, so a script linked to another file in its project
+/// is not linked out of it.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
-    if let Some(project) = linked_script_project(&path) {
-        return Some(project);
+    if is_project_script(&path) {
+        return linked_script_project(&path);
     }
     let project = outer_project(&path);
     path.ancestors()
@@ -159,21 +160,14 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
 /// directory and the file, the file itself included, leads out of the project. A script reached
 /// through such a link is the project's to change, as linked config is.
 ///
-/// The project is the nearest directory above `path` as written, links not followed, that holds a
-/// project config. A link that is itself a directory with config in it is not that directory: it
-/// is a component of the project above it. Files the user placed are exempt, as global config is:
-/// anything under the global or system config directory, and a project whose only config is
-/// global, such as the home directory.
+/// The projects are the directories above `path` as written, links not followed, that hold a
+/// project config, nearest first, and the first one a link below it leads out of is the answer. A
+/// project further up still counts when a nearer one has no such link: a project the link leads
+/// into does not take the script from the project that holds the link, so a task cannot borrow
+/// another project's trust by naming a script below a link to it. A link that is itself a
+/// directory with config in it is not a project: it is a component of the project above it. A
+/// project whose only config is global, such as the home directory, is exempt, as global config is.
 fn linked_script_project(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?.to_string_lossy();
-    if super::looks_like_config_file(path)
-        || names_project_config(&name)
-        || [&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
-            .iter()
-            .any(|dir| path.starts_with(dir))
-    {
-        return None;
-    }
     // Most paths have no link at all, so the directories are searched for config only when one
     // does.
     if !path.ancestors().any(is_link) {
@@ -194,15 +188,31 @@ fn linked_script_project(path: &Path) -> Option<PathBuf> {
         if !has_project_config {
             continue;
         }
-        let root = dir.canonicalize().ok()?;
+        let Ok(root) = dir.canonicalize() else {
+            continue;
+        };
         let leads_out = |link: &&Path| {
             !link
                 .canonicalize()
                 .is_ok_and(|target| target.starts_with(&root))
         };
-        return links.iter().any(leads_out).then(|| dir.to_path_buf());
+        if links.iter().any(leads_out) {
+            return Some(dir.to_path_buf());
+        }
     }
     None
+}
+
+/// Whether the absolute `path` is a file such as a task's script, which [`linked_script_project`]
+/// judges, rather than config. Files the user placed are judged as config, as global config is:
+/// anything under the global or system config directory.
+fn is_project_script(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| !names_project_config(&name.to_string_lossy()))
+        && !super::looks_like_config_file(path)
+        && ![&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
+            .iter()
+            .any(|dir| path.starts_with(dir))
 }
 
 /// Whether `path` is a link: a symlink, or on Windows a directory junction too. A junction needs
@@ -554,9 +564,8 @@ mod tests {
         );
     }
 
-    /// A script has no config root of its own: it belongs to the nearest directory above it, as
-    /// written, with project config in it, and a link on the way that leads out of that directory
-    /// makes it the project's.
+    /// A script has no config root of its own: it belongs to a directory above it, as written,
+    /// with project config in it when a link on the way leads out of that directory.
     #[test]
     fn a_script_linked_out_of_a_project_belongs_to_the_project() {
         use std::os::unix::fs::symlink;
@@ -576,6 +585,11 @@ mod tests {
         symlink(outside.join("dir"), project.join("scripts/linked")).unwrap();
         symlink(outside.join("dir/run.sh"), project.join("scripts/file.sh")).unwrap();
         symlink(project.join("scripts/inside"), project.join("scripts/near")).unwrap();
+        symlink(
+            project.join("scripts/plain.sh"),
+            project.join("scripts/alias.sh"),
+        )
+        .unwrap();
 
         assert_eq!(linked_project(&project.join("scripts/plain.sh")), None);
         assert_eq!(
@@ -588,11 +602,26 @@ mod tests {
         );
         // a link that stays inside the project leaves the script where it was
         assert_eq!(linked_project(&project.join("scripts/near/run.sh")), None);
+        assert_eq!(linked_project(&project.join("scripts/alias.sh")), None);
         // config is still judged by its own root
         assert_eq!(
             linked_project(&project.join("scripts/linked/mise.toml")),
             None
         );
+
+        // a project the link leads into does not take the script from the project with the link
+        std::fs::create_dir_all(outside.join("other/tasks")).unwrap();
+        std::fs::write(outside.join("other/.test.mise.toml"), "").unwrap();
+        std::fs::write(outside.join("other/tasks/run.sh"), "").unwrap();
+        symlink(&outside, project.join("vendor")).unwrap();
+        assert_eq!(
+            linked_project(&project.join("vendor/other/tasks/run.sh")),
+            Some(project.clone())
+        );
+        assert_eq!(linked_project(&outside.join("other/tasks/run.sh")), None);
+        // a link to the project from above it is not inside any project
+        symlink(&project, root.join("alias")).unwrap();
+        assert_eq!(linked_project(&root.join("alias/scripts/plain.sh")), None);
     }
 
     #[test]

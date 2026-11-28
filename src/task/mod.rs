@@ -2515,6 +2515,8 @@ impl Task {
         config: &Arc<Config>,
     ) -> Result<usage::Spec> {
         let mut spec = if let Some(file) = self.file_path_raw() {
+            // a script the run would refuse is not read, nor is what its spec includes
+            self.ensure_linked_script_can_run(&file)?;
             let env = self.usage_include_env(config, &file);
             let inherited = TaskScriptParser::new(self.config_root.clone())
                 .render_inherited_usage(config, self, true, None)
