@@ -154,7 +154,8 @@ fn git_home() -> PathBuf {
 }
 
 /// The global file Git reads but `git config --global` does not write: the XDG one, when
-/// `~/.gitconfig` exists too. `$GIT_CONFIG_GLOBAL` makes Git read only the file it names.
+/// `~/.gitconfig` exists too and is not the same file, such as a symlink to it.
+/// `$GIT_CONFIG_GLOBAL` makes Git read only the file it names.
 fn other_global_file(
     git_config_global: bool,
     home: &Path,
@@ -168,7 +169,12 @@ fn other_global_file(
         .unwrap_or_else(|| home.join(".config"))
         .join("git")
         .join("config");
-    (home.join(".gitconfig").is_file() && xdg.is_file()).then_some(xdg)
+    let gitconfig = home.join(".gitconfig");
+    // removing a key from a file that is ~/.gitconfig would remove the value just written
+    let distinct = gitconfig.is_file()
+        && xdg.is_file()
+        && !same_file::is_same_file(&gitconfig, &xdg).unwrap_or(true);
+    distinct.then_some(xdg)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,6 +514,21 @@ mod tests {
             other_global_file(false, home, Some(home.join("elsewhere"))),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gitconfig_linked_to_the_xdg_file_is_one_file() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let xdg = home.join(".config/git/config");
+        std::fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        std::fs::write(&xdg, "").unwrap();
+        std::os::unix::fs::symlink(&xdg, home.join(".gitconfig")).unwrap();
+        assert_eq!(other_global_file(false, home, None), None);
+        std::fs::remove_file(home.join(".gitconfig")).unwrap();
+        std::fs::hard_link(&xdg, home.join(".gitconfig")).unwrap();
+        assert_eq!(other_global_file(false, home, None), None);
     }
 
     #[test]

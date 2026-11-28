@@ -15,7 +15,8 @@ alone, so Git, other tools, and your own edits can keep using the same file.
 When both `~/.gitconfig` and the XDG file exist, Git reads both but writes
 `~/.gitconfig`. mise reads a key from both files, as Git does. When it writes a
 key to `~/.gitconfig`, it then removes the key from the XDG file, so Git sees
-only your value.
+only your value. A `~/.gitconfig` that links to the XDG file is one file, so
+mise only writes it.
 
 A relative `$GIT_CONFIG_GLOBAL` names a file in the directory you run mise in.
 

@@ -137,6 +137,17 @@ mise bootstrap settings apply git
 assert_fail "git config --file ~/.config/git/config safe.directory"
 assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
 
+# a ~/.gitconfig linked to the XDG file is one file, so mise does not remove what it wrote
+rm ~/.gitconfig
+ln -s ~/.config/git/config ~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"user.email" = "linked@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --file ~/.config/git/config user.email" "linked@example.com"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
 # a settings plugin's section is still experimental
 cat >>mise.toml <<'TOML'
 [bootstrap.settings.desk]
