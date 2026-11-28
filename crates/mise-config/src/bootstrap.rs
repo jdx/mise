@@ -147,10 +147,21 @@ pub(crate) fn git_value_schema() -> schemars::Schema {
             {"type": "string"},
             {"type": "boolean"},
             {"type": "integer"},
+            // one array per type: mise rejects an array that mixes them
             {
                 "type": "array",
-                "items": {"anyOf": [{"type": "string"}, {"type": "boolean"}, {"type": "integer"}]},
+                "items": {"type": "string"},
                 "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+            },
+            {
+                "type": "array",
+                "items": {"type": "boolean"},
+                "description": "every value of a key Git allows more than once"
+            },
+            {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "every value of a key Git allows more than once"
             },
             {
                 "type": "object",

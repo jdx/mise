@@ -1541,6 +1541,13 @@ email = "me@example.com"
 "init.defaultBranch" = "main"   # a string, a boolean or an integer
 "safe.directory" = ["/srv/app"] # every value of a key Git allows more than once
 `,
+  "bootstrap.settings.git.<key>.<key>": toml`
+[bootstrap.settings.git.user]
+email = "me@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
   "bootstrap.settings.macos": toml`
 [bootstrap.settings.macos.dock]
 autohide = true
@@ -1782,6 +1789,10 @@ const taskSections = { tasks: "build", task_templates: "ci" } as const;
 // `[tasks.build.tools]` where `tools.python` shows `[tools]`.
 export function exampleFor(path: string): string | undefined {
   if (path in examples) return examples[path];
+  // a Git table nests to any depth, and every level is a section or a subsection
+  if (/^bootstrap\.settings\.git(\.<key>){3,}$/.test(path)) {
+    return examples["bootstrap.settings.git.<key>.<key>"];
+  }
   // a task template takes the keys of a task
   const template = path.match(/^task_templates\.<name>\.(.+)$/);
   if (template && `tasks.<name>.${template[1]}` in examples) {

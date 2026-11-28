@@ -130,19 +130,23 @@
         {
           "type": "array",
           "items": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "integer"
-              }
-            ]
+            "type": "string"
           },
           "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          },
+          "description": "every value of a key Git allows more than once"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "every value of a key Git allows more than once"
         },
         {
           "type": "object",
