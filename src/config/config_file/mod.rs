@@ -1801,8 +1801,9 @@ fn has_trust_hash(path: &Path) -> bool {
 /// `before` is [`trusted_before_write`], taken before the write changed the file. Trust the
 /// record adds is this command's, so a later write in the same root does not count it as trust
 /// from before the command and follow a link out of the project. A record that only renews trust
-/// from before, as paranoid mode's content-bound one does, is not.
-pub fn trust_after_write(path: &Path, before: TrustBeforeWrite) -> Result<()> {
+/// from before, as paranoid mode's content-bound one does, is not. `written` is what the write
+/// put in the file.
+pub fn trust_after_write(path: &Path, before: TrustBeforeWrite, written: &str) -> Result<()> {
     if Settings::safe_mode() || config::is_global_config_write(path) {
         return Ok(());
     }
@@ -1810,9 +1811,9 @@ pub fn trust_after_write(path: &Path, before: TrustBeforeWrite) -> Result<()> {
     // the guard required before the command. The file it reached belongs to wherever the link
     // leads, and the trust recorded here would go to that place, so no record is added. One the
     // file had already, bound to the content the write replaced, is renewed for the new content.
-    if write_leaves_its_project(path) {
+    if before.leaves_project {
         if let Some(destination) = before.renew {
-            trust(&destination)?;
+            renew_trust_record(&destination, written)?;
         }
         return Ok(());
     }
@@ -1827,8 +1828,11 @@ pub fn trust_after_write(path: &Path, before: TrustBeforeWrite) -> Result<()> {
 /// What [`trusted_before_write`] found before a write, for [`trust_after_write`] to act on.
 pub struct TrustBeforeWrite {
     trusted: bool,
-    /// The file a write through a link out of its project reaches, when that file has a paranoid
-    /// record of its own approving the content the write is about to replace.
+    /// Whether the destination the write goes to is outside the project the write was checked
+    /// against: see [`write_leaves_its_project`].
+    leaves_project: bool,
+    /// That destination, resolved, when it has a paranoid record of its own approving the content
+    /// the write is about to replace.
     renew: Option<PathBuf>,
 }
 
@@ -1839,21 +1843,36 @@ impl TrustBeforeWrite {
     }
 }
 
-/// The file a write to `path` reaches through a link out of its project, when paranoid mode's
-/// record of that file approves its current content. The record is the user's approval of the
-/// file there, and the write would leave it approving content the file no longer has. A record
-/// for an env file approves nothing as config, and an ignored file stays ignored, so neither is
-/// renewed.
-fn renewable_destination(path: &Path) -> Option<PathBuf> {
-    if !Settings::get().paranoid.config() || !write_leaves_its_project(path) {
+/// `destination`, the file a write reaches through a link out of its project, resolved, when
+/// paranoid mode's record of that file approves its current content. The record is the user's
+/// approval of the file there, and the write would leave it approving content the file no longer
+/// has. A record for an env file approves nothing as config, and an ignored file stays ignored,
+/// so neither is renewed.
+fn renewable_destination(destination: &Path) -> Option<PathBuf> {
+    if !Settings::get().paranoid.config() {
         return None;
     }
-    let destination = file::atomic_write_target(path).ok()?.canonicalize().ok()?;
+    let destination = destination.canonicalize().ok()?;
     let record = TrustRecord::find(&destination);
     let approved = !record.is_env_file_approval()
         && record.matches_content(&destination).unwrap_or(false)
         && !is_ignored(&destination);
     approved.then_some(destination)
+}
+
+/// Renews the content-bound record of `destination`, the resolved file a write reached, for
+/// `written`, the content mise wrote there. Nothing is resolved again: the record is the one
+/// [`renewable_destination`] found for that path before the write, so a link changed since
+/// cannot move the renewal to another file, and the hash is of what mise wrote, not of what is
+/// on disk now, which may have replaced it. A record removed meanwhile is not written again.
+fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
+    let record = TrustRecord::find(destination);
+    if !record.has_hash() {
+        return Ok(());
+    }
+    IS_TRUSTED.lock().unwrap().remove(destination);
+    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(written))?;
+    Ok(())
 }
 
 /// Whether the trust [`trust_after_write`] records for `path` is already there, asked before the
@@ -1866,12 +1885,18 @@ fn renewable_destination(path: &Path) -> Option<PathBuf> {
 /// does not cover, counts as newly trusted.
 ///
 /// It also notes the record of a file outside the project that [`trust_after_write`] renews
-/// rather than adds: see [`renewable_destination`].
-pub fn trusted_before_write(path: &Path) -> TrustBeforeWrite {
+/// rather than adds: see [`renewable_destination`]. `destination` is the file
+/// [`checked_write_destination`] approved for the write, which is asked about rather than where
+/// `path` leads now.
+pub fn trusted_before_write(path: &Path, destination: &Path) -> TrustBeforeWrite {
     let config_root = config_trust_root(path);
+    let leaves_project = write_leaves_its_project(path, destination);
     TrustBeforeWrite {
         trusted: is_path_trusted(path) && (config_root == path || is_trusted(&config_root)),
-        renew: renewable_destination(path),
+        leaves_project,
+        renew: leaves_project
+            .then(|| renewable_destination(destination))
+            .flatten(),
     }
 }
 
@@ -1935,11 +1960,6 @@ fn in_state_dir(destination: &Path) -> bool {
     destination.starts_with(file::desymlink_path(&dirs::STATE))
 }
 
-/// [`symlink_check_before_write`], returning the file the check approved: `path` in its
-/// directory resolved, or the file its link leads to. Writing there rather than to `path` goes to
-/// the destination this check saw even if a link changes afterwards. That narrows the window to
-/// the write itself but does not close it: mise opens the file by its path, not through a
-/// directory it holds open.
 /// The project that [`checked_write_destination`] checks a write to `path` against, when a link
 /// lies between that project and the file. `abs` is `path` made absolute.
 ///
@@ -1961,21 +1981,18 @@ fn write_guard_project(path: &Path, abs: &Path) -> Option<PathBuf> {
     .min_by_key(|project| project.components().count())
 }
 
-/// Whether a write to `path` reaches a file outside the project [`checked_write_destination`]
-/// checked it against, through a link the project holds. Such a write was approved by that
-/// project's trust, and the file it reached belongs to wherever the link leads. A path that
-/// cannot be resolved counts as leaving.
-fn write_leaves_its_project(path: &Path) -> bool {
+/// Whether `destination`, the file [`checked_write_destination`] approved for a write to `path`,
+/// is outside the project it checked the write against, through a link the project holds. Such a
+/// write was approved by that project's trust, and the file it reached belongs to wherever the
+/// link leads. A project that cannot be resolved counts as left.
+fn write_leaves_its_project(path: &Path, destination: &Path) -> bool {
     let Ok(abs) = path.absolutize() else {
         return true;
     };
     let Some(project) = write_guard_project(path, &abs) else {
         return false;
     };
-    match (project.canonicalize(), file::atomic_write_target(path)) {
-        (Ok(project), Ok(target)) => !target.starts_with(project),
-        _ => true,
-    }
+    !matches!(project.canonicalize(), Ok(project) if destination.starts_with(&project))
 }
 
 /// Whether the trust a write to `path` through a link out of its project needs was there before
@@ -1989,6 +2006,11 @@ fn trusted_before_this_command(path: &Path, linked_project: Option<&Path>) -> bo
     }
 }
 
+/// [`symlink_check_before_write`], returning the file the check approved: `path` in its
+/// directory resolved, or the file its link leads to. Writing there rather than to `path` goes to
+/// the destination this check saw even if a link changes afterwards. That narrows the window to
+/// the write itself but does not close it: mise opens the file by its path, not through a
+/// directory it holds open.
 pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     refuse_parent_dir_out_of_link("write", path)?;
     // The directory is resolved from the absolute path: a bare file name such as `mise.toml`
@@ -3234,10 +3256,10 @@ mod tests {
         assert!(!is_trusted(&path));
         let root = config_trust_root(&path);
         assert_eq!(root, path);
-        let trusted_before = trusted_before_write(&path);
+        let trusted_before = trusted_before_write(&path, &path);
         assert!(!trusted_before.trusted());
         std::fs::write(&path, "[env]\n").unwrap();
-        trust_after_write(&path, trusted_before).unwrap();
+        trust_after_write(&path, trusted_before, "[env]\n").unwrap();
         assert!(is_trusted(&root));
         assert!(trusted_by_this_command(&root));
         untrust(&root).unwrap();
@@ -3247,11 +3269,11 @@ mod tests {
         let renewed = dir.path().canonicalize().unwrap().join("renewed.toml");
         std::fs::write(&renewed, "").unwrap();
         trust(&renewed).unwrap();
-        let trusted_before = trusted_before_write(&renewed);
+        let trusted_before = trusted_before_write(&renewed, &renewed);
         assert!(trusted_before.trusted());
         std::fs::write(&renewed, "[env]\n").unwrap();
         assert!(!is_trusted(&renewed));
-        trust_after_write(&renewed, trusted_before).unwrap();
+        trust_after_write(&renewed, trusted_before, "[env]\n").unwrap();
         assert!(is_trusted(&renewed));
         assert!(!trusted_by_this_command(&renewed));
         untrust(&renewed).unwrap();
@@ -3273,6 +3295,55 @@ mod tests {
         granted_by_this_command(&root);
         assert!(!trusted_before_this_command(&path, None));
         assert!(!trusted_before_this_command(&path, Some(&root)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renewed_record_approves_what_mise_wrote_where_the_check_approved() {
+        use confique::Layer;
+        use std::os::unix::fs::symlink;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(mise_settings::Paranoid::all());
+        Settings::reset(Some(settings));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other, third) = (base.join("proj"), base.join("other"), base.join("third"));
+        for d in [&proj, &other, &third] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let destination = other.join("mise.toml");
+        let elsewhere = third.join("mise.toml");
+        std::fs::write(&destination, "[env]\n").unwrap();
+        std::fs::write(&elsewhere, "[env]\n").unwrap();
+        trust(&destination).unwrap();
+        trust(&elsewhere).unwrap();
+        // The project's config is a link to a trusted file of another project.
+        let path = proj.join("mise.toml");
+        symlink(&destination, &path).unwrap();
+
+        let before = trusted_before_write(&path, &destination);
+        assert!(before.leaves_project);
+        assert_eq!(before.renew.as_deref(), Some(destination.as_path()));
+        let written = "[env]\nWRITTEN = \"1\"\n";
+        std::fs::write(&destination, written).unwrap();
+        // Between the write and the renewal the link moves to another trusted file, which
+        // changes, and the file the write reached is replaced.
+        std::fs::remove_file(&path).unwrap();
+        symlink(&elsewhere, &path).unwrap();
+        std::fs::write(&elsewhere, "[env]\nPLANTED = \"1\"\n").unwrap();
+        std::fs::write(&destination, "[env]\nREPLACED = \"1\"\n").unwrap();
+        trust_after_write(&path, before, written).unwrap();
+
+        // Only the record of the file the check approved is renewed, and only for what mise
+        // wrote there.
+        assert!(!is_trusted(&elsewhere));
+        assert!(!is_trusted(&destination));
+        std::fs::write(&destination, written).unwrap();
+        assert!(is_trusted(&destination));
+        untrust(&destination).unwrap();
+        untrust(&elsewhere).unwrap();
+        Settings::reset(None);
     }
 
     #[cfg(unix)]
