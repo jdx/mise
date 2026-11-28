@@ -6,7 +6,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{Settings, config_file, config_files_in_dir, is_global_config};
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
-use crate::ui::style::{self, display_path_escaped};
+use crate::ui::style::display_path_escaped;
 use crate::{config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
@@ -538,12 +538,35 @@ pub(super) fn untrust_config_file(
             warn!(
                 "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
                 display_path_escaped(&root),
-                style::escape_controls(&shell_words::quote(&root.to_string_lossy()))
+                shell_arg(&root.to_string_lossy())
             );
         }
     }
 
     Ok(())
+}
+
+/// `text` as one argument for a command printed to the terminal. An argument with a control
+/// character is written in `$'...'` quoting, which bash and zsh decode back to the same value,
+/// so the printed command stays both terminal-safe and pasteable.
+fn shell_arg(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return shell_words::quote(text).into_owned();
+    }
+    let mut quoted = String::from("$'");
+    for c in text.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            c if c.is_control() && u32::from(c) < 0x80 => {
+                quoted.push_str(&format!("\\x{:02x}", u32::from(c)))
+            }
+            c if c.is_control() => quoted.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The config file a user-supplied path refers to, or `None` when none was given.
@@ -1019,6 +1042,14 @@ impl Trust {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_arg_keeps_control_characters_decodable() {
+        assert_eq!(shell_arg("/tmp/plain dir"), "'/tmp/plain dir'");
+        assert_eq!(shell_arg("/tmp/a\nb"), "$'/tmp/a\\x0ab'");
+        assert_eq!(shell_arg("/tmp/it's\\\u{1b}"), "$'/tmp/it\\'s\\\\\\x1b'");
+        assert_eq!(shell_arg("/tmp/\u{9b}"), "$'/tmp/\\u009b'");
+    }
 
     #[test]
     fn a_path_that_does_not_exist_is_refused_and_named() {
