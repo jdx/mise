@@ -1116,7 +1116,7 @@ impl BackendArg {
         // the entry's layers are effective options, which repeat the alias's.
         if let Some(beneath) = beneath
             && opts.effective().opts != beneath
-            && config::is_safe_mode_project_tool(self)
+            && config::safe_mode_withholds_credentials(self)
         {
             opts.withhold_credentials_from(&beneath);
         }

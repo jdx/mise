@@ -5232,7 +5232,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     let global_tools = declared_tools(true);
     let mut project_tools = declared_tools(false);
     // What global config declares or aliases, which is all that safe mode takes
-    // for the operator's own; see `is_safe_mode_project_tool`.
+    // for the operator's own; see `safe_mode_withholds_credentials`.
     let mut global_names = global_tools.clone();
 
     // Iterate in reverse order (global -> local) so the closest config wins.
@@ -5329,13 +5329,20 @@ mod safe_mode_project_tools_tests {
         assert!(!is_safe_mode_project_tool(&BackendArg::from(
             "http:global-only-tool"
         )));
+        assert!(!safe_mode_withholds_credentials(&BackendArg::from(
+            "http:global-only-tool"
+        )));
         assert!(is_safe_mode_project_tool(&BackendArg::from(
             "http:redeclared-tool"
         )));
-        // nothing recorded it, so nothing says it is the operator's
-        assert!(is_safe_mode_project_tool(&BackendArg::from(
-            "http:unrecorded-tool"
+        assert!(safe_mode_withholds_credentials(&BackendArg::from(
+            "http:redeclared-tool"
         )));
+        // Nothing recorded it, so nothing says it is the operator's, but no project
+        // asked for it either: one named on the command line is the user's request.
+        let unrecorded = BackendArg::from("http:unrecorded-tool");
+        assert!(!is_safe_mode_project_tool(&unrecorded));
+        assert!(safe_mode_withholds_credentials(&unrecorded));
     }
 }
 
@@ -5347,23 +5354,35 @@ static SAFE_MODE_PROJECT_TOOLS: std::sync::Mutex<BTreeSet<String>> =
 
 /// The tools that global or system config declares or aliases, recorded in safe
 /// mode by [`load_aliases`] and [`record_safe_mode_tool`]; see
-/// [`is_safe_mode_project_tool`].
+/// [`safe_mode_withholds_credentials`].
 static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-/// Whether, in safe mode, the options of `ba` (and the hosts they name) may come
-/// from config nobody reviewed. That is every tool that global or system config
-/// does not declare or alias, whether or not a project was seen requesting it,
-/// and every tool a project requests too, since the project's entry takes
-/// precedence. So does one a project declares by the backend that a global
-/// `[tool_alias]` resolves `ba` to, whether or not that alias carries options:
-/// the project's entry supplies options to the alias either way.
+/// Whether, in safe mode, project config requests `ba`: declares or aliases it, or
+/// requests it in a monorepo subproject, a tracked config, a task's `tools` or a tool
+/// stub outside global config, whose options safe mode keeps as inert as a project's.
+/// So does a project that declares the backend a global `[tool_alias]` resolves `ba`
+/// to, whether or not that alias carries options: the project's entry supplies
+/// options to the alias either way. Safe mode refuses to run what such a tool's
+/// options would run. A tool named only on the command line or by
+/// `MISE_<TOOL>_VERSION` is the user's own request, and so is not one; for
+/// credentials, see [`safe_mode_withholds_credentials`].
 pub(crate) fn is_safe_mode_project_tool(ba: &BackendArg) -> bool {
-    let names = |tools: &std::sync::Mutex<BTreeSet<String>>| {
-        let tools = tools.lock().unwrap();
-        tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
-    };
-    names(&SAFE_MODE_PROJECT_TOOLS) || !names(&SAFE_MODE_GLOBAL_TOOLS)
+    safe_mode_tools_name(&SAFE_MODE_PROJECT_TOOLS, ba)
+}
+
+/// Whether, in safe mode, `ba` gets none of the user's credentials (netrc logins,
+/// forge tokens, `env` in its templates) for the hosts its options name. Only a tool
+/// that global or system config declares or aliases, and no project requests, keeps
+/// them: every other tool's options may come from config nobody reviewed, including
+/// one that nothing recorded yet.
+pub(crate) fn safe_mode_withholds_credentials(ba: &BackendArg) -> bool {
+    is_safe_mode_project_tool(ba) || !safe_mode_tools_name(&SAFE_MODE_GLOBAL_TOOLS, ba)
+}
+
+fn safe_mode_tools_name(tools: &std::sync::Mutex<BTreeSet<String>>, ba: &BackendArg) -> bool {
+    let tools = tools.lock().unwrap();
+    tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
 }
 
 fn load_shell_aliases(config_files: &ConfigMap) -> Result<EnvWithSources> {
@@ -8486,7 +8505,7 @@ fn holds_only_project_files(root: &Path) -> bool {
 /// Such a file is the user's, not the project's, and reading it as a task file would put
 /// its text into a parse error or a task listing. The comparison is on resolved paths,
 /// since `..` and a link both keep the project as a lexical prefix.
-fn skip_task_file_outside(path: &Path, bounds: Option<&[PathBuf]>) -> bool {
+pub fn skip_task_file_outside(path: &Path, bounds: Option<&[PathBuf]>) -> bool {
     let Some(bounds) = bounds else {
         return false;
     };
@@ -8591,8 +8610,8 @@ pub fn task_includes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec
 }
 
 /// [`task_includes_for_dir`], with the [`safe_mode_task_include_bounds`] that the files
-/// found below them must stay inside.
-fn task_includes_and_bounds_for_dir(
+/// found below them must stay inside (see [`skip_task_file_outside`]).
+pub fn task_includes_and_bounds_for_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<(Vec<PathBuf>, Option<Vec<PathBuf>>)> {

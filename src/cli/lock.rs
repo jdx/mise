@@ -527,6 +527,46 @@ struct LockTaskResult {
     status: LockTaskStatus,
 }
 
+/// A locked version a run replaces, by tool. Pruning a stale version removes every entry
+/// of it; when safe mode skipped a task file, only the entries the visible requests held
+/// are replaced, so their backend and download options pick them out from the variants
+/// the skipped tasks keep.
+type ReplacedVersions = BTreeMap<String, Vec<Replaced>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Replaced {
+    version: String,
+    /// The backend and options of the replaced entry, or `None` for every entry of
+    /// `version`.
+    entry: Option<(Option<String>, BTreeMap<String, String>)>,
+}
+
+impl Replaced {
+    fn is(&self, tool: &lockfile::LockfileTool) -> bool {
+        self.version == tool.version
+            && self.entry.as_ref().is_none_or(|(backend, options)| {
+                *backend == tool.backend && *options == tool.options
+            })
+    }
+}
+
+/// Every entry of each stale version, which pruning removes.
+fn pruned(stale_versions: &BTreeMap<String, Vec<String>>) -> ReplacedVersions {
+    stale_versions
+        .iter()
+        .map(|(short, versions)| {
+            let replaced = versions
+                .iter()
+                .map(|version| Replaced {
+                    version: version.clone(),
+                    entry: None,
+                })
+                .collect();
+            (short.clone(), replaced)
+        })
+        .collect()
+}
+
 struct StagedUpgradeWrite {
     path: PathBuf,
     original_content: Option<Vec<u8>>,
@@ -2464,10 +2504,12 @@ impl Lock {
 
     /// The locked versions this run replaces, which the platform regression checks guard.
     /// Usually those are `stale_versions`, the ones pruning removes. When safe mode skipped
-    /// a task file nothing is pruned, so they are the versions of `tools` that `previous`
-    /// locked and either `result` no longer has, or a request this run makes was bound to
-    /// and now resolves past: an exact pin in the skipped file can keep the old version
-    /// locked, but the request this run moved no longer gets it.
+    /// a task file nothing is pruned, so they are the entries of `tools` that `previous`
+    /// locked and either `result` no longer has the version of, or a request this run makes
+    /// was bound to and now resolves past: an exact pin in the skipped file can keep the old
+    /// version locked, but the request this run moved no longer gets it. Those entries are
+    /// told apart by backend and download options, so another variant of the version that
+    /// a skipped task keeps does not count as one the visible request lost.
     fn replaced_versions(
         &self,
         previous: &Lockfile,
@@ -2476,9 +2518,9 @@ impl Lock {
         platforms: &[Platform],
         stale_versions: &BTreeMap<String, Vec<String>>,
         task_file_skipped: bool,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> ReplacedVersions {
         if !task_file_skipped {
-            return stale_versions.clone();
+            return pruned(stale_versions);
         }
         self.current_tool_versions(tools)
             .into_iter()
@@ -2506,14 +2548,17 @@ impl Lock {
                                 .is_none_or(|options| *options == tool.options)
                     })
                 };
-                let dropped: BTreeSet<String> = previous
+                let dropped: BTreeSet<Replaced> = previous
                     .tools_for(&short)?
                     .iter()
                     .filter(|tool| {
                         !kept.contains(tool.version.as_str())
                             || (!current.contains(&tool.version) && replaces(tool))
                     })
-                    .map(|tool| tool.version.clone())
+                    .map(|tool| Replaced {
+                        version: tool.version.clone(),
+                        entry: Some((tool.backend.clone(), tool.options.clone())),
+                    })
                     .collect();
                 (!dropped.is_empty()).then(|| (short, dropped.into_iter().collect()))
             })
@@ -2545,7 +2590,7 @@ impl Lock {
     fn platform_regression_errors(
         &self,
         lockfile: &Lockfile,
-        stale_versions: &BTreeMap<String, Vec<String>>,
+        stale_versions: &ReplacedVersions,
         results: &[LockTaskResult],
     ) -> Vec<String> {
         // Cross-platform locking is best-effort because many tools intentionally
@@ -2582,7 +2627,7 @@ impl Lock {
                 let lost_versions = locked_tools
                     .iter()
                     .filter(|tool| {
-                        stale_versions.contains(&tool.version)
+                        stale_versions.iter().any(|replaced| replaced.is(tool))
                             && tool.platforms.contains_key(&result.platform)
                     })
                     .map(|tool| tool.version.as_str())
@@ -2613,7 +2658,7 @@ impl Lock {
         generated: &Lockfile,
         tools: &[LockTool],
         platforms: &[Platform],
-        stale_versions: &BTreeMap<String, Vec<String>>,
+        stale_versions: &ReplacedVersions,
     ) -> Vec<String> {
         let current_versions = self.current_tool_versions(tools);
         let mut errors = Vec::new();
@@ -2647,7 +2692,8 @@ impl Lock {
                 let lost_versions = previous_entries
                     .iter()
                     .filter(|tool| {
-                        stale.contains(&tool.version) && tool.platforms.contains_key(&key)
+                        stale.iter().any(|replaced| replaced.is(tool))
+                            && tool.platforms.contains_key(&key)
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<Vec<_>>();
@@ -4372,7 +4418,10 @@ mod tests {
     fn test_platform_regression_rejects_unresolved_version_bump() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
@@ -4385,6 +4434,15 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("failed to resolve dummy@2.0.0 for linux-x64"));
         assert!(errors[0].contains("locked version(s) 1.0.0"));
+    }
+
+    fn replaced_versions_of<'a>(replaced: &'a ReplacedVersions, short: &str) -> Vec<&'a str> {
+        replaced
+            .get(short)
+            .into_iter()
+            .flatten()
+            .map(|replaced| replaced.version.as_str())
+            .collect()
     }
 
     fn lockfile_with_dummy_version(version: &str, platforms: &[&str]) -> Lockfile {
@@ -4415,7 +4473,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         let errors = cmd.generated_platform_regression_errors(
             &previous,
@@ -4504,8 +4565,8 @@ mod tests {
             true,
         );
         assert_eq!(
-            replaced.get("dummy"),
-            Some(&vec!["1.0.0".to_string()]),
+            replaced_versions_of(&replaced, "dummy"),
+            ["1.0.0"],
             "{replaced:?}"
         );
         let errors = cmd.generated_platform_regression_errors(
@@ -4659,10 +4720,122 @@ mod tests {
             true,
         );
         assert_eq!(
-            replaced.get("dummy"),
-            Some(&vec!["1.0.0".to_string()]),
+            replaced_versions_of(&replaced, "dummy"),
+            ["1.0.0"],
             "{replaced:?}"
         );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_allows_an_upgrade_another_variant_had_windows_for()
+     {
+        // A visible task and a skipped one both request `latest`, with other download
+        // options, and both were bound to 1.0.0. The visible variant moves to 2.0.0 and
+        // never had a windows build; only the skipped variant's 1.0.0, which stays locked,
+        // has one. The visible request lost nothing, so the upgrade goes ahead.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, skipped) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let linux = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("linux-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &linux)
+                .unwrap()
+        };
+        let (visible_options, skipped_options) = (options(&visible), options(&skipped));
+        assert_ne!(visible_options, skipped_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "1.0.0", &visible_options, &["linux-x64"]);
+        entry(
+            &mut previous,
+            "1.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &visible_options, &["linux-x64"]);
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated.tools_for("dummy").unwrap().iter().any(|tool| {
+                tool.version == "1.0.0"
+                    && tool.options == skipped_options
+                    && tool.platforms.contains_key("windows-x64")
+            }),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        // The visible variant's 1.0.0 is replaced, and only that one.
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(backend.to_string()), visible_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&generated, &replaced, &results);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
@@ -4675,7 +4848,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         assert!(
             cmd.generated_platform_regression_errors(
@@ -4699,7 +4875,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         assert!(
             cmd.generated_platform_regression_errors(
@@ -4734,7 +4913,10 @@ mod tests {
         assert_eq!(status, LockTaskStatus::Unresolved);
         assert!(error.is_none());
 
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
@@ -4753,7 +4935,10 @@ mod tests {
     fn test_platform_regression_allows_new_unsupported_platform() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
@@ -4781,7 +4966,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
@@ -4798,7 +4986,10 @@ mod tests {
     fn test_platform_regression_rejects_provenance_failure() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
@@ -4817,7 +5008,10 @@ mod tests {
     fn test_platform_regression_allows_ambiguous_multi_version_bump() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![
             LockTaskResult {
                 short: "dummy".to_string(),
