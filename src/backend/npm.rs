@@ -221,8 +221,8 @@ fn git_ls_remote_args(remote: &str) -> Vec<&str> {
 }
 
 /// Resolve a git remote's default-branch HEAD to a concrete commit.
-async fn git_head(remote: &str) -> eyre::Result<String> {
-    super::url_logins::ensure_safe_mode_git_remote(remote)?;
+async fn git_head(ba: &BackendArg, remote: &str) -> eyre::Result<String> {
+    super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
     let display_remote = display_git_remote(remote);
     timeout::run_with_timeout_async(
         async || {
@@ -1469,7 +1469,7 @@ impl Backend for NPMBackend {
                     ..Default::default()
                 }]);
             }
-            return Ok(match git_head(&git_remote(&name)).await {
+            return Ok(match git_head(self.ba(), &git_remote(&name)).await {
                 Ok(version) => vec![VersionInfo {
                     version,
                     ..Default::default()
@@ -1573,7 +1573,7 @@ impl Backend for NPMBackend {
         if is_tarball_spec(&name) {
             return tarball_digest(&name).await.map(Some);
         }
-        git_head(&git_remote(&name)).await.map(Some)
+        git_head(self.ba(), &git_remote(&name)).await.map(Some)
     }
 
     fn requires_concrete_channel_version(&self, version: &str) -> bool {
@@ -1589,7 +1589,7 @@ impl Backend for NPMBackend {
             if !git_tracks_head(&name) {
                 return Ok(Some("latest".to_string()));
             }
-            return git_head(&git_remote(&name)).await.map(Some);
+            return git_head(self.ba(), &git_remote(&name)).await.map(Some);
         }
         if Settings::get().npm.shell_out {
             self.ensure_npm_for_version_check(config).await;
@@ -4562,7 +4562,10 @@ mod tests {
         let remote = git_remote(
             "git+ssh://git@127.0.0.1:mise-git-head-does-not-exist?access_token=query-token",
         );
-        let error = git_head(&remote).await.unwrap_err().to_string();
+        let error = git_head(&BackendArg::from("npm:fixture"), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
 
         for secret in ["git@", "access_token=query-token", "query-token"] {
             assert!(
@@ -4780,7 +4783,10 @@ packages:
     #[tokio::test]
     async fn git_head_failure_redacts_command_credentials() {
         let remote = "https://user%40example.test:password%2Fvalue@127.0.0.1:1/mise-git-head-does-not-exist?access_token=query-token";
-        let error = git_head(remote).await.unwrap_err().to_string();
+        let error = git_head(&BackendArg::from("npm:fixture"), remote)
+            .await
+            .unwrap_err()
+            .to_string();
 
         for secret in [
             "user%40example.test",

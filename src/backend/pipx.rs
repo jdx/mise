@@ -660,7 +660,7 @@ impl Backend for PIPXBackend {
                             github::list_releases(repo).await?,
                         ))
                     },
-                    Self::versions_from_git_tags,
+                    async |remote| Self::versions_from_git_tags(self.ba(), remote).await,
                 )
                 .await?
             }
@@ -694,12 +694,14 @@ impl Backend for PIPXBackend {
                 return if PipxRequest::github_repo(&source.repo).is_some() {
                     Ok(None)
                 } else {
-                    Self::git_head(&source.remote()).await.map(|version| {
-                        Some(VersionInfo {
-                            version,
-                            ..Default::default()
+                    Self::git_head(self.ba(), &source.remote())
+                        .await
+                        .map(|version| {
+                            Some(VersionInfo {
+                                version,
+                                ..Default::default()
+                            })
                         })
-                    })
                 };
             }
         };
@@ -757,7 +759,7 @@ impl Backend for PIPXBackend {
             return Ok(None);
         }
         match self.tool_name().parse()? {
-            PipxRequest::Git(source) => Self::git_head(&source.remote()).await.map(Some),
+            PipxRequest::Git(source) => Self::git_head(self.ba(), &source.remote()).await.map(Some),
             PipxRequest::Pypi(_) => Ok(None),
         }
     }
@@ -1271,8 +1273,8 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
 
 impl PIPXBackend {
     /// Resolves a Git remote's default-branch HEAD to a concrete commit SHA.
-    async fn git_head(remote: &str) -> Result<String> {
-        super::url_logins::ensure_safe_mode_git_remote(remote)?;
+    async fn git_head(ba: &BackendArg, remote: &str) -> Result<String> {
+        super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
         timeout::run_with_timeout_async(
             async || {
                 let output = crate::git::ls_remote(&[], remote, &["HEAD"]).await?;
@@ -1323,8 +1325,8 @@ impl PIPXBackend {
     /// Lists tags from a Git remote in Git's version order. `ls-remote` alone
     /// lists them in text order, so `2026.11.9` would come after `2026.11.13`
     /// and be taken as `latest`.
-    async fn versions_from_git_tags(remote: &str) -> Result<Vec<VersionInfo>> {
-        super::url_logins::ensure_safe_mode_git_remote(remote)?;
+    async fn versions_from_git_tags(ba: &BackendArg, remote: &str) -> Result<Vec<VersionInfo>> {
+        super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
         timeout::run_with_timeout_async(
             async || {
                 let output = crate::git::ls_remote(

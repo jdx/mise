@@ -58,18 +58,25 @@ pub fn ensure_safe_url_tool_key(ba: &BackendArg) -> Result<()> {
     Ok(())
 }
 
-/// In safe mode, refuses to run git against `remote` when project config named
-/// it for a tool that global or system config does not declare. git sends the
-/// user's credential-helper and netrc logins with the request, and mise cannot
-/// withhold them from git as it does from its own HTTP client.
-pub(crate) fn ensure_safe_mode_git_remote(remote: &str) -> Result<()> {
+/// In safe mode, refuses to run git for the tool `ba` against `remote` when
+/// project config named it for a tool that global or system config does not
+/// declare. git sends the user's credential-helper and netrc logins with the
+/// request, and mise cannot withhold them from git as it does from its own HTTP
+/// client. The rule is per tool, as [`crate::toolset::with_safe_mode_tool_scope`]
+/// applies it: work outside that scope (`mise outdated`, say) is judged by `ba`,
+/// so a global tool may fetch from a host project config also names.
+pub(crate) fn ensure_safe_mode_git_remote(ba: &BackendArg, remote: &str) -> Result<()> {
     if !Settings::safe_mode() || !url_takes_user_logins(remote) {
         return Ok(());
     }
     let Ok(url) = url::Url::parse(remote) else {
         return Ok(());
     };
-    if mise_util::untrusted_hosts::netrc_denied(&url) {
+    let denied = match mise_util::untrusted_hosts::current_tool_scope() {
+        Some(_) => mise_util::untrusted_hosts::netrc_denied(&url),
+        None => crate::config::is_safe_mode_project_tool(ba),
+    };
+    if denied {
         Settings::ensure_not_safe(&format!(
             "fetching a git source from {}, which project config names,",
             url.host_str().unwrap_or_default()
