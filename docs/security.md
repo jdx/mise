@@ -160,8 +160,11 @@ When a command needs a config that is not trusted:
 - Without a terminal, such as in a script or an editor extension, mise cannot
   ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
-- Shell completion never asks. It fails as a command without a terminal does,
-  so it completes no task names until you trust the config.
+- Shell completion never asks. When a config it reads needs trust, completion
+  fails as a command without a terminal does, so it completes no task names
+  until you trust the config. A config that loads without trust, such as one
+  that holds only `[tasks]`, still has its task names completed, but the
+  commands in those tasks' usage specs do not run.
 - The shell's command-not-found handler never asks and says nothing about it.
   It leaves the untrusted config out, so only trusted config, such as global
   config, decides what it
