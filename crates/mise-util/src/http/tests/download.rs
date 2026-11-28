@@ -94,6 +94,31 @@ async fn test_download_retry_resumes_with_last_modified_validator() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_download_resumes_with_last_modified_beside_an_unquoted_etag() {
+    let _guard = set_test_http_retries(1);
+    let (port, count, requests) = spawn_recording_server(vec![
+        truncated_last_modified_unquoted_etag_download_response(),
+        resumed_last_modified_unquoted_etag_download_response(),
+    ])
+    .await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("artifact");
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+
+    client
+        .download_file(&url, &destination, None)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&destination).unwrap(), b"helloworld");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let resumed = requests.lock().unwrap()[1].to_ascii_lowercase();
+    assert!(resumed.contains("range: bytes=5-"));
+    assert!(resumed.contains("if-range: wed, 21 oct 2015 07:28:00 gmt"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_download_resumes_across_calls_without_storing_secrets() {
     let _guard = set_test_http_retries(0);
     let (port, count, requests) = spawn_recording_server(vec![
@@ -438,6 +463,50 @@ async fn test_download_restarts_when_validator_changes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_download_restarts_when_partial_content_has_an_unquoted_etag() {
+    restarts_when_partial_content_is(unquoted_validator_download_response()).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_restarts_when_partial_content_has_an_empty_etag() {
+    restarts_when_partial_content_is(empty_validator_download_response()).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_restarts_when_partial_content_has_a_future_last_modified() {
+    restarts_when_partial_content_is(future_last_modified_download_response()).await;
+}
+
+async fn restarts_when_partial_content_is(resumed: &'static str) {
+    let _guard = set_test_http_retries(0);
+    let (port, count, requests) = spawn_recording_server(vec![
+        truncated_download_response(),
+        resumed,
+        full_download_response(),
+    ])
+    .await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("artifact");
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+
+    let _err = client
+        .download_file(&url, &destination, None)
+        .await
+        .unwrap_err();
+    client
+        .download_file(&url, &destination, None)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&destination).unwrap(), b"helloworld");
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    let requests = requests.lock().unwrap();
+    assert!(requests[1].to_ascii_lowercase().contains("range: bytes=5-"));
+    assert!(!requests[2].to_ascii_lowercase().contains("range:"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_download_discards_partial_when_request_headers_change() {
     let _guard = set_test_http_retries(0);
     let (port, count, requests) = spawn_recording_server(vec![
@@ -522,7 +591,7 @@ async fn test_download_total_timeout_bounds_trickling_response() {
             None,
             DownloadLimits {
                 time: Duration::from_millis(500),
-                ..DownloadLimits::new(None, &HeaderMap::new())
+                ..DownloadLimits::new(DownloadOptions::default(), &HeaderMap::new())
             },
         ),
     )
@@ -565,4 +634,47 @@ async fn test_download_retries_under_prefer_offline() {
 
     assert_eq!(std::fs::read(&destination).unwrap(), b"helloworld");
     assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+/// A download made for one tool scope is not handed to the work of another: a
+/// global tool's request may carry netrc credentials that a project tool's does not.
+#[tokio::test(flavor = "current_thread")]
+async fn test_invocation_downloads_are_kept_apart_by_tool_scope() {
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+    let url = Url::parse("https://files.example.com/tool.tar.gz").unwrap();
+    let key =
+        || invocation_download_key(&client, &url, &HeaderMap::new(), DownloadOptions::default());
+    let outside = key();
+    let trusted = crate::untrusted_hosts::with_tool_scope(true, async { key() }).await;
+    let untrusted = crate::untrusted_hosts::with_tool_scope(false, async { key() }).await;
+    assert_ne!(trusted, untrusted);
+    assert_ne!(outside, untrusted);
+    assert_ne!(outside, trusted);
+    assert_eq!(
+        untrusted,
+        crate::untrusted_hosts::with_tool_scope(false, async { key() }).await
+    );
+}
+
+/// The cached text of a URL is kept apart by tool scope both ways: a project tool
+/// is not handed a body a global tool fetched with netrc credentials, and a global
+/// tool is not handed one a project tool fetched without them.
+#[tokio::test(flavor = "current_thread")]
+async fn test_cached_text_is_kept_apart_by_tool_scope() {
+    let url = Url::parse("https://files.example.com/SHASUMS256.txt").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-extra", HeaderValue::from_static("1"));
+    for headers in [HeaderMap::new(), headers] {
+        let key = || text_cache_key(&url, &headers);
+        let outside = key();
+        let trusted = crate::untrusted_hosts::with_tool_scope(true, async { key() }).await;
+        let untrusted = crate::untrusted_hosts::with_tool_scope(false, async { key() }).await;
+        assert_ne!(trusted, untrusted);
+        assert_ne!(outside, untrusted);
+        assert_ne!(outside, trusted);
+        assert_eq!(
+            trusted,
+            crate::untrusted_hosts::with_tool_scope(true, async { key() }).await
+        );
+    }
 }

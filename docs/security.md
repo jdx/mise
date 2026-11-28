@@ -373,6 +373,24 @@ worktree by hand, run `git worktree repair`. A path in the main checkout that is
 a symlink, or sits below one, shares nothing either; trust the worktree's config
 directly instead.
 
+To trust a config in every checkout of a repository, run `mise trust --worktrees`
+in any of them. This is how worktrees of a bare repository, which have no main
+checkout, share trust. It covers the same path in the main checkout and in every
+linked worktree, including worktrees created later, and nothing else: a config at
+another path in a worktree still needs its own trust.
+
+```sh
+git -C ~/src/app.git worktree add ~/work/feature-x
+cd ~/work/feature-x
+mise trust --worktrees
+```
+
+The grant is kept in mise's trust store, keyed by the repository's git directory,
+not in the repository, so a copy of the repository does not carry it.
+`mise trust --untrust --worktrees` removes it, and `mise trust --ignore` in one
+worktree still stops the config loading there. Paranoid mode refuses
+`--worktrees`.
+
 ## Safe mode
 
 Set `MISE_SAFE=1` when automation has to read config it does not control, such
@@ -449,17 +467,36 @@ These are skipped without an error, so resolution commands keep working:
 - Project `[shell_alias]`.
 - The commands in a project task's usage spec that shell completion would run.
 - Project `[wrappers]` and the `rust` tool's `mr_boxington` option.
+- The options of a vfox tool that project config declares, in the plugin's
+  environment hooks, and the current directory: those hooks run their commands
+  in your home directory, so the `pipenv` and `poetry` plugins activate no
+  virtualenv. Outside safe mode the same holds in a directory you have not
+  trusted. See [the hook environment](/plugin-lua-modules.html#hook-environment).
 - Your credentials, for hosts project config chooses: a project `api_url` gets
-  no GitHub, GitLab or Forgejo token (unless global config names the same host),
-  and a tool that project config declares gets no `~/.netrc` credentials for
-  the hosts its `url`, `checksum_url`, `version_list_url`, `version_date_url`
-  or `api_url` names. That includes a monorepo subproject's tools and a task's
-  `tools`. Only tools that global or system config declares or aliases, and no
-  project requests, keep theirs and keep `env` in their templates, as do the
-  `tools` of a global task, including one from a task file that global config
-  includes from anywhere; a tool named only on the command line, in a tool stub
-  or by `MISE_<TOOL>_VERSION` does not. A project that points at a private forge or file server therefore cannot list
-  or download versions there.
+  no GitHub, GitLab or Forgejo token, unless global config names the same
+  scheme, host and port, or it is that forge's own public API over https
+  (`github.com` and `api.github.com` for GitHub, `gitlab.com` for GitLab, `codeberg.org` for
+  Forgejo). A tool that project config declares gets no `~/.netrc` credentials:
+  not for the hosts its `url`, `checksum_url`, `version_list_url`,
+  `version_date_url` or `api_url` names, and not for the hosts their answers
+  send it on to, such as the asset link of a release. That includes a monorepo
+  subproject's tools and a task's `tools`. Only tools that global or system
+  config declares or aliases, and no project requests, keep theirs and keep
+  `env` in their templates, as do the `tools` of a global task, including one
+  from a task file that global config includes from anywhere; a tool named only
+  on the command line, in a tool stub or by `MISE_<TOOL>_VERSION` does not. A
+  project that points at a private forge or file server therefore cannot list
+  or download versions there. A request that one
+  of your [URL replacements](/url-replacements.html) sends to another host is
+  the exception: you chose that host, so a project tool keeps the `~/.netrc`
+  login for your mirror, unless the project names the mirror's host itself.
+  The GitHub token that mise otherwise adds to any request for a GitHub API or
+  `raw.githubusercontent.com` URL is withheld from the hosts a project tool's
+  URL options name too, so a project URL cannot read a private repository's
+  files with it.
+  The `headers` of an `http:` tool in a global `[tool_alias]` go with the
+  options written beside them: a project entry for that tool which sets an
+  option of its own, such as `version_list_url`, gets none of them.
 - A project `[tool_alias]` for a tool that global config declares, so a
   repository cannot point your tool at another backend, options or versions.
 - Project [lazy tools](/dev-tools/shims.html#lazy-tools): mise writes no shims
@@ -609,6 +646,13 @@ Versions without a release date are not filtered. When mise installs one it
 warns that the cutoff could not be checked, so you know that version was not held
 back. Switch to a backend that reports dates, or exclude the tool to silence the
 warning.
+
+A version that comes from a git tag rather than a release, such as an `aqua:`
+package with the `github_tag` version source, is dated by the committer date of
+the tagged commit. Whoever pushes the tag sets that date, so a new tag on a
+backdated commit passes the cutoff at once. To avoid picking up a new tag
+automatically, review a version first, then pin it exactly or record it in
+[`mise.lock`](/dev-tools/mise-lock.html).
 
 Backends other than `npm:` and `pypi:` can hold back the tool's own version, but
 not the dependencies its installer or compiler fetches. See the
