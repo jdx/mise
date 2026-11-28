@@ -2462,9 +2462,10 @@ impl Lock {
 
     /// The locked versions this run replaces, which the platform regression checks guard.
     /// Usually those are `stale_versions`, the ones pruning removes. When safe mode skipped
-    /// a task file nothing is pruned, but generation still drops a pin whose every request
-    /// this run moved to another version, so they are the versions of `tools` that
-    /// `previous` locked and `result` no longer has.
+    /// a task file nothing is pruned, so they are the versions of `tools` that `previous`
+    /// locked and either `result` no longer has, or a request this run makes was bound to
+    /// and now resolves past: an exact pin in the skipped file can keep the old version
+    /// locked, but the request this run moved no longer gets it.
     fn replaced_versions(
         &self,
         previous: &Lockfile,
@@ -2477,18 +2478,29 @@ impl Lock {
             return stale_versions.clone();
         }
         self.current_tool_versions(tools)
-            .into_keys()
-            .filter_map(|short| {
+            .into_iter()
+            .filter_map(|(short, current)| {
                 let kept: BTreeSet<&str> = result
                     .tools_for(&short)
                     .into_iter()
                     .flatten()
                     .map(|tool| tool.version.as_str())
                     .collect();
+                let requests: BTreeSet<String> = tools
+                    .iter()
+                    .filter(|(ba, _)| {
+                        crate::toolset::install_state::state_short(&ba.short) == short.as_str()
+                    })
+                    .map(|(_, tv)| tv.request.version())
+                    .collect();
                 let dropped: BTreeSet<String> = previous
                     .tools_for(&short)?
                     .iter()
-                    .filter(|tool| !kept.contains(tool.version.as_str()))
+                    .filter(|tool| {
+                        !kept.contains(tool.version.as_str())
+                            || (!current.contains(&tool.version)
+                                && !tool.specifiers.is_disjoint(&requests))
+                    })
                     .map(|tool| tool.version.clone())
                     .collect();
                 (!dropped.is_empty()).then(|| (short, dropped.into_iter().collect()))
@@ -4410,6 +4422,64 @@ mod tests {
         kept.restore_missing_versions(&previous, "dummy", &Default::default());
         assert!(
             cmd.replaced_versions(&previous, &kept, &tools, &BTreeMap::new(), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_checks_a_moved_request() {
+        // The visible request `latest` moved from 1.0.0 to 2.0.0, which has no windows build.
+        // 1.0.0 stays locked for the exact pin of a task in the skipped file, but the visible
+        // request still lost windows.
+        let cmd = lock_cmd(&[]);
+        let mut previous = lockfile_with_dummy_version("1.0.0", &["linux-x64", "windows-x64"]);
+        assert!(previous.bind_request("dummy", "latest", "1.0.0", &BTreeMap::new()));
+        assert!(previous.bind_request("dummy", "1.0.0", "1.0.0", &BTreeMap::new()));
+        let mut generated = lockfile_with_dummy_version("2.0.0", &["linux-x64"]);
+        assert!(generated.bind_request("dummy", "latest", "2.0.0", &BTreeMap::new()));
+        generated.restore_missing_versions(&previous, "dummy", &Default::default());
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0")
+        );
+        let ba = crate::args::BackendArg::new("dummy".to_string(), Some("dummy".to_string()));
+        let request = ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument)
+            .unwrap();
+        let tools = vec![(ba, ToolVersion::new(request, "2.0.0".to_string()))];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(&previous, &generated, &tools, &BTreeMap::new(), true);
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec!["1.0.0".to_string()]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
+
+        // Nothing is replaced when the visible request already held 2.0.0 and only the
+        // skipped pin held 1.0.0.
+        let mut previous = previous.clone();
+        previous.set_platform_info(
+            "dummy",
+            "2.0.0",
+            Some("asdf:dummy"),
+            &BTreeMap::new(),
+            "linux-x64",
+            PlatformInfo::default(),
+        );
+        assert!(previous.bind_request("dummy", "latest", "2.0.0", &BTreeMap::new()));
+        assert!(
+            cmd.replaced_versions(&previous, &generated, &tools, &BTreeMap::new(), true)
                 .is_empty()
         );
     }
