@@ -380,6 +380,28 @@ assert_not_contains "cat ../outside/plain/mise.toml" "BORROWED"
 # a project trusted before the command may follow it outside safe mode
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD:$(cd ../outside/plain && pwd) mise set --file sub/mise.toml TRUSTED=1"
 assert_contains "cat ../outside/plain/mise.toml" "TRUSTED"
+# the write a project's trust approves grants no trust to where its link leads
+mkdir -p ../outside/recorded
+echo "[tools]" >../outside/recorded/mise.toml
+ln -s ../outside/recorded recorded
+assert_succeed "mise trust $PWD"
+assert_succeed "mise set --file recorded/mise.toml RECORDED=1"
+assert_contains "cat ../outside/recorded/mise.toml" "RECORDED"
+assert_succeed "ls $MISE_STATE_DIR/trusted-configs | grep -q plain-sub"
+assert_fail "ls $MISE_STATE_DIR/trusted-configs | grep -q recorded"
+assert_succeed "mise trust --untrust $PWD"
+# paranoid mode approves files, not the project, so it takes the project in trusted_config_paths
+assert_succeed "MISE_PARANOID=config mise trust $PWD/mise.toml"
+# paranoid mode parses only a file it trusts, the one the link leads to included
+assert_succeed "MISE_PARANOID=config mise trust recorded/mise.toml"
+records_before="$(ls "$MISE_STATE_DIR/trusted-configs")"
+assert_fail_contains "MISE_PARANOID=config mise set --file recorded/mise.toml PARANOID=1 2>&1" "trusted_config_paths"
+assert_not_contains "cat ../outside/recorded/mise.toml" "PARANOID"
+assert_succeed "MISE_PARANOID=config MISE_TRUSTED_CONFIG_PATHS=$PWD mise set --file recorded/mise.toml PARANOID=1"
+assert_contains "cat ../outside/recorded/mise.toml" "PARANOID"
+assert "ls $MISE_STATE_DIR/trusted-configs" "$records_before"
+assert_succeed "MISE_PARANOID=config mise trust --untrust $PWD/mise.toml"
+assert_succeed "MISE_PARANOID=config mise trust --untrust recorded/mise.toml"
 
 echo "=== a project that is itself a link, in a folder that is no project, is written as before ==="
 # Like ~/src/proj linked to /data/proj: nothing holds the link, so the linked folder is the project.
