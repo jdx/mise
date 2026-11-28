@@ -10437,7 +10437,8 @@ fn app_target_path_equivalence_follows_the_fixture_filesystem() -> Result<()> {
     Ok(())
 }
 
-/// Nested helpers match the bundle; sibling bundles sharing a prefix do not.
+/// Nested helpers match the bundle; app extensions and sibling bundles sharing
+/// a prefix do not.
 #[test]
 fn running_app_matches_bundle_processes_by_path_component() {
     let app = Path::new("/Applications/Google Chrome.app");
@@ -10466,6 +10467,18 @@ fn running_app_matches_bundle_processes_by_path_component() {
         (
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome\n",
             false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/ServiceExtension.appex/Contents/MacOS/ServiceExtension\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.APPEX/Contents/MacOS/Widgets\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.appex/Contents/MacOS/Widgets\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n",
+            true,
         ),
         ("Google Chrome\n-/bin/zsh\n<defunct>\n", false),
         ("", false),
