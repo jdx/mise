@@ -31,7 +31,8 @@ TOML
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
   # An old release pinned to another repository is the record of a conflict:
-  # re-locking the requested release, which has a pin of its own, keeps it.
+  # re-locking the requested release, which has a pin of its own, keeps it,
+  # also under an alias config no longer names, but it answers no request.
   if [ "$mode" = generate ]; then
     cp "$mode/mise.lock" "$mode/mise.lock.orig"
     cat >>"$mode/mise.lock" <<'TOML'
@@ -39,11 +40,19 @@ TOML
 [[tools."npm:@sigstore/bundle"]]
 version = "3.0.0"
 backend = "npm:@sigstore/bundle"
+specifiers = ["3"]
 provenance = { repository = "github.com/example/conflict" }
+
+[[tools.old-bundle]]
+version = "2.0.0"
+backend = "npm:@sigstore/bundle"
+provenance = { repository = "github.com/example/dropped-alias" }
 TOML
     assert_succeed "mise -C $mode lock"
     assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/dropped-alias"'
     assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
+    assert_not_contains "cat $mode/mise.lock" 'specifiers = ["3"]'
     mv "$mode/mise.lock.orig" "$mode/mise.lock"
   fi
 

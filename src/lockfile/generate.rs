@@ -1411,10 +1411,13 @@ pub async fn generate(
             entry.provenance = verified.or(recorded);
         }
     }
-    // A tool locked again at a release with a pin of its own keeps its old
-    // pinned entries while the package's pins disagree: they are the record
+    // While a package's pins disagree, its old pinned entries are the record
     // of the conflict, which an upgrade must still refuse until the user
-    // removes the stale ones, as merge-mode pruning keeps them.
+    // removes the stale ones, as merge-mode pruning keeps them. They stay
+    // under a tool locked again at a release with a pin of its own, and under
+    // an alias this lock drops while another alias still locks the package.
+    // A kept entry answers no request: the requests are bound to the entries
+    // this lock wrote, so it loses its specifiers.
     let disagreeing = previous
         .tools()
         .values()
@@ -1430,17 +1433,46 @@ pub async fn generate(
         .filter(|(_, repositories)| repositories.iter().unique().count() > 1)
         .map(|(backend, _)| backend)
         .collect::<HashSet<_>>();
+    let conflicting = |old: &&LockfileTool| {
+        old.provenance.is_some()
+            && old
+                .backend
+                .as_deref()
+                .is_some_and(|backend| disagreeing.contains(backend))
+    };
+    let conflict_record = |old: &LockfileTool| {
+        let mut old = old.clone();
+        old.specifiers.clear();
+        old
+    };
+    let still_locked = candidate
+        .tools
+        .values()
+        .flatten()
+        .filter_map(|entry| entry.backend.clone())
+        .collect::<HashSet<_>>();
+    let dropped_aliases = previous
+        .tools()
+        .iter()
+        .filter(|(key, _)| candidate.tools_for(key).is_none())
+        .filter_map(|(key, old_entries)| {
+            let kept = old_entries
+                .iter()
+                .filter(conflicting)
+                .filter(|old| {
+                    old.backend
+                        .as_ref()
+                        .is_some_and(|backend| still_locked.contains(backend))
+                })
+                .map(conflict_record)
+                .collect_vec();
+            (!kept.is_empty()).then(|| (key.clone(), kept))
+        })
+        .collect_vec();
     for (short, entries) in &mut candidate.tools {
         if unpinnable.contains(short) {
             continue;
         }
-        let conflicting = |old: &&LockfileTool| {
-            old.provenance.is_some()
-                && old
-                    .backend
-                    .as_deref()
-                    .is_some_and(|backend| disagreeing.contains(backend))
-        };
         let kept = previous
             .tools_for(short)
             .into_iter()
@@ -1453,10 +1485,11 @@ pub async fn generate(
                         && entry.options == old.options
                 })
             })
-            .cloned()
+            .map(conflict_record)
             .collect_vec();
         entries.extend(kept);
     }
+    candidate.tools.extend(dropped_aliases);
     for short in &unpinnable {
         match previous.tools_for(short) {
             Some(previous_entries) => {
