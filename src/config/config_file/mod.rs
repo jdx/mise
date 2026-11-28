@@ -773,10 +773,14 @@ pub fn trust_root_for_cli(path: &Path) -> PathBuf {
 /// trust, and one that lists `.env` would turn an approval of that file into trust of the whole
 /// project. A project also picks the names of its env files, so a name that merely looks like a
 /// config (`config.toml`, `secrets.mise.toml`, `x.tool-versions`) does not count either.
+///
+/// Global config counts where it is, not through a project file that links to it: such a file is
+/// named by the project, and as config its trust root would be global config's, the home
+/// directory, so approving it would trust every project config there.
 fn looks_like_config_file(path: &Path) -> bool {
     path.is_dir()
         || path.file_name().and_then(|name| name.to_str()).is_none()
-        || config::is_global_config(path)
+        || (config::is_global_config(path) && !config::is_project_link_to_global_config(path))
         || config::has_own_config_filename(path)
 }
 
