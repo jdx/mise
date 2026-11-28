@@ -8,8 +8,8 @@
 //! The plist goes through the privileged helper `[bootstrap.files]` uses, and
 //! `launchctl` runs elevated, only when something has to change: a loaded
 //! daemon whose plist matches is left alone. launchd reads a plist only when a
-//! job is loaded, so a changed plist is booted out, waited for, and
-//! bootstrapped again.
+//! job is loaded, so before a loaded daemon's plist changes, the job is
+//! booted out and waited for; the new plist is then bootstrapped.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -318,15 +318,23 @@ pub(crate) enum Step {
 /// What apply does for a daemon in `state`. A loaded daemon whose plist
 /// matches is left alone, and so is one that is waiting for a path.
 pub(crate) fn steps(state: &LaunchdDaemonState, loaded: bool, kickstart: bool) -> Vec<Step> {
-    let mut steps = match state {
+    let write = match state {
         LaunchdDaemonState::Loaded | LaunchdDaemonState::Waiting(_) => return vec![],
-        LaunchdDaemonState::Unloaded => vec![],
-        LaunchdDaemonState::Missing | LaunchdDaemonState::Differs => vec![Step::WritePlist],
+        LaunchdDaemonState::Unloaded => false,
+        LaunchdDaemonState::Missing | LaunchdDaemonState::Differs => true,
     };
+    let mut steps = vec![];
     // launchd keeps running the plist it loaded, so a new one takes effect
-    // only after the old job is gone
+    // only after the old job is gone. Unload it before the plist changes:
+    // were the plist written first and the run then stopped, the next run
+    // would find a matching plist and a loaded job, and never reload it. This
+    // way an interrupted run leaves the daemon unloaded, which the next run
+    // sees and loads.
     if loaded {
         steps.extend([Step::Bootout, Step::WaitUnloaded]);
+    }
+    if write {
+        steps.push(Step::WritePlist);
     }
     // `enable` first: launchd refuses to bootstrap a disabled service
     steps.extend([Step::Enable, Step::Bootstrap]);
@@ -650,10 +658,17 @@ mod tests {
             steps(&Missing, false, true),
             [WritePlist, Enable, Bootstrap, Kickstart]
         );
-        // a changed plist is reloaded: launchd reads it only at load
+        // a changed plist is reloaded, since launchd reads it only at load, and
+        // the old job is unloaded before the plist changes, so a run that
+        // stops partway leaves the daemon unloaded rather than looking current
         assert_eq!(
             steps(&Differs, true, false),
-            [WritePlist, Bootout, WaitUnloaded, Enable, Bootstrap]
+            [Bootout, WaitUnloaded, WritePlist, Enable, Bootstrap]
+        );
+        // a loaded job whose plist was deleted is reloaded the same way
+        assert_eq!(
+            steps(&Missing, true, false),
+            [Bootout, WaitUnloaded, WritePlist, Enable, Bootstrap]
         );
         assert_eq!(
             steps(&Differs, false, false),

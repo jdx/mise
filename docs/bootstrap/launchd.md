@@ -317,8 +317,9 @@ mise bootstrap macos launchd-daemons apply             # apply after a confirmat
 Status reports each daemon as `loaded`, `unloaded`, `differs` (the plist's
 content, owner, or mode does not match), `missing`, or `waiting` (see below).
 launchd reads a plist only when it loads the job, so when the plist changes,
-apply writes it, runs `launchctl bootout system/<label>`, waits until the job
-is gone, and loads it again. An unloaded daemon is enabled with
+apply runs `launchctl bootout system/<label>`, waits until the job is gone,
+writes the plist, and loads it again. If a run stops partway, the daemon is
+left unloaded, and the next run loads it. An unloaded daemon is enabled with
 `launchctl enable` and loaded with `launchctl bootstrap`, and
 `kickstart = true` runs `launchctl kickstart` after that. Unloading stops the
 daemon's running process.
@@ -326,12 +327,12 @@ daemon's running process.
 ### Who it runs as
 
 `user` and `group` write `UserName` and `GroupName`. Without `user` the daemon
-runs as root; without `group` it runs with the user's primary group. During
-`mise bootstrap`, a `user` or `group` that
-[`[bootstrap.users]` or `[bootstrap.groups]`](/bootstrap/accounts.html)
-declares may be one the run creates, as for file owners, so a dry run on a
-fresh machine does not fail on it. `mise bootstrap macos launchd-daemons apply`
-does not create accounts, so there the account must exist.
+runs as root; without `group` it runs with the user's primary group. The
+account must exist before mise loads the daemon: apply, and the dry run,
+stop with an error that names the daemon when it does not.
+[`[bootstrap.users]` and `[bootstrap.groups]`](/bootstrap/accounts.html) create
+accounts only on Linux, so on macOS create a service account beforehand, for
+example in a [hook](/bootstrap.html#hooks) that runs before packages.
 
 A daemon gets neither your environment nor your home directory. Paths must be
 absolute: mise does not expand `~` in a daemon's `program`, `working_directory`,
