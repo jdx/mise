@@ -6399,8 +6399,9 @@ async fn failed_locked_download_skips_only_that_version() {
         ),
     ]);
     let mut errors = Vec::new();
+    let config = Config::get().await.unwrap();
 
-    let unrecorded = check_installed_locked_downloads(&mut tools, &mut errors).await;
+    let unrecorded = check_installed_locked_downloads(&config, &mut tools, &mut errors).await;
 
     served.assert_async().await;
     refused.assert_async().await;
@@ -6417,19 +6418,15 @@ async fn failed_locked_download_skips_only_that_version() {
             .is_some()
     );
     assert!(!tools.contains_key("other"));
-    assert_eq!(
-        unrecorded,
-        HashMap::from([
-            (
-                "repo".to_string(),
-                BTreeSet::from([unrecorded_request("2.0.0")])
-            ),
-            (
-                "other".to_string(),
-                BTreeSet::from([unrecorded_request("3.0.0")])
-            ),
-        ])
-    );
+    let specifiers = |short: &str| {
+        unrecorded[short]
+            .iter()
+            .map(|request| request.specifier.as_str())
+            .collect_vec()
+    };
+    assert_eq!(unrecorded.len(), 2);
+    assert_eq!(specifiers("repo"), vec!["2.0.0"]);
+    assert_eq!(specifiers("other"), vec!["3.0.0"]);
     assert_eq!(errors.len(), 2);
     assert!(
         errors
@@ -6472,14 +6469,36 @@ fn unrecorded_request_keeps_its_previous_entry() {
 fn unrecorded_request(specifier: &str) -> UnrecordedRequest {
     UnrecordedRequest {
         specifier: specifier.to_string(),
-        options: BTreeMap::new(),
+        locked: None,
+    }
+}
+
+/// A request whose new version was not recorded, with the entry the locked
+/// lookup found for it.
+fn unrecorded_request_locked(
+    specifier: &str,
+    version: &str,
+    options: &[(&str, &str)],
+) -> UnrecordedRequest {
+    UnrecordedRequest {
+        specifier: specifier.to_string(),
+        locked: Some(LockedEntry {
+            version: version.to_string(),
+            backend: Some("github:owner/repo".to_string()),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }),
     }
 }
 
 /// In a lockfile whose entries have no specifiers (revision 0), the request
-/// whose new version was not recorded keeps the entries a locked install of
-/// it finds: versions it prefixes (any for `latest`) with its options or
-/// none. Entries only other requests find are replaced as usual.
+/// whose new version was not recorded keeps the entry a locked install of it
+/// takes, as the locked lookup found it, and no other: `2` keeps `2.0.0` and
+/// not `20.0.0`, an alias keeps the version it means, and a request that
+/// finds no entry keeps none. Entries only other requests find are replaced as
+/// usual.
 #[test]
 fn unrecorded_request_keeps_its_legacy_entry() {
     let tool = |version: &str, options: &[(&str, &str)]| {
@@ -6499,28 +6518,36 @@ fn unrecorded_request_keeps_its_legacy_entry() {
     let versions =
         |merged: &[LockfileTool]| merged.iter().map(|tool| tool.version.clone()).collect_vec();
 
-    let mut merged = vec![tool("1.1.0", &[])];
-    preserve_unrecorded_entries(
-        &mut merged,
-        Some(&existing),
-        &BTreeSet::from([unrecorded_request("prefix:2")]),
-    );
+    let preserved = |request: UnrecordedRequest| {
+        let mut merged = vec![tool("1.1.0", &[])];
+        preserve_unrecorded_entries(&mut merged, Some(&existing), &BTreeSet::from([request]));
+        merged
+    };
+
+    let merged = preserved(unrecorded_request_locked("2", "2.0.0", &[]));
     assert_eq!(versions(&merged), vec!["1.1.0", "2.0.0"]);
     assert!(merged[1].specifiers.is_empty());
-
-    let mut merged = vec![tool("1.1.0", &[])];
-    preserve_unrecorded_entries(
-        &mut merged,
-        Some(&existing),
-        &BTreeSet::from([unrecorded_request("2")]),
+    // An alias (`lts` for `20` here) keeps the entry it was resolved to.
+    assert_eq!(
+        versions(&preserved(unrecorded_request_locked("lts", "20.0.0", &[]))),
+        vec!["1.1.0", "20.0.0"]
     );
-    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.0", "20.0.0"]);
-
-    let mut merged = Vec::new();
-    preserve_unrecorded_entries(
-        &mut merged,
-        Some(&existing),
-        &BTreeSet::from([unrecorded_request("latest")]),
-    );
-    assert_eq!(versions(&merged), vec!["1.0.0", "2.0.0", "20.0.0"]);
+    // The entry with the request's options, not the one without.
+    let merged = preserved(unrecorded_request_locked(
+        "2",
+        "2.0.5",
+        &[("asset", "other")],
+    ));
+    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.5"]);
+    assert_eq!(merged[1].options, existing[2].options);
+    // The lookup falls back to an entry without options, and hands it back
+    // with the request's.
+    let merged = preserved(unrecorded_request_locked("2", "2.0.0", &[("asset", "x")]));
+    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.0"]);
+    assert!(merged[1].options.is_empty());
+    // An entry of another backend at that version is not the one found.
+    let mut request = unrecorded_request_locked("2", "2.0.0", &[]);
+    request.locked.as_mut().unwrap().backend = Some("aqua:owner/repo".to_string());
+    assert_eq!(versions(&preserved(request)), vec!["1.1.0"]);
+    assert_eq!(versions(&preserved(unrecorded_request("2"))), vec!["1.1.0"]);
 }

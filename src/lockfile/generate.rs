@@ -733,20 +733,46 @@ impl std::error::Error for CondaPackageConflict {}
 /// The checksum `lockfile` has for conda package `basename` on `platform`,
 /// carried into `package`, the package recorded again with none, when both
 /// name the same URL (without a login). Replacing the record would otherwise
-/// drop the pin a locked install checks the package against.
-fn keep_conda_pin_of_the_same_url(
+/// drop the pin a locked install checks the package against. The archive at
+/// that URL is downloaded and checked against the pin first, so the pin kept
+/// is one the archive matches; an md5 or sha1 pin is replaced by its sha256.
+/// An archive that does not match, or cannot be downloaded, is an error:
+/// `tool` (short and version) needs the package, and the lockfile is not
+/// updated.
+async fn keep_conda_pin_of_the_same_url(
     lockfile: &Lockfile,
-    platform: &str,
-    basename: &str,
+    (platform, basename): (&str, &str),
     package: &mut crate::backend::conda::CondaPackageInfo,
-) {
+    (short, version): (&str, &str),
+) -> Result<()> {
     use crate::backend::static_helpers::is_lock_url;
-    if package.checksum.is_none()
-        && let Some(existing) = lockfile.get_conda_package(platform, basename)
-        && is_lock_url(Some(&existing.url), &package.url)
-    {
-        package.checksum = existing.checksum.clone();
+    if package.checksum.is_some() {
+        return Ok(());
     }
+    let Some(existing) = lockfile.get_conda_package(platform, basename) else {
+        return Ok(());
+    };
+    let Some(pin) = existing.checksum.as_deref() else {
+        return Ok(());
+    };
+    if !is_lock_url(Some(&existing.url), &package.url) {
+        return Ok(());
+    }
+    let sha256 = artifact_checksum(&package.url, None, None, &[(pin, LOCKED_CHECKSUM)])
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "{short}@{version} needs conda package {basename} on {platform}, which \
+                 mise.lock pins and its channel gives no checksum for, and the archive \
+                 could not be checked against that pin, so mise.lock was not updated"
+            )
+        })?;
+    package.checksum = Some(if is_weak_checksum(pin) {
+        sha256
+    } else {
+        pin.to_string()
+    });
+    Ok(())
 }
 
 /// The conflict writing `package`, the record of conda package `basename` on
@@ -1127,7 +1153,17 @@ pub async fn generate(
                 report.abandon();
                 return Err(error);
             }
-            keep_conda_pin_of_the_same_url(&candidate, &platform.to_key(), &key, &mut value);
+            if let Err(error) = keep_conda_pin_of_the_same_url(
+                &candidate,
+                (&platform.to_key(), &key),
+                &mut value,
+                (&short, &version),
+            )
+            .await
+            {
+                report.abandon();
+                return Err(error);
+            }
             if let Some(conflict) = conda_package_conflict(
                 &candidate,
                 &platform.to_key(),
@@ -2398,53 +2434,92 @@ mod tests {
     }
 
     /// A conda package recorded again at the URL the lockfile has for it, with
-    /// no checksum, keeps the checksum the lockfile has: dropping it would let
-    /// a locked install accept bytes the pin rejects.
+    /// no checksum, keeps the checksum the lockfile has once the archive at
+    /// that URL matches it: dropping the pin would let a locked install accept
+    /// any bytes, and keeping it unchecked would write a pin the archive no
+    /// longer matches. An archive that does not match, or cannot be fetched,
+    /// fails the update. An md5 pin the archive matches becomes its sha256.
     #[tokio::test]
-    async fn conda_package_without_a_checksum_keeps_the_recorded_pin() {
+    async fn conda_package_without_a_checksum_is_checked_against_the_recorded_pin() {
         use crate::backend::conda::CondaPackageInfo;
         crate::backend::load_tools().await.unwrap();
         let platform = Platform::current();
-        let url = "https://conda.example/linux-64/zlib-1.3-h0_0.conda";
-        let (ba, mut actual) = tool();
-        actual.lock_platforms.insert(
-            platform.to_key(),
-            PlatformInfo {
-                url: Some("https://conda.example/linux-64/fixture-1.0-h0_0.conda".into()),
-                checksum: Some("sha256:main".into()),
-                conda_deps: Some(vec!["zlib-1.3-h0_0".into()]),
-                ..Default::default()
-            },
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("zlib-1.3-h0_0.conda");
+        std::fs::write(&archive, b"zlib").unwrap();
+        let url = url::Url::from_file_path(&archive).unwrap().to_string();
+        let sha256 = format!(
+            "sha256:{}",
+            crate::hash::file_hash_sha256(&archive, None).unwrap()
         );
-        actual.conda_packages.insert(
-            (platform.to_key(), "zlib-1.3-h0_0".into()),
-            CondaPackageInfo {
-                url: url.into(),
-                checksum: None,
-            },
-        );
-        let pinned = CondaPackageInfo {
-            url: url.into(),
-            checksum: Some("sha256:pinned".into()),
+        // md5 of `zlib`
+        let md5 = "md5:7a990d405d2c6fb93aa8fbb0ec1a3b23";
+        let run = |url: String, pin: &str| {
+            let (ba, mut actual) = tool();
+            actual.lock_platforms.insert(
+                platform.to_key(),
+                PlatformInfo {
+                    url: Some("https://conda.example/linux-64/fixture-1.0-h0_0.conda".into()),
+                    checksum: Some("sha256:main".into()),
+                    conda_deps: Some(vec!["zlib-1.3-h0_0".into()]),
+                    ..Default::default()
+                },
+            );
+            actual.conda_packages.insert(
+                (platform.to_key(), "zlib-1.3-h0_0".into()),
+                CondaPackageInfo {
+                    url: url.clone(),
+                    checksum: None,
+                },
+            );
+            let mut previous = previous();
+            previous.set_conda_package(
+                &platform.to_key(),
+                "zlib-1.3-h0_0",
+                CondaPackageInfo {
+                    url,
+                    checksum: Some(pin.to_string()),
+                },
+            );
+            let platform = platform.clone();
+            async move {
+                generate(
+                    &previous,
+                    &[(ba, actual.clone())],
+                    std::slice::from_ref(&platform),
+                    false,
+                    PlatformSelection::Default,
+                    1,
+                    &[actual],
+                )
+                .await
+                .map(|generated| {
+                    generated
+                        .get_conda_package(&platform.to_key(), "zlib-1.3-h0_0")
+                        .and_then(|package| package.checksum.clone())
+                })
+            }
         };
-        let mut previous = previous();
-        previous.set_conda_package(&platform.to_key(), "zlib-1.3-h0_0", pinned.clone());
 
-        let generated = generate(
-            &previous,
-            &[(ba, actual.clone())],
-            std::slice::from_ref(&platform),
-            false,
-            PlatformSelection::Default,
-            1,
-            &[actual],
-        )
-        .await
-        .unwrap();
         assert_eq!(
-            generated.get_conda_package(&platform.to_key(), "zlib-1.3-h0_0"),
-            Some(&pinned)
+            run(url.clone(), &sha256).await.unwrap(),
+            Some(sha256.clone())
         );
+        assert_eq!(run(url.clone(), md5).await.unwrap(), Some(sha256.clone()));
+
+        let changed = format!("sha256:{}", "0".repeat(64));
+        let error = format!("{:#}", run(url.clone(), &changed).await.unwrap_err());
+        assert!(error.contains("zlib-1.3-h0_0"), "{error}");
+        assert!(
+            error.contains("does not match the checksum mise.lock pinned it by"),
+            "{error}"
+        );
+
+        let missing = url::Url::from_file_path(tmp.path().join("missing.conda"))
+            .unwrap()
+            .to_string();
+        let error = format!("{:#}", run(missing, &sha256).await.unwrap_err());
+        assert!(error.contains("zlib-1.3-h0_0"), "{error}");
     }
 
     #[tokio::test]

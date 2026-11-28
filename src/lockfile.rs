@@ -4747,8 +4747,12 @@ pub(crate) async fn update_lockfiles(
             }
         }
 
-        let unrecorded =
-            check_installed_locked_downloads(&mut tool_versions_by_short, &mut login_errors).await;
+        let unrecorded = check_installed_locked_downloads(
+            config,
+            &mut tool_versions_by_short,
+            &mut login_errors,
+        )
+        .await;
 
         // Tool stubs are not in the toolset but lock into this file too.
         let stub_requests = existing_lockfile
@@ -5140,6 +5144,7 @@ struct ProvenanceRegressionCheck {
 /// entry the lockfile has for it. Other versions of the tool are recorded as
 /// usual; a tool with none left keeps its entries as they were.
 async fn check_installed_locked_downloads(
+    config: &Config,
     tool_versions_by_short: &mut HashMap<String, Vec<ToolVersion>>,
     errors: &mut Vec<String>,
 ) -> HashMap<String, BTreeSet<UnrecordedRequest>> {
@@ -5157,17 +5162,34 @@ async fn check_installed_locked_downloads(
                 }
             }
             if failed {
-                // The options its entry would have been written with, which a
-                // legacy entry (no specifiers) is found by.
-                let options = lockfile_tool_from_tool_version(&tv)
-                    .map(|tool| tool.options)
-                    .unwrap_or_default();
+                // The entry a locked install of the request takes from the
+                // lockfile, found the way that install finds it.
+                let locked = match ToolVersion::locked_entry_for_target(
+                    config,
+                    &tv.request,
+                    &PlatformTarget::from_current(),
+                )
+                .await
+                {
+                    Ok(found) => found.map(|found| LockedEntry {
+                        version: found.version,
+                        backend: found.backend,
+                        options: found.options,
+                    }),
+                    Err(err) => {
+                        debug!(
+                            "no locked entry for {short}@{}: {err:#}",
+                            tv.request.version()
+                        );
+                        None
+                    }
+                };
                 unrecorded
                     .entry(short.clone())
                     .or_default()
                     .insert(UnrecordedRequest {
                         specifier: tv.request.version(),
-                        options,
+                        locked,
                     });
             } else {
                 recorded.push(tv);
@@ -5180,39 +5202,48 @@ async fn check_installed_locked_downloads(
 }
 
 /// A request whose new version was not recorded
-/// ([`check_installed_locked_downloads`]), with the lockfile options its entry
-/// would have had.
+/// ([`check_installed_locked_downloads`]), with the entry a locked install of
+/// it takes from the lockfile, if any.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UnrecordedRequest {
     specifier: String,
+    locked: Option<LockedEntry>,
+}
+
+/// The entry [`ToolVersion::locked_entry_for_target`] found, as the lockfile
+/// tells its entries apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LockedEntry {
+    version: String,
+    backend: Option<String>,
     options: BTreeMap<String, String>,
 }
 
 impl UnrecordedRequest {
-    /// Whether a legacy entry, one with no specifiers (every entry of a
-    /// revision-0 lockfile), is one a locked install of this request can find:
-    /// its version starts with the request's (at a separator for `prefix:`),
-    /// any for `latest`, and it has the request's options or none.
-    fn finds_legacy(&self, tool: &LockfileTool) -> bool {
-        let version_matches = match self.specifier.strip_prefix("prefix:") {
-            Some(prefix) => {
-                lockfile_version_matches(prefix, &tool.version)
-                    && lockfile_version_matches_prefix_boundary(prefix, &tool.version)
-            }
-            None => lockfile_version_matches(&self.specifier, &tool.version),
+    /// Whether `tool`, an entry of `existing`, is the one a locked install of
+    /// this request takes. The lookup hands back an entry without options
+    /// with the request's, which it falls back to when no entry has them.
+    fn finds(&self, existing: &[LockfileTool], tool: &LockfileTool) -> bool {
+        let Some(found) = &self.locked else {
+            return false;
         };
-        tool.specifiers.is_empty()
-            && version_matches
-            && (tool.options == self.options || tool.options.is_empty())
+        let same =
+            |tool: &LockfileTool| tool.version == found.version && tool.backend == found.backend;
+        same(tool)
+            && (tool.options == found.options
+                || (tool.options.is_empty()
+                    && !existing
+                        .iter()
+                        .any(|other| same(other) && other.options == found.options)))
     }
 }
 
 /// Keep the entries of `existing_tools` that `unrecorded` requests found,
-/// which the merge dropped as superseded: those bound to one of them, and,
-/// for a request no entry is bound to, the legacy entries (no specifiers) a
-/// locked install of it can find, as the lockfile had them. A shared entry
-/// keeps only the unrecorded requests; the others moved to the versions
-/// recorded now.
+/// which the merge dropped as superseded: those bound to one of them, and the
+/// one a locked install of each takes, as the lookup finds it (an entry
+/// without specifiers, as in a lockfile from an earlier mise, by the version
+/// an alias in the request means). A shared entry keeps only the unrecorded
+/// requests; the others moved to the versions recorded now.
 fn preserve_unrecorded_entries(
     merged_tools: &mut Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
@@ -5228,19 +5259,11 @@ fn preserve_unrecorded_entries(
             .iter()
             .any(|specifier| specifiers.contains(specifier.as_str()))
     };
-    let unbound_requests = unrecorded
-        .iter()
-        .filter(|request| {
-            !existing_tools
-                .iter()
-                .any(|tool| tool.specifiers.contains(&request.specifier))
-        })
-        .collect_vec();
     for existing_tool in existing_tools {
-        let legacy = unbound_requests
+        let found = unrecorded
             .iter()
-            .any(|request| request.finds_legacy(existing_tool));
-        if !(bound(existing_tool) || legacy)
+            .any(|request| request.finds(existing_tools, existing_tool));
+        if !(bound(existing_tool) || found)
             || merged_tools.iter().any(|tool| {
                 tool.version == existing_tool.version && tool.options == existing_tool.options
             })
