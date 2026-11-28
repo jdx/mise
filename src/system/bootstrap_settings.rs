@@ -15,6 +15,7 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 use vfox::{SettingChange, SettingsReadContext, SettingsWriteContext};
 
+use super::git_settings;
 use crate::config::Config;
 use crate::plugins::PluginType;
 use crate::plugins::mise_plugin_toml::MisePluginToml;
@@ -28,36 +29,65 @@ pub struct SettingsSection {
     pub values: IndexMap<String, Json>,
 }
 
+/// A section's values by the key they set: key identity -> (key as written, value).
+type KeyedValues = IndexMap<String, (String, Json)>;
+
 /// Every plugin's section, merged across config files: a more local file's value for a key
 /// replaces the others, and tables merge key by key. `desk_plugin` and `desk-plugin` are one
 /// plugin, so their sections merge under the kebab-case name. Independent `[bootstrap].config_roots` must
 /// not set the same key to different values.
+///
+/// Git keys merge by the key Git reads (see `git_settings::identity`), so `init.defaultBranch` in
+/// one file and `init.defaultbranch` in a more local one are one key, spelled as the local file
+/// spells it.
 pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
-    let mut sections: IndexMap<String, IndexMap<String, Json>> = IndexMap::new();
+    let mut sections: IndexMap<String, KeyedValues> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
         let mut merged: IndexMap<String, toml::Table> = IndexMap::new();
+        let mut git = KeyedValues::new();
         for cf in config_files.values().rev() {
             let Some(bootstrap) = cf.bootstrap_config() else {
                 continue;
             };
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
-                mise_system::merge_settings_table(merged.entry(plugin).or_default(), table);
+                if plugin == git_settings::NAME {
+                    let mut values = IndexMap::new();
+                    flatten("", table, &mut values);
+                    for (key, value) in values {
+                        git.insert(git_settings::identity(&key), (key, value));
+                    }
+                } else {
+                    mise_system::merge_settings_table(merged.entry(plugin).or_default(), table);
+                }
             }
         }
-        for (plugin, table) in merged {
-            let mut values = IndexMap::new();
-            flatten("", table, &mut values);
+        let mut root: Vec<(String, KeyedValues)> = merged
+            .into_iter()
+            .map(|(plugin, table)| {
+                let mut values = IndexMap::new();
+                flatten("", table, &mut values);
+                let values = values
+                    .into_iter()
+                    .map(|(key, value)| (key.clone(), (key, value)))
+                    .collect();
+                (plugin, values)
+            })
+            .collect();
+        if !git.is_empty() {
+            root.push((git_settings::NAME.to_string(), git));
+        }
+        for (plugin, values) in root {
             let section = sections.entry(plugin.clone()).or_default();
-            for (key, value) in values {
-                match section.get(&key) {
-                    Some(existing) if !same_value(existing, &value) => bail!(
+            for (id, (key, value)) in values {
+                match section.get(&id) {
+                    Some((_, existing)) if !same_value(existing, &value) => bail!(
                         "[bootstrap.settings.{plugin}]: {key} is {existing} in one bootstrap \
                          config root and {value} in another",
                     ),
                     Some(_) => {}
                     None => {
-                        section.insert(key, value);
+                        section.insert(id, (key, value));
                     }
                 }
             }
@@ -66,7 +96,10 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
     Ok(sections
         .into_iter()
         .filter(|(_, values)| !values.is_empty())
-        .map(|(plugin, values)| SettingsSection { plugin, values })
+        .map(|(plugin, values)| SettingsSection {
+            plugin,
+            values: values.into_values().collect(),
+        })
         .collect())
 }
 
@@ -224,19 +257,21 @@ enum Backend {
         /// The environment its hooks run with, including the `PATH` its `requires` were found on.
         env: IndexMap<String, String>,
     },
-    Git,
+    Git(git_settings::GitConfig),
 }
 
 impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
-        if name == super::git_settings::NAME {
-            if let Some(reason) = super::git_settings::unavailable() {
-                return Err(reason.into());
-            }
+        if name == git_settings::NAME {
+            // The PATH a plugin would get, so a git from global [tools] counts.
+            let env = crate::system::package_plugin::bootstrap_plugin_env()
+                .await
+                .map_err(|err| format!("{err:#}"))?;
+            let git = git_settings::GitConfig::find(env.get("PATH").map(String::as_str))?;
             return Ok(Self {
                 name: name.to_string(),
-                backend: Backend::Git,
+                backend: Backend::Git(git),
             });
         }
         let path = system_plugins::resolve(name, &mise_util::dirs::PLUGINS);
@@ -309,7 +344,7 @@ impl BootstrapSettingsPlugin {
                     .await?;
                 Ok(response.values)
             }
-            Backend::Git => super::git_settings::read(declared),
+            Backend::Git(git) => git.read(declared),
         }
     }
 
@@ -334,8 +369,8 @@ impl BootstrapSettingsPlugin {
                     .await?;
                 Ok(response.follow_up)
             }
-            Backend::Git => {
-                super::git_settings::write(
+            Backend::Git(git) => {
+                git.write(
                     changes
                         .iter()
                         .map(|status| (status.key.as_str(), &status.declared)),

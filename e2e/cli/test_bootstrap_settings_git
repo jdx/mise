@@ -67,3 +67,36 @@ cat >mise.toml <<'TOML'
 nosection = "x"
 TOML
 assert_fail_contains "mise bootstrap settings status git" "is not a Git config key"
+
+# Git ignores case in a section and a variable name, so two spellings are one key and the more
+# local file wins
+mkdir -p ~/.config/mise
+cat >~/.config/mise/config.toml <<'TOML'
+[bootstrap.settings.git]
+"init.defaultBranch" = "main"
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"INIT.defaultbranch" = "work"
+TOML
+assert "mise bootstrap settings status git --json | jq -r '.[] | .key'" "INIT.defaultbranch"
+mise bootstrap settings apply git
+assert "git config --global init.defaultBranch" "work"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+rm ~/.config/mise/config.toml
+
+# when both ~/.gitconfig and the XDG file exist, Git writes ~/.gitconfig but reads both, so mise
+# removes the key from the XDG file
+unset GIT_CONFIG_GLOBAL
+mkdir -p ~/.config/git
+printf '[user]\n\temail = old@example.com\n' >~/.config/git/config
+printf '[alias]\n\tst = status\n' >~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"user.email" = "new@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global --get-all user.email" "new@example.com"
+assert "git config --file ~/.gitconfig user.email" "new@example.com"
+assert_fail "git config --file ~/.config/git/config user.email"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"

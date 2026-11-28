@@ -7,10 +7,14 @@ socialDescription: "Set global Git configuration keys from mise.toml with mise b
 
 `[bootstrap.settings.git]` sets keys in your global Git configuration, the file
 `git config --global` writes: `$GIT_CONFIG_GLOBAL`, `~/.gitconfig`, or
-`~/.config/git/config` when only that one exists. mise reads each key with
-`git config`, compares it with your value, and writes only the keys that
-differ. Keys you don't declare are left alone, so Git, other tools, and your
-own edits can keep using the same file.
+`$XDG_CONFIG_HOME/git/config` (by default `~/.config/git/config`) when only
+that one exists. mise reads each key with `git config`, compares it with your
+value, and writes only the keys that differ. Keys you don't declare are left
+alone, so Git, other tools, and your own edits can keep using the same file.
+
+When both `~/.gitconfig` and the XDG file exist, Git reads both but writes
+`~/.gitconfig`. A key mise writes there is removed from the XDG file, so Git
+sees only your value.
 
 This is experimental: set
 [`experimental = true`](/configuration/settings.html#experimental) or
@@ -35,6 +39,9 @@ insteadOf = "https://github.com/"
 
 `[bootstrap.settings.git.user] email` and `"user.email"` set the same key, and
 a table with a quoted name, such as `url."git@github.com:"`, is a subsection.
+As in Git, the section and the key name ignore case, but a subsection does
+not: `init.defaultBranch` and `init.defaultbranch` are one key, so a more local
+config file that spells it differently still overrides it.
 
 A value is a string, a boolean, or an integer. mise compares booleans and
 integers the way Git reads them, so a config file that already has
@@ -66,8 +73,9 @@ mise would set git: safe.directory ["/old"] -> ["/srv/app","/srv/web"]
 
 `mise bootstrap settings status --missing` exits with status 1 when a key
 differs from the config, for example after someone runs `git config --global`
-by hand. Without `git` on `PATH`, the section is skipped and listed in the
-`bootstrap: follow-up` output.
+by hand. mise looks for `git` on `PATH` and among your global `[tools]`, so
+`[tools]` can install it in the same run. Without it, the section is skipped
+and listed in the `bootstrap: follow-up` output.
 
 Sections merge across config files key by key, and a more local file's value
 wins, as for the rest of `[bootstrap]`. A global config can set `user.name`
