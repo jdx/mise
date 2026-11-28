@@ -1158,7 +1158,8 @@ pub async fn generate(
             report.abandon();
             bail!("{error}");
         }
-        let written = super::write::write_entry(
+        // Boxed, as in `apply_lock_result`: the checks make a deep future.
+        let written = Box::pin(super::write::write_entry(
             &mut candidate,
             &mut update,
             super::write::EntryWrite {
@@ -1171,7 +1172,7 @@ pub async fn generate(
                 info: Some(info),
                 conda,
             },
-        )
+        ))
         .await;
         if let Err(error) = written {
             report.abandon();

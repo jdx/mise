@@ -6393,7 +6393,9 @@ pub async fn apply_lock_result(
     if info.is_none() && conda_packages.is_empty() {
         return Ok(false);
     }
-    write::write_entry(
+    // Boxed: the checks' downloads make a deep future, and the commands that
+    // install tools would otherwise exceed the compiler's query depth on the MSRV.
+    Box::pin(write::write_entry(
         lockfile,
         update,
         write::EntryWrite {
@@ -6406,7 +6408,7 @@ pub async fn apply_lock_result(
             info,
             conda: conda_packages,
         },
-    )
+    ))
     .await
 }
 
