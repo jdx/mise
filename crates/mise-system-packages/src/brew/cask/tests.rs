@@ -10437,7 +10437,8 @@ fn app_target_path_equivalence_follows_the_fixture_filesystem() -> Result<()> {
     Ok(())
 }
 
-/// Nested helpers match the bundle; sibling bundles sharing a prefix do not.
+/// Nested helpers match the bundle; app extensions and sibling bundles sharing
+/// a prefix do not.
 #[test]
 fn running_app_matches_bundle_processes_by_path_component() {
     let app = Path::new("/Applications/Google Chrome.app");
@@ -10466,6 +10467,18 @@ fn running_app_matches_bundle_processes_by_path_component() {
         (
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome\n",
             false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/ServiceExtension.appex/Contents/MacOS/ServiceExtension\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.APPEX/Contents/MacOS/Widgets\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.appex/Contents/MacOS/Widgets\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n",
+            true,
         ),
         ("Google Chrome\n-/bin/zsh\n<defunct>\n", false),
         ("", false),
@@ -10507,6 +10520,40 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     child.wait()?;
     assert!(running);
     assert!(!app_is_running(&app));
+    Ok(())
+}
+
+/// An app extension that macOS keeps alive while the app is closed does not
+/// count as the app running; the app's own executable still does.
+#[cfg(target_os = "macos")]
+#[test]
+fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let app = tmp.path().join("Sleeper.app");
+    let extension = app.join("Contents/PlugIns/Service.appex/Contents/MacOS/Service");
+    let executable = app.join("Contents/MacOS/Sleeper");
+    file::create_dir_all(extension.parent().unwrap())?;
+    file::create_dir_all(executable.parent().unwrap())?;
+    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
+    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
+    let spawn = |path: &std::path::Path| {
+        std::process::Command::new(path)
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut service = spawn(&extension)?;
+    let extension_only = app_is_running(&app);
+    let mut main = spawn(&executable)?;
+    let with_main = app_is_running(&app);
+    for child in [&mut service, &mut main] {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert!(!extension_only);
+    assert!(with_main);
     Ok(())
 }
 
