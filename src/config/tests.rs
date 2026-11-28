@@ -344,6 +344,7 @@ fn test_expand_task_inputs_supports_nested_groups() -> Result<()> {
                         "\\!important.txt".to_string(),
                     ],
                     PathBuf::from("/workspace"),
+                    false,
                 ),
             ),
             (
@@ -355,6 +356,7 @@ fn test_expand_task_inputs_supports_nested_groups() -> Result<()> {
                         "src/**/*.rs".to_string(),
                     ],
                     PathBuf::from("/project"),
+                    false,
                 ),
             ),
         ]),
@@ -389,11 +391,19 @@ fn test_expand_task_inputs_rejects_unknown_and_cyclic_groups() {
         input_groups: IndexMap::from([
             (
                 "a".to_string(),
-                (vec!["@group:b".to_string()], PathBuf::from("/workspace")),
+                (
+                    vec!["@group:b".to_string()],
+                    PathBuf::from("/workspace"),
+                    false,
+                ),
             ),
             (
                 "b".to_string(),
-                (vec!["@group:a".to_string()], PathBuf::from("/workspace")),
+                (
+                    vec!["@group:a".to_string()],
+                    PathBuf::from("/workspace"),
+                    false,
+                ),
             ),
         ]),
         ..Default::default()

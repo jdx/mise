@@ -1336,7 +1336,7 @@ impl Task {
     /// system config or lies under their task include directories, and it extends no template.
     /// Applying a template records the template's file as a config source, but some tasks are
     /// built before templates are applied, and a template can come from a project.
-    fn is_operators(&self) -> bool {
+    pub(crate) fn is_operators(&self) -> bool {
         let global = |path: &Path| {
             config::is_global_config(path) || config::is_global_task_include_path(path)
         };

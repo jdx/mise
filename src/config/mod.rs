@@ -5930,10 +5930,14 @@ impl ResolvedTaskEnvironment {
 /// named input group rather than a file pattern.
 pub const TASK_INPUT_GROUP_PREFIX: &str = "@group:";
 
+/// Entries a config declares for tasks: the entries, the config's root, and whether the config
+/// is global or system config, whose templates the operator wrote.
+type DeclaredTaskInputs = (Vec<String>, PathBuf, bool);
+
 #[derive(Clone, Debug, Default)]
 struct ResolvedTaskInputs {
-    global_inputs: Option<(Vec<String>, PathBuf)>,
-    input_groups: IndexMap<String, (Vec<String>, PathBuf)>,
+    global_inputs: Option<DeclaredTaskInputs>,
+    input_groups: IndexMap<String, DeclaredTaskInputs>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -5992,7 +5996,13 @@ impl ResolvedTaskInputs {
         Self {
             global_inputs: configs.iter().find_map(|cf| {
                 let inputs = &cf.task_config().global_inputs;
-                (!inputs.is_empty()).then(|| (inputs.clone(), cf.config_root()))
+                (!inputs.is_empty()).then(|| {
+                    (
+                        inputs.clone(),
+                        cf.config_root(),
+                        is_global_config(cf.get_path()),
+                    )
+                })
             }),
             input_groups: configs
                 .iter()
@@ -6000,9 +6010,12 @@ impl ResolvedTaskInputs {
                     let groups = &cf.task_config().input_groups;
                     (!groups.is_empty()).then(|| {
                         let root = cf.config_root();
+                        let global = is_global_config(cf.get_path());
                         groups
                             .iter()
-                            .map(|(name, entries)| (name.clone(), (entries.clone(), root.clone())))
+                            .map(|(name, entries)| {
+                                (name.clone(), (entries.clone(), root.clone(), global))
+                            })
                             .collect()
                     })
                 })
@@ -6019,7 +6032,7 @@ impl ResolvedTaskInputs {
         self.global_inputs
             .iter()
             .chain(self.input_groups.values())
-            .any(|(entries, _)| entries.iter().any(|entry| contains_template_syntax(entry)))
+            .any(|(entries, _, _)| entries.iter().any(|entry| contains_template_syntax(entry)))
     }
 
     fn overlay(&mut self, overlay: Self) {
@@ -6073,7 +6086,7 @@ fn expand_task_inputs(
             });
             continue;
         };
-        let (inputs, group_root) = task_inputs.input_groups.get(group).ok_or_else(|| {
+        let (inputs, group_root, _) = task_inputs.input_groups.get(group).ok_or_else(|| {
             eyre!("task {task_name} references undefined input group {group:?} with {entry:?}")
         })?;
         if let Some(cycle_start) = stack.iter().position(|name| name == group) {
@@ -6101,12 +6114,14 @@ fn expand_task_inputs(
 /// Renders the templated `entries` a config declared. With `keep_failed`, an entry that does
 /// not render stays as written instead of failing the load, except a `@group:` reference: no
 /// group is named after the template, so it is left out rather than fail the task's load when
-/// its groups are expanded.
+/// its groups are expanded. With `operators`, the entries are the operator's own and keep `env`
+/// and `vars` in safe mode.
 fn render_task_input_entries(
     entries: &[String],
     config_root: &Path,
     tera_ctx: &tera::Context,
     keep_failed: bool,
+    operators: bool,
 ) -> Result<Vec<String>> {
     let mut tera_ctx = tera_ctx.clone();
     tera_ctx.insert("config_root", &config_root.to_string_lossy());
@@ -6117,7 +6132,12 @@ fn render_task_input_entries(
             if !contains_template_syntax(entry) {
                 return Some(Ok(entry.clone()));
             }
-            match render_str(&mut tera, entry, &tera_ctx) {
+            let rendered = if operators {
+                crate::tera::render_str_with_env(&mut tera, entry, &tera_ctx)
+            } else {
+                render_str(&mut tera, entry, &tera_ctx)
+            };
+            match rendered {
                 Ok(rendered) => Some(Ok(rendered)),
                 Err(_) if keep_failed && entry.starts_with(TASK_INPUT_GROUP_PREFIX) => {
                     debug!(
@@ -6161,25 +6181,19 @@ async fn apply_task_config_inputs(
         task.tera_ctx_for_usage_preflight(config)
     };
     let keep_failed = !trusted;
-    let global_inputs = match &task_inputs.global_inputs {
-        Some((entries, root)) => Some((
-            render_task_input_entries(entries, root, &tera_ctx, keep_failed)?,
-            root.clone(),
-        )),
-        None => None,
+    // In safe mode, entries that global or system config declares for a task only the operator
+    // wrote keep `env` and `vars`, as that task's own templates do (`Task::is_operators`).
+    let operators = task.is_operators();
+    let render = |(entries, root, global): &DeclaredTaskInputs| -> Result<DeclaredTaskInputs> {
+        let rendered =
+            render_task_input_entries(entries, root, &tera_ctx, keep_failed, operators && *global)?;
+        Ok((rendered, root.clone(), *global))
     };
+    let global_inputs = task_inputs.global_inputs.as_ref().map(render).transpose()?;
     let input_groups = task_inputs
         .input_groups
         .iter()
-        .map(|(name, (entries, root))| {
-            Ok((
-                name.clone(),
-                (
-                    render_task_input_entries(entries, root, &tera_ctx, keep_failed)?,
-                    root.clone(),
-                ),
-            ))
-        })
+        .map(|(name, declared)| Ok((name.clone(), render(declared)?)))
         .collect::<Result<_>>()?;
     let task_inputs = ResolvedTaskInputs {
         global_inputs,
@@ -6194,7 +6208,7 @@ async fn apply_task_config_inputs(
         &mut vec![],
         false,
     )?;
-    if let Some((global_inputs, root)) = &task_inputs.global_inputs {
+    if let Some((global_inputs, root, _)) = &task_inputs.global_inputs {
         sources.extend(expand_task_inputs(
             global_inputs,
             &task_inputs,
