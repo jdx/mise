@@ -398,6 +398,8 @@ assert_not_contains "cat ../outside/recorded/mise.toml" "PARANOID"
 assert_succeed "MISE_PARANOID=config MISE_TRUSTED_CONFIG_PATHS=$PWD mise set --file recorded/mise.toml PARANOID=1"
 assert_contains "cat ../outside/recorded/mise.toml" "PARANOID"
 assert "ls $MISE_STATE_DIR/trusted-configs" "$records_before"
+# the record the destination had is renewed for its new content, so it still loads on its own
+assert_contains "cd ../outside/recorded && MISE_PARANOID=config mise env" "PARANOID=1"
 assert_succeed "MISE_PARANOID=config mise trust --untrust $PWD/mise.toml"
 assert_succeed "MISE_PARANOID=config mise trust --untrust recorded/mise.toml"
 
