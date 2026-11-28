@@ -53,11 +53,23 @@ const PRIVATE_ARCHIVE_DIR_PREFIX: &str = ".install-";
 const PRIVATE_ARCHIVE_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Conda package info stored in the shared conda-packages section of lockfiles
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
 pub struct CondaPackageInfo {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
+    /// The checksum is the sha256 of a download, not one the channel gave:
+    /// it does not replace a pin `mise.lock` has, which is checked instead.
+    #[serde(skip)]
+    pub computed: bool,
+}
+
+/// Two records are the same when they name the same archive and pin, however
+/// the checksum was found: `computed` is never written to `mise.lock`.
+impl PartialEq for CondaPackageInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url && self.checksum == other.checksum
+    }
 }
 
 #[derive(Debug)]
@@ -989,14 +1001,14 @@ impl CondaBackend {
         // just installed, so that `--locked` installs can check it.
         for (record, archive) in all_records[..n_deps].iter().zip(&downloaded) {
             let basename = Self::record_basename(record);
+            let checksum = Self::format_checksum(record);
+            let computed = checksum.is_none();
             tv.conda_packages.insert(
                 (platform_key.to_string(), basename),
                 CondaPackageInfo {
                     url: lock_url(record.url.as_str()),
-                    checksum: Some(Self::pinned_checksum(
-                        Self::format_checksum(record),
-                        archive,
-                    )?),
+                    checksum: Some(Self::pinned_checksum(checksum, archive)?),
+                    computed,
                 },
             );
         }
@@ -1196,6 +1208,7 @@ impl CondaBackend {
         Ok(CondaPackageInfo {
             url: lock_url(&pkg_info.url),
             checksum: Self::checksum_for_lock(url, pkg_info.checksum.clone(), archive)?,
+            computed: false,
         })
     }
 
@@ -1659,19 +1672,23 @@ impl CondaBackend {
                 continue;
             }
             let basename = Self::record_basename(record);
-            let checksum = match Self::format_checksum(record) {
-                Some(checksum) => checksum,
-                None => Self::download_checksum(record.url.as_str())
-                    .await
-                    .wrap_err_with(|| {
-                        format!("failed to download conda package {basename} to hash it")
-                    })?,
+            let (checksum, computed) = match Self::format_checksum(record) {
+                Some(checksum) => (checksum, false),
+                None => (
+                    Self::download_checksum(record.url.as_str())
+                        .await
+                        .wrap_err_with(|| {
+                            format!("failed to download conda package {basename} to hash it")
+                        })?,
+                    true,
+                ),
             };
             result.insert(
                 basename,
                 CondaPackageInfo {
                     url: lock_url(record.url.as_str()),
                     checksum: Some(checksum),
+                    computed,
                 },
             );
         }
@@ -2075,12 +2092,14 @@ mod tests {
         let dependency = CondaPackageInfo {
             url: url.to_string(),
             checksum: Some("sha256:abcd".to_string()),
+            computed: false,
         };
         assert_eq!(
             CondaBackend::locked_dependency(&dependency, url, &archive).unwrap(),
             CondaPackageInfo {
                 url: plain.to_string(),
                 checksum: Some("sha256:abcd".to_string()),
+                computed: false,
             }
         );
 
@@ -2097,6 +2116,7 @@ mod tests {
             CondaPackageInfo {
                 url: plain.to_string(),
                 checksum: Some(sha256),
+                computed: false,
             }
         );
     }
@@ -2882,6 +2902,7 @@ mod tests {
         let recorded = super::CondaPackageInfo {
             url: format!("{plain}/zlib-1.3.1-h_2.conda"),
             checksum: None,
+            computed: false,
         };
         let main = format!("{login}/tool-1.0-h_0.conda");
         CondaBackend::check_locked_dependency(&key(login), &recorded, &main).unwrap();
@@ -2944,6 +2965,7 @@ mod tests {
         let package = |url: &str| super::CondaPackageInfo {
             url: url.to_string(),
             checksum: None,
+            computed: false,
         };
         let check = |key: &str, url: &str| {
             CondaBackend::check_locked_dependency(key, &package(url), main)
@@ -3070,6 +3092,7 @@ mod tests {
                 super::CondaPackageInfo {
                     url: dep_url.to_string(),
                     checksum: checksum.map(str::to_string),
+                    computed: false,
                 },
             );
             lockfile

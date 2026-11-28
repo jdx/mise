@@ -174,6 +174,28 @@ impl<'a> LockfileUpdate<'a> {
     }
 }
 
+/// The entry `lockfile` records for `short`@`version` with `options` and
+/// `backend` on `platform`: the one whose pins [`write_entry`] carries.
+pub(super) fn recorded_entry<'a>(
+    lockfile: &'a Lockfile,
+    short: &str,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    backend: &str,
+    platform: &str,
+) -> Option<&'a PlatformInfo> {
+    lockfile
+        .tools_for(short)
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry.version == version
+                    && entry.options == *options
+                    && entry.backend.as_deref().is_none_or(|b| b == backend)
+            })
+        })
+        .and_then(|entry| entry.platforms.get(platform))
+}
+
 /// Write `entry` into `lockfile`, as part of `update`: the lockfile it read
 /// is where pins recorded with a login are carried from.
 ///
@@ -211,17 +233,7 @@ pub(crate) async fn write_entry(
     } = entry;
     let tool = format!("{short}@{version}");
     let previous = &*update.read;
-    let recorded = previous
-        .tools_for(short)
-        .and_then(|entries| {
-            entries.iter().find(|entry| {
-                entry.version == version
-                    && entry.options == *options
-                    && entry.backend.as_deref().is_none_or(|b| b == backend)
-            })
-        })
-        .and_then(|entry| entry.platforms.get(platform))
-        .cloned();
+    let recorded = recorded_entry(previous, short, version, options, backend, platform).cloned();
     // Found by key, or by URL for a row an older mise keyed by file name alone.
     let recorded_conda: BTreeMap<String, CondaPackageInfo> = conda
         .iter()
@@ -328,7 +340,15 @@ pub(crate) async fn write_entry(
             if carried {
                 expected.push((pin.as_str(), LOCKED_CHECKSUM));
             }
-            expected.extend(resolved.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
+            // A checksum mise computed is of a download, not one the channel
+            // vouches for: the pin is what the archive is checked against.
+            expected.extend(
+                resolved
+                    .checksum
+                    .as_deref()
+                    .filter(|_| !resolved.computed)
+                    .map(|c| (c, RELEASE_CHECKSUM)),
+            );
             expected.extend(replaced.as_deref().map(|c| (c, LOCKED_CHECKSUM)));
             let sha256 = artifact_checksum(&download, None, None, &expected)
                 .await
@@ -374,6 +394,7 @@ pub(crate) async fn write_entry(
                 CondaPackageInfo {
                     url,
                     checksum: Some(checksum),
+                    computed: false,
                 },
             ));
         }
@@ -455,8 +476,9 @@ fn conda_check_error(error: &eyre::Report) -> String {
 /// `resolved`, the package as resolved: with the pin of `recorded`, its record
 /// in the lockfile the update read, when that was written with the channel's
 /// login and names the same URL without it (leaving the login out does not
-/// re-pin it), else, when the channel gives no checksum for it or one of
-/// another algorithm, with the pin of the record for the same URL that the
+/// re-pin it), else, when the channel gives no checksum for it (mise's own
+/// sha256 of a download does not re-pin it) or one of another algorithm,
+/// with the pin of the record for the same URL that the
 /// lockfile the update read has, or failing that `lockfile` (replacing the
 /// record would drop the pin a locked install checks the package against, and
 /// a checksum of another algorithm says nothing about the bytes it names).
@@ -489,13 +511,15 @@ fn conda_package_to_write(
         .filter_map(|existing| existing.checksum.as_deref())
         // A malformed pin pins nothing: it is what `mise lock` repairs.
         .find(|pin| crate::hash::is_well_formed_checksum(pin))
-        && package
-            .checksum
-            .as_deref()
-            .is_none_or(|new| checksum_algorithm(new) != checksum_algorithm(pin))
+        && (package.computed
+            || package
+                .checksum
+                .as_deref()
+                .is_none_or(|new| checksum_algorithm(new) != checksum_algorithm(pin)))
     {
         package.checksum = Some(pin.to_string());
     }
+    package.computed = false;
     package
 }
 
@@ -743,6 +767,7 @@ mod tests {
                 CondaPackageInfo {
                     url: with_login(&url),
                     checksum: Some(pin.into()),
+                    computed: false,
                 },
             );
             let before = lockfile.clone();
@@ -751,6 +776,7 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: None,
+                    computed: false,
                 },
             )]);
             let mut update = LockfileUpdate::merging(&lockfile);
@@ -767,6 +793,7 @@ mod tests {
                     Some(&CondaPackageInfo {
                         url: url.clone(),
                         checksum: Some(ARTIFACT_SHA256.into()),
+                        computed: false,
                     })
                 );
             } else {
@@ -802,12 +829,14 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: Some(pin.into()),
+                    computed: false,
                 },
             );
             let before = lockfile.clone();
             let resolved = CondaPackageInfo {
                 url: url.clone(),
                 checksum: Some(ARTIFACT_SHA256.into()),
+                computed: false,
             };
             let conda = BTreeMap::from([("zlib-1.3-h0_0".to_string(), resolved.clone())]);
             let mut update = LockfileUpdate::merging(&lockfile);
@@ -873,12 +902,14 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: Some(pin.into()),
+                    computed: false,
                 },
             );
             let before = lockfile.clone();
             let resolved = CondaPackageInfo {
                 url: url.clone(),
                 checksum: Some(ARTIFACT_SHA256.into()),
+                computed: false,
             };
             let conda = BTreeMap::from([("zlib-1.3-h0_0".to_string(), resolved.clone())]);
             let mut update = LockfileUpdate::merging(&lockfile);
@@ -910,6 +941,80 @@ mod tests {
         }
     }
 
+    /// A package the channel gives no checksum for is pinned by the sha256 of
+    /// a download, which does not replace the sha256 `mise.lock` pins it by:
+    /// the pin is kept once the archive matches it, and other bytes fail the
+    /// update, leaving the lockfile as it was.
+    #[tokio::test]
+    async fn a_computed_conda_checksum_does_not_replace_the_recorded_pin() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/channel/linux-64/zlib-1.3-h0_0.conda")
+            .with_body("artifact")
+            .create_async()
+            .await;
+        let request = request("conda:fixture", Some(&format!("{}/channel", server.url())));
+        let options = BTreeMap::new();
+        let url = format!("{}/channel/linux-64/zlib-1.3-h0_0.conda", server.url());
+        let info = PlatformInfo {
+            url: Some(format!(
+                "{}/channel/linux-64/fixture-1.0-h0_0.conda",
+                server.url()
+            )),
+            checksum: Some(OTHER_SHA256.into()),
+            conda_deps: Some(vec!["zlib-1.3-h0_0".into()]),
+            ..Default::default()
+        };
+        // The channel serves other bytes than the pin names, and mise hashes
+        // what it downloaded; the right pin is kept over another hash.
+        for (pin, computed, ok) in [
+            (ARTIFACT_SHA256, OTHER_SHA256, true),
+            (OTHER_SHA256, ARTIFACT_SHA256, false),
+        ] {
+            let mut lockfile = Lockfile::default();
+            let recorded = CondaPackageInfo {
+                url: url.clone(),
+                checksum: Some(pin.into()),
+                computed: false,
+            };
+            lockfile.set_conda_package(PLATFORM, "zlib-1.3-h0_0", recorded.clone());
+            let before = lockfile.clone();
+            let resolved = CondaPackageInfo {
+                url: url.clone(),
+                checksum: Some(computed.into()),
+                computed: true,
+            };
+            let conda = BTreeMap::from([("zlib-1.3-h0_0".to_string(), resolved)]);
+            let mut update = LockfileUpdate::merging(&lockfile);
+            let result = write_entry(
+                &mut lockfile,
+                &mut update,
+                entry(
+                    &request,
+                    "conda:fixture",
+                    &options,
+                    Some(info.clone()),
+                    conda,
+                ),
+            )
+            .await;
+            if ok {
+                result.unwrap();
+                assert_eq!(
+                    lockfile.get_conda_package(PLATFORM, "zlib-1.3-h0_0"),
+                    Some(&recorded)
+                );
+            } else {
+                let error = result.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(leaves_lockfile_unwritten(&error), "{message}");
+                assert!(message.contains("conda package zlib-1.3-h0_0"), "{message}");
+                assert!(message.contains(OTHER_SHA256), "{message}");
+                assert_eq!(format!("{lockfile:?}"), format!("{before:?}"));
+            }
+        }
+    }
+
     /// A channel that now gives only an md5 for a package the lockfile pinned
     /// by sha256 does not weaken the pin: the sha256 is kept, under the key that
     /// names the channel even when an older mise keyed the row by file name
@@ -935,6 +1040,7 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: Some(pin.into()),
+                    computed: false,
                 },
             );
             let before = lockfile.clone();
@@ -943,6 +1049,7 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: Some(ARTIFACT_MD5.into()),
+                    computed: false,
                 },
             )]);
             let mut update = LockfileUpdate::merging(&lockfile);
@@ -959,6 +1066,7 @@ mod tests {
                     Some(&CondaPackageInfo {
                         url: url.clone(),
                         checksum: Some(ARTIFACT_SHA256.into()),
+                        computed: false,
                     })
                 );
             } else {
@@ -1009,6 +1117,7 @@ mod tests {
                 CondaPackageInfo {
                     url: with_login(&url),
                     checksum: Some(pin.into()),
+                    computed: false,
                 },
             );
             let before = lockfile.clone();
@@ -1032,6 +1141,7 @@ mod tests {
                     Some(&CondaPackageInfo {
                         url: url.clone(),
                         checksum: Some(ARTIFACT_SHA256.into()),
+                        computed: false,
                     })
                 );
             } else {
@@ -1216,6 +1326,7 @@ mod tests {
         CondaPackageInfo {
             url: format!("https://conda.example/{channel}/linux-64/zlib-1.3-h0_0.conda"),
             checksum: Some(format!("sha256:{channel}")),
+            computed: false,
         }
     }
 
@@ -1308,6 +1419,7 @@ mod tests {
         let zlib = |checksum: Option<&str>| CondaPackageInfo {
             url: url.clone(),
             checksum: checksum.map(str::to_string),
+            computed: false,
         };
         let mut read = Lockfile::default();
         conda_entry(&mut read, "fixture", "1.0");

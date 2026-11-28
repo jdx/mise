@@ -1427,14 +1427,19 @@ impl Lock {
         } = target;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         let mut resolved = lockfile.clone();
+        // A merge drops stale tools, and the conda records only they name,
+        // before it resolves: the pins it checks are the ones left.
+        if !run.setup.generate {
+            self.prune_stale_entries_if_needed(&mut resolved, configured_selectors.as_ref());
+        }
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
         let (results, resolution_errors, update) = self
             .resolve_into_lockfile(run, &resolvable, target_platforms, &mut resolved, &withheld)
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         if let Some(update) = update {
-            // Check the merge against what the run would write: the write
-            // path drops stale tools before the merge and stale versions after.
+            // Check the result against what the run would write, with stale
+            // tools and stale versions dropped.
             let mut pruned = resolved.clone();
             self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
             self.prune_stale_versions(&mut pruned, &resolvable)?;

@@ -1785,6 +1785,7 @@ fn add_test_conda_package(lockfile: &mut Lockfile, platform: &str, basename: &st
         CondaPackageInfo {
             url: format!("https://example.com/{basename}.conda"),
             checksum: Some(format!("sha256:{basename}")),
+            computed: false,
         },
     );
 }
@@ -1852,6 +1853,7 @@ fn conda_package_urls_are_written_without_a_login() {
         CondaPackageInfo {
             url: format!("https://ci:token@conda.example/channel/{dependency}.conda"),
             checksum: Some(format!("sha256:{dependency}")),
+            computed: false,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -4213,6 +4215,7 @@ fn test_conda_packages_serialization() {
         CondaPackageInfo {
             url: "https://example.com/ncurses.conda".to_string(),
             checksum: Some("sha256:abc123".to_string()),
+            computed: false,
         },
     );
 
@@ -4289,6 +4292,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/referenced.conda".to_string(),
             checksum: Some("sha256:abc123".to_string()),
+            computed: false,
         },
     );
     lockfile.set_conda_package(
@@ -4297,6 +4301,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/unreferenced.conda".to_string(),
             checksum: Some("sha256:def456".to_string()),
+            computed: false,
         },
     );
     lockfile.set_conda_package(
@@ -4305,6 +4310,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/orphan.conda".to_string(),
             checksum: None,
+            computed: false,
         },
     );
 
@@ -6188,6 +6194,7 @@ fn test_lockfile_write_refuses_credential_queries() {
             CondaPackageInfo {
                 url: "https://conda.example.com/pkg.conda?token=s3cret".to_string(),
                 checksum: None,
+                computed: false,
             },
         )]),
     );
@@ -6445,6 +6452,40 @@ fn tv_with_locked_download(backend: &str, version: &str, url: &str) -> ToolVersi
         },
     );
     tv
+}
+
+/// A checksum with no algorithm, which no download can be checked against,
+/// is not kept as the pin of an artifact a locked install downloads: the
+/// sha256 of what the download served replaces it.
+#[tokio::test]
+async fn locked_download_replaces_a_checksum_with_no_algorithm() {
+    let mut server = mockito::Server::new_async().await;
+    let served = server
+        .mock("GET", "/bare/t.tar.gz")
+        .with_body("artifact")
+        .expect(1)
+        .create_async()
+        .await;
+    let url = format!("{}/bare/t.tar.gz", server.url());
+    let mut tv = tv_with_locked_download("github:owner/repo", "1.0.0", &url);
+    let info = tv
+        .lock_platforms
+        .get_mut(&Platform::current().to_key())
+        .unwrap();
+    info.checksum = Some("0123abcd".to_string());
+    info.checksum_source = Some(ChecksumSource::VersionsHost);
+
+    check_locked_downloads("repo", "1.0.0", info).await.unwrap();
+
+    served.assert_async().await;
+    assert_eq!(
+        info.checksum,
+        Some(format!(
+            "sha256:{}",
+            crate::hash::hash_sha256_to_str("artifact")
+        ))
+    );
+    assert_eq!(info.checksum_source, None);
 }
 
 /// After an install in merge mode, a version a locked install could not

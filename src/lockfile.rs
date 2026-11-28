@@ -1804,7 +1804,7 @@ pub(crate) async fn check_locked_downloads(
 }
 
 /// Download `download` and check it against `checksum`, which becomes its
-/// sha256 when it is missing, md5 or sha1.
+/// sha256 when it is missing, md5 or sha1, or names no algorithm mise checks.
 async fn locked_download_checksum(
     download: &LockedDownload,
     checksum: &mut Option<String>,
@@ -1828,10 +1828,10 @@ async fn locked_download_checksum(
     fetched
         .await
         .wrap_err_with(|| crate::backend::github::lost_login_error(&download.name, &url))?;
-    if checksum
-        .as_deref()
-        .is_none_or(crate::backend::static_helpers::is_weak_checksum)
-    {
+    if checksum.as_deref().is_none_or(|checksum| {
+        !crate::hash::is_verifiable_checksum(checksum)
+            || crate::backend::static_helpers::is_weak_checksum(checksum)
+    }) {
         *checksum = Some(format!(
             "sha256:{}",
             crate::hash::file_hash_sha256(&path, None)?
@@ -2531,7 +2531,11 @@ impl TryFrom<toml::Value> for CondaPackageInfo {
                     Some(toml::Value::String(s)) => Some(s),
                     _ => None,
                 };
-                Ok(CondaPackageInfo { url, checksum })
+                Ok(CondaPackageInfo {
+                    url,
+                    checksum,
+                    computed: false,
+                })
             }
             _ => bail!("unsupported conda package info format"),
         }
