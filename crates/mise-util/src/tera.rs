@@ -167,6 +167,15 @@ pub fn unescape_template_syntax(text: &str) -> std::borrow::Cow<'_, str> {
             copied = at;
         } else if let Some(end) = raw_block_end(rest) {
             at = start + end;
+        } else if let Some(end) = ["}}", "%}", "#}"]
+            .into_iter()
+            .zip(["{{", "{%", "{#"])
+            .find(|(_, open)| rest.starts_with(open))
+            .and_then(|(close, _)| template_tag_end(rest, close))
+        {
+            // a tag the user wrote, whose string literals can hold what looks like an escape
+            // or a `{% raw %}` tag
+            at = start + end;
         } else {
             at = start + 1;
         }

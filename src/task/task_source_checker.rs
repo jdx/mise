@@ -847,6 +847,20 @@ fn glob_components(pattern: &str, windows: bool) -> Vec<&str> {
     components
 }
 
+/// `pattern` as a gitignore line ([`OverrideBuilder::add`]) that keeps its trailing spaces. A
+/// gitignore line drops them unless the last one is escaped, so `*.test ` would select `a.test`;
+/// this escapes that space, unless the pattern already does.
+fn keep_trailing_space(pattern: &str) -> std::borrow::Cow<'_, str> {
+    let Some(body) = pattern.strip_suffix(' ') else {
+        return pattern.into();
+    };
+    let backslashes = body.len() - body.trim_end_matches('\\').len();
+    if backslashes % 2 == 1 {
+        return pattern.into();
+    }
+    format!("{body}\\ ").into()
+}
+
 fn build_glob_walker(
     base: PathBuf,
     glob_pattern: String,
@@ -866,18 +880,9 @@ fn build_glob_walker(
     if override_pattern.starts_with(['!', '#']) {
         override_pattern.insert(0, '\\');
     }
-    // A gitignore line also drops its trailing spaces unless the last one is escaped, so
-    // `*.test ` would select `a.test`. Escape it, unless the pattern already does.
-    if override_pattern.ends_with(' ') {
-        let body = &override_pattern[..override_pattern.len() - 1];
-        let backslashes = body.len() - body.trim_end_matches('\\').len();
-        if backslashes % 2 == 0 {
-            override_pattern.insert(override_pattern.len() - 1, '\\');
-        }
-    }
     let mut overrides = OverrideBuilder::new(&base);
     overrides.case_insensitive(case_insensitive)?;
-    overrides.add(&override_pattern)?;
+    overrides.add(&keep_trailing_space(&override_pattern))?;
 
     // Components before the first `**` match one directory level each, so a
     // directory at that depth whose name fails its component can hold no
@@ -1105,7 +1110,7 @@ impl DirPruner {
                     format!("/{subtree}")
                 };
                 let mut builder = OverrideBuilder::new(&normalized_root);
-                if builder.add(&anchored).is_ok()
+                if builder.add(&keep_trailing_space(&anchored)).is_ok()
                     && let Ok(matcher) = builder.build()
                 {
                     excluded.push(matcher);
@@ -1206,7 +1211,7 @@ pub(crate) fn build_output_matcher(root: &Path, outputs: &[String]) -> Result<Ov
         // Output callers already propagate matcher errors and conservatively
         // treat the task as stale, so keep malformed patterns visible here.
         for output in expand_glob_braces(&output)? {
-            builder.add(&output)?;
+            builder.add(&keep_trailing_space(&output))?;
             let descendant = if let Some(body) = output.strip_prefix('!') {
                 format!("!{body}/**")
             } else if let Some(body) = output.strip_prefix("\\!") {
@@ -2644,6 +2649,17 @@ mod tests {
         assert!(!is_output(&matcher, &root.join("dist/app.map"), false));
         assert!(is_output(&matcher, &root.join("dist/nested/app.js"), false));
         assert!(is_output(&matcher, &root.join("dist/keep.map"), false));
+    }
+
+    /// The output matcher keeps a pattern's trailing spaces, as the walker that finds the
+    /// outputs does, so a file it found is not then left out of the output hash and cache.
+    #[test]
+    fn output_matcher_keeps_trailing_spaces() {
+        let root = Path::new("/project");
+        let matcher = build_output_matcher(root, &["dist/*.test ".to_string()]).unwrap();
+
+        assert!(is_output(&matcher, &root.join("dist/a.test "), false));
+        assert!(!is_output(&matcher, &root.join("dist/a.test"), false));
     }
 
     #[test]

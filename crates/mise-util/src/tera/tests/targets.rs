@@ -350,6 +350,14 @@ fn test_unescape_template_syntax_skips_raw_blocks() {
         unescape_template_syntax(&format!(r#"a{{{{ "{{" }}}}{raw}b{{{{ "{{%" }}}}"#)),
         format!("a{{{raw}b{{%")
     );
+    // a `{% raw %}` or an escape inside a string literal of a tag is not one
+    let quoted = r#"{{ version ~ "{% raw %}" }}"#;
+    assert_eq!(
+        unescape_template_syntax(&format!(r#"{quoted}a{{{{ "{{" }}}}.exe"#)),
+        format!("{quoted}a{{.exe")
+    );
+    let quoted = r#"{{ version ~ '{{ "{" }}' }}"#;
+    assert_eq!(unescape_template_syntax(quoted), quoted);
     assert!(matches!(
         unescape_template_syntax("{{ version }}"),
         std::borrow::Cow::Borrowed(_)
