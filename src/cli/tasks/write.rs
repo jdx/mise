@@ -524,8 +524,9 @@ pub(super) async fn find_definitions(name: &str) -> Result<Vec<Definition>> {
 /// Applies the filters task discovery does, so a file mise would not load as a task is never one.
 fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<PathBuf>> {
     let excludes = config::task_excludes_for_dir(root, &config.config_files)?;
+    let (includes, bounds) = config::task_includes_and_bounds_for_dir(root, &config.config_files)?;
     let mut scripts = vec![];
-    for include in config::task_includes_for_dir(root, &config.config_files)? {
+    for include in includes {
         if !include.is_dir() || config::is_task_path_excluded(&include, &excludes) {
             continue;
         }
@@ -554,6 +555,9 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
             });
             if in_include
                 && path.is_file()
+                // Where the script resolves is checked before anything opens it, as discovery
+                // does: in safe mode a link out of the project is the user's file, not a task.
+                && !config::skip_task_file_outside(&path, bounds.as_deref())
                 && file::is_executable(&path)
                 && !is_toml(&path)
                 && !config::is_task_path_excluded(&path, &excludes)

@@ -1151,7 +1151,7 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
     }
     // Set either way: a project tool reached from a global tool's work (a dependency, say)
     // must not run in that tool's trusted scope.
-    let trusted = !crate::config::is_safe_mode_project_tool(ba);
+    let trusted = !crate::config::safe_mode_withholds_credentials(ba);
     mise_util::untrusted_hosts::with_tool_scope(trusted, future).await
 }
 
