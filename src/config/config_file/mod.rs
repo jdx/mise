@@ -1868,6 +1868,12 @@ pub fn trust_after_write(path: &Path, trusted_before: bool) -> Result<()> {
     if Settings::safe_mode() || config::is_global_config_write(path) {
         return Ok(());
     }
+    // A write through a link that leaves the project was approved by that project's trust, which
+    // the guard required before the command. The file it reached belongs to wherever the link
+    // leads, and the trust recorded here would go to that place, so nothing is recorded.
+    if write_leaves_its_project(path) {
+        return Ok(());
+    }
     let config_root = config_trust_root(path);
     trust(&config_root)?;
     if !trusted_before {
@@ -1954,6 +1960,44 @@ fn in_state_dir(destination: &Path) -> bool {
 /// the destination this check saw even if a link changes afterwards. That narrows the window to
 /// the write itself but does not close it: mise opens the file by its path, not through a
 /// directory it holds open.
+/// The project that [`checked_write_destination`] checks a write to `path` against, when a link
+/// lies between that project and the file. `abs` is `path` made absolute.
+///
+/// The project is the one a config in this directory would be found in. A file mise does not
+/// look for there, such as `.mise/mise.local.toml`, is its own root by name, which would leave a
+/// linked `.mise` out of the directories checked; the config mise reads there, here
+/// `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are asked
+/// and the outermost project wins: a link at the file alone makes that file's own root, `.mise`,
+/// its project, and `.mise` may itself be a link out of the project. A root that is a link, such
+/// as a `sub` holding `sub/mise.toml`, is checked from the project around it.
+fn write_guard_project(path: &Path, abs: &Path) -> Option<PathBuf> {
+    [
+        config_root::linked_project(path),
+        config_root::linked_lockfile_project(abs),
+        config_root::project_around_linked_root(abs),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|project| project.components().count())
+}
+
+/// Whether a write to `path` reaches a file outside the project [`checked_write_destination`]
+/// checked it against, through a link the project holds. Such a write was approved by that
+/// project's trust, and the file it reached belongs to wherever the link leads. A path that
+/// cannot be resolved counts as leaving.
+fn write_leaves_its_project(path: &Path) -> bool {
+    let Ok(abs) = path.absolutize() else {
+        return true;
+    };
+    let Some(project) = write_guard_project(path, &abs) else {
+        return false;
+    };
+    match (project.canonicalize(), file::atomic_write_target(path)) {
+        (Ok(project), Ok(target)) => !target.starts_with(project),
+        _ => true,
+    }
+}
+
 pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     refuse_parent_dir_out_of_link("write", path)?;
     // The directory is resolved from the absolute path: a bare file name such as `mise.toml`
@@ -1961,21 +2005,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // resolved through the part of it that exists, so a link above it is judged where it leads.
     let abs = path.absolutize()?;
     let dir = abs.parent().map(file::desymlink_path);
-    // The project is the one a config in this directory would be found in. A file mise does not
-    // look for there, such as `.mise/mise.local.toml`, is its own root by name, which would leave
-    // a linked `.mise` out of the directories checked; the config mise reads there, here
-    // `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are
-    // asked and the outermost project wins: a link at the file alone makes that file's own root,
-    // `.mise`, its project, and `.mise` may itself be a link out of the project. A root that is
-    // a link, such as a `sub` holding `sub/mise.toml`, is checked from the project around it.
-    let linked_project = [
-        config_root::linked_project(path),
-        config_root::linked_lockfile_project(&abs),
-        config_root::project_around_linked_root(&abs),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by_key(|project| project.components().count());
+    let linked_project = write_guard_project(path, &abs);
     let dir_leads_out = linked_project.as_ref().is_some_and(|project| {
         let project = project.canonicalize().ok();
         !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
@@ -2054,10 +2084,22 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
         Some(project) => is_trusted(project),
         None => is_path_trusted(path),
     };
-    let project = linked_project.unwrap_or_else(|| config_trust_root(path));
-    if trusted && !trusted_by_this_command(&project) {
+    if trusted && !trusted_by_this_command(linked_project.as_deref().unwrap_or(path)) {
         return Ok(target);
     }
+    // Paranoid mode approves a config by its content, which `mise trust` records for each file,
+    // not for the directory whose trust is asked here, so only `trusted_config_paths` approves it.
+    if let Some(project) = &linked_project
+        && Settings::get().paranoid.config()
+    {
+        return Err(eyre!(
+            "refusing to write {} through {through} to {}: the link leaves the project, and paranoid mode cannot approve it: it approves a file by its content, and a link inside a project is that project's to change. Check where the link leads, add {} to `trusted_config_paths` and run the command again, or replace the link with a regular file",
+            style::display_path_escaped(path),
+            style::display_path_escaped(&target),
+            style::display_path_escaped(project)
+        ));
+    }
+    let project = linked_project.unwrap_or_else(|| config_trust_root(path));
     Err(eyre!(
         "refusing to write {} through {through} to {}: the link leaves the project, and mise follows such a link only for a project that was trusted before this command. Check where the link leads, run `mise trust` in {} and run the command again, or replace the link with a regular file",
         style::display_path_escaped(path),

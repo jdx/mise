@@ -99,7 +99,9 @@ impl Toolset {
     }
 
     /// A lazy tool's dependencies are commonly lazy themselves, so nothing else
-    /// installs them and the provider alone fails its dependency preflight.
+    /// installs them and the provider alone fails its dependency preflight. A shim is a
+    /// typed command, so a dependency is installed as [`may_install_unasked`] allows one for
+    /// a shim: under a task hook, only one that a trusted config asks for.
     async fn lazy_install_requests(
         &self,
         config: &Arc<Config>,
@@ -114,7 +116,10 @@ impl Toolset {
             for candidate in &missing {
                 // Keyed on the request, not the backend: the preflight requires every
                 // configured version of a dependency, not just the first one.
-                if declarations.matches(candidate.ba()) && !requests.contains(&candidate.request) {
+                if declarations.matches(candidate.ba())
+                    && may_install_unasked(candidate, true)
+                    && !requests.contains(&candidate.request)
+                {
                     requests.push(candidate.request.clone());
                 }
             }
@@ -130,6 +135,10 @@ impl Toolset {
         let Some(tv) = self.missing_lazy_bin_provider(config, bin_name).await? else {
             return Ok(None);
         };
+        // The provider passes the same check as its dependencies.
+        if !may_install_unasked(&tv, true) {
+            return Ok(None);
+        }
         // The batch can span scopes, so each tool resolves its own destination rather
         // than inheriting the provider's. The provider's own directory is still needed
         // to explain a failure that is caused by writing outside the user's install dir.
