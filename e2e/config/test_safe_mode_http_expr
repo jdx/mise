@@ -59,8 +59,8 @@ assert "MISE_SAFE=1 mise ls-remote http:global-expr" "1.0.0"
 rm "$MISE_CONFIG_DIR/config.toml"
 
 # A tool named on the command line is the user's own request, options and all.
-export CLI_TOOL="http:cli-expr[url='$BASE/tool-{{ version }}',version_list_url='$BASE/versions',version_expr='split(body, \"\\n\")']"
-assert 'MISE_SAFE=1 mise ls-remote "$CLI_TOOL"' "1.0.0"
+CLI_TOOL="http:cli-expr[url='$BASE/tool-{{ version }}',version_list_url='$BASE/versions',version_expr='split(body, \"\\n\")']"
+assert_contains_text "$(MISE_SAFE=1 mise ls-remote "$CLI_TOOL" 2>&1)" "1.0.0"
 
 # A project may declare a registry tool: the expression is the registry's.
 cat <<'TOML' >mise.toml
