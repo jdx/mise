@@ -112,21 +112,30 @@ fn ensure_versions_are_not_templates(
     Ok(())
 }
 
-/// The most tool versions a config file, and the config files together, may request.
+/// The most tool versions a config file, and the config files together, may request: the
+/// `tool_request_limit` setting, with `0` for no limit.
 ///
 /// `.tool-versions`, idiomatic version files and plain `[tools]` entries load without trust, and
 /// every request is resolved whenever the toolset is built (on each prompt under `mise activate`),
 /// which costs far more time and memory than the few bytes it takes to write one. Real configs
-/// name tens of tools, mise's own about thirty; 1000 leaves room for far larger ones while
-/// keeping the cost of a hostile file to a fraction of a second.
-const MAX_TOOL_REQUESTS: usize = 1000;
+/// name tens of tools, mise's own about thirty; the default of 1000 leaves room for far larger
+/// ones while keeping the cost of a hostile file to a fraction of a second. The setting is
+/// global-only, so a project cannot raise it for itself.
+fn max_tool_requests() -> usize {
+    match Settings::get().tool_request_limit {
+        0 => usize::MAX,
+        limit => usize::try_from(limit).unwrap_or(usize::MAX),
+    }
+}
 
-/// Refuse a config file that requests more than [`MAX_TOOL_REQUESTS`] tool versions, before any
+/// Refuse a config file that requests more than [`max_tool_requests`] tool versions, before any
 /// of the requests is built.
 fn ensure_tool_request_count(path: &Path, count: usize) -> Result<()> {
-    if count > MAX_TOOL_REQUESTS {
+    let limit = max_tool_requests();
+    if count > limit {
         return Err(eyre!(
-            "{} requests {count} tool versions, a config file may request {MAX_TOOL_REQUESTS}",
+            "{} requests {count} tool versions, a config file may request {limit}; \
+             raise the tool_request_limit setting to allow more",
             display_path(path)
         ));
     }
@@ -142,16 +151,28 @@ fn ensure_tool_request_count(path: &Path, count: usize) -> Result<()> {
 /// Past the bound, the closer files win: the tools that would take the count over, and every
 /// file below them, are left out with a warning rather than refused. The config still loads, so
 /// `mise use` and `mise unuse` can still fix it, and the requests that are built stay bounded.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct EffectiveToolRequests {
     named: HashSet<Arc<BackendArg>>,
     count: usize,
+    limit: usize,
     full: bool,
+}
+
+impl Default for EffectiveToolRequests {
+    fn default() -> Self {
+        Self {
+            named: HashSet::new(),
+            count: 0,
+            limit: max_tool_requests(),
+            full: false,
+        }
+    }
 }
 
 impl EffectiveToolRequests {
     /// Drop from `tools` the tools a higher-priority file named, and those that would take the
-    /// count over [`MAX_TOOL_REQUESTS`]; count the rest.
+    /// count over [`max_tool_requests`]; count the rest.
     pub(crate) fn add<V>(
         &mut self,
         path: &Path,
@@ -162,7 +183,7 @@ impl EffectiveToolRequests {
         let mut ignored = 0;
         tools.retain(|ba, v| {
             let n = requests(v);
-            if self.full || self.count + n > MAX_TOOL_REQUESTS {
+            if self.full || self.count.saturating_add(n) > self.limit {
                 self.full = true;
                 ignored += n;
                 return false;
@@ -172,7 +193,7 @@ impl EffectiveToolRequests {
             true
         });
         if ignored > 0 {
-            warn_over_bound(path, &format!("{ignored} tool versions"));
+            self.warn_over_bound(path, &format!("{ignored} tool versions"));
         }
     }
 
@@ -184,15 +205,17 @@ impl EffectiveToolRequests {
 
     /// Leave out a file below the bound, with a warning.
     pub(crate) fn skip(&self, path: &Path) {
-        warn_over_bound(path, "its tools");
+        self.warn_over_bound(path, "its tools");
     }
-}
 
-fn warn_over_bound(path: &Path, what: &str) {
-    warn_once!(
-        "ignoring {what} in {}: the config files request more than {MAX_TOOL_REQUESTS} tool versions together",
-        display_path(path)
-    );
+    fn warn_over_bound(&self, path: &Path, what: &str) {
+        warn_once!(
+            "ignoring {what} in {}: the config files request more than {} tool versions together; \
+             raise the tool_request_limit setting to allow more",
+            display_path(path),
+            self.limit
+        );
+    }
 }
 
 /// A templated tool entry's options as written and as the config that declares them renders
@@ -2129,6 +2152,7 @@ mod tests {
 
     #[test]
     fn only_tool_requests_that_take_effect_count_toward_the_bound() {
+        let _settings = crate::test::SettingsGuard::lock();
         let files = |sizes: &[(&str, usize)]| {
             sizes
                 .iter()
@@ -2157,7 +2181,7 @@ mod tests {
         let parents: &[&[(&str, usize)]] = &[&[("node", 1)], &[("node", 600)], &[("python", 500)]];
         assert_eq!(total(parents).1, 501);
         let at_limit: &[&[(&str, usize)]] = &[&[("node", 600)], &[("python", 400)]];
-        assert_eq!(total(at_limit).1, MAX_TOOL_REQUESTS);
+        assert_eq!(total(at_limit).1, 1000);
         // past the bound the closer files win, and nothing below the bound is kept
         let spread: &[&[(&str, usize)]] = &[
             &[("node", 600)],
@@ -2177,6 +2201,38 @@ mod tests {
             ["python"]
         );
         assert!(effective.named.contains(&BackendArg::from("node")));
+    }
+
+    /// The `tool_request_limit` setting moves the bound for a file and for the files together,
+    /// and `0` lifts it.
+    #[test]
+    fn the_tool_request_limit_setting_moves_the_bound() {
+        use confique::Layer;
+        let _settings = crate::test::SettingsGuard::lock();
+        let set_limit = |limit| {
+            let mut settings = crate::config::settings::SettingsPartial::empty();
+            settings.tool_request_limit = Some(limit);
+            Settings::reset(Some(settings));
+        };
+        let path = Path::new("mise.toml");
+        let node = || IndexMap::from([(Arc::new(BackendArg::from("node")), vec![(); 5])]);
+
+        set_limit(4);
+        let err = ensure_tool_request_count(path, 5).unwrap_err().to_string();
+        assert!(err.contains("may request 4"), "{err}");
+        assert!(err.contains("tool_request_limit"), "{err}");
+        let mut effective = EffectiveToolRequests::default();
+        let mut tools = node();
+        effective.add(path, &mut tools, Vec::len);
+        assert!(tools.is_empty() && effective.is_full());
+
+        set_limit(0);
+        ensure_tool_request_count(path, 1_000_000).unwrap();
+        let mut effective = EffectiveToolRequests::default();
+        let mut tools = node();
+        effective.add(path, &mut tools, Vec::len);
+        assert_eq!(tools.len(), 1);
+        assert!(!effective.is_full());
     }
 
     #[tokio::test]

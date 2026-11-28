@@ -5431,7 +5431,8 @@ run = "cargo build"
     /// their number is bounded like the versions of a `.tool-versions`.
     #[test]
     fn test_too_many_tool_versions_are_refused() {
-        let limit = super::super::MAX_TOOL_REQUESTS;
+        let _settings = crate::test::SettingsGuard::lock();
+        let limit = super::super::max_tool_requests();
         let tools = |n: usize| format!("[tools]\nnode = [{}]\n", "\"1\",".repeat(n));
 
         let trs = parse(tools(limit)).to_tool_request_set().unwrap();
@@ -5445,7 +5446,8 @@ run = "cargo build"
     /// file stays one that loads.
     #[test]
     fn test_save_refuses_a_file_that_would_not_load() {
-        let limit = super::super::MAX_TOOL_REQUESTS;
+        let _settings = crate::test::SettingsGuard::lock();
+        let limit = super::super::max_tool_requests();
         let cfg = parse(format!("[tools]\nnode = [{}]\n", "\"1\",".repeat(limit)));
         let python: Arc<BackendArg> = Arc::new("python".into());
         let request = ToolRequest::new_version_for_test(python.clone(), "3", ToolSource::Unknown);

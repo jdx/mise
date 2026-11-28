@@ -832,8 +832,9 @@ mod tests {
     /// number of them is bounded, whether they name one tool or many.
     #[test]
     fn too_many_versions_are_refused() {
+        let _settings = crate::test::SettingsGuard::lock();
         let path = PathBuf::from("/tmp/.tool-versions");
-        let limit = super::super::MAX_TOOL_REQUESTS;
+        let limit = super::super::max_tool_requests();
         let one_tool = |n: usize| format!("node{}\n", " 1".repeat(n));
         let many_tools = |n: usize| (0..n).map(|i| format!("tool{i} 1\n")).collect::<String>();
 
@@ -852,9 +853,10 @@ mod tests {
     /// file stays one that loads.
     #[test]
     fn save_refuses_a_file_that_would_not_load() {
+        let _settings = crate::test::SettingsGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".tool-versions");
-        let body = format!("node{}\n", " 1".repeat(super::super::MAX_TOOL_REQUESTS));
+        let body = format!("node{}\n", " 1".repeat(super::super::max_tool_requests()));
         file::write(&path, &body).unwrap();
         let tv = ToolVersions::parse_str(&body, path.clone()).unwrap();
         let python: Arc<BackendArg> = Arc::new("python".into());
