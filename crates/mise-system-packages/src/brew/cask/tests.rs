@@ -11847,6 +11847,20 @@ fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
         unreadable_app_version_reason(&app),
         "skipped: installed app version is unreadable"
     );
+    // A group the current user is in may write, as `open_trusted_directory`
+    // allows; a file is not a directory the reader walks through.
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o775))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    let file_app = tmp.path().join("File.app");
+    std::fs::write(&file_app, "")?;
+    std::fs::set_permissions(&file_app, std::fs::Permissions::from_mode(0o666))?;
+    assert_eq!(
+        unreadable_app_version_reason(&file_app),
+        "skipped: installed app version is unreadable"
+    );
     std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o777))?;
     assert_eq!(
         unreadable_app_version_reason(&app),
