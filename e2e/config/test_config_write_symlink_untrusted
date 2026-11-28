@@ -363,9 +363,32 @@ assert_fail_contains "MISE_SAFE=1 mise use --path sub/new.toml tiny@1.0.0 2>&1" 
 assert_fail "test -e ../outside/plain/new.toml"
 assert_fail_contains "MISE_SAFE=1 mise set --file sub/.mise/config.toml FOO=bar 2>&1" "refusing to write"
 assert_fail "test -e ../outside/plain/.mise/config.toml"
+# a folder without config between the project and the link does not hide the project
+mkdir deeper
+ln -s ../../outside/plain deeper/sub
+assert_fail_contains "MISE_SAFE=1 mise set --file deeper/sub/new.toml FOO=bar 2>&1" "refusing to write"
+assert_fail "test -e ../outside/plain/new.toml"
 # a project trusted before the command may follow it outside safe mode
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD:$(cd ../outside/plain && pwd) mise set --file sub/mise.toml TRUSTED=1"
 assert_contains "cat ../outside/plain/mise.toml" "TRUSTED"
+
+echo "=== a project that is itself a link, in a folder that is no project, is written as before ==="
+# Like ~/src/proj linked to /data/proj: nothing holds the link, so the linked folder is the project.
+mkdir -p ../plain-holder ../outside/linked-proj
+echo "[env]" >../outside/linked-proj/mise.toml
+cd ../plain-holder || exit 1
+ln -s ../outside/linked-proj proj
+linked_trust="$PWD/proj:$(cd ../outside/linked-proj && pwd)"
+assert_succeed "MISE_SAFE=1 MISE_TRUSTED_CONFIG_PATHS=$linked_trust mise set --file proj/mise.toml LINKED=1"
+assert_contains "cat ../outside/linked-proj/mise.toml" "LINKED"
+assert_succeed "MISE_SAFE=1 MISE_TRUSTED_CONFIG_PATHS=$linked_trust mise set --file proj/new.toml NEW=1"
+assert_contains "cat ../outside/linked-proj/new.toml" "NEW"
+assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$linked_trust mise use --path proj/other.toml dummy@2.0.0"
+assert_contains "cat ../outside/linked-proj/other.toml" "dummy"
+cd proj || exit 1
+assert_succeed "MISE_SAFE=1 MISE_TRUSTED_CONFIG_PATHS=$linked_trust mise set INSIDE=1"
+assert_contains "cat ../../outside/linked-proj/mise.toml" "INSIDE"
+cd ../../plain-holder || exit 1
 
 echo "=== a path that goes up out of a link with .. is refused ==="
 # The system opens linked/../mise.toml beside where the link leads, not in the project, so the
