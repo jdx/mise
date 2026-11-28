@@ -4657,8 +4657,9 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             .flat_map(|cf| cf.tool_backends())
             .collect()
     };
-    let global_tools = declared_tools(true);
+    let mut global_tools = declared_tools(true);
     let mut project_tools = declared_tools(false);
+    let mut global_alias_tools = BTreeSet::new();
 
     // Iterate in reverse order (global -> local) so the closest config wins.
     for config_file in config_files.values().rev() {
@@ -4674,6 +4675,8 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             }
             if project {
                 project_tools.insert(plugin.clone());
+            } else if safe_mode {
+                global_alias_tools.insert(plugin.clone());
             }
             if safe_mode
                 && let Some(backend) = &plugin_aliases.backend
@@ -4702,6 +4705,8 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     }
     trace!("load_aliases: {}", aliases.len());
     record_safe_mode_project_tools(project_tools);
+    global_tools.extend(global_alias_tools);
+    record_safe_mode_global_tools(global_tools);
 
     Ok(aliases)
 }
@@ -4711,6 +4716,12 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
 /// not drop the project tools of the main one.
 fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
     SAFE_MODE_PROJECT_TOOLS.lock().unwrap().extend(tools);
+}
+
+/// Adds to the tools recorded for [`is_safe_mode_global_tool`], as
+/// [`record_safe_mode_project_tools`] does for project tools.
+fn record_safe_mode_global_tools(tools: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOLS.lock().unwrap().extend(tools);
 }
 
 #[cfg(test)]
@@ -4723,6 +4734,17 @@ mod safe_mode_project_tools_tests {
         record_safe_mode_project_tools(BTreeSet::new());
         assert!(is_safe_mode_project_tool(&BackendArg::from(
             "http:project-only-tool"
+        )));
+    }
+
+    #[test]
+    fn only_a_tool_global_config_declares_is_a_global_tool() {
+        record_safe_mode_global_tools(BTreeSet::from(["http:global-declared-tool".to_string()]));
+        assert!(is_safe_mode_global_tool(&BackendArg::from(
+            "http:global-declared-tool"
+        )));
+        assert!(!is_safe_mode_global_tool(&BackendArg::from(
+            "http:inactive-undeclared-tool"
         )));
     }
 
@@ -4757,6 +4779,19 @@ static SAFE_MODE_PROJECT_TOOLS: std::sync::Mutex<BTreeSet<String>> =
 /// options: the project's entry supplies options to the alias either way.
 pub(crate) fn is_safe_mode_project_tool(ba: &BackendArg) -> bool {
     let tools = SAFE_MODE_PROJECT_TOOLS.lock().unwrap();
+    tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
+}
+
+/// The tools that global or system config declares or aliases, recorded in safe
+/// mode by [`load_aliases`]; see [`is_safe_mode_global_tool`].
+static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether, in safe mode, global or system config declares or aliases `ba`.
+/// Work that runs outside a tool's request (`mise outdated --inactive`, say)
+/// has only this to tell an operator's tool from one nobody asked for.
+pub(crate) fn is_safe_mode_global_tool(ba: &BackendArg) -> bool {
+    let tools = SAFE_MODE_GLOBAL_TOOLS.lock().unwrap();
     tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
 }
 
