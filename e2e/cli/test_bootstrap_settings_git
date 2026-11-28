@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+
+# [bootstrap.settings.git] is built in: mise reads each key with git config,
+# writes only the keys that differ, and leaves the rest of the file alone. Unlike settings plugins,
+# it is not experimental (the harness turns experimental on).
+
+export MISE_EXPERIMENTAL=0
+export GIT_CONFIG_GLOBAL="$HOME/test-gitconfig"
+cat >"$GIT_CONFIG_GLOBAL" <<'INI'
+[core]
+	autocrlf = yes
+[safe]
+	directory = /old
+[alias]
+	co = checkout
+INI
+
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+init.defaultBranch = "main"
+core.autocrlf = true
+safe.directory = ["/srv/app", "/srv/web"]
+pack.threads = 4
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+TOML
+
+assert_contains "mise bootstrap settings status git" "init.defaultBranch"
+assert_fail "mise bootstrap settings status git --missing"
+
+# yes is how Git spells true, so that key already matches
+assert "mise bootstrap settings status git --json | jq -r '.[] | select(.key == \"core.autocrlf\") | .state'" "set"
+
+# a dry run changes nothing
+assert_contains "mise bootstrap settings apply git --dry-run 2>&1" 'would set git: safe.directory ["/old"] -> ["/srv/app","/srv/web"]'
+assert "git config --global --get-all safe.directory" "/old"
+
+assert_contains "mise bootstrap --only settings --yes 2>&1" 'git: init.defaultBranch (unset) -> "main"'
+assert "git config --global init.defaultBranch" "main"
+assert "git config --global --get-all safe.directory" "/srv/app
+/srv/web"
+assert "git config --global pack.threads" "4"
+assert "git config --global url.git@github.com:.insteadOf" "https://github.com/"
+# keys the config does not declare stay
+assert "git config --global alias.co" "checkout"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# drift is reported, and [] removes a key
+git config --global --add safe.directory /extra
+assert_fail "mise bootstrap settings status git --missing"
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+safe.directory = []
+TOML
+mise bootstrap settings apply git
+assert_fail "git config --global --get-all safe.directory"
+
+# values Git cannot hold are rejected before anything is written
+# schema: invalid
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+pack.ratio = 1.5
+TOML
+assert_fail_contains "mise bootstrap settings apply git" "quote other numbers"
+# schema: invalid
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+nosection = "x"
+TOML
+assert_fail_contains "mise bootstrap settings status git" "is not a Git config key"
+# each TOML key is one Git level, so a quoted dotted key is rejected with the spelling to use
+# schema: invalid
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"http.https://example.com/.extraHeader" = "x"
+TOML
+assert_fail_contains "mise bootstrap settings status git" 'write http."https://example.com/".extraHeader'
+# the schema sees a date as a string, so only mise rejects it
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git.user]
+name = 2024-01-01
+TOML
+assert_fail_contains "mise bootstrap settings status git" "user.name is a date"
+
+# a credential is not printed
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+http."https://example.com/".extraHeader = "Authorization: Bearer s3cr3t"
+TOML
+assert_not_contains "mise bootstrap settings apply git 2>&1" "s3cr3t"
+assert_not_contains "mise bootstrap settings status git" "s3cr3t"
+assert "git config --global http.https://example.com/.extraHeader" "Authorization: Bearer s3cr3t"
+
+# a relative GIT_CONFIG_GLOBAL names a file in the directory mise runs in, though Git runs elsewhere
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+user.name = "Rel"
+TOML
+GIT_CONFIG_GLOBAL=rel-gitconfig mise bootstrap settings apply git
+assert "git config --file rel-gitconfig user.name" "Rel"
+
+# Git ignores case in a section and a variable name, so two spellings are one key and the more
+# local file wins
+mkdir -p ~/.config/mise
+cat >~/.config/mise/config.toml <<'TOML'
+[bootstrap.settings.git]
+init.defaultBranch = "main"
+TOML
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+INIT.defaultbranch = "work"
+TOML
+assert "mise bootstrap settings status git --json | jq -r '.[] | .key'" "INIT.defaultbranch"
+mise bootstrap settings apply git
+assert "git config --global init.defaultBranch" "work"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+rm ~/.config/mise/config.toml
+
+# when both ~/.gitconfig and the XDG file exist, Git writes ~/.gitconfig but reads both, so mise
+# removes the key from the XDG file
+unset GIT_CONFIG_GLOBAL
+mkdir -p ~/.config/git
+printf '[user]\n\temail = old@example.com\n' >~/.config/git/config
+printf '[alias]\n\tst = status\n' >~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+user.email = "new@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global --get-all user.email" "new@example.com"
+assert "git config --file ~/.gitconfig user.email" "new@example.com"
+assert_fail "git config --file ~/.config/git/config user.email"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# a value only in the XDG file counts, though git config --global does not show it
+git config --file ~/.config/git/config --add safe.directory /xdg-only
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+safe.directory = []
+TOML
+assert_contains "mise bootstrap settings status git" "/xdg-only"
+assert_fail "mise bootstrap settings status git --missing"
+mise bootstrap settings apply git
+assert_fail "git config --file ~/.config/git/config safe.directory"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# a ~/.gitconfig linked to the XDG file is one file, so mise does not remove what it wrote
+rm ~/.gitconfig
+ln -s ~/.config/git/config ~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+user.email = "linked@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --file ~/.config/git/config user.email" "linked@example.com"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# Git's write splits a hard link, so the old value is removed from the XDG file
+rm ~/.gitconfig
+ln ~/.config/git/config ~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+user.email = "hard@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global --get-all user.email" "hard@example.com"
+assert_fail "git config --file ~/.config/git/config user.email"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# an included file's subsection keeps its dots, and this file's own value wins
+cat >shared-git.toml <<'TOML'
+[bootstrap.settings.git]
+user.email = "shared@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+TOML
+cat >mise.toml <<'TOML'
+include = ["shared-git.toml"]
+
+[bootstrap.settings.git]
+user.email = "own@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global url.git@github.com:.insteadOf" "https://github.com/"
+assert "git config --global user.email" "own@example.com"
+
+# a settings plugin's section is still experimental
+cat >>mise.toml <<'TOML'
+[bootstrap.settings.desk]
+theme = "dark"
+TOML
+assert_fail_contains "mise bootstrap settings status" "experimental"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"

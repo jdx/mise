@@ -263,6 +263,7 @@ export const sidebar: SidebarItem[] = [
         text: "Your environment",
         items: [
           { text: "Git repositories", link: "/bootstrap/repos" },
+          { text: "Git configuration", link: "/bootstrap/git-config" },
           {
             text: "Shell activation and login shell",
             link: "/bootstrap/shell",
