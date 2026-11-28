@@ -1813,26 +1813,62 @@ fn has_trust_hash(path: &Path) -> bool {
 /// record, and its trust root is the home directory: a record for it would trust a project
 /// in `~`, and clear a decision to ignore that project.
 ///
-/// `trusted_before` is [`trusted_before_write`], taken before the write changed the file. Trust
-/// the record adds is this command's, so a later write in the same root does not count it as
-/// trust from before the command and follow a link out of the project. A record that only renews
-/// trust from before, as paranoid mode's content-bound one does, is not.
-pub fn trust_after_write(path: &Path, trusted_before: bool) -> Result<()> {
+/// `before` is [`trusted_before_write`], taken before the write changed the file. Trust the
+/// record adds is this command's, so a later write in the same root does not count it as trust
+/// from before the command and follow a link out of the project. A record that only renews trust
+/// from before, as paranoid mode's content-bound one does, is not.
+pub fn trust_after_write(path: &Path, before: TrustBeforeWrite) -> Result<()> {
     if Settings::safe_mode() || config::is_global_config_write(path) {
         return Ok(());
     }
     // A write through a link that leaves the project was approved by that project's trust, which
     // the guard required before the command. The file it reached belongs to wherever the link
-    // leads, and the trust recorded here would go to that place, so nothing is recorded.
+    // leads, and the trust recorded here would go to that place, so no record is added. One the
+    // file had already, bound to the content the write replaced, is renewed for the new content.
     if write_leaves_its_project(path) {
+        if let Some(destination) = before.renew {
+            trust(&destination)?;
+        }
         return Ok(());
     }
     let config_root = config_trust_root(path);
     trust(&config_root)?;
-    if !trusted_before {
+    if !before.trusted {
         granted_by_this_command(&config_root);
     }
     Ok(())
+}
+
+/// What [`trusted_before_write`] found before a write, for [`trust_after_write`] to act on.
+pub struct TrustBeforeWrite {
+    trusted: bool,
+    /// The file a write through a link out of its project reaches, when that file has a paranoid
+    /// record of its own approving the content the write is about to replace.
+    renew: Option<PathBuf>,
+}
+
+impl TrustBeforeWrite {
+    /// Whether the trust [`trust_after_write`] records was there before the write.
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+}
+
+/// The file a write to `path` reaches through a link out of its project, when paranoid mode's
+/// record of that file approves its current content. The record is the user's approval of the
+/// file there, and the write would leave it approving content the file no longer has. A record
+/// for an env file approves nothing as config, and an ignored file stays ignored, so neither is
+/// renewed.
+fn renewable_destination(path: &Path) -> Option<PathBuf> {
+    if !Settings::get().paranoid.config() || !write_leaves_its_project(path) {
+        return None;
+    }
+    let destination = file::atomic_write_target(path).ok()?.canonicalize().ok()?;
+    let record = TrustRecord::find(&destination);
+    let approved = !record.is_env_file_approval()
+        && record.matches_content(&destination).unwrap_or(false)
+        && !is_ignored(&destination);
+    approved.then_some(destination)
 }
 
 /// Whether the trust [`trust_after_write`] records for `path` is already there, asked before the
@@ -1843,9 +1879,15 @@ pub fn trust_after_write(path: &Path, trusted_before: bool) -> Result<()> {
 /// too: a file record does not make the root's new record trust from before. Either way the file
 /// has to load as trusted, so a nested root of an ignored project, which its directory's trust
 /// does not cover, counts as newly trusted.
-pub fn trusted_before_write(path: &Path) -> bool {
+///
+/// It also notes the record of a file outside the project that [`trust_after_write`] renews
+/// rather than adds: see [`renewable_destination`].
+pub fn trusted_before_write(path: &Path) -> TrustBeforeWrite {
     let config_root = config_trust_root(path);
-    is_path_trusted(path) && (config_root == path || is_trusted(&config_root))
+    TrustBeforeWrite {
+        trusted: is_path_trusted(path) && (config_root == path || is_trusted(&config_root)),
+        renew: renewable_destination(path),
+    }
 }
 
 /// Asks for the trust that [`trust_after_write`] is about to record, before the write.
@@ -1951,6 +1993,17 @@ fn write_leaves_its_project(path: &Path) -> bool {
     }
 }
 
+/// Whether the trust a write to `path` through a link out of its project needs was there before
+/// this command: the trust of `linked_project`, the project the write was checked against, or of
+/// the config's own trust root when there is none. Trust the command granted itself does not
+/// count, and [`granted_by_this_command`] notes it for a trust root, never for a file in one.
+fn trusted_before_this_command(path: &Path, linked_project: Option<&Path>) -> bool {
+    match linked_project {
+        Some(project) => is_trusted(project) && !trusted_by_this_command(project),
+        None => is_path_trusted(path) && !trusted_by_this_command(&config_trust_root(path)),
+    }
+}
+
 pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     refuse_parent_dir_out_of_link("write", path)?;
     // The directory is resolved from the absolute path: a bare file name such as `mise.toml`
@@ -2033,11 +2086,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // The trust asked for is the project's the path was checked against: when a link leaves it,
     // the config's own root is where the link leads, which may be another project the user
     // trusted, and an untrusted checkout must not write there on that project's trust.
-    let trusted = match &linked_project {
-        Some(project) => is_trusted(project),
-        None => is_path_trusted(path),
-    };
-    if trusted && !trusted_by_this_command(linked_project.as_deref().unwrap_or(path)) {
+    if trusted_before_this_command(path, linked_project.as_deref()) {
         return Ok(target);
     }
     // Paranoid mode approves a config by its content, which `mise trust` records for each file,
@@ -3201,7 +3250,7 @@ mod tests {
         let root = config_trust_root(&path);
         assert_eq!(root, path);
         let trusted_before = trusted_before_write(&path);
-        assert!(!trusted_before);
+        assert!(!trusted_before.trusted());
         std::fs::write(&path, "[env]\n").unwrap();
         trust_after_write(&path, trusted_before).unwrap();
         assert!(is_trusted(&root));
@@ -3214,7 +3263,7 @@ mod tests {
         std::fs::write(&renewed, "").unwrap();
         trust(&renewed).unwrap();
         let trusted_before = trusted_before_write(&renewed);
-        assert!(trusted_before);
+        assert!(trusted_before.trusted());
         std::fs::write(&renewed, "[env]\n").unwrap();
         assert!(!is_trusted(&renewed));
         trust_after_write(&renewed, trusted_before).unwrap();
@@ -3222,6 +3271,23 @@ mod tests {
         assert!(!trusted_by_this_command(&renewed));
         untrust(&renewed).unwrap();
         Settings::reset(None);
+    }
+
+    #[test]
+    fn trust_this_command_granted_a_root_is_not_trust_from_before_for_a_file_in_it() {
+        // Tests trust every path, so what is checked is the trust the command granted itself,
+        // which is noted for the root and asked for the file that is written.
+        let _held = crate::test::SettingsGuard::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(config_trust_root(&path), root);
+        assert!(trusted_before_this_command(&path, None));
+        assert!(trusted_before_this_command(&path, Some(&root)));
+        granted_by_this_command(&root);
+        assert!(!trusted_before_this_command(&path, None));
+        assert!(!trusted_before_this_command(&path, Some(&root)));
     }
 
     #[cfg(unix)]
