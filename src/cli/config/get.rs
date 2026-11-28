@@ -62,7 +62,13 @@ fn complete_key(
 
 impl ConfigGet {
     pub(super) fn run(self) -> eyre::Result<()> {
-        let file = super::target_file(self.file, self.global, self.system, self.override_file)?;
+        let file = super::target_file(
+            self.file,
+            self.global,
+            self.system,
+            self.override_file,
+            true,
+        )?;
         if let Some(file) = file {
             if !file.exists() {
                 bail!("config file not found: {}", display_path(&file));

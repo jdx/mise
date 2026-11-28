@@ -524,11 +524,18 @@ pub(super) fn untrust_config_file(
         );
     }
 
-    if !Settings::get().paranoid.config() && config_file::is_trusted_in_worktrees(&cfr) {
-        warn!(
-            "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
-            display_path_escaped(&cfr)
-        );
+    // A grant for every worktree is recorded on the root `mise trust --worktrees` picked, which can
+    // be the project or one of its nested roots, so each root untrusted here is looked up.
+    if !Settings::get().paranoid.config() {
+        for root in roots
+            .iter()
+            .filter(|root| config_file::is_trusted_in_worktrees(root))
+        {
+            warn!(
+                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
+                display_path_escaped(&root.canonicalize().unwrap_or_else(|_| root.clone()))
+            );
+        }
     }
 
     Ok(())

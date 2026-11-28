@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# In safe mode, a global task keeps the global `[vars]` that a global input group it
+# names renders with, so listing tasks does not fail on them.
+
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+cat <<'EOF' >"$MISE_CONFIG_DIR/config.toml"
+[vars]
+dir = "lib"
+
+[task_config.input_groups]
+src = ["{{ vars.dir }}/**"]
+
+[tasks.global-build]
+run = "true"
+sources = ["@group:src"]
+EOF
+
+mkdir project
+cd project || exit 1
+
+export MISE_SAFE=1
+assert_contains "mise tasks ls" "global-build"
+assert_contains "mise tasks info global-build --json" "lib/**"
+assert_not_contains "mise tasks info global-build --json" "vars.dir"
+
+# A project's group still renders without `vars` in safe mode.
+unset MISE_SAFE
+cat <<'EOF2' >mise.toml
+[vars]
+dir = "app"
+
+[task_config.input_groups]
+proj = ["{{ vars.dir }}/**"]
+
+[tasks.project-build]
+run = "true"
+sources = ["@group:proj"]
+EOF2
+mise trust
+export MISE_SAFE=1
+assert_not_contains "mise tasks info project-build --json" "app/**"
+assert_contains "mise tasks info project-build --json" "vars.dir"

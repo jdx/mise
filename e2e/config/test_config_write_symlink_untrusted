@@ -344,6 +344,12 @@ echo "[tools]" >mise.toml
 ln -s ../outside/dot-mise .mise
 assert_fail_contains "MISE_SAFE=1 mise set --file .mise/mise.local.toml FOO=bar 2>&1" "refusing to write"
 assert_not_contains "cat ../outside/dot-mise/mise.local.toml" "FOO"
+# a link at the file, inside the linked .mise, does not make .mise the project
+echo "[env]" >../outside/dot-mise/real.toml
+rm ../outside/dot-mise/mise.local.toml
+ln -s real.toml ../outside/dot-mise/mise.local.toml
+assert_fail_contains "MISE_SAFE=1 mise set --file .mise/mise.local.toml FOO=bar 2>&1" "refusing to write"
+assert_not_contains "cat ../outside/dot-mise/real.toml" "FOO"
 
 echo "=== a path that goes up out of a link with .. is refused ==="
 # The system opens linked/../mise.toml beside where the link leads, not in the project, so the
@@ -354,6 +360,17 @@ cd ../dotdot || exit 1
 echo "[env]" >mise.toml
 ln -s ../outside/deep/dir linked
 assert_fail_contains "mise edit --force linked/../mise.toml 2>&1" "goes up from"
+assert "cat mise.toml" "[env]"
+assert "cat ../outside/deep/mise.toml" "[env]"
+# so do mise set --file and mise use --path, which make the path absolute before the write, in a
+# trusted project too
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise set --file linked/../mise.toml DD=1 2>&1" "goes up from"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --path linked/../mise.toml tiny@1.0.0 2>&1" "goes up from"
+assert "cat mise.toml" "[env]"
+assert "cat ../outside/deep/mise.toml" "[env]"
+# a command that only reads the file is not refused, while mise config set still is
+assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file linked/../mise.toml env"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config set --file linked/../mise.toml env.CS x 2>&1" "goes up from"
 assert "cat mise.toml" "[env]"
 assert "cat ../outside/deep/mise.toml" "[env]"
 # a .. out of a regular directory names the file it appears to

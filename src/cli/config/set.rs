@@ -140,7 +140,13 @@ impl ConfigSet {
                 (k.to_string(), v.to_string())
             }
         };
-        let file = super::target_file(self.file, self.global, self.system, self.override_file)?;
+        let file = super::target_file(
+            self.file,
+            self.global,
+            self.system,
+            self.override_file,
+            false,
+        )?;
         let Some(file) = file else {
             bail!("No mise.toml file found");
         };
