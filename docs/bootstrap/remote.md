@@ -408,6 +408,8 @@ For each host, mise:
    a `mise.toml` that another user left in the target's `/tmp` is not loaded.
    Hooks and tasks start in the staged project, which only the SSH user can
    read; see [Run commands as another account](#run-commands-as-another-account).
+   With `--adopt`, a real run starts them in the host's global configuration
+   directory instead.
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
@@ -419,8 +421,10 @@ OpenSSH's host-key checks.
 
 ### Run commands as another account
 
-The staging directory is private to the SSH user (mode `0700`), and hooks and
-the `bootstrap` task start in the staged project inside it. A command that a
+The staging directory is private to the SSH user (mode `0700`). Without
+`--adopt`, hooks and the `bootstrap` task start in the staged project inside
+it. With `--adopt`, a real run starts them in the host's global configuration
+directory, which is usually private to the SSH user as well. A command that a
 hook or task runs as another account, such as `sudo -u mise-ci ...`, starts in
 a directory that account cannot read. Many programs fail there. On macOS,
 `rustup-init` stops with:
