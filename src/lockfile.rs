@@ -3133,8 +3133,10 @@ impl Lockfile {
 
     pub fn retain_graph_entries(&mut self, mut keep: impl FnMut(&str, &LockfileTool) -> bool) {
         for (short, entries) in &mut self.tools {
+            let previous = entries.clone();
             entries
                 .retain(|entry| (entry.uv.is_none() && entry.aube.is_none()) || keep(short, entry));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
@@ -3173,8 +3175,10 @@ impl Lockfile {
                 .iter()
                 .map(|entry| in_scope(short, entry) && superseded(entry, entries))
                 .collect_vec();
+            let previous = entries.clone();
             let mut drop = drop.into_iter();
             entries.retain(|_| !drop.next().unwrap_or(false));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
@@ -3231,6 +3235,28 @@ impl Lockfile {
                 record_dropped_package_pins(&mut self.package_pins, previous_entries, entries);
             }
         }
+    }
+
+    /// The entries of `backend`'s package under other tool keys, when `key` has
+    /// none yet: a new alias of a locked package takes the pin those entries
+    /// hold, as a new version under the same key would.
+    fn package_entries_under_other_keys(
+        &self,
+        key: &str,
+        backend: Option<&str>,
+    ) -> Option<Vec<LockfileTool>> {
+        if self.tools.get(key).is_some_and(|tools| !tools.is_empty()) {
+            return None;
+        }
+        let backend = backend?;
+        Some(
+            self.tools
+                .values()
+                .flatten()
+                .filter(|tool| tool.backend.as_deref() == Some(backend))
+                .cloned()
+                .collect(),
+        )
     }
 
     /// The kept pins still needed: those of a package that the lockfile locks
@@ -3345,6 +3371,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let elsewhere = self.package_entries_under_other_keys(&key, backend);
         let tools = self.tools.entry(key).or_default();
         // Platform option migration is handled while merging freshly resolved
         // entries. Writes here always target the exact resolved option variant.
@@ -3490,7 +3517,12 @@ impl Lockfile {
             // than one repository, no entry is written: an unpinned one would let the
             // version install unverified.
             let recorded = backend.and_then(|backend| self.package_pins.get(backend));
-            let Some(provenance) = new_entry_provenance(tools, recorded, version, backend) else {
+            let Some(provenance) = new_entry_provenance(
+                elsewhere.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
                 return;
             };
             tools.push(LockfileTool {
@@ -3528,6 +3560,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let elsewhere = self.package_entries_under_other_keys(&key, backend);
         let tools = self.tools.entry(key).or_default();
         // Find the entry without merging into it: `set_platform_info` would
         // replace an existing platform's `conda_deps`.
@@ -3541,7 +3574,12 @@ impl Lockfile {
         } else {
             // A new entry takes the package's pin, as in `set_platform_info`.
             let recorded = backend.and_then(|backend| self.package_pins.get(backend));
-            let Some(provenance) = new_entry_provenance(tools, recorded, version, backend) else {
+            let Some(provenance) = new_entry_provenance(
+                elsewhere.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
                 return;
             };
             tools.push(LockfileTool {
@@ -8220,14 +8258,23 @@ pub(crate) fn get_locked_npm_provenance(
         Some(_) => read_all_lockfiles(config),
         None => return Ok(None),
     };
+    let recorded = lockfile.package_pins.get(backend);
     match lockfile.tools_for(short) {
-        Some(entries) => pinned_package_provenance(
-            entries,
-            lockfile.package_pins.get(backend),
-            version,
-            Some(backend),
-        ),
-        None => Ok(None),
+        Some(entries) if !entries.is_empty() => {
+            pinned_package_provenance(entries, recorded, version, Some(backend))
+        }
+        // A tool key with no entries yet, such as a new alias of a locked
+        // package, takes the pin of the package's entries under its other keys.
+        _ => {
+            let key = lockfile
+                .tool_key(short)
+                .cloned()
+                .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+            let package = lockfile
+                .package_entries_under_other_keys(&key, Some(backend))
+                .unwrap_or_default();
+            pinned_package_provenance(&package, recorded, version, Some(backend))
+        }
     }
 }
 

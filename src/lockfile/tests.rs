@@ -7232,3 +7232,48 @@ fn a_package_pin_is_kept_only_when_one_repository_was_pinned() {
     record_dropped_package_pins(&mut pins, &previous, &[basic_tool("0.1.0", "npm:moved")]);
     assert!(pins.is_empty());
 }
+
+#[test]
+fn a_new_alias_of_a_pinned_package_takes_its_pin() {
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "old-alias".to_string(),
+        vec![pinned_tool(
+            "1.0.0",
+            "npm:aliased",
+            "github.com/aliased/pkg",
+        )],
+    );
+    lockfile.set_platform_info(
+        "new-alias",
+        "2.0.0",
+        Some("npm:aliased"),
+        &BTreeMap::new(),
+        "linux-x64",
+        PlatformInfo::default(),
+    );
+    let entry = &lockfile.tools_for("new-alias").unwrap()[0];
+    assert_eq!(
+        entry.provenance.as_ref().map(|p| p.repository.as_str()),
+        Some("github.com/aliased/pkg")
+    );
+}
+
+#[test]
+fn dropping_a_superseded_pinned_entry_keeps_its_pin() {
+    let unbound = pinned_tool("1.0.0", "npm:superseded", "github.com/superseded/pkg");
+    let mut bound = basic_tool("1.0.0", "npm:superseded");
+    bound.specifiers.insert("1".to_string());
+    let mut lockfile = Lockfile::default();
+    lockfile
+        .tools
+        .insert("npm:superseded".to_string(), vec![unbound, bound]);
+    lockfile.retain_unsuperseded_unbound_entries(|_, _| true);
+    assert_eq!(lockfile.tools_for("npm:superseded").unwrap().len(), 1);
+    assert_eq!(
+        lockfile
+            .package_pin(Some("npm:superseded"))
+            .map(|p| p.repository.as_str()),
+        Some("github.com/superseded/pkg")
+    );
+}
