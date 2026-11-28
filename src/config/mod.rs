@@ -4742,7 +4742,10 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             }
             if project {
                 project_tools.insert(plugin.clone());
-            } else if safe_mode {
+            } else if safe_mode && plugin_aliases.backend.is_some() {
+                // Only an alias that maps the tool to a backend chose where it
+                // is fetched from; one that only maps versions vouches for no
+                // remote.
                 global_alias_tools.insert(plugin.clone());
             }
             if safe_mode
