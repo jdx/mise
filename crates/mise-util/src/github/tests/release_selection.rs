@@ -268,3 +268,133 @@ async fn test_prerelease_listing_variants_differ_only_in_prereleases() {
     assert!(!stable.iter().any(|r| r.tag_name == "4.1.0-preview1-1"));
     assert!(stable.iter().any(|r| r.tag_name == "3.4.0-1"));
 }
+
+/// Resets settings when dropped, holding the settings lock until then.
+struct SettingsGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SettingsGuard {
+    fn drop(&mut self) {
+        crate::testing::reset_settings(None);
+    }
+}
+
+/// A mock server standing in for `host` through `url_replacements`.
+async fn replace_host(host: &str) -> (SettingsGuard, mockito::ServerGuard) {
+    use confique::Layer;
+
+    let guard = SettingsGuard {
+        _lock: crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK),
+    };
+    let server = mockito::Server::new_async().await;
+    let mut settings = mise_settings::SettingsPartial::empty();
+    settings.url_replacements = Some(indexmap::IndexMap::from([(host.to_string(), server.url())]));
+    settings.http_retries = Some(0);
+    crate::testing::reset_settings(Some(settings));
+    (guard, server)
+}
+
+// jdx/ruby's `3.3.0-6` is its 103rd release: the first page of the listing
+// has no build revision of 3.3.0, and mise-versions' whole release list
+// names the one to fetch by tag.
+#[tokio::test]
+async fn test_build_revision_beyond_the_listing_is_found_in_the_whole_list() {
+    let (_settings, mut server) = replace_host("https://mise-versions.jdx.dev").await;
+    let repo = format!("owner/whole-list-{}", server.socket_address().port());
+    let listed = |tag: &str| serde_json::json!({"tag": tag, "date": null, "prerelease": false, "asset_count": 1});
+    let whole_list = server
+        .mock("GET", format!("/data/github/{repo}/releases.json").as_str())
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "source": "releases",
+                "fetched_at": null,
+                "releases": [listed("3.4.0-1"), listed("3.3.0-6"), listed("3.3.0"), listed("3.3.0-5")],
+                "truncated": false,
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let release = server
+        .mock(
+            "GET",
+            format!("/api/github/repos/{repo}/releases/3.3.0-6").as_str(),
+        )
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&make_release("3.3.0-6")).unwrap())
+        .expect(1)
+        .create_async()
+        .await;
+
+    let (found, found_build_revision) = pick_release_with_build_revision_status(
+        vec![make_release("3.4.0-1")],
+        &repo,
+        "3.3.0",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.tag_name, "3.3.0-6");
+    assert!(found_build_revision);
+    whole_list.assert_async().await;
+    release.assert_async().await;
+}
+
+// Without mise-versions, the release pages are read until the build revision
+// turns up, skipping drafts and, for a stable-only lookup, prereleases.
+#[tokio::test]
+async fn test_build_revision_beyond_the_listing_is_found_by_paging() {
+    let (_settings, mut server) = replace_host(API_URL).await;
+    let repo = format!("owner/paged-{}", server.socket_address().port());
+    let pages = [
+        vec![make_release("3.4.0-1")],
+        vec![
+            GithubRelease {
+                draft: true,
+                ..make_release("3.3.0-8")
+            },
+            make_prerelease("3.3.0-7"),
+            make_release("3.3.0-6"),
+        ],
+        vec![make_release("3.3.0-5")],
+    ];
+    let mut mocks = Vec::new();
+    for (index, releases) in pages.iter().enumerate() {
+        let path = if index == 0 {
+            format!("/repos/{repo}/releases?per_page=100")
+        } else {
+            format!("/paged-page-{}", index + 1)
+        };
+        let mut mock = server
+            .mock("GET", path.as_str())
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(releases).unwrap())
+            .expect(1);
+        if index + 1 < pages.len() {
+            mock = mock.with_header(
+                "link",
+                format!("<{}/paged-page-{}>; rel=\"next\"", server.url(), index + 2).as_str(),
+            );
+        }
+        mocks.push(mock.create_async().await);
+    }
+
+    let (found, found_build_revision) = pick_release_with_build_revision_status(
+        vec![make_release("3.4.0-1")],
+        &repo,
+        "3.3.0",
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.tag_name, "3.3.0-6");
+    assert!(found_build_revision);
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+}
