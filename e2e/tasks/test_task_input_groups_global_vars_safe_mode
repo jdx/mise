@@ -1,30 +1,45 @@
 #!/usr/bin/env bash
 
-# In safe mode, a global task keeps the global `[vars]` that a global input group it
-# names renders with, so listing tasks does not fail on them.
+# In safe mode, a global task keeps the global `[vars]` and the `env` that a global input
+# group it names renders with, so listing tasks does not fail on them. That holds for a task
+# file the global config includes from outside its built-in task folders too.
 
 export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
 unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
 
-cat <<'EOF' >"$MISE_CONFIG_DIR/config.toml"
+mkdir -p "$HOME/my-tasks"
+cat <<'EOF' >"$HOME/my-tasks/build.toml"
+[included-build]
+run = "true"
+sources = ["@group:src", "@group:gen"]
+EOF
+cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
 [vars]
 dir = "lib"
 
+[task_config]
+includes = ["$HOME/my-tasks/build.toml"]
+
 [task_config.input_groups]
 src = ["{{ vars.dir }}/**"]
+gen = ["{{ env.GEN_DIR }}/**"]
 
 [tasks.global-build]
 run = "true"
-sources = ["@group:src"]
+sources = ["@group:src", "@group:gen"]
 EOF
 
 mkdir project
 cd project || exit 1
 
-export MISE_SAFE=1
-assert_contains "mise tasks ls" "global-build"
-assert_contains "mise tasks info global-build --json" "lib/**"
-assert_not_contains "mise tasks info global-build --json" "vars.dir"
+export MISE_SAFE=1 GEN_DIR=generated
+assert_contains "mise tasks ls" "included-build"
+for task in global-build included-build; do
+  assert_contains "mise tasks info $task --json" "lib/**"
+  assert_contains "mise tasks info $task --json" "generated/**"
+  assert_not_contains "mise tasks info $task --json" "vars.dir"
+  assert_not_contains "mise tasks info $task --json" "env.GEN_DIR"
+done
 
 # A project's group still renders without `vars` in safe mode.
 unset MISE_SAFE
