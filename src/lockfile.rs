@@ -3386,6 +3386,38 @@ impl Lockfile {
         self.tools.values().flatten().cloned().collect()
     }
 
+    /// The backends whose locked package is pinned to more than one
+    /// repository, by its entries under every alias or by a recorded conflict,
+    /// found in one pass over the entries.
+    pub fn disagreeing_packages(&self) -> BTreeSet<String> {
+        let mut repositories: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for tool in self.tools.values().flatten() {
+            if let (Some(backend), Some(provenance)) = (&tool.backend, &tool.provenance) {
+                repositories
+                    .entry(backend)
+                    .or_default()
+                    .insert(&provenance.repository);
+            }
+        }
+        for (backend, recorded) in &self.package_pin_conflicts {
+            if let Some(pinned) = repositories.get_mut(backend.as_str()) {
+                pinned.extend(recorded.iter().map(String::as_str));
+            } else if self
+                .tools
+                .values()
+                .flatten()
+                .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            {
+                repositories.insert(backend, recorded.iter().map(String::as_str).collect());
+            }
+        }
+        repositories
+            .into_iter()
+            .filter(|(_, repositories)| repositories.len() > 1)
+            .map(|(backend, _)| backend.to_string())
+            .collect()
+    }
+
     /// The entries of `backend`'s package under every tool key. Aliases of one
     /// package share its repository pin, so a new release under any of them
     /// takes the pin the package's entries hold, wherever they are keyed.

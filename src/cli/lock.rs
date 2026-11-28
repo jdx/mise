@@ -2395,19 +2395,7 @@ impl Lock {
         // they are compared across every alias of it, together with any
         // conflict the lockfile records apart from its entries, and every
         // alias of a package whose pins disagree is kept.
-        let disagreeing_packages = lockfile
-            .tools()
-            .values()
-            .flatten()
-            .filter_map(|tool| tool.backend.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|backend| {
-                lockfile
-                    .package_entries(Some(backend))
-                    .is_some_and(|entries| lockfile::package_pins_disagree(&entries))
-            })
-            .collect::<BTreeSet<_>>();
+        let disagreeing_packages = lockfile.disagreeing_packages();
         let disagreeing = lockfile
             .tools()
             .iter()
