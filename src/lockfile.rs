@@ -5130,10 +5130,21 @@ pub(crate) async fn update_lockfiles(
             } else {
                 build_rekey_decisions(versions, existing_lockfile.tools_for(&short))
             };
+            let key = existing_lockfile
+                .tool_key(&short)
+                .cloned()
+                .unwrap_or_else(|| short.clone());
+            let other_aliases = existing_lockfile
+                .tools
+                .iter()
+                .filter(|(other, _)| **other != key)
+                .flat_map(|(_, tools)| tools.iter().cloned())
+                .collect_vec();
             let merged = merge_tool_entries(
                 entries,
                 existing_lockfile.tools_for(&short),
                 &existing_lockfile.package_pins,
+                &other_aliases,
                 |version, platform| {
                     rekey_decisions
                         .get(&(version.to_string(), platform.to_key()))
@@ -6646,6 +6657,7 @@ fn merge_tool_entries<F>(
     entries: Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
     package_pins: &BTreeMap<String, PackageProvenance>,
+    other_aliases: &[LockfileTool],
     mut resolve: F,
 ) -> Result<MergeToolEntriesResult>
 where
@@ -6694,25 +6706,33 @@ where
         })
         .collect();
 
+    // The repository an npm package was built from does not depend on its
+    // install options, its version or the alias that locked it, so a pin
+    // follows the package into an entry written for changed options, for a
+    // release not locked before, or under a new alias.
+    let package = existing_tools
+        .into_iter()
+        .flatten()
+        .chain(other_aliases)
+        .cloned()
+        .collect_vec();
+    for entry in by_key.values_mut() {
+        if entry.provenance.is_none() {
+            let recorded = entry
+                .backend
+                .as_deref()
+                .and_then(|backend| package_pins.get(backend));
+            entry.provenance = pinned_package_provenance(
+                &package,
+                recorded,
+                &entry.version,
+                entry.backend.as_deref(),
+            )?;
+        }
+    }
+
     // Merge with existing tools to preserve platform info
     if let Some(existing) = existing_tools {
-        // The repository an npm package was built from does not depend on its
-        // install options or its version, so a pin follows the package into an
-        // entry written for changed options or for a release not locked before.
-        for entry in by_key.values_mut() {
-            if entry.provenance.is_none() {
-                let recorded = entry
-                    .backend
-                    .as_deref()
-                    .and_then(|backend| package_pins.get(backend));
-                entry.provenance = pinned_package_provenance(
-                    existing,
-                    recorded,
-                    &entry.version,
-                    entry.backend.as_deref(),
-                )?;
-            }
-        }
         for existing_tool in existing {
             let key = (existing_tool.version.clone(), existing_tool.options.clone());
             if let Some(entry) = by_key.get_mut(&key) {

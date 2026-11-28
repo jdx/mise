@@ -2076,6 +2076,7 @@ fn merge_keeps_unsupported_platforms_until_resolved() {
         vec![entry(&["linux-x64", "macos-arm64"], &[])],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -2096,6 +2097,7 @@ fn merge_keeps_unsupported_platforms_until_resolved() {
         vec![entry(&["linux-x64"], &[])],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, platform| (platform.to_key() == "windows-x64").then(|| windows_url.clone()),
     )
     .unwrap();
@@ -2621,6 +2623,7 @@ fn merge_keeps_a_provenance_pin_when_install_options_change() {
         vec![fresh],
         Some(&vec![existing]),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -2647,6 +2650,7 @@ fn merge_keeps_a_provenance_pin_when_the_version_changes() {
         vec![fresh],
         Some(&vec![existing]),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -2726,7 +2730,7 @@ fn merge_leaves_a_locked_version_without_a_provenance_pin_as_it_is() {
     let fresh = vec![basic_tool("0.9.0", "npm:example"), pinned];
 
     let (merged, _) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| None).unwrap();
 
     let pins = merged
         .iter()
@@ -2783,7 +2787,7 @@ fn a_provenance_pin_covers_the_unlocked_versions_of_its_package() {
     );
     // So is an entry written for it when the lockfile is updated.
     let fresh = vec![basic_tool("3.0.0", "npm:moved")];
-    assert!(merge_tool_entries(fresh, Some(&entries), &BTreeMap::new(), |_, _| None).is_err());
+    assert!(merge_tool_entries(fresh, Some(&entries), &BTreeMap::new(), &[], |_, _| None).is_err());
 }
 
 #[test]
@@ -2793,6 +2797,7 @@ fn test_preserve_absent_tool_entries_for_monorepo_upsert() {
         vec![basic_tool("22.0.0", "core:node")],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -3100,6 +3105,7 @@ fn test_preserve_absent_does_not_resurrect_rekeyed_empty_options_entry() {
         }],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, _| Some(options.clone()),
     )
     .unwrap();
@@ -3196,7 +3202,7 @@ fn test_merge_tool_entries_rekeys_empty_options_entry_on_new_options() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| {
             Some(new_options.clone())
         })
         .unwrap();
@@ -3300,8 +3306,12 @@ fn test_merge_tool_entries_preserves_disjoint_empty_options_variant() {
         },
     ];
 
-    let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, platform| {
+    let (merged, consumed) = merge_tool_entries(
+        fresh,
+        Some(&existing),
+        &BTreeMap::new(),
+        &[],
+        |_, platform| {
             if platform.is_windows() {
                 Some(BTreeMap::new())
             } else {
@@ -3310,8 +3320,9 @@ fn test_merge_tool_entries_preserves_disjoint_empty_options_variant() {
                     "false".to_string(),
                 )]))
             }
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
 
     assert!(consumed.is_empty());
     assert_eq!(
@@ -3532,7 +3543,7 @@ fn test_merge_tool_entries_does_not_copy_changed_options_data() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| {
             Some(new_options.clone())
         })
         .unwrap();
@@ -3577,7 +3588,7 @@ fn test_merge_tool_entries_preserves_data_when_resolution_fails() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| None).unwrap();
 
     assert!(consumed.is_empty());
     assert_eq!(merged.len(), 2);
@@ -3618,6 +3629,7 @@ fn test_merge_tool_entries_keeps_other_platform_option_variants() {
         vec![fresh_linux],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -3664,6 +3676,7 @@ fn test_merge_tool_entries_marker_keeps_other_variant_artifact() {
         vec![fresh_linux],
         Some(&existing),
         &BTreeMap::new(),
+        &[],
         |_, _| None,
     )
     .unwrap();
@@ -3711,7 +3724,7 @@ fn test_merge_tool_entries_keeps_unrefreshed_platforms_of_changed_variant() {
     )];
 
     let (merged, _) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| None).unwrap();
 
     assert_eq!(merged.len(), 2);
     let old = merged
@@ -3748,7 +3761,7 @@ fn test_merge_tool_entries_retained_variants_do_not_count_as_fresh() {
     let fresh = vec![tool("c", &["linux-x64"])];
 
     let (merged, _) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| None).unwrap();
 
     for pattern in ["a", "b"] {
         let kept = merged
@@ -3841,7 +3854,7 @@ fn test_merge_tool_entries_repairs_empty_non_empty_duplicate() {
     }];
 
     let (merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| {
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| {
             Some(unix_options.clone())
         })
         .unwrap();
@@ -3881,7 +3894,7 @@ fn test_preserve_absent_keeps_other_non_empty_monorepo_variant() {
         unsupported_platforms: Default::default(),
     }];
     let (mut merged, consumed) =
-        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), |_, _| None).unwrap();
+        merge_tool_entries(fresh, Some(&existing), &BTreeMap::new(), &[], |_, _| None).unwrap();
 
     preserve_absent_tool_entries(&mut merged, Some(&existing), &consumed);
 
@@ -7328,6 +7341,36 @@ fn a_new_release_of_an_alias_with_entries_takes_the_pin_of_another_alias() {
         pins,
         vec![("1.0.0", None), ("3.0.0", Some("github.com/aliased/pkg"))]
     );
+}
+
+#[test]
+fn merging_a_new_release_takes_the_pin_another_alias_holds() {
+    let other_aliases = vec![pinned_tool("1.0.0", "npm:merged", "github.com/merged/pkg")];
+    let existing = vec![basic_tool("0.9.0", "npm:merged")];
+    let fresh = vec![basic_tool("2.0.0", "npm:merged")];
+    let (merged, _) = merge_tool_entries(
+        fresh,
+        Some(&existing),
+        &BTreeMap::new(),
+        &other_aliases,
+        |_, _| None,
+    )
+    .unwrap();
+    let entry = merged.iter().find(|tool| tool.version == "2.0.0").unwrap();
+    assert_eq!(
+        entry.provenance.as_ref().map(|p| p.repository.as_str()),
+        Some("github.com/merged/pkg")
+    );
+    // A new alias, with no entries of its own, takes it too.
+    let (merged, _) = merge_tool_entries(
+        vec![basic_tool("2.0.0", "npm:merged")],
+        None,
+        &BTreeMap::new(),
+        &other_aliases,
+        |_, _| None,
+    )
+    .unwrap();
+    assert!(merged[0].provenance.is_some());
 }
 
 #[test]
