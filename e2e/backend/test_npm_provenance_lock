@@ -30,6 +30,23 @@ TOML
   assert_succeed "mise -C $mode lock"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
+  # An old release pinned to another repository is the record of a conflict:
+  # re-locking the requested release, which has a pin of its own, keeps it.
+  if [ "$mode" = generate ]; then
+    cp "$mode/mise.lock" "$mode/mise.lock.orig"
+    cat >>"$mode/mise.lock" <<'TOML'
+
+[[tools."npm:@sigstore/bundle"]]
+version = "3.0.0"
+backend = "npm:@sigstore/bundle"
+provenance = { repository = "github.com/example/conflict" }
+TOML
+    assert_succeed "mise -C $mode lock"
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
+    mv "$mode/mise.lock.orig" "$mode/mise.lock"
+  fi
+
   # A pin to another repository refuses the install.
   sed -i.bak 's#github.com/sigstore/sigstore-js#github.com/example/other#' "$mode/mise.lock"
   assert_succeed "mise -C $mode uninstall npm:@sigstore/bundle@3.1.0"

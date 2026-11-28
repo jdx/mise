@@ -1411,6 +1411,52 @@ pub async fn generate(
             entry.provenance = verified.or(recorded);
         }
     }
+    // A tool locked again at a release with a pin of its own keeps its old
+    // pinned entries while the package's pins disagree: they are the record
+    // of the conflict, which an upgrade must still refuse until the user
+    // removes the stale ones, as merge-mode pruning keeps them.
+    let disagreeing = previous
+        .tools()
+        .values()
+        .flatten()
+        .filter_map(|tool| {
+            Some((
+                tool.backend.as_deref()?,
+                &tool.provenance.as_ref()?.repository,
+            ))
+        })
+        .into_group_map()
+        .into_iter()
+        .filter(|(_, repositories)| repositories.iter().unique().count() > 1)
+        .map(|(backend, _)| backend)
+        .collect::<HashSet<_>>();
+    for (short, entries) in &mut candidate.tools {
+        if unpinnable.contains(short) {
+            continue;
+        }
+        let conflicting = |old: &&LockfileTool| {
+            old.provenance.is_some()
+                && old
+                    .backend
+                    .as_deref()
+                    .is_some_and(|backend| disagreeing.contains(backend))
+        };
+        let kept = previous
+            .tools_for(short)
+            .into_iter()
+            .flatten()
+            .filter(conflicting)
+            .filter(|old| {
+                !entries.iter().any(|entry| {
+                    entry.version == old.version
+                        && entry.backend == old.backend
+                        && entry.options == old.options
+                })
+            })
+            .cloned()
+            .collect_vec();
+        entries.extend(kept);
+    }
     for short in &unpinnable {
         match previous.tools_for(short) {
             Some(previous_entries) => {
