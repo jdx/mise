@@ -164,3 +164,15 @@ TOML
 mise trust mise.toml
 assert_fail_contains "mise run parent 2>&1" "reached through a symlink inside"
 assert_contains "MISE_TASK_SKIP=link mise run parent 2>&1" "parent ran"
+
+# With a global config, the task directories in the home directory, such as
+# `~/mise-tasks`, hold global tasks, so they do not make the home directory a project:
+# a task linked out of one is not refused as a project's, and trusting it lets it run.
+echo '[env]' >"$MISE_CONFIG_DIR/config.toml"
+write_script "$outside/global" global
+mkdir -p "$HOME/mise-tasks"
+ln -s "$outside/global" "$HOME/mise-tasks/global"
+cd "$HOME/workdir" || exit 1
+assert_not_contains "mise run global x 2>&1 || true" "reached through a symlink"
+assert_not_contains "mise trust $HOME/mise-tasks/global 2>&1" "reached through a symlink"
+assert_contains "mise run global x" "ran x"

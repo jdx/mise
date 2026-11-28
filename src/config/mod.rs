@@ -6199,8 +6199,10 @@ async fn apply_task_config_inputs(
 
 /// Whether `dir` is a project by its default task directories (`mise-tasks`, `.mise/tasks`, ...):
 /// mise loads the tasks there with no config file, so a tree that holds only tasks is a project
-/// too. The global task directories do not count, and nor does a directory that is part of
-/// another project's task path, such as the `.config` in `.config/mise/tasks`.
+/// too. The global task directories do not count, including those the global scope loads at
+/// `MISE_GLOBAL_CONFIG_ROOT` such as `~/mise-tasks` ([`is_user_global_task_dir`]), and nor does a
+/// directory that is part of another project's task path, such as the `.config` in
+/// `.config/mise/tasks`.
 pub(crate) fn holds_project_task_dir(dir: &Path) -> bool {
     default_task_includes()
         .iter()
@@ -6208,6 +6210,7 @@ pub(crate) fn holds_project_task_dir(dir: &Path) -> bool {
         .any(|task_dir| {
             task_dir.is_dir()
                 && !is_global_task_include_path(&task_dir)
+                && !is_user_global_task_dir(&task_dir)
                 && config_file::config_root::spelled_project(&task_dir.join("task")) == dir
         })
 }
@@ -6273,6 +6276,20 @@ fn user_global_task_includes(has_config: bool) -> Vec<String> {
         includes.push(global_include);
     }
     includes
+}
+
+/// Whether `task_dir` is one of the default task directories at `MISE_GLOBAL_CONFIG_ROOT` that the
+/// user-global scope loads its tasks from, by the rule of [`user_global_task_includes`]: with a
+/// global config file, `~/mise-tasks` and the rest hold global tasks.
+fn is_user_global_task_dir(task_dir: &Path) -> bool {
+    let has_config = global_config_files().iter().any(|path| path.is_file());
+    user_global_task_includes(has_config)
+        .iter()
+        .map(Path::new)
+        .filter(|include| include.is_relative())
+        .any(|include| {
+            path_is_spelled_in_dir(task_dir, &env::MISE_GLOBAL_CONFIG_ROOT.join(include))
+        })
 }
 
 /// Whether a loaded task comes from config the user trusts, by the rules the task loader uses:
