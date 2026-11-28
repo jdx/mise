@@ -96,3 +96,20 @@ EOF
 rm -f mise.lock
 assert_fail "MISE_SAFE=1 mise lock --platform linux-x64" "$refused"
 assert_fail "MISE_SAFE=1 mise install --include-task-tools" "$refused"
+
+# A tool URL that global config declares is the user's choice, so looking up
+# its versions gets past safe mode (and then fails on the unreachable host); a
+# project config that names the same tool is still refused.
+rm -f mise.toml mise.lock
+mkdir -p "$MISE_CONFIG_DIR"
+cat <<EOF2 >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+"npm:https://pkg.example.invalid/tool.tgz" = "latest"
+EOF2
+assert_not_contains "MISE_SAFE=1 mise latest npm:https://pkg.example.invalid/tool.tgz 2>&1 || true" "$refused"
+assert_not_contains "MISE_SAFE=1 mise ls-remote npm:https://pkg.example.invalid/tool.tgz 2>&1 || true" "$refused"
+cat <<EOF2 >mise.toml
+[tools]
+"npm:https://pkg.example.invalid/tool.tgz" = "latest"
+EOF2
+assert_fail "MISE_SAFE=1 mise latest npm:https://pkg.example.invalid/tool.tgz" "$refused"

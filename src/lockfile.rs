@@ -3241,17 +3241,10 @@ impl Lockfile {
         self.tools.values().flatten().cloned().collect()
     }
 
-    /// The entries of `backend`'s package under other tool keys, when `key` has
-    /// none yet: a new alias of a locked package takes the pin those entries
-    /// hold, as a new version under the same key would.
-    pub(crate) fn package_entries_under_other_keys(
-        &self,
-        key: &str,
-        backend: Option<&str>,
-    ) -> Option<Vec<LockfileTool>> {
-        if self.tools.get(key).is_some_and(|tools| !tools.is_empty()) {
-            return None;
-        }
+    /// The entries of `backend`'s package under every tool key. Aliases of one
+    /// package share its repository pin, so a new release under any of them
+    /// takes the pin the package's entries hold, wherever they are keyed.
+    pub(crate) fn package_entries(&self, backend: Option<&str>) -> Option<Vec<LockfileTool>> {
         let backend = backend?;
         Some(
             self.tools
@@ -3378,7 +3371,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
-        let elsewhere = self.package_entries_under_other_keys(&key, backend);
+        let package = self.package_entries(backend);
         let tools = self.tools.entry(key).or_default();
         // Platform option migration is handled while merging freshly resolved
         // entries. Writes here always target the exact resolved option variant.
@@ -3525,7 +3518,7 @@ impl Lockfile {
             // version install unverified.
             let recorded = backend.and_then(|backend| self.package_pins.get(backend));
             let Some(provenance) = new_entry_provenance(
-                elsewhere.as_deref().unwrap_or(tools),
+                package.as_deref().unwrap_or(tools),
                 recorded,
                 version,
                 backend,
@@ -3567,7 +3560,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
-        let elsewhere = self.package_entries_under_other_keys(&key, backend);
+        let package = self.package_entries(backend);
         let tools = self.tools.entry(key).or_default();
         // Find the entry without merging into it: `set_platform_info` would
         // replace an existing platform's `conda_deps`.
@@ -3582,7 +3575,7 @@ impl Lockfile {
             // A new entry takes the package's pin, as in `set_platform_info`.
             let recorded = backend.and_then(|backend| self.package_pins.get(backend));
             let Some(provenance) = new_entry_provenance(
-                elsewhere.as_deref().unwrap_or(tools),
+                package.as_deref().unwrap_or(tools),
                 recorded,
                 version,
                 backend,
@@ -8255,7 +8248,6 @@ pub(crate) fn ensure_locked_url_matches_version(
 pub(crate) fn get_locked_npm_provenance(
     config: &Config,
     request: &ToolRequest,
-    short: &str,
     version: &str,
     backend: &str,
 ) -> Result<Option<PackageProvenance>> {
@@ -8276,23 +8268,10 @@ pub(crate) fn get_locked_npm_provenance(
         None => return Ok(None),
     };
     let recorded = lockfile.package_pins.get(backend);
-    match lockfile.tools_for(short) {
-        Some(entries) if !entries.is_empty() => {
-            pinned_package_provenance(entries, recorded, version, Some(backend))
-        }
-        // A tool key with no entries yet, such as a new alias of a locked
-        // package, takes the pin of the package's entries under its other keys.
-        _ => {
-            let key = lockfile
-                .tool_key(short)
-                .cloned()
-                .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
-            let package = lockfile
-                .package_entries_under_other_keys(&key, Some(backend))
-                .unwrap_or_default();
-            pinned_package_provenance(&package, recorded, version, Some(backend))
-        }
-    }
+    // The package's entries under every alias, so a new release of an alias
+    // with entries of its own still takes the pin another alias holds.
+    let package = lockfile.package_entries(Some(backend)).unwrap_or_default();
+    pinned_package_provenance(&package, recorded, version, Some(backend))
 }
 
 /// The repository `entries` pin `backend`'s package to for `version`. A

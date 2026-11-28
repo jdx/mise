@@ -44,12 +44,16 @@ pub fn tool_key_login_url(tool: &str) -> Option<String> {
 }
 
 /// In safe mode, refuses to fetch `ba` when its key is such a URL (see
-/// [`tool_key_login_url`]). Call this before any lookup of a tool that no
-/// request from global config vouches for: one named on the command line, by a
-/// task, or by project config. A request from global config is checked with
-/// [`crate::toolset::ToolRequest::ensure_safe_url_tool_key`] instead.
+/// [`tool_key_login_url`]), unless global or system config declares the tool
+/// and project config does not, as for its git and tarball fetches. Call this
+/// before a lookup of a tool named on the command line, by a task, or by
+/// config (`mise latest`, `mise ls-remote`); a request whose source is known is
+/// checked with [`crate::toolset::ToolRequest::ensure_safe_url_tool_key`].
 pub fn ensure_safe_url_tool_key(ba: &BackendArg) -> Result<()> {
-    if Settings::safe_mode() && tool_key_login_url(&ba.full()).is_some() {
+    if Settings::safe_mode()
+        && tool_key_login_url(&ba.full()).is_some()
+        && !vouched_for_by_global_config(ba)
+    {
         Settings::ensure_not_safe(&format!(
             "fetching `{}`, a tool URL that global config does not request,",
             crate::install_layout::resolver::redact_credentials(&ba.short)

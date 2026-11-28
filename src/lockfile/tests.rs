@@ -7260,6 +7260,49 @@ fn a_new_alias_of_a_pinned_package_takes_its_pin() {
 }
 
 #[test]
+fn a_new_release_of_an_alias_with_entries_takes_the_pin_of_another_alias() {
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "pinned-alias".to_string(),
+        vec![pinned_tool(
+            "2.0.0",
+            "npm:aliased",
+            "github.com/aliased/pkg",
+        )],
+    );
+    // An older release, locked before the package published provenance.
+    lockfile.tools.insert(
+        "unpinned-alias".to_string(),
+        vec![basic_tool("1.0.0", "npm:aliased")],
+    );
+    lockfile.set_platform_info(
+        "unpinned-alias",
+        "3.0.0",
+        Some("npm:aliased"),
+        &BTreeMap::new(),
+        "linux-x64",
+        PlatformInfo::default(),
+    );
+    let pins = lockfile
+        .tools_for("unpinned-alias")
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            (
+                tool.version.as_str(),
+                tool.provenance.as_ref().map(|p| p.repository.as_str()),
+            )
+        })
+        .collect::<Vec<_>>();
+    // The new release takes the package's pin; the release locked without
+    // one stays unpinned.
+    assert_eq!(
+        pins,
+        vec![("1.0.0", None), ("3.0.0", Some("github.com/aliased/pkg"))]
+    );
+}
+
+#[test]
 fn dropping_a_superseded_pinned_entry_keeps_its_pin() {
     let unbound = pinned_tool("1.0.0", "npm:superseded", "github.com/superseded/pkg");
     let mut bound = basic_tool("1.0.0", "npm:superseded");
