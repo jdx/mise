@@ -148,6 +148,18 @@ mise bootstrap settings apply git
 assert "git config --file ~/.config/git/config user.email" "linked@example.com"
 assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
 
+# Git's write splits a hard link, so the old value is removed from the XDG file
+rm ~/.gitconfig
+ln ~/.config/git/config ~/.gitconfig
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"user.email" = "hard@example.com"
+TOML
+mise bootstrap settings apply git
+assert "git config --global --get-all user.email" "hard@example.com"
+assert_fail "git config --file ~/.config/git/config user.email"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
 # a settings plugin's section is still experimental
 cat >>mise.toml <<'TOML'
 [bootstrap.settings.desk]

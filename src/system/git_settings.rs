@@ -154,7 +154,7 @@ fn git_home() -> PathBuf {
 }
 
 /// The global file Git reads but `git config --global` does not write: the XDG one, when
-/// `~/.gitconfig` exists too and is not the same file, such as a symlink to it.
+/// `~/.gitconfig` exists too and is not a symlink to it.
 /// `$GIT_CONFIG_GLOBAL` makes Git read only the file it names.
 fn other_global_file(
     git_config_global: bool,
@@ -170,10 +170,11 @@ fn other_global_file(
         .join("git")
         .join("config");
     let gitconfig = home.join(".gitconfig");
-    // removing a key from a file that is ~/.gitconfig would remove the value just written
+    // removing a key from a file that is ~/.gitconfig would remove the value just written. Only a
+    // symlink stays one file: Git writes by renaming a lock file, which splits a hard link.
     let distinct = gitconfig.is_file()
         && xdg.is_file()
-        && !same_file::is_same_file(&gitconfig, &xdg).unwrap_or(true);
+        && gitconfig.canonicalize().ok() != xdg.canonicalize().ok();
     distinct.then_some(xdg)
 }
 
@@ -518,7 +519,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_gitconfig_linked_to_the_xdg_file_is_one_file() {
+    fn only_a_symlinked_gitconfig_is_the_xdg_file() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let xdg = home.join(".config/git/config");
@@ -527,8 +528,9 @@ mod tests {
         std::os::unix::fs::symlink(&xdg, home.join(".gitconfig")).unwrap();
         assert_eq!(other_global_file(false, home, None), None);
         std::fs::remove_file(home.join(".gitconfig")).unwrap();
+        // Git's first write splits a hard link, so the XDG file still needs cleaning up
         std::fs::hard_link(&xdg, home.join(".gitconfig")).unwrap();
-        assert_eq!(other_global_file(false, home, None), None);
+        assert_eq!(other_global_file(false, home, None), Some(xdg));
     }
 
     #[test]
