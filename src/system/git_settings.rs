@@ -34,6 +34,64 @@ pub(crate) fn identity(key: &str) -> String {
     }
 }
 
+/// The Git key that a value's path of TOML keys names. Each TOML level is one Git level, so a path
+/// is a section and a name, with a subsection between them when there is one, and only the
+/// subsection may hold a dot: `init.defaultBranch` or `url."git@github.com:".insteadOf`. A quoted
+/// `"init.defaultBranch"` is one TOML key, and is rejected with the spelling to use instead.
+pub(crate) fn key_from_path(path: &[String]) -> Result<String> {
+    let structured = match path {
+        [section, name] | [section, _, name] => !section.contains('.') && !name.contains('.'),
+        _ => false,
+    };
+    if structured {
+        return Ok(path.join("."));
+    }
+    let written = toml_path(path);
+    let flat = path.join(".");
+    let suggestion = match (flat.split_once('.'), flat.rsplit_once('.')) {
+        (Some((section, rest)), Some((_, name))) if rest.len() > name.len() => {
+            let subsection = &rest[..rest.len() - name.len() - 1];
+            Some(toml_path(&[
+                section.to_string(),
+                subsection.to_string(),
+                name.to_string(),
+            ]))
+        }
+        (Some(_), _) => Some(flat.clone()),
+        _ => None,
+    };
+    match suggestion {
+        Some(suggestion) => bail!(
+            "[bootstrap.settings.git]: {written} is not a Git config key as written; each TOML \
+             key is one Git level, so write {suggestion}"
+        ),
+        None => bail!(
+            "[bootstrap.settings.git]: {written} is not a Git config key, such as user.email or \
+             url.\"<base>\".insteadOf"
+        ),
+    }
+}
+
+/// A path of TOML keys as TOML writes it, quoting the keys that need it.
+fn toml_path(path: &[String]) -> String {
+    let bare = |key: &str| {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    path.iter()
+        .map(|key| {
+            if bare(key) {
+                key.clone()
+            } else {
+                toml::Value::String(key.clone()).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// The `git` that reads and writes the global configuration.
 pub(crate) struct GitConfig {
     git: PathBuf,
@@ -493,6 +551,42 @@ mod tests {
         );
         assert_ne!(identity("url.A.insteadOf"), identity("url.a.insteadOf"));
         assert_eq!(identity("url.a.b.c"), "url.a.b.c");
+    }
+
+    #[test]
+    fn each_toml_key_is_one_git_level() {
+        let path = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let key = |keys: &[&str]| key_from_path(&path(keys)).map_err(|e| e.to_string());
+        assert_eq!(
+            key(&["init", "defaultBranch"]).unwrap(),
+            "init.defaultBranch"
+        );
+        assert_eq!(
+            key(&["url", "git@github.com:", "insteadOf"]).unwrap(),
+            "url.git@github.com:.insteadOf"
+        );
+        assert_eq!(
+            key(&["http", "https://example.com/", "extraHeader"]).unwrap(),
+            "http.https://example.com/.extraHeader"
+        );
+        // a quoted dotted key gets the spelling to use instead
+        let err = key(&["init.defaultBranch"]).unwrap_err();
+        assert!(err.contains("write init.defaultBranch"), "{err}");
+        let err = key(&["http.https://example.com/.extraHeader"]).unwrap_err();
+        assert!(
+            err.contains(r#"write http."https://example.com/".extraHeader"#),
+            "{err}"
+        );
+        let err = key(&["url.a", "insteadOf"]).unwrap_err();
+        assert!(err.contains("write url.a.insteadOf"), "{err}");
+        // an unquoted subsection with dots splits into too many levels
+        let err = key(&["url", "github", "com", "insteadOf"]).unwrap_err();
+        assert!(err.contains(r#"write url."github.com".insteadOf"#), "{err}");
+        assert!(
+            key(&["nosection"])
+                .unwrap_err()
+                .contains("not a Git config key")
+        );
     }
 
     #[test]

@@ -69,9 +69,10 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
                              string, a boolean, or an integer (quote it)"
                         );
                     }
-                    let mut values = IndexMap::new();
-                    flatten("", table, &mut values);
-                    for (key, value) in values {
+                    let mut values = vec![];
+                    git_paths(&mut vec![], table, &mut values);
+                    for (path, value) in values {
+                        let key = git_settings::key_from_path(&path)?;
                         git_settings::check(&key, &value)?;
                         git.insert(git_settings::identity(&key), (key, value));
                     }
@@ -134,6 +135,20 @@ fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
                 out.insert(key, toml_to_json(value));
             }
         }
+    }
+}
+
+/// Each value in a `[bootstrap.settings.git]` table with its path of TOML keys, which
+/// `git_settings::key_from_path` turns into a Git key. A plugin's keys are joined with dots
+/// instead, but a Git subsection may itself hold dots, so the levels are kept apart here.
+fn git_paths(path: &mut Vec<String>, table: toml::Table, out: &mut Vec<(Vec<String>, Json)>) {
+    for (key, value) in table {
+        path.push(key);
+        match value {
+            toml::Value::Table(table) => git_paths(path, table, out),
+            value => out.push((path.clone(), toml_to_json(value))),
+        }
+        path.pop();
     }
 }
 

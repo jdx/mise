@@ -17,10 +17,10 @@ INI
 
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"init.defaultBranch" = "main"
-"core.autocrlf" = true
-"safe.directory" = ["/srv/app", "/srv/web"]
-"pack.threads" = 4
+init.defaultBranch = "main"
+core.autocrlf = true
+safe.directory = ["/srv/app", "/srv/web"]
+pack.threads = 4
 
 [bootstrap.settings.git.url."git@github.com:"]
 insteadOf = "https://github.com/"
@@ -51,7 +51,7 @@ git config --global --add safe.directory /extra
 assert_fail "mise bootstrap settings status git --missing"
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"safe.directory" = []
+safe.directory = []
 TOML
 mise bootstrap settings apply git
 assert_fail "git config --global --get-all safe.directory"
@@ -60,14 +60,22 @@ assert_fail "git config --global --get-all safe.directory"
 # schema: invalid
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"pack.ratio" = 1.5
+pack.ratio = 1.5
 TOML
 assert_fail_contains "mise bootstrap settings apply git" "quote other numbers"
+# schema: invalid
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
 nosection = "x"
 TOML
 assert_fail_contains "mise bootstrap settings status git" "is not a Git config key"
+# each TOML key is one Git level, so a quoted dotted key is rejected with the spelling to use
+# schema: invalid
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"http.https://example.com/.extraHeader" = "x"
+TOML
+assert_fail_contains "mise bootstrap settings status git" 'write http."https://example.com/".extraHeader'
 # the schema sees a date as a string, so only mise rejects it
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git.user]
@@ -78,7 +86,7 @@ assert_fail_contains "mise bootstrap settings status git" "user.name is a date"
 # a credential is not printed
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"http.https://example.com/.extraHeader" = "Authorization: Bearer s3cr3t"
+http."https://example.com/".extraHeader = "Authorization: Bearer s3cr3t"
 TOML
 assert_not_contains "mise bootstrap settings apply git 2>&1" "s3cr3t"
 assert_not_contains "mise bootstrap settings status git" "s3cr3t"
@@ -87,7 +95,7 @@ assert "git config --global http.https://example.com/.extraHeader" "Authorizatio
 # a relative GIT_CONFIG_GLOBAL names a file in the directory mise runs in, though Git runs elsewhere
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"user.name" = "Rel"
+user.name = "Rel"
 TOML
 GIT_CONFIG_GLOBAL=rel-gitconfig mise bootstrap settings apply git
 assert "git config --file rel-gitconfig user.name" "Rel"
@@ -97,11 +105,11 @@ assert "git config --file rel-gitconfig user.name" "Rel"
 mkdir -p ~/.config/mise
 cat >~/.config/mise/config.toml <<'TOML'
 [bootstrap.settings.git]
-"init.defaultBranch" = "main"
+init.defaultBranch = "main"
 TOML
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"INIT.defaultbranch" = "work"
+INIT.defaultbranch = "work"
 TOML
 assert "mise bootstrap settings status git --json | jq -r '.[] | .key'" "INIT.defaultbranch"
 mise bootstrap settings apply git
@@ -117,7 +125,7 @@ printf '[user]\n\temail = old@example.com\n' >~/.config/git/config
 printf '[alias]\n\tst = status\n' >~/.gitconfig
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"user.email" = "new@example.com"
+user.email = "new@example.com"
 TOML
 mise bootstrap settings apply git
 assert "git config --global --get-all user.email" "new@example.com"
@@ -129,7 +137,7 @@ assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
 git config --file ~/.config/git/config --add safe.directory /xdg-only
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"safe.directory" = []
+safe.directory = []
 TOML
 assert_contains "mise bootstrap settings status git" "/xdg-only"
 assert_fail "mise bootstrap settings status git --missing"
@@ -142,7 +150,7 @@ rm ~/.gitconfig
 ln -s ~/.config/git/config ~/.gitconfig
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"user.email" = "linked@example.com"
+user.email = "linked@example.com"
 TOML
 mise bootstrap settings apply git
 assert "git config --file ~/.config/git/config user.email" "linked@example.com"
@@ -153,7 +161,7 @@ rm ~/.gitconfig
 ln ~/.config/git/config ~/.gitconfig
 cat >mise.toml <<'TOML'
 [bootstrap.settings.git]
-"user.email" = "hard@example.com"
+user.email = "hard@example.com"
 TOML
 mise bootstrap settings apply git
 assert "git config --global --get-all user.email" "hard@example.com"

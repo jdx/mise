@@ -25,13 +25,14 @@ section is not experimental.
 
 ## Declare keys
 
-Write each key as Git names it, quoted when it has a dot, or as tables:
+Each TOML key is one level of the Git key: the section, then the subsection
+if there is one, then the name. Write them as dotted keys or as tables:
 
 ```toml
 [bootstrap.settings.git]
-"init.defaultBranch" = "main"
-"pull.rebase" = true
-"safe.directory" = ["/srv/app", "/srv/web"]
+init.defaultBranch = "main"
+pull.rebase = true
+safe.directory = ["/srv/app", "/srv/web"]
 
 [bootstrap.settings.git.user]
 email = "me@example.com"
@@ -40,15 +41,19 @@ email = "me@example.com"
 insteadOf = "https://github.com/"
 ```
 
-`[bootstrap.settings.git.user] email` and `"user.email"` set the same key, and
-a table with a quoted name, such as `url."git@github.com:"`, is a subsection.
+`user.email = …` under `[bootstrap.settings.git]` and `email = …` under
+`[bootstrap.settings.git.user]` set the same key. Quote only a subsection, such
+as `url."git@github.com:"` or `http."https://example.com/"`, since it can hold
+dots. A quoted `"user.email"` is one TOML key, not a section and a name, so mise
+rejects it and prints the spelling to use instead.
+
 As in Git, the section and the key name ignore case, but a subsection does
 not: `init.defaultBranch` and `init.defaultbranch` are one key, so a more local
 config file that spells it differently still overrides it.
 
 A value is a string, a boolean, or an integer. mise compares booleans and
 integers the way Git reads them, so a config file that already has
-`autocrlf = yes` matches `"core.autocrlf" = true`. Quote other numbers, such as
+`autocrlf = yes` matches `core.autocrlf = true`. Quote other numbers, such as
 `"1.5"`.
 
 An array sets a key that Git allows more than once, such as `safe.directory`

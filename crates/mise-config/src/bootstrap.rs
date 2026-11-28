@@ -118,7 +118,16 @@ pub struct BootstrapTomlConfig {
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
+    // Each TOML level is one Git level: a section, then a name or a subsection, then a name.
+    // Only a subsection may hold a dot, so a quoted "user.email" is not a section.
     let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
+    let git_name = serde_json::json!({"pattern": "^[A-Za-z][A-Za-z0-9-]*$"});
+    let subsection = serde_json::json!({
+        "type": "object",
+        "description": "a Git subsection, such as url.\"git@github.com:\"",
+        "propertyNames": git_name,
+        "additionalProperties": git_value
+    });
     let plugin = crate::experimental::BOOTSTRAP_SETTINGS
         .label("settings for the bootstrap settings plugin of this name");
     schemars::json_schema!({
@@ -128,8 +137,16 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
             "macos": macos,
             "git": {
                 "type": "object",
-                "description": "global Git configuration that `git config --global` writes, such as user.email or [bootstrap.settings.git.user] email; `git` is built in, not a plugin",
-                "additionalProperties": git_value
+                "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+                "propertyNames": {"pattern": "^[A-Za-z0-9-]+$"},
+                "additionalProperties": {
+                    "type": "object",
+                    "description": "a Git section, such as user",
+                    "patternProperties": {
+                        "^[A-Za-z][A-Za-z0-9-]*$": {"anyOf": [git_value, subsection]}
+                    },
+                    "additionalProperties": subsection
+                }
             }
         },
         "additionalProperties": {
@@ -139,8 +156,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
     })
 }
 
-/// `$defs/bootstrap_git_value`: a value under `[bootstrap.settings.git]`. It refers to itself, so
-/// the keys of a section or subsection table take the same values as a dotted key.
+/// `$defs/bootstrap_git_value`: the value of one Git key, under its section or subsection.
 pub(crate) fn git_value_schema() -> schemars::Schema {
     schemars::json_schema!({
         "anyOf": [
@@ -162,11 +178,6 @@ pub(crate) fn git_value_schema() -> schemars::Schema {
                 "type": "array",
                 "items": {"type": "integer"},
                 "description": "every value of a key Git allows more than once"
-            },
-            {
-                "type": "object",
-                "description": "a section or subsection",
-                "additionalProperties": {"$ref": "#/$defs/bootstrap_git_value"}
             }
         ]
     })

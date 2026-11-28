@@ -147,13 +147,6 @@
             "type": "integer"
           },
           "description": "every value of a key Git allows more than once"
-        },
-        {
-          "type": "object",
-          "description": "a section or subsection",
-          "additionalProperties": {
-            "$ref": "#/$defs/bootstrap_git_value"
-          }
         }
       ]
     },
@@ -10831,9 +10824,42 @@
             },
             "git": {
               "type": "object",
-              "description": "global Git configuration that `git config --global` writes, such as user.email or [bootstrap.settings.git.user] email; `git` is built in, not a plugin",
+              "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9-]+$"
+              },
               "additionalProperties": {
-                "$ref": "#/$defs/bootstrap_git_value"
+                "type": "object",
+                "description": "a Git section, such as user",
+                "patternProperties": {
+                  "^[A-Za-z][A-Za-z0-9-]*$": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/bootstrap_git_value"
+                      },
+                      {
+                        "type": "object",
+                        "description": "a Git subsection, such as url.\"git@github.com:\"",
+                        "propertyNames": {
+                          "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                        },
+                        "additionalProperties": {
+                          "$ref": "#/$defs/bootstrap_git_value"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "a Git subsection, such as url.\"git@github.com:\"",
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/$defs/bootstrap_git_value"
+                  }
+                }
               }
             }
           },
