@@ -39,6 +39,10 @@ rm mise.toml
 ln -s ../outside/new.toml mise.toml
 assert_fail_contains "mise set FOO=bar 2>&1" "refusing to write"
 assert_fail "test -e ../outside/new.toml"
+# mise local --path only prints the path, while mise local writing through the link is refused
+assert_contains "mise local --path 2>/dev/null" "proj/mise.toml"
+assert_fail_contains "mise local --rm dummy 2>&1" "refusing to write"
+assert_fail "test -e ../outside/new.toml"
 
 echo "=== nothing is written into the state directory ==="
 rm mise.toml
@@ -370,6 +374,9 @@ mkdir deeper
 ln -s ../../outside/plain deeper/sub
 assert_fail_contains "MISE_SAFE=1 mise set --file deeper/sub/new.toml FOO=bar 2>&1" "refusing to write"
 assert_fail "test -e ../outside/plain/new.toml"
+# trust in the project the link leads to is not trust in the one that holds the link
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$(cd ../outside/plain && pwd) mise set --file sub/mise.toml BORROWED=1 2>&1" "trusted before this command"
+assert_not_contains "cat ../outside/plain/mise.toml" "BORROWED"
 # a project trusted before the command may follow it outside safe mode
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD:$(cd ../outside/plain && pwd) mise set --file sub/mise.toml TRUSTED=1"
 assert_contains "cat ../outside/plain/mise.toml" "TRUSTED"
