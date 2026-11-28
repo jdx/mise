@@ -2785,20 +2785,18 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
         .chain(LOCAL_CONFIG_FILENAMES)
         .map(String::from)
         .collect();
-    names.extend(user_names.iter().map(|name| glob::Pattern::escape(name)));
     let Ok(path) = path.absolutize() else {
         return false;
     };
+    // mise's own names are matched against the path as given first: discovery keeps one path
+    // per file, so with `.mise.toml` linking to `mise.toml` it drops `mise.toml`, which is still
+    // one of mise's own configs.
+    if names.iter().any(|name| path_tail_matches(&path, name)) {
+        return true;
+    }
+    names.extend(user_names.iter().map(|name| glob::Pattern::escape(name)));
     let is_path = |config: &PathBuf| config.absolutize().is_ok_and(|config| config == path);
-    // Each directory's files under every name, before loading keeps one spelling of a file two
-    // names reach: with `.mise.toml` linked to `mise.toml`, loading drops `mise.toml`, which is
-    // no less a config when the user names it.
-    let dirs = all_dirs_from(start).unwrap_or_default();
-    if dirs.iter().any(|dir| {
-        config_paths_in_dir_with_filenames(dir, &names)
-            .iter()
-            .any(is_path)
-    }) || load_config_paths_from(start, &names, true)
+    if load_config_paths_from(start, &names, true)
         .iter()
         .any(is_path)
     {
@@ -2815,11 +2813,33 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
                 .map(|prefix| format!("{prefix}/conf.d/*.toml")),
         )
         .collect();
-    dirs.iter().any(|dir| {
+    all_dirs_from(start).unwrap_or_default().iter().any(|dir| {
         any_env
             .iter()
             .any(|pattern| config_glob(dir, pattern).iter().any(is_path))
     })
+}
+
+/// Whether the last components of `path` match the config filename pattern `pattern`, one
+/// component for each of the pattern's, so `.config/mise/conf.d/*.toml` matches
+/// `app/.config/mise/conf.d/web.toml` and not `app/web.toml`.
+fn path_tail_matches(path: &Path, pattern: &str) -> bool {
+    let Ok(glob) = glob::Pattern::new(pattern) else {
+        return false;
+    };
+    let wanted = Path::new(pattern).components().count();
+    let components: Vec<_> = path.components().collect();
+    if components.len() < wanted {
+        return false;
+    }
+    let tail: PathBuf = components[components.len() - wanted..].iter().collect();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+        ..Default::default()
+    };
+    tail.to_str()
+        .is_some_and(|tail| glob.matches_with(&tail.replace('\\', "/"), options))
 }
 
 /// mise's own environment config filename patterns with the environment left open: they match

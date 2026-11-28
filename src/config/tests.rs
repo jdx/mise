@@ -1834,6 +1834,23 @@ fn test_has_own_config_filename_counts_every_environment() -> Result<()> {
     Ok(())
 }
 
+/// A config that another config name links to is still one of mise's own: discovery keeps one
+/// path per file and drops it.
+#[cfg(unix)]
+#[test]
+fn test_has_own_config_filename_keeps_a_config_another_name_links_to() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let app = tmp.path().canonicalize()?.join("app");
+    fs::create_dir_all(&app)?;
+    fs::write(app.join("mise.toml"), "")?;
+    std::os::unix::fs::symlink("mise.toml", app.join(".mise.toml"))?;
+    fs::write(app.join("config.toml"), "")?;
+    assert!(has_own_config_filename(&app.join("mise.toml")));
+    assert!(has_own_config_filename(&app.join(".mise.toml")));
+    assert!(!has_own_config_filename(&app.join("config.toml")));
+    Ok(())
+}
+
 /// The answer for a named file does not depend on the directory mise runs in: the search starts
 /// beside the file, so a file below the working directory is matched against its own project.
 #[test]
@@ -1858,21 +1875,6 @@ fn test_has_own_config_filename_ignores_the_working_directory() -> Result<()> {
         assert!(has_own_config_filename(&app.join(file)), "{file} is config");
     }
     assert!(!has_own_config_filename(&app.join("env.staging.toml")));
-    Ok(())
-}
-
-/// Two names that reach one file are both config: loading keeps one spelling, and the user may
-/// name the other.
-#[cfg(unix)]
-#[test]
-fn test_has_own_config_filename_for_a_linked_spelling() -> Result<()> {
-    let tmp = TempDir::new()?;
-    let app = tmp.path().canonicalize()?.join("app");
-    fs::create_dir_all(&app)?;
-    fs::write(app.join("mise.toml"), "")?;
-    std::os::unix::fs::symlink("mise.toml", app.join(".mise.toml"))?;
-    assert!(has_own_config_filename(&app.join("mise.toml")));
-    assert!(has_own_config_filename(&app.join(".mise.toml")));
     Ok(())
 }
 

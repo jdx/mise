@@ -122,13 +122,13 @@ pub fn linked_global_project(path: &Path) -> Option<PathBuf> {
 /// that owns the record is decided from that path: a link that has since replaced the file, to
 /// global config or another checkout, does not move the record out of its project.
 pub fn project_by_name(path: &Path) -> PathBuf {
-    outside_config_dir(project_of_root(path, root_of_name(path)))
+    outside_config_dir(project_of_root(path, config_root_by_name(path)))
 }
 
-/// The config root the absolute `path` names, from its components alone, as
-/// [`project_by_name`] decides the project. A trust record of a nested root keeps that root
-/// when a link has since replaced its directory.
-pub fn root_of_name(path: &Path) -> PathBuf {
+/// The config root the absolute `path` names: [`config_root`] from its components alone,
+/// without the lookups that follow a link at the path, such as whether it now leads to global
+/// config. [`project_by_name`] is the project that holds this root.
+pub fn config_root_by_name(path: &Path) -> PathBuf {
     if is_conf_d_folder_file(path) {
         path.parent()
             .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
