@@ -108,19 +108,19 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
-    /// settings that bootstrap settings plugins apply, keyed by plugin name; which keys a plugin accepts is up to the plugin
+    /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
+    // `plugin_settings` labels only the plugins' entries experimental.
     #[serde(default)]
-    #[schemars(
-        schema_with = "plugin_settings",
-        transform = crate::experimental::BOOTSTRAP_SETTINGS.labels()
-    )]
+    #[schemars(schema_with = "plugin_settings")]
     pub settings: IndexMap<String, toml::Table>,
 }
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
     let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
+    let plugin = crate::experimental::BOOTSTRAP_SETTINGS
+        .label("settings for the bootstrap settings plugin of this name");
     schemars::json_schema!({
         "type": "object",
         "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
@@ -134,7 +134,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
         },
         "additionalProperties": {
             "type": "object",
-            "description": "settings for the bootstrap settings plugin of this name"
+            "description": plugin
         }
     })
 }

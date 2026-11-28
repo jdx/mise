@@ -6105,6 +6105,16 @@ fn selected_settings_sections(
         .collect())
 }
 
+/// Settings plugins are experimental; the built-in `[bootstrap.settings.git]` is not.
+fn ensure_settings_experimental(
+    sections: &[system::bootstrap_settings::SettingsSection],
+) -> Result<()> {
+    if sections.iter().any(|section| section.is_experimental()) {
+        Settings::get().ensure_experimental(mise_config::experimental::BOOTSTRAP_SETTINGS.what)?;
+    }
+    Ok(())
+}
+
 /// Applies `[bootstrap.settings]`, limited to `plugins` unless it is empty. Returns the
 /// follow-up items: steps a plugin asks the user to take, and each section that could not run.
 async fn apply_bootstrap_settings(
@@ -6117,7 +6127,7 @@ async fn apply_bootstrap_settings(
         debug!("bootstrap: no [bootstrap.settings] configured, skipping");
         return Ok(vec![]);
     }
-    Settings::get().ensure_experimental(mise_config::experimental::BOOTSTRAP_SETTINGS.what)?;
+    ensure_settings_experimental(&sections)?;
     info!("bootstrap: settings");
     let mut follow_up = vec![];
     for section in sections {
@@ -6178,10 +6188,7 @@ impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let sections = selected_settings_sections(&config, &self.plugins)?;
-        if !sections.is_empty() {
-            Settings::get()
-                .ensure_experimental(mise_config::experimental::BOOTSTRAP_SETTINGS.what)?;
-        }
+        ensure_settings_experimental(&sections)?;
         let mut any_missing = false;
         let mut rows = vec![];
         let mut entries = vec![];

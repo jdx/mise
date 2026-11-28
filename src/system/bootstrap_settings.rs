@@ -29,6 +29,14 @@ pub struct SettingsSection {
     pub values: IndexMap<String, Json>,
 }
 
+impl SettingsSection {
+    /// Whether applying this section needs `experimental = true`: a plugin's section does, the
+    /// built-in Git one does not.
+    pub fn is_experimental(&self) -> bool {
+        self.plugin != git_settings::NAME
+    }
+}
+
 /// A section's values by the key they set: key identity -> (key as written, value).
 type KeyedValues = IndexMap<String, (String, Json)>;
 

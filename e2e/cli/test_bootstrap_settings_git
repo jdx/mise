@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 
 # [bootstrap.settings.git] is built in: mise reads each key with git config,
-# writes only the keys that differ, and leaves the rest of the file alone.
+# writes only the keys that differ, and leaves the rest of the file alone. Unlike settings plugins,
+# it is not experimental (the harness turns experimental on).
 
-export MISE_EXPERIMENTAL=1
+export MISE_EXPERIMENTAL=0
 export GIT_CONFIG_GLOBAL="$HOME/test-gitconfig"
 cat >"$GIT_CONFIG_GLOBAL" <<'INI'
 [core]
@@ -99,4 +100,12 @@ mise bootstrap settings apply git
 assert "git config --global --get-all user.email" "new@example.com"
 assert "git config --file ~/.gitconfig user.email" "new@example.com"
 assert_fail "git config --file ~/.config/git/config user.email"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# a settings plugin's section is still experimental
+cat >>mise.toml <<'TOML'
+[bootstrap.settings.desk]
+theme = "dark"
+TOML
+assert_fail_contains "mise bootstrap settings status" "experimental"
 assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"

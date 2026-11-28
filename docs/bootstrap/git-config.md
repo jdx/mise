@@ -1,9 +1,9 @@
 ---
-description: "[experimental] Set keys in your global Git configuration from mise.toml, and let mise bootstrap keep them there with git config --global."
+description: "Set keys in your global Git configuration from mise.toml, and let mise bootstrap keep them there with git config --global."
 socialDescription: "Set global Git configuration keys from mise.toml with mise bootstrap."
 ---
 
-# Git configuration <Badge type="warning" text="experimental" />
+# Git configuration
 
 `[bootstrap.settings.git]` sets keys in your global Git configuration, the file
 `git config --global` writes: `$GIT_CONFIG_GLOBAL`, `~/.gitconfig`, or
@@ -16,9 +16,8 @@ When both `~/.gitconfig` and the XDG file exist, Git reads both but writes
 `~/.gitconfig`. A key mise writes there is removed from the XDG file, so Git
 sees only your value.
 
-This is experimental: set
-[`experimental = true`](/configuration/settings.html#experimental) or
-`MISE_EXPERIMENTAL=1` to use it.
+Unlike [bootstrap settings plugins](/bootstrap/settings-plugins.html), this
+section is not experimental.
 
 ## Declare keys
 

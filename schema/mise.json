@@ -10722,7 +10722,7 @@
         },
         "settings": {
           "type": "object",
-          "description": "[experimental] settings that bootstrap settings plugins apply, keyed by plugin name; which keys a plugin accepts is up to the plugin",
+          "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
           "propertyNames": {
             "pattern": "^[A-Za-z0-9_.-]+$"
           },
@@ -10835,7 +10835,7 @@
           },
           "additionalProperties": {
             "type": "object",
-            "description": "settings for the bootstrap settings plugin of this name"
+            "description": "[experimental] settings for the bootstrap settings plugin of this name"
           }
         }
       },
