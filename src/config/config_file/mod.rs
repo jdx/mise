@@ -853,7 +853,18 @@ pub fn config_trust_root(path: &Path) -> PathBuf {
 /// ([`project_is_ignored`]), so the trust its own directory has, from a trusted monorepo root
 /// above it or from CI, does not count. `trusted_config_paths` still does.
 pub fn is_path_trusted(path: &Path) -> bool {
-    if let Some(project) = config_root::linked_project(path) {
+    is_trusted_given_link(path, config_root::linked_project(path))
+}
+
+/// [`is_path_trusted`] for `path`, a file the caller knows is a script, such as the one a task
+/// runs, which [`config_root::linked_project_of_script`] judges whatever its name.
+pub fn is_script_trusted(path: &Path) -> bool {
+    is_trusted_given_link(path, config_root::linked_project_of_script(path))
+}
+
+/// [`is_path_trusted`] once `linked`, the project a link inside it leads `path` out of, is known.
+fn is_trusted_given_link(path: &Path, linked: Option<PathBuf>) -> bool {
+    if let Some(project) = linked {
         return is_trusted(&project);
     }
     if project_is_ignored(path) && !is_trusted_via_config_paths(path) {
@@ -1195,8 +1206,21 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
 /// project is that project's to change, so no trust record can approve such a config: loading it
 /// and `mise trust` both refuse it.
 pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
+    refuse_linked_in_project(path, config_root::linked_project)
+}
+
+/// [`ensure_trust_can_approve`] for `path`, a file the caller knows is a script, such as the one
+/// a task runs, which [`config_root::linked_project_of_script`] judges whatever its name.
+pub fn ensure_script_trust_can_approve(path: &Path) -> eyre::Result<()> {
+    refuse_linked_in_project(path, config_root::linked_project_of_script)
+}
+
+fn refuse_linked_in_project(
+    path: &Path,
+    linked_project: fn(&Path) -> Option<PathBuf>,
+) -> eyre::Result<()> {
     if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
-        && let Some(project) = config_root::linked_project(path)
+        && let Some(project) = linked_project(path)
     {
         Err(UntrustedConfig(
             path.into(),
@@ -2515,6 +2539,16 @@ fn hash_of_read_content(path: &Path) -> Option<String> {
 /// with a hash), it is judged by the hash of that text instead of the file read again. The file
 /// can change between two reads, and then what was checked is not what is used.
 pub fn is_path_trusted_for_content(path: &Path, content: &str) -> bool {
+    trusted_for_content(path, content, is_path_trusted)
+}
+
+/// [`is_path_trusted_for_content`] for `path`, a file the caller knows is a script: see
+/// [`is_script_trusted`].
+pub fn is_script_trusted_for_content(path: &Path, content: &str) -> bool {
+    trusted_for_content(path, content, is_script_trusted)
+}
+
+fn trusted_for_content(path: &Path, content: &str, check: fn(&Path) -> bool) -> bool {
     struct Forget;
     impl Drop for Forget {
         fn drop(&mut self) {
@@ -2527,7 +2561,7 @@ pub fn is_path_trusted_for_content(path: &Path, content: &str) -> bool {
     let hash = hash::hash_sha256_to_str(content);
     READ_CONTENT.with(|read| *read.borrow_mut() = Some((canonical, hash)));
     let _forget = Forget;
-    is_path_trusted(path)
+    check(path)
 }
 
 /// Every record in `dir` that points at `path`, under its current name and under the older

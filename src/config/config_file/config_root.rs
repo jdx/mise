@@ -146,9 +146,11 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
 ///
 /// A file that is not config, such as the script a task names, has no config root of its own:
 /// [`linked_script_project`] decides it alone, so a script linked to another file in its project
-/// is not linked out of it.
+/// is not linked out of it. Which one a file is, is guessed from its name here; a caller that
+/// knows it holds a script asks [`linked_project_of_script`]. The global and system task
+/// directories are the user's, as global config is, so a task file there is exempt too.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
-    if is_global_config(path) {
+    if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
@@ -208,6 +210,16 @@ fn linked_script_project(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// [`linked_project`] for `path`, a file the caller knows is a script, such as the one a task
+/// runs: its name does not make it config, so a dot-named script such as `.deploy` is judged
+/// like any other script.
+pub fn linked_project_of_script(path: &Path) -> Option<PathBuf> {
+    if is_global_config(path) || crate::config::is_global_task_include_path(path) {
+        return None;
+    }
+    linked_script_project(&path.absolutize().ok()?)
 }
 
 /// Whether the absolute `path` is a file such as a task's script, which [`linked_script_project`]
@@ -669,6 +681,20 @@ mod tests {
         // a link to the project from above it is not inside any project
         symlink(&project, root.join("alias")).unwrap();
         assert_eq!(linked_project(&root.join("alias/scripts/plain.sh")), None);
+
+        // a caller that knows it holds a script judges a dot-named one as a script, which its
+        // name alone does not tell: below a link out of the project, or a link to a file in it
+        std::fs::write(outside.join("dir/.hidden.sh"), "").unwrap();
+        symlink(project.join("scripts/plain.sh"), project.join(".deploy")).unwrap();
+        assert_eq!(
+            linked_project_of_script(&project.join("scripts/linked/.hidden.sh")),
+            Some(project.clone())
+        );
+        assert_eq!(linked_project_of_script(&project.join(".deploy")), None);
+        assert_eq!(
+            linked_project_of_script(&project.join("scripts/linked/run.sh")),
+            Some(project.clone())
+        );
     }
 
     #[test]

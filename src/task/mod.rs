@@ -1545,8 +1545,8 @@ impl Task {
     /// config ([`config::config_file::ensure_trust_can_approve`]). `trusted_config_paths` still
     /// approves it.
     pub(crate) fn ensure_linked_script_can_run(&self, file: &Path) -> Result<()> {
-        if self.file_needs_own_trust() && !config::config_file::is_path_trusted(file) {
-            config::config_file::ensure_trust_can_approve(file)?;
+        if self.file_needs_own_trust() && !config::config_file::is_script_trusted(file) {
+            config::config_file::ensure_script_trust_can_approve(file)?;
         }
         Ok(())
     }
@@ -1559,13 +1559,13 @@ impl Task {
     /// script's own trust is bound to its content, and the text that is parsed is the text
     /// that has to be trusted, not the file as it is when read again.
     fn resolved_script_is_trusted(&self, file: &Path, text: Option<&str>) -> bool {
-        use config::config_file::{is_path_trusted, is_path_trusted_for_content};
+        use config::config_file::{is_script_trusted, is_script_trusted_for_content};
         !self.file_needs_own_trust()
             || config::is_global_config(file)
             || config::is_global_task_include_path(file)
             || match text {
-                Some(text) => is_path_trusted_for_content(file, text),
-                None => is_path_trusted(file),
+                Some(text) => is_script_trusted_for_content(file, text),
+                None => is_script_trusted(file),
             }
     }
 
@@ -2392,7 +2392,14 @@ impl Task {
         env: &EnvMap,
         extra_vars: Option<IndexMap<String, String>>,
     ) -> Result<(usage::Spec, Vec<String>)> {
-        let file = self.file_path(config).await?.map(TaskScript::read);
+        let file = match self.file_path(config).await? {
+            Some(path) => {
+                // A script the run would refuse is not read, nor is what its spec includes.
+                self.ensure_linked_script_can_run(&path)?;
+                Some(TaskScript::read(path))
+            }
+            None => None,
+        };
         self.parse_usage_spec_with_file(config, cwd, env, extra_vars, file)
             .await
     }

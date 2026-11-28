@@ -165,6 +165,46 @@ mise trust mise.toml
 assert_fail_contains "mise run parent 2>&1" "reached through a symlink inside"
 assert_contains "MISE_TASK_SKIP=link mise run parent 2>&1" "parent ran"
 
+# A usage value in `sources` or a dependency's is read from the spec before the run
+# starts. That read refuses the linked script as the run does, and a task `task.skip`
+# names is not read for it.
+cat <<'TOML' >>mise.toml
+
+[tasks.tmpl]
+file = "linked/include.sh"
+sources = ["{{usage.x}}"]
+
+[tasks.tparent]
+run = "echo tparent ran"
+depends = ["tmpl"]
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run tmpl 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tmpl 2>&1 || true" "invalid usage spec"
+assert_fail_contains "mise run tparent 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tparent 2>&1 || true" "invalid usage spec"
+assert_contains "MISE_TASK_SKIP=tmpl mise run tparent 2>&1" "tparent ran"
+assert_not_contains "MISE_TASK_SKIP=tmpl mise run tparent 2>&1" "invalid usage spec"
+
+# A script is judged as a script whatever its name: a dot-named one reached through a
+# link out of the project is refused, trust in where the link leads does not count,
+# and a dot-named link to a file in the project runs.
+write_script "$outside/dir/.hidden.sh" hidden
+ln -s scripts/plain.sh .deploy
+cat <<'TOML' >>mise.toml
+
+[tasks.hidden]
+file = "linked/.hidden.sh"
+
+[tasks.deploy]
+file = ".deploy"
+TOML
+mise trust mise.toml
+mise trust "$outside/dir/.hidden.sh"
+assert_fail_contains "mise run hidden x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run hidden ')" 'from-hidden'
+assert_contains "mise run deploy x" "ran x"
+
 # With a global config, the task directories in the home directory, such as
 # `~/mise-tasks`, hold global tasks, so they do not make the home directory a project:
 # a task linked out of one is not refused as a project's, and trusting it lets it run.
@@ -176,3 +216,10 @@ cd "$HOME/workdir" || exit 1
 assert_not_contains "mise run global x 2>&1 || true" "reached through a symlink"
 assert_not_contains "mise trust $HOME/mise-tasks/global 2>&1" "reached through a symlink"
 assert_contains "mise run global x" "ran x"
+
+# The global config directory's `tasks` is the user's, as global config is, so a task
+# file linked out of it is not refused as a project's.
+mkdir -p "$MISE_CONFIG_DIR/tasks"
+ln -s "$outside/global" "$MISE_CONFIG_DIR/tasks/gltask"
+assert_not_contains "mise trust $MISE_CONFIG_DIR/tasks/gltask 2>&1" "reached through a symlink"
+assert_contains "mise run gltask x" "ran x"

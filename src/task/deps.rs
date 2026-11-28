@@ -219,8 +219,9 @@ impl Deps {
                 continue;
             }
             // Re-render runtime templates with usage values (including defaults)
-            // so {{usage.*}} resolves before graph construction and freshness checks.
-            if a.has_usage_runtime_templates() {
+            // so {{usage.*}} resolves before graph construction and freshness checks. A task
+            // `task.skip` names does not run, so its script is not read for them.
+            if a.has_usage_runtime_templates() && !Settings::get().task.skip.contains(&a.name) {
                 // A `git::` file left unfetched (experimental is off) can't be read, so its usage
                 // defaults come from the task's TOML alone.
                 let toml_only = TaskFetcher::toml_only(&a);

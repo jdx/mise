@@ -1216,9 +1216,11 @@ impl Run {
         .await?;
 
         // Re-render sources, outputs, and dependencies with this invocation's
-        // usage arg/flag values before resolving the execution graph.
+        // usage arg/flag values before resolving the execution graph. A task `task.skip`
+        // names does not run, so its script is not read for them.
         for task in &mut task_list {
-            if task.has_usage_runtime_templates() {
+            if task.has_usage_runtime_templates() && !Settings::get().task.skip.contains(&task.name)
+            {
                 let usage_values = crate::task::parse_usage_values_from_task(&config, task).await?;
                 if !usage_values.is_empty() {
                     task.render_runtime_templates_with_usage(&config, &usage_values)
