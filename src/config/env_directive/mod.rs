@@ -2453,6 +2453,30 @@ mod tests {
         );
     }
 
+    /// A glob that ends in a space, written or from a `{a,b}` choice, names a file whose name
+    /// ends in that space, not one without it. Windows takes trailing spaces off file names.
+    #[test]
+    #[cfg(unix)]
+    fn test_glob_files_in_keeps_trailing_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("env.d")).unwrap();
+        for file in ["a.local", "b.test", "c.test ", "d.test  "] {
+            std::fs::write(root.join("env.d").join(file), "").unwrap();
+        }
+        let glob = |pattern: &str| glob_files_in(root, pattern);
+        let files = |names: &[&str]| names.iter().map(|name| root.join(name)).collect_vec();
+
+        assert_eq!(
+            glob("env.d/*.{local,test }"),
+            files(&["env.d/a.local", "env.d/c.test "])
+        );
+        assert_eq!(glob("env.d/*.test "), files(&["env.d/c.test "]));
+        assert_eq!(glob("env.d/*.test  "), files(&["env.d/d.test  "]));
+        assert_eq!(glob("env.d/*.test\\  "), files(&["env.d/d.test  "]));
+        assert_eq!(glob("env.d/*.test"), files(&["env.d/b.test"]));
+    }
+
     /// `ToolsFilter::ToolsOnlyVals` must select only `tools = true` `Val`
     /// directives — excluding `tools = false` vars and `tools = true` *modules*
     /// (here a `Path`). This is what `dependency_env` relies on to surface vars

@@ -341,8 +341,16 @@ fn test_raw_block_end() {
 /// which mise never escapes, as the user wrote it.
 #[test]
 fn test_unescape_template_syntax_skips_raw_blocks() {
-    for data in ["tool{", "a{{b", "x{%y{#z", "{% raw %}{{ \"{\" }}{% endraw %}"] {
-        assert_eq!(unescape_template_syntax(&escape_template_syntax(data)), data);
+    for data in [
+        "tool{",
+        "a{{b",
+        "x{%y{#z",
+        "{% raw %}{{ \"{\" }}{% endraw %}",
+    ] {
+        assert_eq!(
+            unescape_template_syntax(&escape_template_syntax(data)),
+            data
+        );
     }
     let raw = r#"{% raw %}{{ "{" }}{% endraw %}"#;
     assert_eq!(unescape_template_syntax(raw), raw);
