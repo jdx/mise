@@ -1659,6 +1659,17 @@ fn basic_tv(backend: &str, version: &str) -> ToolVersion {
     ToolVersion::new(request, version.to_string())
 }
 
+/// `apply_lock_result` for `result`, with the request a configured
+/// `result`'s backend at its version would make.
+fn apply_resolution(lockfile: &mut Lockfile, result: LockResolutionResult) -> Result<bool> {
+    let request = basic_tv(&result.2, &result.1).request;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(apply_lock_result(lockfile, &request, result))
+}
+
 fn basic_tv_from_source(
     backend: &str,
     request: &str,
@@ -1783,7 +1794,7 @@ fn empty_resolution_preserves_existing_conda_dependencies() {
         crate::lockfile::LockResolutionStatus::Optional,
     );
 
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     lockfile.cleanup_unreferenced_conda_packages();
 
     let platform = &lockfile.tools["ffmpeg"][0].platforms[platform_key];
@@ -1846,7 +1857,7 @@ fn empty_resolution_creates_new_tool_entry_without_platform_metadata() {
         crate::lockfile::LockResolutionStatus::Optional,
     );
 
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     let tool = &lockfile.tools["dummy"][0];
     assert_eq!(tool.version, "1.0.0");
     assert!(tool.platforms.is_empty());
@@ -1865,7 +1876,7 @@ fn unsupported_resolution_records_the_platform() {
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Unsupported,
     );
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     let tool = &lockfile.tools["dummy"][0];
     assert!(tool.platforms.is_empty());
     assert_eq!(
@@ -1885,7 +1896,7 @@ fn unsupported_resolution_records_the_platform() {
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Optional,
     );
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     assert!(lockfile.tools.get("dummy").is_none_or(|tools| {
         tools
             .iter()
@@ -5606,7 +5617,7 @@ fn relock_replaced_artifact(locked: PlatformInfo, resolved: PlatformInfo) -> Res
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Optional,
     );
-    let applied = apply_lock_result(&mut lockfile, result);
+    let applied = apply_resolution(&mut lockfile, result);
     if applied.is_err() {
         assert_eq!(lockfile.tools["tool"][0].platforms["linux-x64"], locked);
     }

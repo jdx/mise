@@ -1,5 +1,6 @@
 pub mod generate;
 mod graph;
+pub mod write;
 
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
@@ -1406,6 +1407,125 @@ fn checksum_changed(old: Option<&str>, new: Option<&str>) -> bool {
             old_algo.eq_ignore_ascii_case(new_algo) && !old_hash.eq_ignore_ascii_case(new_hash)
         }
         _ => false,
+    }
+}
+
+/// `platform_info`, a record resolved again, merged with `existing`, the one
+/// the lockfile has: new values are preferred where present. When the URL
+/// changes, the existing checksum, size and API URL are dropped: those fields
+/// describe a specific artifact and are stale once the URL points elsewhere.
+fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> PlatformInfo {
+    let url_changed =
+        platform_info.url.is_some() && existing.url.is_some() && platform_info.url != existing.url;
+    let install_changed =
+        platform_info.install.is_some() && platform_info.install != existing.install;
+    let source_to_url = platform_info.url.is_some()
+        && platform_info.install.is_none()
+        && existing.install.as_deref() == Some("source");
+    let preserve_artifact_fields = !url_changed && !install_changed && !source_to_url;
+    // Provenance vouches for the bytes the checksum names, not for the
+    // URL: other bytes under the same URL do not inherit it.
+    let same_bytes = !checksum_changed(
+        existing.checksum.as_deref(),
+        platform_info.checksum.as_deref(),
+    );
+    let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
+        merge_provenance_state(
+            platform_info.provenance.clone(),
+            platform_info.provenance_verified,
+            existing.provenance.clone(),
+            existing.provenance_verified,
+        )
+    } else {
+        (
+            platform_info.provenance.clone(),
+            platform_info.provenance_verified,
+        )
+    };
+    PlatformInfo {
+        download_headers: None,
+        download_url: None,
+        download_url_api: None,
+        locked_download: None,
+        install: platform_info.install.or_else(|| {
+            if platform_info.url.is_some() {
+                None
+            } else {
+                existing.install.clone()
+            }
+        }),
+        // The source follows whichever checksum is kept, and a
+        // checksum both sides hold stays unmarked if either is.
+        checksum_source: if platform_info.checksum.is_some() {
+            same_checksum_source(
+                &platform_info.checksum,
+                platform_info.checksum_source,
+                &existing.checksum,
+                existing.checksum_source,
+            )
+            .filter(|_| preserve_artifact_fields)
+            .unwrap_or(platform_info.checksum_source)
+        } else if preserve_artifact_fields {
+            existing.checksum_source
+        } else {
+            None
+        },
+        checksum: platform_info.checksum.or_else(|| {
+            if preserve_artifact_fields {
+                existing.checksum.clone()
+            } else {
+                None
+            }
+        }),
+        size: platform_info.size.or(if preserve_artifact_fields {
+            existing.size
+        } else {
+            None
+        }),
+        url: platform_info.url.or_else(|| {
+            if preserve_artifact_fields {
+                existing.url.clone()
+            } else {
+                None
+            }
+        }),
+        url_api: platform_info.url_api.or_else(|| {
+            if preserve_artifact_fields {
+                existing.url_api.clone()
+            } else {
+                None
+            }
+        }),
+        // For dependency lists, always use the new value - None means "no dependencies"
+        // rather than "not computed", so we shouldn't preserve stale deps
+        conda_deps: platform_info.conda_deps,
+        provenance,
+        provenance_verified,
+        github_attestations: None,
+        attested_by: if platform_info.signer.is_some() {
+            platform_info.attested_by
+        } else {
+            existing.attested_by.clone()
+        },
+        repository_id: if platform_info.signer.is_some() {
+            platform_info.repository_id
+        } else {
+            existing.repository_id.clone()
+        },
+        repository_owner_id: if platform_info.signer.is_some() {
+            platform_info.repository_owner_id
+        } else {
+            existing.repository_owner_id.clone()
+        },
+        signer: platform_info.signer.or_else(|| existing.signer.clone()),
+        additional_artifacts: if preserve_artifact_fields {
+            merge_additional_artifacts(
+                &platform_info.additional_artifacts,
+                &existing.additional_artifacts,
+            )
+        } else {
+            platform_info.additional_artifacts
+        },
     }
 }
 
@@ -3206,6 +3326,54 @@ impl Lockfile {
         platform_key: &str,
         platform_info: PlatformInfo,
     ) {
+        let merged =
+            self.platform_info_to_write(short, version, options, platform_key, platform_info);
+        self.put_platform_info(short, version, backend, options, platform_key, merged);
+    }
+
+    /// The record of `short@version` with `options` on `platform_key`, if
+    /// the lockfile has one.
+    pub(crate) fn platform_info(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+    ) -> Option<&PlatformInfo> {
+        self.tools_for(short)?
+            .iter()
+            .find(|t| t.version == version && &t.options == options)?
+            .platforms
+            .get(platform_key)
+    }
+
+    /// The record [`Self::set_platform_info`] writes for `platform_info`: it
+    /// merged with the record the lockfile has, which keeps the fields
+    /// `platform_info` has no value for (see [`merge_platform_info`]).
+    pub(crate) fn platform_info_to_write(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        platform_info: PlatformInfo,
+    ) -> PlatformInfo {
+        match self.platform_info(short, version, options, platform_key) {
+            Some(existing) => merge_platform_info(existing, platform_info),
+            None => platform_info,
+        }
+    }
+
+    /// Write `info`, the record [`Self::platform_info_to_write`] gave, as it is.
+    pub(crate) fn put_platform_info(
+        &mut self,
+        short: &str,
+        version: &str,
+        backend: Option<&str>,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        info: PlatformInfo,
+    ) {
         let key = self
             .tool_key(short)
             .cloned()
@@ -3218,136 +3386,16 @@ impl Lockfile {
             .position(|t| t.version == version && &t.options == options);
         if let Some(idx) = idx {
             let tool = &mut tools[idx];
-            // Merge with existing platform info, preferring new values when present.
-            // When the URL changes, drop existing checksum/size/url_api — those fields
-            // describe a specific artifact and are stale once the URL points elsewhere.
-            let merged = if let Some(existing) = tool.platforms.get(platform_key) {
-                let url_changed = platform_info.url.is_some()
-                    && existing.url.is_some()
-                    && platform_info.url != existing.url;
-                let install_changed =
-                    platform_info.install.is_some() && platform_info.install != existing.install;
-                let source_to_url = platform_info.url.is_some()
-                    && platform_info.install.is_none()
-                    && existing.install.as_deref() == Some("source");
-                let preserve_artifact_fields = !url_changed && !install_changed && !source_to_url;
-                // Provenance vouches for the bytes the checksum names, not for the
-                // URL: other bytes under the same URL do not inherit it.
-                let same_bytes = !checksum_changed(
-                    existing.checksum.as_deref(),
-                    platform_info.checksum.as_deref(),
-                );
-                let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
-                    merge_provenance_state(
-                        platform_info.provenance.clone(),
-                        platform_info.provenance_verified,
-                        existing.provenance.clone(),
-                        existing.provenance_verified,
-                    )
-                } else {
-                    (
-                        platform_info.provenance.clone(),
-                        platform_info.provenance_verified,
-                    )
-                };
-                PlatformInfo {
-                    download_headers: None,
-                    download_url: None,
-                    download_url_api: None,
-                    locked_download: None,
-                    install: platform_info.install.or_else(|| {
-                        if platform_info.url.is_some() {
-                            None
-                        } else {
-                            existing.install.clone()
-                        }
-                    }),
-                    // The source follows whichever checksum is kept, and a
-                    // checksum both sides hold stays unmarked if either is.
-                    checksum_source: if platform_info.checksum.is_some() {
-                        same_checksum_source(
-                            &platform_info.checksum,
-                            platform_info.checksum_source,
-                            &existing.checksum,
-                            existing.checksum_source,
-                        )
-                        .filter(|_| preserve_artifact_fields)
-                        .unwrap_or(platform_info.checksum_source)
-                    } else if preserve_artifact_fields {
-                        existing.checksum_source
-                    } else {
-                        None
-                    },
-                    checksum: platform_info.checksum.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.checksum.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    size: platform_info.size.or(if preserve_artifact_fields {
-                        existing.size
-                    } else {
-                        None
-                    }),
-                    url: platform_info.url.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.url.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    url_api: platform_info.url_api.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.url_api.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    // For dependency lists, always use the new value - None means "no dependencies"
-                    // rather than "not computed", so we shouldn't preserve stale deps
-                    conda_deps: platform_info.conda_deps,
-                    provenance,
-                    provenance_verified,
-                    github_attestations: None,
-                    attested_by: if platform_info.signer.is_some() {
-                        platform_info.attested_by
-                    } else {
-                        existing.attested_by.clone()
-                    },
-                    repository_id: if platform_info.signer.is_some() {
-                        platform_info.repository_id
-                    } else {
-                        existing.repository_id.clone()
-                    },
-                    repository_owner_id: if platform_info.signer.is_some() {
-                        platform_info.repository_owner_id
-                    } else {
-                        existing.repository_owner_id.clone()
-                    },
-                    signer: platform_info.signer.or_else(|| existing.signer.clone()),
-                    additional_artifacts: if preserve_artifact_fields {
-                        merge_additional_artifacts(
-                            &platform_info.additional_artifacts,
-                            &existing.additional_artifacts,
-                        )
-                    } else {
-                        platform_info.additional_artifacts
-                    },
-                }
-            } else {
-                platform_info
-            };
             // Only insert non-empty platform info to avoid `"platforms.linux-x64" = {}`
-            if !merged.is_empty() {
+            if !info.is_empty() {
                 tool.unsupported_platforms.remove(platform_key);
-                tool.platforms.insert(platform_key.to_string(), merged);
+                tool.platforms.insert(platform_key.to_string(), info);
             }
         } else {
             let mut platforms = BTreeMap::new();
             // Only insert non-empty platform info
-            if !platform_info.is_empty() {
-                platforms.insert(platform_key.to_string(), platform_info);
+            if !info.is_empty() {
+                platforms.insert(platform_key.to_string(), info);
             }
             tools.push(LockfileTool {
                 version: version.to_string(),
@@ -5221,20 +5269,17 @@ struct LockedEntry {
 
 impl UnrecordedRequest {
     /// Whether `tool`, an entry of `existing`, is the one a locked install of
-    /// this request takes. The lookup hands back an entry without options
-    /// with the request's, which it falls back to when no entry has them.
+    /// this request takes ([`stored_entry_of`]).
     fn finds(&self, existing: &[LockfileTool], tool: &LockfileTool) -> bool {
-        let Some(found) = &self.locked else {
-            return false;
-        };
-        let same =
-            |tool: &LockfileTool| tool.version == found.version && tool.backend == found.backend;
-        same(tool)
-            && (tool.options == found.options
-                || (tool.options.is_empty()
-                    && !existing
-                        .iter()
-                        .any(|other| same(other) && other.options == found.options)))
+        self.locked.as_ref().is_some_and(|found| {
+            stored_entry_of(
+                existing,
+                &found.version,
+                found.backend.as_deref(),
+                &found.options,
+            )
+            .is_some_and(|stored| stored == tool)
+        })
     }
 }
 
@@ -5767,7 +5812,7 @@ pub(crate) async fn auto_lock_new_versions(
         }
 
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<LockResolutionResult> = JoinSet::new();
+        let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
 
         for tv in &versions {
             let ba = tv.ba().clone();
@@ -5810,7 +5855,11 @@ pub(crate) async fn auto_lock_new_versions(
 
                     jset.spawn(async move {
                         let _permit = semaphore.acquire().await;
-                        resolve_tool_lock_info(ba, tv, variant, backend).await
+                        let request = tv.request.clone();
+                        (
+                            request,
+                            resolve_tool_lock_info(ba, tv, variant, backend).await,
+                        )
                     });
                 }
             }
@@ -5819,9 +5868,10 @@ pub(crate) async fn auto_lock_new_versions(
         // Collect results and update lockfile
         // Defer provenance errors until after saving so unaffected tools' entries aren't lost.
         let mut provenance_errors: Vec<String> = Vec::new();
+        let mut unwritten = None;
         while let Some(result) = jset.join_next().await {
             match result {
-                Ok(resolution) => {
+                Ok((request, resolution)) => {
                     if let Err(msg) = &resolution.4 {
                         let (short, version, backend, platform) =
                             (&resolution.0, &resolution.1, &resolution.2, &resolution.3);
@@ -5848,7 +5898,12 @@ pub(crate) async fn auto_lock_new_versions(
                             debug!("auto-lock: {msg}");
                         }
                     }
-                    if let Err(e) = apply_lock_result(&mut lockfile, resolution) {
+                    if let Err(e) = apply_lock_result(&mut lockfile, &request, resolution).await {
+                        if write::leaves_lockfile_unwritten(&e) {
+                            jset.shutdown().await;
+                            unwritten = Some(write::in_lockfile(e, &lockfile_path));
+                            break;
+                        }
                         provenance_errors.push(e.to_string());
                     }
                 }
@@ -5856,6 +5911,12 @@ pub(crate) async fn auto_lock_new_versions(
                     debug!("auto-lock task failed: {}", e);
                 }
             }
+        }
+
+        // An entry that would point at bytes no one checked leaves the
+        // lockfile as it was.
+        if let Some(error) = unwritten {
+            return Err(error);
         }
 
         // Monorepo root lockfiles hold sibling projects' entries that this run cannot
@@ -6153,7 +6214,9 @@ pub async fn resolve_tool_lock_info(
 }
 
 /// Apply a lock resolution result to a lockfile, updating platform info and conda packages.
-/// Only applies data when the resolution succeeded (info is `Ok`).
+/// Only applies data when the resolution succeeded (info is `Ok`). `request` is
+/// the request the resolution is for. The entry is written by
+/// [`write::write_entry`], which checks the pins it keeps from the lockfile.
 ///
 /// Returns whether the resolution contributed any data. A backend that can't
 /// resolve metadata without installing falls back to an empty `PlatformInfo`.
@@ -6163,11 +6226,15 @@ pub async fn resolve_tool_lock_info(
 ///
 /// Returns an error if a github backend tool loses provenance on version upgrade,
 /// or if a locked artifact is replaced by one with weaker provenance, which could
-/// indicate a supply chain attack.
-pub fn apply_lock_result(lockfile: &mut Lockfile, result: LockResolutionResult) -> Result<bool> {
+/// indicate a supply chain attack. An error [`write::leaves_lockfile_unwritten`]
+/// names means the lockfile must not be written at all.
+pub async fn apply_lock_result(
+    lockfile: &mut Lockfile,
+    request: &crate::toolset::ToolRequest,
+    result: LockResolutionResult,
+) -> Result<bool> {
     let (short, version, backend, platform, info, options, conda_packages, status) = result;
     let platform_key = platform.to_key();
-    let mut applied = false;
     if info.is_err() && status == LockResolutionStatus::Unsupported {
         lockfile.set_unsupported_platform(
             &short,
@@ -6177,61 +6244,70 @@ pub fn apply_lock_result(lockfile: &mut Lockfile, result: LockResolutionResult) 
             &platform_key,
         );
     }
-    if let Ok(ref info) = info {
-        if let Some(err) = check_single_tool_provenance(
-            lockfile.tools_for(&short).map(Vec::as_slice),
-            &short,
-            &version,
-            &backend,
-            &platform_key,
-            info.provenance.as_ref(),
-        ) {
-            return Err(eyre!("{err}"));
-        }
-        if let Some(err) = check_replaced_artifact_provenance(
-            lockfile.tools_for(&short).map(Vec::as_slice),
-            &short,
-            &version,
-            &backend,
-            &options,
-            &platform_key,
-            info,
-        ) {
-            return Err(eyre!("{err}"));
-        }
-        if info.is_empty() {
-            let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool.version == version && tool.options == options)
-            });
-            if !tool_exists {
-                lockfile.set_platform_info(
-                    &short,
-                    &version,
-                    Some(&backend),
-                    &options,
-                    &platform_key,
-                    info.clone(),
-                );
-            }
-        } else {
-            applied = true;
-            lockfile.set_platform_info(
+    let info = match info {
+        Ok(info) => {
+            if let Some(err) = check_single_tool_provenance(
+                lockfile.tools_for(&short).map(Vec::as_slice),
                 &short,
                 &version,
-                Some(&backend),
+                &backend,
+                &platform_key,
+                info.provenance.as_ref(),
+            ) {
+                return Err(eyre!("{err}"));
+            }
+            if let Some(err) = check_replaced_artifact_provenance(
+                lockfile.tools_for(&short).map(Vec::as_slice),
+                &short,
+                &version,
+                &backend,
                 &options,
                 &platform_key,
-                info.clone(),
-            );
+                &info,
+            ) {
+                return Err(eyre!("{err}"));
+            }
+            if info.is_empty() {
+                let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.version == version && tool.options == options)
+                });
+                if !tool_exists {
+                    lockfile.set_platform_info(
+                        &short,
+                        &version,
+                        Some(&backend),
+                        &options,
+                        &platform_key,
+                        info,
+                    );
+                }
+                None
+            } else {
+                Some(info)
+            }
         }
+        Err(_) => None,
+    };
+    if info.is_none() && conda_packages.is_empty() {
+        return Ok(false);
     }
-    for (basename, pkg_info) in conda_packages {
-        applied = true;
-        lockfile.set_conda_package(&platform_key, &basename, pkg_info);
-    }
-    Ok(applied)
+    write::write_entry(
+        lockfile,
+        None,
+        write::EntryWrite {
+            request,
+            short: &short,
+            version: &version,
+            backend: &backend,
+            options: &options,
+            platform: &platform_key,
+            info,
+            conda: conda_packages,
+        },
+    )
+    .await
 }
 
 type RekeyDecisions = HashMap<(String, String), Option<BTreeMap<String, String>>>;
@@ -7632,6 +7708,27 @@ fn strip_lock_option_credentials(value: &str) -> String {
     }
 }
 
+/// The entry of `entries` that the lookup ([`get_locked_version`]) took an
+/// entry it found for `version`, `backend` and `options` from. The lookup
+/// hands back an entry recorded without options under the request's options
+/// ([`lockfile_tool_with_request_options`]) when no entry has the request's
+/// options, so that is the entry when none has `options`.
+fn stored_entry_of<'a>(
+    entries: &'a [LockfileTool],
+    version: &str,
+    backend: Option<&str>,
+    options: &BTreeMap<String, String>,
+) -> Option<&'a LockfileTool> {
+    let same = |tool: &&LockfileTool| tool.version == version && tool.backend.as_deref() == backend;
+    let mut candidates = entries.iter().filter(same);
+    candidates
+        .clone()
+        .find(|tool| tool.options == *options)
+        .or_else(|| candidates.find(|tool| tool.options.is_empty()))
+}
+
+/// `found`, an entry recorded without options, as the lookup hands it to a
+/// request with `request_options` ([`stored_entry_of`] finds it again).
 fn lockfile_tool_with_request_options(
     found: &LockfileTool,
     request_options: &BTreeMap<String, String>,

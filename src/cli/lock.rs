@@ -1436,9 +1436,7 @@ impl Lock {
                 &withheld,
             )
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         outcome.resolution_errors.extend(resolution_errors);
         let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
         outcome
@@ -1625,9 +1623,7 @@ impl Lock {
                 &withheld,
             )
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
 
@@ -3572,7 +3568,7 @@ impl Lock {
     ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<LockResolutionResult> = JoinSet::new();
+        let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
         let mut results = Vec::new();
 
         let mpr = MultiProgressReport::get();
@@ -3590,7 +3586,11 @@ impl Lock {
 
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
-                lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await
+                let request = tv.request.clone();
+                (
+                    request,
+                    lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await,
+                )
             });
         }
 
@@ -3608,7 +3608,7 @@ impl Lock {
         while let Some(result) = jset.join_next().await {
             completed += 1;
             match result {
-                Ok(resolution) => {
+                Ok((request, resolution)) => {
                     // Named the way the lockfile keys the tool.
                     let short =
                         crate::toolset::install_state::state_short(&resolution.0).into_owned();
@@ -3622,7 +3622,14 @@ impl Lock {
                     }
                     pr.set_message(format!("{}@{} {}", short, version, platform_key));
                     pr.set_position(completed);
-                    match lockfile::apply_lock_result(lockfile, resolution) {
+                    match lockfile::apply_lock_result(lockfile, &request, resolution).await {
+                        // An entry that would point at bytes no one checked
+                        // leaves the lockfile as it was.
+                        Err(e) if lockfile::write::leaves_lockfile_unwritten(&e) => {
+                            jset.shutdown().await;
+                            pr.finish();
+                            return Err(e);
+                        }
                         Err(e) => {
                             resolution_errors.push(e.to_string());
                             results.push(LockTaskResult {
@@ -3971,7 +3978,13 @@ mod tests {
         let resolution_error = resolution.4.as_ref().err().cloned();
         let error_is_fatal = resolution.7 == crate::lockfile::LockResolutionStatus::Required;
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(&mut lockfile, &request, resolution))
+            .unwrap();
         let (status, returned_error) =
             classify_lock_result(resolution_error, error_is_fatal, applied);
 
@@ -4369,7 +4382,13 @@ mod tests {
             crate::lockfile::LockResolutionStatus::Optional,
         );
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(&mut lockfile, &request, resolution))
+            .unwrap();
         let (status, error) = classify_lock_result(None, false, applied);
         assert!(!applied);
         assert_eq!(status, LockTaskStatus::Unresolved);

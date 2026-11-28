@@ -210,7 +210,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
             ),
         )
         .await
-        .map_err(|error| CondaPackageConflict::in_lockfile(error, &path))?;
+        .map_err(|error| super::write::in_lockfile(error, &path))?;
     // With no foreign target (for example `lockfile_platforms` limited to the
     // host) the candidate has no entry for the tool, so there is no graph to
     // attach to.
@@ -398,7 +398,7 @@ pub fn is_current(
     Ok(true)
 }
 
-fn has_login(url: &str) -> bool {
+pub(super) fn has_login(url: &str) -> bool {
     crate::backend::static_helpers::lock_url(url) != url
 }
 
@@ -449,29 +449,16 @@ fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<Platform
 /// `new`, the entry the backend resolved again, for each artifact both name
 /// (the same URL once the login is left out). Taking the login out of a URL
 /// does not change the artifact, so it does not re-pin it: an entry with no
-/// login is reused with the checksums it has, and so is this one.
-///
-/// A kept checksum keeps what `old` said about those bytes: when it is not
-/// the checksum just resolved (another algorithm counts as another), the
-/// provenance, its legacy `provenance_verified` and, for the main artifact,
-/// the `github_attestations` probe status are the old ones too, none when
-/// `old` had none, since the new provenance was checked for other bytes.
-/// When the checksums are the same, the new provenance stays: it covers them.
+/// login is reused with the checksums it has, and so is this one. A pin
+/// carried here is written only once the artifact is checked against it
+/// ([`write_entry`](super::write::write_entry)), so the provenance resolved,
+/// for bytes that match it too, stays.
 ///
 /// Only a sha256, blake3 or sha512 pin is carried. An md5 or sha1 one is
 /// replaced, as [`can_reuse`] has it, by [`upgrade_weak_pins_recorded_with_a_login`].
-fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
+pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
     use crate::backend::static_helpers::is_lock_url;
     let strong = |checksum: Option<&str>| checksum.is_some_and(|c| !is_weak_checksum(c));
-    let same_bytes = |old: Option<&str>, new: Option<&str>| match (
-        old.and_then(|c| c.split_once(':')),
-        new.and_then(|c| c.split_once(':')),
-    ) {
-        (Some((old_algo, old_hash)), Some((new_algo, new_hash))) => {
-            old_algo.eq_ignore_ascii_case(new_algo) && old_hash.eq_ignore_ascii_case(new_hash)
-        }
-        _ => old.is_some() && old == new,
-    };
     let old_has_login = old.url.as_deref().is_some_and(has_login)
         || old.url_api.as_deref().is_some_and(has_login)
         || old
@@ -485,11 +472,6 @@ fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
         && let Some(url) = new.url.as_deref()
         && is_lock_url(old.url.as_deref(), url)
     {
-        if !same_bytes(old.checksum.as_deref(), new.checksum.as_deref()) {
-            new.provenance = old.provenance.clone();
-            new.provenance_verified = old.provenance_verified;
-            new.github_attestations = old.github_attestations;
-        }
         new.checksum = old.checksum.clone();
         new.checksum_source = old.checksum_source;
     }
@@ -497,10 +479,6 @@ fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
         if let Some(old) = old.additional_artifacts.iter().find(|old| {
             strong(old.checksum.as_deref()) && is_lock_url(Some(old.url.as_str()), &artifact.url)
         }) {
-            if !same_bytes(old.checksum.as_deref(), artifact.checksum.as_deref()) {
-                artifact.provenance = old.provenance.clone();
-                artifact.provenance_verified = old.provenance_verified;
-            }
             artifact.checksum = old.checksum.clone();
             artifact.checksum_source = old.checksum_source;
         }
@@ -640,33 +618,6 @@ struct CheckedPin {
     pin: String,
 }
 
-/// The checksum of `old`, a conda package recorded with the channel's login,
-/// carried into `new`, the same package resolved again at the same URL without
-/// it: as for [`keep_pins_recorded_with_a_login`], leaving the login out does
-/// not re-pin the package. An md5 or sha1 pin is replaced instead, by the
-/// sha256 of the package downloaded with the login and checked against the old
-/// pin and the checksum just resolved, as
-/// [`upgrade_weak_pins_recorded_with_a_login`] does.
-async fn keep_conda_pin_recorded_with_a_login(
-    old: &crate::backend::conda::CondaPackageInfo,
-    new: &mut crate::backend::conda::CondaPackageInfo,
-) -> Result<()> {
-    use crate::backend::static_helpers::is_lock_url;
-    if !has_login(&old.url) || !is_lock_url(Some(&old.url), &new.url) {
-        return Ok(());
-    }
-    match old.checksum.as_deref() {
-        Some(pin) if is_weak_checksum(pin) => {
-            let mut expected = vec![(pin, LOCKED_CHECKSUM)];
-            expected.extend(new.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
-            new.checksum = Some(artifact_checksum(&old.url, None, None, &expected).await?);
-        }
-        Some(_) => new.checksum = old.checksum.clone(),
-        None => {}
-    }
-    Ok(())
-}
-
 /// Two lockfile entries name the same conda package (one record per platform
 /// and package name, shared by every entry) and need it from different URLs or
 /// with different checksums. Writing either record would point the other entry
@@ -730,63 +681,12 @@ impl std::fmt::Display for CondaPackageConflict {
 
 impl std::error::Error for CondaPackageConflict {}
 
-/// The checksum `lockfile` has for conda package `basename` on `platform`,
-/// carried into `package`, the package recorded again with none, when both
-/// name the same URL (without a login). Replacing the record would otherwise
-/// drop the pin a locked install checks the package against. The archive at
-/// that URL is downloaded and checked against the pin first, so the pin kept
-/// is one the archive matches; an md5 or sha1 pin is replaced by its sha256.
-/// The archive is downloaded as a locked install of `tool` (short, version
-/// and request) downloads it, with the login of its channel for a package on
-/// the channel's server ([`CondaBackend::locked_download_url`]) and no other.
-/// An archive that does not match, or cannot be downloaded, is an error: the
-/// tool needs the package, and the lockfile is not updated.
-///
-/// [`CondaBackend::locked_download_url`]: crate::backend::conda::CondaBackend::locked_download_url
-async fn keep_conda_pin_of_the_same_url(
-    lockfile: &Lockfile,
-    (platform, basename): (&str, &str),
-    package: &mut crate::backend::conda::CondaPackageInfo,
-    (short, version, request): (&str, &str, &crate::toolset::ToolRequest),
-) -> Result<()> {
-    use crate::backend::static_helpers::is_lock_url;
-    if package.checksum.is_some() {
-        return Ok(());
-    }
-    let Some(existing) = lockfile.get_conda_package(platform, basename) else {
-        return Ok(());
-    };
-    let Some(pin) = existing.checksum.as_deref() else {
-        return Ok(());
-    };
-    if !is_lock_url(Some(&existing.url), &package.url) {
-        return Ok(());
-    }
-    let download =
-        crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &package.url);
-    let sha256 = artifact_checksum(&download, None, None, &[(pin, LOCKED_CHECKSUM)])
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "{short}@{version} needs conda package {basename} on {platform}, which \
-                 mise.lock pins and its channel gives no checksum for, and the archive \
-                 could not be checked against that pin, so mise.lock was not updated"
-            )
-        })?;
-    package.checksum = Some(if is_weak_checksum(pin) {
-        sha256
-    } else {
-        pin.to_string()
-    });
-    Ok(())
-}
-
 /// The conflict writing `package`, the record of conda package `basename` on
 /// `platform` that entry `tool` (short, version, options) needs, into
 /// `lockfile` would cause: the record there differs, in its URL without a
 /// login or in a checksum of the same algorithm, and another entry still
 /// names it. A record no other entry names is replaced.
-fn conda_package_conflict(
+pub(super) fn conda_package_conflict(
     lockfile: &Lockfile,
     platform: &str,
     basename: &str,
@@ -1041,7 +941,6 @@ pub async fn generate(
                     let mut verified = Vec::new();
                     if let Some(old) = &previous_info {
                         verified = upgrade_weak_pins_recorded_with_a_login(old, info).await?;
-                        keep_pins_recorded_with_a_login(old, info);
                     }
                     complete_artifact_checksums(info).await?;
                     if let Some(old) = &previous_info {
@@ -1133,76 +1032,26 @@ pub async fn generate(
             report.abandon();
             bail!("{error}");
         }
-        // The dependency packages of an entry reused as it was: it brings no
-        // records, and keeps the ones the lockfile has.
-        let kept_conda_deps = info
-            .conda_deps
-            .iter()
-            .flatten()
-            .filter(|basename| !conda.contains_key(*basename))
-            .cloned()
-            .collect_vec();
-        candidate.set_platform_info(
-            &short,
-            &version,
-            Some(&backend),
-            &options,
-            &platform.to_key(),
-            info,
-        );
+        let written = super::write::write_entry(
+            &mut candidate,
+            Some(previous),
+            super::write::EntryWrite {
+                request: &request,
+                short: &short,
+                version: &version,
+                backend: &backend,
+                options: &options,
+                platform: &platform.to_key(),
+                info: Some(info),
+                conda,
+            },
+        )
+        .await;
+        if let Err(error) = written {
+            report.abandon();
+            return Err(error);
+        }
         candidate.bind_request(&short, &specifier, &version, &options);
-        for (key, mut value) in conda {
-            // Both download the package for this tool, so they run in its safe
-            // mode scope, as its archive checks and its install do: a project
-            // tool's channel chooses the host, and no netrc login goes to it.
-            let pins = async {
-                // `previous`, not `candidate`: another tool that shares the
-                // package may already have written it there without the login.
-                if let Some(old) = previous.get_conda_package(&platform.to_key(), &key) {
-                    keep_conda_pin_recorded_with_a_login(old, &mut value).await?;
-                }
-                keep_conda_pin_of_the_same_url(
-                    &candidate,
-                    (&platform.to_key(), &key),
-                    &mut value,
-                    (&short, &version, &request),
-                )
-                .await
-            };
-            if let Err(error) = crate::toolset::with_safe_mode_tool_scope(request.ba(), pins).await
-            {
-                report.abandon();
-                return Err(error);
-            }
-            if let Some(conflict) = conda_package_conflict(
-                &candidate,
-                &platform.to_key(),
-                &key,
-                &value,
-                (&short, &version, &options),
-            ) {
-                report.abandon();
-                return Err(conflict.into());
-            }
-            candidate.set_conda_package(&platform.to_key(), &key, value);
-        }
-        // A tool written earlier in this run may have replaced a record this
-        // entry keeps; checked here too, the conflict does not depend on which
-        // of the two is written first.
-        for key in kept_conda_deps {
-            if let Some(kept) = previous.get_conda_package(&platform.to_key(), &key)
-                && let Some(conflict) = conda_package_conflict(
-                    &candidate,
-                    &platform.to_key(),
-                    &key,
-                    kept,
-                    (&short, &version, &options),
-                )
-            {
-                report.abandon();
-                return Err(conflict.into());
-            }
-        }
     }
     for warning in unsupported.messages() {
         warn!("{warning}");
@@ -1753,7 +1602,7 @@ async fn complete_artifact_checksums(info: &mut PlatformInfo) -> Result<()> {
 
 /// The URL the main artifact of `info` is downloaded from: the configured one,
 /// which may hold a login the entry leaves out.
-fn download_url(info: &PlatformInfo) -> Option<&str> {
+pub(super) fn download_url(info: &PlatformInfo) -> Option<&str> {
     info.download_url
         .as_ref()
         .map(crate::lockfile::LoginUrl::as_str)
@@ -1762,7 +1611,7 @@ fn download_url(info: &PlatformInfo) -> Option<&str> {
 
 /// The API URL the main artifact of `info` is downloaded from, as
 /// [`download_url`] is the browser URL.
-fn download_url_api(info: &PlatformInfo) -> Option<&str> {
+pub(super) fn download_url_api(info: &PlatformInfo) -> Option<&str> {
     info.download_url_api
         .as_ref()
         .map(crate::lockfile::LoginUrl::as_str)
@@ -1771,7 +1620,7 @@ fn download_url_api(info: &PlatformInfo) -> Option<&str> {
 
 /// The URL and API URL `artifact` is downloaded from, with the logins of its
 /// configured URLs, as [`download_url`] and [`download_url_api`] give them.
-fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
+pub(super) fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
     let url = artifact
         .download_url
         .as_ref()
@@ -1784,8 +1633,8 @@ fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
     (url.to_owned(), url_api.map(str::to_owned))
 }
 
-const RELEASE_CHECKSUM: &str = "the checksum its release lists";
-const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
+pub(super) const RELEASE_CHECKSUM: &str = "the checksum its release lists";
+pub(super) const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
 
 /// A refreshed entry replaces the md5 or sha1 checksum `old` pinned an
 /// artifact by. When the artifact is still at the same URL, it is downloaded
@@ -1851,7 +1700,7 @@ async fn check_replaced_weak_pins(
 
 /// The sha256 of the artifact at `url`, after checking it against each
 /// `expected` checksum (`algorithm:hash`, and what it is for the error).
-async fn artifact_checksum(
+pub(super) async fn artifact_checksum(
     url: &str,
     api_url: Option<&str>,
     headers: Option<&DownloadHeaders>,
@@ -3000,8 +2849,12 @@ mod tests {
         }
     }
 
+    /// The strong pins of an entry recorded with a login are copied into the
+    /// entry resolved again, pin for pin, and nothing else is: the provenance
+    /// stays the one resolved, since [`super::write::write_entry`] writes a
+    /// copied pin only once the artifact matches it and the checksum resolved.
     #[test]
-    fn kept_checksums_keep_the_provenance_recorded_with_them() {
+    fn pins_recorded_with_a_login_are_copied_for_the_check_at_write() {
         let entry = |url: &str, checksum: &str, provenance: Option<ProvenanceType>| PlatformInfo {
             url: Some(url.into()),
             checksum: Some(checksum.into()),
@@ -3017,33 +2870,29 @@ mod tests {
         let old_url = "https://ci:token@mirror.example/v20.0.0/node-linux-x64.tar.gz";
         let new_url = "https://mirror.example/v20.0.0/node-linux-x64.tar.gz";
         let fresh = Some(ProvenanceType::GithubAttestations);
-        let recorded = Some(ProvenanceType::Minisign);
-        // (old provenance, newly resolved checksum, provenance the entry keeps)
-        let cases = [
-            // Other bytes: the provenance of the new ones does not cover the kept pin.
-            (None, "sha256:new", None),
-            (recorded.clone(), "sha256:new", recorded.clone()),
-            // Another algorithm does not show the bytes are the same.
-            (None, "blake3:old", None),
-            // The same bytes: the new provenance covers them.
-            (None, "sha256:old", fresh.clone()),
-            (recorded.clone(), "SHA256:OLD", fresh.clone()),
-        ];
-        for (old_provenance, new_checksum, kept) in cases {
-            let old = entry(old_url, "sha256:old", old_provenance.clone());
+        for new_checksum in ["sha256:new", "blake3:old", "sha256:old"] {
+            let old = entry(old_url, "sha256:old", Some(ProvenanceType::Minisign));
             let mut new = entry(new_url, new_checksum, fresh.clone());
             keep_pins_recorded_with_a_login(&old, &mut new);
-            let case = format!("{old_provenance:?} {new_checksum}");
-            assert_eq!(new.checksum.as_deref(), Some("sha256:old"), "{case}");
-            assert_eq!(new.provenance, kept, "{case}");
+            assert_eq!(
+                new.checksum.as_deref(),
+                Some("sha256:old"),
+                "{new_checksum}"
+            );
+            assert_eq!(new.provenance, fresh, "{new_checksum}");
             let artifact = &new.additional_artifacts[0];
             assert_eq!(
                 artifact.checksum.as_deref(),
                 Some("sha256:old-sig"),
-                "{case}"
+                "{new_checksum}"
             );
-            assert_eq!(artifact.provenance, kept, "{case}");
+            assert_eq!(artifact.provenance, fresh, "{new_checksum}");
         }
+        // An entry recorded without a login keeps what was resolved.
+        let old = entry(new_url, "sha256:old", None);
+        let mut new = entry(new_url, "sha256:new", fresh.clone());
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(new.checksum.as_deref(), Some("sha256:new"));
     }
 
     #[test]
@@ -3535,77 +3384,6 @@ mod tests {
         };
         preserve_legacy_metadata(&old, &mut changed);
         assert_eq!(changed.provenance_verified, None);
-    }
-
-    #[tokio::test]
-    async fn conda_pins_recorded_with_a_login_are_kept() {
-        use crate::backend::conda::CondaPackageInfo;
-        let package = |url: &str, checksum: &str| CondaPackageInfo {
-            url: url.into(),
-            checksum: Some(checksum.into()),
-        };
-        let url = "https://conda.example/linux-64/zlib-1.3-h0_0.conda";
-        let with_login = "https://ci:token@conda.example/linux-64/zlib-1.3-h0_0.conda";
-        let other = "https://conda.example/linux-64/zlib-1.3-h1_0.conda";
-        // (old, resolved checksum at `new_url`, checksum written)
-        for (old, new_url, written) in [
-            (package(with_login, "sha256:old"), url, "sha256:old"),
-            (package(with_login, "sha256:old"), other, "sha256:new"),
-            // A record with no login is resolved as before.
-            (package(url, "sha256:old"), url, "sha256:new"),
-            (package(url, "md5:old"), url, "sha256:new"),
-        ] {
-            let mut new = package(new_url, "sha256:new");
-            keep_conda_pin_recorded_with_a_login(&old, &mut new)
-                .await
-                .unwrap();
-            assert_eq!(new.checksum.as_deref(), Some(written), "{old:?} {new_url}");
-            assert_eq!(new.url, new_url);
-        }
-    }
-
-    /// A conda package pinned by md5 with the channel's login is not pinned by
-    /// md5 again: it is downloaded with the login, checked against the md5, and
-    /// written with its sha256 and the URL without the login.
-    #[tokio::test]
-    async fn conda_md5_pin_recorded_with_a_login_is_replaced_from_the_login_url() {
-        use crate::backend::conda::CondaPackageInfo;
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("GET", "/linux-64/zlib.conda")
-            .match_header("authorization", "Basic Y2k6dG9rZW4=")
-            .with_body("artifact")
-            .create_async()
-            .await;
-        let url = format!("{}/linux-64/zlib.conda", server.url());
-        let old = CondaPackageInfo {
-            url: url.replace("http://", "http://ci:token@"),
-            checksum: Some(format!("md5:{ARTIFACT_MD5}")),
-        };
-        let mut new = CondaPackageInfo {
-            url: url.clone(),
-            checksum: None,
-        };
-        keep_conda_pin_recorded_with_a_login(&old, &mut new)
-            .await
-            .unwrap();
-        mock.assert_async().await;
-        assert_eq!(new.checksum, Some(format!("sha256:{ARTIFACT_SHA256}")));
-        assert_eq!(new.url, url);
-
-        let mut wrong = CondaPackageInfo {
-            url: url.clone(),
-            checksum: None,
-        };
-        let tampered = CondaPackageInfo {
-            checksum: Some("md5:00000000000000000000000000000000".into()),
-            ..old
-        };
-        assert!(
-            keep_conda_pin_recorded_with_a_login(&tampered, &mut wrong)
-                .await
-                .is_err()
-        );
     }
 
     const ARTIFACT_MD5: &str = "8e5b948a454515dbabfc7eb718daa52f";
