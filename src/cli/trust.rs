@@ -363,10 +363,13 @@ fn recorded_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .into_iter()
         .filter(|recorded| {
             // A record names a root, not a config in it, so ask where a config there would go.
+            // Its path alone decides that, as it was resolved when the record was written: a
+            // link that has since replaced the root's directory leaves the record the root's.
             let probe = recorded.join("mise.toml");
             !known.contains(recorded)
-                && config_trust_root(&probe) == *recorded
-                && config_file::config_root::nested_root_project(&probe).as_ref() == Some(&project)
+                && *recorded != project
+                && config_file::config_root::root_of_name(&probe) == *recorded
+                && config_file::config_root::project_by_name(&probe) == project
         })
         .collect()
 }
@@ -511,7 +514,7 @@ pub(super) fn untrust_config_file(
     if !Settings::get().paranoid.config() && config_file::is_trusted_in_worktrees(&cfr) {
         warn!(
             "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
-            display_path(&cfr)
+            display_path_escaped(&cfr)
         );
     }
 
@@ -578,11 +581,11 @@ impl Trust {
         if is_global_config(&path) {
             bail!(
                 "{} is global config, which is always trusted.",
-                display_path(&path)
+                display_path_escaped(&path)
             );
         }
         let root = config_trust_root(&path);
-        let shown = display_path(root.canonicalize()?);
+        let shown = display_path_escaped(&root.canonicalize()?);
         if self.untrust {
             if config_file::untrust_in_worktrees(&root)? {
                 info!("untrusted {shown} in all worktrees");
@@ -604,7 +607,7 @@ impl Trust {
         };
         info!(
             "trusted {shown} in all worktrees of {}",
-            display_path(&repo)
+            display_path_escaped(&repo)
         );
         Ok(())
     }
@@ -654,14 +657,14 @@ impl Trust {
             return Ok(());
         }
         // The project's ignore covers every root nested in it, also one that arrives later
-        // (`project_is_ignored`), so the nested roots get no ignore of their own. That keeps the
-        // project's ignore apart from one the user gave a nested root by naming its file:
-        // `mise trust` of the project lifts the first and leaves the second, and a nested root
-        // the user approved counts again.
+        // (`project_is_ignored`), so the nested roots get no ignore of their own, the one this
+        // picked file is in included. That keeps the project's ignore apart from one the user
+        // gave a nested root by naming its file: `mise trust` of the project lifts the first and
+        // leaves the second, and a nested root the user approved counts again.
         let ignored = if self.named_file() || paranoid {
             roots.clone()
         } else {
-            project_roots(&path, &cfr)
+            project_roots(&path, &cfr)[..1].to_vec()
         };
         for root in &ignored {
             config_file::add_ignored(root.clone())?;

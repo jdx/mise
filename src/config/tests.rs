@@ -1861,6 +1861,21 @@ fn test_has_own_config_filename_ignores_the_working_directory() -> Result<()> {
     Ok(())
 }
 
+/// Two names that reach one file are both config: loading keeps one spelling, and the user may
+/// name the other.
+#[cfg(unix)]
+#[test]
+fn test_has_own_config_filename_for_a_linked_spelling() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let app = tmp.path().canonicalize()?.join("app");
+    fs::create_dir_all(&app)?;
+    fs::write(app.join("mise.toml"), "")?;
+    std::os::unix::fs::symlink("mise.toml", app.join(".mise.toml"))?;
+    assert!(has_own_config_filename(&app.join("mise.toml")));
+    assert!(has_own_config_filename(&app.join(".mise.toml")));
+    Ok(())
+}
+
 /// Override filenames come from a project `.miserc.toml` that loads without
 /// trust, and are looked up in every ancestor directory: they are names, not
 /// patterns.

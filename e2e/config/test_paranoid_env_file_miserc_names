@@ -85,6 +85,32 @@ assert_contains_text "$output" "trusted ~/stage"
 assert_not_contains_text "$output" "trusted ~/stage/.mise/config.staging.toml"
 assert_contains "cd ~/stage && MISE_ENV=staging mise env" "STAGE_TEST=loaded"
 
+# A name that only looks like a config is not one: a project names its env files, so approving
+# one called `config.toml`, `secrets.mise.toml` or `app.tool-versions` does not trust it.
+mkdir ~/looks
+cat <<'TOML' >~/looks/mise.toml
+[env]
+LOOKS_TEST = "{{ exec(command='echo loaded') }}"
+TOML
+for name in config.toml secrets.mise.toml app.tool-versions; do
+  echo 'GREETING="hello"' >~/looks/$name
+  assert_contains "cd ~/looks && mise trust $name 2>&1" "trusted ~/looks/$name"
+  assert_not_contains "cd ~/looks && mise trust --show 2>&1" "looks: trusted"
+  assert_not_contains "cd ~/looks && MISE_ENV_FILE=$name mise hook-env -s bash 2>&1 || true" "LOOKS_TEST"
+done
+
+# A config is config under each of its names: with `.mise.toml` linked to `mise.toml`, loading
+# keeps one spelling, and trusting the other still trusts the project.
+mkdir ~/spelled
+cat <<'TOML' >~/spelled/mise.toml
+[env]
+SPELLED_TEST = "{{ exec(command='echo loaded') }}"
+TOML
+ln -s mise.toml ~/spelled/.mise.toml
+assert_contains "cd ~/spelled && mise trust mise.toml 2>&1" "trusted ~/spelled"
+assert_not_contains "cd ~/spelled && mise trust mise.toml 2>&1" "trusted ~/spelled/mise.toml"
+assert_contains "cd ~/spelled && mise env" "SPELLED_TEST=loaded"
+
 # `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=none` turns `.tool-versions` off and names no file, so
 # approving an env file named `none` does not trust its directory.
 mkdir ~/off

@@ -2790,7 +2790,15 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
         return false;
     };
     let is_path = |config: &PathBuf| config.absolutize().is_ok_and(|config| config == path);
-    if load_config_paths_from(start, &names, true)
+    // Each directory's files under every name, before loading keeps one spelling of a file two
+    // names reach: with `.mise.toml` linked to `mise.toml`, loading drops `mise.toml`, which is
+    // no less a config when the user names it.
+    let dirs = all_dirs_from(start).unwrap_or_default();
+    if dirs.iter().any(|dir| {
+        config_paths_in_dir_with_filenames(dir, &names)
+            .iter()
+            .any(is_path)
+    }) || load_config_paths_from(start, &names, true)
         .iter()
         .any(is_path)
     {
@@ -2807,7 +2815,7 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
                 .map(|prefix| format!("{prefix}/conf.d/*.toml")),
         )
         .collect();
-    all_dirs_from(start).unwrap_or_default().iter().any(|dir| {
+    dirs.iter().any(|dir| {
         any_env
             .iter()
             .any(|pattern| config_glob(dir, pattern).iter().any(is_path))

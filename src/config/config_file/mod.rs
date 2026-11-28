@@ -642,18 +642,15 @@ pub fn trust_root_for_cli(path: &Path) -> PathBuf {
 
 /// Whether a path the user names is a mise config file, as opposed to an env file or a script.
 ///
-/// Only mise's own config names and the ones the user's environment sets count. The names in
-/// effect also hold the overrides a project `.miserc.toml` sets without trust, and one that
-/// lists `.env` would turn an approval of that file into trust of the whole project.
+/// Only mise's own config names, global config and the names the user's environment sets
+/// count. The names in effect also hold the overrides a project `.miserc.toml` sets without
+/// trust, and one that lists `.env` would turn an approval of that file into trust of the whole
+/// project. A project also picks the names of its env files, so a name that merely looks like a
+/// config (`config.toml`, `secrets.mise.toml`, `x.tool-versions`) does not count either.
 fn looks_like_config_file(path: &Path) -> bool {
-    if path.is_dir() {
-        return true;
-    }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return true;
-    };
-    name.ends_with(".toml") && (name.contains("mise") || name == "config.toml")
-        || name.contains("tool-versions")
+    path.is_dir()
+        || path.file_name().and_then(|name| name.to_str()).is_none()
+        || config::is_global_config(path)
         || config::has_own_config_filename(path)
 }
 
