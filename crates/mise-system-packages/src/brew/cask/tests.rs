@@ -10523,6 +10523,40 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     Ok(())
 }
 
+/// An app extension that macOS keeps alive while the app is closed does not
+/// count as the app running; the app's own executable still does.
+#[cfg(target_os = "macos")]
+#[test]
+fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let app = tmp.path().join("Sleeper.app");
+    let extension = app.join("Contents/PlugIns/Service.appex/Contents/MacOS/Service");
+    let executable = app.join("Contents/MacOS/Sleeper");
+    file::create_dir_all(extension.parent().unwrap())?;
+    file::create_dir_all(executable.parent().unwrap())?;
+    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
+    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
+    let spawn = |path: &std::path::Path| {
+        std::process::Command::new(path)
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut service = spawn(&extension)?;
+    let extension_only = app_is_running(&app);
+    let mut main = spawn(&executable)?;
+    let with_main = app_is_running(&app);
+    for child in [&mut service, &mut main] {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert!(!extension_only);
+    assert!(with_main);
+    Ok(())
+}
+
 /// A running app defers the swap without leaving the staged copy behind, and
 /// the swap proceeds once the app has exited.
 #[cfg(target_os = "macos")]
