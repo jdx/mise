@@ -11808,3 +11808,72 @@ fn replacing_app_warning_suggests_adopt_only_when_it_helps() {
     assert!(hinted.starts_with(&plain));
     assert!(hinted.ends_with("set adopt = true or [bootstrap.brew] adopt = true"));
 }
+
+/// The decision behind the hint: only a first brew-cask install over an app
+/// mise does not own, with `adopt` off, would have kept the app with `adopt`.
+#[test]
+fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() {
+    let target = Path::new("/Applications/WhatsApp.app");
+    let receipt = |apps: Vec<PathBuf>| CaskReceipt {
+        schema_version: 3,
+        version: "26.43.27".to_string(),
+        auto_updates: true,
+        metadata_only_apps: Vec::new(),
+        apps,
+        binaries: Vec::new(),
+        fonts: Vec::new(),
+        completions: Vec::new(),
+        flight_directories: Vec::new(),
+        generic: Vec::new(),
+        pkg_ids: Vec::new(),
+        targets: Vec::new(),
+        prune_safe: false,
+        prune_blocker: None,
+    };
+    let owned = receipt(vec![target.to_path_buf()]);
+    let elsewhere = receipt(vec![PathBuf::from("/Applications/Other.app")]);
+    let brew = CaskManager::BrewCask;
+
+    // First install over an app mise does not own, adopt off: the hint helps.
+    assert!(adopt_would_keep_app(brew, false, false, None, target));
+    assert!(adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&elsewhere),
+        target
+    ));
+    // Upgrade of an installed cask (#16206), with adopt off or on.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        true,
+        Some(&owned),
+        target
+    ));
+    assert!(!adopt_would_keep_app(
+        brew,
+        true,
+        true,
+        Some(&owned),
+        target
+    ));
+    // A target mise already owns, even with no installed version recorded.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&owned),
+        target
+    ));
+    // adopt already on.
+    assert!(!adopt_would_keep_app(brew, true, false, None, target));
+    // macos-app refuses an unowned target before the swap.
+    assert!(!adopt_would_keep_app(
+        CaskManager::MacosApp,
+        false,
+        false,
+        None,
+        target
+    ));
+}

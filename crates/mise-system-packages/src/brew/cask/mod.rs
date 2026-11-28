@@ -884,16 +884,13 @@ impl BrewCaskManager {
             } else {
                 adopt_requested && require_unowned
             };
-            // `adopt` only changes the outcome of a first brew-cask install
-            // over an app mise does not own yet. An upgrade, an owned target,
-            // or an opt-in that is already on gets nothing from the hint.
-            let suggest_adopt = cask.manager.uses_homebrew_caskroom()
-                && !adopt_requested
-                && installed_version.is_none()
-                && !app_target_is_owned(
-                    locked_ownership.as_ref(),
-                    &cask_app_target_path(&cask, app.target_name()?)?,
-                );
+            let suggest_adopt = adopt_would_keep_app(
+                cask.manager,
+                adopt_requested,
+                installed_version.is_some(),
+                locked_ownership.as_ref(),
+                &cask_app_target_path(&cask, app.target_name()?)?,
+            );
             // Nothing durable has happened yet if the journal is still empty,
             // which is what makes the cleanup below safe.
             let journal_empty = journal.completed.is_empty();
@@ -1989,6 +1986,26 @@ fn install_app_in(
     Ok(AppInstall::Installed {
         metadata_only: !keep_caskroom_copy,
     })
+}
+
+/// Whether setting `adopt` would have kept an existing app at `target` instead
+/// of replacing it, so the replacement warning should suggest it.
+///
+/// That is only a first `brew-cask` install over an app mise does not own,
+/// with `adopt` off. An upgrade has to replace the bundle, an owned target is
+/// replaced by right, and an opt-in that is already on needs no suggestion.
+/// Other managers refuse an unowned target before reaching the swap.
+fn adopt_would_keep_app(
+    manager: CaskManager,
+    adopt_requested: bool,
+    installed: bool,
+    previous: Option<&CaskReceipt>,
+    target: &Path,
+) -> bool {
+    manager.uses_homebrew_caskroom()
+        && !adopt_requested
+        && !installed
+        && !app_target_is_owned(previous, target)
 }
 
 /// Whether the previous receipt records `target` as an app this entry owns.
