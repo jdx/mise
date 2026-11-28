@@ -1527,6 +1527,20 @@ autohide = true
 [bootstrap.settings.omarchy.appearance]
 blur = true
 `,
+  "bootstrap.settings.git": toml`
+[bootstrap.settings.git]
+"init.defaultBranch" = "main"
+"pull.rebase" = true
+"safe.directory" = ["/srv/app", "/srv/web"]
+
+[bootstrap.settings.git.user]
+email = "me@example.com"
+`,
+  "bootstrap.settings.git.<key>": toml`
+[bootstrap.settings.git]
+"init.defaultBranch" = "main"   # a string, a boolean or an integer
+"safe.directory" = ["/srv/app"] # every value of a key Git allows more than once
+`,
   "bootstrap.settings.macos": toml`
 [bootstrap.settings.macos.dock]
 autohide = true
