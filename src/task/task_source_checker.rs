@@ -866,6 +866,15 @@ fn build_glob_walker(
     if override_pattern.starts_with(['!', '#']) {
         override_pattern.insert(0, '\\');
     }
+    // A gitignore line also drops its trailing spaces unless the last one is escaped, so
+    // `*.test ` would select `a.test`. Escape it, unless the pattern already does.
+    if override_pattern.ends_with(' ') {
+        let body = &override_pattern[..override_pattern.len() - 1];
+        let backslashes = body.len() - body.trim_end_matches('\\').len();
+        if backslashes % 2 == 0 {
+            override_pattern.insert(override_pattern.len() - 1, '\\');
+        }
+    }
     let mut overrides = OverrideBuilder::new(&base);
     overrides.case_insensitive(case_insensitive)?;
     overrides.add(&override_pattern)?;
@@ -2273,6 +2282,28 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
 
         assert_eq!(paths, [tree.join("a.txt"), tree.join("b.txt")]);
+        Ok(())
+    }
+
+    /// A gitignore line drops trailing spaces, so without care `*.test ` would select
+    /// `a.test` rather than `a.test `.
+    #[cfg(unix)]
+    #[test]
+    fn test_glob_walk_in_keeps_trailing_spaces() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(dir.join("a.test"), "")?;
+        fs::write(dir.join("b.test "), "")?;
+        fs::write(dir.join("c.test  "), "")?;
+        let walked = |pattern: &str| -> Result<Vec<PathBuf>> {
+            glob_walk_in(dir, pattern)?
+                .map(|entry| Ok(entry?.into_path()))
+                .collect()
+        };
+        assert_eq!(walked("*.test ")?, [dir.join("b.test ")]);
+        assert_eq!(walked("*.test  ")?, [dir.join("c.test  ")]);
+        // a space the pattern already escapes is left as it is
+        assert_eq!(walked("*.test\\ ")?, [dir.join("b.test ")]);
         Ok(())
     }
 

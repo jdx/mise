@@ -147,13 +147,35 @@ pub fn escape_template_syntax(data: &str) -> String {
 /// Undo [`escape_template_syntax`]: turn each `{{ "{{" }}`, `{{ "{%" }}`, `{{ "{#" }}` and
 /// `{{ "{" }}` back into the text it renders to, and leave the rest alone. This is what a render
 /// of an escaped value outputs for those expressions, for a consumer that reads the value as
-/// plain text and never renders it.
+/// plain text and never renders it. The body of a `{% raw %}` block is the user's own text, which
+/// mise never escaped, so it is left as written.
 pub fn unescape_template_syntax(text: &str) -> std::borrow::Cow<'_, str> {
-    static ESCAPED: Lazy<Regex> = Lazy::new(|| Regex::new(r#"\{\{ "(\{[{%#]?)" \}\}"#).unwrap());
+    static ESCAPED: Lazy<Regex> = Lazy::new(|| Regex::new(r#"^\{\{ "(\{[{%#]?)" \}\}"#).unwrap());
     if !text.contains("{{ \"{") {
         return text.into();
     }
-    ESCAPED.replace_all(text, "$1")
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(offset) = text[at..].find('{') {
+        let start = at + offset;
+        let rest = &text[start..];
+        if let Some(caps) = ESCAPED.captures(rest) {
+            out.push_str(&text[copied..start]);
+            out.push_str(&caps[1]);
+            at = start + caps[0].len();
+            copied = at;
+        } else if let Some(end) = raw_block_end(rest) {
+            at = start + end;
+        } else {
+            at = start + 1;
+        }
+    }
+    if copied == 0 {
+        return text.into();
+    }
+    out.push_str(&text[copied..]);
+    out.into()
 }
 
 /// The end of the template tag that `tag` opens (`{{`, `{%` or `{#`), just after its `close`
