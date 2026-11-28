@@ -1,6 +1,6 @@
 //! Generate selected scope from requests with an immutable previous lockfile.
 use super::*;
-use crate::backend::static_helpers::is_weak_checksum;
+use crate::backend::static_helpers::{is_strong_pin, is_weak_checksum};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{QuietReport, SingleReport};
 use eyre::WrapErr;
@@ -203,14 +203,14 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &previous,
                 &[(tv.ba().clone(), tv.clone())],
                 &platforms,
-                true,
+                Retained::unselected(),
                 PlatformSelection::Default,
                 1,
                 &[],
             ),
         )
         .await
-        .map_err(|error| CondaPackageConflict::in_lockfile(error, &path))?;
+        .map_err(|error| super::write::in_lockfile(error, &path))?;
     // With no foreign target (for example `lockfile_platforms` limited to the
     // host) the candidate has no entry for the tool, so there is no graph to
     // attach to.
@@ -402,14 +402,17 @@ pub fn is_current(
     Ok(true)
 }
 
-fn has_login(url: &str) -> bool {
+pub(super) fn has_login(url: &str) -> bool {
     crate::backend::static_helpers::lock_url(url) != url
 }
 
 /// An entry whose URL names another release was left behind when its `version`
 /// was rewritten (Renovate does this), so it is refreshed, not reused. An entry
-/// whose URL holds a login is not current either, so the lockfile is written
-/// again without it ([`reusable_without_login`]).
+/// whose URL holds a login is not current either: it is resolved again, so
+/// it is written without the login, and the pins it keeps
+/// ([`keep_pins_recorded_with_a_login`]) are checked by downloading the
+/// artifact with the URL and headers the backend resolves for a locked
+/// install. Reused as it was, the check could only download it anonymously.
 ///
 /// An entry pinned by md5 or sha1 is refreshed too, so it gets a stronger pin.
 fn can_reuse(info: &PlatformInfo, version: &str) -> bool {
@@ -433,49 +436,31 @@ fn can_reuse(info: &PlatformInfo, version: &str) -> bool {
         && !Settings::get().force_provenance_verify()
 }
 
-/// `info` with the login left out of its URLs, the way a backend records them
-/// ([`lock_url`](crate::backend::static_helpers::lock_url)), when it is then
-/// reusable. Leaving a login out does not change the artifact, so the entry
-/// keeps its checksums without asking the host again, which may be down.
-fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
-    use crate::backend::static_helpers::lock_url;
-    let mut info = info.clone();
-    info.url = info.url.as_deref().map(lock_url);
-    info.url_api = info.url_api.as_deref().map(lock_url);
-    for artifact in &mut info.additional_artifacts {
-        artifact.url = lock_url(&artifact.url);
-        artifact.url_api = artifact.url_api.as_deref().map(lock_url);
-    }
-    can_reuse(&info, version).then_some(info)
+/// `recorded`, an entry of the lockfile read, as the resolution of an entry
+/// reused, with its pins, without asking the release host again, which may
+/// be down: when it is current ([`can_reuse`]).
+pub(super) fn reused_resolution(recorded: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
+    can_reuse(recorded, version).then(|| recorded.clone())
 }
 
 /// The checksums of `old`, an entry whose URLs held a login, carried into
 /// `new`, the entry the backend resolved again, for each artifact both name
 /// (the same URL once the login is left out). Taking the login out of a URL
 /// does not change the artifact, so it does not re-pin it: an entry with no
-/// login is reused with the checksums it has, and so is this one.
-///
-/// A kept checksum keeps what `old` said about those bytes: when it is not
-/// the checksum just resolved (another algorithm counts as another), the
-/// provenance, its legacy `provenance_verified` and, for the main artifact,
-/// the `github_attestations` probe status are the old ones too, none when
-/// `old` had none, since the new provenance was checked for other bytes.
-/// When the checksums are the same, the new provenance stays: it covers them.
+/// login is reused with the checksums it has, and so is this one. A pin
+/// carried here is written only once the artifact is checked against it
+/// ([`write_entry`](super::write::write_entry)), so the provenance resolved,
+/// for bytes that match it too, stays, and where the resolution has none, the
+/// provenance `old` recorded for the pinned bytes comes with the pin. A pin
+/// the resolution gave too is left with the source the resolution gives it.
 ///
 /// Only a sha256, blake3 or sha512 pin is carried. An md5 or sha1 one is
 /// replaced, as [`can_reuse`] has it, by [`upgrade_weak_pins_recorded_with_a_login`].
-fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
+pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
     use crate::backend::static_helpers::is_lock_url;
-    let strong = |checksum: Option<&str>| checksum.is_some_and(|c| !is_weak_checksum(c));
-    let same_bytes = |old: Option<&str>, new: Option<&str>| match (
-        old.and_then(|c| c.split_once(':')),
-        new.and_then(|c| c.split_once(':')),
-    ) {
-        (Some((old_algo, old_hash)), Some((new_algo, new_hash))) => {
-            old_algo.eq_ignore_ascii_case(new_algo) && old_hash.eq_ignore_ascii_case(new_hash)
-        }
-        _ => old.is_some() && old == new,
-    };
+    // A checksum with no algorithm mise checks pins nothing: the download
+    // checked at write gives the sha256 that replaces it.
+    let strong = |checksum: Option<&str>| checksum.is_some_and(is_strong_pin);
     let old_has_login = old.url.as_deref().is_some_and(has_login)
         || old.url_api.as_deref().is_some_and(has_login)
         || old
@@ -485,28 +470,31 @@ fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
     if !old_has_login {
         return;
     }
+    // A pin the resolution gave too keeps the source the resolution gives it.
     if strong(old.checksum.as_deref())
+        && old.checksum != new.checksum
         && let Some(url) = new.url.as_deref()
         && is_lock_url(old.url.as_deref(), url)
     {
-        if !same_bytes(old.checksum.as_deref(), new.checksum.as_deref()) {
-            new.provenance = old.provenance.clone();
-            new.provenance_verified = old.provenance_verified;
-            new.github_attestations = old.github_attestations;
-        }
         new.checksum = old.checksum.clone();
         new.checksum_source = old.checksum_source;
+        if new.provenance.is_none() {
+            new.provenance = old.provenance.clone();
+        }
+        new.provenance_verified = new.provenance_verified.or(old.provenance_verified);
     }
     for artifact in &mut new.additional_artifacts {
         if let Some(old) = old.additional_artifacts.iter().find(|old| {
-            strong(old.checksum.as_deref()) && is_lock_url(Some(old.url.as_str()), &artifact.url)
+            strong(old.checksum.as_deref())
+                && old.checksum != artifact.checksum
+                && is_lock_url(Some(old.url.as_str()), &artifact.url)
         }) {
-            if !same_bytes(old.checksum.as_deref(), artifact.checksum.as_deref()) {
-                artifact.provenance = old.provenance.clone();
-                artifact.provenance_verified = old.provenance_verified;
-            }
             artifact.checksum = old.checksum.clone();
             artifact.checksum_source = old.checksum_source;
+            if artifact.provenance.is_none() {
+                artifact.provenance = old.provenance.clone();
+            }
+            artifact.provenance_verified = artifact.provenance_verified.or(old.provenance_verified);
         }
     }
 }
@@ -515,7 +503,7 @@ fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut PlatformInfo) {
 /// [`artifact_checksum`] would send them to an endpoint of `old_url` and
 /// `old_api` on the same server and scheme. A forge that moved its API keeps
 /// its token: the old endpoint in `mise.lock` is another server.
-fn headers_for_old_urls<'a>(
+pub(super) fn headers_for_old_urls<'a>(
     old_url: &str,
     old_api: Option<&str>,
     new_url: Option<&str>,
@@ -646,49 +634,6 @@ struct CheckedPin {
     pin: String,
 }
 
-/// The checksum of `old`, a conda package recorded with the channel's login,
-/// carried into `new`, the same package resolved again at the same URL without
-/// it: as for [`keep_pins_recorded_with_a_login`], leaving the login out does
-/// not re-pin the package. An md5 or sha1 pin is replaced instead, by the
-/// sha256 of the package downloaded with the login and checked against the old
-/// pin and the checksum just resolved, as
-/// [`upgrade_weak_pins_recorded_with_a_login`] does. Returns whether the
-/// archive was downloaded and checked against the old pin, so
-/// [`keep_conda_pin_of_the_same_url`] need not download it again.
-/// The error names the package, not its URL: a channel's token can be part of
-/// the URL's path, which no redaction of a login or query removes.
-async fn keep_conda_pin_recorded_with_a_login(
-    old: &crate::backend::conda::CondaPackageInfo,
-    new: &mut crate::backend::conda::CondaPackageInfo,
-    basename: &str,
-) -> Result<bool> {
-    use crate::backend::static_helpers::is_lock_url;
-    if !has_login(&old.url) || !is_lock_url(Some(&old.url), &new.url) {
-        return Ok(false);
-    }
-    match old.checksum.as_deref() {
-        Some(pin) if is_weak_checksum(pin) => {
-            let mut expected = vec![(pin, LOCKED_CHECKSUM)];
-            expected.extend(new.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
-            let sha256 = artifact_checksum(None, &old.url, None, None, &expected)
-                .await
-                .map_err(|_| {
-                    eyre!(
-                        "the archive of conda package {basename} does not match the checksum \
-                         mise.lock pinned it by, or could not be downloaded"
-                    )
-                })?;
-            new.checksum = Some(sha256);
-            Ok(true)
-        }
-        Some(_) => {
-            new.checksum = old.checksum.clone();
-            Ok(false)
-        }
-        None => Ok(false),
-    }
-}
-
 /// Two lockfile entries name the same conda package (one record per platform
 /// and package name, shared by every entry) and need it from different URLs or
 /// with different checksums. Writing either record would point the other entry
@@ -736,7 +681,7 @@ impl std::fmt::Display for CondaPackageConflict {
             f,
             "{} and {} both need conda package {} on {}, from different sources: \
              {} needs {}, {} needs {}. {lockfile} keeps one record per package \
-             name on a platform, so it was not updated; lock the tools in \
+             name on a platform, so the record was not replaced; lock the tools in \
              separate lockfiles or resolve them from the same channel",
             self.tool,
             self.other,
@@ -752,97 +697,28 @@ impl std::fmt::Display for CondaPackageConflict {
 
 impl std::error::Error for CondaPackageConflict {}
 
-/// The checksum `lockfile` has for conda package `basename` on `platform`,
-/// carried into `package`, the package recorded again with none or with a
-/// checksum of another algorithm, when both name the same URL (without a
-/// login). The row is found by its key, or by its URL when it was written
-/// under a key of an older mise ([`existing_conda_row`]). Replacing the record
-/// would otherwise drop the pin a locked install checks the package against:
-/// a checksum `mise lock` computed, or one the channel now gives in another
-/// algorithm, says nothing about the bytes the pin names. The archive at that
-/// URL is downloaded and checked against the pin (and the new checksum) first,
-/// so the pin kept is one the archive matches; an md5 or sha1 pin is replaced
-/// by its sha256.
-/// The archive is downloaded as a locked install of `tool` (short, version
-/// and request) downloads it, with the login of its channel for a package on
-/// the channel's server ([`CondaBackend::locked_download_url`]) and no other.
-/// An archive that does not match, or cannot be downloaded, is an error: the
-/// tool needs the package, and the lockfile is not updated.
-///
-/// [`CondaBackend::locked_download_url`]: crate::backend::conda::CondaBackend::locked_download_url
-async fn keep_conda_pin_of_the_same_url(
-    lockfile: &Lockfile,
-    (platform, basename): (&str, &str),
-    package: &mut crate::backend::conda::CondaPackageInfo,
-    (short, version, request): (&str, &str, &crate::toolset::ToolRequest),
-) -> Result<()> {
-    use crate::backend::static_helpers::is_lock_url;
-    let Some(existing) = existing_conda_row(lockfile, platform, basename, &package.url) else {
-        return Ok(());
-    };
-    let Some(pin) = existing.checksum.as_deref() else {
-        return Ok(());
-    };
-    // A malformed pin pins nothing: it is what `mise lock` repairs.
-    if !crate::hash::is_well_formed_checksum(pin) || !is_lock_url(Some(&existing.url), &package.url)
-    {
-        return Ok(());
-    }
-    if package
-        .checksum
-        .as_deref()
-        .is_some_and(|new| checksum_algorithm(new) == checksum_algorithm(pin))
-    {
-        // Same algorithm: an equal checksum keeps the pin, a different one is
-        // refused by `conda_pin_conflict`.
-        return Ok(());
-    }
-    let mut expected = vec![(pin, LOCKED_CHECKSUM)];
-    expected.extend(
-        package
-            .checksum
-            .as_deref()
-            .map(|c| (c, "the checksum its channel gives")),
-    );
-    let download =
-        crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &package.url);
-    // The cause is left out, not wrapped: it names the archive URL, and a
-    // channel's token can be part of its path.
-    let sha256 = artifact_checksum(None, &download, None, None, &expected)
-        .await
-        .map_err(|_| {
-            eyre!(
-                "{short}@{version} needs conda package {basename} on {platform}, which \
-                 mise.lock pins by a checksum its channel no longer gives, and its archive \
-                 does not match the checksum mise.lock pinned it by or could not be \
-                 downloaded, so mise.lock was not updated"
-            )
-        })?;
-    package.checksum = Some(if is_weak_checksum(pin) {
-        sha256
-    } else {
-        pin.to_string()
-    });
-    Ok(())
-}
-
 /// The conflict writing `package`, the record of conda package `basename` on
 /// `platform` that entry `tool` (short, version, options) needs, into
 /// `lockfile` would cause: the record there differs, in its URL without a
-/// login or in a checksum of the same algorithm, and another entry still
-/// names it. A record no other entry names is replaced.
-fn conda_package_conflict(
+/// login or in a checksum of the same algorithm, and another entry that
+/// `still_needs` it (given its short name) names it. A record no such entry
+/// names is replaced.
+pub(super) fn conda_package_conflict(
     lockfile: &Lockfile,
     platform: &str,
     basename: &str,
     package: &crate::backend::conda::CondaPackageInfo,
     tool: (&str, &str, &BTreeMap<String, String>),
+    still_needs: impl Fn(&str, &LockfileTool) -> bool,
 ) -> Option<CondaPackageConflict> {
     use crate::backend::static_helpers::is_lock_url;
     let existing = lockfile.get_conda_package(platform, basename)?;
     let checksums_differ = match (&existing.checksum, &package.checksum) {
+        // A malformed pin, such as a bare hash, pins nothing: it is what
+        // `mise lock` repairs, also in a record other entries name.
+        (Some(existing), _) if !crate::hash::is_well_formed_checksum(existing) => false,
         (Some(existing), Some(new)) => match (existing.split_once(':'), new.split_once(':')) {
-            (Some((a, existing)), Some((b, new))) => a == b && existing != new,
+            (Some((a, existing)), Some((b, new))) => a == b && !existing.eq_ignore_ascii_case(new),
             _ => existing != new,
         },
         _ => false,
@@ -856,6 +732,7 @@ fn conda_package_conflict(
             .iter()
             .filter(|entry| {
                 !(other_short == short && entry.version == version && entry.options == *options)
+                    && still_needs(other_short, entry)
             })
             .find(|entry| {
                 entry
@@ -922,6 +799,46 @@ pub enum PlatformSelection {
     Explicit(BTreeSet<String>),
 }
 
+/// Which entries of the lockfile read that `tools` does not lock go into the
+/// generated one, as they were. They go in before any entry is written, so a
+/// conda package record they name is checked like any other kept entry's.
+pub struct Retained<'a> {
+    /// Every tool `tools` does not select: a run limited to some tools keeps
+    /// the others
+    pub unselected: bool,
+    /// Tools (by short name) an install withholds from the lockfile: their
+    /// entries at versions `tools` does not lock
+    pub withheld: &'a BTreeSet<String>,
+}
+
+static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
+
+impl Retained<'static> {
+    /// Keep every tool `tools` does not select.
+    pub fn unselected() -> Self {
+        Self {
+            unselected: true,
+            withheld: &NONE_WITHHELD,
+        }
+    }
+
+    /// Keep nothing `tools` does not lock.
+    pub fn none() -> Self {
+        Self {
+            unselected: false,
+            withheld: &NONE_WITHHELD,
+        }
+    }
+}
+
+impl Retained<'_> {
+    fn withholds(&self, short: &str) -> bool {
+        self.withheld
+            .iter()
+            .any(|withheld| crate::toolset::install_state::state_short(withheld) == short)
+    }
+}
+
 impl PlatformSelection {
     /// The platforms the user named, if they chose any
     pub fn named(&self) -> Option<BTreeSet<String>> {
@@ -936,7 +853,7 @@ pub async fn generate(
     previous: &Lockfile,
     tools: &[Tool],
     platforms: &[Platform],
-    retain_unselected_tools: bool,
+    retained: Retained<'_>,
     platform_selection: PlatformSelection,
     jobs: usize,
     installed: &[ToolVersion],
@@ -951,6 +868,15 @@ pub async fn generate(
     let selected: BTreeSet<String> = tools
         .iter()
         .map(|(ba, _)| crate::toolset::install_state::state_short(&ba.short).into_owned())
+        .collect();
+    let locked: BTreeSet<(String, String)> = tools
+        .iter()
+        .map(|(ba, tv)| {
+            (
+                crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                tv.version.clone(),
+            )
+        })
         .collect();
     let mut targets = Vec::new();
     let mut keys = BTreeSet::new();
@@ -982,7 +908,11 @@ pub async fn generate(
     for (short, entries) in &previous.tools {
         for entry in entries {
             let mut untouched = entry.clone();
-            if selected.contains(short) {
+            if retained.withholds(short)
+                && !locked.contains(&(short.clone(), entry.version.clone()))
+            {
+                // Kept as recorded: an install does not author this entry.
+            } else if selected.contains(short) {
                 if !matches!(platform_selection, PlatformSelection::Explicit(_)) {
                     continue;
                 }
@@ -997,7 +927,7 @@ pub async fn generate(
                 if untouched.platforms.is_empty() && untouched.unsupported_platforms.is_empty() {
                     continue;
                 }
-            } else if !retain_unselected_tools {
+            } else if !retained.unselected {
                 continue;
             }
             candidate
@@ -1070,7 +1000,7 @@ pub async fn generate(
         // in the same ordered result stream so all downgrade checks still run.
         let reusable = previous_info
             .as_ref()
-            .and_then(|info| reusable_without_login(info, &tv.version))
+            .and_then(|info| reused_resolution(info, &tv.version))
             .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info));
         if actual.is_none()
             && let Some(info) = reusable
@@ -1122,7 +1052,6 @@ pub async fn generate(
                     if let Some(old) = &previous_info {
                         verified =
                             upgrade_weak_pins_recorded_with_a_login(&tv.request, old, info).await?;
-                        keep_pins_recorded_with_a_login(old, info);
                     }
                     complete_artifact_checksums(&tv.request, info).await?;
                     if let Some(old) = &previous_info {
@@ -1161,9 +1090,10 @@ pub async fn generate(
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
+    let mut update = super::write::LockfileUpdate::generating(previous);
     for (_, request, resolution) in resolved {
         let specifier = request.version();
-        let (short, version, backend, platform, info, options, mut conda, status) = resolution;
+        let (short, version, backend, platform, info, options, conda, status) = resolution;
         if status == LockResolutionStatus::Unsupported {
             unsupported.record(&short, &version, &platform.to_key());
             candidate.set_unsupported_platform(
@@ -1182,6 +1112,24 @@ pub async fn generate(
             unsupported.record_resolved(&short, &version, &platform.to_key());
         }
         let mut info = info.map_err(|error| eyre!(error))?;
+        // The entry as `write_entry` writes it: with the pins recorded with
+        // a login it carries, and their provenance, once their bytes match.
+        // The guards below compare that entry with the old ones.
+        let recorded = super::write::recorded_entry(
+            previous,
+            &short,
+            &version,
+            &options,
+            &backend,
+            &platform.to_key(),
+        );
+        let as_written = |info: &PlatformInfo| {
+            let mut info = info.clone();
+            if let Some(old) = recorded {
+                keep_pins_recorded_with_a_login(old, &mut info);
+            }
+            info
+        };
         if let Some(entries) = previous.tools_for(&short) {
             for old in entries
                 .iter()
@@ -1194,7 +1142,7 @@ pub async fn generate(
                 })
                 .filter_map(|old| old.platforms.get(&platform.to_key()))
             {
-                ensure_no_downgrade(old, &info, &backend).map_err(|error| {
+                ensure_no_downgrade(old, &as_written(&info), &backend).map_err(|error| {
                     eyre!(
                         "{error} ({short}@{version} on {}, {backend})",
                         platform.to_key()
@@ -1203,7 +1151,6 @@ pub async fn generate(
                 carry_forge_ids(old, &mut info);
             }
         }
-        keep_stronger_conda_pins(&candidate, &platform.to_key(), &mut conda);
         if let Some(error) = conda_pin_conflict(&candidate, &platform.to_key(), &conda) {
             report.abandon();
             bail!("{error} ({short}@{version} on {})", platform.to_key());
@@ -1214,89 +1161,36 @@ pub async fn generate(
             &version,
             &backend,
             &platform.to_key(),
-            info.provenance.as_ref(),
+            as_written(&info).provenance.as_ref(),
         ) {
             report.abandon();
             bail!("{error}");
         }
-        // The dependency packages of an entry reused as it was: it brings no
-        // records, and keeps the ones the lockfile has.
-        let kept_conda_deps = info
-            .conda_deps
-            .iter()
-            .flatten()
-            .filter(|basename| !conda.contains_key(*basename))
-            .cloned()
-            .collect_vec();
-        candidate.set_platform_info(
-            &short,
-            &version,
-            Some(&backend),
-            &options,
-            &platform.to_key(),
-            info,
-        );
+        // Boxed, as in `apply_lock_result`: the checks make a deep future.
+        let written = Box::pin(super::write::write_entry(
+            &mut candidate,
+            &mut update,
+            super::write::EntryWrite {
+                request: &request,
+                short: &short,
+                version: &version,
+                backend: &backend,
+                options: &options,
+                platform: &platform.to_key(),
+                info: Some(info),
+                conda,
+            },
+        ))
+        .await;
+        if let Err(error) = written {
+            report.abandon();
+            return Err(error);
+        }
         candidate.bind_request(&short, &specifier, &version, &options);
-        for (key, mut value) in conda {
-            // Both download the package for this tool, so they run in its safe
-            // mode scope, as its archive checks and its install do: a project
-            // tool's channel chooses the host, and no netrc login goes to it.
-            let pins = async {
-                // `previous`, not `candidate`: another tool that shares the
-                // package may already have written it there without the login.
-                let mut checked = false;
-                if let Some(old) =
-                    existing_conda_row(previous, &platform.to_key(), &key, &value.url)
-                {
-                    let basename = key.split_once('@').map_or(key.as_str(), |(name, _)| name);
-                    checked =
-                        keep_conda_pin_recorded_with_a_login(old, &mut value, basename).await?;
-                }
-                if checked {
-                    return Ok(());
-                }
-                keep_conda_pin_of_the_same_url(
-                    &candidate,
-                    (&platform.to_key(), &key),
-                    &mut value,
-                    (&short, &version, &request),
-                )
-                .await
-            };
-            if let Err(error) = crate::toolset::with_safe_mode_tool_scope(request.ba(), pins).await
-            {
-                report.abandon();
-                return Err(error);
-            }
-            if let Some(conflict) = conda_package_conflict(
-                &candidate,
-                &platform.to_key(),
-                &key,
-                &value,
-                (&short, &version, &options),
-            ) {
-                report.abandon();
-                return Err(conflict.into());
-            }
-            candidate.set_conda_package(&platform.to_key(), &key, value);
-        }
-        // A tool written earlier in this run may have replaced a record this
-        // entry keeps; checked here too, the conflict does not depend on which
-        // of the two is written first.
-        for key in kept_conda_deps {
-            if let Some(kept) = previous.get_conda_package(&platform.to_key(), &key)
-                && let Some(conflict) = conda_package_conflict(
-                    &candidate,
-                    &platform.to_key(),
-                    &key,
-                    kept,
-                    (&short, &version, &options),
-                )
-            {
-                report.abandon();
-                return Err(conflict.into());
-            }
-        }
+    }
+    if let Err(error) = update.finish(&candidate) {
+        report.abandon();
+        return Err(error);
     }
     for warning in unsupported.messages() {
         warn!("{warning}");
@@ -1782,7 +1676,7 @@ fn slsa_signer_hint(old: &PlatformInfo, new: &PlatformInfo, backend: &str) -> &'
 }
 
 /// The algorithm of `checksum` (`sha256` in `sha256:<hex>`), in lowercase.
-fn checksum_algorithm(checksum: &str) -> Option<String> {
+pub(super) fn checksum_algorithm(checksum: &str) -> Option<String> {
     checksum
         .split_once(':')
         .map(|(algorithm, _)| algorithm.to_ascii_lowercase())
@@ -1793,7 +1687,7 @@ fn checksum_algorithm(checksum: &str) -> Option<String> {
 /// URL (without a login) under another key. Rows written by an older mise are
 /// keyed by file name alone; resolving the tool again moves them to keys that
 /// name their channel, and their pins move with them.
-fn existing_conda_row<'a>(
+pub(super) fn existing_conda_row<'a>(
     lockfile: &'a Lockfile,
     platform: &str,
     key: &str,
@@ -1829,7 +1723,7 @@ fn conda_pin_conflict(
         };
         // A malformed checksum pins nothing: it is what `mise lock` repairs.
         // Checksums of different algorithms are compared by downloading the
-        // archive ([`keep_conda_pin_of_the_same_url`]).
+        // archive, when the entry is written ([`write_entry`](super::write::write_entry)).
         if !crate::hash::is_well_formed_checksum(old)
             || old.eq_ignore_ascii_case(new)
             || checksum_algorithm(old) != checksum_algorithm(new)
@@ -1841,41 +1735,6 @@ fn conda_pin_conflict(
         ));
     }
     None
-}
-
-/// Keep a shared row's SHA-256 pin when the channel now publishes only a weaker
-/// checksum (MD5) for the same file: replacing it would let every tool that names
-/// the row accept bytes the old pin refuses. The file's name and channel are the
-/// same, so the bytes the SHA-256 pins are still the ones to install, and an install
-/// checks them against it.
-/// A row with no checksum at all is left to [`keep_conda_pin_of_the_same_url`],
-/// which checks the archive against the pin before keeping it.
-fn keep_stronger_conda_pins(
-    candidate: &Lockfile,
-    platform: &str,
-    conda: &mut BTreeMap<String, crate::backend::conda::CondaPackageInfo>,
-) {
-    let is_sha256 = |checksum: &str| {
-        checksum
-            .split_once(':')
-            .is_some_and(|(algorithm, _)| algorithm.eq_ignore_ascii_case("sha256"))
-    };
-    for (key, package) in conda.iter_mut() {
-        let Some(old) = existing_conda_row(candidate, platform, key, &package.url)
-            .and_then(|existing| existing.checksum.as_deref())
-        else {
-            continue;
-        };
-        if is_sha256(old)
-            && crate::hash::is_well_formed_checksum(old)
-            && package
-                .checksum
-                .as_deref()
-                .is_some_and(|new| !is_sha256(new))
-        {
-            package.checksum = Some(old.to_string());
-        }
-    }
 }
 
 fn ensure_no_downgrade(old: &PlatformInfo, new: &PlatformInfo, backend: &str) -> Result<()> {
@@ -2033,13 +1892,14 @@ impl Drop for ProgressGuard<'_> {
 /// Gives every artifact a sha256, blake3 or sha512 checksum. One with none is
 /// downloaded and hashed. One with an md5 or sha1 checksum, which the release
 /// publisher chose and could make a second file match, is downloaded, checked
-/// against it, and pinned by its sha256 instead. A checksum taken from the
+/// against it, and pinned by its sha256 instead, as is one with no algorithm,
+/// which no download is checked against. A checksum taken from the
 /// download is confirmed, so it loses any [`ChecksumSource`](crate::lockfile::ChecksumSource) mark.
 async fn complete_artifact_checksums(
     tr: &crate::toolset::ToolRequest,
     info: &mut PlatformInfo,
 ) -> Result<()> {
-    if info.checksum.as_deref().is_none_or(is_weak_checksum)
+    if !info.checksum.as_deref().is_some_and(is_strong_pin)
         && let Some(url) = download_url(info)
     {
         let expected = info.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM));
@@ -2056,7 +1916,7 @@ async fn complete_artifact_checksums(
         info.checksum_source = None;
     }
     for artifact in &mut info.additional_artifacts {
-        if artifact.checksum.as_deref().is_none_or(is_weak_checksum) {
+        if !artifact.checksum.as_deref().is_some_and(is_strong_pin) {
             let expected = artifact.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM));
             let (url, url_api) = artifact_download_urls(artifact);
             artifact.checksum = Some(
@@ -2077,7 +1937,7 @@ async fn complete_artifact_checksums(
 
 /// The URL the main artifact of `info` is downloaded from: the configured one,
 /// which may hold a login the entry leaves out.
-fn download_url(info: &PlatformInfo) -> Option<&str> {
+pub(super) fn download_url(info: &PlatformInfo) -> Option<&str> {
     info.download_url
         .as_ref()
         .map(crate::lockfile::LoginUrl::as_str)
@@ -2086,7 +1946,7 @@ fn download_url(info: &PlatformInfo) -> Option<&str> {
 
 /// The API URL the main artifact of `info` is downloaded from, as
 /// [`download_url`] is the browser URL.
-fn download_url_api(info: &PlatformInfo) -> Option<&str> {
+pub(super) fn download_url_api(info: &PlatformInfo) -> Option<&str> {
     info.download_url_api
         .as_ref()
         .map(crate::lockfile::LoginUrl::as_str)
@@ -2095,7 +1955,7 @@ fn download_url_api(info: &PlatformInfo) -> Option<&str> {
 
 /// The URL and API URL `artifact` is downloaded from, with the logins of its
 /// configured URLs, as [`download_url`] and [`download_url_api`] give them.
-fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
+pub(super) fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
     let url = artifact
         .download_url
         .as_ref()
@@ -2108,8 +1968,8 @@ fn artifact_download_urls(artifact: &ArtifactInfo) -> (String, Option<String>) {
     (url.to_owned(), url_api.map(str::to_owned))
 }
 
-const RELEASE_CHECKSUM: &str = "the checksum its release lists";
-const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
+pub(super) const RELEASE_CHECKSUM: &str = "the checksum its release lists";
+pub(super) const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
 
 /// A refreshed entry replaces the md5 or sha1 checksum `old` pinned an
 /// artifact by. When the artifact is still at the same URL, it is downloaded
@@ -2189,9 +2049,24 @@ fn local_artifact(
     }
 }
 
+/// The artifact at `url` (without a login) does not match `what`, a checksum
+/// [`artifact_checksum`] checked it against. A caller that must not name the
+/// URL (a conda channel's token can be part of its path) names `what` alone.
+#[derive(Debug)]
+pub(super) struct ArtifactMismatch {
+    url: String,
+    pub(super) what: String,
+}
+
+impl std::fmt::Display for ArtifactMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} does not match {}", self.url, self.what)
+    }
+}
+
 /// The sha256 of the artifact at `url`, after checking it against each
 /// `expected` checksum (`algorithm:hash`, and what it is for the error).
-async fn artifact_checksum(
+pub(super) async fn artifact_checksum(
     tr: Option<&crate::toolset::ToolRequest>,
     url: &str,
     api_url: Option<&str>,
@@ -2202,8 +2077,10 @@ async fn artifact_checksum(
         for (checksum, what) in expected {
             if let Some((algorithm, hash)) = checksum.split_once(':') {
                 crate::hash::ensure_checksum(path, hash, None, algorithm).wrap_err_with(|| {
-                    let url = crate::backend::static_helpers::lock_url(url);
-                    format!("{url} does not match {what}")
+                    ArtifactMismatch {
+                        url: crate::backend::static_helpers::lock_url(url),
+                        what: (*what).to_string(),
+                    }
                 })?;
             }
         }
@@ -2437,7 +2314,7 @@ mod tests {
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2482,13 +2359,87 @@ mod tests {
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
         )
         .await?;
         Ok(generated.tools["fixture"][0].platforms[&platform.to_key()].clone())
+    }
+
+    /// A refresh of an entry recorded with a login, which gives the sha256 of
+    /// the artifact and no provenance, keeps the recorded blake3 pin and its
+    /// provenance once the download matches both, and is not refused as a
+    /// provenance downgrade. A pin of other bytes still fails the refresh.
+    #[tokio::test]
+    async fn a_login_recorded_pin_keeps_its_provenance_through_the_downgrade_check() {
+        crate::backend::load_tools().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let blake3_of = |name: &str, body: &[u8]| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            format!(
+                "blake3:{}",
+                crate::hash::file_hash_blake3(&path, None).unwrap()
+            )
+        };
+        let platform = Platform::current();
+        for (file, pin, ok) in [
+            ("provenance-kept.tar.gz", blake3_of("a", b"artifact"), true),
+            ("provenance-other.tar.gz", blake3_of("b", b"other"), false),
+        ] {
+            server
+                .mock("GET", format!("/{file}").as_str())
+                .with_body("artifact")
+                .create_async()
+                .await;
+            let url = format!("{}/{file}", server.url());
+            let mut previous = Lockfile::default();
+            previous.set_platform_info(
+                "fixture",
+                "1.0",
+                Some("http:fixture"),
+                &BTreeMap::new(),
+                &platform.to_key(),
+                PlatformInfo {
+                    url: Some(url.replace("http://", "http://ci:token@")),
+                    checksum: Some(pin.clone()),
+                    provenance: Some(ProvenanceType::Minisign),
+                    ..Default::default()
+                },
+            );
+            previous.bind_request("fixture", "1", "1.0", &BTreeMap::new());
+            let (ba, mut actual) = tool();
+            actual.lock_platforms.insert(
+                platform.to_key(),
+                PlatformInfo {
+                    url: Some(url),
+                    checksum: Some(format!("sha256:{ARTIFACT_SHA256}")),
+                    ..Default::default()
+                },
+            );
+            let generated = generate(
+                &previous,
+                &[(ba, actual.clone())],
+                std::slice::from_ref(&platform),
+                Retained::none(),
+                PlatformSelection::Default,
+                1,
+                &[actual],
+            )
+            .await;
+            if ok {
+                let generated = generated.unwrap();
+                let info = &generated.tools["fixture"][0].platforms[&platform.to_key()];
+                assert_eq!(info.checksum.as_deref(), Some(pin.as_str()));
+                assert_eq!(info.provenance, Some(ProvenanceType::Minisign));
+            } else {
+                let message = format!("{:#}", generated.unwrap_err());
+                assert!(!message.contains("downgrade"), "{message}");
+            }
+        }
     }
 
     /// An installed artifact downloaded through a login the release gave is
@@ -2584,6 +2535,7 @@ mod tests {
         let zlib = CondaPackageInfo {
             url: "https://conda.example/linux-64/zlib-1.3-h0_0.conda".into(),
             checksum: Some("sha256:zlib".into()),
+            computed: false,
         };
         actual
             .conda_packages
@@ -2593,13 +2545,14 @@ mod tests {
             CondaPackageInfo {
                 url: "https://conda.example/other/zlib-1.3-h0_0.conda".into(),
                 checksum: None,
+                computed: false,
             },
         );
         let generated = generate(
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2619,8 +2572,9 @@ mod tests {
 
     /// An install that needs a conda package another entry already names, from
     /// another channel, fails the update and names both tools, rather than
-    /// pointing the other entry at a package it was not resolved with. With no
-    /// other entry naming it, the record is replaced.
+    /// pointing the other entry at a package it was not resolved with. That
+    /// holds for an entry kept only because an install withholds its tool from
+    /// the lockfile too. With no other entry naming it, the record is replaced.
     #[tokio::test]
     async fn conda_package_another_entry_needs_from_elsewhere_is_not_overwritten() {
         use crate::backend::conda::CondaPackageInfo;
@@ -2639,6 +2593,7 @@ mod tests {
         let zlib = CondaPackageInfo {
             url: "https://conda.example/bioconda/linux-64/zlib-1.3-h0_0.conda".into(),
             checksum: Some("sha256:bioconda".into()),
+            computed: false,
         };
         actual
             .conda_packages
@@ -2663,6 +2618,7 @@ mod tests {
             CondaPackageInfo {
                 url: "https://conda.example/conda-forge/linux-64/zlib-1.3-h0_0.conda".into(),
                 checksum: Some("sha256:conda-forge".into()),
+                computed: false,
             },
         );
 
@@ -2670,7 +2626,7 @@ mod tests {
             &previous,
             &[(ba.clone(), actual.clone())],
             std::slice::from_ref(&platform),
-            true,
+            Retained::unselected(),
             PlatformSelection::Default,
             1,
             std::slice::from_ref(&actual),
@@ -2693,12 +2649,34 @@ mod tests {
             assert!(message.contains(&expected), "{message}");
         }
 
+        // `other` withheld by an install keeps its entry, and its record.
+        let error = generate(
+            &previous,
+            &[(ba.clone(), actual.clone())],
+            std::slice::from_ref(&platform),
+            Retained {
+                unselected: false,
+                withheld: &BTreeSet::from(["other".to_string()]),
+            },
+            PlatformSelection::Default,
+            1,
+            std::slice::from_ref(&actual),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(error.is::<CondaPackageConflict>(), "{message}");
+        assert!(
+            message.contains("fixture@1.0 and other@2.0 both need conda package zlib-1.3-h0_0"),
+            "{message}"
+        );
+
         // Without `other`'s entry, nothing else names the record.
         let generated = generate(
             &previous,
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2746,6 +2724,7 @@ mod tests {
             CondaPackageInfo {
                 url: zlib_url.clone(),
                 checksum: Some(pinned.clone()),
+                computed: false,
             },
         );
         let ba = BackendArg::new("installed".into(), Some("http:installed".into()));
@@ -2771,6 +2750,7 @@ mod tests {
             CondaPackageInfo {
                 url: zlib_url,
                 checksum: Some(format!("sha256:{}", "b".repeat(64))),
+                computed: false,
             },
         );
         let installed = (ba, installed);
@@ -2780,7 +2760,7 @@ mod tests {
                 &previous,
                 &tools,
                 std::slice::from_ref(&platform),
-                false,
+                Retained::none(),
                 PlatformSelection::Default,
                 1,
                 std::slice::from_ref(&installed.1),
@@ -2847,6 +2827,7 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: None,
+                    computed: false,
                 },
             );
             let mut previous = previous();
@@ -2856,6 +2837,7 @@ mod tests {
                 CondaPackageInfo {
                     url,
                     checksum: Some(pin.to_string()),
+                    computed: false,
                 },
             );
             let platform = platform.clone();
@@ -2864,7 +2846,7 @@ mod tests {
                     &previous,
                     &[(ba, actual.clone())],
                     std::slice::from_ref(&platform),
-                    false,
+                    Retained::none(),
                     PlatformSelection::Default,
                     1,
                     &[actual],
@@ -2956,6 +2938,7 @@ mod tests {
                 CondaPackageInfo {
                     url: url.clone(),
                     checksum: None,
+                    computed: false,
                 },
             );
             let mut previous = previous();
@@ -2965,6 +2948,7 @@ mod tests {
                 CondaPackageInfo {
                     url,
                     checksum: Some(pin.clone()),
+                    computed: false,
                 },
             );
             let platform = platform.clone();
@@ -2973,7 +2957,7 @@ mod tests {
                     &previous,
                     &[(ba, actual.clone())],
                     std::slice::from_ref(&platform),
-                    false,
+                    Retained::none(),
                     PlatformSelection::Default,
                     1,
                     &[actual],
@@ -3030,6 +3014,7 @@ mod tests {
         let row = crate::backend::conda::CondaPackageInfo {
             url: "https://example.invalid/zlib-1.3.1-h_2.conda".into(),
             checksum: Some(format!("sha256:{}", "b".repeat(64))),
+            computed: false,
         };
         actual
             .conda_packages
@@ -3038,7 +3023,7 @@ mod tests {
             &Lockfile::default(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -3057,6 +3042,7 @@ mod tests {
         let row = |checksum: String| crate::backend::conda::CondaPackageInfo {
             url: "https://conda.example/forge/linux-64/zlib-1.3.1-h_2.conda".into(),
             checksum: Some(checksum),
+            computed: false,
         };
         let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
         let mut candidate = Lockfile::default();
@@ -3071,13 +3057,53 @@ mod tests {
             let same = BTreeMap::from([(dep.clone(), row(checksum))]);
             assert!(conda_pin_conflict(&candidate, platform, &same).is_none());
         }
-        // A weaker checksum for a SHA-256 row keeps the SHA-256 pin.
-        let mut weaker = BTreeMap::from([(dep.clone(), row(format!("md5:{}", "c".repeat(32))))]);
-        keep_stronger_conda_pins(&candidate, platform, &mut weaker);
-        assert_eq!(weaker[&dep].checksum.as_deref(), Some(sha("a").as_str()));
         // A malformed pin is repaired, not defended.
         candidate.set_conda_package(platform, &dep, row("sha256:abc".into()));
         assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+    }
+
+    /// A record another entry names conflicts with one of the same algorithm
+    /// only when the digests differ, not when they differ only in hex case. A
+    /// malformed record, such as a bare hash, is repaired, not defended.
+    #[test]
+    fn conda_package_conflict_ignores_hex_case() {
+        let platform = "linux-x64";
+        let dep = "zlib-1.3.1-h_2@0123456789abcdef0123456789abcdef";
+        let row = |checksum: String| crate::backend::conda::CondaPackageInfo {
+            url: "https://conda.example/forge/linux-64/zlib-1.3.1-h_2.conda".into(),
+            checksum: Some(checksum),
+            computed: false,
+        };
+        let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
+        let mut lockfile = Lockfile::default();
+        lockfile.set_platform_info(
+            "other",
+            "1.0",
+            Some("conda:other"),
+            &BTreeMap::new(),
+            platform,
+            PlatformInfo {
+                conda_deps: Some(vec![dep.to_string()]),
+                ..Default::default()
+            },
+        );
+        lockfile.set_conda_package(platform, dep, row(sha("A")));
+        let conflict = |lockfile: &Lockfile, checksum: String| {
+            conda_package_conflict(
+                lockfile,
+                platform,
+                dep,
+                &row(checksum),
+                ("tool", "1.0", &BTreeMap::new()),
+                |_, _| true,
+            )
+        };
+        assert!(conflict(&lockfile, sha("a")).is_none());
+        assert!(conflict(&lockfile, sha("b")).is_some());
+        for malformed in ["a".repeat(64), "sha256:abc".to_string()] {
+            lockfile.set_conda_package(platform, dep, row(malformed));
+            assert!(conflict(&lockfile, sha("b")).is_none());
+        }
     }
 
     #[test]
@@ -3089,6 +3115,7 @@ mod tests {
         let row = |url: &str, checksum: String| crate::backend::conda::CondaPackageInfo {
             url: url.into(),
             checksum: Some(checksum),
+            computed: false,
         };
         let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
         let mut candidate = Lockfile::default();
@@ -3098,10 +3125,6 @@ mod tests {
         let incoming = BTreeMap::from([(dep.clone(), row(url, sha("b")))]);
         let error = conda_pin_conflict(&candidate, platform, &incoming).unwrap();
         assert!(error.contains(&sha("a")), "{error}");
-        let mut weaker =
-            BTreeMap::from([(dep.clone(), row(url, format!("md5:{}", "c".repeat(32))))]);
-        keep_stronger_conda_pins(&candidate, platform, &mut weaker);
-        assert_eq!(weaker[&dep].checksum.as_deref(), Some(sha("a").as_str()));
         // A row at another URL pins nothing for it.
         let elsewhere = "https://conda.example/other/linux-64/zlib-1.3.1-h_2.conda";
         let incoming = BTreeMap::from([(dep.clone(), row(elsewhere, sha("b")))]);
@@ -3120,7 +3143,7 @@ mod tests {
             &Lockfile::default(),
             &[tool()],
             &[Platform::parse("windows-arm64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[],
@@ -3145,7 +3168,7 @@ mod tests {
                 Platform::parse("linux-x64").unwrap(),
                 Platform::parse("windows-arm64").unwrap(),
             ],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -3170,7 +3193,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -3182,7 +3205,7 @@ mod tests {
             &generated,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -3205,7 +3228,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -3246,7 +3269,7 @@ mod tests {
             &old,
             &[(ba, tv)],
             &[Platform::parse("linux-x64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -3303,7 +3326,7 @@ mod tests {
                 &old,
                 &tools,
                 &platforms,
-                false,
+                Retained::none(),
                 PlatformSelection::Default,
                 2,
                 &[],
@@ -3379,6 +3402,7 @@ mod tests {
             let package = crate::lockfile::CondaPackageInfo {
                 url: url.to_string(),
                 checksum: checksum.map(str::to_string),
+                computed: false,
             };
             lockfile.set_conda_package("linux-x64", key, package);
             lockfile
@@ -3431,41 +3455,29 @@ mod tests {
         assert!(!can_reuse(&info, "20.0.0"));
     }
 
-    /// An entry that is complete but for the login is reused with it left
-    /// out, so `mise lock` does not need the host to keep its checksums.
+    /// An entry that is complete but for the login is resolved again, not
+    /// reused with the login left out: its pins are checked by downloading
+    /// the artifact, which takes the URL and headers a locked install sends,
+    /// and only the backend gives those. The same entry with no login is
+    /// reused with its pins.
     #[test]
-    fn entry_whose_url_holds_a_login_is_reused_without_it() {
-        let info = PlatformInfo {
+    fn entry_whose_url_holds_a_login_is_resolved_again() {
+        let mut info = PlatformInfo {
             url: Some("https://ci:token@mirror.example/v20.0.0/node-linux-x64.tar.gz".into()),
             checksum: Some("sha256:old".into()),
             additional_artifacts: vec![crate::lockfile::ArtifactInfo {
                 checksum: Some("sha256:sig".into()),
-                url: "https://ci@mirror.example/v20.0.0/SHASUMS256.txt.sig".into(),
+                url: "https://mirror.example/v20.0.0/SHASUMS256.txt.sig".into(),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let reused = reusable_without_login(&info, "20.0.0").unwrap();
-        assert_eq!(
-            reused.url.as_deref(),
-            Some("https://mirror.example/v20.0.0/node-linux-x64.tar.gz")
-        );
-        assert_eq!(
-            reused.additional_artifacts[0].url,
-            "https://mirror.example/v20.0.0/SHASUMS256.txt.sig"
-        );
-        assert_eq!(reused.checksum.as_deref(), Some("sha256:old"));
-        assert_eq!(
-            reused.additional_artifacts[0].checksum.as_deref(),
-            Some("sha256:sig")
-        );
-        // The other checks still hold.
-        let mut signed = info.clone();
-        signed.signer = Some("ed25519:key".into());
-        assert!(reusable_without_login(&signed, "20.0.0").is_none());
-        let mut incomplete = info.clone();
-        incomplete.checksum = None;
-        assert!(reusable_without_login(&incomplete, "20.0.0").is_none());
+        assert!(reused_resolution(&info, "20.0.0").is_none());
+        info.url = Some("https://mirror.example/v20.0.0/node-linux-x64.tar.gz".into());
+        assert_eq!(reused_resolution(&info, "20.0.0"), Some(info.clone()));
+        info.additional_artifacts[0].url_api =
+            Some("https://ci@mirror.example/api/SHASUMS256.txt.sig".into());
+        assert!(reused_resolution(&info, "20.0.0").is_none());
     }
 
     #[test]
@@ -3525,8 +3537,12 @@ mod tests {
         }
     }
 
+    /// The strong pins of an entry recorded with a login are copied into the
+    /// entry resolved again, pin for pin, and nothing else is: the provenance
+    /// stays the one resolved, since [`super::write::write_entry`] writes a
+    /// copied pin only once the artifact matches it and the checksum resolved.
     #[test]
-    fn kept_checksums_keep_the_provenance_recorded_with_them() {
+    fn pins_recorded_with_a_login_are_copied_for_the_check_at_write() {
         let entry = |url: &str, checksum: &str, provenance: Option<ProvenanceType>| PlatformInfo {
             url: Some(url.into()),
             checksum: Some(checksum.into()),
@@ -3542,33 +3558,36 @@ mod tests {
         let old_url = "https://ci:token@mirror.example/v20.0.0/node-linux-x64.tar.gz";
         let new_url = "https://mirror.example/v20.0.0/node-linux-x64.tar.gz";
         let fresh = Some(ProvenanceType::GithubAttestations);
-        let recorded = Some(ProvenanceType::Minisign);
-        // (old provenance, newly resolved checksum, provenance the entry keeps)
-        let cases = [
-            // Other bytes: the provenance of the new ones does not cover the kept pin.
-            (None, "sha256:new", None),
-            (recorded.clone(), "sha256:new", recorded.clone()),
-            // Another algorithm does not show the bytes are the same.
-            (None, "blake3:old", None),
-            // The same bytes: the new provenance covers them.
-            (None, "sha256:old", fresh.clone()),
-            (recorded.clone(), "SHA256:OLD", fresh.clone()),
-        ];
-        for (old_provenance, new_checksum, kept) in cases {
-            let old = entry(old_url, "sha256:old", old_provenance.clone());
+        for new_checksum in ["sha256:new", "blake3:old", "sha256:old"] {
+            let old = entry(old_url, "sha256:old", Some(ProvenanceType::Minisign));
             let mut new = entry(new_url, new_checksum, fresh.clone());
             keep_pins_recorded_with_a_login(&old, &mut new);
-            let case = format!("{old_provenance:?} {new_checksum}");
-            assert_eq!(new.checksum.as_deref(), Some("sha256:old"), "{case}");
-            assert_eq!(new.provenance, kept, "{case}");
+            assert_eq!(
+                new.checksum.as_deref(),
+                Some("sha256:old"),
+                "{new_checksum}"
+            );
+            assert_eq!(new.provenance, fresh, "{new_checksum}");
             let artifact = &new.additional_artifacts[0];
             assert_eq!(
                 artifact.checksum.as_deref(),
                 Some("sha256:old-sig"),
-                "{case}"
+                "{new_checksum}"
             );
-            assert_eq!(artifact.provenance, kept, "{case}");
+            assert_eq!(artifact.provenance, fresh, "{new_checksum}");
         }
+        // A checksum with no algorithm is not a pin to keep: the one resolved
+        // is checked and written.
+        let old = entry(old_url, "0123abcd", Some(ProvenanceType::Minisign));
+        let mut new = entry(new_url, "sha256:new", fresh.clone());
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(new.checksum.as_deref(), Some("sha256:new"));
+        assert_eq!(new.provenance, fresh);
+        // An entry recorded without a login keeps what was resolved.
+        let old = entry(new_url, "sha256:old", None);
+        let mut new = entry(new_url, "sha256:new", fresh.clone());
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(new.checksum.as_deref(), Some("sha256:new"));
     }
 
     #[test]
@@ -3884,7 +3903,7 @@ mod tests {
             &old,
             &[tool()],
             &[Platform::parse("linux-x64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Explicit(BTreeSet::new()),
             2,
             &[],
@@ -3912,7 +3931,7 @@ mod tests {
             &previous(),
             &tools,
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Explicit(BTreeSet::new()),
             2,
             &[],
@@ -3966,7 +3985,10 @@ mod tests {
                 &old,
                 std::slice::from_ref(&tool),
                 &linux,
-                retain,
+                Retained {
+                    unselected: retain,
+                    withheld: &BTreeSet::new(),
+                },
                 selection,
                 1,
                 &[],
@@ -3995,13 +4017,29 @@ mod tests {
     async fn fresh_generation_drops_obsolete_tools_but_filter_keeps_them() {
         crate::backend::load_tools().await.unwrap();
         let old = previous();
-        let empty = generate(&old, &[], &[], false, PlatformSelection::Default, 1, &[])
-            .await
-            .unwrap();
+        let empty = generate(
+            &old,
+            &[],
+            &[],
+            Retained::none(),
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(empty.tools.is_empty());
-        let retained = generate(&old, &[], &[], true, PlatformSelection::Default, 1, &[])
-            .await
-            .unwrap();
+        let retained = generate(
+            &old,
+            &[],
+            &[],
+            Retained::unselected(),
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(old.tools, retained.tools);
     }
 
@@ -4036,7 +4074,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            true,
+            Retained::unselected(),
             PlatformSelection::Default,
             2,
             &[],
@@ -4069,81 +4107,6 @@ mod tests {
         };
         preserve_legacy_metadata(&old, &mut changed);
         assert_eq!(changed.provenance_verified, None);
-    }
-
-    #[tokio::test]
-    async fn conda_pins_recorded_with_a_login_are_kept() {
-        use crate::backend::conda::CondaPackageInfo;
-        let package = |url: &str, checksum: &str| CondaPackageInfo {
-            url: url.into(),
-            checksum: Some(checksum.into()),
-        };
-        let url = "https://conda.example/linux-64/zlib-1.3-h0_0.conda";
-        let with_login = "https://ci:token@conda.example/linux-64/zlib-1.3-h0_0.conda";
-        let other = "https://conda.example/linux-64/zlib-1.3-h1_0.conda";
-        // (old, resolved checksum at `new_url`, checksum written)
-        for (old, new_url, written) in [
-            (package(with_login, "sha256:old"), url, "sha256:old"),
-            (package(with_login, "sha256:old"), other, "sha256:new"),
-            // A record with no login is resolved as before.
-            (package(url, "sha256:old"), url, "sha256:new"),
-            (package(url, "md5:old"), url, "sha256:new"),
-        ] {
-            let mut new = package(new_url, "sha256:new");
-            let checked = keep_conda_pin_recorded_with_a_login(&old, &mut new, "zlib")
-                .await
-                .unwrap();
-            assert!(!checked, "{old:?} {new_url}");
-            assert_eq!(new.checksum.as_deref(), Some(written), "{old:?} {new_url}");
-            assert_eq!(new.url, new_url);
-        }
-    }
-
-    /// A conda package pinned by md5 with the channel's login is not pinned by
-    /// md5 again: it is downloaded with the login, checked against the md5, and
-    /// written with its sha256 and the URL without the login.
-    #[tokio::test]
-    async fn conda_md5_pin_recorded_with_a_login_is_replaced_from_the_login_url() {
-        use crate::backend::conda::CondaPackageInfo;
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("GET", "/linux-64/zlib.conda")
-            .match_header("authorization", "Basic Y2k6dG9rZW4=")
-            .with_body("artifact")
-            .create_async()
-            .await;
-        let url = format!("{}/linux-64/zlib.conda", server.url());
-        let old = CondaPackageInfo {
-            url: url.replace("http://", "http://ci:token@"),
-            checksum: Some(format!("md5:{ARTIFACT_MD5}")),
-        };
-        let mut new = CondaPackageInfo {
-            url: url.clone(),
-            checksum: None,
-        };
-        let checked = keep_conda_pin_recorded_with_a_login(&old, &mut new, "zlib")
-            .await
-            .unwrap();
-        assert!(checked, "the archive was checked against the md5 pin");
-        mock.assert_async().await;
-        assert_eq!(new.checksum, Some(format!("sha256:{ARTIFACT_SHA256}")));
-        assert_eq!(new.url, url);
-
-        let mut wrong = CondaPackageInfo {
-            url: url.clone(),
-            checksum: None,
-        };
-        let tampered = CondaPackageInfo {
-            checksum: Some("md5:00000000000000000000000000000000".into()),
-            ..old
-        };
-        let error = keep_conda_pin_recorded_with_a_login(&tampered, &mut wrong, "zlib")
-            .await
-            .unwrap_err();
-        // The error names the package, not the URL, which can carry a token.
-        let message = format!("{error:#}");
-        assert!(message.contains("zlib"), "{message}");
-        assert!(!message.contains("linux-64"), "{message}");
     }
 
     const ARTIFACT_MD5: &str = "8e5b948a454515dbabfc7eb718daa52f";
@@ -4882,6 +4845,38 @@ mod tests {
         preserve_legacy_metadata(&old, &mut new);
         assert_eq!(new.provenance_verified, Some(true));
         assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
+
+        // A release that gives no checksum or provenance: the legacy bits are
+        // dropped when the entry is resolved, and come back, with the
+        // provenance recorded for the pinned bytes, with the pin the write
+        // keeps.
+        let mut old = old;
+        old.provenance = Some(crate::lockfile::ProvenanceType::Cosign);
+        old.additional_artifacts[0].provenance = Some(crate::lockfile::ProvenanceType::Minisign);
+        let mut new = entry("https://mirror.example/v20.0.0/node-linux-x64.tar.gz");
+        new.checksum = None;
+        new.additional_artifacts[0].checksum = None;
+        preserve_legacy_metadata(&old, &mut new);
+        assert_eq!(new.provenance_verified, None);
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(new.checksum.as_deref(), Some("sha256:old"));
+        assert_eq!(new.provenance_verified, Some(true));
+        assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
+        assert_eq!(new.provenance, old.provenance);
+        assert_eq!(
+            new.additional_artifacts[0].provenance,
+            old.additional_artifacts[0].provenance
+        );
+
+        // Provenance the release gives stays.
+        let mut new = entry("https://mirror.example/v20.0.0/node-linux-x64.tar.gz");
+        new.checksum = None;
+        new.provenance = Some(crate::lockfile::ProvenanceType::GithubAttestations);
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(
+            new.provenance,
+            Some(crate::lockfile::ProvenanceType::GithubAttestations)
+        );
     }
 
     #[tokio::test]
@@ -4925,7 +4920,7 @@ mod tests {
             &old,
             &[(ba, tv)],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
