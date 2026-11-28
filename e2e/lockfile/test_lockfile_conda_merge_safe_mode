@@ -4,8 +4,9 @@
 # environment and records each package. In safe mode, a tool from project
 # config sends no netrc login to the channel, neither with the solve nor with
 # the download that checks a pin mise.lock keeps. A dependency the channel
-# gives no checksum for keeps the pin mise.lock has, once its archive matches
-# it; other bytes fail the update and leave mise.lock as it was.
+# gives no checksum for is pinned by the sha256 of its download. A pin
+# mise.lock has for it by another algorithm is checked against the archive:
+# other bytes fail the update and leave mise.lock as it was.
 
 export MISE_LOCKFILE=1
 
@@ -102,19 +103,20 @@ import re
 import sys
 from pathlib import Path
 
-path, sha = Path(sys.argv[1]), sys.argv[2]
+path, checksum = Path(sys.argv[1]), sys.argv[2]
 text = path.read_text()
-pattern = r'(\[conda-packages\.linux-x64\."?pinrecheck-dep-1\.0\.0-0"?\]\nurl = "[^"]*"\n)(checksum = "[^"]*"\n)?'
-text, count = re.subn(pattern, rf'\1checksum = "sha256:{sha}"\n', text)
+# The row is keyed by file name, or by file name and channel.
+pattern = r'(\[conda-packages\.linux-x64\."?pinrecheck-dep-1\.0\.0-0(?:@[0-9a-f]+)?"?\]\nurl = "[^"]*"\n)(checksum = "[^"]*"\n)?'
+text, count = re.subn(pattern, rf'\1checksum = "{checksum}"\n', text)
 assert count == 1, text
 path.write_text(text)
 PY
 }
 
-# A pin other bytes answer to: moving the tool to 1.0.1 records the
-# dependency again, and the update fails rather than keep the pin unchecked
-# or drop it.
-pin_dep 0000000000000000000000000000000000000000000000000000000000000000
+# A pin other bytes answer to, by an algorithm the sha256 mise computes does
+# not replace: moving the tool to 1.0.1 records the dependency again, and the
+# update fails rather than keep the pin unchecked or drop it.
+pin_dep md5:00000000000000000000000000000000
 cp mise.lock mise.lock.bad
 cat <<EOF >mise.toml
 [tools]
@@ -125,8 +127,9 @@ mise cache clear >/dev/null 2>&1
 # The archive was downloaded and its bytes compared with the pin: a failed
 # download gives the same outer error, so the mismatch itself is checked.
 output="$(quiet_assert_fail "MISE_SAFE=1 mise lock --platform linux-x64")"
-assert_contains_text "$output" "conda package pinrecheck-dep-1.0.0-0, which"
-assert_contains_text "$output" "pins by sha256:0000000000000000000000000000000000000000000000000000000000000000, and the artifact a locked install downloads could not be checked against that pin"
+assert_contains_text "$output" "conda package pinrecheck-dep-1.0.0-0"
+assert_contains_text "$output" "mise.lock pins by md5:00000000000000000000000000000000"
+assert_contains_text "$output" ", and the artifact a locked install downloads could not be checked against that pin"
 assert_contains_text "$output" "its archive does not match the checksum mise.lock pinned it by"
 # The archive URL is left out: a channel's token can be part of its path.
 assert_not_contains_text "$output" "pinrecheck-dep-1.0.0-0.tar.bz2"
@@ -134,9 +137,9 @@ assert_succeed "cmp mise.lock mise.lock.bad"
 assert_succeed "grep -rqs 'pinrecheck-dep-1.0.0-0.tar.bz2' logs"
 assert_fail "grep -rqs -- '$basic' logs"
 
-# The right pin is checked against the archive and kept.
+# The right pin is the sha256 mise computes from the archive, and is kept.
 cp mise.lock.orig mise.lock
-pin_dep "$DEP_SHA"
+pin_dep "sha256:$DEP_SHA"
 rm -rf logs
 mise cache clear >/dev/null 2>&1
 assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
