@@ -3230,17 +3230,21 @@ impl Lockfile {
                 .entry(backend.clone())
                 .or_insert_with(|| pin.clone());
         }
-        for (short, entries) in &self.tools {
-            if let Some(previous_entries) = previous.tools_for(short) {
-                record_dropped_package_pins(&mut self.package_pins, previous_entries, entries);
-            }
-        }
+        // By package, not by tool key: a pinned alias can go while an
+        // unpinned alias of the same package stays.
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous.all_entries(), &current);
+    }
+
+    /// Every entry of every tool key.
+    fn all_entries(&self) -> Vec<LockfileTool> {
+        self.tools.values().flatten().cloned().collect()
     }
 
     /// The entries of `backend`'s package under other tool keys, when `key` has
     /// none yet: a new alias of a locked package takes the pin those entries
     /// hold, as a new version under the same key would.
-    fn package_entries_under_other_keys(
+    pub(crate) fn package_entries_under_other_keys(
         &self,
         key: &str,
         backend: Option<&str>,
@@ -3285,9 +3289,12 @@ impl Lockfile {
         keep_backends: &BTreeSet<String>,
     ) {
         let (keep_shorts, keep_backends) = (stored_form(keep_shorts), stored_form(keep_backends));
+        let previous = self.all_entries();
         self.tools.retain(|short, versions| {
             Self::should_keep_tool(short, versions, &keep_shorts, &keep_backends)
         });
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous, &current);
         self.cleanup_unreferenced_conda_packages();
     }
 

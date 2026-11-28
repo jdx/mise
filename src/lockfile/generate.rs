@@ -1243,7 +1243,16 @@ pub async fn generate(
                         && tv.ba().stored_full() == entry.backend.clone().unwrap_or_default()
                 })
                 .find_map(|tv| tv.npm_provenance.clone());
-            let recorded = match previous.tools_for(short) {
+            // A tool key not locked before, such as a new alias of a locked
+            // package, takes the package's entries under its other keys.
+            let elsewhere =
+                previous.package_entries_under_other_keys(short, entry.backend.as_deref());
+            let recorded = match previous
+                .tools_for(short)
+                .map(Vec::as_slice)
+                .filter(|entries| !entries.is_empty())
+                .or(elsewhere.as_deref())
+            {
                 // The repository is a property of the package, so a pin
                 // survives a change of install options or of version:
                 // prefer the entry with the same options, else the

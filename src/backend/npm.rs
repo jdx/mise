@@ -388,7 +388,7 @@ async fn fetch_tarball(url: &str, dest: &Path) -> eyre::Result<String> {
 /// times (the latest version, then whether the installed one is outdated), so
 /// the digest is fetched once per URL per process. An install never uses it: it
 /// downloads again.
-async fn tarball_digest(url: &str) -> eyre::Result<String> {
+async fn tarball_digest(ba: &BackendArg, url: &str) -> eyre::Result<String> {
     // A long-lived process (a watcher, an MCP server) must still see a new push,
     // so an entry lasts as long as a cached version list does.
     static SEEN: LazyLock<Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>> =
@@ -400,6 +400,7 @@ async fn tarball_digest(url: &str) -> eyre::Result<String> {
     {
         return Ok(digest.clone());
     }
+    super::url_logins::ensure_safe_mode_unscoped_fetch(ba, url)?;
     let dir = tempfile::tempdir()?;
     let digest = fetch_tarball(url, &dir.path().join("package.tgz")).await?;
     SEEN.lock()
@@ -1485,7 +1486,7 @@ impl Backend for NPMBackend {
         }
         if is_tarball_spec(&name) {
             // A tarball has no version list; its one version is its content.
-            return Ok(match tarball_digest(&name).await {
+            return Ok(match tarball_digest(self.ba(), &name).await {
                 Ok(version) => vec![VersionInfo {
                     version,
                     ..Default::default()
@@ -1571,7 +1572,7 @@ impl Backend for NPMBackend {
         }
         let name = self.tool_name();
         if is_tarball_spec(&name) {
-            return tarball_digest(&name).await.map(Some);
+            return tarball_digest(self.ba(), &name).await.map(Some);
         }
         git_head(self.ba(), &git_remote(&name)).await.map(Some)
     }
@@ -1583,7 +1584,7 @@ impl Backend for NPMBackend {
     async fn latest_stable_version(&self, config: &Arc<Config>) -> eyre::Result<Option<String>> {
         let name = self.tool_name();
         if is_tarball_spec(&name) {
-            return tarball_digest(&name).await.map(Some);
+            return tarball_digest(self.ba(), &name).await.map(Some);
         }
         if is_git_spec(&name) {
             if !git_tracks_head(&name) {

@@ -75,10 +75,7 @@ pub(crate) fn ensure_safe_mode_git_remote(ba: &BackendArg, remote: &str) -> Resu
     };
     let denied = match mise_util::untrusted_hosts::current_tool_scope() {
         Some(_) => mise_util::untrusted_hosts::netrc_denied(&url),
-        None => {
-            !crate::config::is_safe_mode_global_tool(ba)
-                || crate::config::is_safe_mode_project_tool(ba)
-        }
+        None => !vouched_for_by_global_config(ba),
     };
     if denied {
         Settings::ensure_not_safe(&format!(
@@ -87,6 +84,34 @@ pub(crate) fn ensure_safe_mode_git_remote(ba: &BackendArg, remote: &str) -> Resu
         ))?;
     }
     Ok(())
+}
+
+/// In safe mode, refuses an HTTP fetch of `url` for the tool `ba` outside a
+/// tool scope unless global or system config asked for the tool. Inside a
+/// scope, mise's HTTP client withholds netrc logins from the hosts project
+/// config names; outside one (`mise outdated --inactive`, say) it cannot tell
+/// them apart, so a tool no global config declares must not fetch a URL that
+/// takes the user's logins.
+pub(crate) fn ensure_safe_mode_unscoped_fetch(ba: &BackendArg, url: &str) -> Result<()> {
+    if !Settings::safe_mode()
+        || mise_util::untrusted_hosts::current_tool_scope().is_some()
+        || !url_takes_user_logins(url)
+        || vouched_for_by_global_config(ba)
+    {
+        return Ok(());
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
+    Settings::ensure_not_safe(&format!(
+        "fetching {host}, which global config does not request,"
+    ))
+}
+
+/// Whether global or system config declares `ba` and project config does not.
+fn vouched_for_by_global_config(ba: &BackendArg) -> bool {
+    crate::config::is_safe_mode_global_tool(ba) && !crate::config::is_safe_mode_project_tool(ba)
 }
 
 #[cfg(test)]

@@ -7277,3 +7277,42 @@ fn dropping_a_superseded_pinned_entry_keeps_its_pin() {
         Some("github.com/superseded/pkg")
     );
 }
+
+#[test]
+fn removing_a_pinned_alias_keeps_the_pin_for_an_unpinned_one() {
+    let mut previous = Lockfile::default();
+    previous.tools.insert(
+        "pinned-alias".to_string(),
+        vec![pinned_tool(
+            "2.0.0",
+            "npm:two-aliases",
+            "github.com/two/aliases",
+        )],
+    );
+    previous.tools.insert(
+        "unpinned-alias".to_string(),
+        vec![basic_tool("1.0.0", "npm:two-aliases")],
+    );
+
+    let mut candidate = previous.clone();
+    candidate.tools.remove("pinned-alias");
+    candidate.keep_package_pins_of(&previous);
+    assert_eq!(
+        candidate
+            .package_pin(Some("npm:two-aliases"))
+            .map(|p| p.repository.as_str()),
+        Some("github.com/two/aliases")
+    );
+
+    let mut pruned = previous.clone();
+    pruned.retain_tools_by_short_or_backend(
+        &BTreeSet::from(["unpinned-alias".to_string()]),
+        &BTreeSet::new(),
+    );
+    assert_eq!(
+        pruned
+            .package_pin(Some("npm:two-aliases"))
+            .map(|p| p.repository.as_str()),
+        Some("github.com/two/aliases")
+    );
+}
