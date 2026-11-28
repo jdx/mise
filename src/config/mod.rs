@@ -4092,13 +4092,39 @@ fn global_config_spelling(path: &Path) -> Option<PathBuf> {
 /// `conf.d` that the write would create is compared where the write creates it. A directory that
 /// is itself a dangling link, as a project's `.mise` linked to a global config directory that
 /// does not exist yet, is followed the way the write follows it (see
-/// [`config_file::checked_write_destination`]), which creates the directory the link names.
+/// [`config_file::checked_write_destination`]), which creates the directory the link names. So is
+/// a dangling link further up, as that `.mise` is for a `conf.d` below it.
 fn resolve_for_write(path: &Path) -> Option<PathBuf> {
     if let Ok(real) = path.canonicalize() {
         return Some(real);
     }
     let target = crate::file::atomic_write_target(path).ok()?;
-    Some(file::desymlink_path(target.parent()?).join(target.file_name()?))
+    Some(resolve_missing_dir(target.parent()?).join(target.file_name()?))
+}
+
+/// `dir` resolved through the part of it that exists, and then through each dangling link where
+/// that part ends, so a directory below a link to a directory that does not exist yet is the one
+/// the link names. Link chains are followed as far as the OS follows them.
+fn resolve_missing_dir(dir: &Path) -> PathBuf {
+    let mut resolved = file::desymlink_path(dir);
+    for _ in 0..40 {
+        let Some(link) = resolved
+            .ancestors()
+            .find(|dir| dir.parent().is_some_and(|parent| parent.exists()) && !dir.exists())
+            .filter(|missing| missing.is_symlink())
+        else {
+            break;
+        };
+        let (Ok(target), Some(parent), Ok(rest)) = (
+            std::fs::read_link(link),
+            link.parent(),
+            resolved.strip_prefix(link),
+        ) else {
+            break;
+        };
+        resolved = file::desymlink_path(&parent.join(target).join(rest));
+    }
+    resolved
 }
 
 /// Whether global or system config discovery loads `path` from its config
