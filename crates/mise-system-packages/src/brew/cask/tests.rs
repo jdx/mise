@@ -11781,3 +11781,76 @@ fn parses_tap_cask_installer_object() -> Result<()> {
     );
     Ok(())
 }
+
+/// Extracted entries lose group and other write bits, so a vendor archive
+/// with 777 directories is not installed writable by everyone. Symlinks are
+/// left alone.
+#[cfg(unix)]
+#[test]
+fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("cask-extract");
+    let contents = root.join("WhatsApp.app/Contents");
+    file::create_dir_all(contents.join("MacOS"))?;
+    std::fs::write(contents.join("MacOS/WhatsApp"), "")?;
+    std::fs::write(contents.join("Info.plist"), "")?;
+    std::os::unix::fs::symlink("MacOS/WhatsApp", contents.join("link"))?;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    for dir in [
+        &root,
+        &root.join("WhatsApp.app"),
+        &contents,
+        &contents.join("MacOS"),
+    ] {
+        set(dir, 0o777)?;
+    }
+    set(&contents.join("MacOS/WhatsApp"), 0o777)?;
+    set(&contents.join("Info.plist"), 0o664)?;
+
+    clear_shared_write_bits(&root)?;
+
+    for entry in walkdir::WalkDir::new(&root) {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        assert_eq!(
+            metadata.permissions().mode() & 0o022,
+            0,
+            "{}",
+            entry.path().display()
+        );
+    }
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(path.symlink_metadata()?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&contents)?, 0o755);
+    assert_eq!(mode(&contents.join("MacOS/WhatsApp"))?, 0o755);
+    assert_eq!(mode(&contents.join("Info.plist"))?, 0o644);
+    Ok(())
+}
+
+/// A bundle anyone can write to cannot be read, and the skip reason says so.
+#[cfg(unix)]
+#[test]
+fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let app = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(app.join("Contents"))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o777))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
+    );
+    Ok(())
+}

@@ -186,7 +186,7 @@ fn installed_skip_reason(
         }
     };
     let Ok(live) = read_app_version(&live_path) else {
-        return Ok(Some("skipped: installed app version is unreadable"));
+        return Ok(Some(unreadable_app_version_reason(&live_path)));
     };
     if !app_version_outdated(
         &cask.version,
@@ -218,6 +218,30 @@ fn pkg_app_is_running(pkg_ids: &[String]) -> bool {
 /// blocking the upgrade, and only a comparable, older receipt triggers it.
 /// Placeholder versions such as `0` are neither older nor current, so they are
 /// ignored too.
+/// Why the installed app's version could not be read. mise refuses to read
+/// through a directory anyone can write to, so a bundle installed that way
+/// (by an older mise or another installer) says so and how to fix it.
+fn unreadable_app_version_reason(app: &Path) -> &'static str {
+    let writable_by_others = |path: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.symlink_metadata()
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o002 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    };
+    if writable_by_others(app) || writable_by_others(&app.join("Contents")) {
+        "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
+    } else {
+        "skipped: installed app version is unreadable"
+    }
+}
+
 fn pkg_upgrade_skip_reason(cask_version: &str, versions: &[String]) -> Option<&'static str> {
     let cask_short = cask_version.split(',').next().unwrap_or(cask_version);
     let mut outdated = false;
