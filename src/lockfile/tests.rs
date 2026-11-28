@@ -3155,6 +3155,15 @@ fn locked_backend_inherits_only_an_unambiguous_backend() {
     );
     assert_eq!(locked_backend(&split, Some("2.0.0")), None);
     assert_eq!(locked_backend(&split, None).as_deref(), Some("aqua:jdx/hk"));
+
+    // The memoized form answers every question the same way.
+    let none: [&LockfileTool; 0] = [];
+    for entries in [&one_backend[..], &split[..], &none[..]] {
+        let tool = LockedTool::new(entries);
+        for version in [None, Some("1.57.0"), Some("1.58.1"), Some("2.0.0")] {
+            assert_eq!(tool.backend(version), locked_backend(entries, version));
+        }
+    }
 }
 
 #[test]

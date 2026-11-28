@@ -8048,8 +8048,22 @@ fn usable_lock_entries<'a>(
 /// locked backend only when the tool is locked under one backend, and entries
 /// that already split versions across backends leave the choice to the
 /// registry.
+///
+/// A direct search for a single question; [`LockedTool`] answers the same for
+/// many versions of one tool.
 fn locked_backend(entries: &[&LockfileTool], version: Option<&str>) -> Option<String> {
-    LockedTool::new(entries).backend(version)
+    let Some(version) = version else {
+        return entries.first().and_then(|tool| tool.backend.clone());
+    };
+    if let Some(tool) = entries.iter().find(|tool| tool.version == version) {
+        return tool.backend.clone();
+    }
+    let backend = entries.first()?.backend.clone();
+    entries
+        .iter()
+        .all(|tool| tool.backend == backend)
+        .then_some(backend)
+        .flatten()
 }
 
 fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {
