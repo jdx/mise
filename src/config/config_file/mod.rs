@@ -1912,10 +1912,12 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // a linked `.mise` out of the directories checked; the config mise reads there, here
     // `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are
     // asked and the outermost project wins: a link at the file alone makes that file's own root,
-    // `.mise`, its project, and `.mise` may itself be a link out of the project.
+    // `.mise`, its project, and `.mise` may itself be a link out of the project. A root that is
+    // a link, such as a `sub` holding `sub/mise.toml`, is checked from the project around it.
     let linked_project = [
         config_root::linked_project(path),
         config_root::linked_lockfile_project(&abs),
+        config_root::project_around_linked_root(&abs),
     ]
     .into_iter()
     .flatten()
