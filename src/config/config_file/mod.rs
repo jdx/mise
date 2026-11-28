@@ -1914,7 +1914,7 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     .into_iter()
     .flatten()
     .min_by_key(|project| project.components().count());
-    let dir_leads_out = linked_project.is_some_and(|project| {
+    let dir_leads_out = linked_project.as_ref().is_some_and(|project| {
         let project = project.canonicalize().ok();
         !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
     });
@@ -1985,8 +1985,15 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // Only trust from before the command started covers a link out of the project. Trust the
     // command granted itself, however it was granted, came before anyone looked at where the
     // project's links lead: the prompt names the directory, not the files its links reach.
-    let project = config_trust_root(path);
-    if is_path_trusted(path) && !trusted_by_this_command(&project) {
+    // The trust asked for is the project's the path was checked against: when a link leaves it,
+    // the config's own root is where the link leads, which may be another project the user
+    // trusted, and an untrusted checkout must not write there on that project's trust.
+    let trusted = match &linked_project {
+        Some(project) => is_trusted(project),
+        None => is_path_trusted(path),
+    };
+    let project = linked_project.unwrap_or_else(|| config_trust_root(path));
+    if trusted && !trusted_by_this_command(&project) {
         return Ok(target);
     }
     Err(eyre!(
