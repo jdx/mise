@@ -150,11 +150,12 @@ impl TasksRm {
             // Removing a task needs no trust, so none is asked for or recorded. A paranoid trust
             // record is bound to the file's content, though, so it is renewed for a file that
             // was trusted before the edit, as trust from before the command still.
-            let before = config_file::trusted_before_write(path);
+            let before = config_file::trusted_before_write(path, destination);
             let renew_trust = Settings::get().paranoid.config() && before.trusted();
-            file::write(destination, doc.to_string())?;
+            let written = doc.to_string();
+            file::write(destination, &written)?;
             if renew_trust {
-                config_file::trust_after_write(path, before)?;
+                config_file::trust_after_write(path, before, &written)?;
             }
         }
         Report::new(task, Action::Removed, Kind::Toml, path)
