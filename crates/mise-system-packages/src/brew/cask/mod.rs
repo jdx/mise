@@ -211,13 +211,6 @@ fn pkg_app_is_running(pkg_ids: &[String]) -> bool {
         .any(|app| app_is_running(app))
 }
 
-/// Decides a self-updating pkg cask's upgrade from its installed package
-/// receipt versions. One receipt at or past the cask version means the software
-/// updated itself. A cask can list receipts with unrelated numbering (a shared
-/// licensing helper, say), so incomparable ones are ignored rather than
-/// blocking the upgrade, and only a comparable, older receipt triggers it.
-/// Placeholder versions such as `0` are neither older nor current, so they are
-/// ignored too.
 /// Why the installed app's version could not be read. mise refuses to read
 /// through a directory anyone can write to, so a bundle installed that way
 /// (by an older mise or another installer) says so and how to fix it.
@@ -242,6 +235,13 @@ fn unreadable_app_version_reason(app: &Path) -> &'static str {
     }
 }
 
+/// Decides a self-updating pkg cask's upgrade from its installed package
+/// receipt versions. One receipt at or past the cask version means the software
+/// updated itself. A cask can list receipts with unrelated numbering (a shared
+/// licensing helper, say), so incomparable ones are ignored rather than
+/// blocking the upgrade, and only a comparable, older receipt triggers it.
+/// Placeholder versions such as `0` are neither older nor current, so they are
+/// ignored too.
 fn pkg_upgrade_skip_reason(cask_version: &str, versions: &[String]) -> Option<&'static str> {
     let cask_short = cask_version.split(',').next().unwrap_or(cask_version);
     let mut outdated = false;
