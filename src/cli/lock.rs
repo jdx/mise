@@ -1713,16 +1713,26 @@ impl Lock {
         if !generate || self.bump || format_changed {
             // A package whose pins disagree may have had a request's entry
             // withheld, so it gets a graph only for a request whose entry (same
-            // version, backend and options) is in the lockfile.
+            // version, backend and options) is in the lockfile. The pins are
+            // the package's under every tool key: a new alias of it has no
+            // entries of its own, and its entry was withheld too.
             let aube_tools = graph_tools
                 .iter()
                 .filter(|(ba, tv)| {
-                    let Some(entries) = lockfile.tools_for(&ba.short) else {
-                        return true;
-                    };
-                    if !lockfile::package_pins_disagree(entries) {
+                    let backend_name = ba.stored_full();
+                    let package = lockfile
+                        .tools()
+                        .values()
+                        .flatten()
+                        .filter(|entry| entry.backend.as_deref() == Some(backend_name.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !lockfile::package_pins_disagree(&package) {
                         return true;
                     }
+                    let Some(entries) = lockfile.tools_for(&ba.short) else {
+                        return false;
+                    };
                     let Ok(options) = tv.backend().and_then(|backend| {
                         backend.lockfile_options(
                             &tv.request,
@@ -1731,7 +1741,6 @@ impl Lock {
                     }) else {
                         return true;
                     };
-                    let backend_name = ba.stored_full();
                     entries.iter().any(|entry| {
                         entry.version == tv.version
                             && entry.backend.as_deref().is_none_or(|b| b == backend_name)
