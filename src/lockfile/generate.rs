@@ -877,6 +877,7 @@ pub fn os_excluded_platforms(
                     backend: ba.stored_full(),
                     options,
                     platform: platform.to_key(),
+                    specifier: tv.request.version(),
                 });
             }
         }

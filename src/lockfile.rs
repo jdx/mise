@@ -2463,7 +2463,8 @@ impl Lockfile {
     ///
     /// The platforms in `excluded` were left out on purpose (see
     /// [`ExcludedPlatforms`]), so their records do not come back, and neither does an
-    /// entry that had nothing else.
+    /// entry that had nothing else. An entry still bound to a request the run did not
+    /// make comes back whole: that request may need what the exclusion names.
     pub fn restore_missing_versions(
         &mut self,
         previous: &Lockfile,
@@ -2488,10 +2489,22 @@ impl Lockfile {
                     .map(|specifier| (specifier.clone(), entry.options.clone()))
             })
             .collect();
-        for entry in entries {
-            let excludes = |platform: &str| excluded.excludes(&key, entry, platform);
-            let mut entry = entry.clone();
-            let is_excluded = |platform: &String| excludes(platform);
+        for previous_entry in entries {
+            let mut entry = previous_entry.clone();
+            let was_bound = !entry.specifiers.is_empty();
+            entry
+                .specifiers
+                .retain(|specifier| !rebound.contains(&(specifier.clone(), entry.options.clone())));
+            // A request this run did not make, such as one only a skipped task makes, can share
+            // the entry with a request whose `os` option excludes a platform. Its own selector
+            // may still need that platform, so the exclusion leaves the entry whole. A request
+            // the run made either is bound again or excluded the entry on some platform.
+            let unseen = entry
+                .specifiers
+                .iter()
+                .any(|specifier| !excluded.made(&key, previous_entry, specifier));
+            let is_excluded =
+                |platform: &String| !unseen && excluded.excludes(&key, previous_entry, platform);
             let recorded = entry.platforms.len() + entry.unsupported_platforms.len();
             let platforms = std::mem::take(&mut entry.platforms)
                 .into_iter()
@@ -2504,10 +2517,6 @@ impl Lockfile {
             entry.platforms = platforms;
             entry.unsupported_platforms = unsupported;
             let left_out = recorded != entry.platforms.len() + entry.unsupported_platforms.len();
-            let was_bound = !entry.specifiers.is_empty();
-            entry
-                .specifiers
-                .retain(|specifier| !rebound.contains(&(specifier.clone(), entry.options.clone())));
             let is_present = present.contains(&(entry.version.clone(), entry.options.clone()));
             // Every request this entry was bound to now resolves to another version, so no
             // request needs it. Back with no specifiers it would read as a legacy entry, which
@@ -6193,7 +6202,8 @@ impl UnsupportedPlatforms {
 /// A platform record of one lockfile entry that `mise lock` left out on purpose, because the
 /// `os` option of the request that entry is for excludes it. The entry is the tool's key, its
 /// version, backend and options, so a request for the same version from another backend, or
-/// with other options, is not affected.
+/// with other options, is not affected. `specifier` is the request's version, as the entry
+/// records it among its specifiers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExcludedPlatform {
     pub tool: String,
@@ -6201,6 +6211,7 @@ pub struct ExcludedPlatform {
     pub backend: String,
     pub options: BTreeMap<String, String>,
     pub platform: String,
+    pub specifier: String,
 }
 
 /// The [`ExcludedPlatform`]s of a run. Generation drops their records, so restoring what a
@@ -6213,6 +6224,7 @@ pub struct ExcludedPlatform {
 /// | names a backend | with the same backend and options |
 /// | names no backend (legacy), has options | with the same options |
 /// | legacy, with no options | with no options, unless a task file was skipped |
+/// | bound to a request the run did not make | never |
 ///
 /// A legacy entry with no options may have been written before options were recorded, so its
 /// options say nothing about which request it is for. While a task file is skipped, the
@@ -6247,10 +6259,25 @@ impl ExcludedPlatforms {
         if entry.backend.is_none() && entry.options.is_empty() && self.task_file_skipped {
             return false;
         }
-        self.records.iter().any(|e| {
+        self.records_for(tool, entry)
+            .any(|record| record.platform == platform)
+    }
+
+    /// Whether a request for `specifier` that excludes some platform of `entry`, a previous
+    /// entry of `tool`, was made by this run.
+    fn made(&self, tool: &str, entry: &LockfileTool, specifier: &str) -> bool {
+        self.records_for(tool, entry)
+            .any(|record| record.specifier == specifier)
+    }
+
+    fn records_for<'a>(
+        &'a self,
+        tool: &'a str,
+        entry: &'a LockfileTool,
+    ) -> impl Iterator<Item = &'a ExcludedPlatform> {
+        self.records.iter().filter(move |e| {
             e.tool == tool
                 && e.version == entry.version
-                && e.platform == platform
                 && e.options == entry.options
                 && entry
                     .backend

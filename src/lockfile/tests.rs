@@ -6735,6 +6735,7 @@ fn restoring_matches_an_os_exclusion_only_to_an_entry_it_names_without_doubt() {
                 backend: backend.to_string(),
                 options: options.clone(),
                 platform: "macos-arm64".to_string(),
+                specifier: "1.0.0".to_string(),
             });
         }
         let mut current = Lockfile::default();
@@ -6753,6 +6754,61 @@ fn restoring_matches_an_os_exclusion_only_to_an_entry_it_names_without_doubt() {
             case.restored,
             "{}",
             case.name
+        );
+    }
+}
+
+/// An `os` exclusion is the excluding request's. When a request the run did not see, such as a
+/// skipped task's, shares the entry with it, the entry keeps the excluded platform's download,
+/// which a locked install of that request may need (4728250069).
+#[test]
+fn restoring_keeps_an_excluded_platform_for_a_request_the_run_did_not_bind() {
+    let entry = |specifiers: &[&str], platforms: &[&str]| {
+        let mut entry = basic_tool("1.0.0", "http:widget");
+        entry.specifiers = specifiers.iter().map(|s| s.to_string()).collect();
+        for platform in platforms {
+            entry
+                .platforms
+                .insert(platform.to_string(), PlatformInfo::default());
+        }
+        entry
+    };
+    let mut excluded = ExcludedPlatforms::new();
+    excluded.set_task_file_skipped(true);
+    excluded.insert(ExcludedPlatform {
+        tool: "widget".to_string(),
+        version: "1.0.0".to_string(),
+        backend: "http:widget".to_string(),
+        options: BTreeMap::new(),
+        platform: "macos-arm64".to_string(),
+        specifier: "latest".to_string(),
+    });
+    // (the previous entry's requests, whether macos-arm64 comes back)
+    for (specifiers, restored) in [(&["1", "latest"][..], true), (&["latest"][..], false)] {
+        let mut previous = Lockfile::default();
+        previous.tools.insert(
+            "widget".to_string(),
+            vec![entry(specifiers, &["linux-x64", "macos-arm64"])],
+        );
+        // The run saw only `latest`, whose `os` option excludes macos-arm64, and locked it again.
+        let mut current = Lockfile::default();
+        current.tools.insert(
+            "widget".to_string(),
+            vec![entry(&["latest"], &["linux-x64"])],
+        );
+        current.restore_missing_versions(&previous, "widget", &excluded);
+        let kept = &current.tools["widget"];
+        assert_eq!(kept.len(), 1, "{specifiers:?}");
+        let expected: BTreeSet<String> = specifiers.iter().map(|s| s.to_string()).collect();
+        assert_eq!(kept[0].specifiers, expected, "{specifiers:?}");
+        assert!(
+            kept[0].platforms.contains_key("linux-x64"),
+            "{specifiers:?}"
+        );
+        assert_eq!(
+            kept[0].platforms.contains_key("macos-arm64"),
+            restored,
+            "{specifiers:?}"
         );
     }
 }
