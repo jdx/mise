@@ -946,6 +946,9 @@ pub(crate) fn header_has_decoded_template(body: &str) -> bool {
 pub(crate) struct TaskScript {
     path: PathBuf,
     text: std::io::Result<String>,
+    /// Whether the script was left unread because the run refuses it (see
+    /// [`Task::read_script_for_inspection`]).
+    refused: bool,
 }
 
 impl TaskScript {
@@ -954,7 +957,21 @@ impl TaskScript {
     fn read(path: PathBuf) -> Self {
         let text = crate::file::read_config_to_string(&path)
             .map_err(|err| std::io::Error::other(format!("{err:#}")));
-        Self { path, text }
+        Self {
+            path,
+            text,
+            refused: false,
+        }
+    }
+
+    /// The script at `path`, not read because the run refuses it: it parses as a script with
+    /// no `#USAGE` lines, and nothing it would name is read.
+    fn refused(path: PathBuf) -> Self {
+        Self {
+            path,
+            text: Ok(String::new()),
+            refused: true,
+        }
     }
 }
 
@@ -1574,7 +1591,8 @@ impl Task {
     /// can change between two reads, so the path that is read and the text read from it are
     /// what is checked.
     pub(crate) fn is_trusted_to_read_script(&self, config: &Config, script: &TaskScript) -> bool {
-        self.definition_is_trusted(config)
+        !script.refused
+            && self.definition_is_trusted(config)
             && self.resolved_script_is_trusted(&script.path, script.text.as_deref().ok())
     }
 
@@ -2558,9 +2576,34 @@ impl Task {
         config: &Arc<Config>,
         strict: bool,
     ) -> Result<(usage::Spec, Option<bool>)> {
-        let file = self.file_path(config).await?.map(TaskScript::read);
+        let file = self.read_script_for_inspection(config, strict).await?;
         self.parse_usage_spec_for_display_with_file(config, strict, file)
             .await
+    }
+
+    /// The script [`Self::file_path`] resolves to, read for a command that looks at the task
+    /// without running it: listing, completion, `mise tasks info`, `mise tasks deps` and
+    /// `mise tasks validate`. `None` for a task with no `file`.
+    ///
+    /// A script the run refuses ([`Self::ensure_linked_script_can_run`]) is not read for them
+    /// either. With `strict`, as `mise tasks validate` checks the spec, the refusal is the
+    /// error. Otherwise the task shows no usage spec, as a script with no `#USAGE` lines would.
+    async fn read_script_for_inspection(
+        &self,
+        config: &Arc<Config>,
+        strict: bool,
+    ) -> Result<Option<TaskScript>> {
+        let Some(path) = self.file_path(config).await? else {
+            return Ok(None);
+        };
+        match self.ensure_linked_script_can_run(&path) {
+            Ok(()) => Ok(Some(TaskScript::read(path))),
+            Err(err) if strict => Err(err),
+            Err(err) => {
+                debug!("not reading the script of task {}: {err:#}", self.name);
+                Ok(Some(TaskScript::refused(path)))
+            }
+        }
     }
 
     async fn parse_usage_spec_for_display_with_file(
@@ -4863,7 +4906,7 @@ pub(crate) async fn parse_usage_values_for_inspection(
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {
     // Read once: the text whose trust is checked is the text either parse below reads.
-    let file = task.file_path(config).await?.map(TaskScript::read);
+    let file = task.read_script_for_inspection(config, false).await?;
     let trusted = match &file {
         Some(file) => task.is_trusted_to_read_script(config, file),
         None => task.is_trusted(config).await,

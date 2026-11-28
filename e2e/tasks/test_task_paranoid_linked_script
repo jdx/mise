@@ -91,6 +91,13 @@ assert_not_contains_text "$(press_tab 'mise run link ')" 'from-link'
 assert_fail_contains "mise run indir x 2>&1" "reached through a symlink inside"
 assert_fail_contains "mise run link x 2>&1" "reached through a symlink inside"
 
+# Looking at the task does not read the script either: it shows no spec, and
+# `mise tasks validate` reports the refusal. A script reached without a link shows its spec.
+assert_not_contains "mise tasks info link 2>&1" "<target>"
+assert_not_contains "mise tasks info link --json 2>&1" "target"
+assert_contains "mise tasks info plain 2>&1" "<target>"
+assert_fail_contains "mise tasks validate link 2>&1" "reached through a symlink inside"
+
 # The refusal comes before anything reads the script's spec, which here reads a file.
 assert_fail_contains "mise run include 2>&1" "reached through a symlink inside"
 assert_not_contains "mise run include 2>&1 || true" "invalid usage spec"

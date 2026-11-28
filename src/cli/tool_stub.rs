@@ -31,7 +31,8 @@ impl BinPathCache {
     ///
     /// The stub's mise.lock is hashed too: it can pin the version a stub's request resolves
     /// to, and `mise lock --bump` or `mise generate tool-stub --lock` change that pin without
-    /// touching the stub.
+    /// touching the stub. So are safe mode and the trust of the configs that own that lockfile,
+    /// which decide whether resolution reads its pins at all.
     fn cache_key(stub_path: &Path, content: &[u8]) -> Result<Option<String>> {
         if !Self::is_cacheable(stub_path) {
             return Ok(None);
@@ -50,14 +51,30 @@ impl BinPathCache {
         // file, with the bounded reader, since a lockfile name that is a pipe or a device
         // would never finish reading.
         if settings.lockfile_enabled()
-            && let Some((lockfile, _)) = crate::lockfile::lockfile_path_for_tool_stub(stub_path)
-            && lockfile.is_file()
-            && let Ok(lock) = file::read_config_to_string(&lockfile)
+            && let Some((config_path, monorepo_root)) = crate::lockfile::tool_stub_config(stub_path)
         {
-            hasher.update([0]);
-            hasher.update(lockfile.as_os_str().as_encoded_bytes());
-            hasher.update([0]);
-            hasher.update(lock);
+            let monorepo_root = monorepo_root.as_deref();
+            let (lockfile, _) =
+                crate::lockfile::lockfile_path_for_config(&config_path, monorepo_root);
+            if lockfile.is_file()
+                && let Ok(lock) = file::read_config_to_string(&lockfile)
+            {
+                hasher.update([0]);
+                hasher.update(lockfile.as_os_str().as_encoded_bytes());
+                hasher.update([0]);
+                hasher.update(lock);
+                // Whether resolution may use the pins is part of what they decide: a project
+                // lockfile counts only while the configs that own it are trusted, and not in
+                // safe mode. So `mise untrust` and `MISE_SAFE=1` miss an entry saved while it
+                // counted.
+                hasher.update([0, u8::from(settings.safe)]);
+                for owner in crate::lockfile::tool_stub_lockfile_owners(&config_path, monorepo_root)
+                {
+                    hasher.update([u8::from(crate::config::config_file::is_path_trusted(
+                        &owner,
+                    ))]);
+                }
+            }
         }
         Ok(Some(hex::encode(hasher.finalize())))
     }
