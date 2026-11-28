@@ -306,13 +306,17 @@ fn restore_option_templates(request: &mut ToolRequest, templates: &[ToolOptionTe
 /// hold such a template are dropped.
 ///
 /// A dropped checksum would leave its `url` to download unchecked, so a `url` beside it goes
-/// too, unless another checksum is pinned there: see [`drops_unverified_url`].
+/// too, unless another checksum is pinned there: see [`drops_unverified_url`]. What counts as a
+/// checksum is what the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]): the s3 backend reads no `checksum_url`, so
+/// one left beside its url does not keep the url.
 fn drop_unlent_templates(
     request: &mut ToolRequest,
     templates: &[ToolOptionTemplate],
     explicit: &ToolVersionOptions,
 ) {
     let tool = request.ba().short.clone();
+    let sources = crate::backend::options::checksum_sources(&request.ba().backend_type());
     let options = request.options_mut();
     let mut dropped = vec![];
     let mut unverified = vec![];
@@ -322,13 +326,19 @@ fn drop_unlent_templates(
             .filter_map(|t| t.written.opts.get(k))
             .collect();
         let keep = explicit.opts.contains_key(k)
-            || keep_lent_parts(v, &written, std::slice::from_ref(k), &mut unverified);
+            || keep_lent_parts(
+                v,
+                &written,
+                std::slice::from_ref(k),
+                sources,
+                &mut unverified,
+            );
         if !keep {
             dropped.push(k.clone());
         }
         keep
     });
-    let top_checksum_dropped = drops_unverified_url(&dropped, options.opts.iter());
+    let top_checksum_dropped = drops_unverified_url(&dropped, options.opts.iter(), sources);
     if !explicit.opts.contains_key("url")
         && top_checksum_dropped
         && options.opts.shift_remove("url").is_some()
@@ -338,13 +348,14 @@ fn drop_unlent_templates(
     // A platform with no checksum of its own is checked against the top-level one, as the
     // http backend looks a platform's option up there when the platform does not set it. So a
     // platform that lost its own checksum keeps its url while a top-level one is left.
-    if !crate::backend::http::has_top_level_checksum(options) {
+    if !crate::backend::options::has_top_level_checksum(options, sources) {
         for at in drop_unverified_platform_urls(
             &mut options.opts,
             &explicit.opts,
             &dropped,
             unverified,
             top_checksum_dropped,
+            sources,
         ) {
             warn_unverified_url(&tool, &at);
         }
@@ -361,13 +372,14 @@ fn drop_unlent_templates(
 /// Whether to keep option value `value`, after dropping from it the table entries that hold
 /// template syntax and are not written as they are in one of `written`, the same option's value
 /// in each config that lent its templates. A table none of whose entries is left is dropped.
-/// `at` is the path to `value` in the tool's options. A table that loses its last checksum
-/// this way (see [`drops_unverified_url`]) has its path added to `unverified`, also with no
-/// `url` of its own: a platform's url can be a flat key beside its table.
+/// `at` is the path to `value` in the tool's options. A table that loses its last checksum, one
+/// of `sources`, this way (see [`drops_unverified_url`]) has its path added to `unverified`, also
+/// with no `url` of its own: a platform's url can be a flat key beside its table.
 fn keep_lent_parts(
     value: &mut toml::Value,
     written: &[&toml::Value],
     at: &[String],
+    sources: &[&str],
     unverified: &mut Vec<Vec<String>>,
 ) -> bool {
     if !toml_value_has_template(value) || written.contains(&&*value) {
@@ -384,13 +396,13 @@ fn keep_lent_parts(
             .collect();
         let mut entry_at = at.to_vec();
         entry_at.push(k.to_string());
-        let keep = keep_lent_parts(entry, &written, &entry_at, unverified);
+        let keep = keep_lent_parts(entry, &written, &entry_at, sources, unverified);
         if !keep {
             dropped.push(k.to_string());
         }
         keep
     });
-    if drops_unverified_url(&dropped, table.iter()) {
+    if drops_unverified_url(&dropped, table.iter(), sources) {
         unverified.push(at.to_vec());
     }
     !table.is_empty()
@@ -404,9 +416,10 @@ const PLATFORM_TABLES: [&str; 2] = ["platforms", "platform"];
 /// leaves with no checksum, and returns where each was. A platform is written either as a table
 /// in `platforms` (or `platform`) or as flat keys such as `platforms_linux_x64_url` (see
 /// [`flat_platform_option`]); the http backend reads both. A platform keeps its url while the
-/// backend's own lookup still finds a checksum for it ([`crate::backend::http::download_is_checked`]),
-/// in either spelling and with a value it reads. Otherwise it loses the url when it lost its own
-/// checksum (a flat key in `dropped`, or a table path in `unverified`), or when
+/// backend's own lookup still finds one of `sources` for it
+/// ([`crate::backend::options::download_is_checked`]), in either spelling and with a value it
+/// reads. Otherwise it loses the url when it lost its own checksum (a flat key of `sources` in
+/// `dropped`, or a table path in `unverified`), or when
 /// `top_checksum_dropped`, as the url would have been checked against the top-level one. The
 /// other paths in `unverified` lose their url as they are.
 ///
@@ -421,13 +434,14 @@ fn drop_unverified_platform_urls(
     dropped: &[String],
     unverified: Vec<Vec<String>>,
     top_checksum_dropped: bool,
+    sources: &[&str],
 ) -> Vec<String> {
     use crate::backend::static_helpers::preferred_platform_spelling as spelling;
     let mut removed = vec![];
     let mut lost: Vec<String> = dropped
         .iter()
         .filter_map(|k| flat_platform_option(k))
-        .filter(|(_, field)| *field != "url")
+        .filter(|(_, field)| sources.contains(field))
         .map(|(platform, _)| spelling(&platform))
         .collect();
     for at in unverified {
@@ -452,7 +466,7 @@ fn drop_unverified_platform_urls(
     let checked = |platform: &str| {
         crate::platform::Platform::parse(platform).is_ok_and(|p| {
             let target = crate::backend::platform_target::PlatformTarget::new(p);
-            crate::backend::http::download_is_checked(&left, &target)
+            crate::backend::options::download_is_checked(&left, &target, sources)
         })
     };
     let unchecked: Vec<String> = with_url
@@ -583,26 +597,24 @@ fn remove_url_at(opts: &mut indexmap::IndexMap<String, toml::Value>, at: &[Strin
 }
 
 /// Whether a `url` beside the `dropped` options would be left with no checksum: one of them is
-/// a checksum (`checksum`, `checksum_url`) and none of the options left, `kept`, is. The http
+/// one of `sources`, the options the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]), and none of the options left, `kept`, is.
+/// `checksum_expr` is not one: without a `checksum_url` it has no file to read, and the http
 /// backend only checks a download against its publisher's checksum when `checksum_url` is set.
 fn drops_unverified_url<'a>(
     dropped: &[String],
     mut kept: impl Iterator<Item = (&'a String, &'a toml::Value)>,
+    sources: &[&str],
 ) -> bool {
-    dropped.iter().any(|k| is_checksum_option(k))
+    let is_checksum_option = |k: &String| sources.contains(&k.as_str());
+    dropped.iter().any(is_checksum_option)
         && !kept.any(|(k, v)| is_checksum_option(k) && is_read_as_checksum(v))
 }
 
-/// Whether the http backend reads option value `value` as a checksum: it reads a string (or
-/// another scalar), and passes over an array or a table as if the option were not set.
+/// Whether the backend reads option value `value` as a checksum: it reads a string (or another
+/// scalar), and passes over an array or a table as if the option were not set.
 fn is_read_as_checksum(value: &toml::Value) -> bool {
     crate::toolset::scalar_value_to_string(value).is_some()
-}
-
-/// Whether option `key` is one the http backend checks a download against. `checksum_expr` is
-/// not: without a `checksum_url` it has no file to read.
-fn is_checksum_option(key: &str) -> bool {
-    crate::backend::http::CHECKSUM_SOURCES.contains(&key)
 }
 
 fn warn_unverified_url(tool: &str, at: &str) {
@@ -3564,6 +3576,9 @@ mod schema_conformance;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    /// The options the http backend checks a download against.
+    const HTTP: &[&str] = &crate::backend::http::CHECKSUM_SOURCES;
+
     #[test]
     fn flat_platform_options_are_read_as_the_http_backend_reads_them() {
         use super::flat_platform_option as parse;
@@ -3584,6 +3599,74 @@ mod tests {
     }
 
     #[test]
+    fn an_s3_url_is_not_kept_by_a_checksum_url_its_backend_does_not_read() {
+        // Safe mode drops the templated checksum, and leaves a checksum_url beside the url. The
+        // http backend checks the download against it; the s3 backend reads no checksum_url, so
+        // there it would download the file unchecked, and the url goes.
+        let saved = |backend: &str, options: &str| -> Vec<String> {
+            let opts: IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(options)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let options = ToolVersionOptions {
+                opts: opts.into(),
+                ..Default::default()
+            };
+            let mut request = ToolRequest::new_with_options(
+                Arc::new(backend.into()),
+                "1.0.0",
+                options,
+                crate::toolset::ToolSource::Unknown,
+            )
+            .unwrap();
+            super::drop_unlent_templates(&mut request, &[], &Default::default());
+            let options = request.options();
+            let mut saved: Vec<String> = options.opts.keys().cloned().collect();
+            for table in super::PLATFORM_TABLES {
+                if let Some(platforms) = options.opts.get(table).and_then(|t| t.as_table()) {
+                    for (platform, entry) in platforms {
+                        for key in entry.as_table().into_iter().flat_map(|e| e.keys()) {
+                            saved.push(format!("{table}.{platform}.{key}"));
+                        }
+                    }
+                }
+            }
+            saved
+        };
+        let top = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "{{ vars.sum }}"
+            checksum_url = "https://example.com/SHA256SUMS"
+        "#};
+        assert_eq!(saved("http:tool", top), ["url", "checksum_url"]);
+        assert_eq!(saved("s3:tool", top), ["checksum_url"]);
+
+        let platform = indoc! {r#"
+            platforms = { linux-x64 = { url = "s3://bucket/linux.tar.gz", checksum = "{{ vars.sum }}", checksum_url = "https://example.com/SHA256SUMS" } }
+        "#};
+        assert_eq!(
+            saved("http:tool", platform),
+            [
+                "platforms",
+                "platforms.linux-x64.url",
+                "platforms.linux-x64.checksum_url"
+            ]
+        );
+        assert_eq!(
+            saved("s3:tool", platform),
+            ["platforms", "platforms.linux-x64.checksum_url"]
+        );
+
+        // A pinned checksum is one the s3 backend reads, so it keeps the url.
+        let pinned = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            platforms = { linux-x64 = { checksum = "{{ vars.sum }}" } }
+        "#};
+        assert_eq!(saved("s3:tool", pinned), ["url", "checksum"]);
+    }
+
+    #[test]
     fn a_checksum_expr_is_no_checksum_without_its_checksum_url() {
         let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
         let kept = |keys: &[&str]| -> toml::Table {
@@ -3595,13 +3678,15 @@ mod tests {
         let left = kept(&["url", "checksum_expr"]);
         assert!(super::drops_unverified_url(
             &keys(&["checksum_url"]),
-            left.iter()
+            left.iter(),
+            HTTP
         ));
         // Dropping only the expression leaves the checksum file to check the download against.
         let left = kept(&["url", "checksum_url"]);
         assert!(!super::drops_unverified_url(
             &keys(&["checksum_expr"]),
-            left.iter()
+            left.iter(),
+            HTTP
         ));
 
         // A platform whose only checksum option left is an expression loses its url.
@@ -3611,8 +3696,14 @@ mod tests {
         .unwrap()
         .into_iter()
         .collect();
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], vec![], true);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
         assert_eq!(removed, ["platforms.linux-x64.url"]);
         assert!(o["platforms"]["macos-arm64"].get("url").is_some());
     }
@@ -3634,8 +3725,14 @@ mod tests {
             platforms_macos_arm64_checksum = "sha256:1"
             platforms = { windows-x64 = { url = "w" }, freebsd-x64 = { url = "f", checksum = "sha256:2" } }
         "#});
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], vec![], true);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
         assert_eq!(
             removed,
             [
@@ -3668,6 +3765,7 @@ mod tests {
             &dropped,
             vec![],
             false,
+            HTTP,
         );
         assert_eq!(removed, ["platforms_linux_x64_url"]);
         assert!(o.contains_key("platforms_macos_arm64_url"));
@@ -3688,6 +3786,7 @@ mod tests {
             &[],
             unverified,
             false,
+            HTTP,
         );
         assert_eq!(removed, ["platforms.macos-arm64.url"]);
         assert!(o["platforms"]["linux-x64"].get("url").is_some());
@@ -3715,6 +3814,7 @@ mod tests {
             &dropped,
             unverified,
             false,
+            HTTP,
         );
         assert_eq!(
             removed,
@@ -3730,8 +3830,14 @@ mod tests {
             platforms_macos_x86_64_checksum = "sha256:1"
             platforms = { darwin-x64 = { url = "m" } }
         "#});
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], vec![], true);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
         assert!(removed.is_empty(), "{removed:?}");
         assert!(o["platforms"]["darwin-x64"].get("url").is_some());
     }
@@ -3750,8 +3856,14 @@ mod tests {
             platforms_macos_aarch64_checksum_url = { a = "c" }
             platforms = { darwin-arm64 = { url = "m" }, linux-amd64 = { url = "l" }, linux-x64 = { checksum = ["sha256:1"] } }
         "#});
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], vec![], true);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
         assert_eq!(
             removed,
             ["platforms.darwin-arm64.url", "platforms.linux-amd64.url"]
@@ -3765,7 +3877,8 @@ checksum_url = ["c"]"#,
         .unwrap();
         assert!(super::drops_unverified_url(
             &["checksum".to_string()],
-            left.iter()
+            left.iter(),
+            HTTP
         ));
         let mut o = opts(indoc! {r#"
             platforms = { darwin-arm64 = { url = "m", checksum_url = ["c"] } }
@@ -3777,6 +3890,7 @@ checksum_url = ["c"]"#,
             &[],
             unverified,
             false,
+            HTTP,
         );
         assert_eq!(removed, ["platforms.darwin-arm64.url"]);
     }
@@ -3793,6 +3907,7 @@ checksum_url = ["c"]"#,
             &mut platforms,
             &[],
             &["platforms".to_string()],
+            HTTP,
             &mut unverified,
         );
         assert!(!keep);
@@ -3807,6 +3922,7 @@ checksum_url = ["c"]"#,
             &[],
             unverified,
             false,
+            HTTP,
         );
         assert_eq!(removed, ["platforms_linux_x64_url"]);
     }
@@ -3819,14 +3935,20 @@ checksum_url = ["c"]"#,
         let top: indexmap::IndexMap<String, toml::Value> =
             [("url".to_string(), "u".into())].into_iter().collect();
         let mut o = top.clone();
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], lost(), false);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
         assert_eq!(removed, ["url"]);
         assert!(!o.contains_key("url"));
 
         // A url given on the command line is kept.
         let mut o = top.clone();
-        let removed = super::drop_unverified_platform_urls(&mut o, &top, &[], lost(), false);
+        let removed = super::drop_unverified_platform_urls(&mut o, &top, &[], lost(), false, HTTP);
         assert!(removed.is_empty(), "{removed:?}");
 
         // So is one the platform is still checked against.
@@ -3835,8 +3957,14 @@ checksum_url = ["c"]"#,
             "platforms_linux_x64_checksum".to_string(),
             "sha256:x".into(),
         );
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], lost(), false);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
         assert!(removed.is_empty(), "{removed:?}");
         assert!(o.contains_key("url"));
     }
@@ -3853,7 +3981,7 @@ checksum_url = ["c"]"#,
         let mut o = given.clone();
         o.insert("url".to_string(), "u".into());
         let lost = vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
-        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], lost, false);
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], lost, false, HTTP);
         assert_eq!(removed, ["url"]);
         assert!(!o.contains_key("url"));
     }
@@ -3869,8 +3997,14 @@ checksum_url = ["c"]"#,
         ]
         .into_iter()
         .collect();
-        let removed =
-            super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], lost, false);
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost,
+            false,
+            HTTP,
+        );
         assert!(removed.contains(&"platforms_linux_x64_url".to_string()));
         assert!(removed.contains(&"url".to_string()), "{removed:?}");
         assert!(o.is_empty(), "{o:?}");
@@ -3889,7 +4023,7 @@ checksum_url = ["c"]"#,
         .collect();
         let mut o = given.clone();
         o.insert("platforms_linux_arm64_url".to_string(), "a".into());
-        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], vec![], true);
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], vec![], true, HTTP);
         assert_eq!(removed, ["platforms_linux_arm64_url"]);
         assert!(o.contains_key("platforms_linux_x64_url"));
         assert!(o["platforms"]["macos-arm64"].get("url").is_some());

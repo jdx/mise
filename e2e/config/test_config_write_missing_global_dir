@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A global config directory that is inside a project and does not exist yet is still global
+# config: a project's link into it must not create a file there that mise would then load as
+# global config in every other project.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p proj/conf
+cd proj || exit 1
+export MISE_CONFIG_DIR="$PWD/conf/mise"
+
+echo "=== a directory link to the missing global config directory ==="
+ln -s conf/mise dotmise
+assert_fail_contains "mise set --file dotmise/config.toml DIRLINK=1 2>&1" "Write global config with"
+assert_fail "test -e conf/mise"
+rm dotmise
+
+echo "=== a file link to a global config file in the missing directory ==="
+ln -s conf/mise/config.toml mise.toml
+assert_fail_contains "mise set --file mise.toml FILELINK=1 2>&1" "Write global config with"
+assert_fail "test -e conf/mise"
+rm mise.toml
+
+echo "=== a directory link to the global config directory, for a missing conf.d ==="
+mkdir -p conf/mise
+ln -s conf/mise cm
+assert_fail_contains "mise set --file cm/conf.d/frag.toml FRAGMENT=1 2>&1" "Write global config with"
+assert_fail "test -e conf/mise/conf.d"
+rm cm
+
+echo "=== writing global config by its own name still works ==="
+rm -r conf/mise
+assert "mise set -g GLOBAL=1"
+assert_contains "cat conf/mise/config.toml" 'GLOBAL = "1"'

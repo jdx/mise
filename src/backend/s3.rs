@@ -107,6 +107,11 @@ pub(crate) struct S3Backend {
     client: OnceCell<S3Client>,
 }
 
+/// The options a download is checked against: only a pinned `checksum`, read at the top level and
+/// per platform (`S3Options::checksum`, `S3Options::checksum_for_target`). Unlike the http
+/// backend, this one reads no `checksum_url`. See [`crate::backend::options::checksum_sources`].
+pub(crate) const CHECKSUM_SOURCES: [&str; 1] = ["checksum"];
+
 #[derive(Debug, Clone, Copy)]
 struct S3Options<'a> {
     values: BackendOptions<'a>,
