@@ -543,6 +543,17 @@ impl LockTaskResult {
     fn is_variant(&self, tool: &lockfile::LockfileTool) -> bool {
         is_request_variant(tool, self.backend.as_deref(), Some(&self.options))
     }
+
+    /// Whether `tool` is an old pin this request replaces: its own variant, or an orphan
+    /// no current request's variant matches (its download options changed, or a legacy
+    /// entry recorded none) that this request's backend could have produced.
+    fn replaces(&self, tool: &lockfile::LockfileTool, results: &[LockTaskResult]) -> bool {
+        self.is_variant(tool)
+            || (is_request_variant(tool, self.backend.as_deref(), None)
+                && !results
+                    .iter()
+                    .any(|result| result.short == self.short && result.is_variant(tool)))
+    }
 }
 
 /// The backend a locked install of `ba` requires its entry to have. A request that does
@@ -2664,7 +2675,7 @@ impl Lock {
                     .iter()
                     .filter(|tool| {
                         stale_versions.iter().any(|replaced| replaced.is(tool))
-                            && result.is_variant(tool)
+                            && result.replaces(tool, results)
                             && tool.platforms.contains_key(&result.platform)
                     })
                     .map(|tool| tool.version.as_str())
@@ -2717,6 +2728,9 @@ impl Lock {
             // Each platform's requests whose own entry lacks it, by backend and options.
             type Variant = (Option<String>, Option<BTreeMap<String, String>>);
             let mut missing: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
+            // Every request's variant on any platform: an old pin none of them matches
+            // is an orphan, which any request of its backend could have produced.
+            let mut variants: Vec<Variant> = Vec::new();
             for (ba, tv, variant) in platform_tasks(tools, platforms) {
                 if crate::toolset::install_state::state_short(&ba.short) != short.as_str() {
                     continue;
@@ -2734,18 +2748,28 @@ impl Lock {
                     })
                 });
                 if !locked {
-                    missing.entry(key).or_default().push((backend, options));
+                    missing
+                        .entry(key)
+                        .or_default()
+                        .push((backend.clone(), options.clone()));
                 }
+                variants.push((backend, options));
             }
+            let is_variant = |tool: &lockfile::LockfileTool, (backend, options): &Variant| {
+                is_request_variant(tool, backend.as_deref(), options.as_ref())
+            };
             // A platform is lost only from an old pin of the same request: another
             // request's variant can have a build this one never had.
-            for (key, variants) in missing {
+            for (key, lacking) in missing {
                 let lost_versions = previous_entries
                     .iter()
                     .filter(|tool| {
+                        let orphan = !variants.iter().any(|variant| is_variant(tool, variant));
                         stale.iter().any(|replaced| replaced.is(tool))
-                            && variants.iter().any(|(backend, options)| {
-                                is_request_variant(tool, backend.as_deref(), options.as_ref())
+                            && lacking.iter().any(|variant| {
+                                is_variant(tool, variant)
+                                    || (orphan
+                                        && is_request_variant(tool, variant.0.as_deref(), None))
                             })
                             && tool.platforms.contains_key(&key)
                     })
@@ -5184,6 +5208,123 @@ mod tests {
         entry(&mut merged, "2.0.0", &b_options, &["linux-x64"]);
         let errors = cmd.platform_regression_errors(&merged, &stale_versions, &results);
         assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    /// Bump a request with download options `b-*` from 1.0.0 to 2.0.0 when its old pin
+    /// was recorded with `old_options` (another pattern, or none at all) and had windows,
+    /// and 2.0.0 resolves only linux. Returns the generate- and merge-mode errors.
+    fn orphaned_old_pin_errors(old_options: Option<(&str, &str)>) -> (Vec<String>, Vec<String>) {
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, tv) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "2.0.0",
+            "2.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = tv
+            .backend()
+            .unwrap()
+            .lockfile_options(&tv.request, &windows)
+            .unwrap();
+        let old_options = match old_options {
+            Some(option) => {
+                let (_, old) =
+                    lock_tool_with_options("dummy", backend, "1.0.0", "1.0.0", Some(option));
+                old.backend()
+                    .unwrap()
+                    .lockfile_options(&old.request, &windows)
+                    .unwrap()
+            }
+            None => BTreeMap::new(),
+        };
+        assert_ne!(options, old_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &options, &["linux-x64"]);
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let generate = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &[(ba, tv)],
+            &platforms,
+            &stale_versions,
+        );
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &options, &["linux-x64"]);
+        let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: options.clone(),
+            status: if platform == "linux-x64" {
+                LockTaskStatus::Updated
+            } else {
+                LockTaskStatus::Unresolved
+            },
+        });
+        let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        (generate, merge)
+    }
+
+    #[test]
+    fn test_platform_regression_rejects_a_bump_that_changes_download_options() {
+        for errors in <[_; 2]>::from(orphaned_old_pin_errors(Some(("asset_pattern", "a-*")))) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn test_platform_regression_rejects_a_bump_from_a_legacy_entry_without_options() {
+        for errors in <[_; 2]>::from(orphaned_old_pin_errors(None)) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
     }
 
     #[test]
