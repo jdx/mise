@@ -1429,19 +1429,14 @@ impl Lock {
         let mut resolved = lockfile.clone();
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
         let (results, resolution_errors, update) = self
-            .resolve_into_lockfile(
-                run,
-                &resolvable,
-                target_platforms,
-                &mut resolved,
-                &lockfile,
-                &withheld,
-            )
+            .resolve_into_lockfile(run, &resolvable, target_platforms, &mut resolved, &withheld)
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         if let Some(update) = update {
-            // Check the merge against what the run would write.
+            // Check the merge against what the run would write: the write
+            // path drops stale tools before the merge and stale versions after.
             let mut pruned = resolved.clone();
+            self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
             self.prune_stale_versions(&mut pruned, &resolvable)?;
             update
                 .finish(&pruned)
@@ -1489,8 +1484,7 @@ impl Lock {
     }
 
     /// Resolve `tools` on `target_platforms` into `lockfile`, as this run
-    /// writes them. `previous` is the lockfile as read, which `withheld`
-    /// tools keep their versions from. Returns each platform entry's result,
+    /// writes them. `withheld` tools keep the entries `lockfile` has for them. Returns each platform entry's result,
     /// the errors that fail the run, and, for a merge, the update to finish
     /// ([`lockfile::write::LockfileUpdate::finish`]) once stale versions are
     /// pruned. A generated lockfile is finished here.
@@ -1500,7 +1494,6 @@ impl Lock {
         tools: &[LockTool],
         target_platforms: &[Platform],
         lockfile: &mut Lockfile,
-        previous: &Lockfile,
         withheld: &BTreeSet<String>,
     ) -> Result<(
         Vec<LockTaskResult>,
@@ -1513,19 +1506,20 @@ impl Lock {
                 .await?;
             return Ok((results, errors, Some(update)));
         }
+        let retained = lockfile::generate::Retained {
+            unselected: !self.tool.is_empty() || !run.setup.auto_prune,
+            withheld,
+        };
         *lockfile = lockfile::generate::generate(
             lockfile,
             tools,
             target_platforms,
-            !self.tool.is_empty() || !run.setup.auto_prune,
+            retained,
             self.platform_selection(&run.settings)?,
             crate::jobs::resolve(run.settings.jobs, self.jobs),
             run.setup.installed.unwrap_or_default(),
         )
         .await?;
-        for short in withheld {
-            lockfile.restore_missing_versions(previous, short);
-        }
         Ok((Vec::new(), Vec::new(), None))
     }
 
@@ -1631,14 +1625,7 @@ impl Lock {
         }
 
         let (results, resolution_errors, update) = self
-            .resolve_into_lockfile(
-                run,
-                tools,
-                target_platforms,
-                &mut lockfile,
-                &previous,
-                &withheld,
-            )
+            .resolve_into_lockfile(run, tools, target_platforms, &mut lockfile, &withheld)
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();

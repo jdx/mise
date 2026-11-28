@@ -203,7 +203,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &previous,
                 &[(tv.ba().clone(), tv.clone())],
                 &platforms,
-                true,
+                Retained::unselected(),
                 PlatformSelection::Default,
                 1,
                 &[],
@@ -754,6 +754,46 @@ pub enum PlatformSelection {
     Explicit(BTreeSet<String>),
 }
 
+/// Which entries of the lockfile read that `tools` does not lock go into the
+/// generated one, as they were. They go in before any entry is written, so a
+/// conda package record they name is checked like any other kept entry's.
+pub struct Retained<'a> {
+    /// Every tool `tools` does not select: a run limited to some tools keeps
+    /// the others
+    pub unselected: bool,
+    /// Tools (by short name) an install withholds from the lockfile: their
+    /// entries at versions `tools` does not lock
+    pub withheld: &'a BTreeSet<String>,
+}
+
+static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
+
+impl Retained<'static> {
+    /// Keep every tool `tools` does not select.
+    pub fn unselected() -> Self {
+        Self {
+            unselected: true,
+            withheld: &NONE_WITHHELD,
+        }
+    }
+
+    /// Keep nothing `tools` does not lock.
+    pub fn none() -> Self {
+        Self {
+            unselected: false,
+            withheld: &NONE_WITHHELD,
+        }
+    }
+}
+
+impl Retained<'_> {
+    fn withholds(&self, short: &str) -> bool {
+        self.withheld
+            .iter()
+            .any(|withheld| crate::toolset::install_state::state_short(withheld) == short)
+    }
+}
+
 impl PlatformSelection {
     /// The platforms the user named, if they chose any
     pub fn named(&self) -> Option<BTreeSet<String>> {
@@ -768,7 +808,7 @@ pub async fn generate(
     previous: &Lockfile,
     tools: &[Tool],
     platforms: &[Platform],
-    retain_unselected_tools: bool,
+    retained: Retained<'_>,
     platform_selection: PlatformSelection,
     jobs: usize,
     installed: &[ToolVersion],
@@ -783,6 +823,15 @@ pub async fn generate(
     let selected: BTreeSet<String> = tools
         .iter()
         .map(|(ba, _)| crate::toolset::install_state::state_short(&ba.short).into_owned())
+        .collect();
+    let locked: BTreeSet<(String, String)> = tools
+        .iter()
+        .map(|(ba, tv)| {
+            (
+                crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                tv.version.clone(),
+            )
+        })
         .collect();
     let mut targets = Vec::new();
     let mut keys = BTreeSet::new();
@@ -814,7 +863,11 @@ pub async fn generate(
     for (short, entries) in &previous.tools {
         for entry in entries {
             let mut untouched = entry.clone();
-            if selected.contains(short) {
+            if retained.withholds(short)
+                && !locked.contains(&(short.clone(), entry.version.clone()))
+            {
+                // Kept as recorded: an install does not author this entry.
+            } else if selected.contains(short) {
                 if !matches!(platform_selection, PlatformSelection::Explicit(_)) {
                     continue;
                 }
@@ -829,7 +882,7 @@ pub async fn generate(
                 if untouched.platforms.is_empty() && untouched.unsupported_platforms.is_empty() {
                     continue;
                 }
-            } else if !retain_unselected_tools {
+            } else if !retained.unselected {
                 continue;
             }
             candidate
@@ -1949,7 +2002,7 @@ mod tests {
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -1994,7 +2047,7 @@ mod tests {
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2111,7 +2164,7 @@ mod tests {
             &previous(),
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2131,8 +2184,9 @@ mod tests {
 
     /// An install that needs a conda package another entry already names, from
     /// another channel, fails the update and names both tools, rather than
-    /// pointing the other entry at a package it was not resolved with. With no
-    /// other entry naming it, the record is replaced.
+    /// pointing the other entry at a package it was not resolved with. That
+    /// holds for an entry kept only because an install withholds its tool from
+    /// the lockfile too. With no other entry naming it, the record is replaced.
     #[tokio::test]
     async fn conda_package_another_entry_needs_from_elsewhere_is_not_overwritten() {
         use crate::backend::conda::CondaPackageInfo;
@@ -2182,7 +2236,7 @@ mod tests {
             &previous,
             &[(ba.clone(), actual.clone())],
             std::slice::from_ref(&platform),
-            true,
+            Retained::unselected(),
             PlatformSelection::Default,
             1,
             std::slice::from_ref(&actual),
@@ -2205,12 +2259,34 @@ mod tests {
             assert!(message.contains(&expected), "{message}");
         }
 
+        // `other` withheld by an install keeps its entry, and its record.
+        let error = generate(
+            &previous,
+            &[(ba.clone(), actual.clone())],
+            std::slice::from_ref(&platform),
+            Retained {
+                unselected: false,
+                withheld: &BTreeSet::from(["other".to_string()]),
+            },
+            PlatformSelection::Default,
+            1,
+            std::slice::from_ref(&actual),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(error.is::<CondaPackageConflict>(), "{message}");
+        assert!(
+            message.contains("fixture@1.0 and other@2.0 both need conda package zlib-1.3-h0_0"),
+            "{message}"
+        );
+
         // Without `other`'s entry, nothing else names the record.
         let generated = generate(
             &previous,
             &[(ba, actual.clone())],
             std::slice::from_ref(&platform),
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[actual],
@@ -2289,7 +2365,7 @@ mod tests {
                 &previous,
                 &tools,
                 std::slice::from_ref(&platform),
-                false,
+                Retained::none(),
                 PlatformSelection::Default,
                 1,
                 std::slice::from_ref(&installed.1),
@@ -2362,7 +2438,7 @@ mod tests {
                     &previous,
                     &[(ba, actual.clone())],
                     std::slice::from_ref(&platform),
-                    false,
+                    Retained::none(),
                     PlatformSelection::Default,
                     1,
                     &[actual],
@@ -2471,7 +2547,7 @@ mod tests {
                     &previous,
                     &[(ba, actual.clone())],
                     std::slice::from_ref(&platform),
-                    false,
+                    Retained::none(),
                     PlatformSelection::Default,
                     1,
                     &[actual],
@@ -2514,7 +2590,7 @@ mod tests {
             &Lockfile::default(),
             &[tool()],
             &[Platform::parse("windows-arm64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             1,
             &[],
@@ -2539,7 +2615,7 @@ mod tests {
                 Platform::parse("linux-x64").unwrap(),
                 Platform::parse("windows-arm64").unwrap(),
             ],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -2564,7 +2640,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -2576,7 +2652,7 @@ mod tests {
             &generated,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -2599,7 +2675,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -2640,7 +2716,7 @@ mod tests {
             &old,
             &[(ba, tv)],
             &[Platform::parse("linux-x64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
@@ -2697,7 +2773,7 @@ mod tests {
                 &old,
                 &tools,
                 &platforms,
-                false,
+                Retained::none(),
                 PlatformSelection::Default,
                 2,
                 &[],
@@ -3203,7 +3279,7 @@ mod tests {
             &old,
             &[tool()],
             &[Platform::parse("linux-x64").unwrap()],
-            false,
+            Retained::none(),
             PlatformSelection::Explicit(BTreeSet::new()),
             2,
             &[],
@@ -3231,7 +3307,7 @@ mod tests {
             &previous(),
             &tools,
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Explicit(BTreeSet::new()),
             2,
             &[],
@@ -3285,7 +3361,10 @@ mod tests {
                 &old,
                 std::slice::from_ref(&tool),
                 &linux,
-                retain,
+                Retained {
+                    unselected: retain,
+                    withheld: &BTreeSet::new(),
+                },
                 selection,
                 1,
                 &[],
@@ -3314,13 +3393,29 @@ mod tests {
     async fn fresh_generation_drops_obsolete_tools_but_filter_keeps_them() {
         crate::backend::load_tools().await.unwrap();
         let old = previous();
-        let empty = generate(&old, &[], &[], false, PlatformSelection::Default, 1, &[])
-            .await
-            .unwrap();
+        let empty = generate(
+            &old,
+            &[],
+            &[],
+            Retained::none(),
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(empty.tools.is_empty());
-        let retained = generate(&old, &[], &[], true, PlatformSelection::Default, 1, &[])
-            .await
-            .unwrap();
+        let retained = generate(
+            &old,
+            &[],
+            &[],
+            Retained::unselected(),
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(old.tools, retained.tools);
     }
 
@@ -3355,7 +3450,7 @@ mod tests {
             &old,
             &[tool()],
             &platforms,
-            true,
+            Retained::unselected(),
             PlatformSelection::Default,
             2,
             &[],
@@ -4179,7 +4274,7 @@ mod tests {
             &old,
             &[(ba, tv)],
             &platforms,
-            false,
+            Retained::none(),
             PlatformSelection::Default,
             2,
             &[],
