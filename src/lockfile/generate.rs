@@ -708,6 +708,9 @@ pub(super) fn conda_package_conflict(
     use crate::backend::static_helpers::is_lock_url;
     let existing = lockfile.get_conda_package(platform, basename)?;
     let checksums_differ = match (&existing.checksum, &package.checksum) {
+        // A malformed pin, such as a bare hash, pins nothing: it is what
+        // `mise lock` repairs, also in a record other entries name.
+        (Some(existing), _) if !crate::hash::is_well_formed_checksum(existing) => false,
         (Some(existing), Some(new)) => match (existing.split_once(':'), new.split_once(':')) {
             (Some((a, existing)), Some((b, new))) => a == b && !existing.eq_ignore_ascii_case(new),
             _ => existing != new,
@@ -2881,7 +2884,8 @@ mod tests {
     }
 
     /// A record another entry names conflicts with one of the same algorithm
-    /// only when the digests differ, not when they differ only in hex case.
+    /// only when the digests differ, not when they differ only in hex case. A
+    /// malformed record, such as a bare hash, is repaired, not defended.
     #[test]
     fn conda_package_conflict_ignores_hex_case() {
         let platform = "linux-x64";
@@ -2905,9 +2909,9 @@ mod tests {
             },
         );
         lockfile.set_conda_package(platform, dep, row(sha("A")));
-        let conflict = |checksum: String| {
+        let conflict = |lockfile: &Lockfile, checksum: String| {
             conda_package_conflict(
-                &lockfile,
+                lockfile,
                 platform,
                 dep,
                 &row(checksum),
@@ -2915,8 +2919,12 @@ mod tests {
                 |_, _| true,
             )
         };
-        assert!(conflict(sha("a")).is_none());
-        assert!(conflict(sha("b")).is_some());
+        assert!(conflict(&lockfile, sha("a")).is_none());
+        assert!(conflict(&lockfile, sha("b")).is_some());
+        for malformed in ["a".repeat(64), "sha256:abc".to_string()] {
+            lockfile.set_conda_package(platform, dep, row(malformed));
+            assert!(conflict(&lockfile, sha("b")).is_none());
+        }
     }
 
     #[test]
