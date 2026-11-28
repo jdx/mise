@@ -319,3 +319,18 @@ assert_not_contains "MISE_SAFE=1 mise prune --dry-run 2>&1" "dummy@11.0.0"
 assert_contains "MISE_SAFE=1 mise prune --dry-run 2>&1" "dummy@12.0.0"
 assert_not_contains "mise prune --dry-run 2>&1" "dummy@11.0.0"
 assert_contains "mise prune --dry-run 2>&1" "dummy@12.0.0"
+
+# A glob folder that only passes through an excluded folder, as in `vendor/../allowed`, is not
+# below it: its matches count, in safe mode as without it.
+cd .. || exit 1
+cat >proj7/mise.toml <<'TOML'
+[task_config]
+includes = ["vendor/../allowed/*.toml"]
+excludes = ["vendor"]
+TOML
+assert "mise trust proj7/mise.toml"
+assert "mise ls -C proj7"
+cd other || exit 1
+assert_not_contains "mise prune --dry-run 2>&1" "dummy@11.0.0"
+assert_not_contains "MISE_SAFE=1 mise prune --dry-run 2>&1" "not pruning: safe mode"
+assert_not_contains "MISE_SAFE=1 mise prune --dry-run 2>&1" "dummy@11.0.0"

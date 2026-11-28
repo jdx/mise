@@ -7982,14 +7982,15 @@ pub fn is_task_path_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
 }
 
 /// [`is_task_path_excluded`] by the paths as written, without following links, so that whatever
-/// is below such a path is excluded as well.
+/// is below such a path is excluded as well. A `..` behind the exclude can lead out of it, as in
+/// `vendor/../shared`, and such a path is not below it.
 fn is_task_path_excluded_as_written(path: &Path, excludes: &[PathBuf]) -> bool {
     Settings::get()
         .task
         .disable_paths
         .iter()
         .chain(excludes)
-        .any(|exclude| path.starts_with(exclude))
+        .any(|exclude| file::path_stays_within(path, exclude))
 }
 
 /// Most entries one task directory walk may visit. Links are followed, and links
