@@ -32,3 +32,11 @@ tool_request_limit = 0
 EOF
 assert_contains "mise ls dummy" "1"
 assert_contains "MISE_TOOL_REQUEST_LIMIT=0 mise ls dummy" "1"
+
+# An idiomatic version file is counted before its versions are built, and one
+# over the limit is refused rather than skipped.
+rm .tool-versions mise.toml
+printf '20\n22\n24\n' >.nvmrc
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node
+assert_contains "mise ls node" "20"
+assert_fail "MISE_TOOL_REQUEST_LIMIT=2 mise ls" "requests 3 tool versions, a config file may request 2"

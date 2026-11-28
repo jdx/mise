@@ -71,12 +71,57 @@ pub(crate) struct LockfileDiscovery {
     locked_backends: Mutex<LockedBackends>,
 }
 
-/// Locked backends by tool and requested version, as the lockfiles read at
-/// [`CACHE_GENERATION`] `generation` recorded them.
+/// Locked backends by tool, as the lockfiles read at [`CACHE_GENERATION`]
+/// `generation` recorded them. A tool's entries are scanned once, however
+/// many of its versions are asked about.
 #[derive(Default)]
 struct LockedBackends {
     generation: u64,
-    by_tool: HashMap<(String, Option<String>), Option<String>>,
+    by_tool: HashMap<String, Arc<LockedTool>>,
+}
+
+/// What a tool's lock entries say about its backend, for any requested version;
+/// see [`locked_backend`].
+#[derive(Debug, Default)]
+struct LockedTool {
+    /// The first entry's backend, for a request without a version.
+    first: Option<String>,
+    /// The backend every entry shares, for a version that has no entry.
+    shared: Option<String>,
+    /// The first entry's backend for each locked version.
+    by_version: HashMap<String, Option<String>>,
+}
+
+impl LockedTool {
+    fn new(entries: &[&LockfileTool]) -> Self {
+        let first = entries.first().and_then(|tool| tool.backend.clone());
+        let shared = entries
+            .iter()
+            .all(|tool| tool.backend == first)
+            .then(|| first.clone())
+            .flatten();
+        let mut by_version = HashMap::new();
+        for tool in entries {
+            by_version
+                .entry(tool.version.clone())
+                .or_insert_with(|| tool.backend.clone());
+        }
+        Self {
+            first,
+            shared,
+            by_version,
+        }
+    }
+
+    fn backend(&self, version: Option<&str>) -> Option<String> {
+        let Some(version) = version else {
+            return self.first.clone();
+        };
+        match self.by_version.get(version) {
+            Some(backend) => backend.clone(),
+            None => self.shared.clone(),
+        }
+    }
 }
 
 /// Counts [`invalidate_caches`] calls, so answers derived from cached lockfiles
@@ -7915,48 +7960,42 @@ pub(crate) fn get_locked_backend_for_version(
     // only after it clears the caches, so an answer stored under this
     // generation never comes from caches an invalidation after it dropped.
     let generation = CACHE_GENERATION.load(Ordering::SeqCst);
-    memoized_locked_backend(
-        &discovery.locked_backends,
-        generation,
-        (short.to_string(), version.map(str::to_string)),
-        || find_locked_backend_for_version(config, short, version),
-    )
+    memoized_locked_tool(&discovery.locked_backends, generation, short, || {
+        find_locked_tool(config, short)
+    })
+    .backend(version)
 }
 
-/// The answer `memo` holds for `key` at `generation`, or `find`'s, which is
+/// The answer `memo` holds for `short` at `generation`, or `find`'s, which is
 /// kept unless the memo already moved on to a later generation.
-fn memoized_locked_backend(
+fn memoized_locked_tool(
     memo: &Mutex<LockedBackends>,
     generation: u64,
-    key: (String, Option<String>),
-    find: impl FnOnce() -> Option<String>,
-) -> Option<String> {
+    short: &str,
+    find: impl FnOnce() -> LockedTool,
+) -> Arc<LockedTool> {
     {
         let memo = memo.lock().unwrap_or_else(|e| e.into_inner());
         if memo.generation == generation
-            && let Some(found) = memo.by_tool.get(&key)
+            && let Some(found) = memo.by_tool.get(short)
         {
             return found.clone();
         }
     }
-    let found = find();
+    let found = Arc::new(find());
     let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
     if memo.generation < generation {
         memo.by_tool.clear();
         memo.generation = generation;
     }
     if memo.generation == generation {
-        memo.by_tool.insert(key, found.clone());
+        memo.by_tool.insert(short.to_string(), found.clone());
     }
     found
 }
 
-/// [`get_locked_backend_for_version`] without the memo.
-fn find_locked_backend_for_version(
-    config: &Config,
-    short: &str,
-    version: Option<&str>,
-) -> Option<String> {
+/// The lock entries [`get_locked_backend_for_version`] decides by, without the memo.
+fn find_locked_tool(config: &Config, short: &str) -> LockedTool {
     // Discovery includes parent lockfiles and runs before registry fallback.
     // A recorded backend must not revive a disabled backend for a shorthand,
     // and one mise cannot construct must not hide a usable entry, the same
@@ -7969,8 +8008,9 @@ fn find_locked_backend_for_version(
                 .is_some_and(|backend| !backend::is_disabled_backend_type(&backend.get_type()))
     };
     let lockfiles = read_lockfiles_by_precedence(config);
-    let entries = usable_lock_entries(&lockfiles, short, usable)?;
-    locked_backend(&entries, version)
+    usable_lock_entries(&lockfiles, short, usable)
+        .map(|entries| LockedTool::new(&entries))
+        .unwrap_or_default()
 }
 
 /// The entries of `short` in the lockfile with the highest precedence that
@@ -8009,18 +8049,7 @@ fn usable_lock_entries<'a>(
 /// that already split versions across backends leave the choice to the
 /// registry.
 fn locked_backend(entries: &[&LockfileTool], version: Option<&str>) -> Option<String> {
-    let Some(version) = version else {
-        return entries.first().and_then(|tool| tool.backend.clone());
-    };
-    if let Some(tool) = entries.iter().find(|tool| tool.version == version) {
-        return tool.backend.clone();
-    }
-    let backend = entries.first()?.backend.clone();
-    entries
-        .iter()
-        .all(|tool| tool.backend == backend)
-        .then_some(backend)
-        .flatten()
+    LockedTool::new(entries).backend(version)
 }
 
 fn handle_lockfile_read_error(err: Report, lockfile_path: &Path) -> Lockfile {

@@ -128,16 +128,30 @@ fn max_tool_requests() -> usize {
     }
 }
 
+/// A config file that requests more tool versions than [`max_tool_requests`] allows. It has its
+/// own type so a caller that skips a plugin's parse error still refuses the file.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{path} requests {count} tool versions, a config file may request {limit}; \
+     raise the tool_request_limit setting to allow more"
+)]
+pub(crate) struct TooManyToolRequests {
+    path: String,
+    count: usize,
+    limit: usize,
+}
+
 /// Refuse a config file that requests more than [`max_tool_requests`] tool versions, before any
 /// of the requests is built.
-fn ensure_tool_request_count(path: &Path, count: usize) -> Result<()> {
+pub(crate) fn ensure_tool_request_count(path: &Path, count: usize) -> Result<()> {
     let limit = max_tool_requests();
     if count > limit {
-        return Err(eyre!(
-            "{} requests {count} tool versions, a config file may request {limit}; \
-             raise the tool_request_limit setting to allow more",
-            display_path(path)
-        ));
+        return Err(TooManyToolRequests {
+            path: display_path(path),
+            count,
+            limit,
+        }
+        .into());
     }
     Ok(())
 }

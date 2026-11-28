@@ -1532,55 +1532,72 @@ fn test_locked_backends_are_memoized_per_generation() {
     let finds = AtomicUsize::new(0);
     let find = |backend: &str| {
         finds.fetch_add(1, Ordering::Relaxed);
-        Some(backend.to_string())
+        locked_tool(backend)
     };
-    let key = || ("node".to_string(), Some("22".to_string()));
+    let backend = |tool: Arc<LockedTool>, version| tool.backend(version);
 
     for _ in 0..3 {
-        let found = memoized_locked_backend(&memo, 0, key(), || find("core:node"));
-        assert_eq!(found.as_deref(), Some("core:node"));
+        let found = memoized_locked_tool(&memo, 0, "node", || find("core:node"));
+        assert_eq!(backend(found, Some("22")).as_deref(), Some("core:node"));
     }
     assert_eq!(finds.load(Ordering::Relaxed), 1);
 
-    // Another version is another answer.
-    let other = ("node".to_string(), None);
-    assert_eq!(
-        memoized_locked_backend(&memo, 0, other, || find("aqua:nodejs/node")).as_deref(),
-        Some("aqua:nodejs/node")
-    );
+    // Another version of the tool reuses the same scan of its entries.
+    let found = memoized_locked_tool(&memo, 0, "node", || find("aqua:nodejs/node"));
+    assert_eq!(backend(found, None).as_deref(), Some("core:node"));
+    assert_eq!(finds.load(Ordering::Relaxed), 1);
+
+    // Another tool is another answer.
+    let found = memoized_locked_tool(&memo, 0, "hk", || find("aqua:jdx/hk"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:jdx/hk"));
     assert_eq!(finds.load(Ordering::Relaxed), 2);
 
     // An invalidation drops every answer from before it.
-    let found = memoized_locked_backend(&memo, 1, key(), || find("aqua:nodejs/node"));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let found = memoized_locked_tool(&memo, 1, "node", || find("aqua:nodejs/node"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:nodejs/node"));
     assert_eq!(finds.load(Ordering::Relaxed), 3);
 
     // A caller that started before that invalidation gets its own answer, but
     // does not put it back.
-    let stale = memoized_locked_backend(&memo, 0, key(), || find("core:node"));
-    assert_eq!(stale.as_deref(), Some("core:node"));
-    let found = memoized_locked_backend(&memo, 1, key(), || find("core:node"));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let stale = memoized_locked_tool(&memo, 0, "node", || find("core:node"));
+    assert_eq!(backend(stale, None).as_deref(), Some("core:node"));
+    let found = memoized_locked_tool(&memo, 1, "node", || find("core:node"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:nodejs/node"));
     assert_eq!(finds.load(Ordering::Relaxed), 4);
 }
 
 #[test]
 fn test_lookup_during_an_invalidation_is_not_kept() {
     let memo = Mutex::new(LockedBackends::default());
-    let key = || ("node".to_string(), None);
 
     // A lookup that starts while the caches are being cleared reads the
     // generation then and may read a lockfile from before the clear.
     advance_generation_after(|| {
         let during = CACHE_GENERATION.load(Ordering::SeqCst);
-        let stale = memoized_locked_backend(&memo, during, key(), || Some("core:node".into()));
-        assert_eq!(stale.as_deref(), Some("core:node"));
+        let stale = memoized_locked_tool(&memo, during, "node", || locked_tool("core:node"));
+        assert_eq!(stale.backend(None).as_deref(), Some("core:node"));
     });
 
     // Once the invalidation returns, that answer is gone.
     let after = CACHE_GENERATION.load(Ordering::SeqCst);
-    let found = memoized_locked_backend(&memo, after, key(), || Some("aqua:nodejs/node".into()));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let found = memoized_locked_tool(&memo, after, "node", || locked_tool("aqua:nodejs/node"));
+    assert_eq!(found.backend(None).as_deref(), Some("aqua:nodejs/node"));
+}
+
+/// A tool locked once, at version 1, under `backend`.
+fn locked_tool(backend: &str) -> LockedTool {
+    let entry = LockfileTool {
+        version: "1".to_string(),
+        backend: Some(backend.to_string()),
+        specifiers: BTreeSet::new(),
+        options: BTreeMap::new(),
+        platforms: BTreeMap::new(),
+        aube: None,
+        uv: None,
+        provenance: None,
+        unsupported_platforms: Default::default(),
+    };
+    LockedTool::new(&[&entry])
 }
 
 #[test]

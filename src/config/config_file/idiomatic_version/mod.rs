@@ -114,6 +114,11 @@ impl IdiomaticVersionFile {
                         tools.add_version(tr, &source);
                     }
                 }
+                // A parser counts the versions before it builds them, and a file
+                // over the limit is refused, not skipped for that plugin.
+                Err(e) if e.downcast_ref::<super::TooManyToolRequests>().is_some() => {
+                    return Err(e);
+                }
                 Err(e) => {
                     trace!("skipping {} for {}: {}", path.display(), plugin.id(), e);
                     continue;
