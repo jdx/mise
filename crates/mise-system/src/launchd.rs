@@ -59,20 +59,30 @@ pub struct LaunchdStatus {
 
 impl LaunchdRequest {
     pub(crate) fn from_toml(name: String, config: LaunchdTomlConfig) -> Result<Self> {
+        Self::from_toml_as("agent", name, config)
+    }
+
+    /// Validate and build a job, naming it as a `kind` ("agent" or "daemon") in errors.
+    pub(crate) fn from_toml_as(
+        kind: &str,
+        name: String,
+        config: LaunchdTomlConfig,
+    ) -> Result<Self> {
+        let job = format!("{kind} '{name}'");
         if !valid_name(&name) {
-            bail!("agent name '{name}' must contain only letters, numbers, '.', '_', or '-'");
+            bail!("{kind} name '{name}' must contain only letters, numbers, '.', '_', or '-'");
         }
         let Some(program) = config.program.map(|s| s.trim().to_string()) else {
-            bail!("agent '{name}' must set `program`");
+            bail!("{job} must set `program`");
         };
         if program.is_empty() {
-            bail!("agent '{name}' must set a non-empty `program`");
+            bail!("{job} must set a non-empty `program`");
         }
         if config.keep_alive && config.keep_alive_on_failure {
-            bail!("agent '{name}' cannot set both `keep_alive` and `keep_alive_on_failure`");
+            bail!("{job} cannot set both `keep_alive` and `keep_alive_on_failure`");
         }
         if config.nice.is_some_and(|nice| !(-20..=20).contains(&nice)) {
-            bail!("agent '{name}' `nice` must be between -20 and 20");
+            bail!("{job} `nice` must be between -20 and 20");
         }
         // Validated rather than passed through: launchd silently ignores a
         // `ProcessType` it does not recognize, so a typo would leave the job in
@@ -80,16 +90,16 @@ impl LaunchdRequest {
         let process_type = config
             .process_type
             .as_deref()
-            .map(|value| canonical_process_type(value, &name))
+            .map(|value| canonical_process_type(value, &job))
             .transpose()?;
         if let Some(interval) = &config.start_calendar_interval {
-            interval.validate(&name)?;
+            interval.validate(&job)?;
         }
         if let Some(limits) = &config.soft_resource_limits {
-            limits.validate(&name, "soft_resource_limits")?;
+            limits.validate(&job, "soft_resource_limits")?;
         }
         if let Some(limits) = &config.hard_resource_limits {
-            limits.validate(&name, "hard_resource_limits")?;
+            limits.validate(&job, "hard_resource_limits")?;
         }
         // setrlimit(2) refuses a soft limit above the hard limit, and launchd
         // only logs that refusal, so the job would start with its default
@@ -102,7 +112,7 @@ impl LaunchdRequest {
                     && soft_value > hard_value
                 {
                     bail!(
-                        "agent '{name}' `soft_resource_limits` {key} ({soft_value}) must not exceed \
+                        "{job} `soft_resource_limits` {key} ({soft_value}) must not exceed \
                          `hard_resource_limits` {key} ({hard_value})"
                     );
                 }
@@ -110,7 +120,7 @@ impl LaunchdRequest {
         }
         for dir in &config.queue_directories {
             if dir.trim().is_empty() {
-                bail!("agent '{name}' `queue_directories` must not contain empty entries");
+                bail!("{job} `queue_directories` must not contain empty entries");
             }
             // checked against the raw string rather than `Path::is_absolute` on the
             // expanded value: the plist is consumed by macOS launchd, so POSIX rules
@@ -118,7 +128,7 @@ impl LaunchdRequest {
             // `Path::new("/var/spool").is_absolute()` is false (root, but no prefix)
             if !is_absolute_launchd_path(dir) {
                 bail!(
-                    "agent '{name}' `queue_directories` entry '{dir}' must be an absolute path \
+                    "{job} `queue_directories` entry '{dir}' must be an absolute path \
                      (launchd requires absolute paths; `~` and `~/` are expanded)"
                 );
             }
@@ -127,10 +137,10 @@ impl LaunchdRequest {
         for (stream, events) in config.launch_events {
             let mut event_dict = Dictionary::new();
             for (event, properties) in events {
-                let value = DefaultsValue::from_toml(&toml::Value::Table(properties))
-                    .ok_or_else(|| {
+                let value =
+                    DefaultsValue::from_toml(&toml::Value::Table(properties)).ok_or_else(|| {
                         eyre::eyre!(
-                            "agent '{name}' `launch_events.{stream}.{event}` contains an unsupported \
+                            "{job} `launch_events.{stream}.{event}` contains an unsupported \
                              datetime value; use strings, booleans, numbers, arrays, or tables"
                         )
                     })?;
@@ -356,6 +366,11 @@ pub(crate) fn render_plist(request: &LaunchdRequest) -> Result<Vec<u8>> {
 }
 
 fn plist_value(request: &LaunchdRequest) -> Value {
+    Value::Dictionary(plist_dictionary(request))
+}
+
+/// The plist of a job, as a dictionary a LaunchDaemon adds its keys to.
+pub(crate) fn plist_dictionary(request: &LaunchdRequest) -> Dictionary {
     let mut dict = Dictionary::new();
     dict.insert("Label".into(), Value::String(request.label.clone()));
     let mut program_args = vec![Value::String(expand_path_string(&request.program))];
@@ -444,7 +459,7 @@ fn plist_value(request: &LaunchdRequest) -> Value {
             Value::Dictionary(resource_limits_value(limits)),
         );
     }
-    Value::Dictionary(dict)
+    dict
 }
 
 fn resource_limits_value(limits: &LaunchdResourceLimits) -> Dictionary {
@@ -568,7 +583,7 @@ const PROCESS_TYPES: [&str; 4] = ["Background", "Standard", "Adaptive", "Interac
 /// A value that differs only in case or surrounding space is still a typo worth
 /// naming precisely, so the error suggests the canonical form rather than
 /// silently accepting it.
-fn canonical_process_type(value: &str, name: &str) -> Result<String> {
+fn canonical_process_type(value: &str, job: &str) -> Result<String> {
     if let Some(exact) = PROCESS_TYPES.iter().find(|candidate| **candidate == value) {
         return Ok((*exact).to_string());
     }
@@ -578,7 +593,7 @@ fn canonical_process_type(value: &str, name: &str) -> Result<String> {
         .map(|candidate| format!(" (did you mean '{candidate}'?)"))
         .unwrap_or_default();
     Err(eyre::eyre!(
-        "agent '{name}' `process_type` must be one of {}, got '{value}'{suggestion}",
+        "{job} `process_type` must be one of {}, got '{value}'{suggestion}",
         PROCESS_TYPES.join(", ")
     ))
 }
@@ -593,9 +608,14 @@ fn expand_path_string(path: &str) -> String {
 }
 
 async fn is_loaded(label: &str) -> Result<bool> {
-    let target = format!("{}/{}", launchctl_domain(), label);
+    target_is_loaded(&format!("{}/{}", launchctl_domain(), label)).await
+}
+
+/// Whether launchd knows the service `target`, such as `system/dev.mise.x`.
+/// `launchctl print` needs no privilege for this, even in the system domain.
+pub(crate) async fn target_is_loaded(target: &str) -> Result<bool> {
     let output = tokio::process::Command::new("launchctl")
-        .args(["print", &target])
+        .args(["print", target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -636,7 +656,7 @@ async fn bootout(domain: &str, path: &Path) -> Result<()> {
     }
 }
 
-fn bootout_missing_error(error: &str) -> bool {
+pub(crate) fn bootout_missing_error(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("no such process")
         || error.contains("could not find specified service")
