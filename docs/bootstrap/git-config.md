@@ -13,8 +13,11 @@ value, and writes only the keys that differ. Keys you don't declare are left
 alone, so Git, other tools, and your own edits can keep using the same file.
 
 When both `~/.gitconfig` and the XDG file exist, Git reads both but writes
-`~/.gitconfig`. A key mise writes there is removed from the XDG file, so Git
-sees only your value.
+`~/.gitconfig`. mise reads a key from both files, as Git does. When it writes a
+key to `~/.gitconfig`, it then removes the key from the XDG file, so Git sees
+only your value.
+
+A relative `$GIT_CONFIG_GLOBAL` names a file in the directory you run mise in.
 
 Unlike [bootstrap settings plugins](/bootstrap/settings-plugins.html), this
 section is not experimental.
@@ -69,6 +72,10 @@ A dry run prints each key that would change, with its current value:
 mise would set git: init.defaultBranch (unset) -> "main"
 mise would set git: safe.directory ["/old"] -> ["/srv/app","/srv/web"]
 ```
+
+mise prints `(hidden)` instead of the value of a key that likely holds a
+credential: one whose name contains `extraHeader`, `password`, `token`, or
+`secret`, or ends in `pass`, such as `sendemail.smtpPass`.
 
 `mise bootstrap settings status --missing` exits with status 1 when a key
 differs from the config, for example after someone runs `git config --global`

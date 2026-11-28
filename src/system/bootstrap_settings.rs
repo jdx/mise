@@ -60,9 +60,19 @@ pub fn sections_from_config(config: &Config) -> Result<Vec<SettingsSection>> {
             for (plugin, table) in bootstrap.settings {
                 let plugin = system_plugins::identity(&plugin);
                 if plugin == git_settings::NAME {
+                    // Checked here, before another root's value is compared with it: a date
+                    // would otherwise reach Git as its string, and a float could match an
+                    // integer.
+                    if let Some(key) = find_datetime("", &table) {
+                        bail!(
+                            "[bootstrap.settings.git]: {key} is a date; a Git value is a \
+                             string, a boolean, or an integer (quote it)"
+                        );
+                    }
                     let mut values = IndexMap::new();
                     flatten("", table, &mut values);
                     for (key, value) in values {
+                        git_settings::check(&key, &value)?;
                         git.insert(git_settings::identity(&key), (key, value));
                     }
                 } else {
@@ -125,6 +135,28 @@ fn flatten(prefix: &str, table: toml::Table, out: &mut IndexMap<String, Json>) {
             }
         }
     }
+}
+
+/// The first key in `table` that holds a TOML date, alone or in an array.
+fn find_datetime(prefix: &str, table: &toml::Table) -> Option<String> {
+    fn has_datetime(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Datetime(_) => true,
+            toml::Value::Array(items) => items.iter().any(has_datetime),
+            _ => false,
+        }
+    }
+    table.iter().find_map(|(key, value)| {
+        let key = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            toml::Value::Table(table) => find_datetime(&key, table),
+            value => has_datetime(value).then_some(key),
+        }
+    })
 }
 
 fn toml_to_json(value: toml::Value) -> Json {
@@ -208,6 +240,8 @@ pub struct KeyStatus {
     pub declared: Json,
     /// `None` when the key is unset.
     pub current: Option<Json>,
+    /// The value is likely a credential, so the display methods hide it.
+    pub secret: bool,
 }
 
 impl KeyStatus {
@@ -219,7 +253,18 @@ impl KeyStatus {
     }
 
     pub fn current_display(&self) -> String {
-        display(self.current.as_ref())
+        match &self.current {
+            Some(_) if self.secret => "(hidden)".to_string(),
+            current => display(current.as_ref()),
+        }
+    }
+
+    pub fn declared_display(&self) -> String {
+        if self.secret {
+            "(hidden)".to_string()
+        } else {
+            self.declared.to_string()
+        }
     }
 }
 
@@ -398,6 +443,7 @@ impl BootstrapSettingsPlugin {
                 key: key.clone(),
                 declared: declared.clone(),
                 current: current.get(key).cloned(),
+                secret: matches!(self.backend, Backend::Git(_)) && git_settings::is_secret(key),
             })
             .collect())
     }
@@ -417,7 +463,7 @@ impl BootstrapSettingsPlugin {
                 self.name,
                 status.key,
                 status.current_display(),
-                status.declared
+                status.declared_display()
             );
         }
         if matches!(self.backend, Backend::Plugin { .. })
@@ -461,13 +507,17 @@ impl BootstrapSettingsPlugin {
         for status in &changed {
             let current = after.get(&status.key);
             if !current.is_some_and(|current| same_value(current, &status.declared)) {
+                let after = KeyStatus {
+                    current: current.cloned(),
+                    ..status.clone()
+                };
                 // Some changes show only after a step such as logging out; keep those steps.
                 bail!(
                     "{}: {} is {} after writing {}{follow_up}",
                     self.name,
                     status.key,
-                    display(current),
-                    status.declared
+                    after.current_display(),
+                    status.declared_display()
                 );
             }
         }
@@ -560,6 +610,7 @@ mod tests {
             key: "size".into(),
             declared: json!(4),
             current: Some(json!("4")),
+            secret: false,
         };
         assert!(status.differs());
         let unset = KeyStatus {
@@ -568,10 +619,27 @@ mod tests {
         };
         assert!(unset.differs());
         assert_eq!(unset.current_display(), "(unset)");
+        let secret = KeyStatus {
+            secret: true,
+            ..unset.clone()
+        };
+        assert_eq!(secret.current_display(), "(unset)");
+        assert_eq!(secret.declared_display(), "(hidden)");
         let same = KeyStatus {
             current: Some(json!(4.0)),
             ..status
         };
         assert!(!same.differs());
+    }
+
+    #[test]
+    fn dates_are_found_in_tables_and_arrays() {
+        let table: toml::Table = toml::from_str(
+            "a = 1\n[user]\nname = \"x\"\n[safe]\ndirectory = [\"/a\", 2024-01-01]\n",
+        )
+        .unwrap();
+        assert_eq!(find_datetime("", &table).as_deref(), Some("safe.directory"));
+        let table: toml::Table = toml::from_str("[user]\nname = \"x\"\n").unwrap();
+        assert_eq!(find_datetime("", &table), None);
     }
 }

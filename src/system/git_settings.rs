@@ -38,6 +38,12 @@ pub(crate) fn identity(key: &str) -> String {
 pub(crate) struct GitConfig {
     git: PathBuf,
     path: Option<String>,
+    /// `$GIT_CONFIG_GLOBAL` made absolute: Git runs from the home directory, but the user named
+    /// the file from the directory mise runs in.
+    global: Option<PathBuf>,
+    /// The XDG file, when Git reads it besides the file `--global` names (see
+    /// [`other_global_file`]).
+    shadowed: Option<PathBuf>,
 }
 
 impl GitConfig {
@@ -49,9 +55,25 @@ impl GitConfig {
             .unwrap_or_default();
         let git = mise_util::file::which_spawnable_in("git", &dirs)
             .ok_or_else(|| "git was not found on PATH".to_string())?;
+        // A relative PATH entry finds a relative git, which Git's working directory would change.
+        let cwd = std::env::current_dir().ok();
+        let absolute = |p: PathBuf| match &cwd {
+            Some(cwd) if p.is_relative() => cwd.join(p),
+            _ => p,
+        };
+        let global = std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from);
+        let shadowed = other_global_file(
+            global.is_some(),
+            &git_home(),
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        );
         Ok(Self {
-            git,
+            git: absolute(git),
             path: path.map(str::to_string),
+            global: global
+                .filter(|global| !global.as_os_str().is_empty())
+                .map(absolute),
+            shadowed,
         })
     }
 
@@ -77,21 +99,7 @@ impl GitConfig {
             .into_iter()
             .map(|(key, value)| Ok((key, Declared::new(key, value)?)))
             .collect::<Result<Vec<_>>>()?;
-        let shadowed = other_global_file(
-            std::env::var_os("GIT_CONFIG_GLOBAL").is_some(),
-            &git_home(),
-            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-        );
         for (key, declared) in changes {
-            if let Some(file) = &shadowed {
-                // Git reads this file as well but writes the other one, so a value left here
-                // would still count: remove the key, which the other file now holds alone.
-                self.check(
-                    key,
-                    self.config_file(file).args(["--unset-all", "--", key]),
-                    &[0, 5],
-                )?;
-            }
             if declared.multi {
                 // `--unset-all` exits 5 when the key has no value.
                 self.check(key, self.git().args(["--unset-all", "--", key]), &[0, 5])?;
@@ -106,9 +114,35 @@ impl GitConfig {
                     &[0],
                 )?;
             }
+            if let Some(file) = &self.shadowed {
+                // Git reads this file as well but writes the other one, so a value left here
+                // would still count. Removed only once the other file holds the declared value,
+                // so a failed write never leaves the key with neither.
+                self.check(
+                    key,
+                    self.config_file(file).args(["--unset-all", "--", key]),
+                    &[0, 5],
+                )?;
+            }
         }
         Ok(())
     }
+}
+
+/// Fails for a key or value Git cannot hold, such as a float.
+pub(crate) fn check(key: &str, value: &Json) -> Result<()> {
+    Declared::new(key, value).map(drop)
+}
+
+/// Whether a key's value is likely a credential, such as `http.<url>.extraHeader` with an
+/// `Authorization` header, so mise does not print it.
+pub(crate) fn is_secret(key: &str) -> bool {
+    let name = key.rsplit('.').next().unwrap_or(key).to_ascii_lowercase();
+    // `sendemail.smtpPass` is Git's own name for a password.
+    name.ends_with("pass")
+        || ["extraheader", "password", "passwd", "token", "secret"]
+            .iter()
+            .any(|word| name.contains(word))
 }
 
 /// The home directory Git uses: `$HOME`, as Git reads it.
@@ -214,6 +248,12 @@ impl Declared {
             if item.contains('\0') {
                 bail!("[bootstrap.settings.git]: {key} has a NUL character in {value}");
             }
+            // A Git without the fix for CVE-2025-48384 writes a trailing carriage return
+            // unquoted and drops it when it reads the line back, so the value would never read
+            // as declared.
+            if item.ends_with('\r') {
+                bail!("[bootstrap.settings.git]: {key} ends with a carriage return in {value}");
+            }
             values.push(item);
         }
         Ok(Self {
@@ -255,31 +295,47 @@ enum Got {
 }
 
 impl GitConfig {
+    /// The key's values as Git sees them. When Git reads the XDG file besides the one `--global`
+    /// names, `--global` alone would miss the values there, so both are read, the XDG file first
+    /// as Git reads it.
     fn read_key(&self, key: &str, declared: &Declared) -> Result<Option<Json>> {
-        let values = match self.get_all(key, declared.kind.type_flag())? {
-            Got::Values(values) => values
-                .into_iter()
-                .map(|raw| declared.kind.parse(&raw).unwrap_or(Json::String(raw)))
-                .collect(),
-            Got::Unset => vec![],
-            // Git cannot read a value as the declared type, such as `maybe` for a boolean: show
-            // it as written, which differs from the declared value.
-            Got::Failed(_) if declared.kind != Kind::String => match self.get_all(key, None)? {
-                Got::Values(values) => values.into_iter().map(Json::String).collect(),
-                Got::Unset => vec![],
-                Got::Failed(err) => bail!("git config --global --get-all {key} failed: {err}"),
-            },
-            Got::Failed(err) => bail!("git config --global --get-all {key} failed: {err}"),
-        };
+        let mut values = vec![];
+        if let Some(file) = &self.shadowed {
+            values.extend(self.read_values(key, declared.kind, Some(file))?);
+        }
+        values.extend(self.read_values(key, declared.kind, None)?);
         Ok(match (declared.multi, values.len()) {
             (false, 0) => None,
-            (false, 1) => values.into_iter().next(),
+            (false, 1) => values.pop(),
             _ => Some(Json::Array(values)),
         })
     }
 
-    fn get_all(&self, key: &str, type_flag: Option<&str>) -> Result<Got> {
-        let mut cmd = self.git();
+    /// The key's values in `file`, or in the file `--global` names.
+    fn read_values(&self, key: &str, kind: Kind, file: Option<&Path>) -> Result<Vec<Json>> {
+        let failed = |err: String| eyre!("git config --get-all {key} failed: {err}");
+        Ok(match self.get_all(key, kind.type_flag(), file)? {
+            Got::Values(values) => values
+                .into_iter()
+                .map(|raw| kind.parse(&raw).unwrap_or(Json::String(raw)))
+                .collect(),
+            Got::Unset => vec![],
+            // Git cannot read a value as the declared type, such as `maybe` for a boolean: show
+            // it as written, which differs from the declared value.
+            Got::Failed(_) if kind != Kind::String => match self.get_all(key, None, file)? {
+                Got::Values(values) => values.into_iter().map(Json::String).collect(),
+                Got::Unset => vec![],
+                Got::Failed(err) => return Err(failed(err)),
+            },
+            Got::Failed(err) => return Err(failed(err)),
+        })
+    }
+
+    fn get_all(&self, key: &str, type_flag: Option<&str>, file: Option<&Path>) -> Result<Got> {
+        let mut cmd = match file {
+            Some(file) => self.config_file(file),
+            None => self.git(),
+        };
         cmd.args(["--null", "--get-all"]);
         cmd.args(type_flag);
         cmd.args(["--", key]);
@@ -299,6 +355,9 @@ impl GitConfig {
         crate::git::detach_git_command(&mut cmd);
         if let Some(path) = &self.path {
             cmd.env("PATH", path);
+        }
+        if let Some(global) = &self.global {
+            cmd.env("GIT_CONFIG_GLOBAL", global);
         }
         cmd.arg("config");
         cmd
@@ -399,6 +458,19 @@ mod tests {
         assert!(Declared::new("a.b", &json!([[1]])).is_err());
         assert!(Declared::new("safe.directory", &json!(["/a", "/b\u{0}c"])).is_err());
         assert!(Declared::new("url.a\u{0}b.insteadOf", &json!("x")).is_err());
+        assert!(Declared::new("a.b", &json!("x\r")).is_err());
+        assert!(Declared::new("a.b", &json!("x\r\ny")).is_ok());
+    }
+
+    #[test]
+    fn credentials_are_secret() {
+        assert!(is_secret("http.https://example.com.extraHeader"));
+        assert!(is_secret("sendemail.smtpPass"));
+        assert!(is_secret("sendemail.smtpPassword"));
+        assert!(!is_secret("http.proxyAuthMethod"));
+        assert!(is_secret("github.token"));
+        assert!(!is_secret("user.email"));
+        assert!(!is_secret("url.secret.insteadOf"));
     }
 
     #[test]

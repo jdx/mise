@@ -6202,7 +6202,7 @@ impl BootstrapSettingsStatus {
                         rows.push(vec![
                             section.plugin.clone(),
                             status.key.clone(),
-                            status.declared.to_string(),
+                            status.declared_display(),
                             status.current_display(),
                             state.to_string(),
                         ]);
