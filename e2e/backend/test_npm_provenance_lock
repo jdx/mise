@@ -30,9 +30,11 @@ TOML
   assert_succeed "mise -C $mode lock"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
-  # An old release pinned to another repository is the record of a conflict:
-  # re-locking the requested release, which has a pin of its own, keeps it,
-  # also under an alias config no longer names, but it answers no request.
+  # Old entries that pin the package to other repositories record a conflict.
+  # Re-locking the requested release, which has a pin of its own, replaces
+  # them, also under an alias config no longer names, and keeps the conflict
+  # in a record no request resolves to: a version without an entry is still
+  # refused.
   if [ "$mode" = generate ]; then
     cp "$mode/mise.lock" "$mode/mise.lock.orig"
     cat >>"$mode/mise.lock" <<'TOML'
@@ -49,10 +51,13 @@ backend = "npm:@sigstore/bundle"
 provenance = { repository = "github.com/example/dropped-alias" }
 TOML
     assert_succeed "mise -C $mode lock"
-    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
-    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/dropped-alias"'
+    assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/dropped-alias"'
     assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
-    assert_not_contains "cat $mode/mise.lock" 'specifiers = ["3"]'
+    assert_not_contains "cat $mode/mise.lock" 'version = "3.0.0"'
+    assert_not_contains "cat $mode/mise.lock" 'old-bundle'
+    assert_fail_contains "mise -C $mode install npm:@sigstore/bundle@3.0.0 2>&1" "more than one repository"
     mv "$mode/mise.lock.orig" "$mode/mise.lock"
   fi
 

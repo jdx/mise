@@ -222,7 +222,7 @@ repository the package's locked versions are pinned to, and its new entry keeps
 the pin. A version locked without a pin keeps none. To follow a package that
 moved to another repository, or to move to an unlocked release from before it
 published provenance, first edit or remove the `provenance` line in every entry
-of the package and its `[package-pins]` record: while its entries pin different
+of the package and its `[package-pins]` or `[package-pin-conflicts]` record: while its entries pin different
 repositories, a version with no entry has none to be checked against, so installing it fails. The entry is
 recorded by `mise install`, not by `mise lock`, and only while `npm.provenance`
 or the paranoid `provenance` category is on. A version that is already installed
@@ -249,6 +249,22 @@ backend = "npm:example"
 No request resolves to a `[package-pins]` record; it only covers versions with
 no entry. mise removes it once an entry names a repository again or the
 package has no entries left. To drop the pin, delete the record.
+
+When a package's entries pin it to more than one repository and `mise lock`
+replaces them with a release that has a pin of its own, a version 5 lockfile
+records the conflict apart from the entries:
+
+<!-- schema: skip -->
+
+```toml
+[package-pin-conflicts]
+"npm:example" = ["github.com/example/example", "github.com/other/example"]
+```
+
+While it is recorded, a version with no entry of its own has no repository to
+be checked against, so installing it fails, as it did before the lock. No
+request resolves to the record. To settle the conflict, fix the stale pins and
+delete the record; mise drops it on its own once the package has no entries.
 
 ## Platform keys
 

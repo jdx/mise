@@ -1721,12 +1721,8 @@ impl Lock {
                 .filter(|(ba, tv)| {
                     let backend_name = ba.stored_full();
                     let package = lockfile
-                        .tools()
-                        .values()
-                        .flatten()
-                        .filter(|entry| entry.backend.as_deref() == Some(backend_name.as_str()))
-                        .cloned()
-                        .collect::<Vec<_>>();
+                        .package_entries(Some(backend_name.as_str()))
+                        .unwrap_or_default();
                     if !lockfile::package_pins_disagree(&package) {
                         return true;
                     }

@@ -1147,6 +1147,13 @@ pub struct Lockfile {
     /// request resolves to it. See [`record_dropped_package_pins`].
     #[serde(skip)]
     package_pins: BTreeMap<String, PackageProvenance>,
+    /// The repositories an npm package's entries pinned it to when they
+    /// disagreed and `mise lock` replaced them, by backend. A version with no
+    /// entry of its own has no repository to be checked against while this
+    /// is recorded, so installing it is refused, as the entries refused it.
+    /// No request resolves to it. See [`Lockfile::package_entries`].
+    #[serde(skip)]
+    package_pin_conflicts: BTreeMap<String, BTreeSet<String>>,
     /// Revision of the source lockfile for each entry in a merged lookup.
     #[serde(skip)]
     entry_lockfile_versions: BTreeMap<LockfileEntryKey, u32>,
@@ -1268,6 +1275,7 @@ impl Default for Lockfile {
             tools: BTreeMap::new(),
             conda_packages: BTreeMap::new(),
             package_pins: BTreeMap::new(),
+            package_pin_conflicts: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
         }
@@ -2767,6 +2775,14 @@ impl Lockfile {
             }
             lockfile.package_pins = package_pins.try_into()?;
         }
+        if let Some(conflicts) = table.remove("package-pin-conflicts") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pin conflicts require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pin_conflicts = conflicts.try_into()?;
+        }
 
         if lockfile_version < 2
             && lockfile
@@ -2908,6 +2924,20 @@ impl Lockfile {
         }
 
         let package_pins = self.package_pins_to_write();
+        let package_pin_conflicts = self.package_pin_conflicts_to_write();
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            let message = format!(
+                "recording that an npm package's pins disagree requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
         if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
             let message = format!(
                 "keeping an npm package's pin after its pinned entries are pruned requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
@@ -2962,6 +2992,14 @@ impl Lockfile {
             lockfile.insert(
                 "package-pins".to_string(),
                 toml::Value::try_from(package_pins)?,
+            );
+        }
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            lockfile.insert(
+                "package-pin-conflicts".to_string(),
+                toml::Value::try_from(package_pin_conflicts)?,
             );
         }
 
@@ -3261,7 +3299,11 @@ impl Lockfile {
     /// The entries of `backend`'s package under every tool key. Aliases of one
     /// package share its repository pin, so a new release under any of them
     /// takes the pin the package's entries hold, wherever they are keyed.
-    pub(crate) fn package_entries(&self, backend: Option<&str>) -> Option<Vec<LockfileTool>> {
+    ///
+    /// A recorded conflict (see [`Lockfile::package_pin_conflicts`]) comes
+    /// back as one versionless entry per repository, so the pins disagree for
+    /// every version without an entry of its own, as they did before.
+    pub fn package_entries(&self, backend: Option<&str>) -> Option<Vec<LockfileTool>> {
         let backend = backend?;
         Some(
             self.tools
@@ -3269,8 +3311,63 @@ impl Lockfile {
                 .flatten()
                 .filter(|tool| tool.backend.as_deref() == Some(backend))
                 .cloned()
+                .chain(self.package_pin_conflict_entries(backend))
                 .collect(),
         )
+    }
+
+    /// The versionless entries that stand for `backend`'s recorded conflict.
+    /// They only answer which repositories the package is pinned to; nothing
+    /// writes them or resolves a request to them.
+    pub(crate) fn package_pin_conflict_entries(&self, backend: &str) -> Vec<LockfileTool> {
+        self.package_pin_conflicts
+            .get(backend)
+            .into_iter()
+            .flatten()
+            .map(|repository| LockfileTool {
+                version: String::new(),
+                backend: Some(backend.to_string()),
+                specifiers: BTreeSet::new(),
+                options: BTreeMap::new(),
+                platforms: BTreeMap::new(),
+                aube: None,
+                uv: None,
+                provenance: Some(PackageProvenance {
+                    repository: repository.clone(),
+                }),
+                unsupported_platforms: BTreeSet::new(),
+            })
+            .collect()
+    }
+
+    /// Records that `backend`'s package is pinned to each of `repositories`,
+    /// which disagree, so a version without an entry of its own stays refused
+    /// after `mise lock` replaces the entries that named them.
+    pub(crate) fn record_package_pin_conflict(
+        &mut self,
+        backend: &str,
+        repositories: BTreeSet<String>,
+    ) {
+        self.package_pin_conflicts
+            .entry(backend.to_string())
+            .or_default()
+            .extend(repositories);
+    }
+
+    /// The recorded conflicts of packages the lockfile still locks.
+    fn package_pin_conflicts_to_write(&self) -> BTreeMap<&str, &BTreeSet<String>> {
+        self.package_pin_conflicts
+            .iter()
+            .filter(|(backend, repositories)| {
+                repositories.len() > 1
+                    && self
+                        .tools
+                        .values()
+                        .flatten()
+                        .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            })
+            .map(|(backend, repositories)| (backend.as_str(), repositories))
+            .collect()
     }
 
     /// The kept pins still needed: those of a package that the lockfile locks
@@ -4678,6 +4775,9 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
     for (backend, pin) in other.package_pins {
         root.package_pins.entry(backend).or_insert(pin);
     }
+    for (backend, repositories) in other.package_pin_conflicts {
+        root.record_package_pin_conflict(&backend, repositories);
+    }
 }
 
 /// Groups the resolved toolset plus this session's newly installed versions by
@@ -5150,6 +5250,14 @@ pub(crate) async fn update_lockfiles(
                         .as_deref()
                         .is_some_and(|backend| backends.contains(backend))
                 })
+                .collect_vec();
+            let conflict_entries = backends
+                .iter()
+                .flat_map(|backend| existing_lockfile.package_pin_conflict_entries(backend))
+                .collect_vec();
+            let other_aliases = other_aliases
+                .into_iter()
+                .chain(&conflict_entries)
                 .collect_vec();
             let merged = merge_tool_entries(
                 entries,
@@ -8410,7 +8518,7 @@ pub(crate) fn pinned_package_provenance<'a>(
         })),
         repositories => bail!(
             "mise.lock pins {} to more than one repository ({}), so {version} has no repository to verify its provenance against; \
-             remove the lock entries whose pin is stale, then try again",
+             remove the lock entries whose pin is stale, and the package's `[package-pin-conflicts]` record if it has one, then try again",
             backend.unwrap_or("the package"),
             repositories.join(", ")
         ),

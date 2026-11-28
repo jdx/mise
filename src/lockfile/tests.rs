@@ -254,6 +254,7 @@ const EVERY_ENTRY_FIELD: &str = r#"
 lockfile_version = 5
 tool-stubs = ["bin/stub"]
 package-pins = { "npm:pinned" = { repository = "github.com/pinned/pkg" } }
+package-pin-conflicts = { "npm:prettier" = ["github.com/a/prettier", "github.com/b/prettier"] }
 negative = -7
 big = 9007199254740993
 float = 1.5
@@ -7260,6 +7261,50 @@ fn a_kept_package_pin_round_trips_from_revision_5_only() {
         err.to_string().contains("require lockfile revision 5"),
         "{err}"
     );
+}
+
+#[test]
+fn a_recorded_pin_conflict_refuses_versions_without_an_entry_and_round_trips() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mise.lock");
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "npm:split".to_string(),
+        vec![pinned_tool("2.0.0", "npm:split", "github.com/split/new")],
+    );
+    lockfile.record_package_pin_conflict(
+        "npm:split",
+        BTreeSet::from([
+            "github.com/split/new".to_string(),
+            "github.com/split/old".to_string(),
+        ]),
+    );
+    lockfile.save(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("[package-pin-conflicts]\n\"npm:split\" = [")
+            && content.contains("\"github.com/split/old\""),
+        "{content}"
+    );
+    let reread = Lockfile::read(&path).unwrap();
+    let package = reread.package_entries(Some("npm:split")).unwrap();
+    // The locked version keeps its own pin; any other has none to verify against.
+    assert_eq!(
+        pinned_package_provenance(&package, None, "2.0.0", Some("npm:split"))
+            .unwrap()
+            .map(|pin| pin.repository),
+        Some("github.com/split/new".to_string())
+    );
+    assert!(pinned_package_provenance(&package, None, "3.0.0", Some("npm:split")).is_err());
+    // No request resolves to the record: only the locked entry is a tool entry.
+    assert_eq!(reread.tools_for("npm:split").unwrap().len(), 1);
+
+    // Once the package has no entries, the record goes.
+    let mut dropped = reread.clone();
+    dropped.tools.clear();
+    dropped.save(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(!content.contains("package-pin-conflicts"), "{content}");
 }
 
 #[test]
