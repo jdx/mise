@@ -114,8 +114,15 @@ pub(crate) fn ensure_safe_mode_tool_url_fetch(
 fn vouched_for_by_global_config(ba: &BackendArg) -> bool {
     crate::config::is_safe_mode_global_tool(ba)
         && !crate::config::is_safe_mode_project_tool(ba)
-        && tool_key_login_url_without_credentials(&ba.full_without_opts())
-            .is_none_or(|url| crate::config::is_safe_mode_global_tool_url(&url))
+        && global_config_names_tool_url(ba)
+}
+
+/// Whether the URL `ba`'s key names, if it names one, is one global or system
+/// config asks for. A request made by global config can still resolve to a
+/// backend that install state or a lockfile saved for its name.
+pub(crate) fn global_config_names_tool_url(ba: &BackendArg) -> bool {
+    tool_key_login_url_without_credentials(&ba.full_without_opts())
+        .is_none_or(|url| crate::config::is_safe_mode_global_tool_url(&url))
 }
 
 #[cfg(test)]

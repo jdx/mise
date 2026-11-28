@@ -1514,6 +1514,10 @@ impl Lock {
         let retained = lockfile::generate::Retained {
             unselected: !self.tool.is_empty() || !run.setup.auto_prune,
             withheld,
+            // Generate mode reports no resolution errors, so `--upgrade`
+            // raises the revision of what this writes.
+            lockfile_version: (self.upgrade && lockfile.needs_upgrade())
+                .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -2388,20 +2392,22 @@ impl Lock {
         // Entries that pin a package to more than one repository are what refuses
         // an install of a version they do not cover, so no cleanup below drops
         // them until the user reconciles them. The pins are the package's, so
-        // they are compared across every alias of it, and every alias of a
-        // package whose pins disagree is kept.
-        let disagreeing_packages = itertools::Itertools::into_group_map(
-            lockfile.tools().values().flatten().filter_map(|tool| {
-                Some((
-                    tool.backend.as_deref()?,
-                    &tool.provenance.as_ref()?.repository,
-                ))
-            }),
-        )
-        .into_iter()
-        .filter(|(_, repositories)| repositories.iter().collect::<BTreeSet<_>>().len() > 1)
-        .map(|(backend, _)| backend.to_string())
-        .collect::<BTreeSet<_>>();
+        // they are compared across every alias of it, together with any
+        // conflict the lockfile records apart from its entries, and every
+        // alias of a package whose pins disagree is kept.
+        let disagreeing_packages = lockfile
+            .tools()
+            .values()
+            .flatten()
+            .filter_map(|tool| tool.backend.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|backend| {
+                lockfile
+                    .package_entries(Some(backend))
+                    .is_some_and(|entries| lockfile::package_pins_disagree(&entries))
+            })
+            .collect::<BTreeSet<_>>();
         let disagreeing = lockfile
             .tools()
             .iter()

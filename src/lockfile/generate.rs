@@ -809,6 +809,11 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
+    /// The revision the generated lockfile is written at, when it is not the
+    /// one read (`mise lock --upgrade` raises it after generating). Below
+    /// revision 5 a package whose pins disagree keeps its old entries, since
+    /// the conflict cannot be recorded apart from them.
+    pub lockfile_version: Option<u32>,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -819,6 +824,7 @@ impl Retained<'static> {
         Self {
             unselected: true,
             withheld: &NONE_WITHHELD,
+            lockfile_version: None,
         }
     }
 
@@ -827,6 +833,7 @@ impl Retained<'static> {
         Self {
             unselected: false,
             withheld: &NONE_WITHHELD,
+            lockfile_version: None,
         }
     }
 }
@@ -858,6 +865,9 @@ pub async fn generate(
     jobs: usize,
     installed: &[ToolVersion],
 ) -> Result<Lockfile> {
+    let output_version = retained
+        .lockfile_version
+        .unwrap_or(previous.lockfile_version);
     let mut candidate = Lockfile {
         lockfile_version: previous.lockfile_version,
         generated_header_url: previous.generated_header_url.clone(),
@@ -1324,7 +1334,8 @@ pub async fn generate(
     // request can select an old release. A package whose entries all stay, as
     // in a lock filtered to other tools, gets no new record. A lockfile below
     // revision 5 cannot hold the record, so there the package keeps its old
-    // entries instead.
+    // entries instead. The revision is the one the lockfile is written at:
+    // `mise lock --upgrade` raises it only after this.
     let still_locked = candidate
         .tools
         .values()
@@ -1345,7 +1356,7 @@ pub async fn generate(
         if repositories.is_subset(&kept) {
             continue;
         }
-        if candidate.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION {
+        if output_version >= PACKAGE_PINS_LOCKFILE_VERSION {
             candidate.record_package_pin_conflict(&backend, repositories);
             continue;
         }
@@ -1362,7 +1373,7 @@ pub async fn generate(
         for (short, entries) in aliases {
             warn!(
                 "not updating {short} in mise.lock: its entries pin {backend} to more than one repository, and lockfile revision {} cannot record that once they are replaced. Remove the stale pins, or run `mise lock --upgrade`",
-                candidate.lockfile_version
+                output_version
             );
             candidate.tools.insert(short.clone(), entries);
             if !unpinnable.contains(&short) {
@@ -2657,6 +2668,7 @@ mod tests {
             Retained {
                 unselected: false,
                 withheld: &BTreeSet::from(["other".to_string()]),
+                lockfile_version: None,
             },
             PlatformSelection::Default,
             1,
@@ -3988,6 +4000,7 @@ mod tests {
                 Retained {
                     unselected: retain,
                     withheld: &BTreeSet::new(),
+                    lockfile_version: None,
                 },
                 selection,
                 1,

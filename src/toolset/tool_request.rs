@@ -580,10 +580,14 @@ impl ToolRequest {
     /// In safe mode, rejects a tool key that is a URL fetching which sends the user's
     /// netrc or git credential-helper logins to a host the key chooses (see
     /// [`crate::backend::url_logins::tool_key_login_url`]), unless global or system config
-    /// makes the request for a tool that no project config declares. git takes those logins
-    /// from the user's own setup, so mise cannot withhold them as it does for its HTTP client.
+    /// makes the request for a tool that no project config declares, and the URL is one that
+    /// config names. git takes those logins from the user's own setup, so mise cannot withhold
+    /// them as it does for its HTTP client.
     pub fn ensure_safe_url_tool_key(&self) -> Result<()> {
-        if !Settings::safe_mode() || self.is_global_config_tool() {
+        if !Settings::safe_mode()
+            || (self.is_global_config_tool()
+                && crate::backend::url_logins::global_config_names_tool_url(self.ba()))
+        {
             return Ok(());
         }
         crate::backend::url_logins::ensure_safe_url_tool_key(self.ba())

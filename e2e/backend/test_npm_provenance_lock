@@ -66,6 +66,14 @@ TOML
     assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
     assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/dropped-alias"'
 
+    # Upgrading the format writes revision 5, which records the conflict.
+    sed 's/^lockfile_version = 5$/lockfile_version = 4/' "$mode/mise.lock.conflict" >"$mode/mise.lock"
+    assert_succeed "mise -C $mode lock --upgrade"
+    assert_contains "cat $mode/mise.lock" "lockfile_version = 5"
+    assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/conflict"'
+    assert_not_contains "cat $mode/mise.lock" 'old-bundle'
+
     cp "$mode/mise.lock.conflict" "$mode/mise.lock"
     assert_succeed "mise -C $mode lock"
     assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
