@@ -138,21 +138,13 @@ impl<'a> LockfileUpdate<'a> {
         ))
     }
 
-    /// Whether the completed update keeps `entry` as the lockfile read has it
-    /// on `platform`: it was not written, and is not another version of a tool
-    /// written there (an older version is pruned once the update is done).
-    fn keeps(&self, short: &str, entry: &LockfileTool, platform: &str) -> bool {
-        !self
-            .written
-            .iter()
-            .any(|(s, _, options, p)| s == short && *options == entry.options && p == platform)
-    }
-
-    /// Check the update, once every entry is written into `lockfile`: a
-    /// conda package record it replaced must not be one an entry it keeps
-    /// names (see [`Self::keeps`]), unless that entry can use the new record
-    /// too. Entries it wrote were checked against each other as they were
-    /// written.
+    /// Check the update, once every entry is written into `lockfile` and
+    /// `lockfile` holds only the entries it will be written with (stale
+    /// versions pruned): a conda package record it replaced must not be one
+    /// an entry it did not write names, such as another version of a tool it
+    /// wrote that the lockfile still keeps, unless that entry can use the new
+    /// record too. Entries it wrote were checked against each other as they
+    /// were written.
     pub fn finish(&self, lockfile: &Lockfile) -> Result<()> {
         if self.conda_written_by.is_empty() {
             return Ok(());
@@ -172,7 +164,7 @@ impl<'a> LockfileUpdate<'a> {
                 basename,
                 package,
                 (short, version, options),
-                |other, entry| self.keeps(other, entry, platform),
+                |other, entry| !self.was_written(other, entry, platform),
             ) {
                 return Err(conflict.into());
             }
@@ -450,11 +442,11 @@ fn algorithm(checksum: &str) -> Option<&str> {
 /// `resolved`, the package as resolved: with the pin of `recorded`, its record
 /// in the lockfile the update read, when that was written with the channel's
 /// login and names the same URL without it (leaving the login out does not
-/// re-pin it), else with the pin of the record for the same URL that
-/// `lockfile` has, or failing that the lockfile the update read, when the
-/// channel gives no checksum for it (replacing the record would drop the pin
-/// a locked install checks the package against; a generated lockfile starts
-/// with no records).
+/// re-pin it), else, when the channel gives no checksum for it, with the pin
+/// of the record for the same URL that the lockfile the update read has, or
+/// failing that `lockfile` (replacing the record would drop the pin a locked
+/// install checks the package against). The record read comes first, so the
+/// pin does not depend on which entry naming it was written first.
 fn conda_package_to_write(
     lockfile: &Lockfile,
     recorded: Option<&CondaPackageInfo>,
@@ -470,10 +462,9 @@ fn conda_package_to_write(
     {
         package.checksum = old.checksum.clone();
     } else if package.checksum.is_none()
-        && let Some(existing) = lockfile
-            .get_conda_package(platform, basename)
+        && let Some(existing) = recorded
             .into_iter()
-            .chain(recorded)
+            .chain(lockfile.get_conda_package(platform, basename))
             .find(|existing| {
                 existing.checksum.is_some() && is_lock_url(Some(&existing.url), &package.url)
             })
@@ -547,10 +538,22 @@ async fn check_carried_artifact_pins(
             continue;
         }
         let (download, api, headers) = match fresh {
-            Some(fresh) => {
-                let (url, api) = artifact_download_urls(fresh);
-                (url, api, fresh.download_headers.as_ref())
-            }
+            Some(fresh) => match artifact_download_urls(fresh) {
+                (url, Some(api)) => (url, Some(api), fresh.download_headers.as_ref()),
+                // As for the main artifact: the API URL the merge kept, and
+                // the headers resolved only on the server they were for.
+                (url, None) => (
+                    url,
+                    artifact.url_api.clone(),
+                    headers_for_old_urls(
+                        &artifact.url,
+                        artifact.url_api.as_deref(),
+                        Some(&fresh.url),
+                        None,
+                        fresh.download_headers.as_ref(),
+                    ),
+                ),
+            },
             None => (artifact.url.clone(), artifact.url_api.clone(), None),
         };
         let mut expected = vec![(pin.as_str(), LOCKED_CHECKSUM)];
@@ -929,6 +932,98 @@ mod tests {
         }
     }
 
+    /// A merge that resolves an artifact with no checksum and no API URL keeps
+    /// both from the lockfile, so a locked install downloads it through that
+    /// API URL. The kept pin is checked there too, for the main artifact and
+    /// an additional one. An additional artifact used to be checked at the
+    /// browser URL only.
+    #[tokio::test]
+    async fn a_merge_checks_a_kept_pin_through_the_api_url_it_keeps() {
+        let mut server = mockito::Server::new_async().await;
+        let mut mocks = Vec::new();
+        for name in ["main", "extra"] {
+            // The browser URL answers with a sign-in page, so the API URL is used.
+            mocks.push(
+                server
+                    .mock("HEAD", format!("/download/{name}.tar.gz").as_str())
+                    .with_header("content-type", "text/html")
+                    .create_async()
+                    .await,
+            );
+            mocks.push(
+                server
+                    .mock("GET", format!("/api/assets/{name}").as_str())
+                    .with_body("artifact")
+                    .expect_at_least(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let url = |name: &str| format!("{}/download/{name}.tar.gz", server.url());
+        let api = |name: &str| format!("{}/api/assets/{name}", server.url());
+        let request = request("github:fixture", None);
+        let options = BTreeMap::new();
+        let mut lockfile = Lockfile::default();
+        lockfile.set_platform_info(
+            "fixture",
+            "1.0",
+            Some("github:fixture"),
+            &options,
+            PLATFORM,
+            PlatformInfo {
+                url: Some(url("main")),
+                url_api: Some(api("main")),
+                checksum: Some(ARTIFACT_SHA256.into()),
+                additional_artifacts: vec![crate::lockfile::ArtifactInfo {
+                    url: url("extra"),
+                    url_api: Some(api("extra")),
+                    checksum: Some(ARTIFACT_SHA256.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let resolution = (
+            "fixture".to_string(),
+            "1.0".to_string(),
+            "github:fixture".to_string(),
+            crate::platform::Platform::parse(PLATFORM).unwrap(),
+            // Provenance is new, so the record changes and the pins are checked.
+            Ok(PlatformInfo {
+                url: Some(url("main")),
+                size: Some(8),
+                provenance: Some(crate::lockfile::ProvenanceType::GithubAttestations),
+                additional_artifacts: vec![crate::lockfile::ArtifactInfo {
+                    url: url("extra"),
+                    size: Some(8),
+                    provenance: Some(crate::lockfile::ProvenanceType::GithubAttestations),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            options.clone(),
+            BTreeMap::new(),
+            LockResolutionStatus::Optional,
+        );
+        let mut update = LockfileUpdate::merging(&lockfile);
+        assert!(
+            apply_lock_result(&mut lockfile, &mut update, &request, resolution)
+                .await
+                .unwrap()
+        );
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+        let written = lockfile
+            .platform_info("fixture", "1.0", &options, PLATFORM)
+            .unwrap();
+        assert_eq!(written.checksum.as_deref(), Some(ARTIFACT_SHA256));
+        assert_eq!(
+            written.additional_artifacts[0].checksum.as_deref(),
+            Some(ARTIFACT_SHA256)
+        );
+    }
+
     /// An entry of a conda tool whose packages come from `channel` on PLATFORM,
     /// with zlib among its dependencies.
     fn conda_entry(lockfile: &mut Lockfile, short: &str, version: &str) {
@@ -999,6 +1094,81 @@ mod tests {
         assert!(message.contains("fixture@1.0 and other@2.0"), "{message}");
     }
 
+    /// Another version of a tool the merge wrote can stay in the lockfile: a
+    /// configured version whose refresh failed, or an older one auto-lock
+    /// keeps. A record replaced under it is a conflict too. It used to be
+    /// skipped as a version the merge would prune. Once it is pruned, the
+    /// record is written.
+    #[tokio::test]
+    async fn a_merge_does_not_replace_a_conda_record_another_version_it_keeps_needs() {
+        let request = request("conda:fixture", None);
+        let mut read = Lockfile::default();
+        conda_entry(&mut read, "fixture", "1.0");
+        conda_entry(&mut read, "fixture", "2.0");
+        read.set_conda_package(PLATFORM, "zlib-1.3-h0_0", zlib("conda-forge"));
+        let mut lockfile = read.clone();
+        let mut update = LockfileUpdate::merging(&lockfile);
+        let resolution = conda_resolution("fixture", "2.0", "bioconda");
+        apply_lock_result(&mut lockfile, &mut update, &request, resolution)
+            .await
+            .unwrap();
+        let error = update.finish(&lockfile).unwrap_err();
+        assert!(error.is::<CondaPackageConflict>(), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("fixture@2.0 and fixture@1.0"), "{message}");
+
+        lockfile.retain_tool_versions("fixture", &BTreeSet::from(["2.0".to_string()]));
+        update.finish(&lockfile).unwrap();
+    }
+
+    /// Two entries share a pinned record. One resolves it at the same URL with
+    /// another checksum, the other with none, so it keeps the pin it read.
+    /// They conflict in either order. Written second, the one with no
+    /// checksum used to take the first one's checksum from the record just
+    /// written, which then looked unchanged and was neither checked nor
+    /// reported.
+    #[tokio::test]
+    async fn a_conda_pin_kept_for_a_package_with_no_checksum_does_not_depend_on_order() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/channel/linux-64/zlib-1.3-h0_0.conda")
+            .with_body("artifact")
+            .create_async()
+            .await;
+        let channel = format!("{}/channel", server.url());
+        let url = format!("{channel}/linux-64/zlib-1.3-h0_0.conda");
+        let zlib = |checksum: Option<&str>| CondaPackageInfo {
+            url: url.clone(),
+            checksum: checksum.map(str::to_string),
+        };
+        let mut read = Lockfile::default();
+        conda_entry(&mut read, "fixture", "1.0");
+        conda_entry(&mut read, "other", "2.0");
+        read.set_conda_package(PLATFORM, "zlib-1.3-h0_0", zlib(Some(ARTIFACT_SHA256)));
+        for order in [["fixture", "other"], ["other", "fixture"]] {
+            let mut lockfile = read.clone();
+            let mut update = LockfileUpdate::merging(&lockfile);
+            let mut result = Ok(());
+            for short in order {
+                let (version, checksum) = match short {
+                    "fixture" => ("1.0", Some(OTHER_SHA256)),
+                    _ => ("2.0", None),
+                };
+                let request = request(&format!("conda:{short}"), Some(&channel));
+                let mut resolution = conda_resolution(short, version, "unused");
+                resolution.6 = BTreeMap::from([("zlib-1.3-h0_0".to_string(), zlib(checksum))]);
+                if let Err(error) =
+                    apply_lock_result(&mut lockfile, &mut update, &request, resolution).await
+                {
+                    result = Err(error);
+                    break;
+                }
+            }
+            let error = result.and_then(|()| update.finish(&lockfile)).unwrap_err();
+            assert!(error.is::<CondaPackageConflict>(), "{order:?}: {error:#}");
+        }
+    }
+
     /// Two tools that share a dependency and both move it to another channel
     /// agree on its record: the merge writes it in either order. It used to
     /// fail on the first, against the other tool's entry not yet written.
@@ -1039,69 +1209,6 @@ mod tests {
                     let error = result.unwrap_err();
                     assert!(error.is::<CondaPackageConflict>(), "{order:?}: {error:#}");
                 }
-            }
-        }
-    }
-
-    /// An entry reused with its login left out keeps its pins without the
-    /// release host being asked again, but they now go with the URL a locked
-    /// install downloads, which they were never checked against. The artifact
-    /// there is checked: other bytes fail the update. This entry used to be
-    /// written unchecked.
-    #[tokio::test]
-    async fn a_pin_reused_without_its_login_is_checked() {
-        let mut server = mockito::Server::new_async().await;
-        for (path, body) in [("/kept.tar.gz", "artifact"), ("/swapped.tar.gz", "other")] {
-            server
-                .mock("GET", path)
-                .with_body(body)
-                .create_async()
-                .await;
-        }
-        let request = request("http:fixture", None);
-        let options = BTreeMap::new();
-        for (path, ok) in [("/kept.tar.gz", true), ("/swapped.tar.gz", false)] {
-            let url = format!("{}{path}", server.url());
-            let recorded = PlatformInfo {
-                url: Some(with_login(&url)),
-                checksum: Some(ARTIFACT_SHA256.into()),
-                ..Default::default()
-            };
-            let mut previous = Lockfile::default();
-            previous.set_platform_info(
-                "fixture",
-                "1.0",
-                Some("http:fixture"),
-                &options,
-                PLATFORM,
-                recorded.clone(),
-            );
-            let reused = super::super::generate::reused_resolution(&recorded, "1.0").unwrap();
-            let mut lockfile = Lockfile::default();
-            let result = write_entry(
-                &mut lockfile,
-                &mut LockfileUpdate::generating(&previous),
-                entry(
-                    &request,
-                    "http:fixture",
-                    &options,
-                    Some(reused),
-                    BTreeMap::new(),
-                ),
-            )
-            .await;
-            if ok {
-                assert!(result.unwrap());
-                let written = lockfile
-                    .platform_info("fixture", "1.0", &options, PLATFORM)
-                    .unwrap();
-                assert_eq!(written.url.as_deref(), Some(url.as_str()));
-                assert_eq!(written.checksum.as_deref(), Some(ARTIFACT_SHA256));
-            } else {
-                let error = result.unwrap_err();
-                assert!(leaves_lockfile_unwritten(&error), "{error:#}");
-                assert!(format!("{error:#}").contains("swapped.tar.gz"));
-                assert!(lockfile.tools.is_empty());
             }
         }
     }

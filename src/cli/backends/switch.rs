@@ -298,12 +298,16 @@ impl BackendsSwitch {
                 .iter()
                 .map(|short| ToolArg::from_str(short))
                 .collect::<Result<Vec<_>>>()?;
-            Lock {
-                platform: platforms,
-                lockfiles: Some(BTreeSet::from([path.clone()])),
-                ..self.lock(tool)
-            }
-            .run()
+            // Boxed: the `mise lock` future is deep enough that laying it out
+            // inline in this one overflows rustc's query depth on Windows.
+            Box::pin(
+                Lock {
+                    platform: platforms,
+                    lockfiles: Some(BTreeSet::from([path.clone()])),
+                    ..self.lock(tool)
+                }
+                .run(),
+            )
             .await?;
         }
         let missing = needs_platforms

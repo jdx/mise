@@ -702,6 +702,8 @@ struct ResolvedTarget {
     stale_versions: BTreeMap<String, Vec<String>>,
     results: Vec<LockTaskResult>,
     resolution_succeeded: bool,
+    /// A merge's update, finished once stale versions are pruned.
+    update: Option<lockfile::write::LockfileUpdate<'static>>,
 }
 
 /// What the per-target phases accumulate for the final phases.
@@ -1426,7 +1428,7 @@ impl Lock {
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         let mut resolved = lockfile.clone();
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
-        let (results, resolution_errors) = self
+        let (results, resolution_errors, update) = self
             .resolve_into_lockfile(
                 run,
                 &resolvable,
@@ -1437,6 +1439,14 @@ impl Lock {
             )
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        if let Some(update) = update {
+            // Check the merge against what the run would write.
+            let mut pruned = resolved.clone();
+            self.prune_stale_versions(&mut pruned, &resolvable)?;
+            update
+                .finish(&pruned)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        }
         outcome.resolution_errors.extend(resolution_errors);
         let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
         outcome
@@ -1480,8 +1490,10 @@ impl Lock {
 
     /// Resolve `tools` on `target_platforms` into `lockfile`, as this run
     /// writes them. `previous` is the lockfile as read, which `withheld`
-    /// tools keep their versions from. Returns each platform entry's result
-    /// and the errors that fail the run.
+    /// tools keep their versions from. Returns each platform entry's result,
+    /// the errors that fail the run, and, for a merge, the update to finish
+    /// ([`lockfile::write::LockfileUpdate::finish`]) once stale versions are
+    /// pruned. A generated lockfile is finished here.
     async fn resolve_into_lockfile(
         &self,
         run: &LockRun<'_>,
@@ -1490,11 +1502,16 @@ impl Lock {
         lockfile: &mut Lockfile,
         previous: &Lockfile,
         withheld: &BTreeSet<String>,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        Option<lockfile::write::LockfileUpdate<'static>>,
+    )> {
         if !run.setup.generate {
-            return self
+            let (results, errors, update) = self
                 .process_tools(&run.settings, tools, target_platforms, lockfile)
-                .await;
+                .await?;
+            return Ok((results, errors, Some(update)));
         }
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -1509,7 +1526,7 @@ impl Lock {
         for short in withheld {
             lockfile.restore_missing_versions(previous, short);
         }
-        Ok((Vec::new(), Vec::new()))
+        Ok((Vec::new(), Vec::new(), None))
     }
 
     /// After an install, drop the tools whose config sets `tool_config.locked`
@@ -1613,7 +1630,7 @@ impl Lock {
             return Ok(());
         }
 
-        let (results, resolution_errors) = self
+        let (results, resolution_errors, update) = self
             .resolve_into_lockfile(
                 run,
                 tools,
@@ -1656,6 +1673,7 @@ impl Lock {
                 stale_versions,
                 results,
                 resolution_succeeded,
+                update,
             },
         )
         .await
@@ -1680,6 +1698,7 @@ impl Lock {
             stale_versions,
             results,
             resolution_succeeded,
+            update,
         } = resolved;
         let generate = run.setup.generate;
         let atomic = run.setup.atomic;
@@ -1719,6 +1738,14 @@ impl Lock {
         // Prune stale versions AFTER provenance checks complete
         if !generate {
             self.prune_stale_versions(&mut lockfile, tools)?;
+        }
+        // A conda package record replaced under an entry the merge keeps,
+        // such as a configured version whose refresh failed, leaves the
+        // lockfile as it was too.
+        if let Some(update) = update {
+            update
+                .finish(&lockfile)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         }
         let successful = results
             .iter()
@@ -3565,7 +3592,11 @@ impl Lock {
         tools: &[LockTool],
         platforms: &[Platform],
         lockfile: &mut Lockfile,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        lockfile::write::LockfileUpdate<'static>,
+    )> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
         let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
@@ -3672,13 +3703,6 @@ impl Lock {
                 }
             }
         }
-        // A conda package record replaced under an entry the merge keeps
-        // leaves the lockfile as it was too.
-        if let Err(e) = update.finish(lockfile) {
-            pr.finish();
-            return Err(e);
-        }
-
         for warning in skip_warnings.messages() {
             warn!("{warning}");
         }
@@ -3690,7 +3714,7 @@ impl Lock {
             .count();
         pr.finish_with_message(format!("{} platform entries", updated));
 
-        Ok((results, resolution_errors))
+        Ok((results, resolution_errors, update))
     }
 }
 

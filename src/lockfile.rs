@@ -5916,11 +5916,6 @@ pub(crate) async fn auto_lock_new_versions(
             }
         }
 
-        if unwritten.is_none()
-            && let Err(e) = update.finish(&lockfile)
-        {
-            unwritten = Some(write::in_lockfile(e, &lockfile_path));
-        }
         // An entry that would point at bytes no one checked stops this
         // update before it writes the lockfile. What `update_lockfiles`
         // recorded for the installed versions before it stays written.
@@ -5954,6 +5949,12 @@ pub(crate) async fn auto_lock_new_versions(
                 }
             }
         }
+        // A conda package record replaced under an entry the lockfile still
+        // keeps, such as an older version of a tool this update locked,
+        // stops the update too.
+        update
+            .finish(&lockfile)
+            .map_err(|e| write::in_lockfile(e, &lockfile_path))?;
 
         // Merge-mode auto-lock must not garbage-collect sidecars.
         if let Some(prepared) = lockfile.prepare_write(&lockfile_path)? {

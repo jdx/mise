@@ -404,8 +404,11 @@ pub(super) fn has_login(url: &str) -> bool {
 
 /// An entry whose URL names another release was left behind when its `version`
 /// was rewritten (Renovate does this), so it is refreshed, not reused. An entry
-/// whose URL holds a login is not current either, so the lockfile is written
-/// again without it ([`reusable_without_login`]).
+/// whose URL holds a login is not current either: it is resolved again, so
+/// it is written without the login, and the pins it keeps
+/// ([`keep_pins_recorded_with_a_login`]) are checked by downloading the
+/// artifact with the URL and headers the backend resolves for a locked
+/// install. Reused as it was, the check could only download it anonymously.
 ///
 /// An entry pinned by md5 or sha1 is refreshed too, so it gets a stronger pin.
 fn can_reuse(info: &PlatformInfo, version: &str) -> bool {
@@ -429,42 +432,11 @@ fn can_reuse(info: &PlatformInfo, version: &str) -> bool {
         && !Settings::get().force_provenance_verify()
 }
 
-/// `info` with the login left out of its URLs, the way a backend records them
-/// ([`lock_url`](crate::backend::static_helpers::lock_url)), when it is then
-/// reusable without asking the release host again, which may be down. Its
-/// pins are checked against the artifact before they are written
-/// ([`reused_resolution`]).
-fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
-    use crate::backend::static_helpers::lock_url;
-    let mut info = info.clone();
-    info.url = info.url.as_deref().map(lock_url);
-    info.url_api = info.url_api.as_deref().map(lock_url);
-    for artifact in &mut info.additional_artifacts {
-        artifact.url = lock_url(&artifact.url);
-        artifact.url_api = artifact.url_api.as_deref().map(lock_url);
-    }
-    can_reuse(&info, version).then_some(info)
-}
-
 /// `recorded`, an entry of the lockfile read, as the resolution of an entry
-/// reused without asking the host again, when it is reusable
-/// ([`reusable_without_login`]). An entry reused as it is keeps its pins: the
-/// record they were checked with does not change. An entry whose login is
-/// left out gets a record its pins were not checked with, the URL a locked
-/// install downloads, so it goes in with none of them:
-/// [`write_entry`](super::write::write_entry) carries them back from
-/// `recorded` once the artifact there matches them.
+/// reused, with its pins, without asking the release host again, which may
+/// be down: when it is current ([`can_reuse`]).
 pub(super) fn reused_resolution(recorded: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
-    let mut reused = reusable_without_login(recorded, version)?;
-    if !reused.same_persisted_data(recorded) {
-        reused.checksum = None;
-        reused.checksum_source = None;
-        for artifact in &mut reused.additional_artifacts {
-            artifact.checksum = None;
-            artifact.checksum_source = None;
-        }
-    }
-    Some(reused)
+    can_reuse(recorded, version).then(|| recorded.clone())
 }
 
 /// The checksums of `old`, an entry whose URLs held a login, carried into
@@ -500,6 +472,9 @@ pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut Plat
     {
         new.checksum = old.checksum.clone();
         new.checksum_source = old.checksum_source;
+        if new.provenance.is_none() {
+            new.provenance = old.provenance.clone();
+        }
         new.provenance_verified = new.provenance_verified.or(old.provenance_verified);
     }
     for artifact in &mut new.additional_artifacts {
@@ -510,6 +485,9 @@ pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut Plat
         }) {
             artifact.checksum = old.checksum.clone();
             artifact.checksum_source = old.checksum_source;
+            if artifact.provenance.is_none() {
+                artifact.provenance = old.provenance.clone();
+            }
             artifact.provenance_verified = artifact.provenance_verified.or(old.provenance_verified);
         }
     }
@@ -2793,56 +2771,29 @@ mod tests {
         assert!(!can_reuse(&info, "20.0.0"));
     }
 
-    /// An entry that is complete but for the login is reused with it left
-    /// out, so `mise lock` does not need the host to keep its checksums.
+    /// An entry that is complete but for the login is resolved again, not
+    /// reused with the login left out: its pins are checked by downloading
+    /// the artifact, which takes the URL and headers a locked install sends,
+    /// and only the backend gives those. The same entry with no login is
+    /// reused with its pins.
     #[test]
-    fn entry_whose_url_holds_a_login_is_reused_without_it() {
-        let info = PlatformInfo {
+    fn entry_whose_url_holds_a_login_is_resolved_again() {
+        let mut info = PlatformInfo {
             url: Some("https://ci:token@mirror.example/v20.0.0/node-linux-x64.tar.gz".into()),
             checksum: Some("sha256:old".into()),
             additional_artifacts: vec![crate::lockfile::ArtifactInfo {
                 checksum: Some("sha256:sig".into()),
-                url: "https://ci@mirror.example/v20.0.0/SHASUMS256.txt.sig".into(),
+                url: "https://mirror.example/v20.0.0/SHASUMS256.txt.sig".into(),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let reused = reusable_without_login(&info, "20.0.0").unwrap();
-        assert_eq!(
-            reused.url.as_deref(),
-            Some("https://mirror.example/v20.0.0/node-linux-x64.tar.gz")
-        );
-        assert_eq!(
-            reused.additional_artifacts[0].url,
-            "https://mirror.example/v20.0.0/SHASUMS256.txt.sig"
-        );
-        assert_eq!(reused.checksum.as_deref(), Some("sha256:old"));
-        assert_eq!(
-            reused.additional_artifacts[0].checksum.as_deref(),
-            Some("sha256:sig")
-        );
-        // The other checks still hold.
-        let mut signed = info.clone();
-        signed.signer = Some("ed25519:key".into());
-        assert!(reusable_without_login(&signed, "20.0.0").is_none());
-        let mut incomplete = info.clone();
-        incomplete.checksum = None;
-        assert!(reusable_without_login(&incomplete, "20.0.0").is_none());
-
-        // Written without the login, the pins are carried, not computed: the
-        // resolution has none, so the write checks them against the artifact.
-        // Reused as it is, the entry keeps them.
-        let resolved = reused_resolution(&info, "20.0.0").unwrap();
-        assert_eq!(resolved.url, reused.url);
-        assert_eq!(resolved.checksum, None);
-        assert_eq!(resolved.additional_artifacts[0].checksum, None);
-        assert_eq!(
-            reused_resolution(&reused, "20.0.0")
-                .unwrap()
-                .checksum
-                .as_deref(),
-            Some("sha256:old")
-        );
+        assert!(reused_resolution(&info, "20.0.0").is_none());
+        info.url = Some("https://mirror.example/v20.0.0/node-linux-x64.tar.gz".into());
+        assert_eq!(reused_resolution(&info, "20.0.0"), Some(info.clone()));
+        info.additional_artifacts[0].url_api =
+            Some("https://ci@mirror.example/api/SHASUMS256.txt.sig".into());
+        assert!(reused_resolution(&info, "20.0.0").is_none());
     }
 
     #[test]
@@ -4154,8 +4105,13 @@ mod tests {
         assert_eq!(new.provenance_verified, Some(true));
         assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
 
-        // A release that gives no checksum: the legacy bits are dropped when
-        // the entry is resolved, and come back with the pin the write keeps.
+        // A release that gives no checksum or provenance: the legacy bits are
+        // dropped when the entry is resolved, and come back, with the
+        // provenance recorded for the pinned bytes, with the pin the write
+        // keeps.
+        let mut old = old;
+        old.provenance = Some(crate::lockfile::ProvenanceType::Cosign);
+        old.additional_artifacts[0].provenance = Some(crate::lockfile::ProvenanceType::Minisign);
         let mut new = entry("https://mirror.example/v20.0.0/node-linux-x64.tar.gz");
         new.checksum = None;
         new.additional_artifacts[0].checksum = None;
@@ -4165,6 +4121,21 @@ mod tests {
         assert_eq!(new.checksum.as_deref(), Some("sha256:old"));
         assert_eq!(new.provenance_verified, Some(true));
         assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
+        assert_eq!(new.provenance, old.provenance);
+        assert_eq!(
+            new.additional_artifacts[0].provenance,
+            old.additional_artifacts[0].provenance
+        );
+
+        // Provenance the release gives stays.
+        let mut new = entry("https://mirror.example/v20.0.0/node-linux-x64.tar.gz");
+        new.checksum = None;
+        new.provenance = Some(crate::lockfile::ProvenanceType::GithubAttestations);
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(
+            new.provenance,
+            Some(crate::lockfile::ProvenanceType::GithubAttestations)
+        );
     }
 
     #[tokio::test]
