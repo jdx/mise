@@ -1088,6 +1088,8 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
     if Settings::safe_mode() {
         return Ok(());
     }
+    // Before any trust is consulted or implied: no trust approves such a path.
+    refuse_config_through_parent_dir_out_of_link(path)?;
     // Commands that execute project-defined behavior are an explicit signal
     // to trust their active config in normal mode. Persist the decision here
     // so unsafe config can load before the command starts; safe config is
@@ -1176,13 +1178,32 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
 /// symlink inside a project. Paranoid mode approves a file by its content, and a link inside a
 /// project is that project's to change, so no trust record can approve such a config: loading it
 /// and `mise trust` both refuse it.
+///
+/// In either mode it also fails, with [`Untrusted::ParentDirOutOfLink`], for a path whose `..`
+/// goes up from a link: see [`refuse_config_through_parent_dir_out_of_link`].
 pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
+    refuse_config_through_parent_dir_out_of_link(path)?;
     if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
         && let Some(project) = config_root::linked_project(path)
     {
         Err(UntrustedConfig(
             path.into(),
             Untrusted::LinkedInProject(project),
+        ))?
+    }
+    Ok(())
+}
+
+/// Fails with [`Untrusted::ParentDirOutOfLink`] for a config path, as written, whose `..` goes
+/// up from a link (see [`config_root::link_left_through_parent_dir`]). The system opens the file
+/// beside where the link leads, while trust would be decided from the components left once the
+/// `..` is dropped by name. No record approves it, in either mode, and `trusted_config_paths`
+/// does not either.
+pub fn refuse_config_through_parent_dir_out_of_link(path: &Path) -> eyre::Result<()> {
+    if let Some((link, project)) = config_root::link_left_through_parent_dir(path) {
+        Err(UntrustedConfig(
+            path.into(),
+            Untrusted::ParentDirOutOfLink { link, project },
         ))?
     }
     Ok(())
@@ -1486,7 +1507,7 @@ pub fn rm_ignored(path: PathBuf) -> Result<()> {
 
 /// [`rm_ignored`] for `identity`, a path resolved already, which is not resolved again.
 fn rm_ignored_record(identity: &Path) -> Result<()> {
-    for ignore_path in records_for(&dirs::IGNORED_CONFIGS, identity) {
+    for ignore_path in records_of_identity(&dirs::IGNORED_CONFIGS, identity) {
         file::remove_file(&ignore_path)?;
     }
     IS_IGNORED.lock().unwrap().remove(identity);
@@ -2194,7 +2215,7 @@ pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
 /// directory above where the link leads, while [`Absolutize`] drops both by name, so a path such
 /// as `linked/../mise.toml` opens one file and would be checked, and written, as another. Windows
 /// resolves `..` by name too, and `std::path::absolute` already removes it there.
-fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf>> {
     let mut prefix = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -2624,13 +2645,8 @@ impl TrustRecord {
     }
 }
 
-/// Every record in `dir` that points at `path`, under its current name and under the older
-/// names.
-fn records_for(dir: &Path, path: &Path) -> Vec<PathBuf> {
-    records_of_identity(dir, &record_identity(path))
-}
-
-/// The records in `dir` that hold `identity`, a path already resolved.
+/// The records in `dir` that hold `identity`, a path already resolved, under its current name
+/// and under the older names.
 fn records_of_identity(dir: &Path, identity: &Path) -> Vec<PathBuf> {
     let current = dir.join(record_name(identity));
     let mut records = vec![];
@@ -3473,6 +3489,27 @@ mod tests {
         assert!(record(&proj).symlink_metadata().is_ok());
         assert!(record(&other).symlink_metadata().is_err());
         std::fs::remove_file(record(&proj)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifting_an_ignore_after_a_write_leaves_the_project_a_link_now_leads_to_ignored() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        for d in [&proj, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        add_ignored(other.clone()).unwrap();
+        // The record for `proj` was decided before the write; then `proj` became a link to
+        // `other`. Lifting the ignore of `proj` must not resolve it again to `other`'s.
+        let identity = record_identity(&proj);
+        std::fs::rename(&proj, base.join("moved")).unwrap();
+        symlink(&other, &proj).unwrap();
+        rm_ignored_record(&identity).unwrap();
+        assert!(ignore_path(&other).symlink_metadata().is_ok());
+        rm_ignored(other).unwrap();
     }
 
     #[cfg(unix)]

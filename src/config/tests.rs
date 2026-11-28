@@ -155,6 +155,19 @@ fn assert_path_spellings(root: &Path) -> Result<()> {
             linked.display()
         );
     }
+
+    // A `..` that goes up from a link: the system opens it beside where the link leads, here a
+    // directory of the project's, though its components without the `..` spell the global one.
+    fs::create_dir_all(project.join("a/b"))?;
+    fs::create_dir_all(real_home.join("proj"))?;
+    symlink(project.join("a/b"), real_home.join("proj/linked"))?;
+    let through_link = home.join("proj/linked/../../.config/mise/tasks/build");
+    assert!(!path_is_spelled_in_dir(&through_link, &tasks));
+    // Without a link, `..` is resolved by name as the system resolves it.
+    assert!(path_is_spelled_in_dir(
+        &home.join("proj/../.config/mise/tasks/build"),
+        &tasks
+    ));
     Ok(())
 }
 

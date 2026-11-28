@@ -6439,7 +6439,14 @@ pub(crate) fn is_global_task_include_path(path: &Path) -> bool {
 /// followed, so `dir` reached under another spelling (a linked home or config directory) still
 /// counts, but links in `path` below that are not: a project file that links into `dir` is still
 /// the project's file.
+///
+/// A `..` that goes up from a link in `path` makes it name no directory: the system opens it
+/// beside where the link leads, while its components, once the `..` is dropped by name, can spell
+/// `dir`. A project's `linked/../../.config/mise/tasks` is not the global task directory.
 fn path_is_spelled_in_dir(path: &Path, dir: &Path) -> bool {
+    if !matches!(config_file::link_left_through_parent_dir(path), Ok(None)) {
+        return false;
+    }
     let Ok(path) = path.absolutize() else {
         return false;
     };
