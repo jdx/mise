@@ -1411,27 +1411,6 @@ pub async fn generate(
             entry.provenance = verified.or(recorded);
         }
     }
-    // While a package's pins disagree, the repositories its old entries named
-    // are the record of the conflict, which an upgrade must still refuse until
-    // the user removes the stale pins. This lock replaces those entries, so the
-    // conflict is kept apart from them, where no request can select an old
-    // release, for every package the new lockfile still locks.
-    let still_locked = candidate
-        .tools
-        .values()
-        .flatten()
-        .filter_map(|entry| entry.backend.clone())
-        .collect::<BTreeSet<_>>();
-    for backend in still_locked {
-        let package = previous.package_entries(Some(&backend)).unwrap_or_default();
-        if crate::lockfile::package_pins_disagree(&package) {
-            let repositories = package
-                .into_iter()
-                .filter_map(|entry| Some(entry.provenance?.repository))
-                .collect();
-            candidate.record_package_pin_conflict(&backend, repositories);
-        }
-    }
     for short in &unpinnable {
         match previous.tools_for(short) {
             Some(previous_entries) => {
@@ -1441,6 +1420,59 @@ pub async fn generate(
             }
             None => {
                 candidate.tools.remove(short);
+            }
+        }
+    }
+    // While a package's pins disagree, the repositories its old entries named
+    // are the record of the conflict, which an upgrade must still refuse until
+    // the user removes the stale pins. When this lock drops an entry that named
+    // one of them, the conflict is kept apart from the entries, where no
+    // request can select an old release. A package whose entries all stay, as
+    // in a lock filtered to other tools, gets no new record. A lockfile below
+    // revision 5 cannot hold the record, so there the package keeps its old
+    // entries instead.
+    let still_locked = candidate
+        .tools
+        .values()
+        .flatten()
+        .filter_map(|entry| entry.backend.clone())
+        .collect::<BTreeSet<_>>();
+    for backend in still_locked {
+        let package = previous.package_entries(Some(&backend)).unwrap_or_default();
+        if !crate::lockfile::package_pins_disagree(&package) {
+            continue;
+        }
+        let repositories = package_repositories(package);
+        let kept = package_repositories(
+            candidate
+                .package_entries(Some(&backend))
+                .unwrap_or_default(),
+        );
+        if repositories.is_subset(&kept) {
+            continue;
+        }
+        if candidate.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION {
+            candidate.record_package_pin_conflict(&backend, repositories);
+            continue;
+        }
+        let aliases = previous
+            .tools
+            .iter()
+            .filter(|(_, entries)| {
+                entries
+                    .iter()
+                    .any(|entry| entry.backend.as_deref() == Some(backend.as_str()))
+            })
+            .map(|(short, entries)| (short.clone(), entries.clone()))
+            .collect_vec();
+        for (short, entries) in aliases {
+            warn!(
+                "not updating {short} in mise.lock: its entries pin {backend} to more than one repository, and lockfile revision {} cannot record that once they are replaced. Remove the stale pins, or run `mise lock --upgrade`",
+                candidate.lockfile_version
+            );
+            candidate.tools.insert(short.clone(), entries);
+            if !unpinnable.contains(&short) {
+                unpinnable.push(short);
             }
         }
     }
@@ -2297,6 +2329,14 @@ fn preserve_legacy_metadata(old: &PlatformInfo, new: &mut PlatformInfo) {
             artifact.provenance_verified = old.provenance_verified;
         }
     }
+}
+
+/// The repositories `entries` pin their package to.
+fn package_repositories(entries: Vec<LockfileTool>) -> BTreeSet<String> {
+    entries
+        .into_iter()
+        .filter_map(|entry| Some(entry.provenance?.repository))
+        .collect()
 }
 
 #[cfg(test)]

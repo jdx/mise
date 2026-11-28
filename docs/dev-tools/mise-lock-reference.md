@@ -266,6 +266,12 @@ be checked against, so installing it fails, as it did before the lock. No
 request resolves to the record. To settle the conflict, fix the stale pins and
 delete the record; mise drops it on its own once the package has no entries.
 
+An older lockfile cannot hold the record, so there `mise lock` leaves the
+package's entries as they are and warns until the stale pins are removed or the
+lockfile is upgraded with `mise lock --upgrade`. A lock that does not replace
+any of the package's entries, such as one limited to other tools, records
+nothing.
+
 ## Platform keys
 
 A platform key is `os-arch`, optionally followed by a qualifier. `mise lock`

@@ -50,6 +50,23 @@ version = "2.0.0"
 backend = "npm:@sigstore/bundle"
 provenance = { repository = "github.com/example/dropped-alias" }
 TOML
+    cp "$mode/mise.lock" "$mode/mise.lock.conflict"
+
+    # A lock filtered to another tool leaves the package's entries alone and
+    # records nothing for it.
+    assert_succeed "mise -C $mode lock node"
+    assert_not_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" 'version = "3.0.0"'
+    assert_contains "cat $mode/mise.lock" 'old-bundle'
+
+    # Revision 4 cannot hold the record, so the old entries stay.
+    sed 's/^lockfile_version = 5$/lockfile_version = 4/' "$mode/mise.lock.conflict" >"$mode/mise.lock"
+    assert_contains "mise -C $mode lock 2>&1" "cannot record that once they are replaced"
+    assert_not_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/dropped-alias"'
+
+    cp "$mode/mise.lock.conflict" "$mode/mise.lock"
     assert_succeed "mise -C $mode lock"
     assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
     assert_contains "cat $mode/mise.lock" '"github.com/example/conflict"'
