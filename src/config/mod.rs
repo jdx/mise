@@ -6054,6 +6054,21 @@ async fn apply_task_config_inputs(
     Ok(())
 }
 
+/// Whether `dir` is a project by its default task directories (`mise-tasks`, `.mise/tasks`, ...):
+/// mise loads the tasks there with no config file, so a tree that holds only tasks is a project
+/// too. The global task directories do not count, and nor does a directory that is part of
+/// another project's task path, such as the `.config` in `.config/mise/tasks`.
+pub(crate) fn holds_project_task_dir(dir: &Path) -> bool {
+    default_task_includes()
+        .iter()
+        .map(|include| dir.join(include))
+        .any(|task_dir| {
+            task_dir.is_dir()
+                && !is_global_task_include_path(&task_dir)
+                && config_file::config_root::spelled_project(&task_dir.join("task")) == dir
+        })
+}
+
 /// Whether a process that requires explicit trust would accept every file task in the default
 /// task directories (`mise-tasks`, `.mise/tasks`, ...) from `start` up, leaving out the global
 /// ones. A trusted config in the same directory vouches for them, as trust of the directory

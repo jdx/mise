@@ -132,3 +132,35 @@ assert_not_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
 assert_not_contains "mise trust linked/indir.sh 2>&1" "outside"
 assert_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
 assert_contains "mise run indir x" "ran x"
+
+# A tree that holds only tasks, with no config file, is a project too: a task file
+# linked out of its `mise-tasks`, or a `mise-tasks` that is itself a link out, is
+# the project's, and trust in where the link leads does not count.
+export MISE_PARANOID=config
+cd .. || exit 1
+write_script "$outside/deploy" deploy
+write_script "$outside/tasks/build" build
+mkdir -p tasksonly/mise-tasks tasksdir
+ln -s "$outside/deploy" tasksonly/mise-tasks/deploy
+ln -s "$outside/tasks" tasksdir/mise-tasks
+mise trust "$outside/deploy"
+mise trust "$outside/tasks/build"
+cd tasksonly || exit 1
+assert_fail_contains "mise trust mise-tasks/deploy 2>&1" "or add ~/workdir/tasksonly to"
+assert_fail_contains "mise run deploy x 2>&1" "reached through a symlink inside ~/workdir/tasksonly"
+cd ../tasksdir || exit 1
+assert_fail_contains "mise trust mise-tasks/build 2>&1" "/mise-tasks with a copy of the directory it leads to"
+assert_fail_contains "mise run build x 2>&1" "reached through a symlink inside ~/workdir/tasksdir"
+
+# A linked task that `task.skip` names does not run, so it does not stop the run
+# of the task that depends on it.
+cd ../paranoid || exit 1
+cat <<'TOML' >>mise.toml
+
+[tasks.parent]
+run = "echo parent ran"
+depends = ["link"]
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run parent 2>&1" "reached through a symlink inside"
+assert_contains "MISE_TASK_SKIP=link mise run parent 2>&1" "parent ran"

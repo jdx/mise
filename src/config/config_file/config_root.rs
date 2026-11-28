@@ -161,7 +161,7 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
 /// through such a link is the project's to change, as linked config is.
 ///
 /// The projects are the directories above `path` as written, links not followed, that hold a
-/// project config, nearest first, and the first one a link below it leads out of is the answer. A
+/// project config or a default task directory such as `mise-tasks`, nearest first, and the first one a link below it leads out of is the answer. A
 /// project further up still counts when a nearer one has no such link: a project the link leads
 /// into does not take the script from the project that holds the link, so a task cannot borrow
 /// another project's trust by naming a script below a link to it. A link that is itself a
@@ -182,10 +182,11 @@ fn linked_script_project(path: &Path) -> Option<PathBuf> {
         if dir == path {
             continue;
         }
-        let has_project_config = crate::config::config_files_in_dir(dir)
+        let is_project = crate::config::config_files_in_dir(dir)
             .iter()
-            .any(|file| !is_global_config(file));
-        if !has_project_config {
+            .any(|file| !is_global_config(file))
+            || crate::config::holds_project_task_dir(dir);
+        if !is_project {
             continue;
         }
         let Ok(root) = dir.canonicalize() else {

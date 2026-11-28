@@ -3035,7 +3035,9 @@ impl TaskExecutor {
     /// Runtime execution repeats this work so configuration changes made while
     /// dependencies run are still detected.
     pub async fn preflight_task_usage(&self, config: &Arc<Config>, task: &Task) -> Result<()> {
-        if task.should_bypass_usage_parser() {
+        // A task `task.skip` names does not run, so nothing about it can stop the run, nor is its
+        // script read.
+        if Settings::get().task.skip.contains(&task.name) || task.should_bypass_usage_parser() {
             return Ok(());
         }
 
