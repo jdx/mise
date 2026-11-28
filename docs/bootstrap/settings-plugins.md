@@ -56,7 +56,10 @@ settings yet, so use this command to detect that drift.
 
 `[bootstrap.settings.macos]` is built in rather than a plugin: it holds
 [macOS preferences](/bootstrap/macos-defaults.html), which the
-`macos-defaults` part applies. No plugin can be named `macos`.
+`macos-defaults` part applies. `[bootstrap.settings.git]` is built in too: it
+holds keys of your [global Git configuration](/bootstrap/git-config.html),
+which the `settings` part applies like a plugin's section. No plugin can be
+named `macos` or `git`.
 
 Sections merge across config files key by key, and a more local file's value
 wins, as for the rest of `[bootstrap]`. `desk_plugin` and `desk-plugin` name

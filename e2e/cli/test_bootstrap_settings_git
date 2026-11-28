@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+
+# [bootstrap.settings.git] is built in: mise reads each key with git config,
+# writes only the keys that differ, and leaves the rest of the file alone.
+
+export MISE_EXPERIMENTAL=1
+export GIT_CONFIG_GLOBAL="$HOME/test-gitconfig"
+cat >"$GIT_CONFIG_GLOBAL" <<'INI'
+[core]
+	autocrlf = yes
+[safe]
+	directory = /old
+[alias]
+	co = checkout
+INI
+
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"init.defaultBranch" = "main"
+"core.autocrlf" = true
+"safe.directory" = ["/srv/app", "/srv/web"]
+"pack.threads" = 4
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+TOML
+
+assert_contains "mise bootstrap settings status git" "init.defaultBranch"
+assert_fail "mise bootstrap settings status git --missing"
+
+# yes is how Git spells true, so that key already matches
+assert "mise bootstrap settings status git --json | jq -r '.[] | select(.key == \"core.autocrlf\") | .state'" "set"
+
+# a dry run changes nothing
+assert_contains "mise bootstrap settings apply git --dry-run 2>&1" 'would set git: safe.directory ["/old"] -> ["/srv/app","/srv/web"]'
+assert "git config --global --get-all safe.directory" "/old"
+
+assert_contains "mise bootstrap --only settings --yes 2>&1" 'git: init.defaultBranch (unset) -> "main"'
+assert "git config --global init.defaultBranch" "main"
+assert "git config --global --get-all safe.directory" "/srv/app
+/srv/web"
+assert "git config --global pack.threads" "4"
+assert "git config --global url.git@github.com:.insteadOf" "https://github.com/"
+# keys the config does not declare stay
+assert "git config --global alias.co" "checkout"
+assert "mise bootstrap settings status git --missing >/dev/null && echo ok" "ok"
+
+# drift is reported, and [] removes a key
+git config --global --add safe.directory /extra
+assert_fail "mise bootstrap settings status git --missing"
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"safe.directory" = []
+TOML
+mise bootstrap settings apply git
+assert_fail "git config --global --get-all safe.directory"
+
+# values Git cannot hold are rejected before anything is written
+# schema: invalid
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+"pack.ratio" = 1.5
+TOML
+assert_fail_contains "mise bootstrap settings apply git" "quote other numbers"
+cat >mise.toml <<'TOML'
+[bootstrap.settings.git]
+nosection = "x"
+TOML
+assert_fail_contains "mise bootstrap settings status git" "is not a Git config key"

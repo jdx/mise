@@ -10782,6 +10782,44 @@
                 }
               },
               "additionalProperties": false
+            },
+            "git": {
+              "type": "object",
+              "description": "global Git configuration that `git config --global` writes, such as user.email or [bootstrap.settings.git.user] email; `git` is built in, not a plugin",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "array",
+                    "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "integer"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "a section or subsection"
+                  }
+                ]
+              }
             }
           },
           "additionalProperties": {

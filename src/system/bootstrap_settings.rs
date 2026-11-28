@@ -4,6 +4,9 @@
 //! mise owns the comparison. It asks the plugin's `SettingsRead` hook for the current value of
 //! every declared key, and calls `SettingsWrite` only with the keys that differ, so a dry run or a
 //! status check never runs plugin code that can change anything.
+//!
+//! `[bootstrap.settings.git]` is built in rather than a plugin: the same comparison runs over the
+//! global Git configuration (see `git_settings`).
 
 use std::sync::Arc;
 
@@ -209,17 +212,33 @@ impl std::fmt::Display for Unavailable {
     }
 }
 
-/// An installed bootstrap settings plugin that can run on this machine.
+/// An installed bootstrap settings plugin that can run on this machine, or the built-in `git`.
 pub struct BootstrapSettingsPlugin {
     name: String,
-    plugin: Arc<VfoxPlugin>,
-    /// The environment its hooks run with, including the `PATH` its `requires` were found on.
-    env: IndexMap<String, String>,
+    backend: Backend,
+}
+
+enum Backend {
+    Plugin {
+        plugin: Arc<VfoxPlugin>,
+        /// The environment its hooks run with, including the `PATH` its `requires` were found on.
+        env: IndexMap<String, String>,
+    },
+    Git,
 }
 
 impl BootstrapSettingsPlugin {
     /// The plugin named `name`, or why it cannot run here.
     pub async fn load(name: &str) -> std::result::Result<Self, Unavailable> {
+        if name == super::git_settings::NAME {
+            if let Some(reason) = super::git_settings::unavailable() {
+                return Err(reason.into());
+            }
+            return Ok(Self {
+                name: name.to_string(),
+                backend: Backend::Git,
+            });
+        }
         let path = system_plugins::resolve(name, &mise_util::dirs::PLUGINS);
         match PluginType::from_plugin_path(&path) {
             Some(PluginType::BootstrapSettings) => {}
@@ -262,33 +281,73 @@ impl BootstrapSettingsPlugin {
             .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
         Ok(Self {
             name: name.to_string(),
-            plugin: Arc::new(VfoxPlugin::new(dir_name, path)),
-            env,
+            backend: Backend::Plugin {
+                plugin: Arc::new(VfoxPlugin::new(dir_name, path)),
+                env,
+            },
         })
     }
 
-    fn vfox(&self) -> Result<vfox::Vfox> {
-        let (mut vfox, _) = self.plugin.vfox();
+    fn vfox(plugin: &VfoxPlugin, env: &IndexMap<String, String>) -> vfox::Vfox {
+        let (mut vfox, _) = plugin.vfox();
         // A system plugin lives outside the user's plugins directory, and vfox finds a plugin by
         // name inside `plugin_dir`.
-        if let Some(dir) = self.plugin.plugin_path.parent() {
+        if let Some(dir) = plugin.plugin_path.parent() {
             vfox.plugin_dir = dir.to_path_buf();
         }
-        vfox.cmd_env = Some(self.env.clone());
-        Ok(vfox)
+        vfox.cmd_env = Some(env.clone());
+        vfox
     }
 
-    async fn read(&self, keys: Vec<String>) -> Result<IndexMap<String, Json>> {
-        let response = self
-            .vfox()?
-            .settings_read(&self.plugin.name, SettingsReadContext { keys })
-            .await?;
-        Ok(response.values)
+    /// The current value of each of the `declared` keys that has one.
+    async fn read(&self, declared: &IndexMap<String, Json>) -> Result<IndexMap<String, Json>> {
+        match &self.backend {
+            Backend::Plugin { plugin, env } => {
+                let keys = declared.keys().cloned().collect();
+                let response = Self::vfox(plugin, env)
+                    .settings_read(&plugin.name, SettingsReadContext { keys })
+                    .await?;
+                Ok(response.values)
+            }
+            Backend::Git => super::git_settings::read(declared),
+        }
+    }
+
+    /// Writes `changes` and returns the steps the user must take for them to apply.
+    async fn write(&self, changes: &[KeyStatus]) -> Result<Vec<String>> {
+        match &self.backend {
+            Backend::Plugin { plugin, env } => {
+                let response = Self::vfox(plugin, env)
+                    .settings_write(
+                        &plugin.name,
+                        SettingsWriteContext {
+                            changes: changes
+                                .iter()
+                                .map(|status| SettingChange {
+                                    key: status.key.clone(),
+                                    from: status.current.clone(),
+                                    to: status.declared.clone(),
+                                })
+                                .collect(),
+                        },
+                    )
+                    .await?;
+                Ok(response.follow_up)
+            }
+            Backend::Git => {
+                super::git_settings::write(
+                    changes
+                        .iter()
+                        .map(|status| (status.key.as_str(), &status.declared)),
+                )?;
+                Ok(vec![])
+            }
+        }
     }
 
     /// Each declared key with its current value.
     pub async fn status(&self, section: &SettingsSection) -> Result<Vec<KeyStatus>> {
-        let current = self.read(section.values.keys().cloned().collect()).await?;
+        let current = self.read(&section.values).await?;
         Ok(section
             .values
             .iter()
@@ -318,7 +377,9 @@ impl BootstrapSettingsPlugin {
                 status.declared
             );
         }
-        if let Some(status) = changed.iter().find(|status| !fits_in_lua(&status.declared)) {
+        if matches!(self.backend, Backend::Plugin { .. })
+            && let Some(status) = changed.iter().find(|status| !fits_in_lua(&status.declared))
+        {
             bail!(
                 "{}: {} is {}, an integer Lua cannot hold exactly; settings plugins see numbers \
                  only up to 2^53",
@@ -333,33 +394,18 @@ impl BootstrapSettingsPlugin {
                 follow_up: vec![],
             });
         }
-        let response = self
-            .vfox()?
-            .settings_write(
-                &self.plugin.name,
-                SettingsWriteContext {
-                    changes: changed
-                        .iter()
-                        .map(|status| SettingChange {
-                            key: status.key.clone(),
-                            from: status.current.clone(),
-                            to: status.declared.clone(),
-                        })
-                        .collect(),
-                },
-            )
-            .await?;
+        let follow_up_items = self.write(&changed).await?;
         // The write may already have taken effect, so a retry would find nothing to change and
         // return no follow-up steps: keep them in any error from here on.
-        let follow_up = response
-            .follow_up
+        let follow_up = follow_up_items
             .iter()
             .map(|item| format!("\n  follow-up: {item}"))
             .collect::<String>();
-        let after = match self
-            .read(changed.iter().map(|status| status.key.clone()).collect())
-            .await
-        {
+        let written = changed
+            .iter()
+            .map(|status| (status.key.clone(), status.declared.clone()))
+            .collect();
+        let after = match self.read(&written).await {
             Ok(after) => after,
             Err(err) if follow_up.is_empty() => return Err(err),
             Err(err) => {
@@ -384,7 +430,7 @@ impl BootstrapSettingsPlugin {
         }
         Ok(ApplyReport {
             changed,
-            follow_up: response.follow_up,
+            follow_up: follow_up_items,
         })
     }
 }
