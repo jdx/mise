@@ -43,6 +43,17 @@ pub fn tool_key_login_url(tool: &str) -> Option<String> {
     url_takes_user_logins(&url).then_some(url)
 }
 
+/// [`tool_key_login_url`] without the username and password: the form that
+/// install state and lockfiles store a backend in, so a URL global config
+/// writes with credentials still matches the backend saved for it, on the same
+/// host and path.
+pub(crate) fn tool_key_login_url_without_credentials(tool: &str) -> Option<String> {
+    let mut url = url::Url::parse(&tool_key_login_url(tool)?).ok()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.to_string())
+}
+
 /// In safe mode, refuses to fetch `ba` when its key is such a URL (see
 /// [`tool_key_login_url`]), unless global or system config declares the tool
 /// and project config does not, as for its git and tarball fetches. Call this
@@ -103,7 +114,7 @@ pub(crate) fn ensure_safe_mode_tool_url_fetch(
 fn vouched_for_by_global_config(ba: &BackendArg) -> bool {
     crate::config::is_safe_mode_global_tool(ba)
         && !crate::config::is_safe_mode_project_tool(ba)
-        && tool_key_login_url(&ba.full_without_opts())
+        && tool_key_login_url_without_credentials(&ba.full_without_opts())
             .is_none_or(|url| crate::config::is_safe_mode_global_tool_url(&url))
 }
 
@@ -123,6 +134,11 @@ mod tests {
             |url: &str| BackendArg::new("renamed-url-tool".to_string(), Some(format!("npm:{url}")));
         assert!(vouched_for_by_global_config(&tool(
             "https://pkg.example.test/new.tgz"
+        )));
+        // Install state stores the URL without credentials; global config may
+        // write it with them.
+        assert!(vouched_for_by_global_config(&tool(
+            "https://user:secret@pkg.example.test/new.tgz"
         )));
         // The backend an older install saved for the name.
         assert!(!vouched_for_by_global_config(&tool(

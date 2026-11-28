@@ -4732,7 +4732,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     // not at the one an older install or a project alias saved for the name.
     let login_url = |tool: &str| {
         let tool = crate::args::split_bracketed_opts(tool).map_or(tool, |(name, _)| name);
-        crate::backend::url_logins::tool_key_login_url(tool)
+        crate::backend::url_logins::tool_key_login_url_without_credentials(tool)
     };
     let mut global_urls = global_tools
         .iter()
