@@ -675,7 +675,7 @@ pub(super) fn write_config(path: &Path, content: &str) -> Result<bool> {
     }
     let trusted_before = config_file::trusted_before_write(path, &destination);
     file::write(&destination, content)?;
-    config_file::trust_after_write(path, trusted_before, content)?;
+    config_file::trust_after_write(trusted_before, content)?;
     Ok(!already_trusted)
 }
 
