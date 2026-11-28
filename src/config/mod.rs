@@ -2956,23 +2956,15 @@ pub static ALL_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
         .filter(|p| !is_override_config(p))
         .collect()
 });
+/// The config files discovery found but left out because they are ignored.
+///
+/// Decided by [`config_path_is_ignored`], the check discovery itself makes, so a file is listed
+/// here exactly when it is not loaded: `trusted_config_paths` matched against the project that
+/// holds a link, and a global config that the ignore of a home-directory project leaves loaded.
 pub static IGNORED_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
     load_config_paths(&DEFAULT_CONFIG_FILENAMES, true)
         .into_iter()
-        .filter(|p| {
-            let ctr = config_trust_root(p);
-            // The `ignored_config_paths` setting is a hard block; the persisted
-            // ignore list is overridden by `trusted_config_paths`, matching
-            // is_trusted so a settings-trusted config is not reported as ignored.
-            if config_file::is_config_ignored_via_setting(p) {
-                return true;
-            }
-            // A root nested in an ignored project is ignored with it, as discovery leaves it out.
-            (config_file::is_persisted_ignored(&ctr)
-                || config_file::is_persisted_ignored(p)
-                || config_file::project_is_ignored(p))
-                && !config_file::is_trusted_via_config_paths(p)
-        })
+        .filter(|p| config_path_is_ignored(p, false))
         .collect()
 });
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {

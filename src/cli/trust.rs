@@ -6,7 +6,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{Settings, config_file, config_files_in_dir, is_global_config};
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
-use crate::ui::style::display_path_escaped;
+use crate::ui::style::{self, display_path_escaped};
 use crate::{config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
@@ -531,9 +531,14 @@ pub(super) fn untrust_config_file(
             .iter()
             .filter(|root| config_file::is_trusted_in_worktrees(root))
         {
+            let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            // The command names the root: without a path it would act on the nearest config, whose
+            // root can be another one, such as a nested root left after the project's own config
+            // was removed. The path is absolute, since a quoted `~` would not expand.
             warn!(
-                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
-                display_path_escaped(&root.canonicalize().unwrap_or_else(|_| root.clone()))
+                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
+                display_path_escaped(&root),
+                style::escape_controls(&shell_words::quote(&root.to_string_lossy()))
             );
         }
     }
@@ -604,7 +609,14 @@ impl Trust {
                 display_path_escaped(&path)
             );
         }
-        let root = config_trust_root(&path);
+        let root = match self.named_dir() {
+            // A grant is recorded on the root it was made for, so naming that directory revokes
+            // it, even when the config picked in it now belongs to a nested root.
+            Some(dir) if self.untrust && config_file::is_trusted_in_worktrees(dir) => {
+                dir.to_path_buf()
+            }
+            _ => config_trust_root(&path),
+        };
         let shown = display_path_escaped(&root.canonicalize()?);
         if self.untrust {
             if config_file::untrust_in_worktrees(&root)? {
