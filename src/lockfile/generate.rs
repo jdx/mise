@@ -1,6 +1,6 @@
 //! Generate selected scope from requests with an immutable previous lockfile.
 use super::*;
-use crate::backend::static_helpers::is_weak_checksum;
+use crate::backend::static_helpers::{is_strong_pin, is_weak_checksum};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{QuietReport, SingleReport};
 use eyre::WrapErr;
@@ -456,9 +456,7 @@ pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut Plat
     use crate::backend::static_helpers::is_lock_url;
     // A checksum with no algorithm mise checks pins nothing: the download
     // checked at write gives the sha256 that replaces it.
-    let strong = |checksum: Option<&str>| {
-        checksum.is_some_and(|c| crate::hash::is_verifiable_checksum(c) && !is_weak_checksum(c))
-    };
+    let strong = |checksum: Option<&str>| checksum.is_some_and(is_strong_pin);
     let old_has_login = old.url.as_deref().is_some_and(has_login)
         || old.url_api.as_deref().is_some_and(has_login)
         || old
@@ -1756,10 +1754,11 @@ impl Drop for ProgressGuard<'_> {
 /// Gives every artifact a sha256, blake3 or sha512 checksum. One with none is
 /// downloaded and hashed. One with an md5 or sha1 checksum, which the release
 /// publisher chose and could make a second file match, is downloaded, checked
-/// against it, and pinned by its sha256 instead. A checksum taken from the
+/// against it, and pinned by its sha256 instead, as is one with no algorithm,
+/// which no download is checked against. A checksum taken from the
 /// download is confirmed, so it loses any [`ChecksumSource`](crate::lockfile::ChecksumSource) mark.
 async fn complete_artifact_checksums(info: &mut PlatformInfo) -> Result<()> {
-    if info.checksum.as_deref().is_none_or(is_weak_checksum)
+    if !info.checksum.as_deref().is_some_and(is_strong_pin)
         && let Some(url) = download_url(info)
     {
         let expected = info.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM));
@@ -1775,7 +1774,7 @@ async fn complete_artifact_checksums(info: &mut PlatformInfo) -> Result<()> {
         info.checksum_source = None;
     }
     for artifact in &mut info.additional_artifacts {
-        if artifact.checksum.as_deref().is_none_or(is_weak_checksum) {
+        if !artifact.checksum.as_deref().is_some_and(is_strong_pin) {
             let expected = artifact.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM));
             let (url, url_api) = artifact_download_urls(artifact);
             artifact.checksum = Some(

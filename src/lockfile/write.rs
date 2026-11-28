@@ -18,7 +18,7 @@ use super::generate::{
 };
 use super::*;
 use crate::backend::conda::CondaPackageInfo;
-use crate::backend::static_helpers::{is_lock_url, is_weak_checksum, lock_url};
+use crate::backend::static_helpers::{is_lock_url, is_strong_pin, is_weak_checksum, lock_url};
 use std::borrow::Cow;
 
 /// One platform of a lock entry, as a refresh resolved it.
@@ -360,7 +360,7 @@ pub(crate) async fn write_entry(
                     error: conda_check_error(&error),
                     lockfile: None,
                 })?;
-            if is_weak_checksum(&pin) {
+            if !is_strong_pin(&pin) {
                 package.checksum = Some(sha256);
             }
         }
@@ -388,7 +388,7 @@ pub(crate) async fn write_entry(
                     error: conda_check_error(&error),
                     lockfile: None,
                 })?;
-            let checksum = if is_weak_checksum(&pin) { sha256 } else { pin };
+            let checksum = if is_strong_pin(&pin) { pin } else { sha256 };
             kept_rewritten.push((
                 basename.clone(),
                 CondaPackageInfo {
@@ -483,8 +483,10 @@ fn conda_check_error(error: &eyre::Report) -> String {
 /// record would drop the pin a locked install checks the package against, and
 /// a checksum of another algorithm says nothing about the bytes it names).
 /// The record read comes first, so the pin does not depend on which entry
-/// naming it was written first. A pin carried is checked against the archive
-/// and the checksum resolved before it is written ([`write_entry`]).
+/// naming it was written first. A malformed pin, such as a bare hash with no
+/// algorithm, is not carried: no download is checked against it. A pin
+/// carried is checked against the archive and the checksum resolved before it
+/// is written ([`write_entry`]).
 fn conda_package_to_write(
     lockfile: &Lockfile,
     recorded: Option<&CondaPackageInfo>,
@@ -496,7 +498,10 @@ fn conda_package_to_write(
     if let Some(old) = recorded
         && has_login(&old.url)
         && is_lock_url(Some(&old.url), &package.url)
-        && old.checksum.is_some()
+        && old
+            .checksum
+            .as_deref()
+            .is_some_and(crate::hash::is_well_formed_checksum)
     {
         package.checksum = old.checksum.clone();
     } else if let Some(pin) = recorded
@@ -570,7 +575,7 @@ async fn check_carried_artifact_pins(
         let sha256 = artifact_checksum(&download, api.as_deref(), headers, &expected)
             .await
             .map_err(|error| (lock_url(&url), pin.clone(), error))?;
-        if is_weak_checksum(&pin) {
+        if !is_strong_pin(&pin) {
             written.checksum = Some(sha256);
         }
         written.checksum_source = None;
@@ -614,7 +619,7 @@ async fn check_carried_artifact_pins(
         let sha256 = artifact_checksum(&download, api.as_deref(), headers, &expected)
             .await
             .map_err(|error| (lock_url(&artifact.url), pin.clone(), error))?;
-        if is_weak_checksum(&pin) {
+        if !is_strong_pin(&pin) {
             artifact.checksum = Some(sha256);
         }
         artifact.checksum_source = None;
@@ -745,7 +750,8 @@ mod tests {
     /// A conda package pinned with the channel's login keeps its pin once the
     /// login is left out. The package is downloaded with the login a locked
     /// install of the tool sends, checked, and an md5 pin becomes the sha256;
-    /// other bytes fail the update and name the package.
+    /// other bytes fail the update and name the package. A bare hash pins
+    /// nothing, so it is not kept over the sha256 the channel gives.
     #[tokio::test]
     async fn a_conda_pin_recorded_with_a_login_is_checked_with_the_locked_login() {
         let mut server = mockito::Server::new_async().await;
@@ -759,7 +765,12 @@ mod tests {
         let request = request("conda:fixture", Some(&channel));
         let options = BTreeMap::new();
         let url = format!("{}/channel/linux-64/zlib-1.3-h0_0.conda", server.url());
-        for (pin, ok) in [(ARTIFACT_MD5, true), (OTHER_SHA256, false)] {
+        let bare = ARTIFACT_SHA256.trim_start_matches("sha256:");
+        for (pin, channel_checksum, ok) in [
+            (ARTIFACT_MD5, None, true),
+            (bare, Some(ARTIFACT_SHA256), true),
+            (OTHER_SHA256, None, false),
+        ] {
             let mut lockfile = Lockfile::default();
             lockfile.set_conda_package(
                 PLATFORM,
@@ -775,7 +786,7 @@ mod tests {
                 "zlib-1.3-h0_0".to_string(),
                 CondaPackageInfo {
                     url: url.clone(),
-                    checksum: None,
+                    checksum: channel_checksum.map(str::to_string),
                     computed: false,
                 },
             )]);
@@ -1158,6 +1169,8 @@ mod tests {
     /// A `mise lock` merge that resolves an entry without a checksum keeps the
     /// pin the lockfile has. When the record changes, that pin is checked
     /// against the artifact: other bytes fail and leave the entry as it was.
+    /// A bare hash, which names no algorithm to check, becomes the sha256 of
+    /// the download; it used to be kept unchecked.
     #[tokio::test]
     async fn a_merge_checks_the_pin_it_keeps_from_the_lockfile() {
         let dir = tempfile::tempdir().unwrap();
@@ -1166,7 +1179,12 @@ mod tests {
         let url = url::Url::from_file_path(&path).unwrap().to_string();
         let request = request("http:fixture", None);
         let options = BTreeMap::new();
-        for (pin, ok) in [(ARTIFACT_SHA256, true), (OTHER_SHA256, false)] {
+        let bare = ARTIFACT_SHA256.trim_start_matches("sha256:");
+        for (pin, written) in [
+            (ARTIFACT_SHA256, Some(ARTIFACT_SHA256)),
+            (bare, Some(ARTIFACT_SHA256)),
+            (OTHER_SHA256, None),
+        ] {
             let mut lockfile = Lockfile::default();
             lockfile.set_platform_info(
                 "fixture",
@@ -1198,10 +1216,13 @@ mod tests {
             );
             let mut update = LockfileUpdate::merging(&lockfile);
             let result = apply_lock_result(&mut lockfile, &mut update, &request, resolution).await;
-            if ok {
+            if let Some(checksum) = written {
                 assert!(result.unwrap());
                 let written = lockfile.platform_info("fixture", "1.0", &options, PLATFORM);
-                assert_eq!(written.and_then(|info| info.checksum.as_deref()), Some(pin));
+                assert_eq!(
+                    written.and_then(|info| info.checksum.as_deref()),
+                    Some(checksum)
+                );
             } else {
                 let error = result.unwrap_err();
                 assert!(leaves_lockfile_unwritten(&error), "{error:#}");

@@ -1830,10 +1830,10 @@ async fn locked_download_checksum(
     fetched
         .await
         .wrap_err_with(|| crate::backend::github::lost_login_error(&download.name, &url))?;
-    if checksum.as_deref().is_none_or(|checksum| {
-        !crate::hash::is_verifiable_checksum(checksum)
-            || crate::backend::static_helpers::is_weak_checksum(checksum)
-    }) {
+    if !checksum
+        .as_deref()
+        .is_some_and(crate::backend::static_helpers::is_strong_pin)
+    {
         *checksum = Some(format!(
             "sha256:{}",
             crate::hash::file_hash_sha256(&path, None)?
