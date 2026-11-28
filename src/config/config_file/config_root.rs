@@ -201,11 +201,13 @@ pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
 /// The project around the config at `path` when the project its name gives is itself a link,
 /// such as `sub/mise.toml` below a `sub` that links out of the checkout: [`linked_project`]
 /// looks only below that directory, so the link at its top is no one's content. The project is
-/// taken from the directory that holds the link, and again from there while that is a link too.
+/// the nearest directory above the link that is a project of its own (see [`is_project_dir`]),
+/// and again the one above that while it is a link too.
 ///
-/// The home directory and the directories above it are where the user put them, not content
-/// of a project, so a link there is not stepped out of. Global and system config are exempt,
-/// as for [`linked_project`].
+/// A link that no project holds, such as `~/src/proj` linked to `/data/proj`, is where the user
+/// put the project, so the linked directory stays the project and `None` is returned. The home
+/// directory and the directories above it are never such a project: global config makes the home
+/// directory look like one. Global and system config are exempt, as for [`linked_project`].
 pub(crate) fn project_around_linked_root(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) {
         return None;
@@ -213,14 +215,27 @@ pub(crate) fn project_around_linked_root(path: &Path) -> Option<PathBuf> {
     let path = path.absolutize().ok()?.to_path_buf();
     let mut project = outer_project(&path);
     let mut around = None;
-    while is_link(&project) && !crate::dirs::HOME.starts_with(&project) {
-        let Some(parent) = project.parent() else {
+    while is_link(&project) {
+        let Some(enclosing) = project
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !crate::dirs::HOME.starts_with(dir))
+            .map(|dir| project_by_name(&dir.join("mise.toml")))
+            .find(|dir| is_project_dir(dir))
+        else {
             break;
         };
-        project = project_by_name(&parent.join("mise.toml"));
-        around = Some(project.clone());
+        project = enclosing.clone();
+        around = Some(enclosing);
     }
     around
+}
+
+/// Whether `dir` is a project: it holds config mise would load there, for any `MISE_ENV`, or it
+/// was trusted itself. A directory that only holds other projects is neither.
+fn is_project_dir(dir: &Path) -> bool {
+    !crate::config::config_files_in_dir_for_any_env(dir).is_empty()
+        || super::has_own_trust_record(dir)
 }
 
 pub fn config_root(path: &Path) -> PathBuf {

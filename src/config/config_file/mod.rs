@@ -1262,6 +1262,13 @@ pub fn is_trusted(path: &Path) -> bool {
     is_trusted_with(path, Settings::get().paranoid.config())
 }
 
+/// Whether `dir` has a trust record of its own, as `mise trust` there writes. Trust it gets from
+/// a trusted directory above it, `trusted_config_paths`, or CI is not counted: those trust every
+/// directory below them, so they do not say that `dir` is a project.
+pub(crate) fn has_own_trust_record(dir: &Path) -> bool {
+    TrustRecord::find(&record_identity(dir)).owned
+}
+
 /// Whether an env file has content-bound trust, which a trusted project config does not give.
 pub fn is_env_file_trusted(path: &Path) -> bool {
     match path.canonicalize() {
