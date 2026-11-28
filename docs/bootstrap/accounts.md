@@ -124,7 +124,9 @@ account as a file owner with `--only`, include both parts:
 ## Reference
 
 Account names use at most 32 ASCII letters, digits, `_`, or `-`, start with a
-letter or `_`, and may end with `$`.
+letter or `_`, and may end with `$`. A user's `group` and `groups` may also name
+an existing group with dots, such as macOS's `com.apple.access_ssh`. Two
+present accounts of the same kind cannot declare the same `uid` or `gid`.
 
 User fields:
 
@@ -194,7 +196,7 @@ owns. The account differs from one that macOS creates for a person:
 Some fields work differently on macOS:
 
 - `uid` and `gid` are required to create a user or group, because `dscl` does
-  not choose IDs. Pick an ID that no account uses: Apple's own accounts use IDs
+  not choose IDs, and does not stop two records from sharing one. Pick an ID that no account uses: Apple's own accounts use IDs
   below 500 and add new ones in macOS updates, and people's accounts start at 501. If the ID is taken, mise reports the resource as `unknown` and does not
   apply it.
 - mise does not change the `uid` or `gid` of an existing account. A declaration
@@ -202,6 +204,9 @@ Some fields work differently on macOS:
 - `groups` compares and adds direct memberships, the ones a group lists in
   `GroupMembership`. Memberships that macOS grants to every account, such as
   `everyone` and `localaccounts`, are neither listed nor compared.
+- If creating an account fails partway, mise deletes the half-written record,
+  so the next run creates it again. A new user's home directory is created
+  before its record.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
 - `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS

@@ -113,7 +113,7 @@ assert "dscl . -read /Users/$name UniqueID" "UniqueID: $id"
 assert "dscl . -read /Users/$name PrimaryGroupID" "PrimaryGroupID: $id"
 assert "dscl . -read /Groups/$name PrimaryGroupID" "PrimaryGroupID: $id"
 assert "dscl . -read /Users/$name UserShell" "UserShell: /usr/bin/false"
-assert "dscl . -read /Users/$name IsHidden" "IsHidden: 1"
+assert "dscl . -read /Users/$name IsHidden" "dsAttrTypeNative:IsHidden: 1"
 assert "id -gn $name" "$name"
 assert_contains "dsmemberutil checkmembership -U $name -G admin" "not a member"
 assert "stat -f %Su:%Sg:%Lp $managed_home" "$name:$name:700"
@@ -124,7 +124,7 @@ assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"
 # Managed fields are updated in place; the ID never is.
 write_config false
 assert_succeed "mise bootstrap accounts apply --yes"
-assert "dscl . -read /Users/$name IsHidden" "IsHidden: 0"
+assert "dscl . -read /Users/$name IsHidden" "dsAttrTypeNative:IsHidden: 0"
 sed -i '' "s/^uid = $id/uid = $((id + 100))/" mise.toml
 assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
 

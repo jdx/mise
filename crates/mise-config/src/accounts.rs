@@ -90,10 +90,10 @@ pub struct UserTomlConfig {
     #[schemars(range(max = 4294967295u32))]
     pub uid: Option<u32>,
     /// primary group; required for a present user
-    #[schemars(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_-]*\$?$"))]
+    #[schemars(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$"))]
     pub group: Option<String>,
     /// supplementary groups
-    #[schemars(inner(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_-]*\$?$")))]
+    #[schemars(inner(length(max = 32), regex(pattern = r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")))]
     pub groups: Option<Vec<String>>,
     /// remove the user from supplementary groups not listed in groups
     #[serde(default)]

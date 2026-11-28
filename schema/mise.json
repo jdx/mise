@@ -10585,7 +10585,7 @@
                 "type": "string",
                 "description": "primary group; required for a present user",
                 "maxLength": 32,
-                "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
               },
               "groups": {
                 "type": "array",
@@ -10593,7 +10593,7 @@
                 "items": {
                   "type": "string",
                   "maxLength": 32,
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
                 }
               },
               "exclusive_groups": {

@@ -423,7 +423,7 @@ impl UserRequest {
         }
         validate_user_for_platform(platform, &name, &config)?;
         if let Some(group) = &config.group {
-            validate_name("group", group)?;
+            validate_group_reference(group)?;
         }
         if let Some(path) = &config.home {
             validate_account_path(&name, "home", path)?;
@@ -444,7 +444,7 @@ impl UserRequest {
                 groups
                     .into_iter()
                     .map(|group| {
-                        validate_name("group", &group)?;
+                        validate_group_reference(&group)?;
                         Ok(group)
                     })
                     .collect::<Result<BTreeSet<_>>>()
@@ -729,6 +729,36 @@ fn validate_user_for_platform(
 }
 
 fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<()> {
+    // Each request checks its ID against the account database on its own,
+    // so two new accounts could otherwise both claim the same free ID.
+    let mut gids = IndexMap::new();
+    for group in groups
+        .iter()
+        .filter(|group| group.state == AccountState::Present)
+    {
+        if let Some(gid) = group.gid
+            && let Some(other) = gids.insert(gid, group.name.as_str())
+        {
+            bail!(
+                "bootstrap groups '{other}' and '{}' both declare gid {gid}",
+                group.name
+            );
+        }
+    }
+    let mut uids = IndexMap::new();
+    for user in users
+        .iter()
+        .filter(|user| user.state == AccountState::Present)
+    {
+        if let Some(uid) = user.uid
+            && let Some(other) = uids.insert(uid, user.name.as_str())
+        {
+            bail!(
+                "bootstrap users '{other}' and '{}' both declare uid {uid}",
+                user.name
+            );
+        }
+    }
     let managed_groups = groups
         .iter()
         .map(|group| (group.name.as_str(), group.state))
@@ -866,9 +896,30 @@ fn describe_user(
 }
 
 fn validate_name(kind: &str, name: &str) -> Result<()> {
+    if !is_valid_name(name, false) {
+        bail!(
+            "invalid bootstrap {kind} name '{name}': use at most 32 ASCII letters, digits, '_' or '-', with an optional trailing '$'"
+        );
+    }
+    Ok(())
+}
+
+/// A group a user names in `group` or `groups`. It may also be an existing
+/// group that mise does not create, so dots are allowed, as in macOS groups
+/// such as `com.apple.access_ssh`.
+fn validate_group_reference(name: &str) -> Result<()> {
+    if !is_valid_name(name, true) {
+        bail!(
+            "invalid bootstrap group name '{name}': use at most 32 ASCII letters, digits, '_', '-' or '.', with an optional trailing '$'"
+        );
+    }
+    Ok(())
+}
+
+fn is_valid_name(name: &str, allow_dot: bool) -> bool {
     let base = name.strip_suffix('$').unwrap_or(name);
     let mut characters = base.chars();
-    let valid = !name.is_empty()
+    !name.is_empty()
         && name.len() <= 32
         && characters
             .next()
@@ -876,15 +927,10 @@ fn validate_name(kind: &str, name: &str) -> Result<()> {
         && characters.all(|character| {
             character == '_'
                 || character == '-'
+                || (allow_dot && character == '.')
                 || character.is_ascii_digit()
                 || character.is_ascii_alphabetic()
-        });
-    if !valid {
-        bail!(
-            "invalid bootstrap {kind} name '{name}': use at most 32 ASCII letters, digits, '_' or '-', with an optional trailing '$'"
-        );
-    }
-    Ok(())
+        })
 }
 
 fn validate_account_path(name: &str, field: &str, path: &std::path::Path) -> Result<()> {
@@ -1038,13 +1084,36 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     if plan.platform != Platform::current() {
         bail!("account plan is for {:?}, not this host", plan.platform);
     }
-    let result = plan.actions.into_iter().try_for_each(|action| {
-        let steps = match plan.platform {
-            Platform::Linux => vec![action.linux_step()],
-            Platform::Macos => action.macos_steps(&DsclDirectory)?,
-        };
-        steps.into_iter().try_for_each(AccountStep::run)
-    });
+    let result = plan
+        .actions
+        .into_iter()
+        .try_for_each(|action| match plan.platform {
+            Platform::Linux => action.linux_step().run(),
+            Platform::Macos => {
+                let rollback = action.macos_rollback();
+                let mut wrote_record = false;
+                let result = action.macos_steps(&DsclDirectory).and_then(|steps| {
+                    steps.into_iter().try_for_each(|step| {
+                        let is_record = matches!(step, AccountStep::Run { .. });
+                        step.run()?;
+                        wrote_record |= is_record;
+                        Ok(())
+                    })
+                });
+                if result.is_err()
+                    && wrote_record
+                    && let Some(rollback) = rollback
+                {
+                    // `dscl` writes a record one attribute at a time. Remove a
+                    // half-created one, so the next run creates it again instead
+                    // of seeing an account that exists.
+                    if let Err(error) = rollback.run() {
+                        warn!("failed to remove a partially created account: {error}");
+                    }
+                }
+                result
+            }
+        });
     if plan.platform == Platform::Macos {
         // Later parts of this run, such as files owned by a new account, look
         // the account up by name; do not let a cached miss answer them.
@@ -1234,6 +1303,16 @@ impl AccountAction {
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let record = format!("/Users/{name}");
                 let home_path = home.clone().unwrap_or_else(|| PathBuf::from(MACOS_NO_HOME));
+                // The home comes first: the plan compares only the home path
+                // of an existing user, so a home that failed after the record
+                // was written would never be created on a later run.
+                if create_home && let Some(path) = &home {
+                    steps.push(AccountStep::CreateHome {
+                        path: path.clone(),
+                        uid,
+                        gid,
+                    });
+                }
                 steps.push(dscl(&["-create", &record]));
                 steps.push(dscl(&["-create", &record, "UniqueID", &uid.to_string()]));
                 steps.push(dscl(&[
@@ -1272,9 +1351,6 @@ impl AccountAction {
                 }
                 for group in groups {
                     steps.push(dseditgroup("-a", &name, &group));
-                }
-                if create_home && let Some(path) = home {
-                    steps.push(AccountStep::CreateHome { path, uid, gid });
                 }
             }
             Self::UpdateUser {
@@ -1344,6 +1420,17 @@ impl AccountAction {
             }
         }
         Ok(steps)
+    }
+}
+
+impl AccountAction {
+    /// The step that undoes a macOS create that failed partway.
+    fn macos_rollback(&self) -> Option<AccountStep> {
+        match self {
+            Self::CreateGroup { name, .. } => Some(dscl(&["-delete", &format!("/Groups/{name}")])),
+            Self::CreateUser { name, .. } => Some(dscl(&["-delete", &format!("/Users/{name}")])),
+            _ => None,
+        }
     }
 }
 
@@ -1419,23 +1506,34 @@ impl MacosDirectory for DsclDirectory {
     }
 }
 
-/// Run a read-only `dscl .` query. A missing record or key is not an error:
-/// it prints nothing that the parsers below match.
+/// Run a read-only `dscl .` query. A missing key in `-read` and a `-search`
+/// with no matches both succeed with nothing for the parsers below to match;
+/// any failure, such as a missing record, is an error.
 fn dscl_read(args: &[&str]) -> Result<String> {
     let output = Command::new("/usr/bin/dscl")
         .arg(".")
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .output()?;
+    if !output.status.success() {
+        bail!(
+            "dscl . {} failed with {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The value of a single-valued attribute in `dscl -read` output
-/// (`Key: value`).
+/// (`Key: value`). Attributes outside Apple's standard set, such as
+/// `IsHidden`, are printed as `dsAttrTypeNative:Key: value`.
 fn parse_dscl_attribute(output: &str, key: &str) -> Option<String> {
     output.lines().find_map(|line| {
-        line.strip_prefix(key)?
+        line.strip_prefix("dsAttrTypeNative:")
+            .unwrap_or(line)
+            .strip_prefix(key)?
             .strip_prefix(':')
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -1826,6 +1924,11 @@ mod tests {
                 .macos_steps(&EMPTY_DIRECTORY)
                 .unwrap(),
             vec![
+                AccountStep::CreateHome {
+                    path: PathBuf::from("/opt/mise-ci/home"),
+                    uid: 450,
+                    gid: 450,
+                },
                 run("dscl", &[".", "-create", record]),
                 run("dscl", &[".", "-create", record, "UniqueID", "450"]),
                 run("dscl", &[".", "-create", record, "PrimaryGroupID", "450"]),
@@ -1860,11 +1963,6 @@ mod tests {
                         "_developer"
                     ]
                 ),
-                AccountStep::CreateHome {
-                    path: PathBuf::from("/opt/mise-ci/home"),
-                    uid: 450,
-                    gid: 450,
-                },
             ]
         );
     }
@@ -1968,6 +2066,74 @@ mod tests {
     }
 
     #[test]
+    fn rejects_two_accounts_with_one_id() {
+        let groups = vec![
+            group(Platform::Macos, Some(450), GroupInspection::Missing),
+            GroupRequest {
+                name: "other".to_string(),
+                ..group(Platform::Macos, Some(450), GroupInspection::Missing)
+            },
+        ];
+        let error = validate_requests(&groups, &[]).unwrap_err();
+        assert!(error.to_string().contains("both declare gid 450"));
+
+        let mut first = user(Platform::Macos, UserInspection::Missing);
+        first.uid = Some(450);
+        first.group = Some("staff".to_string());
+        let mut second = first.clone();
+        second.name = "other".to_string();
+        let error = validate_requests(&[], &[first.clone(), second.clone()]).unwrap_err();
+        assert!(error.to_string().contains("both declare uid 450"));
+
+        // An absent account's ID is not claimed.
+        second.state = AccountState::Absent;
+        assert!(validate_requests(&[], &[first, second]).is_ok());
+    }
+
+    #[test]
+    fn group_references_may_contain_dots() {
+        let request = UserRequest::from_toml(
+            Platform::Macos,
+            "mise-dotted-group-test".to_string(),
+            UserTomlConfig {
+                uid: Some(4450),
+                group: Some("staff".to_string()),
+                groups: Some(vec!["com.apple.access_ssh".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            request.groups,
+            Some(BTreeSet::from(["com.apple.access_ssh".to_string()]))
+        );
+        // Names mise creates stay strict.
+        assert!(validate_name("group", "com.example").is_err());
+        assert!(validate_group_reference(".hidden").is_err());
+    }
+
+    #[test]
+    fn macos_rolls_back_only_created_records() {
+        assert_eq!(
+            AccountAction::RemoveUser {
+                name: "example".to_string(),
+                remove_home: false,
+            }
+            .macos_rollback(),
+            None
+        );
+        assert_eq!(
+            AccountAction::CreateGroup {
+                name: "example".to_string(),
+                gid: Some(450),
+                system: false,
+            }
+            .macos_rollback(),
+            Some(run("dscl", &[".", "-delete", "/Groups/example"]))
+        );
+    }
+
+    #[test]
     fn parses_dscl_output() {
         let search = "_appserverusr\t\tGroupMembership = (\n    \"_mbsetupuser\",\n    jdx\n)\nadmin\t\tGroupMembership = (\n    root,\n    jdx\n)\n";
         assert_eq!(parse_dscl_search(search), vec!["_appserverusr", "admin"]);
@@ -1982,6 +2148,10 @@ mod tests {
         );
         assert_eq!(
             parse_dscl_attribute("IsHidden: 1\n", "IsHidden").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            parse_dscl_attribute("dsAttrTypeNative:IsHidden: 1\n", "IsHidden").as_deref(),
             Some("1")
         );
     }
