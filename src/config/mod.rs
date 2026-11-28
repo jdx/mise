@@ -4201,7 +4201,10 @@ pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool
         || config_file::is_persisted_ignored(path)
         || config_file::project_is_ignored(path)
     {
-        return !config_file::is_trusted_via_config_paths(path);
+        // Config reached through a link in a project is trusted as that project, so the setting
+        // is matched against the project, as loading it does, not where the link leads.
+        let project = config_file::config_root::linked_project(path);
+        return !config_file::is_trusted_via_config_paths(project.as_deref().unwrap_or(path));
     }
     false
 }

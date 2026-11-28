@@ -1242,11 +1242,13 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     let record = TrustRecord::find(canonical);
     // An env file approved as one is approved for that, never as config: the same path can
     // load as config through a link, a directory that replaced it or a filename setting.
-    // Only `trusted_config_paths`, which global config sets, trusts it as config. Such a file
-    // is never remembered as trusted, so the memo above cannot answer for it.
+    // Only `trusted_config_paths`, which global config sets, trusts it as config, and global
+    // config stays trusted where it is: approving it as an env file (through a project `.env`
+    // linked to it, or a record an older version wrote) takes nothing from it. Such a file is
+    // never remembered as trusted, so the memo above cannot answer for it.
     let env_file_approval = kind == TrustAs::Config && record.is_env_file_approval();
     let trusted = if env_file_approval {
-        trusted_config_path_matches(canonical)
+        is_global_config_trusted(path, canonical) || trusted_config_path_matches(canonical)
     } else {
         // `trusted_config_paths` is trusted by configuration and overrides the
         // persisted ignore list (a dismissed trust prompt or `mise trust
@@ -1278,6 +1280,12 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
 fn root_is_ignored(path: &Path, canonicalized_path: &Path) -> bool {
     !canonicalized_path.is_dir()
         && (is_persisted_ignored(&config_trust_root(path)) || project_is_ignored(path))
+}
+
+/// Whether `path` is trusted as global config, which is trusted by where it is unless its own
+/// path is on the ignore list, as [`is_trusted_without_config_paths`] decides it.
+fn is_global_config_trusted(path: &Path, canonicalized_path: &Path) -> bool {
+    !is_canonical_path_persisted_ignored(canonicalized_path) && config::is_global_config(path)
 }
 
 /// The trust rules that need no `trusted_config_paths` lookup.

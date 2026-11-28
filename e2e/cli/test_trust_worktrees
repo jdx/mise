@@ -103,3 +103,18 @@ assert_fail "MISE_PARANOID=1 mise trust --worktrees" "paranoid"
 assert_fail "MISE_PARANOID=config mise trust --worktrees" "paranoid"
 # and the other categories alone leave it available
 assert_contains "MISE_PARANOID=env_files mise trust --worktrees 2>&1" "in all worktrees"
+
+# untrusting the project warns about a grant on the project when the config it
+# picks is in a nested root
+cd .. || exit 1
+mkdir -p nested-grant/.mise/conf.d/app
+cd nested-grant || exit 1
+git init -q .
+echo '[env]' >mise.toml
+echo '[env]' >.mise/conf.d/app/mise.toml
+git add -A
+git_e2e commit -qm init
+assert_contains "mise trust --worktrees 2>&1" "trusted ~/workdir/nested-grant in all worktrees"
+rm mise.toml
+mise trust
+assert_contains "mise untrust 2>&1" "~/workdir/nested-grant is trusted in all worktrees"
