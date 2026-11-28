@@ -564,6 +564,10 @@ pub(super) fn resolve_config_file(config_file: Option<&PathBuf>) -> Result<Optio
             display_path_escaped(config_file)
         );
     }
+    // Resolving to a trust root drops a `..` by name, while the system resolves one that goes up
+    // from a link beside where the link leads: the root would be another directory than the one
+    // the path names. Refused in either mode, before a record is written or removed.
+    config_file::refuse_config_through_parent_dir_out_of_link(config_file)?;
     Ok(Some(if config_file.is_dir() {
         config_files_in_dir(config_file)
             .last()
