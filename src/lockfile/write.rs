@@ -298,7 +298,15 @@ pub(crate) async fn write_entry(
             let Some(pin) = package.checksum.clone() else {
                 continue;
             };
-            if unchanged {
+            let carried = package.checksum != resolved.checksum;
+            // A weak pin carried over the strong checksum the channel now
+            // gives is checked and upgraded, even in a record the entry named.
+            let upgraded = carried
+                && is_weak_checksum(&pin)
+                && resolved.checksum.as_deref().is_some_and(|checksum| {
+                    crate::hash::is_well_formed_checksum(checksum) && !is_weak_checksum(checksum)
+                });
+            if unchanged && !upgraded {
                 continue;
             }
             // The record replaced, for the same URL, pinned with another
@@ -309,7 +317,6 @@ pub(crate) async fn write_entry(
                 .and_then(|existing| existing.checksum.clone())
                 .filter(|existing| crate::hash::is_well_formed_checksum(existing))
                 .filter(|existing| checksum_algorithm(existing) != checksum_algorithm(&pin));
-            let carried = package.checksum != resolved.checksum;
             if !carried && replaced.is_none() {
                 continue;
             }
@@ -812,6 +819,83 @@ mod tests {
             .await;
             if ok {
                 assert!(result.unwrap());
+                assert_eq!(
+                    lockfile.get_conda_package(PLATFORM, "zlib-1.3-h0_0"),
+                    Some(&resolved)
+                );
+            } else {
+                let error = result.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(leaves_lockfile_unwritten(&error), "{message}");
+                assert!(message.contains("conda package zlib-1.3-h0_0"), "{message}");
+                assert_eq!(format!("{lockfile:?}"), format!("{before:?}"));
+            }
+        }
+    }
+
+    /// An entry that already names a package the lockfile pinned by md5 has
+    /// its record upgraded to the sha256 the channel now gives, once the
+    /// archive matches both, rather than keep the md5 pin as it was.
+    #[tokio::test]
+    async fn a_named_conda_record_pinned_by_md5_is_upgraded_to_the_channel_sha256() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/channel/linux-64/zlib-1.3-h0_0.conda")
+            .with_body("artifact")
+            .create_async()
+            .await;
+        let request = request("conda:fixture", Some(&format!("{}/channel", server.url())));
+        let options = BTreeMap::new();
+        let url = format!("{}/channel/linux-64/zlib-1.3-h0_0.conda", server.url());
+        let info = PlatformInfo {
+            url: Some(format!(
+                "{}/channel/linux-64/fixture-1.0-h0_0.conda",
+                server.url()
+            )),
+            checksum: Some(OTHER_SHA256.into()),
+            conda_deps: Some(vec!["zlib-1.3-h0_0".into()]),
+            ..Default::default()
+        };
+        let other_md5 = "md5:00000000000000000000000000000000";
+        for (pin, ok) in [(ARTIFACT_MD5, true), (other_md5, false)] {
+            let mut lockfile = Lockfile::default();
+            lockfile.set_platform_info(
+                "fixture",
+                "1.0",
+                Some("conda:fixture"),
+                &options,
+                PLATFORM,
+                info.clone(),
+            );
+            lockfile.set_conda_package(
+                PLATFORM,
+                "zlib-1.3-h0_0",
+                CondaPackageInfo {
+                    url: url.clone(),
+                    checksum: Some(pin.into()),
+                },
+            );
+            let before = lockfile.clone();
+            let resolved = CondaPackageInfo {
+                url: url.clone(),
+                checksum: Some(ARTIFACT_SHA256.into()),
+            };
+            let conda = BTreeMap::from([("zlib-1.3-h0_0".to_string(), resolved.clone())]);
+            let mut update = LockfileUpdate::merging(&lockfile);
+            let result = write_entry(
+                &mut lockfile,
+                &mut update,
+                entry(
+                    &request,
+                    "conda:fixture",
+                    &options,
+                    Some(info.clone()),
+                    conda,
+                ),
+            )
+            .await;
+            if ok {
+                result.unwrap();
                 assert_eq!(
                     lockfile.get_conda_package(PLATFORM, "zlib-1.3-h0_0"),
                     Some(&resolved)
