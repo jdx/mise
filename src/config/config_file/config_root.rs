@@ -198,6 +198,31 @@ pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
         .min_by_key(|project| project.components().count())
 }
 
+/// The project around the config at `path` when the project its name gives is itself a link,
+/// such as `sub/mise.toml` below a `sub` that links out of the checkout: [`linked_project`]
+/// looks only below that directory, so the link at its top is no one's content. The project is
+/// taken from the directory that holds the link, and again from there while that is a link too.
+///
+/// The home directory and the directories above it are where the user put them, not content
+/// of a project, so a link there is not stepped out of. Global and system config are exempt,
+/// as for [`linked_project`].
+pub(crate) fn project_around_linked_root(path: &Path) -> Option<PathBuf> {
+    if is_global_config(path) {
+        return None;
+    }
+    let path = path.absolutize().ok()?.to_path_buf();
+    let mut project = outer_project(&path);
+    let mut around = None;
+    while is_link(&project) && !crate::dirs::HOME.starts_with(&project) {
+        let Some(parent) = project.parent() else {
+            break;
+        };
+        project = project_by_name(&parent.join("mise.toml"));
+        around = Some(project.clone());
+    }
+    around
+}
+
 pub fn config_root(path: &Path) -> PathBuf {
     let path = path
         .absolutize()
