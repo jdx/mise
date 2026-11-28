@@ -363,10 +363,12 @@ fn recorded_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .into_iter()
         .filter(|recorded| {
             // A record names a root, not a config in it, so ask where a config there would go.
+            // That is decided from the recorded path's components alone: a link that has since
+            // replaced the root must not take its record out of the project, or the approval
+            // would outlive the project's and count again once the directory comes back.
             let probe = recorded.join("mise.toml");
             !known.contains(recorded)
-                && config_trust_root(&probe) == *recorded
-                && config_file::config_root::nested_root_project(&probe).as_ref() == Some(&project)
+                && config_file::config_root::project_by_name(&probe) == project
         })
         .collect()
 }
@@ -511,7 +513,7 @@ pub(super) fn untrust_config_file(
     if !Settings::get().paranoid.config() && config_file::is_trusted_in_worktrees(&cfr) {
         warn!(
             "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
-            display_path(&cfr)
+            display_path_escaped(&cfr)
         );
     }
 
@@ -578,11 +580,11 @@ impl Trust {
         if is_global_config(&path) {
             bail!(
                 "{} is global config, which is always trusted.",
-                display_path(&path)
+                display_path_escaped(&path)
             );
         }
         let root = config_trust_root(&path);
-        let shown = display_path(root.canonicalize()?);
+        let shown = display_path_escaped(&root.canonicalize()?);
         if self.untrust {
             if config_file::untrust_in_worktrees(&root)? {
                 info!("untrusted {shown} in all worktrees");
@@ -604,7 +606,7 @@ impl Trust {
         };
         info!(
             "trusted {shown} in all worktrees of {}",
-            display_path(&repo)
+            display_path_escaped(&repo)
         );
         Ok(())
     }

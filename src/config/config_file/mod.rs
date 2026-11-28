@@ -649,12 +649,10 @@ fn looks_like_config_file(path: &Path) -> bool {
     if path.is_dir() {
         return true;
     }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    if path.file_name().and_then(|name| name.to_str()).is_none() {
         return true;
-    };
-    name.ends_with(".toml") && (name.contains("mise") || name == "config.toml")
-        || name.contains("tool-versions")
-        || config::has_own_config_filename(path)
+    }
+    config::has_own_config_filename(path)
 }
 
 /// The project directory `path` belongs to, whatever paranoid mode makes its trust root: the
