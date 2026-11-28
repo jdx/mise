@@ -1312,11 +1312,13 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     let record = TrustRecord::find(canonical);
     // An env file approved as one is approved for that, never as config: the same path can
     // load as config through a link, a directory that replaced it or a filename setting.
-    // Only `trusted_config_paths`, which global config sets, trusts it as config. Such a file
-    // is never remembered as trusted, so the memo above cannot answer for it.
+    // Only `trusted_config_paths`, which global config sets, trusts it as config, and global
+    // config stays trusted where it is: approving it as an env file (through a project `.env`
+    // linked to it, or a record an older version wrote) takes nothing from it. Such a file is
+    // never remembered as trusted, so the memo above cannot answer for it.
     let env_file_approval = kind == TrustAs::Config && record.is_env_file_approval();
     let trusted = if env_file_approval {
-        trusted_config_path_matches(canonical)
+        is_global_config_trusted(path, canonical) || trusted_config_path_matches(canonical)
     } else {
         // `trusted_config_paths` is trusted by configuration and overrides the
         // persisted ignore list (a dismissed trust prompt or `mise trust
@@ -1348,6 +1350,12 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
 fn root_is_ignored(path: &Path, canonicalized_path: &Path) -> bool {
     !canonicalized_path.is_dir()
         && (is_persisted_ignored(&config_trust_root(path)) || project_is_ignored(path))
+}
+
+/// Whether `path` is trusted as global config, which is trusted by where it is unless its own
+/// path is on the ignore list, as [`is_trusted_without_config_paths`] decides it.
+fn is_global_config_trusted(path: &Path, canonicalized_path: &Path) -> bool {
+    !is_canonical_path_persisted_ignored(canonicalized_path) && config::is_global_config(path)
 }
 
 /// The trust rules that need no `trusted_config_paths` lookup.
@@ -1902,9 +1910,16 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     // The project is the one a config in this directory would be found in. A file mise does not
     // look for there, such as `.mise/mise.local.toml`, is its own root by name, which would leave
     // a linked `.mise` out of the directories checked; the config mise reads there, here
-    // `.mise/config.toml`, takes it back to the project around it, as for a lockfile.
-    let linked_project =
-        config_root::linked_project(path).or_else(|| config_root::linked_lockfile_project(&abs));
+    // `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are
+    // asked and the outermost project wins: a link at the file alone makes that file's own root,
+    // `.mise`, its project, and `.mise` may itself be a link out of the project.
+    let linked_project = [
+        config_root::linked_project(path),
+        config_root::linked_lockfile_project(&abs),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|project| project.components().count());
     let dir_leads_out = linked_project.is_some_and(|project| {
         let project = project.canonicalize().ok();
         !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))

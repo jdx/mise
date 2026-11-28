@@ -4177,6 +4177,19 @@ fn global_config_spelling(path: &Path) -> Option<PathBuf> {
     // `~/.config/mise/config.toml` is: the write creates the file the link leads to, so that is
     // the one compared with the global config directories.
     let real = resolve_for_write(path)?;
+    // Discovery's lookup reuses resolutions made earlier in the command, so a file that has
+    // become a link to the configured global or system config file since then is compared with
+    // those files here, resolved again.
+    if let Some(configured) = [
+        env::MISE_GLOBAL_CONFIG_FILE.as_deref(),
+        env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|configured| file::same_file(configured, &real))
+    {
+        return Some(configured.to_path_buf());
+    }
     let dir = real.parent()?;
     let name = real.file_name()?;
     // The config directory, or its `conf.d`, may not exist yet either, as when it is inside the
@@ -4433,7 +4446,10 @@ pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool
         || config_file::is_persisted_ignored(path)
         || config_file::project_is_ignored(path)
     {
-        return !config_file::is_trusted_via_config_paths(path);
+        // Config reached through a link in a project is trusted as that project, so the setting
+        // is matched against the project, as loading it does, not where the link leads.
+        let project = config_file::config_root::linked_project(path);
+        return !config_file::is_trusted_via_config_paths(project.as_deref().unwrap_or(path));
     }
     false
 }
@@ -4802,6 +4818,9 @@ pub struct ConfigPathOptions {
     /// different files in one atomic config edit. Callers set this only for
     /// section-aware global writes, after checking the requested entries.
     pub has_new_global_entries: bool,
+    /// The caller only reads the file, so a `..` that goes up from a link in `path` is not
+    /// refused: that check guards writes, and is made for every caller that leaves this unset.
+    pub read_only: bool,
 }
 
 fn configured_global_write_path(section: GlobalWriteSection) -> Result<Option<PathBuf>> {
@@ -4859,6 +4878,12 @@ pub fn resolve_target_config_path(opts: ConfigPathOptions) -> Result<PathBuf> {
     // resolve correctly against the cwd for reads, but it silently disables the monorepo lockfile
     // redirection in `lockfile::lockfile_path_for_config`, which compares against an absolute root.
     if let Some(ref path) = opts.path {
+        // Absolutizing drops a `..` by name, so one that goes up from a link is refused first:
+        // the system resolves it beside where the link leads, a different file from the one
+        // the absolute path names.
+        if !opts.read_only {
+            config_file::refuse_parent_dir_out_of_link("write", path)?;
+        }
         let path = path.absolutize()?.to_path_buf();
         if path.is_file() {
             return Ok(path);

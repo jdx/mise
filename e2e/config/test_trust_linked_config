@@ -42,3 +42,11 @@ assert_contains "mise -C other env" "LINKED_VALUE=from-api"
 # Paranoid mode approves a file by its content and refuses a linked one.
 mise trust --untrust other
 assert_fail_contains "MISE_PARANOID=1 mise -C other env 2>&1" "reached through a symlink inside"
+
+# `trusted_config_paths` overrides an ignore of the project that holds the link,
+# matched against the project, as the loaded config is trusted, not where the
+# link leads.
+mise trust --ignore other
+assert_not_contains "mise -C other env 2>&1" "LINKED_VALUE=from-api"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/other mise -C other env" "LINKED_VALUE=from-api"
+assert_contains "MISE_PARANOID=1 MISE_TRUSTED_CONFIG_PATHS=$PWD/other mise -C other env" "LINKED_VALUE=from-api"
