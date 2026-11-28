@@ -120,22 +120,7 @@ pub struct BootstrapTomlConfig {
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
-    let git_scalar = schemars::json_schema!({
-        "anyOf": [{"type": "string"}, {"type": "boolean"}, {"type": "integer"}]
-    });
-    let git_value = schemars::json_schema!({
-        "anyOf": [
-            {"type": "string"},
-            {"type": "boolean"},
-            {"type": "integer"},
-            {
-                "type": "array",
-                "items": git_scalar,
-                "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
-            },
-            {"type": "object", "description": "a section or subsection"}
-        ]
-    });
+    let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
     schemars::json_schema!({
         "type": "object",
         "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
@@ -151,6 +136,28 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
             "type": "object",
             "description": "settings for the bootstrap settings plugin of this name"
         }
+    })
+}
+
+/// `$defs/bootstrap_git_value`: a value under `[bootstrap.settings.git]`. It refers to itself, so
+/// the keys of a section or subsection table take the same values as a dotted key.
+pub(crate) fn git_value_schema() -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "boolean"},
+            {"type": "integer"},
+            {
+                "type": "array",
+                "items": {"anyOf": [{"type": "string"}, {"type": "boolean"}, {"type": "integer"}]},
+                "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+            },
+            {
+                "type": "object",
+                "description": "a section or subsection",
+                "additionalProperties": {"$ref": "#/$defs/bootstrap_git_value"}
+            }
+        ]
     })
 }
 

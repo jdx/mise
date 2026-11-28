@@ -5,7 +5,7 @@
 //! A value is a string, a boolean, an integer, or an array of one of them for a key Git allows
 //! more than once, such as `safe.directory`. An array is every value the key has: values it does
 //! not list are removed, and `[]` removes the key. Booleans and integers are read back with Git's
-//! `--type`, so `yes` matches `true` and `1k` matches `1024`.
+//! `--bool` and `--int`, so `yes` matches `true` and `1k` matches `1024`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -157,12 +157,13 @@ impl Kind {
     fn type_flag(self) -> Option<&'static str> {
         match self {
             Self::String => None,
-            Self::Bool => Some("--type=bool"),
-            Self::Int => Some("--type=int"),
+            // `--bool` and `--int`, not `--type=`, which needs Git 2.18
+            Self::Bool => Some("--bool"),
+            Self::Int => Some("--int"),
         }
     }
 
-    /// A value as `git config --type` prints it, or `None` when it is not of this kind.
+    /// A value as `git config --bool` or `--int` prints it, or `None` when it is not of this kind.
     fn parse(self, raw: &str) -> Option<Json> {
         match self {
             Self::String => Some(Json::String(raw.to_string())),

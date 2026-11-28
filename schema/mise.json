@@ -116,6 +116,43 @@
       "enum": ["pre-packages", "post-packages"],
       "default": "post-packages"
     },
+    "bootstrap_git_value": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+        },
+        {
+          "type": "object",
+          "description": "a section or subsection",
+          "additionalProperties": {
+            "$ref": "#/$defs/bootstrap_git_value"
+          }
+        }
+      ]
+    },
     "bootstrap_hook": {
       "description": "command or commands to run for a bootstrap phase",
       "oneOf": [
@@ -10792,38 +10829,7 @@
               "type": "object",
               "description": "global Git configuration that `git config --global` writes, such as user.email or [bootstrap.settings.git.user] email; `git` is built in, not a plugin",
               "additionalProperties": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "integer"
-                  },
-                  {
-                    "type": "array",
-                    "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key",
-                    "items": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "boolean"
-                        },
-                        {
-                          "type": "integer"
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "type": "object",
-                    "description": "a section or subsection"
-                  }
-                ]
+                "$ref": "#/$defs/bootstrap_git_value"
               }
             }
           },
