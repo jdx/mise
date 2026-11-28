@@ -4811,6 +4811,9 @@ pub struct ConfigPathOptions {
     /// different files in one atomic config edit. Callers set this only for
     /// section-aware global writes, after checking the requested entries.
     pub has_new_global_entries: bool,
+    /// The caller only reads the file, so a `..` that goes up from a link in `path` is not
+    /// refused: that check guards writes, and is made for every caller that leaves this unset.
+    pub read_only: bool,
 }
 
 fn configured_global_write_path(section: GlobalWriteSection) -> Result<Option<PathBuf>> {
@@ -4871,7 +4874,9 @@ pub fn resolve_target_config_path(opts: ConfigPathOptions) -> Result<PathBuf> {
         // Absolutizing drops a `..` by name, so one that goes up from a link is refused first:
         // the system resolves it beside where the link leads, a different file from the one
         // the absolute path names.
-        config_file::refuse_parent_dir_out_of_link("write", path)?;
+        if !opts.read_only {
+            config_file::refuse_parent_dir_out_of_link("write", path)?;
+        }
         let path = path.absolutize()?.to_path_buf();
         if path.is_file() {
             return Ok(path);

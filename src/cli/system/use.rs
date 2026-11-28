@@ -131,6 +131,7 @@ impl SystemUse {
             global_write_section: Some(GlobalWriteSection::Packages),
             existing_global_paths,
             has_new_global_entries,
+            read_only: false,
         })?;
         // Read the file being written, loaded or not (`--path`, `--env`):
         // its own entry is what keeps snap options.

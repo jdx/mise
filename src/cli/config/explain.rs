@@ -108,7 +108,13 @@ impl ConfigExplain {
         let file = if self.reads_named_file(None) {
             self.file.clone()
         } else {
-            super::target_file(self.file, self.global, self.system, self.override_file)?
+            super::target_file(
+                self.file,
+                self.global,
+                self.system,
+                self.override_file,
+                true,
+            )?
         };
         let Some(file) = file else {
             bail!("No mise.toml file found");

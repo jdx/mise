@@ -147,6 +147,7 @@ impl SystemImport {
             global_write_section: Some(GlobalWriteSection::Packages),
             existing_global_paths,
             has_new_global_entries,
+            read_only: false,
         })?;
 
         let configured_taps = configured_brew_taps(&path).await?;

@@ -478,6 +478,7 @@ impl Use {
             global_write_section: Some(GlobalWriteSection::Tools),
             existing_global_paths,
             has_new_global_entries,
+            read_only: false,
         };
         let mut path = resolve_target_config_path(opts)?;
         if has_options && !explicit_file && path.extension().is_none_or(|ext| ext != "toml") {
