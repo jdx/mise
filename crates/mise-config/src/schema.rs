@@ -268,6 +268,7 @@ fn hand_written_defs(generator: &mut SchemaGenerator) -> Vec<(&'static str, Valu
         .chain([
             ("tool_alias_entry", Alias::json_schema(generator)),
             ("tool_alias_versions", crate::alias::versions_schema()),
+            ("bootstrap_git_value", crate::bootstrap::git_value_schema()),
         ])
         .chain(crate::mise_toml::schema_defs())
         .map(|(name, schema)| (name, schema.to_value()))
