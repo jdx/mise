@@ -2879,7 +2879,7 @@ mod tests {
     fn an_installed_dependency_without_a_checksum_is_pinned_by_its_copy() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("zstd-1.5.6-h_0.conda");
-        file::write(&archive, "package").unwrap();
+        crate::file::write(&archive, "package").unwrap();
         assert_eq!(
             CondaBackend::pinned_checksum(None, &archive).unwrap(),
             format!("sha256:{}", crate::hash::hash_sha256_to_str("package"))
