@@ -48,6 +48,8 @@ jobs:
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
       windows-self-hosted: ${{ steps.windows-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
+      # 'true' runs unit-macos on the self-hosted Mac minis (label jdx-mac-trusted-v1).
+      macos-self-hosted: ${{ steps.macos-runner.outputs.macos-self-hosted }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -110,6 +112,20 @@ jobs:
         run: |
           echo "windows-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "Windows jobs: self-hosted=$SELF_HOSTED (trusted=${{ inputs.trusted }}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
+
+      # unit-macos uses the self-hosted Mac minis only for trusted runs with
+      # MACOS_SELF_HOSTED=true. Unset or anything else keeps the Namespace and
+      # GitHub-hosted runners. Turn it off before taking the Macs offline: a job
+      # queued for an offline self-hosted runner waits instead of falling back.
+      - name: Choose macOS runner
+        id: macos-runner
+        env:
+          SELF_HOSTED: ${{ inputs.trusted && vars.MACOS_SELF_HOSTED == 'true' && 'true' || 'false' }}
+          TRUSTED: ${{ inputs.trusted }}
+          MACOS_SELF_HOSTED: ${{ vars.MACOS_SELF_HOSTED }}
+        run: |
+          echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
+          echo "macOS jobs: self-hosted=$SELF_HOSTED (trusted=$TRUSTED, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
 
       # Overflow to hosted runners when the self-hosted queue is deep. GitHub has no
       # "queued jobs by label" API and listing runners needs admin rights, so walk the
@@ -258,14 +274,15 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ !inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache' }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
     timeout-minutes: 180
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
     env:
       # Enable the mise Cargo wrapper for unit tests and E2E rebuilds.
       MBX_DISABLE: "0"
-      MBX_CACHE_DIR: ${{ github.workspace }}/.mbx-cache
+      # The self-hosted Macs keep one mbx store between jobs (see classify-changes).
+      MBX_CACHE_DIR: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && '/opt/mise-ci/mbx-cache' || format('{0}/.mbx-cache', github.workspace) }}
       # One mbx for the whole job: the copy the action installs, which builds
       # the bootstrap binary before mise exists. mbx points build scripts at a
       # C compiler shim (HOST_CC) under a directory named after its own install
@@ -286,13 +303,15 @@ jobs:
           persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.head_ref }}
+      # The self-hosted Macs keep their mbx store and Cargo downloads between
+      # jobs, so neither Namespace cache applies there.
       - name: Cache mbx objects on Namespace
-        if: inputs.trusted
+        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: ${{ env.MBX_CACHE_DIR }}
       - name: Cache Cargo downloads on Namespace
-        if: inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: |
@@ -306,7 +325,9 @@ jobs:
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v1
+      # The self-hosted Macs have these installed as part of their host setup.
       - name: Install test tools
+        if: needs.classify-changes.outputs.macos-self-hosted != 'true'
         run: brew install fd tmux
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - run: |
