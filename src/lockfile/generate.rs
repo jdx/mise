@@ -929,21 +929,35 @@ impl PlatformSelection {
 /// The platform records [`generate`] leaves out of `tools` on purpose, with the same
 /// backend variants it skips: those a request's `os` option excludes. Each names the entry
 /// the request would have locked there, with its backend and options.
-pub fn os_excluded_platforms(
-    tools: &[Tool],
-    platforms: &[Platform],
-) -> Result<super::ExcludedPlatforms> {
+///
+/// Generation reads no options on an excluded platform, so options mise cannot work out
+/// there (an invalid `libc`, say) do not fail the run here either: they name no entry,
+/// and an old row they would have matched is kept rather than dropped.
+pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::ExcludedPlatforms {
     let mut excluded = super::ExcludedPlatforms::new();
     for (ba, tv) in tools {
-        let backend = tv.backend()?;
+        let Ok(backend) = tv.backend() else {
+            continue;
+        };
         let short = crate::toolset::install_state::state_short(&ba.short).into_owned();
         for platform in platforms {
             if tv.request.is_os_supported_on(platform) {
                 continue;
             }
             for platform in backend.platform_variants_for(tv, platform) {
-                let options = backend
-                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))?;
+                let options = match backend
+                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                {
+                    Ok(options) => options,
+                    Err(err) => {
+                        debug!(
+                            "keeping {short}@{} rows for {}: {err}",
+                            tv.version,
+                            platform.to_key()
+                        );
+                        continue;
+                    }
+                };
                 excluded.insert(super::ExcludedPlatform {
                     tool: short.clone(),
                     version: tv.version.clone(),
@@ -955,7 +969,7 @@ pub fn os_excluded_platforms(
             }
         }
     }
-    Ok(excluded)
+    excluded
 }
 
 pub async fn generate(
@@ -3778,6 +3792,58 @@ mod tests {
         vec![(ba, ToolVersion::new(request, "1.0".into()))]
     }
 
+    /// A request excluded from every target platform has no options to read there, so an
+    /// invalid `libc` on it neither fails `mise lock` nor names an entry to keep out: the
+    /// old rows it would have matched are restored rather than dropped.
+    #[tokio::test]
+    async fn os_exclusions_with_options_mise_cannot_read_keep_the_old_rows() {
+        crate::backend::load_tools().await.unwrap();
+        let platforms = [
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("macos-arm64").unwrap(),
+        ];
+        let ba = BackendArg::new("tool".into(), Some("github:jdx/tool".into()));
+        let mut options = ToolVersionOptions::default();
+        options.core.os = Some(vec!["windows".into()]);
+        options
+            .insert_option("libc".into(), toml::Value::String("glibc2".into()))
+            .unwrap();
+        let request =
+            ToolRequest::new_with_options(Arc::new(ba.clone()), "1", options, ToolSource::Argument)
+                .unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".into());
+        let target = PlatformTarget::new(platforms[0].clone());
+        assert!(
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &target)
+                .is_err()
+        );
+        let tools = vec![(ba, tv)];
+        let excluded = os_excluded_platforms(&tools, &platforms);
+        assert_eq!(excluded.iter().count(), 0);
+
+        let mut previous = Lockfile::default();
+        previous.set_platform_info(
+            "tool",
+            "1.0.0",
+            Some("github:jdx/tool"),
+            &BTreeMap::new(),
+            "linux-x64",
+            PlatformInfo {
+                checksum: Some("sha256:unchanged".into()),
+                ..Default::default()
+            },
+        );
+        let mut restored = Lockfile::default();
+        restored.restore_missing_versions(&previous, "tool", &excluded);
+        assert!(
+            restored.tools_for("tool").unwrap()[0]
+                .platforms
+                .contains_key("linux-x64")
+        );
+    }
+
     /// Safe mode skipped a task file, so `mise lock` restores what generation dropped. A
     /// platform the `os` option now excludes was dropped on purpose and stays dropped.
     #[tokio::test]
@@ -3799,7 +3865,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let excluded = os_excluded_platforms(&tools, &platforms).unwrap();
+        let excluded = os_excluded_platforms(&tools, &platforms);
         assert_eq!(
             excluded
                 .iter()
@@ -3883,7 +3949,7 @@ mod tests {
         .await
         .unwrap();
         assert!(generated.tools_for("fixture").is_none());
-        let excluded = os_excluded_platforms(&tools, &platforms).unwrap();
+        let excluded = os_excluded_platforms(&tools, &platforms);
         generated.restore_missing_versions(&previous(), "fixture", &excluded);
         assert!(generated.tools_for("fixture").is_none());
 
