@@ -362,12 +362,15 @@ fn recorded_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     config_file::trusted_paths_below(&project)
         .into_iter()
         .filter(|recorded| {
-            // A record names a root, not a config in it, so ask where a config there would go.
-            // That is decided from the recorded path's components alone: a link that has since
-            // replaced the root must not take its record out of the project, or the approval
-            // would outlive the project's and count again once the directory comes back.
+            // A record names a root, not a config in it, so ask where a config there would go:
+            // the record is a nested root of the project when that root is the recorded path
+            // itself and the project holds it. Both are decided from the recorded path's
+            // components alone: a link that has since replaced the root must not take its record
+            // out of the project, or the approval would outlive the project's and count again
+            // once the directory comes back.
             let probe = recorded.join("mise.toml");
             !known.contains(recorded)
+                && config_file::config_root::config_root_by_name(&probe) == *recorded
                 && config_file::config_root::project_by_name(&probe) == project
         })
         .collect()
