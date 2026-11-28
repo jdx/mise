@@ -57,10 +57,10 @@ use crate::systemd::{SystemdRequest, SystemdTomlConfig};
 use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod accounts;
-#[cfg(not(target_os = "linux"))]
-#[path = "accounts_non_linux.rs"]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[path = "accounts_unsupported.rs"]
 pub mod accounts;
 pub mod compose;
 mod created_dirs;

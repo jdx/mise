@@ -666,7 +666,7 @@ pub async fn execute(
     }
 
     if !unapply.files.is_empty() || !unapply.directories.is_empty() {
-        let accounts = if cfg!(target_os = "linux") {
+        let accounts = if crate::accounts::SUPPORTED {
             Some(crate::accounts::requests_from_config(config)?)
         } else {
             None

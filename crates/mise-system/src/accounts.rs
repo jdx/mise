@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail, eyre};
+#[cfg(target_os = "linux")]
+use eyre::WrapErr;
+use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -13,12 +16,40 @@ use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
 pub use mise_bootstrap::AccountState;
 pub use mise_config::accounts::{GroupTomlConfig, UserTomlConfig};
 
+/// Whether this host can manage `[bootstrap.users]` and `[bootstrap.groups]`.
+pub const SUPPORTED: bool = true;
+
+/// The account database mise drives: shadow-utils on Linux, Directory Services
+/// (`dscl`, `dseditgroup`) on macOS. Requests carry it so that planning and
+/// command generation for either one can be tested on any host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Platform {
+    Linux,
+    Macos,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Home directory of a macOS user that declares none, as for Apple's own
+/// service accounts.
+const MACOS_NO_HOME: &str = "/var/empty";
+
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
     pub name: String,
     pub state: AccountState,
     pub gid: Option<u32>,
     pub system: bool,
+    platform: Platform,
     inspection: GroupInspection,
 }
 
@@ -37,6 +68,11 @@ pub struct UserRequest {
     pub create_home: bool,
     pub move_home: bool,
     pub remove_home: bool,
+    pub hidden: Option<bool>,
+    /// GID of `group`: its declared or current GID when bootstrap manages it,
+    /// otherwise the existing group's. macOS stores the number on the user.
+    primary_gid: Option<u32>,
+    platform: Platform,
     inspection: UserInspection,
 }
 
@@ -70,6 +106,7 @@ enum UserInspection {
         home: PathBuf,
         shell: PathBuf,
         comment: String,
+        hidden: bool,
     },
     IdCollision {
         uid: u32,
@@ -102,6 +139,8 @@ enum AccountAction {
         comment: Option<String>,
         system: bool,
         create_home: bool,
+        primary_gid: Option<u32>,
+        hidden: Option<bool>,
     },
     UpdateUser {
         name: String,
@@ -113,6 +152,8 @@ enum AccountAction {
         shell: Option<PathBuf>,
         comment: Option<String>,
         move_home: bool,
+        primary_gid: Option<u32>,
+        hidden: Option<bool>,
     },
     RemoveUser {
         name: String,
@@ -120,9 +161,31 @@ enum AccountAction {
     },
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AccountPlan {
+    platform: Platform,
     actions: Vec<AccountAction>,
+}
+
+/// One step of an account action, run by the privileged helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AccountStep {
+    Run {
+        program: &'static str,
+        args: Vec<String>,
+    },
+    /// Create a macOS home directory owned by the new user. `useradd` does
+    /// this itself on Linux.
+    CreateHome { path: PathBuf, uid: u32, gid: u32 },
+}
+
+/// What the macOS helper reads from Directory Services before it removes an
+/// account. A trait so command generation can be tested without `dscl`.
+trait MacosDirectory {
+    /// Users whose primary group is `group`.
+    fn primary_group_users(&self, group: &str) -> Result<Vec<String>>;
+    /// Groups that list `user` in their GroupMembership.
+    fn memberships(&self, user: &str) -> Result<Vec<String>>;
 }
 
 pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
@@ -141,19 +204,31 @@ pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
     if groups.is_empty() && users.is_empty() {
         return Ok(AccountRequests::default());
     }
-    if !cfg!(target_os = "linux") {
-        bail!("bootstrap users and groups are only supported on Linux");
-    }
+    let platform = Platform::current();
     let groups = groups
         .into_iter()
-        .map(|(name, config)| GroupRequest::from_toml(name, config))
+        .map(|(name, config)| GroupRequest::from_toml(platform, name, config))
         .collect::<Result<Vec<_>>>()?;
-    let users = users
+    let mut users = users
         .into_iter()
-        .map(|(name, config)| UserRequest::from_toml(name, config))
+        .map(|(name, config)| UserRequest::from_toml(platform, name, config))
         .collect::<Result<Vec<_>>>()?;
     validate_requests(&groups, &users)?;
+    resolve_primary_gids(&groups, &mut users)?;
     Ok(AccountRequests { groups, users })
+}
+
+fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> Result<()> {
+    for user in users.iter_mut() {
+        let Some(group) = &user.group else {
+            continue;
+        };
+        user.primary_gid = match groups.iter().find(|request| &request.name == group) {
+            Some(request) => request.gid.or(request.current_gid()),
+            None => nix::unistd::Group::from_name(group)?.map(|group| group.gid.as_raw()),
+        };
+    }
+    Ok(())
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<AccountRequests> {
@@ -161,10 +236,15 @@ pub fn prepare_requests_from_config(config: &Config) -> Result<AccountRequests> 
 }
 
 impl GroupRequest {
-    fn from_toml(name: String, config: GroupTomlConfig) -> Result<Self> {
+    fn from_toml(platform: Platform, name: String, config: GroupTomlConfig) -> Result<Self> {
         validate_name("group", &name)?;
         if config.state == AccountState::Absent && (config.gid.is_some() || config.system) {
             bail!("absent bootstrap group '{name}' must not set gid or system");
+        }
+        if platform == Platform::Macos && config.system {
+            bail!(
+                "bootstrap group '{name}' sets system, which mise does not support on macOS; pin the ID with gid instead"
+            );
         }
         let inspection = match nix::unistd::Group::from_name(&name)? {
             Some(group) => {
@@ -192,13 +272,30 @@ impl GroupRequest {
                 None => GroupInspection::Missing,
             },
         };
+        if platform == Platform::Macos
+            && config.state == AccountState::Present
+            && config.gid.is_none()
+            && matches!(inspection, GroupInspection::Missing)
+        {
+            bail!(
+                "bootstrap group '{name}' needs gid to be created on macOS, where mise does not choose IDs"
+            );
+        }
         Ok(Self {
             name,
             state: config.state,
             gid: config.gid,
             system: config.system,
+            platform,
             inspection,
         })
+    }
+
+    fn current_gid(&self) -> Option<u32> {
+        match &self.inspection {
+            GroupInspection::Present { gid, .. } => Some(*gid),
+            GroupInspection::Missing | GroupInspection::IdCollision { .. } => None,
+        }
     }
 
     pub(crate) fn plan(&self) -> ResourcePlan {
@@ -248,7 +345,9 @@ impl GroupRequest {
                 desired,
                 if self.gid.is_none_or(|desired| desired == *gid) {
                     ResourceAction::Noop
-                } else if *gid == 0 {
+                } else if *gid == 0 || self.platform == Platform::Macos {
+                    // macOS stores a user's primary GID on the user, so
+                    // renumbering a group would strand its members.
                     ResourceAction::Unknown
                 } else {
                     ResourceAction::Update
@@ -293,7 +392,7 @@ impl GroupRequest {
 }
 
 impl UserRequest {
-    fn from_toml(name: String, config: UserTomlConfig) -> Result<Self> {
+    fn from_toml(platform: Platform, name: String, config: UserTomlConfig) -> Result<Self> {
         validate_name("user", &name)?;
         if config.state == AccountState::Present && config.group.is_none() {
             bail!("present bootstrap user '{name}' requires a primary group");
@@ -311,7 +410,8 @@ impl UserRequest {
                 || config.comment.is_some()
                 || config.system
                 || config.create_home.is_some()
-                || config.move_home)
+                || config.move_home
+                || config.hidden.is_some())
         {
             bail!("absent bootstrap user '{name}' may only set state and remove_home");
         }
@@ -321,6 +421,7 @@ impl UserRequest {
         if config.move_home && config.home.is_none() {
             bail!("bootstrap user '{name}' sets move_home without home");
         }
+        validate_user_for_platform(platform, &name, &config)?;
         if let Some(group) = &config.group {
             validate_name("group", group)?;
         }
@@ -353,6 +454,19 @@ impl UserRequest {
             groups.remove(primary_group);
         }
         let inspection = inspect_user(&name, config.uid)?;
+        if platform == Platform::Macos
+            && config.state == AccountState::Present
+            && config.uid.is_none()
+            && matches!(inspection, UserInspection::Missing)
+        {
+            bail!(
+                "bootstrap user '{name}' needs uid to be created on macOS, where mise does not choose IDs"
+            );
+        }
+        let create_home = config.create_home.unwrap_or(match platform {
+            Platform::Linux => !config.system,
+            Platform::Macos => config.home.is_some(),
+        });
         Ok(Self {
             name,
             state: config.state,
@@ -364,9 +478,12 @@ impl UserRequest {
             shell: config.shell,
             comment: config.comment,
             system: config.system,
-            create_home: config.create_home.unwrap_or(!config.system),
+            create_home,
             move_home: config.move_home,
             remove_home: config.remove_home,
+            hidden: config.hidden,
+            primary_gid: None,
+            platform,
             inspection,
         })
     }
@@ -406,6 +523,7 @@ impl UserRequest {
                     home,
                     shell,
                     comment,
+                    hidden,
                 },
                 AccountState::Present,
             ) => {
@@ -432,20 +550,24 @@ impl UserRequest {
                     && self
                         .comment
                         .as_ref()
-                        .is_none_or(|desired| desired == comment);
+                        .is_none_or(|desired| desired == comment)
+                    && self.hidden.is_none_or(|desired| desired == *hidden);
+                // macOS has no usermod to re-own a user's files under a new
+                // UID, so mise never renumbers an existing macOS user.
+                let renumber_on_macos = self.platform == Platform::Macos
+                    && self.uid.is_some_and(|desired| desired != *uid);
                 let action = if matches {
                     ResourceAction::Noop
-                } else if *uid == 0 {
+                } else if *uid == 0 || renumber_on_macos {
                     ResourceAction::Unknown
                 } else {
                     ResourceAction::Update
                 };
-                ResourcePlan::new(
-                    id,
-                    describe_user(*uid, primary_group, groups, home, shell, comment),
-                    desired,
-                    action,
-                )
+                let mut current = describe_user(*uid, primary_group, groups, home, shell, comment);
+                if self.platform == Platform::Macos {
+                    current.push_str(&format!("; hidden {hidden}"));
+                }
+                ResourcePlan::new(id, current, desired, action)
             }
             (UserInspection::IdCollision { uid, name }, AccountState::Present) => {
                 ResourcePlan::new(
@@ -503,6 +625,9 @@ impl UserRequest {
         if let Some(comment) = &self.comment {
             parts.push(format!("comment {comment}"));
         }
+        if let Some(hidden) = self.hidden {
+            parts.push(format!("hidden {hidden}"));
+        }
         parts.join("; ")
     }
 
@@ -530,6 +655,8 @@ impl UserRequest {
                 comment: self.comment.clone(),
                 system: self.system,
                 create_home: self.create_home,
+                primary_gid: self.primary_gid,
+                hidden: self.hidden,
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -538,15 +665,14 @@ impl UserRequest {
                     .group
                     .clone()
                     .expect("present user has a primary group"),
-                groups: self
-                    .groups
-                    .as_ref()
-                    .map(|groups| groups.iter().cloned().collect()),
+                groups: self.update_groups(),
                 exclusive_groups: self.exclusive_groups,
                 home: self.home.clone(),
                 shell: self.shell.clone(),
                 comment: self.comment.clone(),
                 move_home: self.move_home,
+                primary_gid: self.primary_gid,
+                hidden: self.hidden,
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -555,6 +681,51 @@ impl UserRequest {
             ResourceAction::Run => unreachable!("accounts are never `run` resources"),
         }
     }
+
+    /// Supplementary groups for an update: on Linux every declared group, for
+    /// `usermod --append` or an exact list; on macOS, where each membership is
+    /// its own `dseditgroup` call, only the ones the user is missing.
+    fn update_groups(&self) -> Option<Vec<String>> {
+        let desired = self.groups.as_ref()?;
+        match (&self.inspection, self.platform) {
+            (UserInspection::Present { groups, .. }, Platform::Macos) => {
+                Some(desired.difference(groups).cloned().collect())
+            }
+            _ => Some(desired.iter().cloned().collect()),
+        }
+    }
+}
+
+fn validate_user_for_platform(
+    platform: Platform,
+    name: &str,
+    config: &UserTomlConfig,
+) -> Result<()> {
+    match platform {
+        Platform::Linux => {
+            if config.hidden.is_some() {
+                bail!("bootstrap user '{name}' sets hidden, which only applies on macOS");
+            }
+        }
+        Platform::Macos => {
+            for (set, field) in [
+                (config.system, "system"),
+                (config.exclusive_groups, "exclusive_groups"),
+                (config.move_home, "move_home"),
+                (config.remove_home, "remove_home"),
+            ] {
+                if set {
+                    bail!(
+                        "bootstrap user '{name}' sets {field}, which mise does not support on macOS"
+                    );
+                }
+            }
+            if config.create_home == Some(true) && config.home.is_none() {
+                bail!("bootstrap user '{name}' sets create_home without home");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<()> {
@@ -604,18 +775,10 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
     let primary_group = nix::unistd::Group::from_gid(user.gid)?
         .map(|group| group.name)
         .unwrap_or_else(|| format!("#{}", user.gid.as_raw()));
-    let c_name = CString::new(name).wrap_err("bootstrap username contains a NUL byte")?;
-    let mut groups = BTreeSet::new();
-    for gid in nix::unistd::getgrouplist(&c_name, user.gid)? {
-        if gid == user.gid {
-            continue;
-        }
-        groups.insert(
-            nix::unistd::Group::from_gid(gid)?
-                .map(|group| group.name)
-                .unwrap_or_else(|| format!("#{}", gid.as_raw())),
-        );
-    }
+    let mut groups = supplementary_groups(name, user.gid)?;
+    // macOS groups can also list a member whose primary group they are.
+    groups.remove(&primary_group);
+    let hidden = inspect_hidden(name)?;
     let uid = user.uid.as_raw();
     let desired_uid_owner = match desired_uid.filter(|desired| *desired != uid) {
         Some(desired) => {
@@ -631,7 +794,42 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
         home: user.dir,
         shell: user.shell,
         comment: user.gecos.to_string_lossy().into_owned(),
+        hidden,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn supplementary_groups(name: &str, primary_gid: nix::unistd::Gid) -> Result<BTreeSet<String>> {
+    let c_name = CString::new(name).wrap_err("bootstrap username contains a NUL byte")?;
+    let mut groups = BTreeSet::new();
+    for gid in nix::unistd::getgrouplist(&c_name, primary_gid)? {
+        if gid == primary_gid {
+            continue;
+        }
+        groups.insert(
+            nix::unistd::Group::from_gid(gid)?
+                .map(|group| group.name)
+                .unwrap_or_else(|| format!("#{}", gid.as_raw())),
+        );
+    }
+    Ok(groups)
+}
+
+/// The groups that list the user in their GroupMembership. macOS also counts
+/// implicit memberships such as `everyone` and `localaccounts`, which nobody
+/// can add or remove, so mise compares only the explicit ones.
+#[cfg(target_os = "macos")]
+fn supplementary_groups(name: &str, _primary_gid: nix::unistd::Gid) -> Result<BTreeSet<String>> {
+    Ok(DsclDirectory.memberships(name)?.into_iter().collect())
+}
+
+fn inspect_hidden(name: &str) -> Result<bool> {
+    if !cfg!(target_os = "macos") {
+        return Ok(false);
+    }
+    let output = dscl_read(&["-read", &format!("/Users/{name}"), "IsHidden"])?;
+    Ok(parse_dscl_attribute(&output, "IsHidden")
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "true")))
 }
 
 fn invoking_uid() -> u32 {
@@ -795,7 +993,10 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         info!("accounts: skipped");
         return Ok(false);
     }
-    let input = serde_json::to_vec(&AccountPlan { actions })?;
+    let input = serde_json::to_vec(&AccountPlan {
+        platform: Platform::current(),
+        actions,
+    })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
     crate::sudo::run_with_input(
         &executable,
@@ -833,14 +1034,25 @@ where
 }
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!("bootstrap users and groups are only supported on Linux");
-    }
     let plan: AccountPlan = serde_json::from_reader(std::io::stdin().lock())?;
-    for action in plan.actions {
-        action.apply()?;
+    if plan.platform != Platform::current() {
+        bail!("account plan is for {:?}, not this host", plan.platform);
     }
-    Ok(())
+    let result = plan.actions.into_iter().try_for_each(|action| {
+        let steps = match plan.platform {
+            Platform::Linux => vec![action.linux_step()],
+            Platform::Macos => action.macos_steps(&DsclDirectory)?,
+        };
+        steps.into_iter().try_for_each(AccountStep::run)
+    });
+    if plan.platform == Platform::Macos {
+        // Later parts of this run, such as files owned by a new account, look
+        // the account up by name; do not let a cached miss answer them.
+        if let Err(error) = run_account_command("dscacheutil", &["-flushcache".to_string()]) {
+            warn!("failed to flush the Directory Services cache: {error}");
+        }
+    }
+    result
 }
 
 impl AccountAction {
@@ -858,8 +1070,8 @@ impl AccountAction {
         }
     }
 
-    fn apply(self) -> Result<()> {
-        match self {
+    fn linux_step(self) -> AccountStep {
+        let (program, args) = match self {
             Self::CreateGroup { name, gid, system } => {
                 let mut args = vec![];
                 if system {
@@ -869,12 +1081,12 @@ impl AccountAction {
                     args.extend(["--gid".to_string(), gid.to_string()]);
                 }
                 args.push(name);
-                run_account_command("groupadd", &args)
+                ("groupadd", args)
             }
             Self::UpdateGroup { name, gid } => {
-                run_account_command("groupmod", &["--gid".to_string(), gid.to_string(), name])
+                ("groupmod", vec!["--gid".to_string(), gid.to_string(), name])
             }
-            Self::RemoveGroup { name } => run_account_command("groupdel", &[name]),
+            Self::RemoveGroup { name } => ("groupdel", vec![name]),
             Self::CreateUser {
                 name,
                 uid,
@@ -885,6 +1097,8 @@ impl AccountAction {
                 comment,
                 system,
                 create_home,
+                primary_gid: _,
+                hidden: _,
             } => {
                 let mut args = vec![];
                 if system {
@@ -915,7 +1129,7 @@ impl AccountAction {
                     "--no-create-home".to_string()
                 });
                 args.push(name);
-                run_account_command("useradd", &args)
+                ("useradd", args)
             }
             Self::UpdateUser {
                 name,
@@ -927,6 +1141,8 @@ impl AccountAction {
                 shell,
                 comment,
                 move_home,
+                primary_gid: _,
+                hidden: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -954,7 +1170,7 @@ impl AccountAction {
                     args.extend(["--comment".to_string(), comment]);
                 }
                 args.push(name);
-                run_account_command("usermod", &args)
+                ("usermod", args)
             }
             Self::RemoveUser { name, remove_home } => {
                 let mut args = vec![];
@@ -962,10 +1178,281 @@ impl AccountAction {
                     args.push("--remove".to_string());
                 }
                 args.push(name);
-                run_account_command("userdel", &args)
+                ("userdel", args)
+            }
+        };
+        AccountStep::Run { program, args }
+    }
+
+    /// The `dscl` and `dseditgroup` calls for this action. Planning refuses
+    /// what macOS cannot do (renumbering, `system`, `exclusive_groups`,
+    /// `move_home`, `remove_home`), so those never reach here.
+    fn macos_steps(self, directory: &dyn MacosDirectory) -> Result<Vec<AccountStep>> {
+        let mut steps = vec![];
+        match self {
+            Self::CreateGroup { name, gid, .. } => {
+                let gid =
+                    gid.ok_or_else(|| eyre!("bootstrap group '{name}' needs gid on macOS"))?;
+                let record = format!("/Groups/{name}");
+                steps.push(dscl(&["-create", &record]));
+                steps.push(dscl(&[
+                    "-create",
+                    &record,
+                    "PrimaryGroupID",
+                    &gid.to_string(),
+                ]));
+                steps.push(dscl(&["-create", &record, "Password", "*"]));
+            }
+            Self::UpdateGroup { name, .. } => {
+                bail!("refusing to renumber bootstrap group '{name}' on macOS")
+            }
+            Self::RemoveGroup { name } => {
+                let users = directory.primary_group_users(&name)?;
+                if !users.is_empty() {
+                    bail!(
+                        "refusing to remove group '{name}': it is the primary group of {}",
+                        users.join(", ")
+                    );
+                }
+                steps.push(dscl(&["-delete", &format!("/Groups/{name}")]));
+            }
+            Self::CreateUser {
+                name,
+                uid,
+                group,
+                groups,
+                home,
+                shell,
+                comment,
+                create_home,
+                primary_gid,
+                hidden,
+                system: _,
+            } => {
+                let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
+                let gid = primary_gid
+                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                let record = format!("/Users/{name}");
+                let home_path = home.clone().unwrap_or_else(|| PathBuf::from(MACOS_NO_HOME));
+                steps.push(dscl(&["-create", &record]));
+                steps.push(dscl(&["-create", &record, "UniqueID", &uid.to_string()]));
+                steps.push(dscl(&[
+                    "-create",
+                    &record,
+                    "PrimaryGroupID",
+                    &gid.to_string(),
+                ]));
+                steps.push(dscl(&[
+                    "-create",
+                    &record,
+                    "NFSHomeDirectory",
+                    &home_path.to_string_lossy(),
+                ]));
+                if let Some(shell) = shell {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "UserShell",
+                        &shell.to_string_lossy(),
+                    ]));
+                }
+                if let Some(comment) = comment {
+                    steps.push(dscl(&["-create", &record, "RealName", &comment]));
+                }
+                // No password: nobody can log in as the account, as with
+                // `useradd`, which leaves it locked.
+                steps.push(dscl(&["-create", &record, "Password", "*"]));
+                if let Some(hidden) = hidden {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "IsHidden",
+                        hidden_value(hidden),
+                    ]));
+                }
+                for group in groups {
+                    steps.push(dseditgroup("-a", &name, &group));
+                }
+                if create_home && let Some(path) = home {
+                    steps.push(AccountStep::CreateHome { path, uid, gid });
+                }
+            }
+            Self::UpdateUser {
+                name,
+                group,
+                groups,
+                home,
+                shell,
+                comment,
+                primary_gid,
+                hidden,
+                uid: _,
+                exclusive_groups: _,
+                move_home: _,
+            } => {
+                let gid = primary_gid
+                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                let record = format!("/Users/{name}");
+                steps.push(dscl(&[
+                    "-create",
+                    &record,
+                    "PrimaryGroupID",
+                    &gid.to_string(),
+                ]));
+                if let Some(home) = home {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "NFSHomeDirectory",
+                        &home.to_string_lossy(),
+                    ]));
+                }
+                if let Some(shell) = shell {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "UserShell",
+                        &shell.to_string_lossy(),
+                    ]));
+                }
+                if let Some(comment) = comment {
+                    steps.push(dscl(&["-create", &record, "RealName", &comment]));
+                }
+                if let Some(hidden) = hidden {
+                    steps.push(dscl(&[
+                        "-create",
+                        &record,
+                        "IsHidden",
+                        hidden_value(hidden),
+                    ]));
+                }
+                for group in groups.unwrap_or_default() {
+                    steps.push(dseditgroup("-a", &name, &group));
+                }
+            }
+            Self::RemoveUser { name, remove_home } => {
+                if remove_home {
+                    bail!(
+                        "bootstrap user '{name}' sets remove_home, which mise does not support on macOS"
+                    );
+                }
+                // dscl leaves a deleted user's name in every GroupMembership.
+                for group in directory.memberships(&name)? {
+                    steps.push(dseditgroup("-d", &name, &group));
+                }
+                steps.push(dscl(&["-delete", &format!("/Users/{name}")]));
             }
         }
+        Ok(steps)
     }
+}
+
+fn dscl(args: &[&str]) -> AccountStep {
+    AccountStep::Run {
+        program: "dscl",
+        args: std::iter::once(".")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+fn dseditgroup(operation: &str, user: &str, group: &str) -> AccountStep {
+    AccountStep::Run {
+        program: "dseditgroup",
+        args: [
+            "-o", "edit", "-n", ".", operation, user, "-t", "user", group,
+        ]
+        .map(str::to_string)
+        .to_vec(),
+    }
+}
+
+fn hidden_value(hidden: bool) -> &'static str {
+    if hidden { "1" } else { "0" }
+}
+
+impl AccountStep {
+    fn run(self) -> Result<()> {
+        match self {
+            Self::Run { program, args } => run_account_command(program, &args),
+            Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
+        }
+    }
+}
+
+/// Create a new user's home directory, mode 0700 and owned by the user, like
+/// `useradd --create-home`. An existing directory is left as it is.
+fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::fs::symlink_metadata(path).is_ok() {
+        info!("home directory {} already exists", path.display());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+    info!("created home directory {}", path.display());
+    Ok(())
+}
+
+/// The local Directory Services node, read through `dscl`.
+struct DsclDirectory;
+
+impl MacosDirectory for DsclDirectory {
+    fn primary_group_users(&self, group: &str) -> Result<Vec<String>> {
+        let output = dscl_read(&["-read", &format!("/Groups/{group}"), "PrimaryGroupID"])?;
+        let Some(gid) = parse_dscl_attribute(&output, "PrimaryGroupID") else {
+            return Ok(vec![]);
+        };
+        let output = dscl_read(&["-search", "/Users", "PrimaryGroupID", &gid])?;
+        Ok(parse_dscl_search(&output))
+    }
+
+    fn memberships(&self, user: &str) -> Result<Vec<String>> {
+        let output = dscl_read(&["-search", "/Groups", "GroupMembership", user])?;
+        Ok(parse_dscl_search(&output))
+    }
+}
+
+/// Run a read-only `dscl .` query. A missing record or key is not an error:
+/// it prints nothing that the parsers below match.
+fn dscl_read(args: &[&str]) -> Result<String> {
+    let output = Command::new("/usr/bin/dscl")
+        .arg(".")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The value of a single-valued attribute in `dscl -read` output
+/// (`Key: value`).
+fn parse_dscl_attribute(output: &str, key: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .strip_prefix(':')
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// The record names in `dscl -search` output, where each match starts an
+/// unindented line `name<TAB><TAB>Key = (` followed by indented values.
+fn parse_dscl_search(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|line| !line.starts_with(char::is_whitespace) && !line.starts_with(')'))
+        .filter_map(|line| line.split('\t').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn run_account_command(program: &str, args: &[String]) -> Result<()> {
@@ -986,6 +1473,79 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn user(platform: Platform, inspection: UserInspection) -> UserRequest {
+        UserRequest {
+            name: "example".to_string(),
+            state: AccountState::Present,
+            uid: None,
+            group: Some("example".to_string()),
+            groups: None,
+            exclusive_groups: false,
+            home: None,
+            shell: None,
+            comment: None,
+            system: false,
+            create_home: false,
+            move_home: false,
+            remove_home: false,
+            hidden: None,
+            primary_gid: None,
+            platform,
+            inspection,
+        }
+    }
+
+    fn present_user(uid: u32, groups: &[&str]) -> UserInspection {
+        UserInspection::Present {
+            uid,
+            desired_uid_owner: None,
+            primary_group: "example".to_string(),
+            groups: groups.iter().map(|group| group.to_string()).collect(),
+            home: PathBuf::from("/var/empty"),
+            shell: PathBuf::from("/usr/bin/false"),
+            comment: String::new(),
+            hidden: false,
+        }
+    }
+
+    fn group(platform: Platform, gid: Option<u32>, inspection: GroupInspection) -> GroupRequest {
+        GroupRequest {
+            name: "example".to_string(),
+            state: AccountState::Present,
+            gid,
+            system: false,
+            platform,
+            inspection,
+        }
+    }
+
+    fn run(program: &'static str, args: &[&str]) -> AccountStep {
+        AccountStep::Run {
+            program,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+
+    struct FakeDirectory {
+        primary_group_users: Vec<String>,
+        memberships: Vec<String>,
+    }
+
+    impl MacosDirectory for FakeDirectory {
+        fn primary_group_users(&self, _group: &str) -> Result<Vec<String>> {
+            Ok(self.primary_group_users.clone())
+        }
+
+        fn memberships(&self, _user: &str) -> Result<Vec<String>> {
+            Ok(self.memberships.clone())
+        }
+    }
+
+    const EMPTY_DIRECTORY: FakeDirectory = FakeDirectory {
+        primary_group_users: vec![],
+        memberships: vec![],
+    };
+
     #[test]
     fn validates_account_names() {
         assert!(validate_name("user", "mise-cache_1").is_ok());
@@ -1005,28 +1565,16 @@ mod tests {
 
     #[test]
     fn desired_user_description_includes_managed_comment() {
-        let request = UserRequest {
-            name: "example".to_string(),
-            state: AccountState::Present,
-            uid: None,
-            group: Some("example".to_string()),
-            groups: None,
-            exclusive_groups: false,
-            home: None,
-            shell: None,
-            comment: Some("managed by mise".to_string()),
-            system: true,
-            create_home: false,
-            move_home: false,
-            remove_home: false,
-            inspection: UserInspection::Missing,
-        };
+        let mut request = user(Platform::Linux, UserInspection::Missing);
+        request.comment = Some("managed by mise".to_string());
+        request.system = true;
         assert!(request.desired().contains("comment managed by mise"));
     }
 
     #[test]
     fn primary_group_is_not_treated_as_supplementary() {
         let request = UserRequest::from_toml(
+            Platform::Linux,
             "mise-primary-group-test".to_string(),
             UserTomlConfig {
                 group: Some("developers".to_string()),
@@ -1037,5 +1585,404 @@ mod tests {
         .unwrap();
 
         assert_eq!(request.groups, Some(BTreeSet::from(["sudo".to_string()])));
+    }
+
+    #[test]
+    fn hidden_is_macos_only() {
+        let config = UserTomlConfig {
+            group: Some("example".to_string()),
+            hidden: Some(true),
+            ..Default::default()
+        };
+        let error = validate_user_for_platform(Platform::Linux, "example", &config).unwrap_err();
+        assert!(error.to_string().contains("only applies on macOS"));
+        assert!(validate_user_for_platform(Platform::Macos, "example", &config).is_ok());
+    }
+
+    #[test]
+    fn macos_rejects_fields_it_cannot_apply() {
+        for config in [
+            UserTomlConfig {
+                system: true,
+                ..Default::default()
+            },
+            UserTomlConfig {
+                groups: Some(vec![]),
+                exclusive_groups: true,
+                ..Default::default()
+            },
+            UserTomlConfig {
+                home: Some(PathBuf::from("/opt/example")),
+                move_home: true,
+                ..Default::default()
+            },
+            UserTomlConfig {
+                state: AccountState::Absent,
+                remove_home: true,
+                ..Default::default()
+            },
+            UserTomlConfig {
+                create_home: Some(true),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                validate_user_for_platform(Platform::Macos, "example", &config).is_err(),
+                "{config:?}"
+            );
+            assert!(validate_user_for_platform(Platform::Linux, "example", &config).is_ok());
+        }
+    }
+
+    #[test]
+    fn macos_requires_ids_to_create_accounts() {
+        let error = UserRequest::from_toml(
+            Platform::Macos,
+            "mise-missing-uid-test".to_string(),
+            UserTomlConfig {
+                group: Some("staff".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("needs uid"));
+        let error = GroupRequest::from_toml(
+            Platform::Macos,
+            "mise-missing-gid-test".to_string(),
+            GroupTomlConfig::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("needs gid"));
+        let error = GroupRequest::from_toml(
+            Platform::Macos,
+            "mise-system-group-test".to_string(),
+            GroupTomlConfig {
+                gid: Some(4450),
+                system: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sets system"));
+    }
+
+    #[test]
+    fn macos_create_home_defaults_to_whether_home_is_set() {
+        let with_home = UserRequest::from_toml(
+            Platform::Macos,
+            "mise-home-default-test".to_string(),
+            UserTomlConfig {
+                uid: Some(4450),
+                group: Some("staff".to_string()),
+                home: Some(PathBuf::from("/opt/mise-home-default-test")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(with_home.create_home);
+        let without_home = UserRequest::from_toml(
+            Platform::Macos,
+            "mise-home-default-test".to_string(),
+            UserTomlConfig {
+                uid: Some(4450),
+                group: Some("staff".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!without_home.create_home);
+    }
+
+    #[test]
+    fn macos_refuses_to_renumber_existing_accounts() {
+        let mut linux = user(Platform::Linux, present_user(4450, &[]));
+        linux.uid = Some(4451);
+        assert_eq!(linux.plan().action, ResourceAction::Update);
+        let mut macos = user(Platform::Macos, present_user(4450, &[]));
+        macos.uid = Some(4451);
+        assert_eq!(macos.plan().action, ResourceAction::Unknown);
+        assert!(macos.action().is_err());
+
+        let current = GroupInspection::Present {
+            gid: 4450,
+            desired_gid_owner: None,
+        };
+        assert_eq!(
+            group(Platform::Linux, Some(4451), current.clone())
+                .plan()
+                .action,
+            ResourceAction::Update
+        );
+        assert_eq!(
+            group(Platform::Macos, Some(4451), current.clone())
+                .plan()
+                .action,
+            ResourceAction::Unknown
+        );
+        assert_eq!(
+            group(Platform::Macos, Some(4450), current).plan().action,
+            ResourceAction::Noop
+        );
+    }
+
+    #[test]
+    fn macos_hidden_is_compared_and_updated() {
+        let mut request = user(Platform::Macos, present_user(4450, &[]));
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.hidden = Some(false);
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.hidden = Some(true);
+        assert_eq!(request.plan().action, ResourceAction::Update);
+        assert!(request.plan().current.ends_with("hidden false"));
+        assert!(request.plan().desired.ends_with("hidden true"));
+    }
+
+    #[test]
+    fn macos_update_adds_only_missing_groups() {
+        let mut request = user(Platform::Macos, present_user(4450, &["_developer"]));
+        request.groups = Some(BTreeSet::from([
+            "_developer".to_string(),
+            "com.apple.access_ssh".to_string(),
+        ]));
+        request.primary_gid = Some(4450);
+        assert_eq!(request.plan().action, ResourceAction::Update);
+        let steps = request
+            .action()
+            .unwrap()
+            .unwrap()
+            .macos_steps(&EMPTY_DIRECTORY)
+            .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                run(
+                    "dscl",
+                    &[".", "-create", "/Users/example", "PrimaryGroupID", "4450"]
+                ),
+                run(
+                    "dseditgroup",
+                    &[
+                        "-o",
+                        "edit",
+                        "-n",
+                        ".",
+                        "-a",
+                        "example",
+                        "-t",
+                        "user",
+                        "com.apple.access_ssh"
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_primary_gid_from_a_declared_group() {
+        let groups = vec![group(Platform::Macos, Some(450), GroupInspection::Missing)];
+        let mut users = vec![user(Platform::Macos, UserInspection::Missing)];
+        resolve_primary_gids(&groups, &mut users).unwrap();
+        assert_eq!(users[0].primary_gid, Some(450));
+    }
+
+    #[test]
+    fn macos_creates_a_hidden_service_account() {
+        let group = group(Platform::Macos, Some(450), GroupInspection::Missing);
+        assert_eq!(
+            group
+                .action()
+                .unwrap()
+                .unwrap()
+                .macos_steps(&EMPTY_DIRECTORY)
+                .unwrap(),
+            vec![
+                run("dscl", &[".", "-create", "/Groups/example"]),
+                run(
+                    "dscl",
+                    &[".", "-create", "/Groups/example", "PrimaryGroupID", "450"]
+                ),
+                run(
+                    "dscl",
+                    &[".", "-create", "/Groups/example", "Password", "*"]
+                ),
+            ]
+        );
+
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        request.primary_gid = Some(450);
+        request.home = Some(PathBuf::from("/opt/mise-ci/home"));
+        request.shell = Some(PathBuf::from("/usr/bin/false"));
+        request.comment = Some("mise CI".to_string());
+        request.hidden = Some(true);
+        request.create_home = true;
+        request.groups = Some(BTreeSet::from(["_developer".to_string()]));
+        let record = "/Users/example";
+        assert_eq!(
+            request
+                .action()
+                .unwrap()
+                .unwrap()
+                .macos_steps(&EMPTY_DIRECTORY)
+                .unwrap(),
+            vec![
+                run("dscl", &[".", "-create", record]),
+                run("dscl", &[".", "-create", record, "UniqueID", "450"]),
+                run("dscl", &[".", "-create", record, "PrimaryGroupID", "450"]),
+                run(
+                    "dscl",
+                    &[
+                        ".",
+                        "-create",
+                        record,
+                        "NFSHomeDirectory",
+                        "/opt/mise-ci/home"
+                    ]
+                ),
+                run(
+                    "dscl",
+                    &[".", "-create", record, "UserShell", "/usr/bin/false"]
+                ),
+                run("dscl", &[".", "-create", record, "RealName", "mise CI"]),
+                run("dscl", &[".", "-create", record, "Password", "*"]),
+                run("dscl", &[".", "-create", record, "IsHidden", "1"]),
+                run(
+                    "dseditgroup",
+                    &[
+                        "-o",
+                        "edit",
+                        "-n",
+                        ".",
+                        "-a",
+                        "example",
+                        "-t",
+                        "user",
+                        "_developer"
+                    ]
+                ),
+                AccountStep::CreateHome {
+                    path: PathBuf::from("/opt/mise-ci/home"),
+                    uid: 450,
+                    gid: 450,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_user_without_home_gets_var_empty() {
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        request.primary_gid = Some(450);
+        let steps = request
+            .action()
+            .unwrap()
+            .unwrap()
+            .macos_steps(&EMPTY_DIRECTORY)
+            .unwrap();
+        assert!(steps.contains(&run(
+            "dscl",
+            &[
+                ".",
+                "-create",
+                "/Users/example",
+                "NFSHomeDirectory",
+                "/var/empty"
+            ]
+        )));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, AccountStep::CreateHome { .. }))
+        );
+    }
+
+    #[test]
+    fn macos_removal_leaves_memberships_and_protects_primary_groups() {
+        let directory = FakeDirectory {
+            primary_group_users: vec!["someone".to_string()],
+            memberships: vec!["_developer".to_string()],
+        };
+        let steps = AccountAction::RemoveUser {
+            name: "example".to_string(),
+            remove_home: false,
+        }
+        .macos_steps(&directory)
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                run(
+                    "dseditgroup",
+                    &[
+                        "-o",
+                        "edit",
+                        "-n",
+                        ".",
+                        "-d",
+                        "example",
+                        "-t",
+                        "user",
+                        "_developer"
+                    ]
+                ),
+                run("dscl", &[".", "-delete", "/Users/example"]),
+            ]
+        );
+        let error = AccountAction::RemoveGroup {
+            name: "example".to_string(),
+        }
+        .macos_steps(&directory)
+        .unwrap_err();
+        assert!(error.to_string().contains("primary group of someone"));
+        assert_eq!(
+            AccountAction::RemoveGroup {
+                name: "example".to_string(),
+            }
+            .macos_steps(&EMPTY_DIRECTORY)
+            .unwrap(),
+            vec![run("dscl", &[".", "-delete", "/Groups/example"])]
+        );
+    }
+
+    #[test]
+    fn linux_steps_are_shadow_utils_commands() {
+        let mut request = user(Platform::Linux, UserInspection::Missing);
+        request.system = true;
+        request.uid = Some(450);
+        assert_eq!(
+            request.action().unwrap().unwrap().linux_step(),
+            run(
+                "useradd",
+                &[
+                    "--system",
+                    "--uid",
+                    "450",
+                    "--gid",
+                    "example",
+                    "--no-create-home",
+                    "example"
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn parses_dscl_output() {
+        let search = "_appserverusr\t\tGroupMembership = (\n    \"_mbsetupuser\",\n    jdx\n)\nadmin\t\tGroupMembership = (\n    root,\n    jdx\n)\n";
+        assert_eq!(parse_dscl_search(search), vec!["_appserverusr", "admin"]);
+        assert!(parse_dscl_search("").is_empty());
+        assert_eq!(
+            parse_dscl_attribute("PrimaryGroupID: 450\n", "PrimaryGroupID").as_deref(),
+            Some("450")
+        );
+        assert_eq!(
+            parse_dscl_attribute("No such key: IsHidden\n", "IsHidden"),
+            None
+        );
+        assert_eq!(
+            parse_dscl_attribute("IsHidden: 1\n", "IsHidden").as_deref(),
+            Some("1")
+        );
     }
 }

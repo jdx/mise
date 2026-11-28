@@ -137,7 +137,7 @@
 - [winget](https://mise.jdx.dev/bootstrap/packages/winget.html): The winget manager installs and upgrades Windows packages with the Windows Package Manager, winget.
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.html): The zypper manager installs and removes packages on openSUSE and SUSE Linux Enterprise with zypper. It uses sudo when mise is not running as root.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.html): Package manager plugins add managers to [bootstrap.packages] for machine-wide state that another program owns, such as VS Code extensions, Helm plugins, krew plugins, and GitHub CLI extensions.
-- [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.html): [bootstrap.groups] and [bootstrap.users] declare local Linux accounts, such as a service user and its groups.
+- [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.html): [bootstrap.groups] and [bootstrap.users] declare local accounts on Linux and macOS, such as a service user and its groups.
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.html): Use [bootstrap.files] and [bootstrap.directories] for paths that need specific content, an owner, a group, or a mode, such as configuration under /etc or a service's data directory.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.html): [bootstrap.secrets] names the secret values your bootstrap needs, such as tokens and passwords, without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.html): Use [bootstrap.services] to keep a program running in the background as your user on Linux, macOS, and Windows, or to start, stop, and enable the Linux systemd units that a package installed.
@@ -243,9 +243,9 @@
 - [mise backends switch](https://mise.jdx.dev/cli/backends/switch.html): Switch tools to the backend the registry now installs them from
 - [mise bin-paths](https://mise.jdx.dev/cli/bin-paths.html): List the bin directories of the active tools
 - [mise bootstrap](https://mise.jdx.dev/cli/bootstrap.html): Set up this machine from your mise config
-- [mise bootstrap accounts](https://mise.jdx.dev/cli/bootstrap/accounts.html): Manage Linux users and groups
-- [mise bootstrap accounts apply](https://mise.jdx.dev/cli/bootstrap/accounts/apply.html): Create, update, or remove the configured Linux users and groups
-- [mise bootstrap accounts status](https://mise.jdx.dev/cli/bootstrap/accounts/status.html): Show the state of the configured Linux users and groups
+- [mise bootstrap accounts](https://mise.jdx.dev/cli/bootstrap/accounts.html): Manage Linux and macOS users and groups
+- [mise bootstrap accounts apply](https://mise.jdx.dev/cli/bootstrap/accounts/apply.html): Create, update, or remove the configured Linux and macOS users and groups
+- [mise bootstrap accounts status](https://mise.jdx.dev/cli/bootstrap/accounts/status.html): Show the state of the configured Linux and macOS users and groups
 - [mise bootstrap compose](https://mise.jdx.dev/cli/bootstrap/compose.html): Manage Docker Compose projects from [bootstrap.compose]
 - [mise bootstrap compose apply](https://mise.jdx.dev/cli/bootstrap/compose/apply.html): Apply Docker Compose projects from [bootstrap.compose]
 - [mise bootstrap compose status](https://mise.jdx.dev/cli/bootstrap/compose/status.html): Show the state of Docker Compose projects from [bootstrap.compose]

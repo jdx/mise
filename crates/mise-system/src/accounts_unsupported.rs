@@ -8,6 +8,9 @@ use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
 pub use mise_bootstrap::AccountState;
 pub use mise_config::accounts::{GroupTomlConfig, UserTomlConfig};
 
+/// Whether this host can manage `[bootstrap.users]` and `[bootstrap.groups]`.
+pub const SUPPORTED: bool = false;
+
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
     pub name: String,
@@ -56,14 +59,14 @@ impl UserRequest {
 
 pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
     if accounts_configured(config) {
-        bail!("bootstrap users and groups are only supported on Linux");
+        bail!("bootstrap users and groups are only supported on Linux and macOS");
     }
     Ok(AccountRequests::default())
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<AccountRequests> {
     if accounts_configured(config) {
-        warn!("ignoring [bootstrap.users] and [bootstrap.groups] on non-Linux host");
+        warn!("ignoring [bootstrap.users] and [bootstrap.groups] on this platform");
     }
     Ok(AccountRequests::default())
 }
@@ -74,13 +77,13 @@ pub fn plans(_requests: &AccountRequests) -> Vec<ResourcePlan> {
 
 pub fn apply(requests: &AccountRequests, _dry_run: bool, _yes: bool) -> Result<bool> {
     if !requests.groups.is_empty() || !requests.users.is_empty() {
-        bail!("bootstrap users and groups are only supported on Linux");
+        bail!("bootstrap users and groups are only supported on Linux and macOS");
     }
     Ok(true)
 }
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
-    bail!("bootstrap users and groups are only supported on Linux")
+    bail!("bootstrap users and groups are only supported on Linux and macOS")
 }
 
 fn accounts_configured(config: &Config) -> bool {
@@ -103,6 +106,7 @@ fn accounts_configured(config: &Config) -> bool {
                     user.create_home,
                     user.move_home,
                     user.remove_home,
+                    user.hidden,
                 );
             }
             !bootstrap.groups.is_empty() || !bootstrap.users.is_empty()

@@ -1,11 +1,11 @@
 ---
-description: "Create, update, and remove local Linux users and groups with mise bootstrap."
+description: "Create, update, and remove local Linux and macOS users and groups with mise bootstrap."
 ---
 
-# Linux users and groups
+# Users and groups
 
-`[bootstrap.groups]` and `[bootstrap.users]` declare local Linux accounts, such
-as a service user and its groups. mise applies them before it writes
+`[bootstrap.groups]` and `[bootstrap.users]` declare local accounts on Linux
+and macOS, such as a service user and its groups. mise applies them before it writes
 [system files](/bootstrap/files.html), so a file can name an account from the
 same config as its owner.
 
@@ -38,10 +38,12 @@ mise bootstrap accounts apply --dry-run
 mise bootstrap accounts apply
 ```
 
+For macOS, see [On macOS](#on-macos).
+
 ## Before you apply
 
 Applying changes needs root. Unless you are already root, mise starts a
-privileged copy of itself with sudo, and that copy runs the shadow-utils
+privileged copy of itself with sudo. On Linux that copy runs the shadow-utils
 commands `groupadd`, `groupmod`, `groupdel`, `useradd`, `usermod`, and
 `userdel`. sudo can prompt for a password in an interactive terminal; otherwise
 mise needs passwordless sudo.
@@ -51,7 +53,8 @@ arguments, never through a shell.
 
 Minimal images may lack those commands, and mise then stops with
 `required account command 'useradd' was not found`. Install the package that
-provides them, such as `shadow` on Alpine.
+provides them, such as `shadow` on Alpine. On macOS the copy runs `dscl` and
+`dseditgroup` instead; see [On macOS](#on-macos).
 
 ## Change existing accounts
 
@@ -135,10 +138,11 @@ User fields:
 | `create_home`      | `true`, or `false` with `system = true` | Create the home directory for a new user                                  |
 | `move_home`        | `false`                                 | Move the existing home directory when `home` changes; needs `home`        |
 | `shell`            | Not managed                             | Login shell, as an absolute path                                          |
-| `comment`          | Not managed                             | Comment (GECOS) field, without `:` or line breaks                         |
+| `comment`          | Not managed                             | Comment (GECOS) field, or `RealName` on macOS, without `:` or line breaks |
 | `system`           | `false`                                 | Create the user in the system ID range                                    |
 | `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`             |
 | `remove_home`      | `false`                                 | With `state = "absent"`, also delete the home directory and mail spool    |
+| `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists            |
 
 Group fields:
 
@@ -148,15 +152,71 @@ Group fields:
 | `system` | `false`     | Create the group in the system ID range                            |
 | `state`  | `"present"` | `"absent"` removes the group; it then cannot set `gid` or `system` |
 
-## On macOS and Windows
+## On macOS
 
-Accounts are Linux-only. On another platform, `mise bootstrap`,
-`mise bootstrap status`, and `mise bootstrap plan` ignore these declarations
-with a warning, so one config can serve several platforms, while the explicit
-`mise bootstrap accounts` commands fail instead of doing nothing. When a
-[system file or directory](/bootstrap/files.html) names one of the ignored
-accounts as its owner or group, that field is ignored with a warning too; the
-file's content, mode, and any other owner or group are still applied.
+mise manages local accounts on macOS through Directory Services: the
+privileged copy runs `dscl .` to create, change, and delete user and group
+records and `dseditgroup` to change memberships, so the accounts land in the
+local node, as `sysadminctl` or System Settings would put them. This declares a
+service account for a LaunchDaemon:
+
+```toml
+[bootstrap.groups.mise-ci]
+gid = 450
+
+[bootstrap.users.mise-ci]
+uid = 450
+group = "mise-ci"
+home = "/opt/mise-ci/home"
+shell = "/usr/bin/false"
+comment = "mise CI"
+hidden = true
+
+[bootstrap.directories."/opt/mise-ci/work"]
+owner = "mise-ci"
+group = "mise-ci"
+mode = "0750"
+```
+
+One `mise bootstrap` creates the group, then the user, then the directory it
+owns. The account differs from one that macOS creates for a person:
+
+- It has no password (`Password` is `*`), so nobody can log in as it, locally or
+  over SSH; launchd's `UserName` key needs none. mise never sets one.
+- It is not an administrator. mise adds the user only to the groups in
+  `groups`, so it joins `admin` only if you list `admin`.
+- `hidden = true` sets `IsHidden`, which keeps the account out of the login
+  window and the Users & Groups list. `hidden = false` shows it again.
+- With `home` set, mise creates that directory for a new user, mode `0700`,
+  owned by the user and its group, unless `create_home = false`. Without `home`,
+  the home directory is `/var/empty`, as for Apple's own service accounts.
+
+Some fields work differently on macOS:
+
+- `uid` and `gid` are required to create a user or group, because `dscl` does
+  not choose IDs. Pick an ID that no account uses: Apple's own accounts use IDs
+  below 500 and add new ones in macOS updates, and people's accounts start at 501. If the ID is taken, mise reports the resource as `unknown` and does not
+  apply it.
+- mise does not change the `uid` or `gid` of an existing account. A declaration
+  whose ID differs from the account's is reported as `unknown`, and apply fails.
+- `groups` compares and adds direct memberships, the ones a group lists in
+  `GroupMembership`. Memberships that macOS grants to every account, such as
+  `everyone` and `localaccounts`, are neither listed nor compared.
+- Removing a user also takes it out of every group that lists it. Removing a
+  group fails while it is still a user's primary group.
+- `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS
+  rather than being ignored. `hidden` fails on Linux.
+
+## On Windows
+
+Accounts are supported on Linux and macOS only. On another platform,
+`mise bootstrap`, `mise bootstrap status`, and `mise bootstrap plan` ignore
+these declarations with a warning, so one config can serve several platforms,
+while the explicit `mise bootstrap accounts` commands fail instead of doing
+nothing. When a [system file or directory](/bootstrap/files.html) names one of
+the ignored accounts as its owner or group, that field is ignored with a
+warning too; the file's content, mode, and any other owner or group are still
+applied.
 
 ## See also
 

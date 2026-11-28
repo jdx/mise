@@ -128,8 +128,8 @@ pub async fn plan(
     super::managed_files::validate_principals(
         &files,
         &directories,
-        cfg!(target_os = "linux").then_some(&accounts),
-        cfg!(target_os = "linux"),
+        super::accounts::SUPPORTED.then_some(&accounts),
+        super::accounts::SUPPORTED,
     )?;
     let services = super::services::status_requests_from_config(config)?;
     let user_services = super::services_common::user_service_names(config)?;

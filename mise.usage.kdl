@@ -803,22 +803,22 @@ and stays for its lifetime as the process Task Scheduler tracks.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="The user service to run"
     }
-    cmd accounts subcommand_required=#true help="Manage Linux users and groups" effect=read {
+    cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
         long_help #"""
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 `apply --dry-run` before changing user IDs, group memberships, or account
 state.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Create, update, or remove the configured Linux users and groups" effect=destructive {
+        cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the state of the configured Linux users and groups" effect=read {
+        cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any account differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true

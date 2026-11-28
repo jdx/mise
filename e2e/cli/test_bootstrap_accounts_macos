@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+
+# [bootstrap.users] and [bootstrap.groups] on macOS, through dscl and
+# dseditgroup. The planning checks change nothing and run on any Mac. Creating
+# real accounts runs only in CI with passwordless sudo, so a developer's Mac is
+# never touched.
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "skipping: macOS account tests require macOS"
+  exit 0
+fi
+
+free_id() {
+  local id
+  for id in $(seq 4400 4499); do
+    if [[ -z "$(dscl . -search /Users UniqueID "$id")" ]] && [[ -z "$(dscl . -search /Groups PrimaryGroupID "$id")" ]]; then
+      echo "$id"
+      return
+    fi
+  done
+  echo "no free account ID in 4400-4499" >&2
+  exit 1
+}
+
+id=$(free_id)
+name="misebs$$"
+managed_home="$PWD/account-home"
+managed_dir="$PWD/account-data"
+managed_file="$managed_dir/config"
+
+write_config() {
+  cat <<EOF >mise.toml
+[bootstrap.groups.$name]
+gid = $id
+
+[bootstrap.users.$name]
+uid = $id
+group = "$name"
+home = "$managed_home"
+shell = "/usr/bin/false"
+comment = "mise bootstrap account"
+hidden = ${1:-true}
+
+[bootstrap.directories."$managed_dir"]
+owner = "$name"
+group = "$name"
+mode = "0750"
+
+[bootstrap.files."$managed_file"]
+content = "managed"
+owner = "$name"
+group = "$name"
+mode = "0640"
+EOF
+}
+
+# macOS needs explicit IDs, since dscl does not choose them.
+cat <<EOF >mise.toml
+[bootstrap.users.$name]
+group = "staff"
+EOF
+assert_fail "mise bootstrap accounts status" "needs uid to be created on macOS"
+
+cat <<EOF >mise.toml
+[bootstrap.groups.$name]
+gid = $id
+system = true
+EOF
+assert_fail "mise bootstrap accounts status" "sets system, which mise does not support on macOS"
+
+cat <<EOF >mise.toml
+[bootstrap.users.$name]
+uid = $id
+group = "staff"
+groups = []
+exclusive_groups = true
+EOF
+assert_fail "mise bootstrap accounts status" "sets exclusive_groups, which mise does not support on macOS"
+
+# An ID that another account holds is reported, and apply refuses it.
+cat <<EOF >mise.toml
+[bootstrap.users.$name]
+uid = $(id -u)
+group = "staff"
+EOF
+assert_contains "mise bootstrap accounts status" "belongs to $(id -un)"
+assert_contains "mise bootstrap accounts apply --dry-run --yes 2>&1" "manual action required"
+assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
+
+# Files owned by a declared account plan as pending in the same run.
+write_config
+assert_contains "mise bootstrap accounts apply --dry-run --yes" "would create group $name"
+assert_contains "mise bootstrap accounts apply --dry-run --yes" "would create user $name"
+assert_contains "mise bootstrap plan --json" '"kind": "user"'
+assert_contains "mise bootstrap --only accounts,files --dry-run --yes" "would write file $managed_file"
+assert_fail "mise bootstrap --only files --dry-run --yes" "user '$name' does not exist"
+
+if [[ -z ${EXCLUDE_FROM_CI:-} ]] || ! sudo -n true 2>/dev/null; then
+  echo "skipping account changes: they run only in CI with passwordless sudo"
+  exit 0
+fi
+
+cleanup_accounts() {
+  sudo dscl . -delete "/Users/$name" >/dev/null 2>&1 || true
+  sudo dscl . -delete "/Groups/$name" >/dev/null 2>&1 || true
+  sudo rm -rf "$managed_home" "$managed_dir"
+}
+trap cleanup_accounts EXIT
+
+# One run creates the accounts, then the files they own.
+assert_succeed "mise bootstrap --only accounts,files --yes"
+assert "dscl . -read /Users/$name UniqueID" "UniqueID: $id"
+assert "dscl . -read /Users/$name PrimaryGroupID" "PrimaryGroupID: $id"
+assert "dscl . -read /Groups/$name PrimaryGroupID" "PrimaryGroupID: $id"
+assert "dscl . -read /Users/$name UserShell" "UserShell: /usr/bin/false"
+assert "dscl . -read /Users/$name IsHidden" "IsHidden: 1"
+assert "id -gn $name" "$name"
+assert_contains "dsmemberutil checkmembership -U $name -G admin" "not a member"
+assert "stat -f %Su:%Sg:%Lp $managed_home" "$name:$name:700"
+assert "sudo stat -f %Su:%Sg $managed_file" "$name:$name"
+assert_succeed "mise bootstrap accounts status --missing"
+assert_contains "mise bootstrap accounts apply --yes 2>&1" "already converged"
+
+# Managed fields are updated in place; the ID never is.
+write_config false
+assert_succeed "mise bootstrap accounts apply --yes"
+assert "dscl . -read /Users/$name IsHidden" "IsHidden: 0"
+sed -i '' "s/^uid = $id/uid = $((id + 100))/" mise.toml
+assert_fail "mise bootstrap accounts apply --yes" "refusing unsafe change"
+
+# A group cannot go while it is still a user's primary group.
+cat <<EOF >mise.toml
+[bootstrap.groups.$name]
+state = "absent"
+EOF
+assert_fail "mise bootstrap accounts apply --yes" "primary group of $name"
+
+cat <<EOF >mise.toml
+[bootstrap.users.$name]
+state = "absent"
+
+[bootstrap.groups.$name]
+state = "absent"
+EOF
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "dscl . -read /Users/$name"
+assert_fail "dscl . -read /Groups/$name"
+assert_directory_exists "$managed_home"
