@@ -692,6 +692,11 @@ impl GoBackend {
         })
     }
 
+    /// The `go` that version lookups run (see [`lookup_go_program`]).
+    async fn lookup_go(&self, config: &Arc<Config>) -> std::ffi::OsString {
+        lookup_go_program(self.spawn_program(config, None, "go").await)
+    }
+
     /// mise's own environment, and the module routing settings Go reads in it,
     /// including those saved with `go env -w` (see [`effective_go_routing`]),
     /// or `None` when `go` could not say.
@@ -700,7 +705,7 @@ impl GoBackend {
         config: &Arc<Config>,
     ) -> eyre::Result<(BTreeMap<String, String>, Option<BTreeMap<String, String>>)> {
         let env = self.dependency_env(config).await?;
-        let go = self.spawn_program(config, None, "go").await;
+        let go = self.lookup_go(config).await;
         let routing = effective_go_routing(&go, &env, GO_ENV_DEADLINE).await;
         Ok((env, routing))
     }
@@ -744,7 +749,7 @@ impl GoBackend {
         config: &Arc<Config>,
         mod_path: &str,
     ) -> eyre::Result<Option<Vec<VersionInfo>>> {
-        let go = self.spawn_program(config, None, "go").await;
+        let go = self.lookup_go(config).await;
         let raw = match go_list(
             &go,
             &[
@@ -818,7 +823,7 @@ impl GoBackend {
         // leaves those versions with defaults rather than failing the listing — so without
         // this the whole enrichment step would silently no-op on a Windows go that is not
         // spawnable by bare name.
-        let go = self.spawn_program(config, None, "go").await;
+        let go = self.lookup_go(config).await;
 
         // `go list -m -versions` orders versions ascending, so the newest ones
         // are at the end; everything before them stays undated.
@@ -871,7 +876,7 @@ impl GoBackend {
         version: &str,
     ) -> eyre::Result<GoModuleVersionMetadata> {
         let env = self.go_list_env(config).await?;
-        let go = self.spawn_program(config, None, "go").await;
+        let go = self.lookup_go(config).await;
         let target = format!("{mod_path}@{version}");
         let raw = go_list(
             &go,
@@ -943,7 +948,7 @@ impl GoBackend {
         mod_path: &str,
     ) -> eyre::Result<Option<Vec<VersionInfo>>> {
         let env = self.go_list_env(config).await?;
-        let go = self.spawn_program(config, None, "go").await;
+        let go = self.lookup_go(config).await;
         let latest = format!("{mod_path}@latest");
         let raw = go_list(
             &go,
@@ -987,7 +992,7 @@ async fn go_list(go: &OsStr, args: &[&str], env: &BTreeMap<String, String>) -> R
     // whatever checkout mise runs in, and Go refuses to run a tool found
     // through one. Version lookups, and the `go env` that picks their route,
     // run on any listing, so a checkout must not be able to supply the `go`.
-    let program = go_program(go, env, std::env::current_dir().ok().as_deref())?;
+    let program = go_program(go, env)?;
     let mut cmd = tokio::process::Command::new(program);
     cmd.env_clear().envs(env);
     if let Some((key, search)) = absolute_search_path(env) {
@@ -995,6 +1000,36 @@ async fn go_list(go: &OsStr, args: &[&str], env: &BTreeMap<String, String>) -> R
     }
     cmd.current_dir(&dir);
     crate::cmd::cmd_read_async_command(cmd, &go.to_string_lossy(), args).await
+}
+
+/// The `go` that version lookups run: one that `spawn_program` found at an
+/// absolute path (the toolset's, on Windows), or else the bare name, which
+/// [`go_program`] looks up in the absolute PATH entries alone.
+///
+/// On Windows `spawn_program` also searches the PATH mise was started with,
+/// relative entries included, and can return a checkout's `bin\go.exe`; such
+/// a result is dropped for the bare name, so the lookup cannot run it.
+fn lookup_go_program(spawnable: std::ffi::OsString) -> std::ffi::OsString {
+    let path = std::path::Path::new(&spawnable);
+    if path.is_absolute() || is_bare_program_name(path) {
+        spawnable
+    } else {
+        debug!(
+            "not running go at {}, which is not an absolute path",
+            path.display()
+        );
+        std::ffi::OsString::from("go")
+    }
+}
+
+/// A program name with no directory part, root or drive (`go`, `go.exe`),
+/// which is looked up in PATH. `C:go.exe` and `\go.exe` are not bare: on
+/// Windows they are read against a current directory.
+fn is_bare_program_name(path: &std::path::Path) -> bool {
+    matches!(
+        path.components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    )
 }
 
 /// `env`'s PATH entry, whatever the case of its name (Windows reads `Path`).
@@ -1016,22 +1051,22 @@ fn absolute_search_path(env: &BTreeMap<String, String>) -> Option<(&String, std:
 
 /// `program` as an absolute path to start in another directory.
 ///
-/// A path with a directory part is mise's own choice and is read against
-/// `cwd`. A bare name is looked up in the absolute entries of `env`'s PATH,
-/// the way execvp would look; it is never left for the OS to look up, which
-/// would read relative and empty entries against the current directory.
-fn go_program(
-    program: &OsStr,
-    env: &BTreeMap<String, String>,
-    cwd: Option<&std::path::Path>,
-) -> Result<std::ffi::OsString> {
+/// An absolute path is kept. A bare name is looked up in the absolute entries
+/// of `env`'s PATH, the way execvp would look; it is never left for the OS to
+/// look up, which would read relative and empty entries against the current
+/// directory. A relative path with a directory part (`bin/go`, or `bin\go.exe`
+/// found through a relative PATH entry on Windows) names a file of the
+/// checkout mise runs in, and is refused.
+fn go_program(program: &OsStr, env: &BTreeMap<String, String>) -> Result<std::ffi::OsString> {
     let path = std::path::Path::new(program);
     if path.is_absolute() {
         return Ok(program.to_os_string());
     }
-    if path.components().count() > 1 {
-        let cwd = cwd.ok_or_else(|| eyre!("no current directory to find {path:?} in"))?;
-        return Ok(cwd.join(path).into_os_string());
+    if !is_bare_program_name(path) {
+        return Err(eyre!(
+            "{} is not an absolute path, and go is only run from one",
+            path.display()
+        ));
     }
     let not_found = || {
         eyre!(
@@ -2038,8 +2073,7 @@ mod tests {
         let abs = |dir: &str| cwd.join(dir).to_string_lossy().into_owned();
         let env_with = |path: &str| BTreeMap::from([("PATH".to_string(), path.to_string())]);
         let try_resolve = |program: &str, path: &str| {
-            go_program(OsStr::new(program), &env_with(path), Some(cwd))
-                .map(std::path::PathBuf::from)
+            go_program(OsStr::new(program), &env_with(path)).map(std::path::PathBuf::from)
         };
         let resolve = |program: &str, path: &str| try_resolve(program, path).unwrap();
         // Each `go` prints its mode and the PATH it was given.
@@ -2053,12 +2087,7 @@ mod tests {
         script("denied", 0o011);
         script("sdk/go/bin", 0o755);
 
-        // A relative path is read against the directory mise runs in, and an
-        // absolute one is kept.
-        assert_eq!(
-            resolve("sdk/go/bin/go", "/nonexistent"),
-            cwd.join("sdk/go/bin/go")
-        );
+        // An absolute path is kept.
         assert_eq!(
             resolve("/usr/bin/go", "sdk/go/bin"),
             std::path::PathBuf::from("/usr/bin/go")
@@ -2081,7 +2110,7 @@ mod tests {
             let err = try_resolve("go", path).unwrap_err().to_string();
             assert!(err.contains("not found in an absolute PATH entry"), "{err}");
         }
-        assert!(go_program(OsStr::new("go"), &BTreeMap::new(), Some(cwd)).is_err());
+        assert!(go_program(OsStr::new("go"), &BTreeMap::new()).is_err());
 
         // What `go` starts searches only the absolute entries: the relative
         // ones, and the empty one POSIX reads as the current directory, would
@@ -2117,6 +2146,29 @@ mod tests {
         );
     }
 
+    /// A `go` at a relative path names a file of the checkout mise runs in,
+    /// on every platform: the lookup takes the bare name instead, which only
+    /// absolute PATH entries can answer, and `go_list` never runs it.
+    #[test]
+    fn a_relative_go_is_never_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let env = BTreeMap::from([("PATH".to_string(), bin.to_string_lossy().into_owned())]);
+        for found in ["bin/go", "./go", "../checkout/bin/go"] {
+            assert_eq!(lookup_go_program(found.into()), "go", "{found}");
+            let err = go_program(OsStr::new(found), &env).unwrap_err().to_string();
+            assert!(err.contains("not an absolute path"), "{err}");
+        }
+        // An absolute path and a bare name pass through.
+        let absolute = bin.join("go").into_os_string();
+        assert_eq!(lookup_go_program(absolute.clone()), absolute);
+        assert_eq!(go_program(&absolute, &env).unwrap(), absolute);
+        assert_eq!(lookup_go_program("go".into()), "go");
+        assert!(is_bare_program_name(std::path::Path::new("go")));
+        assert!(!is_bare_program_name(std::path::Path::new("")));
+    }
+
     #[cfg(windows)]
     #[test]
     fn go_list_program_is_one_windows_can_spawn() {
@@ -2132,12 +2184,24 @@ mod tests {
             format!("{};{}", abs("scripts"), abs("sdk")),
         )]);
         assert_eq!(
-            std::path::PathBuf::from(go_program(OsStr::new("go"), &env, Some(cwd)).unwrap()),
+            std::path::PathBuf::from(go_program(OsStr::new("go"), &env).unwrap()),
             cwd.join("sdk").join("go.exe")
         );
         // Only absolute entries are searched.
         let env = BTreeMap::from([("Path".to_string(), "scripts;sdk".to_string())]);
-        assert!(go_program(OsStr::new("go"), &env, Some(cwd)).is_err());
+        assert!(go_program(OsStr::new("go"), &env).is_err());
+        // What `spawn_program` finds through a relative entry of the PATH mise
+        // was started with is a checkout's file: the lookup drops it for the
+        // bare name, and `go_list` refuses it outright.
+        let env = BTreeMap::from([("Path".to_string(), abs("sdk"))]);
+        for found in [r"bin\go.exe", r".\go.exe", r"C:go.exe", r"\go.exe"] {
+            assert_eq!(lookup_go_program(found.into()), "go", "{found}");
+            assert!(go_program(OsStr::new(found), &env).is_err(), "{found}");
+        }
+        // The toolset's `go`, at an absolute path, is kept.
+        let toolset_go = cwd.join("sdk").join("go.exe").into_os_string();
+        assert_eq!(lookup_go_program(toolset_go.clone()), toolset_go);
+        assert_eq!(lookup_go_program("go.exe".into()), "go.exe");
         // The PATH `go` is given keeps its name and only its absolute entries.
         let env = BTreeMap::from([("Path".to_string(), r"scripts;C:\Go\bin;;sdk".to_string())]);
         let (key, search) = absolute_search_path(&env).unwrap();
