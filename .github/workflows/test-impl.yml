@@ -120,10 +120,15 @@ jobs:
       - name: Choose macOS runner
         id: macos-runner
         env:
-          SELF_HOSTED: ${{ inputs.trusted && vars.MACOS_SELF_HOSTED == 'true' && 'true' || 'false' }}
           TRUSTED: ${{ inputs.trusted }}
           MACOS_SELF_HOSTED: ${{ vars.MACOS_SELF_HOSTED }}
         run: |
+          # Compared in the shell: expression comparisons ignore case, and only
+          # exactly "true" opts in.
+          SELF_HOSTED=false
+          if [ "$TRUSTED" = true ] && [ "$MACOS_SELF_HOSTED" = true ]; then
+            SELF_HOSTED=true
+          fi
           echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "macOS jobs: self-hosted=$SELF_HOSTED (trusted=$TRUSTED, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
 
