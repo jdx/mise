@@ -710,10 +710,11 @@ impl CondaBackend {
     /// The URL a locked install of a tool with `options` downloads `url`, a
     /// package URL from mise.lock, from: with the login of the tool's channel,
     /// which the lockfile leaves out, for a package on the channel's server, and
-    /// as it is otherwise.
+    /// as it is otherwise. The channel is read as plain text (`literal`), as
+    /// the install reads it.
     pub(crate) fn locked_download_url(options: &ToolVersionOptions, url: &str) -> String {
         match (
-            url::Url::parse(&CondaOptions::new(options).channel_name()),
+            url::Url::parse(&CondaOptions::new(&options.literal()).channel_name()),
             url::Url::parse(url),
         ) {
             (Ok(channel), Ok(parsed)) => with_login_of(parsed, &channel).to_string(),
@@ -1919,6 +1920,25 @@ mod tests {
         );
 
         assert_eq!(CondaOptions::new(&opts).channel_name(), "conda-forge");
+    }
+
+    /// A channel login a template substituted is stored with its template syntax escaped; a
+    /// locked download puts back the login as the user wrote it.
+    #[test]
+    fn locked_download_url_takes_the_literal_channel_login() {
+        let mut opts = ToolVersionOptions::default();
+        opts.opts.insert(
+            "channel".to_string(),
+            toml::Value::String(r#"https://user:pw{{ "{" }}@conda.example/main"#.to_string()),
+        );
+
+        let url = CondaBackend::locked_download_url(
+            &opts,
+            "https://conda.example/main/linux-64/zlib-1.3-h0_0.conda",
+        );
+        let url = url::Url::parse(&url).unwrap();
+        assert_eq!(url.username(), "user");
+        assert_eq!(url.password(), Some("pw%7B"));
     }
 
     #[test]
