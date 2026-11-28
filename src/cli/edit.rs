@@ -7,7 +7,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use indoc::formatdoc;
 use mise_interactive_config::{
     BackendInfo, BackendProvider, ConfigResult, InteractiveConfig, ToolInfo, ToolProvider,
-    VersionProvider,
+    VERSION_CUSTOM_MARKER, VersionProvider, version_variants,
 };
 
 use strum::IntoEnumIterator;
@@ -19,7 +19,7 @@ use crate::config::{Config, Settings, global_config_path};
 use crate::file::display_path;
 use crate::plugins::PluginType;
 use crate::registry::REGISTRY;
-use crate::toolset::{install_state, validate_installable_version};
+use crate::toolset::{ToolRequest, ToolSource, install_state, validate_installable_version};
 use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::version::VERSION_PLAIN;
 use crate::{env, file};
@@ -84,7 +84,7 @@ impl VersionProvider for MiseVersionProvider {
         let config = Config::get().await.ok()?;
 
         let latest = backend.latest_version(&config, None, None).await.ok()??;
-        offerable_version(latest)
+        offerable_version(&ba, latest)
     }
 }
 
@@ -97,16 +97,21 @@ impl VersionProvider for MiseVersionProvider {
 /// could run commands with exec(), every time the saved config loads, and control characters
 /// would reach the terminal the choices are drawn on. Nor is a selector that needs trust, such
 /// as `path:`, offered: the editor may save into global config, which is trusted, and the
-/// version was not the user's choice. Without a version the editor asks for one in its text
-/// field.
-fn offerable_version(version: String) -> Option<String> {
+/// version was not the user's choice. Each choice must also read back from `[tools]` as a
+/// request for `ba`: an install accepts a name such as `release:1.2` that a config cannot
+/// declare. Without a version the editor asks for one in its text field.
+fn offerable_version(ba: &Arc<BackendArg>, version: String) -> Option<String> {
     if crate::tera::contains_template_syntax(&version)
         || config_file::version_requires_trust(&version)
     {
         return None;
     }
     validate_installable_version(&version).ok()?;
-    Some(version)
+    version_variants(&version)
+        .iter()
+        .filter(|choice| *choice != VERSION_CUSTOM_MARKER)
+        .all(|choice| ToolRequest::new(ba.clone(), choice, ToolSource::Unknown).is_ok())
+        .then_some(version)
 }
 
 /// Keeps a version read from a file such as `.nvmrc` only if it holds no template syntax or
@@ -657,13 +662,32 @@ mod tests {
 
     #[test]
     fn offerable_version_keeps_a_plain_version() {
-        for v in ["1.2.3", "2024.01.15", "1.2.3+build", "21.0.2-tem"] {
-            assert_eq!(offerable_version(v.to_string()).as_deref(), Some(v));
+        let ba = Arc::new(BackendArg::from("dummy"));
+        for v in [
+            "1.2.3",
+            "2024.01.15",
+            "1.2.3+build",
+            "21.0.2-tem",
+            "sub-1:2.3",
+        ] {
+            assert_eq!(offerable_version(&ba, v.to_string()).as_deref(), Some(v));
+        }
+    }
+
+    #[test]
+    fn offerable_version_drops_a_version_config_cannot_read_back() {
+        // Installable, but `[tools]` rejects the selector, in the full version or in a prefix
+        // the editor offers with it.
+        let ba = Arc::new(BackendArg::from("dummy"));
+        for v in ["release:1.2", "stable:3", "x:1.2.3"] {
+            assert!(validate_installable_version(v).is_ok(), "{v:?}");
+            assert_eq!(offerable_version(&ba, v.to_string()), None, "{v:?}");
         }
     }
 
     #[test]
     fn offerable_version_drops_a_version_the_config_would_render_or_could_not_install() {
+        let ba = Arc::new(BackendArg::from("dummy"));
         for v in [
             "1.2.3{{exec(command='id')}}",
             "1.2.3{{env.HOME}}",
@@ -679,7 +703,7 @@ mod tests {
             "ref-main",
             "rev:1a2b3c",
         ] {
-            assert_eq!(offerable_version(v.to_string()), None, "{v:?}");
+            assert_eq!(offerable_version(&ba, v.to_string()), None, "{v:?}");
         }
     }
 
