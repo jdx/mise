@@ -1475,6 +1475,18 @@ impl Task {
                 .all(|p| self.config_source_is_global(p)))
     }
 
+    /// Fails when paranoid mode reaches `file`, the script this task runs, through a link inside
+    /// a project that leads out of it. The link is the project's to change, so no approval of the
+    /// script's content can vouch for what runs; this refuses the run as loading refuses linked
+    /// config ([`config::config_file::ensure_trust_can_approve`]). `trusted_config_paths` still
+    /// approves it.
+    pub(crate) fn ensure_linked_script_can_run(&self, file: &Path) -> Result<()> {
+        if self.file_needs_own_trust() && !config::config_file::is_path_trusted(file) {
+            config::config_file::ensure_trust_can_approve(file)?;
+        }
+        Ok(())
+    }
+
     fn resolved_file_is_trusted(&self, file: &Path) -> bool {
         self.resolved_script_is_trusted(file, None)
     }

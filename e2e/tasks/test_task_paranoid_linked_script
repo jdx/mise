@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+
+# A script a task names that is reached through a link inside the project, out of
+# it, is the project's: the link is the project's to change. Paranoid mode approves
+# a script by its content, which cannot vouch for such a link, so `mise trust` and
+# the run both refuse it, and only `trusted_config_paths` approves it. Outside
+# paranoid mode it needs the project's trust, and trust in where the link leads
+# does not count.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+outside="$HOME/outside"
+write_script() {
+  mkdir -p "$(dirname "$1")"
+  cat <<SH >"$1"
+#!/usr/bin/env bash
+#USAGE arg "<target>"
+#USAGE complete "target" run="echo from-$2"
+echo "ran \$usage_target"
+SH
+  chmod +x "$1"
+}
+write_script "$outside/link.sh" link
+write_script "$outside/dir/indir.sh" indir
+
+make_project() {
+  mkdir -p "$1/scripts"
+  write_script "$1/scripts/plain.sh" plain
+  ln -s "$outside/link.sh" "$1/scripts/link.sh"
+  ln -s "$outside/dir" "$1/linked"
+  cat <<'TOML' >"$1/mise.toml"
+[tasks.link]
+file = "scripts/link.sh"
+
+[tasks.indir]
+file = "linked/indir.sh"
+
+[tasks.plain]
+file = "scripts/plain.sh"
+TOML
+}
+
+press_tab() {
+  mise __complete_word__ --shell fish --line "$1"
+}
+
+make_project paranoid
+make_project plain
+cd paranoid || exit 1
+
+export MISE_PARANOID=config
+mise trust mise.toml
+
+# `mise trust` refuses the script through a linked directory and the linked script,
+# naming the link to replace and the project to add to `trusted_config_paths`.
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "reached through a symlink inside"
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "Replace the link"
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "/linked with a copy of the directory it leads to"
+assert_fail_contains "mise trust scripts/link.sh 2>&1" "/scripts/link.sh with a copy of the file"
+assert_fail_contains "mise trust scripts/link.sh 2>&1" "or add ~/workdir/paranoid to"
+
+# Trust in what the links lead to does not count, and the runs refuse the same way.
+mise trust "$outside/dir/indir.sh"
+mise trust "$outside/link.sh"
+assert_not_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_not_contains_text "$(press_tab 'mise run link ')" 'from-link'
+assert_fail_contains "mise run indir x 2>&1" "reached through a symlink inside"
+assert_fail_contains "mise run link x 2>&1" "reached through a symlink inside"
+
+# A script that is not reached through a link works as before: it runs, and its
+# completion needs its own trust.
+assert_contains "mise run plain x" "ran x"
+assert_not_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
+mise trust scripts/plain.sh
+assert_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
+
+# The remedy the refusal names is what the checks accept.
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_contains "mise run indir x" "ran x"
+assert_contains "mise run link x" "ran x"
+assert_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+export MISE_TRUSTED_CONFIG_PATHS=""
+
+# Outside paranoid mode the script needs the project's trust: trusting where the
+# link leads leaves the project untrusted, and `mise trust` of the script trusts
+# the project, not the directory the link leads to.
+unset MISE_PARANOID
+cd ../plain || exit 1
+mise trust "$outside/dir/indir.sh"
+assert_not_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_not_contains "mise trust linked/indir.sh 2>&1" "outside"
+assert_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_contains "mise run indir x" "ran x"

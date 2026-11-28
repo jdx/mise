@@ -137,16 +137,72 @@ pub fn project_by_name(path: &Path) -> PathBuf {
 /// Such a link is content of the project, so it decides nothing about trust: a config reached
 /// through it is trusted only when the project is, whatever the link leads to. Global and system
 /// config are exempt, since the user placed them and any link in them.
+///
+/// A file that is not config, such as the script a task names, has no config root of its own:
+/// [`linked_script_project`] finds the project it is in first.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
+    if let Some(project) = linked_script_project(&path) {
+        return Some(project);
+    }
     let project = outer_project(&path);
     path.ancestors()
         .take_while(|p| *p != project && p.starts_with(&project))
         .any(is_link)
         .then_some(project)
+}
+
+/// The project that holds `path`, a file that is not config, when a link between that project's
+/// directory and the file, the file itself included, leads out of the project. A script reached
+/// through such a link is the project's to change, as linked config is.
+///
+/// The project is the nearest directory above `path` as written, links not followed, that holds a
+/// project config. A link that is itself a directory with config in it is not that directory: it
+/// is a component of the project above it. Files the user placed are exempt, as global config is:
+/// anything under the global or system config directory, and a project whose only config is
+/// global, such as the home directory.
+fn linked_script_project(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    if super::looks_like_config_file(path)
+        || names_project_config(&name)
+        || [&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
+            .iter()
+            .any(|dir| path.starts_with(dir))
+    {
+        return None;
+    }
+    // Most paths have no link at all, so the directories are searched for config only when one
+    // does.
+    if !path.ancestors().any(is_link) {
+        return None;
+    }
+    let mut links = vec![];
+    for dir in path.ancestors() {
+        if is_link(dir) {
+            links.push(dir);
+            continue;
+        }
+        if dir == path {
+            continue;
+        }
+        let has_project_config = crate::config::config_files_in_dir(dir)
+            .iter()
+            .any(|file| !is_global_config(file));
+        if !has_project_config {
+            continue;
+        }
+        let root = dir.canonicalize().ok()?;
+        let leads_out = |link: &&Path| {
+            !link
+                .canonicalize()
+                .is_ok_and(|target| target.starts_with(&root))
+        };
+        return links.iter().any(leads_out).then(|| dir.to_path_buf());
+    }
+    None
 }
 
 /// Whether `path` is a link: a symlink, or on Windows a directory junction too. A junction needs
@@ -190,6 +246,26 @@ pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
         .chain([conf_d_fragment])
         .filter_map(|candidate| linked_project(&candidate))
         .min_by_key(|project| project.components().count())
+}
+
+/// Whether `filename` is a project config rather than a task or script: a dotfile such as
+/// `.tool-versions` or an idiomatic version file, a `mise*.toml`, or a manifest a version can be
+/// read from.
+fn names_project_config(filename: &str) -> bool {
+    filename.starts_with('.')
+        || (filename.starts_with("mise") && filename.ends_with(".toml"))
+        || matches!(
+            filename,
+            "package.json"
+                | "go.mod"
+                | "Gemfile"
+                | "Pipfile"
+                | "pyproject.toml"
+                | "rust-toolchain.toml"
+                | "global.json"
+                | "deno.json"
+                | "deno.jsonc"
+        )
 }
 
 pub fn config_root(path: &Path) -> PathBuf {
@@ -288,20 +364,7 @@ fn spelled_config_root(path: &Path) -> PathBuf {
     // project that merely lives below a directory called `tasks` is not folded
     // into the outer one. A `config.toml` here is a task include, not a
     // project config: the project-config spelling is handled above.
-    let is_project_config = filename.starts_with('.')
-        || (filename.starts_with("mise") && filename.ends_with(".toml"))
-        || matches!(
-            filename,
-            "package.json"
-                | "go.mod"
-                | "Gemfile"
-                | "Pipfile"
-                | "pyproject.toml"
-                | "rust-toolchain.toml"
-                | "global.json"
-                | "deno.json"
-                | "deno.jsonc"
-        );
+    let is_project_config = names_project_config(filename);
     let nested_task_root = || {
         if is_project_config {
             return None;
@@ -487,6 +550,47 @@ mod tests {
         std::fs::create_dir_all(plain_config.join(".config/mise")).unwrap();
         assert_eq!(
             linked_project(&plain_config.join(".config/mise/mise.toml")),
+            None
+        );
+    }
+
+    /// A script has no config root of its own: it belongs to the nearest directory above it, as
+    /// written, with project config in it, and a link on the way that leads out of that directory
+    /// makes it the project's.
+    #[test]
+    fn a_script_linked_out_of_a_project_belongs_to_the_project() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("dir/run.sh"), "").unwrap();
+        // a directory with config of its own is not the project when the project links to it
+        std::fs::write(outside.join("dir/.test.mise.toml"), "").unwrap();
+
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("scripts/inside")).unwrap();
+        std::fs::write(project.join(".test.mise.toml"), "").unwrap();
+        std::fs::write(project.join("scripts/plain.sh"), "").unwrap();
+        std::fs::write(project.join("scripts/inside/run.sh"), "").unwrap();
+        symlink(outside.join("dir"), project.join("scripts/linked")).unwrap();
+        symlink(outside.join("dir/run.sh"), project.join("scripts/file.sh")).unwrap();
+        symlink(project.join("scripts/inside"), project.join("scripts/near")).unwrap();
+
+        assert_eq!(linked_project(&project.join("scripts/plain.sh")), None);
+        assert_eq!(
+            linked_project(&project.join("scripts/linked/run.sh")),
+            Some(project.clone())
+        );
+        assert_eq!(
+            linked_project(&project.join("scripts/file.sh")),
+            Some(project.clone())
+        );
+        // a link that stays inside the project leaves the script where it was
+        assert_eq!(linked_project(&project.join("scripts/near/run.sh")), None);
+        // config is still judged by its own root
+        assert_eq!(
+            linked_project(&project.join("scripts/linked/mise.toml")),
             None
         );
     }

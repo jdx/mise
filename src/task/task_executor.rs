@@ -3423,6 +3423,9 @@ impl TaskExecutor {
         extra_vars: Option<IndexMap<String, String>>,
     ) -> Result<Option<PathBuf>> {
         let task_file = task.file_path(config).await?;
+        if let Some(file) = &task_file {
+            task.ensure_linked_script_can_run(file)?;
+        }
         let usage_args = || {
             if let Some(file) = &task_file {
                 once(file.to_string_lossy().to_string())
