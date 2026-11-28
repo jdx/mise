@@ -702,6 +702,8 @@ struct ResolvedTarget {
     stale_versions: BTreeMap<String, Vec<String>>,
     results: Vec<LockTaskResult>,
     resolution_succeeded: bool,
+    /// A merge's update, finished once stale versions are pruned.
+    update: Option<lockfile::write::LockfileUpdate<'static>>,
 }
 
 /// What the per-target phases accumulate for the final phases.
@@ -1425,20 +1427,26 @@ impl Lock {
         } = target;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         let mut resolved = lockfile.clone();
+        // A merge drops stale tools, and the conda records only they name,
+        // before it resolves: the pins it checks are the ones left.
+        if !run.setup.generate {
+            self.prune_stale_entries_if_needed(&mut resolved, configured_selectors.as_ref());
+        }
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
-        let (results, resolution_errors) = self
-            .resolve_into_lockfile(
-                run,
-                &resolvable,
-                target_platforms,
-                &mut resolved,
-                &lockfile,
-                &withheld,
-            )
+        let (results, resolution_errors, update) = self
+            .resolve_into_lockfile(run, &resolvable, target_platforms, &mut resolved, &withheld)
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        if let Some(update) = update {
+            // Check the result against what the run would write, with stale
+            // tools and stale versions dropped.
+            let mut pruned = resolved.clone();
+            self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
+            self.prune_stale_versions(&mut pruned, &resolvable)?;
+            update
+                .finish(&pruned)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        }
         outcome.resolution_errors.extend(resolution_errors);
         let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
         outcome
@@ -1481,37 +1489,43 @@ impl Lock {
     }
 
     /// Resolve `tools` on `target_platforms` into `lockfile`, as this run
-    /// writes them. `previous` is the lockfile as read, which `withheld`
-    /// tools keep their versions from. Returns each platform entry's result
-    /// and the errors that fail the run.
+    /// writes them. `withheld` tools keep the entries `lockfile` has for them. Returns each platform entry's result,
+    /// the errors that fail the run, and, for a merge, the update to finish
+    /// ([`lockfile::write::LockfileUpdate::finish`]) once stale versions are
+    /// pruned. A generated lockfile is finished here.
     async fn resolve_into_lockfile(
         &self,
         run: &LockRun<'_>,
         tools: &[LockTool],
         target_platforms: &[Platform],
         lockfile: &mut Lockfile,
-        previous: &Lockfile,
         withheld: &BTreeSet<String>,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        Option<lockfile::write::LockfileUpdate<'static>>,
+    )> {
         if !run.setup.generate {
-            return self
+            let (results, errors, update) = self
                 .process_tools(&run.settings, tools, target_platforms, lockfile)
-                .await;
+                .await?;
+            return Ok((results, errors, Some(update)));
         }
+        let retained = lockfile::generate::Retained {
+            unselected: !self.tool.is_empty() || !run.setup.auto_prune,
+            withheld,
+        };
         *lockfile = lockfile::generate::generate(
             lockfile,
             tools,
             target_platforms,
-            !self.tool.is_empty() || !run.setup.auto_prune,
+            retained,
             self.platform_selection(&run.settings)?,
             crate::jobs::resolve(run.settings.jobs, self.jobs),
             run.setup.installed.unwrap_or_default(),
         )
         .await?;
-        for short in withheld {
-            lockfile.restore_missing_versions(previous, short);
-        }
-        Ok((Vec::new(), Vec::new()))
+        Ok((Vec::new(), Vec::new(), None))
     }
 
     /// After an install, drop the tools whose config sets `tool_config.locked`
@@ -1615,19 +1629,10 @@ impl Lock {
             return Ok(());
         }
 
-        let (results, resolution_errors) = self
-            .resolve_into_lockfile(
-                run,
-                tools,
-                target_platforms,
-                &mut lockfile,
-                &previous,
-                &withheld,
-            )
+        let (results, resolution_errors, update) = self
+            .resolve_into_lockfile(run, tools, target_platforms, &mut lockfile, &withheld)
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
 
@@ -1660,6 +1665,7 @@ impl Lock {
                 stale_versions,
                 results,
                 resolution_succeeded,
+                update,
             },
         )
         .await
@@ -1684,6 +1690,7 @@ impl Lock {
             stale_versions,
             results,
             resolution_succeeded,
+            update,
         } = resolved;
         let generate = run.setup.generate;
         let atomic = run.setup.atomic;
@@ -1723,6 +1730,14 @@ impl Lock {
         // Prune stale versions AFTER provenance checks complete
         if !generate {
             self.prune_stale_versions(&mut lockfile, tools)?;
+        }
+        // A conda package record replaced under an entry the merge keeps,
+        // such as a configured version whose refresh failed, leaves the
+        // lockfile as it was too.
+        if let Some(update) = update {
+            update
+                .finish(&lockfile)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         }
         let successful = results
             .iter()
@@ -3569,10 +3584,14 @@ impl Lock {
         tools: &[LockTool],
         platforms: &[Platform],
         lockfile: &mut Lockfile,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        lockfile::write::LockfileUpdate<'static>,
+    )> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<LockResolutionResult> = JoinSet::new();
+        let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
         let mut results = Vec::new();
 
         let mpr = MultiProgressReport::get();
@@ -3590,7 +3609,11 @@ impl Lock {
 
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
-                lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await
+                let request = tv.request.clone();
+                (
+                    request,
+                    lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await,
+                )
             });
         }
 
@@ -3599,6 +3622,7 @@ impl Lock {
         // tools' entries aren't lost.
         let mut completed = 0;
         let mut resolution_errors: Vec<String> = Vec::new();
+        let mut update = lockfile::write::LockfileUpdate::merging(lockfile);
         let mut skip_warnings = SkipWarnings {
             unsupported: crate::lockfile::UnsupportedPlatforms::new(
                 self.platform_selection(settings)?.named(),
@@ -3608,7 +3632,7 @@ impl Lock {
         while let Some(result) = jset.join_next().await {
             completed += 1;
             match result {
-                Ok(resolution) => {
+                Ok((request, resolution)) => {
                     // Named the way the lockfile keys the tool.
                     let short =
                         crate::toolset::install_state::state_short(&resolution.0).into_owned();
@@ -3622,7 +3646,16 @@ impl Lock {
                     }
                     pr.set_message(format!("{}@{} {}", short, version, platform_key));
                     pr.set_position(completed);
-                    match lockfile::apply_lock_result(lockfile, resolution) {
+                    match lockfile::apply_lock_result(lockfile, &mut update, &request, resolution)
+                        .await
+                    {
+                        // An entry that would point at bytes no one checked
+                        // leaves the lockfile as it was.
+                        Err(e) if lockfile::write::leaves_lockfile_unwritten(&e) => {
+                            jset.shutdown().await;
+                            pr.finish();
+                            return Err(e);
+                        }
                         Err(e) => {
                             resolution_errors.push(e.to_string());
                             results.push(LockTaskResult {
@@ -3662,7 +3695,6 @@ impl Lock {
                 }
             }
         }
-
         for warning in skip_warnings.messages() {
             warn!("{warning}");
         }
@@ -3674,7 +3706,7 @@ impl Lock {
             .count();
         pr.finish_with_message(format!("{} platform entries", updated));
 
-        Ok((results, resolution_errors))
+        Ok((results, resolution_errors, update))
     }
 }
 
@@ -3971,7 +4003,18 @@ mod tests {
         let resolution_error = resolution.4.as_ref().err().cloned();
         let error_is_fatal = resolution.7 == crate::lockfile::LockResolutionStatus::Required;
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
+            .unwrap();
         let (status, returned_error) =
             classify_lock_result(resolution_error, error_is_fatal, applied);
 
@@ -4369,7 +4412,18 @@ mod tests {
             crate::lockfile::LockResolutionStatus::Optional,
         );
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
+            .unwrap();
         let (status, error) = classify_lock_result(None, false, applied);
         assert!(!applied);
         assert_eq!(status, LockTaskStatus::Unresolved);

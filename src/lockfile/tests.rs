@@ -1676,6 +1676,22 @@ fn basic_tv(backend: &str, version: &str) -> ToolVersion {
     ToolVersion::new(request, version.to_string())
 }
 
+/// `apply_lock_result` for `result`, with the request a configured
+/// `result`'s backend at its version would make.
+fn apply_resolution(lockfile: &mut Lockfile, result: LockResolutionResult) -> Result<bool> {
+    let request = basic_tv(&result.2, &result.1).request;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut update = write::LockfileUpdate::merging(lockfile);
+            let applied = apply_lock_result(lockfile, &mut update, &request, result).await?;
+            update.finish(lockfile)?;
+            Ok(applied)
+        })
+}
+
 fn basic_tv_from_source(
     backend: &str,
     request: &str,
@@ -1769,6 +1785,7 @@ fn add_test_conda_package(lockfile: &mut Lockfile, platform: &str, basename: &st
         CondaPackageInfo {
             url: format!("https://example.com/{basename}.conda"),
             checksum: Some(format!("sha256:{basename}")),
+            computed: false,
         },
     );
 }
@@ -1800,7 +1817,7 @@ fn empty_resolution_preserves_existing_conda_dependencies() {
         crate::lockfile::LockResolutionStatus::Optional,
     );
 
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     lockfile.cleanup_unreferenced_conda_packages();
 
     let platform = &lockfile.tools["ffmpeg"][0].platforms[platform_key];
@@ -1836,6 +1853,7 @@ fn conda_package_urls_are_written_without_a_login() {
         CondaPackageInfo {
             url: format!("https://ci:token@conda.example/channel/{dependency}.conda"),
             checksum: Some(format!("sha256:{dependency}")),
+            computed: false,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1863,7 +1881,7 @@ fn empty_resolution_creates_new_tool_entry_without_platform_metadata() {
         crate::lockfile::LockResolutionStatus::Optional,
     );
 
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     let tool = &lockfile.tools["dummy"][0];
     assert_eq!(tool.version, "1.0.0");
     assert!(tool.platforms.is_empty());
@@ -1882,7 +1900,7 @@ fn unsupported_resolution_records_the_platform() {
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Unsupported,
     );
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     let tool = &lockfile.tools["dummy"][0];
     assert!(tool.platforms.is_empty());
     assert_eq!(
@@ -1902,7 +1920,7 @@ fn unsupported_resolution_records_the_platform() {
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Optional,
     );
-    assert!(!apply_lock_result(&mut lockfile, result).unwrap());
+    assert!(!apply_resolution(&mut lockfile, result).unwrap());
     assert!(lockfile.tools.get("dummy").is_none_or(|tools| {
         tools
             .iter()
@@ -4197,6 +4215,7 @@ fn test_conda_packages_serialization() {
         CondaPackageInfo {
             url: "https://example.com/ncurses.conda".to_string(),
             checksum: Some("sha256:abc123".to_string()),
+            computed: false,
         },
     );
 
@@ -4273,6 +4292,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/referenced.conda".to_string(),
             checksum: Some("sha256:abc123".to_string()),
+            computed: false,
         },
     );
     lockfile.set_conda_package(
@@ -4281,6 +4301,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/unreferenced.conda".to_string(),
             checksum: Some("sha256:def456".to_string()),
+            computed: false,
         },
     );
     lockfile.set_conda_package(
@@ -4289,6 +4310,7 @@ fn test_cleanup_unreferenced_conda_packages() {
         CondaPackageInfo {
             url: "https://example.com/orphan.conda".to_string(),
             checksum: None,
+            computed: false,
         },
     );
 
@@ -5679,7 +5701,7 @@ fn relock_replaced_artifact(locked: PlatformInfo, resolved: PlatformInfo) -> Res
         BTreeMap::new(),
         crate::lockfile::LockResolutionStatus::Optional,
     );
-    let applied = apply_lock_result(&mut lockfile, result);
+    let applied = apply_resolution(&mut lockfile, result);
     if applied.is_err() {
         assert_eq!(lockfile.tools["tool"][0].platforms["linux-x64"], locked);
     }
@@ -6172,6 +6194,7 @@ fn test_lockfile_write_refuses_credential_queries() {
             CondaPackageInfo {
                 url: "https://conda.example.com/pkg.conda?token=s3cret".to_string(),
                 checksum: None,
+                computed: false,
             },
         )]),
     );
@@ -6378,35 +6401,6 @@ fn untrusted_lockfile_keeps_a_registry_only_aube_graph() {
     }
 }
 
-#[test]
-fn restore_missing_versions_brings_back_conda_package_records() {
-    let path = std::env::temp_dir().join("test_restore_conda_records.lock");
-    std::fs::write(
-        &path,
-        r#"
-[conda-packages."macos-arm64"]
-"ncurses-6.4-h7ea286d_0" = { url = "https://example.com/ncurses.conda", checksum = "sha256:abc123" }
-
-[[tools.jq]]
-version = "1.7.1"
-backend = "conda:jq"
-"platforms.macos-arm64" = { url = "https://example.com/jq.conda", checksum = "sha256:def456", conda_deps = ["ncurses-6.4-h7ea286d_0"] }
-"#,
-    )
-    .unwrap();
-    let previous = Lockfile::read(&path).unwrap();
-
-    let mut current = Lockfile::default();
-    current.restore_missing_versions(&previous, "jq");
-
-    assert!(current.has_platforms("jq", "1.7.1"));
-    assert!(
-        current
-            .get_conda_package("macos-arm64", "ncurses-6.4-h7ea286d_0")
-            .is_some()
-    );
-}
-
 /// The global lockfile is matched where it sits: a project directory linked to the global
 /// config directory resolves to it, but is not it.
 #[cfg(unix)]
@@ -6486,6 +6480,40 @@ fn tv_with_locked_download(backend: &str, version: &str, url: &str) -> ToolVersi
         },
     );
     tv
+}
+
+/// A checksum with no algorithm, which no download can be checked against,
+/// is not kept as the pin of an artifact a locked install downloads: the
+/// sha256 of what the download served replaces it.
+#[tokio::test]
+async fn locked_download_replaces_a_checksum_with_no_algorithm() {
+    let mut server = mockito::Server::new_async().await;
+    let served = server
+        .mock("GET", "/bare/t.tar.gz")
+        .with_body("artifact")
+        .expect(1)
+        .create_async()
+        .await;
+    let url = format!("{}/bare/t.tar.gz", server.url());
+    let mut tv = tv_with_locked_download("github:owner/repo", "1.0.0", &url);
+    let info = tv
+        .lock_platforms
+        .get_mut(&Platform::current().to_key())
+        .unwrap();
+    info.checksum = Some("0123abcd".to_string());
+    info.checksum_source = Some(ChecksumSource::VersionsHost);
+
+    check_locked_downloads("repo", "1.0.0", info).await.unwrap();
+
+    served.assert_async().await;
+    assert_eq!(
+        info.checksum,
+        Some(format!(
+            "sha256:{}",
+            crate::hash::hash_sha256_to_str("artifact")
+        ))
+    );
+    assert_eq!(info.checksum_source, None);
 }
 
 /// After an install in merge mode, a version a locked install could not

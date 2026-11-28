@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+
+# `mise lock` merging into mise.lock (the harness default) solves the conda
+# environment and records each package. In safe mode, a tool from project
+# config sends no netrc login to the channel, neither with the solve nor with
+# the download that checks a pin mise.lock keeps. A dependency the channel
+# gives no checksum for is pinned by the sha256 of its download. A pin
+# mise.lock has for it, by sha256 or another algorithm, is checked against the
+# archive rather than replaced: other bytes fail the update and leave mise.lock
+# as it was.
+
+export MISE_LOCKFILE=1
+
+CHANNEL_ROOT="$PWD/channel"
+mkdir -p "$CHANNEL_ROOT/chan/noarch"
+python3 - "$CHANNEL_ROOT/chan/noarch" <<'PY'
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+subdir = Path(sys.argv[1])
+
+
+def package(name, version, depends, files):
+    index = {
+        "name": name,
+        "version": version,
+        "build": "0",
+        "build_number": 0,
+        "depends": depends,
+        "subdir": "noarch",
+    }
+    paths = [{
+        "_path": path,
+        "path_type": "hardlink",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_in_bytes": len(content),
+    } for path, content in files.items()]
+    metadata = {
+        "info/index.json": json.dumps(index).encode(),
+        "info/paths.json": json.dumps({"paths_version": 1, "paths": paths}).encode(),
+        "info/files": ("\n".join(files) + "\n").encode(),
+    }
+    archive_name = f"{name}-{version}-0.tar.bz2"
+    with tarfile.open(subdir / archive_name, "w:bz2") as archive:
+        for path, content in {**files, **metadata}.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(content)
+            info.mode = 0o755 if path.startswith("bin/") else 0o644
+            archive.addfile(info, io.BytesIO(content))
+    data = (subdir / archive_name).read_bytes()
+    return archive_name, index, hashlib.sha256(data).hexdigest(), len(data)
+
+
+packages = {}
+# The channel publishes no checksum for the dependency.
+name, index, sha256, size = package(
+    "pinrecheck-dep", "1.0.0", [], {"share/pinrecheck-dep.txt": b"dep\n"}
+)
+packages[name] = {**index, "size": size}
+(subdir.parent.parent / "dep.sha256").write_text(sha256)
+for version in ["1.0.0", "1.0.1"]:
+    name, index, sha256, size = package(
+        "pinrecheck",
+        version,
+        ["pinrecheck-dep"],
+        {"bin/pinrecheck": b"#!/bin/sh\necho ok\n"},
+    )
+    packages[name] = {**index, "sha256": sha256, "size": size}
+(subdir / "repodata.json").write_text(json.dumps({
+    "info": {"subdir": "noarch"},
+    "packages": packages,
+    "packages.conda": {},
+    "removed": [],
+    "repodata_version": 1,
+}))
+PY
+DEP_SHA="$(cat "$CHANNEL_ROOT/dep.sha256")"
+start_http_server --dir "$CHANNEL_ROOT" --headers-log "$PWD/logs"
+export MISE_CONDA_CHANNEL="http://127.0.0.1:$HTTP_PORT/chan"
+
+printf 'machine 127.0.0.1\nlogin netrc-user\npassword netrc-secret\n' >"$HOME/.netrc"
+chmod 600 "$HOME/.netrc"
+basic="$(printf 'netrc-user:netrc-secret' | base64)"
+
+cat <<EOF >mise.toml
+[tools]
+"conda:pinrecheck" = "1.0.0"
+EOF
+touch mise.lock
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_contains "cat mise.lock" "pinrecheck-dep-1.0.0-0"
+assert_succeed "grep -rqs 'repodata.json' logs"
+assert_fail "grep -rqs -- '$basic' logs"
+cp mise.lock mise.lock.orig
+
+# Pin the dependency, as an earlier lock or a reviewer would have.
+pin_dep() {
+  python3 - mise.lock "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path, checksum = Path(sys.argv[1]), sys.argv[2]
+text = path.read_text()
+# The row is keyed by file name, or by file name and channel.
+pattern = r'(\[conda-packages\.linux-x64\."?pinrecheck-dep-1\.0\.0-0(?:@[0-9a-f]+)?"?\]\nurl = "[^"]*"\n)(checksum = "[^"]*"\n)?'
+text, count = re.subn(pattern, rf'\1checksum = "{checksum}"\n', text)
+assert count == 1, text
+path.write_text(text)
+PY
+}
+
+# A pin other bytes answer to, by sha256 or by another algorithm: the sha256
+# mise computes from a download replaces neither. Moving the tool to 1.0.1
+# records the dependency again, and the update fails rather than keep the pin
+# unchecked or replace it.
+cat <<EOF >mise.toml
+[tools]
+"conda:pinrecheck" = "1.0.1"
+EOF
+for bad in md5:00000000000000000000000000000000 sha256:0000000000000000000000000000000000000000000000000000000000000000; do
+  cp mise.lock.orig mise.lock
+  pin_dep "$bad"
+  cp mise.lock mise.lock.bad
+  rm -rf logs
+  mise cache clear >/dev/null 2>&1
+  # The archive was downloaded and its bytes compared with the pin: a failed
+  # download gives the same outer error, so the mismatch itself is checked.
+  output="$(quiet_assert_fail "MISE_SAFE=1 mise lock --platform linux-x64")"
+  assert_contains_text "$output" "conda package pinrecheck-dep-1.0.0-0"
+  assert_contains_text "$output" "mise.lock pins by $bad"
+  assert_contains_text "$output" ", and the artifact a locked install downloads could not be checked against that pin"
+  assert_contains_text "$output" "its archive does not match the checksum mise.lock pinned it by"
+  # The archive URL is left out: a channel's token can be part of its path.
+  assert_not_contains_text "$output" "pinrecheck-dep-1.0.0-0.tar.bz2"
+  assert_succeed "cmp mise.lock mise.lock.bad"
+  assert_succeed "grep -rqs 'pinrecheck-dep-1.0.0-0.tar.bz2' logs"
+  assert_fail "grep -rqs -- '$basic' logs"
+done
+
+# The right pin is the sha256 mise computes from the archive, and is kept.
+cp mise.lock.orig mise.lock
+pin_dep "sha256:$DEP_SHA"
+rm -rf logs
+mise cache clear >/dev/null 2>&1
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_contains "cat mise.lock" "sha256:$DEP_SHA"
+assert_contains "cat mise.lock" 'version = "1.0.1"'
+assert_succeed "grep -rqs 'pinrecheck-dep-1.0.0-0.tar.bz2' logs"
+assert_fail "grep -rqs -- '$basic' logs"
+
+# A dry run drops the tools gone from config before it checks pins, as the
+# merge does: a wrong pin only such a tool names is dropped with it, not checked.
+cp mise.lock.orig mise.lock
+pin_dep md5:00000000000000000000000000000000
+sed -i 's/conda:pinrecheck"/conda:obsolete"/g' mise.lock
+assert_contains "cat mise.lock" "conda:obsolete"
+cp mise.lock mise.lock.obsolete
+assert_succeed "MISE_SAFE=1 mise lock --dry-run --platform linux-x64"
+assert_succeed "cmp mise.lock mise.lock.obsolete"
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_not_contains "cat mise.lock" "conda:obsolete"
