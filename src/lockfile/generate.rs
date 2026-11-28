@@ -431,8 +431,9 @@ fn can_reuse(info: &PlatformInfo, version: &str) -> bool {
 
 /// `info` with the login left out of its URLs, the way a backend records them
 /// ([`lock_url`](crate::backend::static_helpers::lock_url)), when it is then
-/// reusable. Leaving a login out does not change the artifact, so the entry
-/// keeps its checksums without asking the host again, which may be down.
+/// reusable without asking the release host again, which may be down. Its
+/// pins are checked against the artifact before they are written
+/// ([`reused_resolution`]).
 fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
     use crate::backend::static_helpers::lock_url;
     let mut info = info.clone();
@@ -445,6 +446,27 @@ fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<Platform
     can_reuse(&info, version).then_some(info)
 }
 
+/// `recorded`, an entry of the lockfile read, as the resolution of an entry
+/// reused without asking the host again, when it is reusable
+/// ([`reusable_without_login`]). An entry reused as it is keeps its pins: the
+/// record they were checked with does not change. An entry whose login is
+/// left out gets a record its pins were not checked with, the URL a locked
+/// install downloads, so it goes in with none of them:
+/// [`write_entry`](super::write::write_entry) carries them back from
+/// `recorded` once the artifact there matches them.
+pub(super) fn reused_resolution(recorded: &PlatformInfo, version: &str) -> Option<PlatformInfo> {
+    let mut reused = reusable_without_login(recorded, version)?;
+    if !reused.same_persisted_data(recorded) {
+        reused.checksum = None;
+        reused.checksum_source = None;
+        for artifact in &mut reused.additional_artifacts {
+            artifact.checksum = None;
+            artifact.checksum_source = None;
+        }
+    }
+    Some(reused)
+}
+
 /// The checksums of `old`, an entry whose URLs held a login, carried into
 /// `new`, the entry the backend resolved again, for each artifact both name
 /// (the same URL once the login is left out). Taking the login out of a URL
@@ -452,7 +474,9 @@ fn reusable_without_login(info: &PlatformInfo, version: &str) -> Option<Platform
 /// login is reused with the checksums it has, and so is this one. A pin
 /// carried here is written only once the artifact is checked against it
 /// ([`write_entry`](super::write::write_entry)), so the provenance resolved,
-/// for bytes that match it too, stays.
+/// for bytes that match it too, stays, and where the resolution has none, the
+/// provenance `old` recorded for the pinned bytes comes with the pin. A pin
+/// the resolution gave too is left with the source the resolution gives it.
 ///
 /// Only a sha256, blake3 or sha512 pin is carried. An md5 or sha1 one is
 /// replaced, as [`can_reuse`] has it, by [`upgrade_weak_pins_recorded_with_a_login`].
@@ -468,19 +492,25 @@ pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut Plat
     if !old_has_login {
         return;
     }
+    // A pin the resolution gave too keeps the source the resolution gives it.
     if strong(old.checksum.as_deref())
+        && old.checksum != new.checksum
         && let Some(url) = new.url.as_deref()
         && is_lock_url(old.url.as_deref(), url)
     {
         new.checksum = old.checksum.clone();
         new.checksum_source = old.checksum_source;
+        new.provenance_verified = new.provenance_verified.or(old.provenance_verified);
     }
     for artifact in &mut new.additional_artifacts {
         if let Some(old) = old.additional_artifacts.iter().find(|old| {
-            strong(old.checksum.as_deref()) && is_lock_url(Some(old.url.as_str()), &artifact.url)
+            strong(old.checksum.as_deref())
+                && old.checksum != artifact.checksum
+                && is_lock_url(Some(old.url.as_str()), &artifact.url)
         }) {
             artifact.checksum = old.checksum.clone();
             artifact.checksum_source = old.checksum_source;
+            artifact.provenance_verified = artifact.provenance_verified.or(old.provenance_verified);
         }
     }
 }
@@ -489,7 +519,7 @@ pub(super) fn keep_pins_recorded_with_a_login(old: &PlatformInfo, new: &mut Plat
 /// [`artifact_checksum`] would send them to an endpoint of `old_url` and
 /// `old_api` on the same server and scheme. A forge that moved its API keeps
 /// its token: the old endpoint in `mise.lock` is another server.
-fn headers_for_old_urls<'a>(
+pub(super) fn headers_for_old_urls<'a>(
     old_url: &str,
     old_api: Option<&str>,
     new_url: Option<&str>,
@@ -665,7 +695,7 @@ impl std::fmt::Display for CondaPackageConflict {
             f,
             "{} and {} both need conda package {} on {}, from different sources: \
              {} needs {}, {} needs {}. {lockfile} keeps one record per package \
-             name on a platform, so it was not updated; lock the tools in \
+             name on a platform, so the record was not replaced; lock the tools in \
              separate lockfiles or resolve them from the same channel",
             self.tool,
             self.other,
@@ -684,14 +714,16 @@ impl std::error::Error for CondaPackageConflict {}
 /// The conflict writing `package`, the record of conda package `basename` on
 /// `platform` that entry `tool` (short, version, options) needs, into
 /// `lockfile` would cause: the record there differs, in its URL without a
-/// login or in a checksum of the same algorithm, and another entry still
-/// names it. A record no other entry names is replaced.
+/// login or in a checksum of the same algorithm, and another entry that
+/// `still_needs` it (given its short name) names it. A record no such entry
+/// names is replaced.
 pub(super) fn conda_package_conflict(
     lockfile: &Lockfile,
     platform: &str,
     basename: &str,
     package: &crate::backend::conda::CondaPackageInfo,
     tool: (&str, &str, &BTreeMap<String, String>),
+    still_needs: impl Fn(&str, &LockfileTool) -> bool,
 ) -> Option<CondaPackageConflict> {
     use crate::backend::static_helpers::is_lock_url;
     let existing = lockfile.get_conda_package(platform, basename)?;
@@ -711,6 +743,7 @@ pub(super) fn conda_package_conflict(
             .iter()
             .filter(|entry| {
                 !(other_short == short && entry.version == version && entry.options == *options)
+                    && still_needs(other_short, entry)
             })
             .find(|entry| {
                 entry
@@ -891,7 +924,7 @@ pub async fn generate(
         // in the same ordered result stream so all downgrade checks still run.
         let reusable = previous_info
             .as_ref()
-            .and_then(|info| reusable_without_login(info, &tv.version));
+            .and_then(|info| reused_resolution(info, &tv.version));
         if actual.is_none()
             && let Some(info) = reusable
         {
@@ -979,6 +1012,7 @@ pub async fn generate(
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
+    let mut update = super::write::LockfileUpdate::generating(previous);
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, info, options, conda, status) = resolution;
@@ -1034,7 +1068,7 @@ pub async fn generate(
         }
         let written = super::write::write_entry(
             &mut candidate,
-            Some(previous),
+            &mut update,
             super::write::EntryWrite {
                 request: &request,
                 short: &short,
@@ -1052,6 +1086,10 @@ pub async fn generate(
             return Err(error);
         }
         candidate.bind_request(&short, &specifier, &version, &options);
+    }
+    if let Err(error) = update.finish(&candidate) {
+        report.abandon();
+        return Err(error);
     }
     for warning in unsupported.messages() {
         warn!("{warning}");
@@ -2790,6 +2828,21 @@ mod tests {
         let mut incomplete = info.clone();
         incomplete.checksum = None;
         assert!(reusable_without_login(&incomplete, "20.0.0").is_none());
+
+        // Written without the login, the pins are carried, not computed: the
+        // resolution has none, so the write checks them against the artifact.
+        // Reused as it is, the entry keeps them.
+        let resolved = reused_resolution(&info, "20.0.0").unwrap();
+        assert_eq!(resolved.url, reused.url);
+        assert_eq!(resolved.checksum, None);
+        assert_eq!(resolved.additional_artifacts[0].checksum, None);
+        assert_eq!(
+            reused_resolution(&reused, "20.0.0")
+                .unwrap()
+                .checksum
+                .as_deref(),
+            Some("sha256:old")
+        );
     }
 
     #[test]
@@ -4098,6 +4151,18 @@ mod tests {
         new.additional_artifacts[0].provenance_verified = None;
         keep_pins_recorded_with_a_login(&old, &mut new);
         preserve_legacy_metadata(&old, &mut new);
+        assert_eq!(new.provenance_verified, Some(true));
+        assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
+
+        // A release that gives no checksum: the legacy bits are dropped when
+        // the entry is resolved, and come back with the pin the write keeps.
+        let mut new = entry("https://mirror.example/v20.0.0/node-linux-x64.tar.gz");
+        new.checksum = None;
+        new.additional_artifacts[0].checksum = None;
+        preserve_legacy_metadata(&old, &mut new);
+        assert_eq!(new.provenance_verified, None);
+        keep_pins_recorded_with_a_login(&old, &mut new);
+        assert_eq!(new.checksum.as_deref(), Some("sha256:old"));
         assert_eq!(new.provenance_verified, Some(true));
         assert_eq!(new.additional_artifacts[0].provenance_verified, Some(true));
     }

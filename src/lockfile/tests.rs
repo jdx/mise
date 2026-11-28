@@ -1667,7 +1667,12 @@ fn apply_resolution(lockfile: &mut Lockfile, result: LockResolutionResult) -> Re
         .enable_all()
         .build()
         .unwrap()
-        .block_on(apply_lock_result(lockfile, &request, result))
+        .block_on(async {
+            let mut update = write::LockfileUpdate::merging(lockfile);
+            let applied = apply_lock_result(lockfile, &mut update, &request, result).await?;
+            update.finish(lockfile)?;
+            Ok(applied)
+        })
 }
 
 fn basic_tv_from_source(

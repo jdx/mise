@@ -3599,6 +3599,7 @@ impl Lock {
         // tools' entries aren't lost.
         let mut completed = 0;
         let mut resolution_errors: Vec<String> = Vec::new();
+        let mut update = lockfile::write::LockfileUpdate::merging(lockfile);
         let mut skip_warnings = SkipWarnings {
             unsupported: crate::lockfile::UnsupportedPlatforms::new(
                 self.platform_selection(settings)?.named(),
@@ -3622,7 +3623,9 @@ impl Lock {
                     }
                     pr.set_message(format!("{}@{} {}", short, version, platform_key));
                     pr.set_position(completed);
-                    match lockfile::apply_lock_result(lockfile, &request, resolution).await {
+                    match lockfile::apply_lock_result(lockfile, &mut update, &request, resolution)
+                        .await
+                    {
                         // An entry that would point at bytes no one checked
                         // leaves the lockfile as it was.
                         Err(e) if lockfile::write::leaves_lockfile_unwritten(&e) => {
@@ -3668,6 +3671,12 @@ impl Lock {
                     warn!("Task failed: {}", e);
                 }
             }
+        }
+        // A conda package record replaced under an entry the merge keeps
+        // leaves the lockfile as it was too.
+        if let Err(e) = update.finish(lockfile) {
+            pr.finish();
+            return Err(e);
         }
 
         for warning in skip_warnings.messages() {
@@ -3983,7 +3992,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(apply_lock_result(&mut lockfile, &request, resolution))
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
             .unwrap();
         let (status, returned_error) =
             classify_lock_result(resolution_error, error_is_fatal, applied);
@@ -4387,7 +4401,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(apply_lock_result(&mut lockfile, &request, resolution))
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
             .unwrap();
         let (status, error) = classify_lock_result(None, false, applied);
         assert!(!applied);

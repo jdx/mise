@@ -2,15 +2,16 @@
 
 # An entry an earlier mise wrote with the mirror login in its URL is recorded
 # again without the login, and keeps the checksum it pinned: leaving the login
-# out of the URL names the same artifact, so it does not re-pin it.
+# out of the URL names the same artifact, so it does not re-pin it. The pin
+# is checked against the artifact before it is kept.
 
 export MISE_LOCKFILE=1
 export MISE_LOCKFILE_MODE=generate
 
-FIRST_SHA="5e3f2fdc5e1c1d2b4a9f5e4b5a5b8c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+printf '%s' "payload" >tool.tar.gz
+FIRST_SHA="$(sha256sum tool.tar.gz | cut -d' ' -f1)"
 SECOND_SHA="0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
 echo "$FIRST_SHA" >tool.tar.gz.sha256
-printf '%s' "payload" >tool.tar.gz
 start_http_server
 cat <<EOF >mise.toml
 [tools."http:loginpins-test"]

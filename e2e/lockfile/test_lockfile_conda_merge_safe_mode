@@ -122,8 +122,9 @@ cat <<EOF >mise.toml
 EOF
 rm -rf logs
 mise cache clear >/dev/null 2>&1
-assert_fail "MISE_SAFE=1 mise lock --platform linux-x64" "conda package pinrecheck-dep-1.0.0-0"
+assert_fail "MISE_SAFE=1 mise lock --platform linux-x64" "pins by sha256:0000000000000000000000000000000000000000000000000000000000000000, and the artifact a locked install downloads could not be checked against that pin"
 assert_succeed "cmp mise.lock mise.lock.bad"
+assert_succeed "grep -rqs 'pinrecheck-dep-1.0.0-0.tar.bz2' logs"
 assert_fail "grep -rqs -- '$basic' logs"
 
 # The right pin is checked against the archive and kept.

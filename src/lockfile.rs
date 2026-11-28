@@ -5869,6 +5869,7 @@ pub(crate) async fn auto_lock_new_versions(
         // Defer provenance errors until after saving so unaffected tools' entries aren't lost.
         let mut provenance_errors: Vec<String> = Vec::new();
         let mut unwritten = None;
+        let mut update = write::LockfileUpdate::merging(&lockfile);
         while let Some(result) = jset.join_next().await {
             match result {
                 Ok((request, resolution)) => {
@@ -5898,7 +5899,9 @@ pub(crate) async fn auto_lock_new_versions(
                             debug!("auto-lock: {msg}");
                         }
                     }
-                    if let Err(e) = apply_lock_result(&mut lockfile, &request, resolution).await {
+                    if let Err(e) =
+                        apply_lock_result(&mut lockfile, &mut update, &request, resolution).await
+                    {
                         if write::leaves_lockfile_unwritten(&e) {
                             jset.shutdown().await;
                             unwritten = Some(write::in_lockfile(e, &lockfile_path));
@@ -5913,8 +5916,14 @@ pub(crate) async fn auto_lock_new_versions(
             }
         }
 
-        // An entry that would point at bytes no one checked leaves the
-        // lockfile as it was.
+        if unwritten.is_none()
+            && let Err(e) = update.finish(&lockfile)
+        {
+            unwritten = Some(write::in_lockfile(e, &lockfile_path));
+        }
+        // An entry that would point at bytes no one checked stops this
+        // update before it writes the lockfile. What `update_lockfiles`
+        // recorded for the installed versions before it stays written.
         if let Some(error) = unwritten {
             return Err(error);
         }
@@ -6215,7 +6224,9 @@ pub async fn resolve_tool_lock_info(
 
 /// Apply a lock resolution result to a lockfile, updating platform info and conda packages.
 /// Only applies data when the resolution succeeded (info is `Ok`). `request` is
-/// the request the resolution is for. The entry is written by
+/// the request the resolution is for, and `update` the merge into `lockfile`
+/// it is part of, which the caller finishes once every result is applied
+/// ([`write::LockfileUpdate::finish`]). The entry is written by
 /// [`write::write_entry`], which checks the pins it keeps from the lockfile.
 ///
 /// Returns whether the resolution contributed any data. A backend that can't
@@ -6230,6 +6241,7 @@ pub async fn resolve_tool_lock_info(
 /// names means the lockfile must not be written at all.
 pub async fn apply_lock_result(
     lockfile: &mut Lockfile,
+    update: &mut write::LockfileUpdate<'_>,
     request: &crate::toolset::ToolRequest,
     result: LockResolutionResult,
 ) -> Result<bool> {
@@ -6295,7 +6307,7 @@ pub async fn apply_lock_result(
     }
     write::write_entry(
         lockfile,
-        None,
+        update,
         write::EntryWrite {
             request,
             short: &short,
