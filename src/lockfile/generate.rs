@@ -743,6 +743,40 @@ pub(super) fn conda_package_conflict(
     })
 }
 
+/// A conda entry is reused only while its own checksum is a full digest and every
+/// `[conda-packages]` entry it names is in the lockfile under a key that names its
+/// channel, has a checksum that can be verified and may be installed with it; otherwise the tool is resolved again, which rewrites its
+/// dependencies under keys that name their channel, with the checksums their channel
+/// declares.
+fn conda_deps_reusable(previous: &Lockfile, platform: &str, info: &PlatformInfo) -> bool {
+    let Some(deps) = &info.conda_deps else {
+        return true;
+    };
+    let Some(main_url) = info.url.as_deref() else {
+        return false;
+    };
+    // The tool's own package is verified against its whole digest when installed.
+    if !info
+        .checksum
+        .as_deref()
+        .is_some_and(crate::hash::is_well_formed_checksum)
+    {
+        return false;
+    }
+    deps.iter().all(|key| {
+        key.contains('@')
+            && previous
+                .get_conda_package(platform, key)
+                .is_some_and(|package| {
+                    package
+                        .checksum
+                        .as_deref()
+                        .is_some_and(crate::hash::is_well_formed_checksum)
+                        && CondaBackend::check_locked_dependency(key, package, main_url).is_ok()
+                })
+    })
+}
+
 /// How the target platforms were chosen. Platforms the user named are replaced
 /// individually and warn when a tool has no build for one of them.
 pub enum PlatformSelection {
@@ -955,7 +989,8 @@ pub async fn generate(
         // in the same ordered result stream so all downgrade checks still run.
         let reusable = previous_info
             .as_ref()
-            .and_then(|info| reused_resolution(info, &tv.version));
+            .and_then(|info| reused_resolution(info, &tv.version))
+            .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info));
         if actual.is_none()
             && let Some(info) = reusable
         {
@@ -1085,6 +1120,10 @@ pub async fn generate(
                 })?;
                 carry_forge_ids(old, &mut info);
             }
+        }
+        if let Some(error) = conda_pin_conflict(&candidate, &platform.to_key(), &conda) {
+            report.abandon();
+            bail!("{error} ({short}@{version} on {})", platform.to_key());
         }
         if let Some(error) = check_single_tool_provenance(
             previous.tools_for(&short).map(Vec::as_slice),
@@ -1477,6 +1516,68 @@ fn slsa_signer_hint(old: &PlatformInfo, new: &PlatformInfo, backend: &str) -> &'
     }
 }
 
+/// The algorithm of `checksum` (`sha256` in `sha256:<hex>`), in lowercase.
+pub(super) fn checksum_algorithm(checksum: &str) -> Option<String> {
+    checksum
+        .split_once(':')
+        .map(|(algorithm, _)| algorithm.to_ascii_lowercase())
+}
+
+/// The `[conda-packages]` row on `platform` that pins the package `key` names,
+/// at `url`: the row under `key`, or, when there is none, the row at the same
+/// URL (without a login) under another key. Rows written by an older mise are
+/// keyed by file name alone; resolving the tool again moves them to keys that
+/// name their channel, and their pins move with them.
+pub(super) fn existing_conda_row<'a>(
+    lockfile: &'a Lockfile,
+    platform: &str,
+    key: &str,
+    url: &str,
+) -> Option<&'a crate::backend::conda::CondaPackageInfo> {
+    use crate::backend::static_helpers::is_lock_url;
+    lockfile.get_conda_package(platform, key).or_else(|| {
+        lockfile
+            .conda_packages
+            .get(platform)?
+            .values()
+            .find(|row| is_lock_url(Some(&row.url), url))
+    })
+}
+
+/// Why the conda dependency rows `conda`, from resolving one tool on `platform`, cannot
+/// go into the shared `conda-packages` section: a row there, from the previous lockfile
+/// or from another tool resolved in this run, pins a different checksum. Rows are keyed
+/// by file name and channel, and a channel's file does not change, so the channel now
+/// serves other bytes under the same name. Replacing the row would change what every
+/// other tool that names it installs, whichever order the tools are written in.
+fn conda_pin_conflict(
+    candidate: &Lockfile,
+    platform: &str,
+    conda: &BTreeMap<String, crate::backend::conda::CondaPackageInfo>,
+) -> Option<String> {
+    for (key, package) in conda {
+        let Some(existing) = existing_conda_row(candidate, platform, key, &package.url) else {
+            continue;
+        };
+        let (Some(old), Some(new)) = (&existing.checksum, &package.checksum) else {
+            continue;
+        };
+        // A malformed checksum pins nothing: it is what `mise lock` repairs.
+        // Checksums of different algorithms are compared by downloading the
+        // archive, when the entry is written ([`write_entry`](super::write::write_entry)).
+        if !crate::hash::is_well_formed_checksum(old)
+            || old.eq_ignore_ascii_case(new)
+            || checksum_algorithm(old) != checksum_algorithm(new)
+        {
+            continue;
+        }
+        return Some(format!(
+            "the conda package {key} has a different checksum than mise.lock pins for it: {new} instead of {old}. Its channel serves other bytes under the same name; remove its row from mise.lock to accept them"
+        ));
+    }
+    None
+}
+
 fn ensure_no_downgrade(old: &PlatformInfo, new: &PlatformInfo, backend: &str) -> Result<()> {
     // A verified Packslip signer is the replacement trust baseline for an
     // artifact authenticated by its signed release manifest. Older mise versions
@@ -1767,6 +1868,21 @@ async fn check_replaced_weak_pins(
     Ok(())
 }
 
+/// The artifact at `url` (without a login) does not match `what`, a checksum
+/// [`artifact_checksum`] checked it against. A caller that must not name the
+/// URL (a conda channel's token can be part of its path) names `what` alone.
+#[derive(Debug)]
+pub(super) struct ArtifactMismatch {
+    url: String,
+    pub(super) what: String,
+}
+
+impl std::fmt::Display for ArtifactMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} does not match {}", self.url, self.what)
+    }
+}
+
 /// The sha256 of the artifact at `url`, after checking it against each
 /// `expected` checksum (`algorithm:hash`, and what it is for the error).
 pub(super) async fn artifact_checksum(
@@ -1779,8 +1895,10 @@ pub(super) async fn artifact_checksum(
         for (checksum, what) in expected {
             if let Some((algorithm, hash)) = checksum.split_once(':') {
                 crate::hash::ensure_checksum(path, hash, None, algorithm).wrap_err_with(|| {
-                    let url = crate::backend::static_helpers::lock_url(url);
-                    format!("{url} does not match {what}")
+                    ArtifactMismatch {
+                        url: crate::backend::static_helpers::lock_url(url),
+                        what: (*what).to_string(),
+                    }
                 })?;
             }
         }
@@ -2299,16 +2417,19 @@ mod tests {
         );
     }
 
-    /// A tool installed now that needs a conda package from another channel
-    /// than an entry reused as it was (not installed, not resolved again) is a
-    /// conflict too, whichever of the two is written first: the reused entry
-    /// still names the record it was resolved with.
+    /// A tool installed now that needs a conda package with another checksum than
+    /// the one an entry reused as it was (not installed, not resolved again) has it
+    /// pinned by is refused, whichever of the two is written first: the reused
+    /// entry still names the record it was resolved with.
     #[tokio::test]
     async fn conda_package_a_reused_entry_needs_is_not_replaced() {
-        use crate::backend::conda::CondaPackageInfo;
+        use crate::backend::conda::{CondaBackend, CondaPackageInfo};
         crate::backend::load_tools().await.unwrap();
         let platform = Platform::current();
-        let zlib = "zlib-1.3-h0_0";
+        let channel = "https://conda.example/conda-forge/linux-64";
+        let zlib_url = format!("{channel}/zlib-1.3-h0_0.conda");
+        let zlib = format!("zlib-1.3-h0_0@{}", CondaBackend::channel_tag(&zlib_url));
+        let pinned = format!("sha256:{}", "a".repeat(64));
         let mut previous = Lockfile::default();
         previous.set_platform_info(
             "fixture",
@@ -2317,20 +2438,20 @@ mod tests {
             &BTreeMap::new(),
             &platform.to_key(),
             PlatformInfo {
-                url: Some("https://example.invalid/never-download".into()),
-                checksum: Some("sha256:unchanged".into()),
+                url: Some(format!("{channel}/fixture-1.0-h0_0.conda")),
+                checksum: Some(format!("sha256:{}", "c".repeat(64))),
                 provenance_verified: Some(false),
-                conda_deps: Some(vec![zlib.into()]),
+                conda_deps: Some(vec![zlib.clone()]),
                 ..Default::default()
             },
         );
         previous.bind_request("fixture", "1", "1.0", &BTreeMap::new());
         previous.set_conda_package(
             &platform.to_key(),
-            zlib,
+            &zlib,
             CondaPackageInfo {
-                url: "https://conda.example/conda-forge/linux-64/zlib-1.3-h0_0.conda".into(),
-                checksum: Some("sha256:conda-forge".into()),
+                url: zlib_url.clone(),
+                checksum: Some(pinned.clone()),
             },
         );
         let ba = BackendArg::new("installed".into(), Some("http:installed".into()));
@@ -2345,17 +2466,17 @@ mod tests {
         installed.lock_platforms.insert(
             platform.to_key(),
             PlatformInfo {
-                url: Some("https://conda.example/linux-64/installed-2.0-h0_0.conda".into()),
-                checksum: Some("sha256:installed".into()),
-                conda_deps: Some(vec![zlib.into()]),
+                url: Some(format!("{channel}/installed-2.0-h0_0.conda")),
+                checksum: Some(format!("sha256:{}", "d".repeat(64))),
+                conda_deps: Some(vec![zlib.clone()]),
                 ..Default::default()
             },
         );
         installed.conda_packages.insert(
-            (platform.to_key(), zlib.into()),
+            (platform.to_key(), zlib.clone()),
             CondaPackageInfo {
-                url: "https://conda.example/bioconda/linux-64/zlib-1.3-h0_0.conda".into(),
-                checksum: Some("sha256:bioconda".into()),
+                url: zlib_url,
+                checksum: Some(format!("sha256:{}", "b".repeat(64))),
             },
         );
         let installed = (ba, installed);
@@ -2373,14 +2494,13 @@ mod tests {
             .await
             .unwrap_err();
             let message = format!("{error:#}");
-            assert!(error.is::<CondaPackageConflict>(), "{message}");
             assert!(
-                message.contains("both need conda package zlib-1.3-h0_0"),
+                message.contains(&format!(
+                    "the conda package {zlib} has a different checksum than mise.lock pins"
+                )),
                 "{message}"
             );
-            for tool in ["fixture@1.0", "installed@2.0"] {
-                assert!(message.contains(tool), "{message}");
-            }
+            assert!(message.contains(&pinned), "{message}");
         }
     }
 
@@ -2465,6 +2585,8 @@ mod tests {
             error.contains("does not match the checksum mise.lock pinned it by"),
             "{error}"
         );
+        // The archive URL is left out: a channel's token can be in its path.
+        assert!(!error.contains(&url), "{error}");
 
         let missing = url::Url::from_file_path(tmp.path().join("missing.conda"))
             .unwrap()
@@ -2581,6 +2703,102 @@ mod tests {
         let error = format!("{:#}", run(url).await.unwrap_err());
         assert!(error.contains("zlib-1.3-h0_0"), "{error}");
         assert!(!error.contains("token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn installed_conda_tool_records_its_dependency_packages() {
+        crate::backend::load_tools().await.unwrap();
+        let ba = BackendArg::new("conda:fixture".into(), None);
+        let request = ToolRequest::new(Arc::new(ba.clone()), "1.0", ToolSource::Argument).unwrap();
+        let mut actual = ToolVersion::new(request, "1.0".into());
+        let platform = Platform::current();
+        let key = platform.to_key();
+        let dep = "zlib-1.3.1-h_2@0123456789abcdef0123456789abcdef".to_string();
+        actual.lock_platforms.insert(
+            key.clone(),
+            PlatformInfo {
+                url: Some("https://example.invalid/fixture-1.0-0.conda".into()),
+                checksum: Some(format!("sha256:{}", "a".repeat(64))),
+                conda_deps: Some(vec![dep.clone()]),
+                ..Default::default()
+            },
+        );
+        let row = crate::backend::conda::CondaPackageInfo {
+            url: "https://example.invalid/zlib-1.3.1-h_2.conda".into(),
+            checksum: Some(format!("sha256:{}", "b".repeat(64))),
+        };
+        actual
+            .conda_packages
+            .insert((key.clone(), dep.clone()), row.clone());
+        let generated = generate(
+            &Lockfile::default(),
+            &[(ba, actual.clone())],
+            std::slice::from_ref(&platform),
+            Retained::none(),
+            PlatformSelection::Default,
+            1,
+            &[actual],
+        )
+        .await
+        .unwrap();
+        let recorded = generated.get_conda_package(&key, &dep).unwrap();
+        assert_eq!(recorded.url, row.url);
+        assert_eq!(recorded.checksum, row.checksum);
+    }
+
+    #[test]
+    fn conda_pin_conflict_refuses_a_new_checksum_for_a_pinned_row() {
+        let platform = "linux-x64";
+        let dep = "zlib-1.3.1-h_2@0123456789abcdef0123456789abcdef".to_string();
+        let row = |checksum: String| crate::backend::conda::CondaPackageInfo {
+            url: "https://conda.example/forge/linux-64/zlib-1.3.1-h_2.conda".into(),
+            checksum: Some(checksum),
+        };
+        let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
+        let mut candidate = Lockfile::default();
+        let incoming = BTreeMap::from([(dep.clone(), row(sha("b")))]);
+        assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+        candidate.set_conda_package(platform, &dep, row(sha("a")));
+        let error = conda_pin_conflict(&candidate, platform, &incoming).unwrap();
+        assert!(error.contains(&dep), "{error}");
+        assert!(!error.contains("conda.example"), "{error}");
+        // The same pin, in either case, or one in another algorithm, is no conflict.
+        for checksum in [sha("a"), sha("A"), format!("md5:{}", "c".repeat(32))] {
+            let same = BTreeMap::from([(dep.clone(), row(checksum))]);
+            assert!(conda_pin_conflict(&candidate, platform, &same).is_none());
+        }
+        // A malformed pin is repaired, not defended.
+        candidate.set_conda_package(platform, &dep, row("sha256:abc".into()));
+        assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+    }
+
+    #[test]
+    fn conda_pins_under_an_older_key_are_found_by_their_url() {
+        let platform = "linux-x64";
+        let legacy = "zlib-1.3.1-h_2";
+        let dep = format!("{legacy}@0123456789abcdef0123456789abcdef");
+        let url = "https://conda.example/forge/linux-64/zlib-1.3.1-h_2.conda";
+        let row = |url: &str, checksum: String| crate::backend::conda::CondaPackageInfo {
+            url: url.into(),
+            checksum: Some(checksum),
+        };
+        let sha = |hex: &str| format!("sha256:{}", hex.repeat(64));
+        let mut candidate = Lockfile::default();
+        candidate.set_conda_package(platform, legacy, row(url, sha("a")));
+        // The row an older mise wrote under the file name alone still pins the
+        // archive at its URL once the key names the channel.
+        let incoming = BTreeMap::from([(dep.clone(), row(url, sha("b")))]);
+        let error = conda_pin_conflict(&candidate, platform, &incoming).unwrap();
+        assert!(error.contains(&sha("a")), "{error}");
+        // A row at another URL pins nothing for it.
+        let elsewhere = "https://conda.example/other/linux-64/zlib-1.3.1-h_2.conda";
+        let incoming = BTreeMap::from([(dep.clone(), row(elsewhere, sha("b")))]);
+        assert!(conda_pin_conflict(&candidate, platform, &incoming).is_none());
+        // A login in the recorded URL does not hide the row.
+        let with_login = "https://user:secret@conda.example/forge/linux-64/zlib-1.3.1-h_2.conda";
+        let mut candidate = Lockfile::default();
+        candidate.set_conda_package(platform, legacy, row(with_login, sha("a")));
+        assert!(existing_conda_row(&candidate, platform, &dep, url).is_some());
     }
 
     #[tokio::test]
@@ -2826,6 +3044,60 @@ mod tests {
             });
         assert!(can_reuse(&info, "2.1.17"));
         assert!(!can_reuse(&info, "2.2.2"));
+    }
+
+    /// A conda entry whose dependency is missing, comes from another channel, has a
+    /// checksum that cannot be verified or a key without its channel is resolved again
+    /// rather than reused.
+    #[test]
+    fn conda_entry_with_a_dependency_from_another_channel_is_not_reusable() {
+        let forge = "https://conda.anaconda.org/conda-forge/linux-64";
+        let dep_url = format!("{forge}/zlib-1.3.1-h_2.conda");
+        let tagged = format!("zlib-1.3.1-h_2@{}", CondaBackend::channel_tag(&dep_url));
+        let bare = "zlib-1.3.1-h_2";
+        let info_with = |key: &str| PlatformInfo {
+            url: Some(format!("{forge}/tool-1.0-h_0.conda")),
+            checksum: Some(format!("sha256:{}", "a".repeat(64))),
+            conda_deps: Some(vec![key.to_string()]),
+            ..Default::default()
+        };
+        let sha256 = format!("sha256:{}", "b".repeat(64));
+        let lockfile_with = |key: &str, url: &str, checksum: Option<&str>| {
+            let mut lockfile = Lockfile::default();
+            let package = crate::lockfile::CondaPackageInfo {
+                url: url.to_string(),
+                checksum: checksum.map(str::to_string),
+            };
+            lockfile.set_conda_package("linux-x64", key, package);
+            lockfile
+        };
+        let platform = "linux-x64";
+        let info = info_with(&tagged);
+        let same = lockfile_with(&tagged, &dep_url, Some(&sha256));
+        assert!(conda_deps_reusable(&same, platform, &info));
+        for checksum in [None, Some("crc32:00"), Some("sha256:"), Some("sha256:00")] {
+            let unverified = lockfile_with(&tagged, &dep_url, checksum);
+            assert!(
+                !conda_deps_reusable(&unverified, platform, &info),
+                "{checksum:?}"
+            );
+        }
+        let evil = "https://conda.example.com/evil/linux-64/zlib-1.3.1-h_2.conda";
+        let other = lockfile_with(&tagged, evil, Some(&sha256));
+        assert!(!conda_deps_reusable(&other, platform, &info));
+        assert!(!conda_deps_reusable(&Lockfile::default(), platform, &info));
+        let untagged = lockfile_with(bare, &dep_url, Some(&sha256));
+        assert!(!conda_deps_reusable(&untagged, platform, &info_with(bare)));
+        for main_checksum in [None, Some("sha256:"), Some("sha256:00"), Some("md5:zz")] {
+            let info = PlatformInfo {
+                checksum: main_checksum.map(str::to_string),
+                ..info_with(&tagged)
+            };
+            assert!(
+                !conda_deps_reusable(&same, platform, &info),
+                "{main_checksum:?}"
+            );
+        }
     }
 
     #[test]

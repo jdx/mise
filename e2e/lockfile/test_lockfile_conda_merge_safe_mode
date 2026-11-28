@@ -127,7 +127,9 @@ mise cache clear >/dev/null 2>&1
 output="$(quiet_assert_fail "MISE_SAFE=1 mise lock --platform linux-x64")"
 assert_contains_text "$output" "conda package pinrecheck-dep-1.0.0-0, which"
 assert_contains_text "$output" "pins by sha256:0000000000000000000000000000000000000000000000000000000000000000, and the artifact a locked install downloads could not be checked against that pin"
-assert_contains_text "$output" "pinrecheck-dep-1.0.0-0.tar.bz2 does not match the checksum mise.lock pinned it by"
+assert_contains_text "$output" "its archive does not match the checksum mise.lock pinned it by"
+# The archive URL is left out: a channel's token can be part of its path.
+assert_not_contains_text "$output" "pinrecheck-dep-1.0.0-0.tar.bz2"
 assert_succeed "cmp mise.lock mise.lock.bad"
 assert_succeed "grep -rqs 'pinrecheck-dep-1.0.0-0.tar.bz2' logs"
 assert_fail "grep -rqs -- '$basic' logs"

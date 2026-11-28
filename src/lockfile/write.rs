@@ -11,9 +11,10 @@
 //! the pin would vouch for bytes no one checked.
 
 use super::generate::{
-    CondaPackageConflict, LOCKED_CHECKSUM, RELEASE_CHECKSUM, artifact_checksum,
-    artifact_download_urls, conda_package_conflict, download_url, download_url_api, has_login,
-    headers_for_old_urls, keep_pins_recorded_with_a_login,
+    ArtifactMismatch, CondaPackageConflict, LOCKED_CHECKSUM, RELEASE_CHECKSUM, artifact_checksum,
+    artifact_download_urls, checksum_algorithm, conda_package_conflict, download_url,
+    download_url_api, existing_conda_row, has_login, headers_for_old_urls,
+    keep_pins_recorded_with_a_login,
 };
 use super::*;
 use crate::backend::conda::CondaPackageInfo;
@@ -221,11 +222,11 @@ pub(crate) async fn write_entry(
         })
         .and_then(|entry| entry.platforms.get(platform))
         .cloned();
+    // Found by key, or by URL for a row an older mise keyed by file name alone.
     let recorded_conda: BTreeMap<String, CondaPackageInfo> = conda
-        .keys()
-        .filter_map(|basename| {
-            previous
-                .get_conda_package(platform, basename)
+        .iter()
+        .filter_map(|(basename, resolved)| {
+            existing_conda_row(previous, platform, basename, &resolved.url)
                 .map(|package| (basename.clone(), package.clone()))
         })
         .collect();
@@ -303,11 +304,11 @@ pub(crate) async fn write_entry(
             // The record replaced, for the same URL, pinned with another
             // algorithm: an entry that names it was resolved with those
             // bytes, which the pins do not show are the same.
-            let replaced = lockfile
-                .get_conda_package(platform, basename)
+            let replaced = existing_conda_row(lockfile, platform, basename, &package.url)
                 .filter(|existing| is_lock_url(Some(&existing.url), &package.url))
                 .and_then(|existing| existing.checksum.clone())
-                .filter(|existing| algorithm(existing) != algorithm(&pin));
+                .filter(|existing| crate::hash::is_well_formed_checksum(existing))
+                .filter(|existing| checksum_algorithm(existing) != checksum_algorithm(&pin));
             let carried = package.checksum != resolved.checksum;
             if !carried && replaced.is_none() {
                 continue;
@@ -329,7 +330,7 @@ pub(crate) async fn write_entry(
                     platform: platform.to_string(),
                     artifact: format!("conda package {basename}"),
                     pin: pin.clone(),
-                    error: format!("{error:#}"),
+                    error: conda_check_error(&error),
                     lockfile: None,
                 })?;
             if is_weak_checksum(&pin) {
@@ -357,7 +358,7 @@ pub(crate) async fn write_entry(
                     platform: platform.to_string(),
                     artifact: format!("conda package {basename}"),
                     pin: pin.clone(),
-                    error: format!("{error:#}"),
+                    error: conda_check_error(&error),
                     lockfile: None,
                 })?;
             let checksum = if is_weak_checksum(&pin) { sha256 } else { pin };
@@ -433,20 +434,28 @@ pub(crate) async fn write_entry(
     Ok(applied)
 }
 
-/// The algorithm of `checksum`, as `sha256` of `sha256:…`.
-fn algorithm(checksum: &str) -> Option<&str> {
-    checksum.split_once(':').map(|(algorithm, _)| algorithm)
+/// Why a conda package could not be checked, without the cause's archive
+/// URL: a channel's token can be part of its path, which no redaction of a
+/// login or query removes.
+fn conda_check_error(error: &eyre::Report) -> String {
+    match error.downcast_ref::<ArtifactMismatch>() {
+        Some(mismatch) => format!("its archive does not match {}", mismatch.what),
+        None => "its archive could not be downloaded".to_string(),
+    }
 }
 
 /// The record of conda package `basename` on `platform` to write for
 /// `resolved`, the package as resolved: with the pin of `recorded`, its record
 /// in the lockfile the update read, when that was written with the channel's
 /// login and names the same URL without it (leaving the login out does not
-/// re-pin it), else, when the channel gives no checksum for it, with the pin
-/// of the record for the same URL that the lockfile the update read has, or
-/// failing that `lockfile` (replacing the record would drop the pin a locked
-/// install checks the package against). The record read comes first, so the
-/// pin does not depend on which entry naming it was written first.
+/// re-pin it), else, when the channel gives no checksum for it or one of
+/// another algorithm, with the pin of the record for the same URL that the
+/// lockfile the update read has, or failing that `lockfile` (replacing the
+/// record would drop the pin a locked install checks the package against, and
+/// a checksum of another algorithm says nothing about the bytes it names).
+/// The record read comes first, so the pin does not depend on which entry
+/// naming it was written first. A pin carried is checked against the archive
+/// and the checksum resolved before it is written ([`write_entry`]).
 fn conda_package_to_write(
     lockfile: &Lockfile,
     recorded: Option<&CondaPackageInfo>,
@@ -461,15 +470,24 @@ fn conda_package_to_write(
         && old.checksum.is_some()
     {
         package.checksum = old.checksum.clone();
-    } else if package.checksum.is_none()
-        && let Some(existing) = recorded
-            .into_iter()
-            .chain(lockfile.get_conda_package(platform, basename))
-            .find(|existing| {
-                existing.checksum.is_some() && is_lock_url(Some(&existing.url), &package.url)
-            })
+    } else if let Some(pin) = recorded
+        .into_iter()
+        .chain(existing_conda_row(
+            lockfile,
+            platform,
+            basename,
+            &package.url,
+        ))
+        .filter(|existing| is_lock_url(Some(&existing.url), &package.url))
+        .filter_map(|existing| existing.checksum.as_deref())
+        // A malformed pin pins nothing: it is what `mise lock` repairs.
+        .find(|pin| crate::hash::is_well_formed_checksum(pin))
+        && package
+            .checksum
+            .as_deref()
+            .is_none_or(|new| checksum_algorithm(new) != checksum_algorithm(pin))
     {
-        package.checksum = existing.checksum.clone();
+        package.checksum = Some(pin.to_string());
     }
     package
 }
@@ -803,6 +821,72 @@ mod tests {
                 let message = format!("{error:#}");
                 assert!(leaves_lockfile_unwritten(&error), "{message}");
                 assert!(message.contains("conda package zlib-1.3-h0_0"), "{message}");
+                assert_eq!(format!("{lockfile:?}"), format!("{before:?}"));
+            }
+        }
+    }
+
+    /// A channel that now gives only an md5 for a package the lockfile pinned
+    /// by sha256 does not weaken the pin: the sha256 is kept, under the key that
+    /// names the channel even when an older mise keyed the row by file name
+    /// alone, once the archive matches both. Other bytes fail the update, and
+    /// the error leaves out the archive URL, whose path can hold a token.
+    #[tokio::test]
+    async fn a_conda_sha256_pin_is_kept_over_a_weaker_checksum_once_checked() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/channel/linux-64/zlib-1.3-h0_0.conda")
+            .with_body("artifact")
+            .create_async()
+            .await;
+        let request = request("conda:fixture", Some(&format!("{}/channel", server.url())));
+        let options = BTreeMap::new();
+        let url = format!("{}/channel/linux-64/zlib-1.3-h0_0.conda", server.url());
+        let key = "zlib-1.3-h0_0@0123456789abcdef0123456789abcdef";
+        for (pin, ok) in [(ARTIFACT_SHA256, true), (OTHER_SHA256, false)] {
+            let mut lockfile = Lockfile::default();
+            lockfile.set_conda_package(
+                PLATFORM,
+                "zlib-1.3-h0_0",
+                CondaPackageInfo {
+                    url: url.clone(),
+                    checksum: Some(pin.into()),
+                },
+            );
+            let before = lockfile.clone();
+            let conda = BTreeMap::from([(
+                key.to_string(),
+                CondaPackageInfo {
+                    url: url.clone(),
+                    checksum: Some(ARTIFACT_MD5.into()),
+                },
+            )]);
+            let mut update = LockfileUpdate::merging(&lockfile);
+            let result = write_entry(
+                &mut lockfile,
+                &mut update,
+                entry(&request, "conda:fixture", &options, None, conda),
+            )
+            .await;
+            if ok {
+                assert!(result.unwrap());
+                assert_eq!(
+                    lockfile.get_conda_package(PLATFORM, key),
+                    Some(&CondaPackageInfo {
+                        url: url.clone(),
+                        checksum: Some(ARTIFACT_SHA256.into()),
+                    })
+                );
+            } else {
+                let error = result.unwrap_err();
+                let message = format!("{error:#}");
+                assert!(leaves_lockfile_unwritten(&error), "{message}");
+                assert!(
+                    message
+                        .contains("its archive does not match the checksum mise.lock pinned it by"),
+                    "{message}"
+                );
+                assert!(!message.contains("/channel/"), "{message}");
                 assert_eq!(format!("{lockfile:?}"), format!("{before:?}"));
             }
         }
