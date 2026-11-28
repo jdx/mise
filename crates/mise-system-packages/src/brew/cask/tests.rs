@@ -1074,6 +1074,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -1094,6 +1095,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: true,
@@ -1132,6 +1134,7 @@ fn self_updating_cask_adopts_a_different_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -8679,6 +8682,7 @@ fn nested_app_source_installs_under_bundle_basename() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -10545,6 +10549,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: false,
@@ -10572,6 +10577,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -10957,6 +10963,7 @@ fn rejects_a_target_that_appears_after_the_early_ownership_check() -> Result<()>
         target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
     };
     let opts = AppInstallOptions {
+        suggest_adopt: false,
         manager: CaskManager::MacosApp,
         require_unowned: true,
         keep_caskroom_copy: true,
@@ -11010,6 +11017,7 @@ fn macos_app_refuses_a_target_whose_content_is_not_ours() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -11056,6 +11064,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -11077,6 +11086,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: true,
                 keep_caskroom_copy: true,
@@ -11130,6 +11140,7 @@ fn macos_app_keeps_an_identical_owned_bundle_in_place() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -11193,6 +11204,7 @@ fn macos_app_replaces_an_owned_bundle_that_differs() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -11780,4 +11792,19 @@ fn parses_tap_cask_installer_object() -> Result<()> {
         "brew-cask:flux-markdown: installer metadata must be an array or object"
     );
     Ok(())
+}
+
+/// The replacement warning only suggests `adopt` when it would have kept the
+/// existing bundle: never for an upgrade, an owned app, or an opt-in already on.
+#[cfg(unix)]
+#[test]
+fn replacing_app_warning_suggests_adopt_only_when_it_helps() {
+    let target = Path::new("/Applications/WhatsApp.app");
+    let plain = replacing_app_warning(target, false);
+    assert!(plain.starts_with("brew-cask: replacing /Applications/WhatsApp.app"));
+    assert!(plain.ends_with("re-grant them in System Settings if prompted."));
+    assert!(!plain.contains("adopt"));
+    let hinted = replacing_app_warning(target, true);
+    assert!(hinted.starts_with(&plain));
+    assert!(hinted.ends_with("set adopt = true or [bootstrap.brew] adopt = true"));
 }

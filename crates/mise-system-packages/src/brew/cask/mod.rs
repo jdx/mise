@@ -884,6 +884,16 @@ impl BrewCaskManager {
             } else {
                 adopt_requested && require_unowned
             };
+            // `adopt` only changes the outcome of a first brew-cask install
+            // over an app mise does not own yet. An upgrade, an owned target,
+            // or an opt-in that is already on gets nothing from the hint.
+            let suggest_adopt = cask.manager.uses_homebrew_caskroom()
+                && !adopt_requested
+                && installed_version.is_none()
+                && !app_target_is_owned(
+                    locked_ownership.as_ref(),
+                    &cask_app_target_path(&cask, app.target_name()?)?,
+                );
             // Nothing durable has happened yet if the journal is still empty,
             // which is what makes the cleanup below safe.
             let journal_empty = journal.completed.is_empty();
@@ -899,6 +909,7 @@ impl BrewCaskManager {
                     adopt,
                     verify_adopt: !cask.auto_updates,
                     defer_if_running: defer_running,
+                    suggest_adopt,
                 },
             )
             .inspect_err(|_| {
@@ -1781,6 +1792,9 @@ struct AppInstallOptions {
     /// shared — Homebrew, another declaration, or a person can create it while
     /// the archive is in flight.
     require_unowned: bool,
+    /// End the replacement warning with the `adopt` hint, because setting it
+    /// would have kept the existing bundle.
+    suggest_adopt: bool,
 }
 
 #[cfg(test)]
@@ -1817,6 +1831,7 @@ fn install_app_in(
         adopt,
         verify_adopt,
         defer_if_running,
+        suggest_adopt,
     } = opts;
     let source = find_app(stage, &app.source).ok_or_else(|| {
         eyre!(
@@ -1923,6 +1938,11 @@ fn install_app_in(
         remove_all_at(&parent.fd, &stage_name)?;
         file::remove_all(&caskroom_app)?;
         return Ok(AppInstall::Running);
+    }
+    if exists_at(&parent.fd, &name)? {
+        // Same class of pain as `brew reinstall --cask`: TCC is keyed to the
+        // app identity at this path, so an atomic bundle swap clears grants.
+        warn!("{}", replacing_app_warning(&logical_target, suggest_adopt));
     }
     // The earlier checks concluded this entry may put a bundle here. Only an
     // entry that owns the target may replace what is at it; otherwise the swap
@@ -2203,20 +2223,25 @@ fn activate_app_at(
     logical_target: &Path,
     allow_replace: bool,
 ) -> Result<()> {
-    if exists_at(&parent.fd, name)? {
-        // Same class of pain as `brew reinstall --cask`: TCC is keyed to the
-        // app identity at this path, so an atomic bundle swap clears grants.
-        warn!(
-            "brew-cask: replacing {} — macOS may revoke Privacy & Security \
-             permissions for this app (Accessibility, Screen Recording, Full \
-             Disk Access, etc.); re-grant them in System Settings if prompted. \
-             To take over an existing app without replacing it, set adopt = true \
-             or [bootstrap.brew] adopt = true",
-            logical_target.display()
-        );
-    }
     swap_app_at(parent, name, stage, old_name, allow_replace)?;
     replace_caskroom_app_with_symlink(caskroom_app, logical_target)
+}
+
+#[cfg(unix)]
+fn replacing_app_warning(target: &Path, suggest_adopt: bool) -> String {
+    let mut message = format!(
+        "brew-cask: replacing {} — macOS may revoke Privacy & Security \
+         permissions for this app (Accessibility, Screen Recording, Full \
+         Disk Access, etc.); re-grant them in System Settings if prompted.",
+        target.display()
+    );
+    if suggest_adopt {
+        message.push_str(
+            " To take over an existing app without replacing it, set adopt = true \
+             or [bootstrap.brew] adopt = true",
+        );
+    }
+    message
 }
 
 #[cfg(unix)]
