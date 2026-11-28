@@ -54,7 +54,7 @@ pub(crate) fn strip_option_credentials(value: &toml::Value) -> toml::Value {
         toml::Value::String(raw) => {
             let raw = crate::lockfile::strip_lock_option_credentials(raw);
             toml::Value::String(
-                mise_util::redactions::strip_credential_query_params(&raw).into_owned(),
+                mise_util::redactions::strip_credentials_in_value(&raw).into_owned(),
             )
         }
         toml::Value::Array(values) => {
