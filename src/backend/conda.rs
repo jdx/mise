@@ -707,6 +707,20 @@ impl CondaBackend {
         Ok(())
     }
 
+    /// The URL a locked install of a tool with `options` downloads `url`, a
+    /// package URL from mise.lock, from: with the login of the tool's channel,
+    /// which the lockfile leaves out, for a package on the channel's server, and
+    /// as it is otherwise.
+    pub(crate) fn locked_download_url(options: &ToolVersionOptions, url: &str) -> String {
+        match (
+            url::Url::parse(&CondaOptions::new(options).channel_name()),
+            url::Url::parse(url),
+        ) {
+            (Ok(channel), Ok(parsed)) => with_login_of(parsed, &channel).to_string(),
+            _ => url.to_string(),
+        }
+    }
+
     /// Install using URLs stored in the lockfile (deterministic/reproducible path).
     async fn install_from_locked(
         &self,
@@ -749,15 +763,9 @@ impl CondaBackend {
             }
         }
         downloads.push((main_url, main_checksum));
-        // The channel's login, which the lockfile leaves out, for packages on its server.
         let raw_opts = tv.request.options();
-        let channel = url::Url::parse(&CondaOptions::new(&raw_opts).channel_name()).ok();
-        if let Some(channel) = &channel {
-            for (url, _) in &mut downloads {
-                if let Ok(parsed) = url::Url::parse(url) {
-                    *url = with_login_of(parsed, channel).to_string();
-                }
-            }
+        for (url, _) in &mut downloads {
+            *url = Self::locked_download_url(&raw_opts, url);
         }
 
         // The URL each archive came from, dependencies first and the main package last.

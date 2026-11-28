@@ -736,14 +736,18 @@ impl std::error::Error for CondaPackageConflict {}
 /// drop the pin a locked install checks the package against. The archive at
 /// that URL is downloaded and checked against the pin first, so the pin kept
 /// is one the archive matches; an md5 or sha1 pin is replaced by its sha256.
-/// An archive that does not match, or cannot be downloaded, is an error:
-/// `tool` (short and version) needs the package, and the lockfile is not
-/// updated.
+/// The archive is downloaded as a locked install of `tool` (short, version
+/// and request) downloads it, with the login of its channel for a package on
+/// the channel's server ([`CondaBackend::locked_download_url`]) and no other.
+/// An archive that does not match, or cannot be downloaded, is an error: the
+/// tool needs the package, and the lockfile is not updated.
+///
+/// [`CondaBackend::locked_download_url`]: crate::backend::conda::CondaBackend::locked_download_url
 async fn keep_conda_pin_of_the_same_url(
     lockfile: &Lockfile,
     (platform, basename): (&str, &str),
     package: &mut crate::backend::conda::CondaPackageInfo,
-    (short, version): (&str, &str),
+    (short, version, request): (&str, &str, &crate::toolset::ToolRequest),
 ) -> Result<()> {
     use crate::backend::static_helpers::is_lock_url;
     if package.checksum.is_some() {
@@ -758,7 +762,9 @@ async fn keep_conda_pin_of_the_same_url(
     if !is_lock_url(Some(&existing.url), &package.url) {
         return Ok(());
     }
-    let sha256 = artifact_checksum(&package.url, None, None, &[(pin, LOCKED_CHECKSUM)])
+    let download =
+        crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &package.url);
+    let sha256 = artifact_checksum(&download, None, None, &[(pin, LOCKED_CHECKSUM)])
         .await
         .wrap_err_with(|| {
             format!(
@@ -991,7 +997,7 @@ pub async fn generate(
         {
             resolved.push((
                 ordinal,
-                tv.request.version(),
+                tv.request.clone(),
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
                     tv.version.clone(),
@@ -1048,13 +1054,13 @@ pub async fn generate(
                     preserve_legacy_metadata(&old, info);
                 }
             }
-            Ok::<_, eyre::Report>((ordinal, tv.request.version(), resolution))
+            Ok::<_, eyre::Report>((ordinal, tv.request.clone(), resolution))
         });
     }
     let mut completed = resolved.len() as u64;
     report.set_position(completed);
     while let Some(result) = tasks.join_next().await {
-        let (ordinal, specifier, resolution) =
+        let (ordinal, request, resolution) =
             match result.map_err(eyre::Report::from).and_then(|r| r) {
                 Ok(result) => result,
                 Err(error) => {
@@ -1070,11 +1076,12 @@ pub async fn generate(
             resolution.1,
             resolution.3.to_key()
         ));
-        resolved.push((ordinal, specifier, resolution));
+        resolved.push((ordinal, request, resolution));
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
-    for (_, specifier, resolution) in resolved {
+    for (_, request, resolution) in resolved {
+        let specifier = request.version();
         let (short, version, backend, platform, info, options, conda, status) = resolution;
         if status == LockResolutionStatus::Unsupported {
             unsupported.record(&short, &version, &platform.to_key());
@@ -1145,21 +1152,24 @@ pub async fn generate(
         );
         candidate.bind_request(&short, &specifier, &version, &options);
         for (key, mut value) in conda {
-            // `previous`, not `candidate`: another tool that shares the
-            // package may already have written it there without the login.
-            if let Some(old) = previous.get_conda_package(&platform.to_key(), &key)
-                && let Err(error) = keep_conda_pin_recorded_with_a_login(old, &mut value).await
-            {
-                report.abandon();
-                return Err(error);
-            }
-            if let Err(error) = keep_conda_pin_of_the_same_url(
-                &candidate,
-                (&platform.to_key(), &key),
-                &mut value,
-                (&short, &version),
-            )
-            .await
+            // Both download the package for this tool, so they run in its safe
+            // mode scope, as its archive checks and its install do: a project
+            // tool's channel chooses the host, and no netrc login goes to it.
+            let pins = async {
+                // `previous`, not `candidate`: another tool that shares the
+                // package may already have written it there without the login.
+                if let Some(old) = previous.get_conda_package(&platform.to_key(), &key) {
+                    keep_conda_pin_recorded_with_a_login(old, &mut value).await?;
+                }
+                keep_conda_pin_of_the_same_url(
+                    &candidate,
+                    (&platform.to_key(), &key),
+                    &mut value,
+                    (&short, &version, &request),
+                )
+                .await
+            };
+            if let Err(error) = crate::toolset::with_safe_mode_tool_scope(request.ba(), pins).await
             {
                 report.abandon();
                 return Err(error);
@@ -2520,6 +2530,116 @@ mod tests {
             .to_string();
         let error = format!("{:#}", run(missing, &sha256).await.unwrap_err());
         assert!(error.contains("zlib-1.3-h0_0"), "{error}");
+    }
+
+    /// The archive a pin is checked against is downloaded as a locked install
+    /// of the tool downloads it: with the login of the tool's channel for a
+    /// package on the channel's server, and with no login for one elsewhere.
+    #[tokio::test]
+    async fn conda_pin_is_checked_with_the_login_a_locked_install_sends() {
+        use crate::backend::conda::CondaPackageInfo;
+        crate::backend::load_tools().await.unwrap();
+        let platform = Platform::current();
+        let mut channel_server = mockito::Server::new_async().await;
+        let with_login = channel_server
+            .mock("GET", "/channel/linux-64/zlib-1.3-h0_0.conda")
+            .match_header("authorization", "Basic Y2k6dG9rZW4=")
+            .with_body("artifact")
+            .expect(1)
+            .create_async()
+            .await;
+        let mut other_server = mockito::Server::new_async().await;
+        let without_login = other_server
+            .mock("GET", "/linux-64/zlib-1.3-h0_0.conda")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body("artifact")
+            .expect(1)
+            .create_async()
+            .await;
+        let channel = format!(
+            "{}/channel",
+            channel_server.url().replace("http://", "http://ci:token@")
+        );
+        let pin = format!("sha256:{ARTIFACT_SHA256}");
+        let run = |url: String| {
+            let ba = BackendArg::new("fixture".into(), Some("http:fixture".into()));
+            let mut options = ToolVersionOptions::default();
+            options
+                .insert_option("channel".into(), toml::Value::String(channel.clone()))
+                .unwrap();
+            let request = ToolRequest::new_with_options(
+                Arc::new(ba.clone()),
+                "1",
+                options,
+                ToolSource::Argument,
+            )
+            .unwrap();
+            let mut actual = ToolVersion::new(request, "1.0".into());
+            actual.lock_platforms.insert(
+                platform.to_key(),
+                PlatformInfo {
+                    url: Some("https://conda.example/linux-64/fixture-1.0-h0_0.conda".into()),
+                    checksum: Some("sha256:main".into()),
+                    conda_deps: Some(vec!["zlib-1.3-h0_0".into()]),
+                    ..Default::default()
+                },
+            );
+            actual.conda_packages.insert(
+                (platform.to_key(), "zlib-1.3-h0_0".into()),
+                CondaPackageInfo {
+                    url: url.clone(),
+                    checksum: None,
+                },
+            );
+            let mut previous = previous();
+            previous.set_conda_package(
+                &platform.to_key(),
+                "zlib-1.3-h0_0",
+                CondaPackageInfo {
+                    url,
+                    checksum: Some(pin.clone()),
+                },
+            );
+            let platform = platform.clone();
+            async move {
+                generate(
+                    &previous,
+                    &[(ba, actual.clone())],
+                    std::slice::from_ref(&platform),
+                    false,
+                    PlatformSelection::Default,
+                    1,
+                    &[actual],
+                )
+                .await
+                .map(|generated| {
+                    generated
+                        .get_conda_package(&platform.to_key(), "zlib-1.3-h0_0")
+                        .cloned()
+                })
+            }
+        };
+
+        let url = format!(
+            "{}/channel/linux-64/zlib-1.3-h0_0.conda",
+            channel_server.url()
+        );
+        let written = run(url.clone()).await.unwrap().unwrap();
+        // Written without the login, pinned as before.
+        assert_eq!(written.url, url);
+        assert_eq!(written.checksum, Some(pin.clone()));
+        with_login.assert_async().await;
+
+        let url = format!("{}/linux-64/zlib-1.3-h0_0.conda", other_server.url());
+        let written = run(url).await.unwrap().unwrap();
+        assert_eq!(written.checksum, Some(pin.clone()));
+        without_login.assert_async().await;
+
+        // A failed download through the login does not print it.
+        let url = format!("{}/channel/linux-64/gone.conda", channel_server.url());
+        let error = format!("{:#}", run(url).await.unwrap_err());
+        assert!(error.contains("zlib-1.3-h0_0"), "{error}");
+        assert!(!error.contains("token"), "{error}");
     }
 
     #[tokio::test]
