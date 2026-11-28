@@ -152,3 +152,31 @@ mise trust lifted/.mise/conf.d/x/mise.local.toml
 assert "mise trust --ignore lifted 2>&1" "mise ignored ~/workdir/lifted"
 mise trust lifted/mise.toml
 assert_contains "mise -C lifted trust --show 2>&1" "~/workdir/lifted/.mise/conf.d/x: trusted"
+
+# With no path, `mise trust` in an ignored project whose only config is in a nested root lifts
+# the project's ignore too, whether or not the nested root was approved before the ignore.
+for case in fresh approved; do
+  mkdir -p "nopath-$case/.mise/conf.d/app"
+  cat <<'TOML' >"nopath-$case/.mise/conf.d/app/mise.toml"
+[env]
+NOPATH = "{{ exec(command='echo loaded') }}"
+TOML
+  if [ "$case" = approved ]; then
+    assert_contains "cd nopath-$case && mise trust 2>&1" "trusted ~/workdir/nopath-$case/.mise/conf.d/app"
+  fi
+  assert_contains "cd nopath-$case && mise trust --ignore 2>&1" "ignored ~/workdir/nopath-$case"
+  assert_not_contains "mise -C nopath-$case env 2>&1 || true" "NOPATH=loaded"
+  assert_contains "cd nopath-$case && mise trust 2>&1" "trusted ~/workdir/nopath-$case/.mise/conf.d/app"
+  assert_contains "mise -C nopath-$case trust --show 2>&1" "~/workdir/nopath-$case/.mise/conf.d/app: trusted"
+  assert_contains "mise -C nopath-$case env" "NOPATH=loaded"
+done
+
+# `mise trust --all` lifts it for a project below the current directory as well.
+mkdir -p tree/sub/.mise/conf.d/app
+cat <<'TOML' >tree/sub/.mise/conf.d/app/mise.toml
+[env]
+TREE = "{{ exec(command='echo loaded') }}"
+TOML
+assert_contains "cd tree/sub && mise trust --ignore 2>&1" "ignored ~/workdir/tree/sub"
+assert_contains "cd tree && timeout 20 mise trust --all 2>&1" "trusted ~/workdir/tree/sub/.mise/conf.d/app"
+assert_contains "mise -C tree/sub env" "TREE=loaded"

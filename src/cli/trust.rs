@@ -141,7 +141,7 @@ impl Trust {
             // one whose name only a `.miserc.toml` declares as an env file and leave its project
             // untrusted.
             for p in self.get_untrusted_descendants() {
-                Self::trust_root(&config_trust_root(&p))?;
+                Self::trust_root(&config_trust_root(&p), &p)?;
             }
             Self::trust_env_files().await?;
             Self::trust_descendant_env_files(&descendants)?;
@@ -399,6 +399,17 @@ fn needs_trust(ctr: &Path) -> bool {
     } else {
         !config_file::is_trusted(ctr)
     }
+}
+
+/// The ignored project that holds the root nested in it where `config` is, which `mise trust` of
+/// that root has to lift as well: `--ignore` of a directory or with no path records the project
+/// alone, and the project's ignore keeps the nested root refused whatever its own record says.
+/// In paranoid mode each file is ignored by itself.
+fn ignored_project(config: &Path) -> Option<PathBuf> {
+    if Settings::get().paranoid.config() || !config_file::project_is_ignored(config) {
+        return None;
+    }
+    config_file::config_root::nested_root_project(config)
 }
 
 /// Warns about each root an untrust or ignore acted on that `trusted_config_paths` still trusts.
@@ -690,11 +701,11 @@ impl Trust {
         Ok(())
     }
     fn trust(&self) -> Result<()> {
-        let path = match self.config_file()? {
+        let (path, found) = match self.config_file()? {
             // A directory is the project whichever file in it the names in effect pick.
-            Some(filename) => cli_trust_root(&filename, self.named_file()),
+            Some(filename) => (cli_trust_root(&filename, self.named_file()), filename),
             None => match self.get_next_untrusted() {
-                Some(path) => path,
+                Some(next) => next,
                 None => {
                     warn!("No untrusted config files found.");
                     return Ok(());
@@ -706,8 +717,7 @@ impl Trust {
         // even when the file picked here lives in a root nested in it.
         if !self.named_file()
             && !Settings::get().paranoid.config()
-            && let Some(filename) = self.config_file()?
-            && let Some(project) = config_file::config_root::nested_root_project(&filename)
+            && let Some(project) = config_file::config_root::nested_root_project(&found)
         {
             config_file::rm_ignored(project)?;
         }
@@ -729,16 +739,21 @@ impl Trust {
 
     /// Trusts the nearest untrusted config. Returns whether there was one.
     fn trust_next_config(&self) -> Result<bool> {
-        let Some(path) = self.get_next_untrusted() else {
+        let Some((root, config)) = self.get_next_untrusted() else {
             return Ok(false);
         };
-        Self::trust_root(&path)?;
+        Self::trust_root(&root, &config)?;
         Ok(true)
     }
 
-    /// Trusts the trust root `root` that a scan found untrusted, and says so.
-    fn trust_root(root: &Path) -> Result<()> {
+    /// Trusts the trust root `root` that a scan found untrusted through `config`, and says so.
+    /// When `config` is in a root nested in an ignored project, this lifts the project's ignore,
+    /// which `--ignore` records on the project alone, as naming the project's directory does.
+    fn trust_root(root: &Path, config: &Path) -> Result<()> {
         config_file::ensure_trust_can_approve(root)?;
+        if let Some(project) = ignored_project(config) {
+            config_file::rm_ignored(project)?;
+        }
         config_file::trust(root)?;
         info!("trusted {}", display_path_escaped(&root.canonicalize()?));
         Ok(())
@@ -857,13 +872,14 @@ impl Trust {
         self.config_file.as_deref().filter(|p| p.is_dir())
     }
 
-    fn get_next_untrusted(&self) -> Option<PathBuf> {
+    /// The nearest trust root that `mise trust` has to act on, with a config found in it.
+    fn get_next_untrusted(&self) -> Option<(PathBuf, PathBuf)> {
         config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
-            .map(|p| config_trust_root(&p))
-            .unique()
-            .find(|ctr| needs_trust(ctr))
+            .map(|p| (config_trust_root(&p), p))
+            .unique_by(|(ctr, _)| ctr.clone())
+            .find(|(ctr, p)| needs_trust(ctr) || ignored_project(p).is_some())
     }
 
     /// Untrusted config files in subdirectories of the current directory.
@@ -875,7 +891,7 @@ impl Trust {
     fn get_untrusted_descendants(&self) -> Vec<PathBuf> {
         self.get_descendants()
             .into_iter()
-            .filter(|p| needs_trust(&config_trust_root(p)))
+            .filter(|p| needs_trust(&config_trust_root(p)) || ignored_project(p).is_some())
             .collect()
     }
 
