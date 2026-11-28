@@ -646,25 +646,41 @@ struct CheckedPin {
 /// not re-pin the package. An md5 or sha1 pin is replaced instead, by the
 /// sha256 of the package downloaded with the login and checked against the old
 /// pin and the checksum just resolved, as
-/// [`upgrade_weak_pins_recorded_with_a_login`] does.
+/// [`upgrade_weak_pins_recorded_with_a_login`] does. Returns whether the
+/// archive was downloaded and checked against the old pin, so
+/// [`keep_conda_pin_of_the_same_url`] need not download it again.
+/// The error names the package, not its URL: a channel's token can be part of
+/// the URL's path, which no redaction of a login or query removes.
 async fn keep_conda_pin_recorded_with_a_login(
     old: &crate::backend::conda::CondaPackageInfo,
     new: &mut crate::backend::conda::CondaPackageInfo,
-) -> Result<()> {
+    basename: &str,
+) -> Result<bool> {
     use crate::backend::static_helpers::is_lock_url;
     if !has_login(&old.url) || !is_lock_url(Some(&old.url), &new.url) {
-        return Ok(());
+        return Ok(false);
     }
     match old.checksum.as_deref() {
         Some(pin) if is_weak_checksum(pin) => {
             let mut expected = vec![(pin, LOCKED_CHECKSUM)];
             expected.extend(new.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
-            new.checksum = Some(artifact_checksum(&old.url, None, None, &expected).await?);
+            let sha256 = artifact_checksum(&old.url, None, None, &expected)
+                .await
+                .map_err(|_| {
+                    eyre!(
+                        "the archive of conda package {basename} does not match the checksum \
+                         mise.lock pinned it by, or could not be downloaded"
+                    )
+                })?;
+            new.checksum = Some(sha256);
+            Ok(true)
         }
-        Some(_) => new.checksum = old.checksum.clone(),
-        None => {}
+        Some(_) => {
+            new.checksum = old.checksum.clone();
+            Ok(false)
+        }
+        None => Ok(false),
     }
-    Ok(())
 }
 
 /// Two lockfile entries name the same conda package (one record per platform
@@ -784,13 +800,16 @@ async fn keep_conda_pin_of_the_same_url(
     );
     let download =
         crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &package.url);
+    // The cause is left out, not wrapped: it names the archive URL, and a
+    // channel's token can be part of its path.
     let sha256 = artifact_checksum(&download, None, None, &expected)
         .await
-        .wrap_err_with(|| {
-            format!(
+        .map_err(|_| {
+            eyre!(
                 "{short}@{version} needs conda package {basename} on {platform}, which \
-                 mise.lock pins by a checksum its channel no longer gives, and the archive \
-                 could not be checked against that pin, so mise.lock was not updated"
+                 mise.lock pins by a checksum its channel no longer gives, and its archive \
+                 does not match the checksum mise.lock pinned it by or could not be \
+                 downloaded, so mise.lock was not updated"
             )
         })?;
     package.checksum = Some(if is_weak_checksum(pin) {
@@ -1218,10 +1237,16 @@ pub async fn generate(
             let pins = async {
                 // `previous`, not `candidate`: another tool that shares the
                 // package may already have written it there without the login.
+                let mut checked = false;
                 if let Some(old) =
                     existing_conda_row(previous, &platform.to_key(), &key, &value.url)
                 {
-                    keep_conda_pin_recorded_with_a_login(old, &mut value).await?;
+                    let basename = key.split_once('@').map_or(key.as_str(), |(name, _)| name);
+                    checked =
+                        keep_conda_pin_recorded_with_a_login(old, &mut value, basename).await?;
+                }
+                if checked {
+                    return Ok(());
                 }
                 keep_conda_pin_of_the_same_url(
                     &candidate,
@@ -2685,6 +2710,8 @@ mod tests {
             error.contains("does not match the checksum mise.lock pinned it by"),
             "{error}"
         );
+        // The archive URL is left out: a channel's token can be in its path.
+        assert!(!error.contains(&url), "{error}");
 
         let missing = url::Url::from_file_path(tmp.path().join("missing.conda"))
             .unwrap()
@@ -3875,9 +3902,10 @@ mod tests {
             (package(url, "md5:old"), url, "sha256:new"),
         ] {
             let mut new = package(new_url, "sha256:new");
-            keep_conda_pin_recorded_with_a_login(&old, &mut new)
+            let checked = keep_conda_pin_recorded_with_a_login(&old, &mut new, "zlib")
                 .await
                 .unwrap();
+            assert!(!checked, "{old:?} {new_url}");
             assert_eq!(new.checksum.as_deref(), Some(written), "{old:?} {new_url}");
             assert_eq!(new.url, new_url);
         }
@@ -3905,9 +3933,10 @@ mod tests {
             url: url.clone(),
             checksum: None,
         };
-        keep_conda_pin_recorded_with_a_login(&old, &mut new)
+        let checked = keep_conda_pin_recorded_with_a_login(&old, &mut new, "zlib")
             .await
             .unwrap();
+        assert!(checked, "the archive was checked against the md5 pin");
         mock.assert_async().await;
         assert_eq!(new.checksum, Some(format!("sha256:{ARTIFACT_SHA256}")));
         assert_eq!(new.url, url);
@@ -3920,11 +3949,13 @@ mod tests {
             checksum: Some("md5:00000000000000000000000000000000".into()),
             ..old
         };
-        assert!(
-            keep_conda_pin_recorded_with_a_login(&tampered, &mut wrong)
-                .await
-                .is_err()
-        );
+        let error = keep_conda_pin_recorded_with_a_login(&tampered, &mut wrong, "zlib")
+            .await
+            .unwrap_err();
+        // The error names the package, not the URL, which can carry a token.
+        let message = format!("{error:#}");
+        assert!(message.contains("zlib"), "{message}");
+        assert!(!message.contains("linux-64"), "{message}");
     }
 
     const ARTIFACT_MD5: &str = "8e5b948a454515dbabfc7eb718daa52f";
