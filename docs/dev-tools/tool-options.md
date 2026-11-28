@@ -49,12 +49,12 @@ mise does not check option names when it reads `mise.toml`. The tool's backend
 checks them when mise installs the tool, and what it does with an option it
 does not read depends on the backend:
 
-| Backend                                                                                                                       | An option the backend does not read                                                                                                                                                 |
-| ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cargo`, `conda`, `forgejo`, `gem`, `github`, `gitlab`, `go`, `http`, `npm`, `packslip`, `pypi`, `s3`, `spinel`, `spm`, `ubi` | Fails the install.                                                                                                                                                                  |
-| `dotnet`, and [core tools](/core-tools.html) such as `node`                                                                   | Has no effect. mise warns and installs the tool.                                                                                                                                    |
-| `aqua`                                                                                                                        | Is not checked: any other option is a [recipe variable](/dev-tools/backends/aqua.html#vars).                                                                                        |
-| `asdf`, `vfox`, and tools from backend plugins                                                                                | Goes to the plugin, which decides what to do with it; see the [asdf](/dev-tools/backends/asdf.html#plugin-options) and [vfox](/dev-tools/backends/vfox.html#tool-options) backends. |
+| Backend                                                                                                                | An option the backend does not read                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cargo`, `conda`, `forgejo`, `gem`, `github`, `gitlab`, `go`, `http`, `npm`, `packslip`, `pypi`, `s3`, `spinel`, `spm` | Fails the install.                                                                                                                                                                  |
+| `dotnet`, and [core tools](/core-tools.html) such as `node`                                                            | Has no effect. mise warns and installs the tool.                                                                                                                                    |
+| `aqua`                                                                                                                 | Is not checked: any other option is a [recipe variable](/dev-tools/backends/aqua.html#vars).                                                                                        |
+| `asdf`, `vfox`, and tools from backend plugins                                                                         | Goes to the plugin, which decides what to do with it; see the [asdf](/dev-tools/backends/asdf.html#plugin-options) and [vfox](/dev-tools/backends/vfox.html#tool-options) backends. |
 
 A failed install names the option and the backend. Here the `cargo` backend
 is given `asset_pattern`, an option of the `github` backend:
@@ -158,6 +158,18 @@ goproxy = "https://goproxy.example.com"
 go = "1.27"
 "go:github.com/mikefarah/yq/v4" = { version = "latest", install_env = { GOPROXY = "{{ vars.goproxy }}" } }
 ```
+
+A value a template substitutes is text, never template code. Only the
+expressions that read `version`, the platform functions such as `os()` in an
+http or s3 `url`, and the body of a <span v-pre>`{% raw %}`</span> block are
+left for the backend to render at install time. If an environment variable, a
+directory name, or the output of `exec()` contains <span v-pre>`{{`</span>,
+<span v-pre>`{%`</span> or <span v-pre>`{#`</span>, it is escaped. An option
+the backend renders again, such as an http `url`, `checksum_url` or header, or
+a github `asset_pattern`, gets those characters as they are once it renders.
+The escaping is internal: an option mise uses as written, such as
+`version_list_url`, `rename_exe` or `bin`, gets the substituted text itself,
+without rendering it again.
 
 ## OS-specific tools {#os-specific-tools}
 

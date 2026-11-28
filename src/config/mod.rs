@@ -2790,10 +2790,16 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
         .chain(LOCAL_CONFIG_FILENAMES)
         .map(String::from)
         .collect();
-    names.extend(user_names.iter().map(|name| glob::Pattern::escape(name)));
     let Ok(path) = path.absolutize() else {
         return false;
     };
+    // mise's own names are matched against the path as given first: discovery keeps one path
+    // per file, so with `.mise.toml` linking to `mise.toml` it drops `mise.toml`, which is still
+    // one of mise's own configs.
+    if names.iter().any(|name| path_tail_matches(&path, name)) {
+        return true;
+    }
+    names.extend(user_names.iter().map(|name| glob::Pattern::escape(name)));
     let is_path = |config: &PathBuf| config.absolutize().is_ok_and(|config| config == path);
     if load_config_paths_from(start, &names, true)
         .iter()
@@ -2817,6 +2823,28 @@ fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]
             .iter()
             .any(|pattern| config_glob(dir, pattern).iter().any(is_path))
     })
+}
+
+/// Whether the last components of `path` match the config filename pattern `pattern`, one
+/// component for each of the pattern's, so `.config/mise/conf.d/*.toml` matches
+/// `app/.config/mise/conf.d/web.toml` and not `app/web.toml`.
+fn path_tail_matches(path: &Path, pattern: &str) -> bool {
+    let Ok(glob) = glob::Pattern::new(pattern) else {
+        return false;
+    };
+    let wanted = Path::new(pattern).components().count();
+    let components: Vec<_> = path.components().collect();
+    if components.len() < wanted {
+        return false;
+    }
+    let tail: PathBuf = components[components.len() - wanted..].iter().collect();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+        ..Default::default()
+    };
+    tail.to_str()
+        .is_some_and(|tail| glob.matches_with(&tail.replace('\\', "/"), options))
 }
 
 /// mise's own environment config filename patterns with the environment left open: they match
@@ -2985,18 +3013,85 @@ pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // only `pattern` is meant to match.
     let full_pattern = Path::new(&glob::Pattern::escape(&dir.to_string_lossy())).join(pattern);
     let full_pattern = full_pattern.to_string_lossy();
+    // Reject a malformed pattern, as `glob::glob` would, so callers can report
+    // it, also when its directory is missing.
+    glob::Pattern::new(full_pattern.as_ref())?;
     let paths = if glob_parent_exists(dir, pattern) {
-        glob::glob(full_pattern.as_ref())?
-            .filter_map(|p| p.ok())
-            .collect_vec()
+        glob_in_dir(dir, pattern)?
     } else {
-        // Still reject a malformed pattern, as `glob::glob` would, so callers
-        // can report it.
-        glob::Pattern::new(full_pattern.as_ref())?;
         vec![]
     };
     results.insert(key, paths.clone());
     Ok(paths)
+}
+
+/// Paths under the literal directory `dir` that match `pattern`, like
+/// `glob::glob(dir/pattern)` with `dir` escaped, in the same order (by name
+/// within each directory, hidden entries included).
+///
+/// `glob::glob` takes one absolute pattern and stats every component of `dir`
+/// again, twice, before it reaches `pattern`. Config discovery and the
+/// hook-env fast path glob in every ancestor of the cwd, whose depth a
+/// checkout decides, so that would cost the cube of the depth on every prompt.
+/// This starts at `dir`: one lookup per literal component and one listing per
+/// directory a wildcard is matched in. `**`, `..` and absolute patterns are
+/// left to `glob::glob`.
+pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let crate_glob = || -> Result<Vec<PathBuf>> {
+        let escaped_dir = glob::Pattern::escape(&dir.to_string_lossy());
+        Ok(
+            glob::glob(&Path::new(&escaped_dir).join(pattern).to_string_lossy())?
+                .flatten()
+                .collect(),
+        )
+    };
+    let mut current = vec![dir.to_path_buf()];
+    // `components` splits on the platform's separators, so a Windows pattern
+    // with backslashes walks the same way as one with slashes.
+    for component in Path::new(pattern).components() {
+        let component = match component {
+            Component::Normal(name) => name.to_string_lossy(),
+            Component::CurDir => continue,
+            _ => return crate_glob(),
+        };
+        let component = component.as_ref();
+        if component.contains("**") {
+            return crate_glob();
+        }
+        if component.contains(['*', '?', '[']) {
+            // `glob::glob` also matches `.` and `..` for a wildcard that starts with a dot,
+            // which a directory listing never returns.
+            if component.starts_with('.') {
+                return crate_glob();
+            }
+            let matcher = glob::Pattern::new(component)?;
+            let mut next = vec![];
+            for base in &current {
+                let Ok(entries) = std::fs::read_dir(base) else {
+                    continue;
+                };
+                let mut names = entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    // as `glob::glob` does, skip a name that is not valid UTF-8
+                    .filter(|name| name.to_str().is_some_and(|name| matcher.matches(name)))
+                    .collect_vec();
+                names.sort();
+                next.extend(names.into_iter().map(|name| base.join(name)));
+            }
+            current = next;
+        } else {
+            for base in &mut current {
+                base.push(component);
+            }
+            current.retain(|p| p.symlink_metadata().is_ok());
+        }
+    }
+    // A trailing separator matches directories only, as with `glob::glob`.
+    if pattern.ends_with(std::path::is_separator) {
+        current.retain(|p| p.is_dir());
+    }
+    Ok(current)
 }
 
 /// Whether the directory spelled out by `pattern` before its first wildcard
@@ -3991,7 +4086,7 @@ pub fn is_override_config(path: &Path) -> bool {
 /// config spelled where discovery found it is not, and neither is a real file
 /// the user linked into their global config (a dotfiles checkout): that file
 /// is global config because the user made it so.
-pub(crate) fn is_project_link_to_global_config(path: &Path) -> bool {
+pub fn is_project_link_to_global_config(path: &Path) -> bool {
     discovered_global_config(path)
         .is_some_and(|global| global != path && !path.canonicalize().is_ok_and(|real| real == path))
 }
@@ -4089,20 +4184,54 @@ fn global_config_spelling(path: &Path) -> Option<PathBuf> {
     let real = resolve_for_write(path)?;
     let dir = real.parent()?;
     let name = real.file_name()?;
+    // The config directory, or its `conf.d`, may not exist yet either, as when it is inside the
+    // project and the write would create it, so it is resolved through the part of it that
+    // exists, the way `dir` is.
     global_config_dirs()
         .flat_map(|config| [config.to_path_buf(), config.join("conf.d")])
-        .find(|candidate| candidate.canonicalize().is_ok_and(|c| c == dir))
+        .find(|candidate| file::same_file(candidate, dir))
         .map(|candidate| candidate.join(name))
         .or_else(|| global_folder_fragment(&real))
 }
 
 /// `path` with every link resolved, for a file that may not exist yet: its own link, if it is a
 /// dangling one, and then its directory, through the part of it that exists, so a folder of
-/// `conf.d` that the write would create is compared where the write creates it.
+/// `conf.d` that the write would create is compared where the write creates it. A directory that
+/// is itself a dangling link, as a project's `.mise` linked to a global config directory that
+/// does not exist yet, is followed the way the write follows it (see
+/// [`config_file::checked_write_destination`]), which creates the directory the link names. So is
+/// a dangling link further up, as that `.mise` is for a `conf.d` below it.
 fn resolve_for_write(path: &Path) -> Option<PathBuf> {
-    path.canonicalize()
-        .ok()
-        .or_else(|| crate::file::atomic_write_target(path).ok())
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let target = crate::file::atomic_write_target(path).ok()?;
+    Some(resolve_missing_dir(target.parent()?).join(target.file_name()?))
+}
+
+/// `dir` resolved through the part of it that exists, and then through each dangling link where
+/// that part ends, so a directory below a link to a directory that does not exist yet is the one
+/// the link names. Link chains are followed as far as the OS follows them.
+fn resolve_missing_dir(dir: &Path) -> PathBuf {
+    let mut resolved = file::desymlink_path(dir);
+    for _ in 0..40 {
+        let Some(link) = resolved
+            .ancestors()
+            .find(|dir| dir.parent().is_some_and(|parent| parent.exists()) && !dir.exists())
+            .filter(|missing| missing.is_symlink())
+        else {
+            break;
+        };
+        let (Ok(target), Some(parent), Ok(rest)) = (
+            std::fs::read_link(link),
+            link.parent(),
+            resolved.strip_prefix(link),
+        ) else {
+            break;
+        };
+        resolved = file::desymlink_path(&parent.join(target).join(rest));
+    }
+    resolved
 }
 
 /// Whether global or system config discovery loads `path` from its config
@@ -4823,18 +4952,28 @@ fn resolve_global_write_path(opts: &ConfigPathOptions) -> Result<PathBuf> {
             }
             return Ok(path.clone());
         }
-        let path = configured_global_write_path(section)?.unwrap_or_else(global_config_path);
-        let key = section.setting_name().trim_start_matches("settings.");
-        if let Some(ignored) = settings::ignored_write_target(key) {
-            warn!(
-                "{key} in {} is ignored because it only applies from global config; writing to {}",
-                display_path(&ignored),
-                display_path(&path)
-            );
-        }
-        return Ok(path);
+        return global_section_write_path(section, global_config_path);
     }
     Ok(global_config_path())
+}
+
+/// The global file where a new `section` entry goes: the section's `write_targets`
+/// file when it is set, otherwise `default`. Warns when a non-global config set the
+/// target, since that file is ignored.
+pub fn global_section_write_path(
+    section: GlobalWriteSection,
+    default: impl FnOnce() -> PathBuf,
+) -> Result<PathBuf> {
+    let path = configured_global_write_path(section)?.unwrap_or_else(default);
+    let key = section.setting_name().trim_start_matches("settings.");
+    if let Some(ignored) = settings::ignored_write_target(key) {
+        warn!(
+            "{key} in {} is ignored because it only applies from global config; writing to {}",
+            display_path(&ignored),
+            display_path(&path)
+        );
+    }
+    Ok(path)
 }
 
 /// Whether `err` is the untrusted-config error for a config the user has just
@@ -5128,7 +5267,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
 /// Adds to the tools recorded for [`is_safe_mode_project_tool`], never replaces
 /// them: a later load of global config alone (such as the global runtime's) must
 /// not drop the project tools of the main one.
-fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
+pub(crate) fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
     SAFE_MODE_PROJECT_TOOLS.lock().unwrap().extend(tools);
 }
 
@@ -5143,7 +5282,9 @@ pub(crate) fn record_safe_mode_tool(ba: &BackendArg, project: bool) {
     } else {
         &SAFE_MODE_GLOBAL_TOOLS
     };
-    tools.lock().unwrap().insert(ba.short.clone());
+    let mut tools = tools.lock().unwrap();
+    tools.insert(ba.short.clone());
+    tools.insert(ba.full_without_opts());
 }
 
 #[cfg(test)]
@@ -5194,11 +5335,13 @@ static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
 /// from config nobody reviewed. That is every tool that global or system config
 /// does not declare or alias, whether or not a project was seen requesting it,
 /// and every tool a project requests too, since the project's entry takes
-/// precedence.
+/// precedence. So does one a project declares by the backend that a global
+/// `[tool_alias]` resolves `ba` to, whether or not that alias carries options:
+/// the project's entry supplies options to the alias either way.
 pub(crate) fn is_safe_mode_project_tool(ba: &BackendArg) -> bool {
     let names = |tools: &std::sync::Mutex<BTreeSet<String>>| {
         let tools = tools.lock().unwrap();
-        tools.contains(&ba.short) || tools.contains(&ba.full())
+        tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
     };
     names(&SAFE_MODE_PROJECT_TOOLS) || !names(&SAFE_MODE_GLOBAL_TOOLS)
 }
@@ -6470,6 +6613,7 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
             lockfile_update_mode,
             &tool_config_locked,
         )
+        .await
         .wrap_err("failed to update lockfiles")?
     });
     if !new_versions.is_empty() || has_deferred_provenance {
@@ -8063,10 +8207,16 @@ async fn load_tasks_includes(
                     let mut tera = crate::tera::get_tera(Some(config_root.as_ref()));
                     let tera_ctx = task.tera_ctx(&config).await?;
                     // A broken template stays raw so `Task::dir` reports it for this task only.
-                    render_str(&mut tera, dir, &tera_ctx).unwrap_or_else(|err| {
-                        debug!("failed to render task_config dir {dir:?}: {err:#}");
-                        dir.clone()
-                    })
+                    match render_str(&mut tera, dir, &tera_ctx) {
+                        Ok(rendered) => {
+                            task.dir_rendered = true;
+                            rendered
+                        }
+                        Err(err) => {
+                            debug!("failed to render task_config dir {dir:?}: {err:#}");
+                            dir.clone()
+                        }
+                    }
                 } else {
                     dir.clone()
                 });
@@ -9165,6 +9315,9 @@ async fn load_task_sources_from_configs(
             debug!("ignoring task include `{include}`: safe mode (MISE_SAFE=1)");
             continue;
         }
+        if remote_source.is_some() && !is_global {
+            ensure_remote_task_source_pinned(include)?;
+        }
         let artifacts = if include.starts_with("git::") {
             vec![resolve_git_url_to_path(include).await?]
         } else if include.starts_with(OCI_INCLUDE_PREFIX) || include.starts_with(ZIP_INCLUDE_PREFIX)
@@ -9234,6 +9387,23 @@ fn trust_check_task_include(path: &Path, require_trust: bool) -> Result<()> {
     }
     if require_trust && !is_global_task_include_path(path) && task_include_requires_trust(path) {
         trust_check(path)?;
+    }
+    Ok(())
+}
+
+/// Paranoid mode binds a project config's trust to its content, so a remote task file or task
+/// include it names must be pinned the way a remote config include must be: the config's hash
+/// then covers what is fetched. A source that can move is refused before anything is fetched.
+/// Safe mode, where trust is not asked for, keeps its own rules.
+pub(crate) fn ensure_remote_task_source_pinned(source: &str) -> Result<()> {
+    if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
+        && !Settings::safe_mode()
+        && !remote_include::is_pinned(source)
+    {
+        bail!(
+            "paranoid mode binds trust to content, so a remote task source must be a git:: URL \
+             pinned to a commit sha or an oci:: reference pinned to a digest: {source}"
+        );
     }
     Ok(())
 }

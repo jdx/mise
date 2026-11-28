@@ -8,13 +8,15 @@ use crate::backend::static_helpers::{
     apply_rename_exe, bin_name_for_download, clean_binary_name, ensure_plain_bin_name,
     ensure_safe_relative_bin_path, eval_checksum_expr, fetch_checksum_from_file_with_headers,
     fetch_checksum_from_shasums_with_headers, get_filename_from_url, lookup_value_with_fallback,
-    pinned_checksum, platform_download, rename_binary_name, render_bin_path, shasums_has_entries,
-    template_string, template_string_for_target, template_string_strict, verify_artifact,
+    pinned_checksum, platform_download, rename_binary_name, render_bin_path, resolve_lock_url,
+    shasums_has_entries, template_string, template_string_for_target, template_string_strict,
+    verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{MISE_BINS_DIR, runtime_path_for_install_path};
 use crate::config::Config;
 use crate::config::Settings;
+use crate::config::SettingsExt;
 use crate::http::{DownloadFileMetadata, HTTP};
 use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
@@ -28,7 +30,7 @@ use crate::ui::progress_report::SingleReport;
 use crate::{dirs, env, file, hash};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
-use mise_util::redactions::strip_url_credentials_in_value;
+use mise_util::redactions::{strip_credentials_in_value, strip_url_credentials_in_value};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -155,38 +157,28 @@ pub(crate) struct HttpBackend {
     ba: Arc<BackendArg>,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The http options. `url`, `checksum_url`, `bin_path` and `headers` are rendered again here, so
+/// they are read as stored, with what config load substituted escaped. Every other option is
+/// used as written, as a file name, a checksum or a version-listing setting, so it is read from
+/// [`ToolVersionOptions::literal`].
+#[derive(Debug, Clone)]
 struct HttpOptions<'a> {
     values: BackendOptions<'a>,
+    literal: ToolVersionOptions,
 }
 
 /// The options a download is checked against: a pinned `checksum`, or a `checksum_url` to read
 /// the publisher's checksum from. `checksum_expr` only picks a checksum out of the file at
 /// `checksum_url`, so it is no checksum on its own. Each one is read at the top level and per
-/// platform (`HttpOptions::checksum`, `HttpOptions::checksum_url_for_target`).
+/// platform (`HttpOptions::checksum`, `HttpOptions::checksum_url_for_target`). See
+/// [`crate::backend::options::checksum_sources`].
 pub(crate) const CHECKSUM_SOURCES: [&str; 2] = ["checksum", "checksum_url"];
-
-/// Whether `opts` give a download for `target` a checksum to check it against, as an install
-/// reads them: a `checksum` or a `checksum_url` set for the platform under any of its spellings,
-/// or at the top level. These are the lookups the install makes, so only a value it reads counts:
-/// a `checksum` that is an array or a table is no checksum.
-pub(crate) fn download_is_checked(opts: &ToolVersionOptions, target: &PlatformTarget) -> bool {
-    let opts = HttpOptions::new(opts);
-    opts.checksum_for_target(target).is_some() || opts.checksum_url_for_target(target).is_some()
-}
-
-/// Whether `opts` set a checksum at the top level that an install reads, which then checks the
-/// download of each platform that does not set one of its own (see [`download_is_checked`]).
-pub(crate) fn has_top_level_checksum(opts: &ToolVersionOptions) -> bool {
-    CHECKSUM_SOURCES
-        .into_iter()
-        .any(|source| opts.get_string(source).is_some())
-}
 
 impl<'a> HttpOptions<'a> {
     fn new(raw: &'a ToolVersionOptions) -> Self {
         Self {
             values: BackendOptions::new(raw),
+            literal: raw.literal(),
         }
     }
 
@@ -194,29 +186,39 @@ impl<'a> HttpOptions<'a> {
         self.values.raw()
     }
 
+    fn plain(&self) -> BackendOptions<'_> {
+        BackendOptions::new(&self.literal)
+    }
+
     fn url(&self) -> Option<String> {
         platform_download(self.raw()).url
     }
 
     fn checksum(&self) -> Option<String> {
-        self.values.platform_string("checksum")
+        self.plain().platform_string("checksum")
     }
 
     fn format(&self) -> Option<String> {
-        self.values.platform_string("format")
+        self.plain().platform_string("format")
     }
 
     fn strip_components(&self) -> Option<String> {
-        self.values.platform_string("strip_components")
+        self.plain().platform_string("strip_components")
     }
 
-    /// The `bin` named with the [`Self::url`] downloaded (see [`platform_download`]).
+    /// The `bin` named with the [`Self::url`] downloaded (see [`platform_download`]), as written.
+    /// The literal copy has the same keys, so it picks the same platform entry as the `url`.
     fn bin(&self) -> Option<String> {
-        platform_download(self.raw()).bin
+        platform_download(&self.literal).bin
     }
 
     fn rename_exe(&self) -> Option<String> {
-        self.values.platform_string("rename_exe")
+        self.plain().platform_string("rename_exe")
+    }
+
+    /// `rename_exe` as written, in its string or table form.
+    fn rename_exe_value(&self) -> Option<&toml::Value> {
+        lookup_value_with_fallback(&self.literal, "rename_exe")
     }
 
     fn bin_path(&self) -> Option<String> {
@@ -238,8 +240,8 @@ impl<'a> HttpOptions<'a> {
             let bins: Vec<String> = bins.into_iter().filter(|s| !s.is_empty()).collect();
             (!bins.is_empty()).then_some(bins)
         };
-        parse(self.values.platform_value_without_base("filter_bins"))
-            .or_else(|| parse(self.values.raw().opts.get("filter_bins")))
+        parse(self.plain().platform_value_without_base("filter_bins"))
+            .or_else(|| parse(self.literal.opts.get("filter_bins")))
     }
 
     fn shared_extraction(&self) -> bool {
@@ -247,11 +249,11 @@ impl<'a> HttpOptions<'a> {
     }
 
     fn windows_script_interpreter(&self) -> Option<String> {
-        self.values.platform_string("windows_script_interpreter")
+        self.plain().platform_string("windows_script_interpreter")
     }
 
-    fn checksum_expr(&self) -> Option<&'a str> {
-        self.values.str("checksum_expr")
+    fn checksum_expr(&self) -> Option<&str> {
+        self.literal.get("checksum_expr")
     }
 
     // Target-aware accessors for cross-platform `mise lock`. These resolve
@@ -261,7 +263,7 @@ impl<'a> HttpOptions<'a> {
     }
 
     fn checksum_for_target(&self, target: &PlatformTarget) -> Option<String> {
-        self.values.platform_string_for_target("checksum", target)
+        self.plain().platform_string_for_target("checksum", target)
     }
 
     fn checksum_url_for_target(&self, target: &PlatformTarget) -> Option<String> {
@@ -269,17 +271,26 @@ impl<'a> HttpOptions<'a> {
             .platform_string_for_target("checksum_url", target)
     }
 
+    /// Whether `mise lock` evaluates `checksum_expr` for `target`: only when no
+    /// checksum is pinned for it and a checksum source names the manifest.
+    fn lock_evaluates_checksum_expr(&self, target: &PlatformTarget) -> bool {
+        self.checksum_expr().is_some()
+            && self.checksum_for_target(target).is_none()
+            && self.checksum_url_for_target(target).is_some()
+    }
+
     fn format_for_target(&self, target: &PlatformTarget) -> Option<String> {
-        self.values.platform_string_for_target("format", target)
+        self.plain().platform_string_for_target("format", target)
     }
 
     fn strip_components_for_target(&self, target: &PlatformTarget) -> Option<String> {
-        self.values
+        self.plain()
             .platform_string_for_target("strip_components", target)
     }
 
     fn rename_exe_for_target(&self, target: &PlatformTarget) -> Option<String> {
-        self.values.platform_string_for_target("rename_exe", target)
+        self.plain()
+            .platform_string_for_target("rename_exe", target)
     }
 
     /// Request headers from the `headers` table, with each value rendered as a template
@@ -288,7 +299,7 @@ impl<'a> HttpOptions<'a> {
     fn headers(&self, version: Option<&str>) -> Result<HeaderMap> {
         header_map(
             lookup_value_with_fallback(self.raw(), "headers"),
-            lookup_value_with_fallback(self.raw(), "headers_forward"),
+            lookup_value_with_fallback(&self.literal, "headers_forward"),
             version,
         )
     }
@@ -301,38 +312,38 @@ impl<'a> HttpOptions<'a> {
     ) -> Result<HeaderMap> {
         header_map(
             self.values.platform_value_for_target("headers", target),
-            self.values
+            self.plain()
                 .platform_value_for_target("headers_forward", target),
             version,
         )
     }
 
-    fn version_list_url(&self) -> Option<&'a str> {
-        self.values.str("version_list_url")
+    fn version_list_url(&self) -> Option<&str> {
+        self.literal.get("version_list_url")
     }
 
-    fn version_regex(&self) -> Option<&'a str> {
-        self.values.str("version_regex")
+    fn version_regex(&self) -> Option<&str> {
+        self.literal.get("version_regex")
     }
 
-    fn version_json_path(&self) -> Option<&'a str> {
-        self.values.str("version_json_path")
+    fn version_json_path(&self) -> Option<&str> {
+        self.literal.get("version_json_path")
     }
 
-    fn version_expr(&self) -> Option<&'a str> {
-        self.values.str("version_expr")
+    fn version_expr(&self) -> Option<&str> {
+        self.literal.get("version_expr")
     }
 
-    fn version_date_expr(&self) -> Option<&'a str> {
-        self.values.str("version_date_expr")
+    fn version_date_expr(&self) -> Option<&str> {
+        self.literal.get("version_date_expr")
     }
 
-    fn version_date_url(&self) -> Option<&'a str> {
-        self.values.str("version_date_url")
+    fn version_date_url(&self) -> Option<&str> {
+        self.literal.get("version_date_url")
     }
 
-    fn version_date_next_expr(&self) -> Option<&'a str> {
-        self.values.str("version_date_next_expr")
+    fn version_date_next_expr(&self) -> Option<&str> {
+        self.literal.get("version_date_next_expr")
     }
 
     fn url_platforms(&self) -> Vec<String> {
@@ -605,7 +616,7 @@ impl HttpBackend {
         // keeps a readable name when it is path-safe and hashes anything else (the
         // table form, or a scalar with path separators / Windows-invalid characters)
         // so nothing unsafe reaches the cache directory name.
-        if let Some(rename) = lookup_value_with_fallback(opts.raw(), "rename_exe") {
+        if let Some(rename) = opts.rename_exe_value() {
             parts.push(format!("rename_{}", rename_cache_token(rename)));
             // When rename_exe is used, bin_path affects where the rename happens,
             // so different bin_path values result in different cached content.
@@ -954,7 +965,7 @@ impl HttpBackend {
         file::ensure_symlinks_stay_within(dest)?;
 
         // Handle rename_exe option for archives
-        if let Some(rename_value) = lookup_value_with_fallback(opts.raw(), "rename_exe") {
+        if let Some(rename_value) = opts.rename_exe_value() {
             // When bin_path is not explicitly set, auto-detect bin/ subdirectory to match
             // the same logic used by discover_bin_paths() for PATH construction
             let search_dir = if let Some(bin_path_template) = opts.bin_path() {
@@ -985,8 +996,11 @@ impl HttpBackend {
         file_path: &Path,
         opts: &HttpOptions<'_>,
     ) -> Result<()> {
+        // The URL is rendered, so a credential templated in from the
+        // environment is in it by now, and this file is part of the install
+        // tree (and of an image `mise oci build` makes).
         let metadata = CacheMetadata {
-            url: strip_url_credentials_in_value(url).into_owned(),
+            url: strip_credentials_in_value(url).into_owned(),
             checksum: opts.checksum(),
             size: file_path.metadata()?.len(),
             extracted_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -995,6 +1009,37 @@ impl HttpBackend {
 
         let json = serde_json::to_string_pretty(&metadata)?;
         file::write(Self::metadata_path(cache_dir, cache_key), json)?;
+        Ok(())
+    }
+
+    /// [`Self::strip_metadata_credentials`] on an extraction that is about to
+    /// be reused. The reuse goes ahead when the rewrite fails: the metadata
+    /// may not be JSON, or the cache may belong to another user and be
+    /// read-only. The message names no URL, since the URL is what holds the
+    /// credential.
+    fn strip_reused_metadata_credentials(cache_dir: &Path, cache_key: &str) {
+        if let Err(err) = Self::strip_metadata_credentials(cache_dir, cache_key) {
+            debug!("left the metadata of cached extraction {cache_key} as it was: {err}");
+        }
+    }
+
+    /// Rewrite the metadata of a reused extraction whose URL still holds a
+    /// credential, as [`Self::write_metadata`] would have stored it. An
+    /// extraction is reused without its metadata being written again, and
+    /// one made by an earlier mise recorded the URL as it was. Nothing is
+    /// written when the URL holds no credential.
+    fn strip_metadata_credentials(cache_dir: &Path, cache_key: &str) -> Result<()> {
+        let path = Self::metadata_path(cache_dir, cache_key);
+        let mut metadata: serde_json::Value = serde_json::from_str(&file::read_to_string(&path)?)?;
+        let Some(url) = metadata.get("url").and_then(|url| url.as_str()) else {
+            return Ok(());
+        };
+        let stripped = strip_credentials_in_value(url);
+        if stripped == url {
+            return Ok(());
+        }
+        metadata["url"] = stripped.into_owned().into();
+        file::write(&path, serde_json::to_string_pretty(&metadata)?)?;
         Ok(())
     }
 
@@ -1197,6 +1242,21 @@ impl HttpBackend {
     // Version listing
     // -------------------------------------------------------------------------
 
+    /// Refuses, in safe mode, to evaluate the expression option `key` of a tool that
+    /// project config declares. Nothing limits the memory or time an expression takes
+    /// (`0..40000000` alone is an array of that many values), and safe mode loads project
+    /// config nobody reviewed. The registry's own expression for the tool still runs, and
+    /// so does every expression of a tool that only global or system config declares.
+    fn ensure_safe_expr(&self, key: &str, expr: &str) -> Result<()> {
+        if Settings::safe_mode()
+            && crate::config::is_safe_mode_project_tool(&self.ba)
+            && self.ba.registry_opts().get(key) != Some(expr)
+        {
+            Settings::ensure_not_safe(&format!("evaluating {key} of {}", self.ba.short))?;
+        }
+        Ok(())
+    }
+
     /// Fetch versions from version_list_url if configured, with release dates from
     /// `version_date_expr` when it is set.
     async fn fetch_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
@@ -1211,6 +1271,15 @@ impl HttpBackend {
         let regex = opts.version_regex();
         let json_path = opts.version_json_path();
         let version_expr = opts.version_expr();
+        for (key, expr) in [
+            ("version_expr", version_expr),
+            ("version_date_expr", opts.version_date_expr()),
+            ("version_date_next_expr", opts.version_date_next_expr()),
+        ] {
+            if let Some(expr) = expr {
+                self.ensure_safe_expr(key, expr)?;
+            }
+        }
 
         let headers = opts.headers(None)?;
         let (versions, body) =
@@ -1290,7 +1359,10 @@ impl HttpBackend {
         let headers = match opts.headers_for_target(Some(tv.version.as_str()), target) {
             Ok(headers) => headers,
             Err(e) => {
-                debug!("failed to build headers for {checksum_url}: {e}");
+                debug!(
+                    "{}",
+                    checksum_source_failure("build headers for", &checksum_url, &e)
+                );
                 return None;
             }
         };
@@ -1305,7 +1377,10 @@ impl HttpBackend {
             {
                 Ok(body) => body,
                 Err(e) => {
-                    debug!("failed to fetch checksum manifest {checksum_url}: {e}");
+                    debug!(
+                        "{}",
+                        checksum_source_failure("fetch checksum manifest", &checksum_url, &e)
+                    );
                     return None;
                 }
             };
@@ -1537,6 +1612,14 @@ impl Backend for HttpBackend {
             .into());
         };
 
+        // Refused here, since a checksum that cannot be resolved still writes a url-only
+        // entry, but only where `resolve_lock_checksum` would evaluate it: a platform
+        // with a pinned checksum, or with no checksum source, never reads the manifest.
+        if opts.lock_evaluates_checksum_expr(target)
+            && let Some(expr) = opts.checksum_expr()
+        {
+            self.ensure_safe_expr("checksum_expr", expr)?;
+        }
         let mut checksum = self.resolve_lock_checksum(&opts, tv, target, &url).await;
 
         // A checksum source was configured but produced nothing for this target
@@ -1560,14 +1643,18 @@ impl Backend for HttpBackend {
 
         // The lockfile is committed, so it names the artifact without the
         // credentials that fetch it. Installs take the URL from config.
-        let lock_url = strip_url_credentials_in_value(&url).into_owned();
-        if checksum.is_none() && lock_url != url && Settings::get().generate_lockfiles() {
-            // `generate` would otherwise hash what the recorded URL serves,
-            // which without the credentials is an authentication error.
-            crate::lockfile::generate::download_for_verification(&url, &mut checksum).await?;
-        }
+        // `generate` would otherwise hash what the recorded URL serves, which
+        // without the credentials is an authentication error, so a missing or
+        // md5/sha1 checksum is settled here from the URL with its login and
+        // the configured `headers`, which are sent but not recorded either.
+        let headers = opts.headers_for_target(Some(tv.version.as_str()), target)?;
+        let headers =
+            (!headers.is_empty()).then_some(crate::lockfile::DownloadHeaders::Client(headers));
+        let lock_url = resolve_lock_url(&url, headers.as_ref(), &mut checksum).await?;
 
         Ok(PlatformInfo {
+            download_url: crate::lockfile::LoginUrl::of(&url),
+            download_headers: headers,
             url: Some(lock_url),
             checksum,
             ..Default::default()
@@ -1640,6 +1727,9 @@ impl Backend for HttpBackend {
             && opts.checksum_url_for_target(&target).is_some()
         {
             ctx.pr.set_message(format!("resolve checksum {filename}"));
+            if let Some(expr) = opts.checksum_expr() {
+                self.ensure_safe_expr("checksum_expr", expr)?;
+            }
             let published = self
                 .resolve_lock_checksum(&opts, &tv, &target, &url)
                 .await
@@ -1736,6 +1826,7 @@ impl Backend for HttpBackend {
                 ctx.pr.set_message("extracting from cache".into());
                 ctx.pr.set_length(1);
                 ctx.pr.set_position(1);
+                Self::strip_reused_metadata_credentials(&cache_dir, &cache_plan.key);
                 self.extraction_type_from_cache(&file_path, &cache_plan.file_info, &opts)?
             } else {
                 ctx.pr.set_message("extracting to cache".into());
@@ -2033,8 +2124,33 @@ fn rename_cache_token(rename: &toml::Value) -> String {
     hash::hash_blake3_to_str(&rename.to_string())
 }
 
+/// The debug message for a checksum source mise could not read. The URL is
+/// redacted as one value: a template can leave a raw space or quote in its
+/// path, where the logger, which reads URLs in free text, would end it before
+/// a token in the query.
+fn checksum_source_failure(what: &str, url: &str, error: &dyn std::fmt::Display) -> String {
+    let url = mise_util::redactions::redact_url_credentials_in_arg(url);
+    format!("failed to {what} {url}: {error}")
+}
+
 #[cfg(test)]
 mod tests {
+    use super::checksum_source_failure;
+
+    #[test]
+    fn checksum_source_failure_hides_a_token_after_a_raw_space() {
+        for url in [
+            "https://host.example/my sums.txt?token=hunter2",
+            "https://host.example/sums\"x.txt?token=hunter2",
+            "https://host.example/sums.txt?token=hunter2",
+        ] {
+            let message = checksum_source_failure("fetch checksum manifest", url, &"404");
+            let logged = mise_util::redactions::redact_url_credentials(&message);
+            assert!(!logged.contains("hunter2"), "{logged}");
+            assert!(logged.contains("token=[redacted]"), "{logged}");
+        }
+    }
+
     #[test]
     fn verbatim_prefixes_are_removed_for_comparison() {
         use super::without_verbatim_prefix as strip;
@@ -2176,6 +2292,28 @@ mod tests {
             template_string_for_target(template, &tv, &win),
             "sentinel_0.40.0_windows_amd64.zip"
         );
+    }
+
+    #[test]
+    fn lock_evaluates_checksum_expr_only_for_unpinned_platforms() {
+        let raw: ToolVersionOptions = toml::from_str(
+            r#"
+            checksum_url = "https://example.invalid/SHASUMS"
+            checksum_expr = "body"
+
+            [platforms.linux-x64]
+            checksum = "sha256:abc"
+            "#,
+        )
+        .unwrap();
+        let opts = HttpOptions::new(&raw);
+        let target =
+            |key: &str| PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+        // a pinned platform never reads the manifest, so safe mode need not refuse it
+        assert!(!opts.lock_evaluates_checksum_expr(&target("linux-x64")));
+        assert!(opts.lock_evaluates_checksum_expr(&target("macos-arm64")));
+        let no_source: ToolVersionOptions = toml::from_str(r#"checksum_expr = "body""#).unwrap();
+        assert!(!HttpOptions::new(&no_source).lock_evaluates_checksum_expr(&target("linux-x64")));
     }
 
     #[test]
@@ -2368,6 +2506,35 @@ mod tests {
         assert_eq!(
             backend.missing_url_error(&none).to_string(),
             "Http backend requires 'url' option"
+        );
+    }
+
+    #[test]
+    fn options_used_as_written_read_the_substituted_text() {
+        // config load stored `tool{` and `a{{b`, which templates substituted, escaped
+        let escaped = |text: &str| crate::tera::escape_template_syntax(text);
+        let raw: ToolVersionOptions = toml::from_str(&format!(
+            "url = 'https://example.com/{dir}/tool'\nrename_exe = '{name}'\nbin = '{name}'\n\
+             version_list_url = 'https://example.com/{dir}/versions'",
+            dir = escaped("a{{b"),
+            name = escaped("tool{"),
+        ))
+        .unwrap();
+        let opts = HttpOptions::new(&raw);
+        assert_eq!(opts.rename_exe().as_deref(), Some("tool{"));
+        assert_eq!(
+            opts.rename_exe_value(),
+            Some(&toml::Value::String("tool{".to_string()))
+        );
+        assert_eq!(opts.bin().as_deref(), Some("tool{"));
+        assert_eq!(
+            opts.version_list_url(),
+            Some("https://example.com/a{{b/versions")
+        );
+        // the URL is rendered for each version, so it keeps the escaped text
+        assert_eq!(
+            opts.url().as_deref(),
+            Some(r#"https://example.com/a{{ "{{" }}b/tool"#)
         );
     }
 
@@ -2596,6 +2763,88 @@ mod tests {
             assert!(name.len() + 2 < 255, "{name} is {} bytes", name.len());
             assert!(name.starts_with(prefix));
         }
+    }
+
+    #[test]
+    fn metadata_records_the_url_without_its_credentials() {
+        let backend = HttpBackend {
+            ba: Arc::new(BackendArg::new_raw(
+                "http-mytool".to_string(),
+                Some("http:mytool".to_string()),
+                "mytool".to_string(),
+                None,
+                BackendResolution::new(true),
+            )),
+        };
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cache_dir.path().join("key")).unwrap();
+        let artifact = cache_dir.path().join("tool.tar.gz");
+        std::fs::write(&artifact, b"archive-contents").unwrap();
+        let opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&opts);
+
+        let recorded = |url: &str| {
+            backend
+                .write_metadata(cache_dir.path(), "key", url, &artifact, &opts)
+                .unwrap();
+            let json =
+                file::read_to_string(HttpBackend::metadata_path(cache_dir.path(), "key")).unwrap();
+            serde_json::from_str::<CacheMetadata>(&json).unwrap().url
+        };
+        assert_eq!(
+            recorded("https://ci:s3cret@dl.example.com/tool.tar.gz?token=s3cret"),
+            "https://dl.example.com/tool.tar.gz"
+        );
+        // Only the parameters named like a credential go.
+        assert_eq!(
+            recorded("https://dl.example.com/tool.tar.gz?ref=main&X-Amz-Signature=s3cret"),
+            "https://dl.example.com/tool.tar.gz?ref=main"
+        );
+        assert_eq!(
+            recorded("https://dl.example.com/tool.tar.gz?ref=main"),
+            "https://dl.example.com/tool.tar.gz?ref=main"
+        );
+    }
+
+    #[test]
+    fn reused_metadata_loses_the_credentials_in_its_url() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cache_dir.path().join("key")).unwrap();
+        let path = HttpBackend::metadata_path(cache_dir.path(), "key");
+        let reused = |url: &str| {
+            let json = serde_json::json!({
+                "url": url,
+                "checksum": null,
+                "size": 16,
+                "extracted_at": 1,
+                "platform": "linux-x64",
+            });
+            std::fs::write(&path, json.to_string()).unwrap();
+            HttpBackend::strip_metadata_credentials(cache_dir.path(), "key").unwrap();
+            let metadata: CacheMetadata =
+                serde_json::from_str(&file::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(metadata.size, 16);
+            metadata.url
+        };
+        assert_eq!(
+            reused("https://ci:s3cret@dl.example.com/tool.tar.gz?token=s3cret"),
+            "https://dl.example.com/tool.tar.gz"
+        );
+        assert_eq!(
+            reused("https://dl.example.com/tool.tar.gz?ref=main"),
+            "https://dl.example.com/tool.tar.gz?ref=main"
+        );
+    }
+
+    #[test]
+    fn reuse_goes_ahead_when_metadata_is_not_json() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cache_dir.path().join("key")).unwrap();
+        let path = HttpBackend::metadata_path(cache_dir.path(), "key");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(HttpBackend::strip_metadata_credentials(cache_dir.path(), "key").is_err());
+        HttpBackend::strip_reused_metadata_credentials(cache_dir.path(), "key");
+        assert_eq!(file::read_to_string(&path).unwrap(), "not json");
     }
 
     #[test]

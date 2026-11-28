@@ -1,6 +1,8 @@
 use crate::args::{BackendArg, ToolArg};
 use crate::config::config_file::mise_toml::EnvList;
-use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::env_directive::{
+    EnvDirective, EnvResolveOptions, EnvResults, Rendered, ToolsFilter,
+};
 use crate::config::{self, Config, SettingsExt};
 use crate::path_env::PathEnv;
 use crate::task::task_script_parser::TaskScriptParser;
@@ -144,6 +146,22 @@ pub(crate) trait TaskToolValueExt {
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()>;
 }
 
+/// `future`, a render of a task's templates, in that task's scope: a task only the operator wrote
+/// ([`Task::is_operators`]) keeps `env` and `vars` for its templates in safe mode, in its
+/// metadata, its `run` scripts and its usage spec alike. Any other task's templates lose them,
+/// even when it renders inside the trusted scope of the operator's work, such as one of their
+/// tasks or tools. Boxed: held inline, the scope nests the render's future in that of every
+/// caller, which then takes too deep a layout for the compiler to build.
+fn in_task_template_scope<'a, T: 'a>(
+    operators: bool,
+    future: impl std::future::Future<Output = T> + Send + 'a,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> {
+    Box::pin(crate::tera::with_templates_trusted(
+        operators,
+        Box::pin(future),
+    ))
+}
+
 fn task_tool_value_has_template(value: &toml::Value) -> bool {
     match value {
         toml::Value::String(value) => contains_template_syntax(value),
@@ -196,26 +214,38 @@ impl TaskToolValueExt for TaskToolValue {
     }
 
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()> {
+        use crate::config::config_file::mise_toml::{render_option_for_backend, shield_raw_blocks};
+
+        /// `for_backend`: the option is rendered again by the backend.
         fn render_value(
             value: &mut toml::Value,
             tera: &mut TeraEngine,
             context: &tera::Context,
+            for_backend: bool,
         ) -> Result<()> {
             match value {
+                // Backends render tool options again at install time: a raw block's body is
+                // code for that render, and what this render substituted (an env var, a
+                // command's output) stays data there, as for `[tools]` options.
+                toml::Value::String(value) if contains_template_syntax(value) && for_backend => {
+                    *value = render_option_for_backend(shield_raw_blocks(value), |shielded| {
+                        Ok(render_str(tera, shielded, context)?)
+                    })?;
+                }
                 toml::Value::String(value) if contains_template_syntax(value) => {
                     *value = render_str(tera, value, context)?;
                 }
                 toml::Value::Array(values) => {
                     for value in values {
                         if task_tool_value_has_template(value) {
-                            render_value(value, tera, context)?;
+                            render_value(value, tera, context, for_backend)?;
                         }
                     }
                 }
                 toml::Value::Table(values) => {
                     for (_, value) in values.iter_mut() {
                         if task_tool_value_has_template(value) {
-                            render_value(value, tera, context)?;
+                            render_value(value, tera, context, for_backend)?;
                         }
                     }
                 }
@@ -234,9 +264,14 @@ impl TaskToolValueExt for TaskToolValue {
                 if contains_template_syntax(&map.version) {
                     map.version = render_str(tera, &map.version, context)?;
                 }
-                for value in map.opts.values_mut() {
+                for (key, value) in map.opts.iter_mut() {
                     if task_tool_value_has_template(value) {
-                        render_value(value, tera, context)?;
+                        // A typed core option (`install_env`, `lazy_bins`, ...) is read as this
+                        // render leaves it, as it is for `[tools]`: nothing renders it again to
+                        // undo an escape.
+                        let for_backend = !ToolVersionOptions::is_typed_core_option(key);
+                        render_value(value, tera, context, for_backend)
+                            .wrap_err_with(|| format!("in tool option {key}"))?;
                     }
                 }
             }
@@ -382,6 +417,13 @@ pub struct Task {
     /// Boolean fields explicitly present in a structured TOML task definition.
     pub(crate) toml_bool_presence: TaskTomlBoolPresence,
     pub dir: Option<String>,
+    /// `dir` is the output of a template render, not a template.
+    ///
+    /// `dir` is rendered once, when the task loads. What that pass substitutes (`{{ cwd }}`, an
+    /// env value, `exec()` output) is data: a path that contains `{{ ... }}` is still a path, and
+    /// rendering it again would run an `exec()` that came in as a directory name. Unset while
+    /// `dir` is as written, which includes a template that failed to render.
+    pub(crate) dir_rendered: bool,
     pub hide: bool,
     pub global: bool,
     pub raw: bool,
@@ -733,17 +775,24 @@ const FILE_TASK_BODY_KEYS: &[&str] = &["run", "run_windows", "file", "usage"];
 
 /// Header keys whose value guards how a task runs. A bad one fails the task instead of being
 /// skipped, so a typo cannot drop a confirmation prompt, a sandbox restriction or a lock.
-/// `cache` is one of them because `cache.sandbox` is a sandbox restriction.
+/// `cache` is one of them because `cache.sandbox` is a sandbox restriction, each `allow_*` list
+/// because a non-empty one turns its deny on, and `extends` because the template it names can
+/// carry any of these.
 const FILE_TASK_GUARD_KEYS: &[&str] = &[
     "confirm",
     "lock",
     "cache",
+    "extends",
     "deny_all",
     "deny_read",
     "deny_write",
     "deny_net",
     "deny_env",
     "deny_unix",
+    "allow_read",
+    "allow_write",
+    "allow_net",
+    "allow_env",
     "allow_unix",
 ];
 
@@ -1010,8 +1059,23 @@ fn refuse_usage_file_reads(file: &Path, raw: &str) -> usage::Result<()> {
 /// the message naming it, the offending span and the spec text itself all live in the
 /// diagnostic, which neither eyre nor a derived `Debug` asks for. Going through the reporter
 /// is what turns a spec error back into something that names a line.
-pub(crate) fn render_usage_err(err: usage::error::UsageErr) -> String {
-    format!("{:?}", usage::miette::Error::from(err))
+///
+/// The KDL parser recovers from an error and carries on, so it reports every error it finds,
+/// and each is rendered with the whole line it is on. Specs are parsed from config that is not
+/// trusted yet to list and complete tasks, and one long line of errors would render to the
+/// square of its size, so only the first few errors are rendered and the rest are counted.
+pub(crate) fn render_usage_err(mut err: usage::error::UsageErr) -> String {
+    const SHOWN: usize = 5;
+    let mut more = 0;
+    if let usage::error::UsageErr::KdlError(kdl) = &mut err {
+        more = kdl.diagnostics.len().saturating_sub(SHOWN);
+        kdl.diagnostics.truncate(SHOWN);
+    }
+    let mut rendered = format!("{:?}", usage::miette::Error::from(err));
+    if more > 0 {
+        rendered.push_str(&format!("\n\n  ... and {more} more errors"));
+    }
+    rendered
 }
 
 /// Parse a task's `usage` field, naming the task and what was wrong with its spec.
@@ -1514,6 +1578,19 @@ impl Task {
             && self.resolved_script_is_trusted(&script.path, script.text.as_deref().ok())
     }
 
+    /// Whether only the operator wrote this task: every file it is defined in is global or
+    /// system config or lies under their task include directories, and it extends no template.
+    /// Applying a template records the template's file as a config source, but some tasks are
+    /// built before templates are applied, and a template can come from a project.
+    fn is_operators(&self) -> bool {
+        let global = |path: &Path| {
+            config::is_global_config(path) || config::is_global_task_include_path(path)
+        };
+        self.extends.is_none()
+            && global(&self.config_source)
+            && self.additional_config_sources.iter().all(|p| global(p))
+    }
+
     pub fn tool_args(&self) -> Result<Vec<ToolArg>> {
         let tools = self
             .tools
@@ -1524,12 +1601,15 @@ impl Task {
         // in safe mode they are recorded as that config's `[tools]` are
         // (`ToolRequest::record_safe_mode_credential_hosts`), whichever command resolves them:
         // a project task's tools get neither netrc credentials on the hosts they name nor
-        // `env` in their templates. A task is global only if all of its config is.
+        // `env` in their templates. A task is global only if all of its config is and it
+        // extends no template: a template can come from a project, and some tasks are built
+        // before their templates are applied (see `Self::is_operators`).
         if crate::config::Settings::safe_mode() {
-            let project = !self
-                .config_sources()
-                .into_iter()
-                .all(|path| self.config_source_is_global(path));
+            let project = self.extends.is_some()
+                || !self
+                    .config_sources()
+                    .into_iter()
+                    .all(|path| self.config_source_is_global(path));
             for tool in &tools {
                 crate::config::record_safe_mode_tool(&tool.ba, project);
                 if let Some(request) = &tool.tvr {
@@ -2303,6 +2383,8 @@ impl Task {
             }
         }
     }
+    /// The task's usage spec and its rendered `run` scripts, rendered in the scope of
+    /// [`Self::render`].
     pub(crate) async fn parse_usage_spec_with_vars(
         &self,
         config: &Arc<Config>,
@@ -2318,6 +2400,18 @@ impl Task {
     /// [`Self::parse_usage_spec_with_vars`] with `file`, the script [`Self::file_path`]
     /// resolved and already read, for a caller that checked that text before the parse.
     async fn parse_usage_spec_with_file(
+        &self,
+        config: &Arc<Config>,
+        cwd: Option<PathBuf>,
+        env: &EnvMap,
+        extra_vars: Option<IndexMap<String, String>>,
+        file: Option<TaskScript>,
+    ) -> Result<(usage::Spec, Vec<String>)> {
+        let parse = self.parse_usage_spec_with_file_unscoped(config, cwd, env, extra_vars, file);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_with_file_unscoped(
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
@@ -2468,6 +2562,16 @@ impl Task {
         strict: bool,
         file: Option<TaskScript>,
     ) -> Result<(usage::Spec, Option<bool>)> {
+        let parse = self.parse_usage_spec_for_display_with_file_unscoped(config, strict, file);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_for_display_with_file_unscoped(
+        &self,
+        config: &Arc<Config>,
+        strict: bool,
+        file: Option<TaskScript>,
+    ) -> Result<(usage::Spec, Option<bool>)> {
         // The directory only feeds script parsing here. A broken `dir` template is reported
         // by `mise tasks validate` and when the task runs, so it does not fail the spec.
         let dir = self.dir(config).await.unwrap_or(None);
@@ -2511,6 +2615,14 @@ impl Task {
     /// environment directives. This is used before the scheduler starts, where
     /// source/module hooks must not run ahead of task dependencies.
     pub(crate) async fn parse_usage_spec_for_preflight(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_for_preflight_unscoped(config);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_for_preflight_unscoped(
         &self,
         config: &Arc<Config>,
     ) -> Result<usage::Spec> {
@@ -2560,6 +2672,9 @@ impl Task {
         TaskScriptParser::new(self.config_root.clone()).validate_template_syntax(self, input)
     }
 
+    /// The task's `run` scripts rendered with `args`, in the scope of [`Self::render`].
+    /// `run_shell` is `mise run --shell`, which runs a script with no shebang when the task sets
+    /// no `shell`; the template functions quote their values for the shell that reads the script.
     pub(crate) async fn render_run_scripts_with_args(
         &self,
         config: &Arc<Config>,
@@ -2567,6 +2682,21 @@ impl Task {
         args: &[String],
         env: &EnvMap,
         extra_vars: Option<IndexMap<String, String>>,
+        run_shell: Option<String>,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let render = self
+            .render_run_scripts_with_args_unscoped(config, cwd, args, env, extra_vars, run_shell);
+        in_task_template_scope(self.is_operators(), render).await
+    }
+
+    async fn render_run_scripts_with_args_unscoped(
+        &self,
+        config: &Arc<Config>,
+        cwd: Option<PathBuf>,
+        args: &[String],
+        env: &EnvMap,
+        extra_vars: Option<IndexMap<String, String>>,
+        run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
         let parsed = self
             .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
@@ -2607,6 +2737,7 @@ impl Task {
             let scripts = self
                 .make_script_parser(config, parser_dir, extra_vars)
                 .await
+                .with_run_shell(run_shell)
                 .parse_run_scripts_with_args(config, self, &scripts_only, &env, &args, &spec)
                 .await?;
             Ok(scripts.into_iter().map(|s| (s, vec![])).collect())
@@ -2641,13 +2772,16 @@ impl Task {
     }
 
     pub async fn dir(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+        // A `dir` rendered at load is a path, never template source. A default taken from
+        // `task_config` below has not been rendered yet and is rendered here, once.
+        let rendered = self.dir.is_some() && self.dir_rendered;
         let dir = self.dir.clone().or_else(|| {
             self.cf(config)
                 .as_ref()
                 .and_then(|cf| cf.task_config().dir.clone())
         });
         if let Some(dir) = dir {
-            let dir = if contains_template_syntax(&dir) {
+            let dir = if !rendered && contains_template_syntax(&dir) {
                 let config_root = self.config_root.clone().unwrap_or_default();
                 let mut tera = get_tera(Some(&config_root));
                 let tera_ctx = self.tera_ctx(config).await?;
@@ -2676,7 +2810,14 @@ impl Task {
         }
     }
 
+    /// The script the task's `file` names. Its template is rendered in the task's template scope
+    /// ([`in_task_template_scope`]), so the path a trust check judges, the one the spec is read
+    /// from and the one that runs are the same, whichever command asks.
     pub(crate) async fn file_path(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+        in_task_template_scope(self.is_operators(), self.file_path_unscoped(config)).await
+    }
+
+    async fn file_path_unscoped(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
         if let Some(file) = &self.file {
             let file_str = file.to_string_lossy().to_string();
             let rendered = if !self.file_from_discovery && contains_template_syntax(&file_str) {
@@ -3103,6 +3244,7 @@ impl Task {
         }
         if other.dir.is_some() {
             self.dir = other.dir;
+            self.dir_rendered = other.dir_rendered;
         }
         merge_bool(&mut self.hide, other.hide, other.toml_bool_presence.hide);
         merge_bool(&mut self.raw, other.raw, other.toml_bool_presence.raw);
@@ -3260,6 +3402,11 @@ impl Task {
     }
 
     pub(crate) async fn render(&mut self, config: &Arc<Config>, config_root: &Path) -> Result<()> {
+        let operators = self.is_operators();
+        in_task_template_scope(operators, self.render_fields(config, config_root)).await
+    }
+
+    async fn render_fields(&mut self, config: &Arc<Config>, config_root: &Path) -> Result<()> {
         if !self.has_render_templates() {
             self.store_raw_render_inputs();
             self.parse_plain_depends()?;
@@ -3298,10 +3445,12 @@ impl Task {
         // reported where the task is used (`Task::dir`) or by `mise tasks validate`,
         // instead of failing every task command.
         if let Some(dir) = &mut self.dir
+            && !self.dir_rendered
             && contains_template_syntax(dir)
             && let Ok(rendered) = render_str(&mut tera, dir, &tera_ctx)
         {
             *dir = rendered;
+            self.dir_rendered = true;
         }
         if let Some(shell) = &mut self.shell
             && contains_template_syntax(shell)
@@ -3390,6 +3539,17 @@ impl Task {
     }
 
     pub async fn render_runtime_templates_with_usage(
+        &mut self,
+        config: &Arc<Config>,
+        usage_values: &IndexMap<String, tera::Value>,
+    ) -> Result<()> {
+        // In the same scope as `render`, for the templates deferred until its usage args are
+        // known.
+        let operators = self.is_operators();
+        in_task_template_scope(operators, self.render_usage_fields(config, usage_values)).await
+    }
+
+    async fn render_usage_fields(
         &mut self,
         config: &Arc<Config>,
         usage_values: &IndexMap<String, tera::Value>,
@@ -3924,12 +4084,14 @@ fn match_tasks_with_context(
         .map(|t| {
             let mut t = t.clone();
             t.args = td.args.clone();
-            // Apply env vars from dependency - these affect task identity/deduplication
+            // Apply env vars from dependency - these affect task identity/deduplication.
+            // The declaring task rendered their templates (`TaskDep::render`), so the
+            // dependency does not render the result again.
             if !td.env.is_empty() {
                 let env_directives: Vec<EnvDirective> = td
                     .env
                     .iter()
-                    .map(|(k, v)| EnvDirective::Val(k.clone(), v.clone(), Default::default()))
+                    .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Templates))
                     .collect();
                 t = t.with_dependency_env(&env_directives);
                 if let Some(config_root) = &t.config_root {
@@ -4029,6 +4191,7 @@ impl Task {
             env: decl.env,
             vars: decl.vars,
             dir: decl.dir,
+            dir_rendered: false,
             hide: decl.hide.unwrap_or(false),
             // Where the task was loaded from decides this, never the declaration: a
             // project task that says `global = true` would otherwise pass for a global
@@ -4103,6 +4266,7 @@ impl Default for Task {
             overlay_vars: vec![],
             toml_bool_presence: Default::default(),
             dir: None,
+            dir_rendered: false,
             hide: false,
             global: false,
             raw: false,
@@ -5598,6 +5762,26 @@ exec shapeme "$@"
             .unwrap();
         let err = super::parse_task_script_usage(tmp.path()).unwrap_err();
         assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
+    }
+
+    /// Each error the parser recovers from quotes its whole line, so a spec that is one line
+    /// of errors renders only the first few of them.
+    #[test]
+    fn test_usage_spec_error_renders_only_the_first_few() {
+        let spec = "a=;".repeat(1000);
+        let err = super::parse_task_usage_field("build", &spec, true).unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("invalid usage spec for task 'build'"));
+        assert_eq!(rendered.matches(&spec).count(), 5, "{}", rendered.len());
+        assert!(
+            rendered.contains("and 1995 more errors"),
+            "{}",
+            rendered.len()
+        );
+
+        // A spec with a single error is reported as before.
+        let err = super::parse_task_usage_field("build", "a=", true).unwrap_err();
+        assert!(!err.to_string().contains("more errors"), "{err}");
     }
 
     #[test]
@@ -7645,6 +7829,13 @@ echo "test"
         for (name, header) in [
             ("confirm", "confirm=1"),
             ("deny-net", "deny_net=\"yes\""),
+            // an allow list implies its deny, so skipping one would skip the sandbox
+            ("allow-read", "allow_read=\".\""),
+            ("allow-write", "allow_write=\"./dist\""),
+            ("allow-net", "allow_net=\"example.com\""),
+            ("allow-env", "allow_env=[1]"),
+            // a template can carry a confirmation prompt or a sandbox restriction
+            ("extends", "extends=[\"safe\"]"),
             ("lock", "lock=1"),
             (
                 "cache",
@@ -8368,6 +8559,182 @@ echo "test"
                 toml::Value::String("tool".to_string()),
                 toml::Value::String("static".to_string()),
             ]))
+        );
+    }
+
+    #[test]
+    fn test_task_tool_substituted_value_stays_data_for_the_backend_render() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::{TeraEngine, render_str};
+
+        let branch = "{{ exec(command='touch RAN') }}";
+        let mut opts = IndexMap::new();
+        opts.insert(
+            "url".to_string(),
+            toml::Value::String("https://e/{{ branch }}".to_string()),
+        );
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", branch);
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let TaskToolValue::Map(map) = &tool else {
+            panic!("tool is a map");
+        };
+        let url = map.opts["url"].as_str().unwrap();
+        // the backend's render gives the substituted value back as text
+        assert_eq!(
+            render_str(&mut tera, url, &context).unwrap(),
+            format!("https://e/{branch}")
+        );
+    }
+
+    /// `install_env` reaches the installer as the task render leaves it, so a substituted value
+    /// arrives as it is, not escaped for a backend render that never happens.
+    #[test]
+    fn test_task_tool_install_env_gets_the_substituted_value() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::config::env_directive::EnvValue;
+        use crate::tera::TeraEngine;
+
+        let mut install_env = toml::map::Map::new();
+        install_env.insert(
+            "FOO".to_string(),
+            toml::Value::String("{{ branch }}".to_string()),
+        );
+        let opts = IndexMap::from([
+            ("install_env".to_string(), toml::Value::Table(install_env)),
+            (
+                "install_env.BAR".to_string(),
+                toml::Value::String("{{ branch }}".to_string()),
+            ),
+        ]);
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", "{{ literal }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let arg = tool.to_tool_arg("node").unwrap();
+        let options = arg.tvr.unwrap().options();
+        assert_eq!(
+            options.install_env.get("FOO"),
+            Some(&EnvValue::String("{{ literal }}".to_string()))
+        );
+        assert_eq!(
+            options.install_env.get("BAR"),
+            Some(&EnvValue::String("{{ literal }}".to_string()))
+        );
+    }
+
+    /// A project task's templates render untrusted even inside the trusted scope of the
+    /// operator's work, such as an operator task or tool that renders it, and an operator task's
+    /// keep their trust.
+    #[tokio::test]
+    async fn test_project_task_templates_are_untrusted_inside_trusted_work() {
+        use super::in_task_template_scope;
+        use crate::tera::{in_trusted_templates, with_trusted_templates};
+
+        let (project, operators) = with_trusted_templates(async {
+            (
+                in_task_template_scope(false, async { in_trusted_templates() }).await,
+                in_task_template_scope(true, async { in_trusted_templates() }).await,
+            )
+        })
+        .await;
+        assert!(!project);
+        assert!(operators);
+        assert!(in_task_template_scope(true, async { in_trusted_templates() }).await);
+        assert!(!in_task_template_scope(false, async { in_trusted_templates() }).await);
+    }
+
+    /// Every typed core option is read as the task render leaves it, so a substituted value
+    /// such as a shim name ending in `{` arrives as it is, not escaped for a backend render.
+    #[test]
+    fn test_task_tool_typed_core_options_get_the_substituted_value() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::TeraEngine;
+
+        let opts = IndexMap::from([
+            (
+                "lazy_bins".to_string(),
+                toml::Value::String("{{ name }}".to_string()),
+            ),
+            (
+                "depends".to_string(),
+                toml::Value::Array(vec![toml::Value::String("{{ dep }}".to_string())]),
+            ),
+            (
+                "url".to_string(),
+                toml::Value::String("https://e/{{ name }}".to_string()),
+            ),
+        ]);
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("name", "helper{");
+        context.insert("dep", "x{{ y }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let options = tool.to_tool_arg("node").unwrap().tvr.unwrap().options();
+        assert_eq!(options.lazy_bins, vec!["helper{".to_string()]);
+        assert_eq!(options.depends, Some(vec!["x{{ y }}".to_string()]));
+        // an option a backend renders again keeps the escape that its render undoes
+        assert_eq!(options.get("url"), Some(r#"https://e/helper{{ "{" }}"#));
+    }
+
+    /// A task has no `version` at render time, so a raw block is how an option defers an
+    /// expression on `version` to the backend. Its body stays code for the backend's render,
+    /// next to substituted values that stay data.
+    #[test]
+    fn test_task_tool_raw_block_stays_code_for_the_backend_render() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::{TeraEngine, render_str};
+
+        let mut opts = IndexMap::new();
+        opts.insert(
+            "url".to_string(),
+            toml::Value::String(
+                "https://e/{{ branch }}/t-{% raw %}{{ version | replace(from='.', to='_') }}{% endraw %}.tgz"
+                    .to_string(),
+            ),
+        );
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.2.3".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", "{{ version }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let TaskToolValue::Map(map) = &tool else {
+            panic!("tool is a map");
+        };
+        let mut backend_context = tera::Context::new();
+        backend_context.insert("version", "1.2.3");
+        assert_eq!(
+            render_str(
+                &mut tera,
+                map.opts["url"].as_str().unwrap(),
+                &backend_context
+            )
+            .unwrap(),
+            "https://e/{{ version }}/t-1_2_3.tgz"
         );
     }
 

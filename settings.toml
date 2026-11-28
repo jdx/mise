@@ -1051,7 +1051,10 @@ A small download can be built to unpack to far more data than the disk holds:
 1 GiB of zeroes is under 1 KiB of bzip2. When mise unpacks a tool's archive or
 compressed file, it stops, and the install fails, once the output is larger
 than 256 MiB and more than this many times the size of the download. Tool
-archives rarely unpack to more than 10 times their size.
+archives rarely unpack to more than 10 times their size. A Homebrew bottle's
+files count at their full length, including the holes of a sparse file, and
+each hard link counts as a file of its own, since copying a bottle's config
+files or re-signing its binaries can write each name separately.
 
 Raise it for a tool that legitimately unpacks to more, such as an archive of
 mostly empty disk images. `0` means no limit.
@@ -4884,6 +4887,31 @@ GNOME Terminal and Ptyxis, and not to Alacritty, WezTerm or kitty.
 env = "MISE_TERMINAL_PROGRESS"
 type = "Bool"
 
+[tool_request_limit]
+default = 1000
+description = "How many tool versions a config file, and the config files together, may request."
+docs = """
+mise resolves every tool version the config files request each time it builds
+the toolset, which under `mise activate` is on every prompt. `.tool-versions`,
+idiomatic version files and plain `[tools]` entries load without trust, so a
+checkout could otherwise make each prompt take seconds or gigabytes of memory
+with a file that asks for a huge number of versions.
+
+A config file that requests more than this many tool versions fails to load,
+and `mise use` refuses to save one. When the files together request more, the
+closest files win and mise ignores the tools that would take the count over,
+with a warning. A tool's versions count only in the highest-priority file that
+names it. Real configs request tens of versions.
+
+Raise it if a setup of yours legitimately requests more. `0` means no limit; a
+negative value keeps the default of 1000, with a warning.
+This setting is only read from the environment and the global config, so a
+project's `mise.toml` cannot raise it.
+"""
+env = "MISE_TOOL_REQUEST_LIMIT"
+global_only = true
+type = "Integer"
+
 [tool_update.check_duration]
 default = "24h"
 description = "How often mise checks for a newer version of a global tool that sets `auto_update = true`, or of every global tool with `tool_update.global_auto = true`."
@@ -5270,11 +5298,11 @@ env = "MISE_WINDOWS_SHIM_MODE"
 type = "String"
 
 [write_targets.dotfiles]
-description = "Global config file where `mise dot add` creates new `[dotfiles]` entries."
+description = "Global config file where `mise dot add` and `mise dot track` create new `[dotfiles]` entries."
 docs = """
-`mise dot edit` uses it too when it adds an entry. `mise dot track` does not:
-it writes new track entries to the global `config.toml`, or to
-`conf.d/dotfiles-tracking.toml` when another entry already manages the target.
+`mise dot edit` uses it too when it adds an entry. `mise dot track` writes a
+new track entry for a target that another entry already manages to
+`conf.d/dotfiles-tracking.toml` instead.
 Existing entries stay in the file that declares them. The path may be absolute,
 start with `~/`, or be relative to the `config_root` of the config file that sets it, and may use
 templates such as `{{ config_source | dirname }}`. It must name a file that mise loads from the global config

@@ -163,8 +163,11 @@ When a command needs a config that is not trusted:
 - Without a terminal, such as in a script or an editor extension, mise cannot
   ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
-- Shell completion never asks. It fails as a command without a terminal does,
-  so it completes no task names until you trust the config.
+- Shell completion never asks. When a config it reads needs trust, completion
+  fails as a command without a terminal does, so it completes no task names
+  until you trust the config. A config that loads without trust, such as one
+  that holds only `[tasks]`, still has its task names completed, but the
+  commands in those tasks' usage specs do not run.
 - The shell's command-not-found handler never asks and says nothing about it.
   It leaves the untrusted config out, so only trusted config, such as global
   config, decides what it
@@ -381,6 +384,24 @@ worktree by hand, run `git worktree repair`. A path in the main checkout that is
 a symlink, or sits below one, shares nothing either; trust the worktree's config
 directly instead.
 
+To trust a config in every checkout of a repository, run `mise trust --worktrees`
+in any of them. This is how worktrees of a bare repository, which have no main
+checkout, share trust. It covers the same path in the main checkout and in every
+linked worktree, including worktrees created later, and nothing else: a config at
+another path in a worktree still needs its own trust.
+
+```sh
+git -C ~/src/app.git worktree add ~/work/feature-x
+cd ~/work/feature-x
+mise trust --worktrees
+```
+
+The grant is kept in mise's trust store, keyed by the repository's git directory,
+not in the repository, so a copy of the repository does not carry it.
+`mise trust --untrust --worktrees` removes it, and `mise trust --ignore` in one
+worktree still stops the config loading there. Paranoid mode refuses
+`--worktrees`.
+
 ## Safe mode
 
 Set `MISE_SAFE=1` when automation has to read config it does not control, such
@@ -418,6 +439,11 @@ These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
   `install_command`. `mise lock` does not run uv for a `pypi:` tool that sets
   `install_env`, so it warns and locks that tool's version without a
   [dependency graph](/dev-tools/mise-lock.html#dependency-graphs).
+- The `http:` backend's `version_expr`, `version_date_expr`,
+  `version_date_next_expr` and `checksum_expr`, for a tool that project config
+  or a project task declares, since nothing limits the memory or time an expression takes. The
+  expressions the registry sets for a tool still run, and so do those of a tool
+  that only global or system config declares.
 - asdf plugin scripts, so tools from the `asdf:` backend cannot list or install
   versions.
 - Requests to S3, which are signed with your AWS credentials, so tools from the
@@ -442,10 +468,14 @@ These are skipped without an error, so resolution commands keep working:
 - The environment of the process that runs mise, in templates: `env` is empty
   in templates outside global and system config files, so a repository cannot
   put your credentials into a URL mise requests, into `mise.lock` or into
-  command output. A template that reads a variable without a `default` fails, as
-  it does when the variable is unset. This covers a project's `.miserc.toml`
-  too. The options of a tool from global or system config, including a global
-  `[tool_alias]`, keep `env` when a backend renders them later.
+  command output. `vars` is empty there too, since what is left of it in safe
+  mode is yours: global and system `[vars]` and answers saved with `mise vars`.
+  A template that reads a variable without a `default` fails, as it does when
+  the variable is unset. This covers a project's `.miserc.toml` too. The
+  options of a tool from global or system config, including a global
+  `[tool_alias]`, the tasks and dotfiles global or system config declares, and
+  the file tasks in the global or system `tasks` directory keep `env` and
+  `vars`. A task that `extends` a template does not.
 - `_.source` in every config, including global config.
 - Env files that mise finds by searching: the files a relative
   [`env_file`](/configuration/settings.html#env_file) name matches in the
@@ -458,17 +488,36 @@ These are skipped without an error, so resolution commands keep working:
 - The commands in a project task's usage spec that shell completion would run,
   and its `choices env=`, which completion would read from your environment.
 - Project `[wrappers]` and the `rust` tool's `mr_boxington` option.
+- The options of a vfox tool that project config declares, in the plugin's
+  environment hooks, and the current directory: those hooks run their commands
+  in your home directory, so the `pipenv` and `poetry` plugins activate no
+  virtualenv. Outside safe mode the same holds in a directory you have not
+  trusted. See [the hook environment](/plugin-lua-modules.html#hook-environment).
 - Your credentials, for hosts project config chooses: a project `api_url` gets
-  no GitHub, GitLab or Forgejo token (unless global config names the same host),
-  and a tool that project config declares gets no `~/.netrc` credentials for
-  the hosts its `url`, `checksum_url`, `version_list_url`, `version_date_url`
-  or `api_url` names. That includes a monorepo subproject's tools and a task's
-  `tools`. Only tools that global or system config declares or aliases, and no
-  project requests, keep theirs and keep `env` in their templates, as do the
-  `tools` of a global task, including one from a task file that global config
-  includes from anywhere; a tool named only on the command line, in a tool stub
-  or by `MISE_<TOOL>_VERSION` does not. A project that points at a private forge or file server therefore cannot list
-  or download versions there.
+  no GitHub, GitLab or Forgejo token, unless global config names the same
+  scheme, host and port, or it is that forge's own public API over https
+  (`github.com` and `api.github.com` for GitHub, `gitlab.com` for GitLab, `codeberg.org` for
+  Forgejo). A tool that project config declares gets no `~/.netrc` credentials:
+  not for the hosts its `url`, `checksum_url`, `version_list_url`,
+  `version_date_url` or `api_url` names, and not for the hosts their answers
+  send it on to, such as the asset link of a release. That includes a monorepo
+  subproject's tools and a task's `tools`. Only tools that global or system
+  config declares or aliases, and no project requests, keep theirs and keep
+  `env` in their templates, as do the `tools` of a global task, including one
+  from a task file that global config includes from anywhere; a tool named only
+  on the command line, in a tool stub or by `MISE_<TOOL>_VERSION` does not. A
+  project that points at a private forge or file server therefore cannot list
+  or download versions there. A request that one
+  of your [URL replacements](/url-replacements.html) sends to another host is
+  the exception: you chose that host, so a project tool keeps the `~/.netrc`
+  login for your mirror, unless the project names the mirror's host itself.
+  The GitHub token that mise otherwise adds to any request for a GitHub API or
+  `raw.githubusercontent.com` URL is withheld from the hosts a project tool's
+  URL options name too, so a project URL cannot read a private repository's
+  files with it.
+  The `headers` of an `http:` tool in a global `[tool_alias]` go with the
+  options written beside them: a project entry for that tool which sets an
+  option of its own, such as `version_list_url`, gets none of them.
 - A project `[tool_alias]` for a tool that global config declares, so a
   repository cannot point your tool at another backend, options or versions.
 - Project [lazy tools](/dev-tools/shims.html#lazy-tools): mise writes no shims
@@ -493,6 +542,11 @@ These are skipped without an error, so resolution commands keep working:
   version from `mise.lock`, since it cannot tell which ones those tasks use.
 - Project `[deps]`, so `mise deps` and `mise exec` do not run a repository's
   dependency providers. Providers in global and system config still run.
+- Project `[oci]`, so a repository cannot have
+  [`mise oci`](/dev-tools/mise-oci.html) copy files from the build host into
+  the image with `[[oci.copy]]`, or pull a base image with your registry
+  credentials. `mise oci` names the skipped files. `--from`, `--copy` and,
+  with `--include-global`, the `[oci]` in global config still apply.
 - Project daemon declarations. Daemons also do not start or stop when you change
   directories.
 - Project `[bootstrap]`, `[dotfiles]` and `[dotfile_groups]`, and the
@@ -618,6 +672,13 @@ Versions without a release date are not filtered. When mise installs one it
 warns that the cutoff could not be checked, so you know that version was not held
 back. Switch to a backend that reports dates, or exclude the tool to silence the
 warning.
+
+A version that comes from a git tag rather than a release, such as an `aqua:`
+package with the `github_tag` version source, is dated by the committer date of
+the tagged commit. Whoever pushes the tag sets that date, so a new tag on a
+backdated commit passes the cutoff at once. To avoid picking up a new tag
+automatically, review a version first, then pin it exactly or record it in
+[`mise.lock`](/dev-tools/mise-lock.html).
 
 Backends other than `npm:` and `pypi:` can hold back the tool's own version, but
 not the dependencies its installer or compiler fetches. See the

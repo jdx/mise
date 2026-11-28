@@ -896,7 +896,7 @@ fn untrusted_lockfile_may_confirm_a_backend_but_not_choose_one() {
     ));
     assert!(locked_backend_needs_trust(
         "gron",
-        "ubi:http://example.com/gron.tar.gz",
+        "http:http://example.com/gron.tar.gz",
         "0.7.1"
     ));
     assert!(locked_backend_needs_trust(
@@ -1532,55 +1532,72 @@ fn test_locked_backends_are_memoized_per_generation() {
     let finds = AtomicUsize::new(0);
     let find = |backend: &str| {
         finds.fetch_add(1, Ordering::Relaxed);
-        Some(backend.to_string())
+        locked_tool(backend)
     };
-    let key = || ("node".to_string(), Some("22".to_string()));
+    let backend = |tool: Arc<LockedTool>, version| tool.backend(version);
 
     for _ in 0..3 {
-        let found = memoized_locked_backend(&memo, 0, key(), || find("core:node"));
-        assert_eq!(found.as_deref(), Some("core:node"));
+        let found = memoized_locked_tool(&memo, 0, "node", || find("core:node"));
+        assert_eq!(backend(found, Some("22")).as_deref(), Some("core:node"));
     }
     assert_eq!(finds.load(Ordering::Relaxed), 1);
 
-    // Another version is another answer.
-    let other = ("node".to_string(), None);
-    assert_eq!(
-        memoized_locked_backend(&memo, 0, other, || find("aqua:nodejs/node")).as_deref(),
-        Some("aqua:nodejs/node")
-    );
+    // Another version of the tool reuses the same scan of its entries.
+    let found = memoized_locked_tool(&memo, 0, "node", || find("aqua:nodejs/node"));
+    assert_eq!(backend(found, None).as_deref(), Some("core:node"));
+    assert_eq!(finds.load(Ordering::Relaxed), 1);
+
+    // Another tool is another answer.
+    let found = memoized_locked_tool(&memo, 0, "hk", || find("aqua:jdx/hk"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:jdx/hk"));
     assert_eq!(finds.load(Ordering::Relaxed), 2);
 
     // An invalidation drops every answer from before it.
-    let found = memoized_locked_backend(&memo, 1, key(), || find("aqua:nodejs/node"));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let found = memoized_locked_tool(&memo, 1, "node", || find("aqua:nodejs/node"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:nodejs/node"));
     assert_eq!(finds.load(Ordering::Relaxed), 3);
 
     // A caller that started before that invalidation gets its own answer, but
     // does not put it back.
-    let stale = memoized_locked_backend(&memo, 0, key(), || find("core:node"));
-    assert_eq!(stale.as_deref(), Some("core:node"));
-    let found = memoized_locked_backend(&memo, 1, key(), || find("core:node"));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let stale = memoized_locked_tool(&memo, 0, "node", || find("core:node"));
+    assert_eq!(backend(stale, None).as_deref(), Some("core:node"));
+    let found = memoized_locked_tool(&memo, 1, "node", || find("core:node"));
+    assert_eq!(backend(found, None).as_deref(), Some("aqua:nodejs/node"));
     assert_eq!(finds.load(Ordering::Relaxed), 4);
 }
 
 #[test]
 fn test_lookup_during_an_invalidation_is_not_kept() {
     let memo = Mutex::new(LockedBackends::default());
-    let key = || ("node".to_string(), None);
 
     // A lookup that starts while the caches are being cleared reads the
     // generation then and may read a lockfile from before the clear.
     advance_generation_after(|| {
         let during = CACHE_GENERATION.load(Ordering::SeqCst);
-        let stale = memoized_locked_backend(&memo, during, key(), || Some("core:node".into()));
-        assert_eq!(stale.as_deref(), Some("core:node"));
+        let stale = memoized_locked_tool(&memo, during, "node", || locked_tool("core:node"));
+        assert_eq!(stale.backend(None).as_deref(), Some("core:node"));
     });
 
     // Once the invalidation returns, that answer is gone.
     let after = CACHE_GENERATION.load(Ordering::SeqCst);
-    let found = memoized_locked_backend(&memo, after, key(), || Some("aqua:nodejs/node".into()));
-    assert_eq!(found.as_deref(), Some("aqua:nodejs/node"));
+    let found = memoized_locked_tool(&memo, after, "node", || locked_tool("aqua:nodejs/node"));
+    assert_eq!(found.backend(None).as_deref(), Some("aqua:nodejs/node"));
+}
+
+/// A tool locked once, at version 1, under `backend`.
+fn locked_tool(backend: &str) -> LockedTool {
+    let entry = LockfileTool {
+        version: "1".to_string(),
+        backend: Some(backend.to_string()),
+        specifiers: BTreeSet::new(),
+        options: BTreeMap::new(),
+        platforms: BTreeMap::new(),
+        aube: None,
+        uv: None,
+        provenance: None,
+        unsupported_platforms: Default::default(),
+    };
+    LockedTool::new(&[&entry])
 }
 
 #[test]
@@ -1795,6 +1812,40 @@ fn empty_resolution_preserves_existing_conda_dependencies() {
         lockfile
             .get_conda_package(platform_key, dependency)
             .is_some()
+    );
+}
+
+#[test]
+fn conda_package_urls_are_written_without_a_login() {
+    let platform_key = "linux-x64";
+    let dependency = "libfoo-1.0-h123_0";
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "ffmpeg".to_string(),
+        vec![tool_with_conda_dep(
+            "7.1.1",
+            "conda:ffmpeg",
+            platform_key,
+            dependency,
+        )],
+    );
+    // As an earlier lockfile could hold it.
+    lockfile.set_conda_package(
+        platform_key,
+        dependency,
+        CondaPackageInfo {
+            url: format!("https://ci:token@conda.example/channel/{dependency}.conda"),
+            checksum: Some(format!("sha256:{dependency}")),
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mise.lock");
+    lockfile.write(&path).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("ci:token"), "{written}");
+    assert!(
+        written.contains(&format!("https://conda.example/channel/{dependency}.conda")),
+        "{written}"
     );
 }
 
@@ -2177,7 +2228,7 @@ fn test_options_field_parsing_and_serialization() {
     let toml_with_options = r#"
 [[tools.ripgrep]]
 version = "14.0.0"
-backend = "ubi:BurntSushi/ripgrep"
+backend = "github:BurntSushi/ripgrep"
 options = { exe = "rg", matching = "musl" }
 
 [tools.ripgrep.platforms.linux-x64]
@@ -2211,7 +2262,7 @@ fn test_options_field_not_serialized_when_empty() {
     let mut lockfile = Lockfile::default();
     let tool = LockfileTool {
         version: "14.0.0".to_string(),
-        backend: Some("ubi:BurntSushi/ripgrep".to_string()),
+        backend: Some("github:BurntSushi/ripgrep".to_string()),
         specifiers: BTreeSet::new(),
         options: BTreeMap::new(), // Empty options
         platforms: BTreeMap::new(),
@@ -2243,7 +2294,7 @@ fn test_options_field_serialized_when_present() {
 
     let tool = LockfileTool {
         version: "14.0.0".to_string(),
-        backend: Some("ubi:BurntSushi/ripgrep".to_string()),
+        backend: Some("github:BurntSushi/ripgrep".to_string()),
         specifiers: BTreeSet::new(),
         options,
         platforms: BTreeMap::new(),
@@ -2274,12 +2325,12 @@ fn test_options_matching_in_get_locked_version() {
     let toml_with_options = r#"
 [[tools.ripgrep]]
 version = "14.0.0"
-backend = "ubi:BurntSushi/ripgrep"
+backend = "github:BurntSushi/ripgrep"
 options = { exe = "rg", matching = "musl" }
 
 [[tools.ripgrep]]
 version = "14.0.0"
-backend = "ubi:BurntSushi/ripgrep"
+backend = "github:BurntSushi/ripgrep"
 options = { exe = "rg" }
 "#;
 
@@ -3104,6 +3155,15 @@ fn locked_backend_inherits_only_an_unambiguous_backend() {
     );
     assert_eq!(locked_backend(&split, Some("2.0.0")), None);
     assert_eq!(locked_backend(&split, None).as_deref(), Some("aqua:jdx/hk"));
+
+    // The memoized form answers every question the same way.
+    let none: [&LockfileTool; 0] = [];
+    for entries in [&one_backend[..], &split[..], &none[..]] {
+        let tool = LockedTool::new(entries);
+        for version in [None, Some("1.57.0"), Some("1.58.1"), Some("2.0.0")] {
+            assert_eq!(tool.backend(version), locked_backend(entries, version));
+        }
+    }
 }
 
 #[test]
@@ -4033,6 +4093,53 @@ backend = "conda:jq"
     );
 
     let _ = std::fs::remove_file(&test_lockfile);
+}
+
+/// Inline `"platforms.<name>"` keys are split off a tool entry wherever they
+/// sit in it: the keys around them are still read, and an inline key wins over
+/// the same platform in a nested `platforms` table.
+#[test]
+fn test_inline_platform_keys_parsing() {
+    let value: toml::Value = toml::from_str(
+        r#"
+"platforms.linux-x64" = { checksum = "sha256:inline" }
+version = "1.0.0"
+"platforms.macos-arm64" = "sha256:string"
+backend = "aqua:example/tool"
+"platforms.windows-x64" = { url = "https://example.com/tool.zip" }
+options = { exe = "tool" }
+
+[platforms.linux-x64]
+checksum = "sha256:nested"
+
+[platforms.linux-arm64]
+checksum = "sha256:nested-only"
+"#,
+    )
+    .unwrap();
+
+    let tool = LockfileTool::try_from(value).unwrap();
+
+    assert_eq!(tool.version, "1.0.0");
+    assert_eq!(tool.backend.as_deref(), Some("aqua:example/tool"));
+    assert_eq!(tool.options.get("exe").map(String::as_str), Some("tool"));
+    assert_eq!(
+        tool.platforms.keys().collect::<Vec<_>>(),
+        ["linux-arm64", "linux-x64", "macos-arm64", "windows-x64"]
+    );
+    let checksum = |platform: &str| tool.platforms[platform].checksum.as_deref();
+    assert_eq!(checksum("linux-x64"), Some("sha256:inline"));
+    assert_eq!(checksum("linux-arm64"), Some("sha256:nested-only"));
+    assert_eq!(checksum("macos-arm64"), Some("sha256:string"));
+    assert_eq!(
+        tool.platforms["windows-x64"].url.as_deref(),
+        Some("https://example.com/tool.zip")
+    );
+
+    // A malformed inline platform is still an error, not a skipped key.
+    let value: toml::Value =
+        toml::from_str("version = \"1.0.0\"\n\"platforms.linux-x64\" = 1\n").unwrap();
+    assert!(LockfileTool::try_from(value).is_err());
 }
 
 /// Lockfiles written while the pkgx backend existed must still load, and
@@ -5871,6 +5978,15 @@ fn test_credential_query_params_are_found_by_name() {
         ),
         ("https://h.example/t?password", "password"),
         ("https://h.example/t?api%5Fkey=x", "api_key"),
+        ("https://h.example/t?accessToken=x", "accessToken"),
+        ("https://h.example/t?X-API-KEY=x", "X-API-KEY"),
+        // a raw space or quote is part of a value that is one URL
+        (
+            "https://dl.example.com/my tool.tgz?access_token=x",
+            "access_token",
+        ),
+        ("https://dl.example.com/bob's.tgz?v=1&sig=x", "sig"),
+        ("https://dl.example.com/get?file=my tool&token=x", "token"),
     ] {
         assert_eq!(
             credential_query_param(text).as_deref(),
@@ -6030,6 +6146,10 @@ fn test_lockfile_write_refuses_credential_queries() {
         size: None,
         url: "https://dl.example.com/sig.tgz?sig=s3cret".to_string(),
         url_api: None,
+        download_headers: None,
+        download_url: None,
+        download_url_api: None,
+        locked_download: None,
         provenance: None,
         provenance_verified: None,
         checksum_source: None,
@@ -6198,7 +6318,7 @@ fn same_persisted_data_ignores_download_headers() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("authorization", "Bearer secret".parse().unwrap());
     let resolved = PlatformInfo {
-        download_headers: Some(headers),
+        download_headers: Some(crate::lockfile::DownloadHeaders::Client(headers)),
         ..stored.clone()
     };
     assert!(stored.same_persisted_data(&resolved));
@@ -6688,6 +6808,7 @@ fn restoring_matches_an_os_exclusion_only_to_an_entry_it_names_without_doubt() {
                 backend: backend.to_string(),
                 options: options.clone(),
                 platform: "macos-arm64".to_string(),
+                specifier: "1.0.0".to_string(),
             });
         }
         let mut current = Lockfile::default();
@@ -6708,4 +6829,309 @@ fn restoring_matches_an_os_exclusion_only_to_an_entry_it_names_without_doubt() {
             case.name
         );
     }
+}
+
+/// An `os` exclusion is the excluding request's. When a request the run did not see, such as a
+/// skipped task's, shares the entry with it, the entry keeps the excluded platform's download,
+/// which a locked install of that request may need (4728250069).
+#[test]
+fn restoring_keeps_an_excluded_platform_for_a_request_the_run_did_not_bind() {
+    let entry = |specifiers: &[&str], platforms: &[&str]| {
+        let mut entry = basic_tool("1.0.0", "http:widget");
+        entry.specifiers = specifiers.iter().map(|s| s.to_string()).collect();
+        for platform in platforms {
+            entry
+                .platforms
+                .insert(platform.to_string(), PlatformInfo::default());
+        }
+        entry
+    };
+    let mut excluded = ExcludedPlatforms::new();
+    excluded.set_task_file_skipped(true);
+    excluded.insert(ExcludedPlatform {
+        tool: "widget".to_string(),
+        version: "1.0.0".to_string(),
+        backend: "http:widget".to_string(),
+        options: BTreeMap::new(),
+        platform: "macos-arm64".to_string(),
+        specifier: "latest".to_string(),
+    });
+    // (the previous entry's requests, whether macos-arm64 comes back)
+    for (specifiers, restored) in [(&["1", "latest"][..], true), (&["latest"][..], false)] {
+        let mut previous = Lockfile::default();
+        previous.tools.insert(
+            "widget".to_string(),
+            vec![entry(specifiers, &["linux-x64", "macos-arm64"])],
+        );
+        // The run saw only `latest`, whose `os` option excludes macos-arm64, and locked it again.
+        let mut current = Lockfile::default();
+        current.tools.insert(
+            "widget".to_string(),
+            vec![entry(&["latest"], &["linux-x64"])],
+        );
+        current.restore_missing_versions(&previous, "widget", &excluded);
+        let kept = &current.tools["widget"];
+        assert_eq!(kept.len(), 1, "{specifiers:?}");
+        let expected: BTreeSet<String> = specifiers.iter().map(|s| s.to_string()).collect();
+        assert_eq!(kept[0].specifiers, expected, "{specifiers:?}");
+        assert!(
+            kept[0].platforms.contains_key("linux-x64"),
+            "{specifiers:?}"
+        );
+        assert_eq!(
+            kept[0].platforms.contains_key("macos-arm64"),
+            restored,
+            "{specifiers:?}"
+        );
+    }
+}
+
+/// Telling whether a lock entry's backend is usable constructs that backend,
+/// and a tool can have an entry for every version it locks.
+#[test]
+fn usable_lock_entries_asks_once_per_distinct_backend() {
+    let mut project = Lockfile::default();
+    let entries = (0..300)
+        .map(|i| {
+            let backend = if i % 2 == 0 { "aqua:a/b" } else { "core:gone" };
+            basic_tool(&format!("1.0.{i}"), backend)
+        })
+        .collect();
+    project.tools.insert("tool".to_string(), entries);
+    let lockfiles = [Arc::new(Lockfile::default()), Arc::new(project)];
+
+    let mut asked = vec![];
+    let found = usable_lock_entries(&lockfiles, "tool", |full| {
+        asked.push(full.to_string());
+        full == "aqua:a/b"
+    })
+    .unwrap();
+    assert_eq!(asked, ["aqua:a/b", "core:gone"]);
+    assert_eq!(found.len(), 150);
+    assert!(
+        found
+            .iter()
+            .all(|t| t.backend.as_deref() == Some("aqua:a/b"))
+    );
+    assert_eq!(found[0].version, "1.0.0");
+
+    assert!(usable_lock_entries(&lockfiles, "tool", |_| false).is_none());
+}
+
+/// A tool version marked by an install that downloaded its artifact from
+/// `url` through a login the release gave.
+fn tv_with_locked_download(backend: &str, version: &str, url: &str) -> ToolVersion {
+    let mut tv = basic_tv(backend, version);
+    tv.lock_platforms.insert(
+        Platform::current().to_key(),
+        PlatformInfo {
+            url: Some(url.to_string()),
+            locked_download: Some(LockedDownload {
+                name: "t.tar.gz".to_string(),
+                url: LoginUrl::new(url),
+                url_api: LoginUrl::new(""),
+                api_url: LoginUrl::new("https://api.github.com"),
+                forge: crate::backend::backend_type::BackendType::Github,
+            }),
+            ..Default::default()
+        },
+    );
+    tv
+}
+
+/// After an install in merge mode, a version a locked install could not
+/// fetch is not recorded and its error is kept, while a sibling version of
+/// the same tool that passed is recorded. A tool with no version left keeps
+/// its entries as they were.
+#[tokio::test]
+async fn failed_locked_download_skips_only_that_version() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let prefix = format!(
+        "/locked-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut server = mockito::Server::new_async().await;
+    let served = server
+        .mock("GET", format!("{prefix}/served.tar.gz").as_str())
+        .with_body("artifact")
+        .expect(1)
+        .create_async()
+        .await;
+    let refused = server
+        .mock("GET", mockito::Matcher::Regex(format!("^{prefix}/refused")))
+        .with_status(401)
+        .expect(2)
+        .create_async()
+        .await;
+    let url = |file: &str| format!("{}{prefix}/{file}", server.url());
+    let mut tools = HashMap::from([
+        (
+            "repo".to_string(),
+            vec![
+                tv_with_locked_download("github:owner/repo", "1.0.0", &url("served.tar.gz")),
+                tv_with_locked_download("github:owner/repo", "2.0.0", &url("refused.tar.gz")),
+            ],
+        ),
+        (
+            "other".to_string(),
+            vec![tv_with_locked_download(
+                "github:owner/other",
+                "3.0.0",
+                &url("refused-other.tar.gz"),
+            )],
+        ),
+    ]);
+    let mut errors = Vec::new();
+    let config = Config::get().await.unwrap();
+
+    let unrecorded = check_installed_locked_downloads(&config, &mut tools, &mut errors).await;
+
+    served.assert_async().await;
+    refused.assert_async().await;
+    assert_eq!(
+        tools["repo"]
+            .iter()
+            .map(|tv| tv.version.as_str())
+            .collect_vec(),
+        vec!["1.0.0"]
+    );
+    assert!(
+        tools["repo"][0].lock_platforms[&Platform::current().to_key()]
+            .checksum
+            .is_some()
+    );
+    assert!(!tools.contains_key("other"));
+    let specifiers = |short: &str| {
+        unrecorded[short]
+            .iter()
+            .map(|request| request.specifier.as_str())
+            .collect_vec()
+    };
+    assert_eq!(unrecorded.len(), 2);
+    assert_eq!(specifiers("repo"), vec!["2.0.0"]);
+    assert_eq!(specifiers("other"), vec!["3.0.0"]);
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error
+                .contains("repo@2.0.0 is installed, but mise.lock was not updated for it")),
+        "{errors:?}"
+    );
+}
+
+/// The entry a request had before its new version was left unrecorded stays
+/// in the lockfile, bound to that request only; entries of the requests
+/// recorded now are replaced as usual.
+#[test]
+fn unrecorded_request_keeps_its_previous_entry() {
+    let tool = |version: &str, specifiers: &[&str]| {
+        let mut tool = basic_tool(version, "github:owner/repo");
+        tool.specifiers = specifiers.iter().map(|s| s.to_string()).collect();
+        tool
+    };
+    let existing = vec![tool("0.9.0", &["1"]), tool("1.9.0", &["2", "latest"])];
+    let mut merged = vec![tool("1.0.0", &["1"]), tool("2.1.0", &["latest"])];
+
+    preserve_unrecorded_entries(
+        &mut merged,
+        Some(&existing),
+        &BTreeSet::from([unrecorded_request("2")]),
+    );
+
+    assert_eq!(
+        merged
+            .iter()
+            .map(|tool| tool.version.as_str())
+            .collect_vec(),
+        vec!["1.0.0", "2.1.0", "1.9.0"]
+    );
+    assert_eq!(merged[2].specifiers, BTreeSet::from(["2".to_string()]));
+}
+
+fn unrecorded_request(specifier: &str) -> UnrecordedRequest {
+    UnrecordedRequest {
+        specifier: specifier.to_string(),
+        locked: None,
+    }
+}
+
+/// A request whose new version was not recorded, with the entry the locked
+/// lookup found for it.
+fn unrecorded_request_locked(
+    specifier: &str,
+    version: &str,
+    options: &[(&str, &str)],
+) -> UnrecordedRequest {
+    UnrecordedRequest {
+        specifier: specifier.to_string(),
+        locked: Some(LockedEntry {
+            version: version.to_string(),
+            backend: Some("github:owner/repo".to_string()),
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }),
+    }
+}
+
+/// In a lockfile whose entries have no specifiers (revision 0), the request
+/// whose new version was not recorded keeps the entry a locked install of it
+/// takes, as the locked lookup found it, and no other: `2` keeps `2.0.0` and
+/// not `20.0.0`, an alias keeps the version it means, and a request that
+/// finds no entry keeps none. Entries only other requests find are replaced as
+/// usual.
+#[test]
+fn unrecorded_request_keeps_its_legacy_entry() {
+    let tool = |version: &str, options: &[(&str, &str)]| {
+        let mut tool = basic_tool(version, "github:owner/repo");
+        tool.options = options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        tool
+    };
+    let existing = vec![
+        tool("1.0.0", &[]),
+        tool("2.0.0", &[]),
+        tool("2.0.5", &[("asset", "other")]),
+        tool("20.0.0", &[]),
+    ];
+    let versions =
+        |merged: &[LockfileTool]| merged.iter().map(|tool| tool.version.clone()).collect_vec();
+
+    let preserved = |request: UnrecordedRequest| {
+        let mut merged = vec![tool("1.1.0", &[])];
+        preserve_unrecorded_entries(&mut merged, Some(&existing), &BTreeSet::from([request]));
+        merged
+    };
+
+    let merged = preserved(unrecorded_request_locked("2", "2.0.0", &[]));
+    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.0"]);
+    assert!(merged[1].specifiers.is_empty());
+    // An alias (`lts` for `20` here) keeps the entry it was resolved to.
+    assert_eq!(
+        versions(&preserved(unrecorded_request_locked("lts", "20.0.0", &[]))),
+        vec!["1.1.0", "20.0.0"]
+    );
+    // The entry with the request's options, not the one without.
+    let merged = preserved(unrecorded_request_locked(
+        "2",
+        "2.0.5",
+        &[("asset", "other")],
+    ));
+    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.5"]);
+    assert_eq!(merged[1].options, existing[2].options);
+    // The lookup falls back to an entry without options, and hands it back
+    // with the request's.
+    let merged = preserved(unrecorded_request_locked("2", "2.0.0", &[("asset", "x")]));
+    assert_eq!(versions(&merged), vec!["1.1.0", "2.0.0"]);
+    assert!(merged[1].options.is_empty());
+    // An entry of another backend at that version is not the one found.
+    let mut request = unrecorded_request_locked("2", "2.0.0", &[]);
+    request.locked.as_mut().unwrap().backend = Some("aqua:owner/repo".to_string());
+    assert_eq!(versions(&preserved(request)), vec!["1.1.0"]);
+    assert_eq!(versions(&preserved(unrecorded_request("2"))), vec!["1.1.0"]);
 }

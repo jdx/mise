@@ -136,6 +136,15 @@ include = [
 ]
 ```
 
+The same rule covers the remote task sources of project config: a task `file`
+that is a URL and a remote entry of
+[`task_config.includes`](/tasks/task-configuration.html#task_config.includes).
+A task `file` can only be pinned as a `git::` URL with a commit sha, so an
+`https://` file fails to load. A remote include can be a `git::` URL with a
+commit sha or an `oci::` reference with a digest; a `zip::` include names no
+fixed content and fails to load. Global and system config are trusted by their
+path, so their remote task sources need no pin.
+
 ## Environment files {#environment-files}
 
 With the `env_files` category on, a file that
@@ -161,9 +170,11 @@ count, because a project's `.miserc.toml` loads before anything is trusted.
 
 This applies to every `_.file` format, to `_.source` scripts, and to the files the
 [`env_file`](/configuration/settings.html#env_file) setting finds. It includes a
-file that a global `find_up = true` entry or a glob finds in a repository. It
-does not apply to a global `_.file` or `_.source` entry that names one file
-without a glob, which you chose.
+file that a global `find_up = true` entry or a glob finds in a repository, and
+one that a global entry reaches through a template or `$VAR`, such as
+<span v-pre>`{{cwd}}/.env`</span>. It does not apply to a global `_.file` or
+`_.source` entry that names one file without a glob, a template or a `$VAR`,
+which you chose.
 
 Approval is bound to the file's content whether or not `config` is on. It
 approves the file as an env file only: if the same path is later loaded as a

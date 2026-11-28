@@ -546,7 +546,7 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[])
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
@@ -555,6 +555,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -577,6 +578,15 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let dest = to.join(relative);
         if entry.file_type().is_dir() {
             create_dir_all(&dest)?;
+            #[cfg(target_os = "macos")]
+            if preserve_directory_xattrs {
+                copy_directory_xattrs(entry.path(), &dest).wrap_err_with(|| {
+                    format!(
+                        "failed to copy extended attributes for {}",
+                        display_path(entry.path())
+                    )
+                })?;
+            }
             directory_permissions.push((dest, entry.metadata()?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
@@ -865,14 +875,30 @@ fn read_failed(path: &Path) -> String {
 }
 
 fn read_config_body(path: &Path, file: File) -> Result<String> {
-    let mut body = String::new();
-    file.take(CONFIG_FILE_LIMIT + 1)
-        .read_to_string(&mut body)
+    read_config_from(path, file)
+}
+
+/// The text of the config file at `path` that `reader` yields, refused when it is
+/// longer than [`CONFIG_FILE_LIMIT`]. The limit is judged on the bytes before they
+/// are decoded, so a cutoff that splits a character reports the size, not invalid
+/// UTF-8.
+pub fn read_config_from<R: Read>(path: &Path, reader: R) -> Result<String> {
+    let mut body = Vec::new();
+    reader
+        .take(CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut body)
         .wrap_err_with(|| read_failed(path))?;
     if body.len() as u64 > CONFIG_FILE_LIMIT {
         return Err(config_file_too_large(path));
     }
-    Ok(body)
+    String::from_utf8(body)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+        .wrap_err_with(|| read_failed(path))
 }
 
 /// Fails when `path` is a config file larger than [`CONFIG_FILE_LIMIT`], for
@@ -2253,10 +2279,18 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
         return Some(path);
     }
     let canonicalized = path.canonicalize().ok()?;
-    CACHE
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), canonicalized.clone());
+    let mut cache = CACHE.lock().unwrap();
+    // No component of a resolved path is a symlink, so each of its ancestors is
+    // its own canonical form. Remembering them means a walk up from the cwd
+    // (config discovery asks about every ancestor) resolves one path, not one
+    // per level with a link lookup per component.
+    for ancestor in canonicalized.ancestors().skip(1) {
+        if cache.contains_key(ancestor) {
+            break;
+        }
+        cache.insert(ancestor.to_path_buf(), ancestor.to_path_buf());
+    }
+    cache.insert(path.to_path_buf(), canonicalized.clone());
     Some(canonicalized)
 }
 
@@ -2475,10 +2509,10 @@ const EXTRACT_MIN_LIMIT: u64 = if cfg!(test) {
 };
 
 /// The most bytes unpacking `input` may produce: `extract_max_ratio` times its
-/// size, and at least [`EXTRACT_MIN_LIMIT`]. Release archives rarely unpack to
+/// size, and at least `EXTRACT_MIN_LIMIT`. Release archives rarely unpack to
 /// more than 10 times their size, while 1 GiB of zeroes is under 1 KiB of
 /// bzip2, so without a bound a small download could fill the disk.
-fn extract_limit(input: &Path) -> Result<u64> {
+pub fn extract_limit(input: &Path) -> Result<u64> {
     Ok(extract_limit_for_size(input.metadata()?.len()))
 }
 
@@ -2520,7 +2554,7 @@ impl ExtractBudget {
     }
 }
 
-fn extract_limit_error(limit: u64) -> std::io::Error {
+pub fn extract_limit_error(limit: u64) -> std::io::Error {
     std::io::Error::other(format!(
         "unpacked size exceeds {limit} bytes, the limit set by the extract_max_ratio setting"
     ))
@@ -3100,7 +3134,24 @@ const DMG_VOLUME_METADATA: &[&str] = &[
 ];
 
 fn copy_dmg_volume(volume: &Path, dest: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA)
+    // App bundles are directories and cask preflight can rely on their xattrs.
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_directory_xattrs(from: &Path, to: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let flags = nix::libc::COPYFILE_XATTR | nix::libc::COPYFILE_NOFOLLOW;
+    // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+    let result =
+        unsafe { nix::libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// Whole-disk devices that `hdiutil info` reports as still attached from `archive`.
@@ -3879,10 +3930,26 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || desymlink_path(a) == desymlink_path(b)
 }
 
+/// Whether `path`, as written, is `dir` or a path below it. `Path::starts_with`
+/// alone compares components, so it also accepts `dir/../elsewhere`: a `..`
+/// behind the prefix can lead anywhere, and such a path is not within `dir`.
+pub fn path_stays_within(path: &Path, dir: &Path) -> bool {
+    path.strip_prefix(dir).is_ok_and(|rest| {
+        !rest
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    })
+}
+
 /// Returns whether `path` starts with `prefix` either lexically or after
-/// resolving symlinks and the existing path prefix.
+/// resolving symlinks and the existing path prefix. A path with a `..` behind
+/// the prefix is only compared resolved, see [`path_stays_within`]. Resolving
+/// stops at the first component that does not exist and keeps the rest as
+/// written, so a `..` left there is not within `prefix` either: Windows, for
+/// one, resolves `missing\..` without looking for `missing`.
 pub fn path_starts_with_resolved(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix) || desymlink_path(path).starts_with(desymlink_path(prefix))
+    path_stays_within(path, prefix)
+        || path_stays_within(&desymlink_path(path), &desymlink_path(prefix))
 }
 
 fn resolve_path_with_existing_prefix(path: &Path) -> PathBuf {
@@ -4016,6 +4083,25 @@ pub fn clone_dir(from: &PathBuf, to: &PathBuf) -> Result<()> {
 fn skip_curdir_components(path: &Path) -> impl Iterator<Item = std::path::Component<'_>> {
     path.components()
         .skip_while(|c| matches!(c, std::path::Component::CurDir))
+}
+
+/// The top-level directory or file that the first entry of a tar archive unpacks to, skipping
+/// leading `.` components. Reads only as far as that entry, so a large archive is not
+/// decompressed in full. `None` for an archive with no such entry.
+pub fn first_tar_entry_top_level(
+    archive: &Path,
+    format: ExtractionFormat,
+) -> Result<Option<String>> {
+    let tar = open_tar(format, archive)?;
+    let mut archive = Archive::new(tar);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let path = entry.path()?;
+        if let Some(first) = skip_curdir_components(&path).next() {
+            return Ok(Some(first.as_os_str().to_string_lossy().to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Inspects the top-level contents of a tar archive without extracting it.
