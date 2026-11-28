@@ -3151,7 +3151,14 @@ impl Lockfile {
         if let Some(key) = self.tool_key(short).cloned()
             && let Some(tools) = self.tools.get_mut(&key)
         {
-            tools.retain(|t| keep_versions.contains(&t.version));
+            let kept = tools
+                .iter()
+                .filter(|t| keep_versions.contains(&t.version))
+                .cloned()
+                .collect_vec();
+            let pins = last_pin_entries(&kept, tools);
+            *tools = kept;
+            tools.extend(pins);
             if tools.is_empty() {
                 self.tools.remove(&key);
             }
@@ -3167,9 +3174,22 @@ impl Lockfile {
     ) -> Vec<String> {
         self.tools_for(short)
             .map(|tools| {
+                let kept = tools
+                    .iter()
+                    .filter(|t| keep_versions.contains(&t.version))
+                    .cloned()
+                    .collect_vec();
+                let pins = last_pin_entries(&kept, tools);
                 tools
                     .iter()
                     .filter(|t| !keep_versions.contains(&t.version))
+                    .filter(|t| {
+                        !pins.iter().any(|pin| {
+                            pin.version == t.version
+                                && pin.backend == t.backend
+                                && pin.options == t.options
+                        })
+                    })
                     .map(|t| t.version.clone())
                     .collect()
             })
@@ -8139,6 +8159,47 @@ fn new_entry_provenance(
             None
         }
     }
+}
+
+/// The entries of `previous` to keep beside `kept` so a package does not lose
+/// its last pin. A version with an entry keeps its own pin or its lack of one,
+/// so when every kept entry of a package is unpinned (a release from before
+/// the package published provenance), the next version would take no pin.
+/// The package's pinned entries stay, without the requests a kept entry
+/// answers, so an upgrade is still checked against the repository they name.
+pub(crate) fn last_pin_entries(
+    kept: &[LockfileTool],
+    previous: &[LockfileTool],
+) -> Vec<LockfileTool> {
+    let same_entry = |a: &LockfileTool, b: &LockfileTool| {
+        a.version == b.version && a.backend == b.backend && a.options == b.options
+    };
+    previous
+        .iter()
+        .filter(|old| old.provenance.is_some())
+        .filter(|old| !kept.iter().any(|k| same_entry(k, old)))
+        .filter(|old| {
+            !kept
+                .iter()
+                .any(|k| k.backend == old.backend && k.provenance.is_some())
+        })
+        .map(|old| {
+            let specifiers = old
+                .specifiers
+                .iter()
+                .filter(|specifier| {
+                    !kept
+                        .iter()
+                        .any(|k| k.backend == old.backend && k.specifiers.contains(*specifier))
+                })
+                .cloned()
+                .collect();
+            LockfileTool {
+                specifiers,
+                ..old.clone()
+            }
+        })
+        .collect()
 }
 
 /// Whether `entries` pin one backend's package to more than one repository, which

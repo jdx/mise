@@ -1305,6 +1305,17 @@ pub async fn generate(
             }
         }
     }
+    // A package locked again at a release with no pin keeps the entries that
+    // name its repository, so its next upgrade is still checked against it.
+    for (short, entries) in &mut candidate.tools {
+        if unpinnable.contains(short) {
+            continue;
+        }
+        if let Some(previous_entries) = previous.tools_for(short) {
+            let pins = crate::lockfile::last_pin_entries(entries, previous_entries);
+            entries.extend(pins);
+        }
+    }
     for (short, entries) in &mut candidate.tools {
         for entry in entries.iter_mut().filter(|entry| entry.uv.is_none()) {
             entry.uv = previous

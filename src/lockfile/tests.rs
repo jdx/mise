@@ -6942,3 +6942,54 @@ fn unrecorded_request_keeps_its_legacy_entry() {
     assert_eq!(versions(&preserved(request)), vec!["1.1.0"]);
     assert_eq!(versions(&preserved(unrecorded_request("2"))), vec!["1.1.0"]);
 }
+
+#[test]
+fn pruning_back_to_an_unpinned_release_keeps_the_last_pin() {
+    let mut old = basic_tool("1.0.0", "npm:pinned");
+    old.specifiers.insert("1".to_string());
+    let mut pinned = basic_tool("2.0.0", "npm:pinned");
+    pinned.specifiers.insert("1".to_string());
+    pinned.specifiers.insert("latest".to_string());
+    pinned.provenance = Some(PackageProvenance {
+        repository: "github.com/pinned/pkg".to_string(),
+    });
+    let mut lockfile = Lockfile::default();
+    lockfile
+        .tools
+        .insert("npm:pinned".to_string(), vec![old, pinned]);
+    let keep = BTreeSet::from(["1.0.0".to_string()]);
+    // The pinned entry is not reported as pruned, and it stays.
+    assert!(lockfile.stale_tool_versions("npm:pinned", &keep).is_empty());
+    lockfile.retain_tool_versions("npm:pinned", &keep);
+    let entries = lockfile.tools_for("npm:pinned").unwrap();
+    assert_eq!(
+        entries.iter().map(|t| t.version.as_str()).collect_vec(),
+        ["1.0.0", "2.0.0"]
+    );
+    // The old release keeps its lack of a pin, and the kept pin no longer
+    // answers the request the old release does.
+    assert!(entries[0].provenance.is_none());
+    assert_eq!(
+        entries[1].specifiers,
+        BTreeSet::from(["latest".to_string()])
+    );
+    // The next upgrade is still checked against the pinned repository.
+    assert_eq!(
+        pinned_package_provenance(entries, "3.0.0", Some("npm:pinned"))
+            .unwrap()
+            .map(|pin| pin.repository),
+        Some("github.com/pinned/pkg".to_string())
+    );
+
+    // Once a kept entry is pinned, the stale ones are pruned as before.
+    let mut repinned = basic_tool("3.0.0", "npm:pinned");
+    repinned.provenance = entries[1].provenance.clone();
+    lockfile.tools.get_mut("npm:pinned").unwrap().push(repinned);
+    let keep = BTreeSet::from(["3.0.0".to_string()]);
+    assert_eq!(
+        lockfile.stale_tool_versions("npm:pinned", &keep),
+        ["1.0.0", "2.0.0"]
+    );
+    lockfile.retain_tool_versions("npm:pinned", &keep);
+    assert_eq!(lockfile.tools_for("npm:pinned").unwrap().len(), 1);
+}
