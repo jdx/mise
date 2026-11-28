@@ -1346,8 +1346,12 @@ pub async fn generate(
                     let same_package = |previous: &&LockfileTool| {
                         previous.version == entry.version && previous.backend == entry.backend
                     };
-                    match previous_entries
-                        .iter()
+                    // The exact pin is this alias's own: another alias's entry
+                    // for the same version and options must not replace it.
+                    match previous
+                        .tools_for(short)
+                        .into_iter()
+                        .flatten()
                         .filter(same_package)
                         .find(|previous| {
                             previous.options == entry.options && previous.provenance.is_some()

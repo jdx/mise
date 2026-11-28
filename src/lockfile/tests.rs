@@ -7303,6 +7303,15 @@ fn a_new_release_of_an_alias_with_entries_takes_the_pin_of_another_alias() {
 }
 
 #[test]
+fn a_version_two_aliases_pin_to_different_repositories_takes_neither_pin() {
+    let entries = vec![
+        pinned_tool("1.0.0", "npm:split", "github.com/one/pkg"),
+        pinned_tool("1.0.0", "npm:split", "github.com/two/pkg"),
+    ];
+    assert!(pinned_package_provenance(&entries, None, "1.0.0", Some("npm:split")).is_err());
+}
+
+#[test]
 fn dropping_a_superseded_pinned_entry_keeps_its_pin() {
     let unbound = pinned_tool("1.0.0", "npm:superseded", "github.com/superseded/pkg");
     let mut bound = basic_tool("1.0.0", "npm:superseded");

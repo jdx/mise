@@ -97,13 +97,38 @@ pub(crate) fn ensure_safe_mode_tool_url_fetch(
 }
 
 /// Whether global or system config declares `ba` and project config does not.
+/// When `ba` names a URL, global config must name that same URL: the backend
+/// an older install saved for a tool's name can point somewhere global config
+/// no longer asks for.
 fn vouched_for_by_global_config(ba: &BackendArg) -> bool {
-    crate::config::is_safe_mode_global_tool(ba) && !crate::config::is_safe_mode_project_tool(ba)
+    crate::config::is_safe_mode_global_tool(ba)
+        && !crate::config::is_safe_mode_project_tool(ba)
+        && tool_key_login_url(&ba.full_without_opts())
+            .is_none_or(|url| crate::config::is_safe_mode_global_tool_url(&url))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_global_tool_name_vouches_only_for_the_url_global_config_declares() {
+        crate::config::record_safe_mode_global_tools(std::collections::BTreeSet::from([
+            "renamed-url-tool".to_string(),
+        ]));
+        crate::config::record_safe_mode_global_tool_urls(std::collections::BTreeSet::from([
+            "https://pkg.example.test/new.tgz".to_string(),
+        ]));
+        let tool =
+            |url: &str| BackendArg::new("renamed-url-tool".to_string(), Some(format!("npm:{url}")));
+        assert!(vouched_for_by_global_config(&tool(
+            "https://pkg.example.test/new.tgz"
+        )));
+        // The backend an older install saved for the name.
+        assert!(!vouched_for_by_global_config(&tool(
+            "https://pkg.example.test/old.tgz"
+        )));
+    }
 
     #[test]
     fn url_tool_keys_off_public_forges_name_a_login_url() {

@@ -8282,7 +8282,9 @@ pub(crate) fn get_locked_npm_provenance(
 /// built anywhere else is refused and its new entry keeps the pin. When those
 /// entries name more than one repository, the package's repository is not
 /// known, so a version with no entry is an error rather than an unpinned
-/// install: the user has to reconcile the pins first. When no entry is pinned,
+/// install: the user has to reconcile the pins first. The same holds for a
+/// version whose entries, under different aliases or options, pin it to more
+/// than one repository: no one of them is taken. When no entry is pinned,
 /// the version takes `recorded`, the pin the lockfile kept for the package
 /// after pruning removed its pinned entries.
 pub(crate) fn pinned_package_provenance(
@@ -8296,17 +8298,16 @@ pub(crate) fn pinned_package_provenance(
             .iter()
             .filter(move |tool| tool.backend.as_deref() == backend)
     };
-    if package().any(|tool| tool.version == version) {
-        return Ok(package()
-            .filter(|tool| tool.version == version)
-            .find_map(|tool| tool.provenance.clone()));
-    }
+    let has_version = package().any(|tool| tool.version == version);
     let pins = package()
+        .filter(|tool| !has_version || tool.version == version)
         .filter_map(|tool| tool.provenance.as_ref())
         .map(|pin| pin.repository.as_str())
         .unique()
         .collect_vec();
     match pins.as_slice() {
+        // A version locked without a pin, under every alias, stays unpinned.
+        [] if has_version => Ok(None),
         [] => Ok(recorded.cloned()),
         [repository] => Ok(Some(PackageProvenance {
             repository: repository.to_string(),

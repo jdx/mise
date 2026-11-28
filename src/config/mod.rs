@@ -4727,6 +4727,17 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     let mut global_tools = declared_tools(true);
     let mut project_tools = declared_tools(false);
     let mut global_alias_tools = BTreeSet::new();
+    // The URLs those global tool keys and backend aliases fetch: a tool whose
+    // name global config declares is vouched for only at the URL it declares,
+    // not at the one an older install or a project alias saved for the name.
+    let login_url = |tool: &str| {
+        let tool = crate::args::split_bracketed_opts(tool).map_or(tool, |(name, _)| name);
+        crate::backend::url_logins::tool_key_login_url(tool)
+    };
+    let mut global_urls = global_tools
+        .iter()
+        .filter_map(|tool| login_url(tool))
+        .collect::<BTreeSet<_>>();
 
     // Iterate in reverse order (global -> local) so the closest config wins.
     for config_file in config_files.values().rev() {
@@ -4747,6 +4758,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
                 // is fetched from; one that only maps versions vouches for no
                 // remote.
                 global_alias_tools.insert(plugin.clone());
+                global_urls.extend(plugin_aliases.backend.as_deref().and_then(login_url));
             }
             if safe_mode
                 && let Some(backend) = &plugin_aliases.backend
@@ -4777,6 +4789,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     record_safe_mode_project_tools(project_tools);
     global_tools.extend(global_alias_tools);
     record_safe_mode_global_tools(global_tools);
+    record_safe_mode_global_tool_urls(global_urls);
 
     Ok(aliases)
 }
@@ -4790,7 +4803,7 @@ pub(crate) fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
 
 /// Adds to the tools recorded for [`is_safe_mode_global_tool`], as
 /// [`record_safe_mode_project_tools`] does for project tools.
-fn record_safe_mode_global_tools(tools: BTreeSet<String>) {
+pub(crate) fn record_safe_mode_global_tools(tools: BTreeSet<String>) {
     SAFE_MODE_GLOBAL_TOOLS.lock().unwrap().extend(tools);
 }
 
@@ -4864,6 +4877,22 @@ static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
 pub(crate) fn is_safe_mode_global_tool(ba: &BackendArg) -> bool {
     let tools = SAFE_MODE_GLOBAL_TOOLS.lock().unwrap();
     tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
+}
+
+/// The URLs that tool keys and backend aliases of global or system config
+/// fetch, recorded in safe mode by [`load_aliases`].
+static SAFE_MODE_GLOBAL_TOOL_URLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Adds to the URLs recorded for [`is_safe_mode_global_tool_url`].
+pub(crate) fn record_safe_mode_global_tool_urls(urls: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().extend(urls);
+}
+
+/// Whether, in safe mode, a tool key or backend alias of global or system
+/// config fetches `url`.
+pub(crate) fn is_safe_mode_global_tool_url(url: &str) -> bool {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().contains(url)
 }
 
 fn load_shell_aliases(config_files: &ConfigMap) -> Result<EnvWithSources> {
