@@ -6,15 +6,16 @@
 //! options. Each argv element is quoted for the remote POSIX shell, so the
 //! command reaches the host as the same words it was given here.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use eyre::{Result, bail, eyre};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::remote::{RemoteHost, SshSession};
+use crate::remote_fleet::{Stream, copy_prefixed, host_prefix, prefix_width};
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecOptions {
@@ -390,9 +391,9 @@ async fn exec_with(
     options: &ExecOptions,
     input: Input,
 ) -> Vec<HostOutcome> {
-    let width = hosts.iter().map(|host| host.name.len()).max().unwrap_or(0);
+    let width = prefix_width(hosts.iter().map(|host| host.name.as_str()));
     let prefix = |host: &RemoteHost| {
-        (hosts.len() > 1 && !options.tty).then(|| format!("{:width$} | ", host.name))
+        (hosts.len() > 1 && !options.tty).then(|| host_prefix(&host.name, width))
     };
     if options.parallel {
         let runs = hosts
@@ -467,7 +468,10 @@ async fn run_host(
         control_path: None,
         // exec writes its own prefixes, around output it reads itself
         prefix: None,
-        batch_mode: false,
+        // as in `mise bootstrap remote`: hosts running at the same time must
+        // not ask for passphrases or host keys on the one terminal (a prefix
+        // means several hosts)
+        batch_mode: options.parallel && prefix.is_some(),
     };
     let command_line = remote_command_line(&remote_argv(&options.command, options.sudo));
     let args = session.args_for_command(options.tty, command_line);
@@ -524,56 +528,10 @@ async fn run_host(
     })
 }
 
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
-/// Longest piece of output written as one line; a host that never ends a line
-/// is cut into pieces this long instead of being held in memory.
-const MAX_LINE: u64 = 64 * 1024;
-
-async fn copy_prefixed(
-    reader: impl AsyncRead + Unpin,
-    prefix: &str,
-    stream: Stream,
-) -> std::io::Result<()> {
-    let mut reader = tokio::io::BufReader::new(reader);
-    let mut line = vec![];
-    loop {
-        line.clear();
-        if (&mut reader)
-            .take(MAX_LINE)
-            .read_until(b'\n', &mut line)
-            .await?
-            == 0
-        {
-            return Ok(());
-        }
-        let out = prefixed_line(prefix, &line);
-        // one write under the lock, so lines from hosts running in parallel
-        // never interleave
-        match stream {
-            Stream::Stdout => std::io::stdout().lock().write_all(&out)?,
-            Stream::Stderr => std::io::stderr().lock().write_all(&out)?,
-        }
-    }
-}
-
-fn prefixed_line(prefix: &str, line: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(prefix.len() + line.len() + 1);
-    out.extend_from_slice(prefix.as_bytes());
-    out.extend_from_slice(line);
-    if !line.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_fleet::prefixed_line;
 
     /// The NUL-separated words `line` prints when a POSIX shell runs it.
     #[cfg(unix)]
@@ -650,6 +608,7 @@ mod tests {
     fn lines_get_the_prefix_and_end_with_a_newline() {
         assert_eq!(prefixed_line("mac1 | ", b"hello\n"), b"mac1 | hello\n");
         assert_eq!(prefixed_line("mac1 | ", b"partial"), b"mac1 | partial\n");
+        assert_eq!(prefixed_line("mac1 | ", b"crlf\r\n"), b"mac1 | crlf\n");
     }
 
     fn host(name: &str) -> RemoteHost {

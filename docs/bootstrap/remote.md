@@ -639,7 +639,8 @@ redirection, or variables expanded on the host, run `sh -c '...'` yourself.
 
 Without `-t`, sudo cannot prompt for a password, and in an unattended run mise
 sets `BatchMode=yes` as it does for a bootstrap, so a prompt fails instead of
-waiting. `-t` asks OpenSSH for a terminal (`-tt`) when stderr is a terminal.
+waiting. `--parallel` with several hosts sets it too, so their SSH passphrase
+and host-key prompts cannot fight over one terminal. `-t` asks OpenSSH for a terminal (`-tt`) when stderr is a terminal.
 
 Hosts run one after another, in the order described in
 [Select hosts](#selecting-hosts). `--parallel` runs them all at once; it cannot be
