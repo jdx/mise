@@ -858,62 +858,77 @@ impl TaskScriptParser {
         // `arg()`, `option()` and `flag()` defaults are read with the project's tools only,
         // like the `usage` field: they are also read before the task's tools are installed,
         // to pick its dependencies, `sources` and `outputs`, and every reader must get the
-        // same values. A script that cannot render without the task's tools declares its
-        // args from the render below instead.
-        let separate_spec_render = self.spec_only || self.extras.tools.is_some();
-        let mut spec_complete = true;
-        for s in scripts
-            .iter()
-            .filter(|s| separate_spec_render && contains_template_syntax(s))
-        {
-            if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
-                trace!(
-                    "task {}: script not rendered for its spec: {err}",
-                    task.name
-                );
-                spec_complete = false;
-            }
-        }
+        // same values. When the task's tools differ from the project's, the scripts render
+        // once with each: the declarations come from the render with the task's tools (the
+        // branches the task runs), and the defaults from the one with the project's tools.
+        let task_tools = self.extras.tools.as_ref().filter(|tools| {
+            let mut with_task_tools = tera::Context::new();
+            with_task_tools.insert("tools", tools);
+            with_task_tools.get("tools") != tera_ctx.get("tools")
+        });
+        let render_all = |tera: &mut TeraEngine, tera_ctx: &tera::Context| {
+            scripts
+                .iter()
+                .map(|s| {
+                    if contains_template_syntax(s) {
+                        Self::render_script_with_context(tera, s, tera_ctx)
+                    } else {
+                        Ok(s.trim().to_string())
+                    }
+                })
+                .collect::<Result<Vec<String>>>()
+        };
 
-        let (arg_order, input_args, input_flags, scripts) = if self.spec_only {
-            (arg_order, input_args, input_flags, vec![])
-        } else if self.extras.tools.is_none() {
-            // Nothing differs from the spec render, so its output is the scripts.
-            let scripts = scripts
-                .iter()
-                .map(|s| {
-                    if contains_template_syntax(s) {
-                        Self::render_script_with_context(&mut tera, s, &tera_ctx)
-                    } else {
-                        Ok(s.trim().to_string())
-                    }
-                })
-                .collect::<Result<Vec<String>>>()?;
-            (arg_order, input_args, input_flags, scripts)
-        } else {
-            self.inject_tools(&mut tera_ctx);
-            let (mut tera, tools_arg_order, tools_input_args, tools_input_flags) =
-                self.setup_tera_for_spec_parsing(task);
-            let scripts = scripts
-                .iter()
-                .map(|s| {
-                    if contains_template_syntax(s) {
-                        Self::render_script_with_context(&mut tera, s, &tera_ctx)
-                    } else {
-                        Ok(s.trim().to_string())
-                    }
-                })
-                .collect::<Result<Vec<String>>>()?;
-            if spec_complete {
-                (arg_order, input_args, input_flags, scripts)
-            } else {
-                (
-                    tools_arg_order,
-                    tools_input_args,
-                    tools_input_flags,
-                    scripts,
-                )
+        let scripts = if self.spec_only {
+            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
+            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
+                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                    trace!(
+                        "task {}: script not rendered for its spec: {err}",
+                        task.name
+                    );
+                }
             }
+            vec![]
+        } else if let Some(task_tools) = task_tools {
+            // Defaults with the project's tools; a script that cannot render without the
+            // task's tools keeps the defaults of the render below.
+            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
+                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                    trace!(
+                        "task {}: script not rendered with the project's tools: {err}",
+                        task.name
+                    );
+                }
+            }
+            let project_args = std::mem::take(&mut *input_args.lock().unwrap());
+            let project_flags = std::mem::take(&mut *input_flags.lock().unwrap());
+            arg_order.lock().unwrap().clear();
+
+            tera_ctx.insert("tools", task_tools);
+            let (mut task_tera, task_arg_order, task_input_args, task_input_flags) =
+                self.setup_tera_for_spec_parsing(task);
+            let rendered = render_all(&mut task_tera, &tera_ctx)?;
+            *arg_order.lock().unwrap() = std::mem::take(&mut *task_arg_order.lock().unwrap());
+            let mut args = std::mem::take(&mut *task_input_args.lock().unwrap());
+            for arg in &mut args {
+                if let Some(p) = project_args.iter().find(|p| p.name == arg.name) {
+                    arg.default = p.default.clone();
+                }
+            }
+            let mut flags = std::mem::take(&mut *task_input_flags.lock().unwrap());
+            for flag in &mut flags {
+                if let Some(p) = project_flags.iter().find(|p| p.name == flag.name) {
+                    flag.default = p.default.clone();
+                }
+            }
+            *input_args.lock().unwrap() = args;
+            *input_flags.lock().unwrap() = flags;
+            rendered
+        } else if scripts_have_template {
+            render_all(&mut tera, &tera_ctx)?
+        } else {
+            scripts.iter().map(|s| s.trim().to_string()).collect()
         };
         let mut cmd = usage::SpecCommand::default();
         // TODO: ensure no gaps in args, e.g.: 1,2,3,4,5
