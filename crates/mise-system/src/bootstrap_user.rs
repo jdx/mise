@@ -152,6 +152,8 @@ impl BootstrapUser {
             .env("LOGNAME", &self.name)
             .env("SHELL", shell)
             .env("MISE_YES", "1")
+            // what root's run sees, so templates read the same in both
+            .env(USER_ENV, &self.name)
             .env(AS_USER_ENV, &self.name);
         for key in PASSED_ENV {
             if let Some(value) = std::env::var_os(key) {

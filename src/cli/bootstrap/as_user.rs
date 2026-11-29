@@ -13,9 +13,9 @@ use crate::system::bootstrap_user::{self, BootstrapUser};
 ///
 /// A root bootstrap acting for an account (see `mise bootstrap pull install
 /// --user`) starts this as that account for each part that belongs to it,
-/// and streams a copy of its configuration on stdin. The copy replaces
-/// `bootstrap-user/config` in mise's state directory, which only this
-/// account can read, and `mise bootstrap --only <PART>` runs there, trusted,
+/// and streams a copy of its configuration on stdin. The first part of each
+/// root run replaces `bootstrap-user/config` in mise's state directory,
+/// which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
 /// without hooks: the root bootstrap runs those.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -43,6 +43,10 @@ pub(super) struct BootstrapAsUser {
     /// Remove dotfiles that are no longer declared
     #[usage(long)]
     prune_dotfiles: bool,
+
+    /// The root run this part belongs to; its first part replaces the copy
+    #[usage(long, value_name = "ID")]
+    run: String,
 }
 
 /// The flags of the root bootstrap that a part run as the account keeps.
@@ -96,17 +100,26 @@ impl BootstrapAsUser {
         #[cfg(unix)]
         bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
         let config = ceiling.join("config");
-        let old = ceiling.join(".config-old");
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
-        }
-        if config.exists() {
-            std::fs::rename(&config, &old)?;
-        }
-        std::fs::rename(staging.keep(), &config)
-            .wrap_err_with(|| format!("creating {}", config.display()))?;
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
+        // Only the first part of a root run replaces the copy: a later part
+        // must still find what an earlier one put there, such as a
+        // repository that `[bootstrap.repos]` cloned into the project.
+        let run_file = ceiling.join("run");
+        let same_run =
+            config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
+        if !same_run {
+            let old = ceiling.join(".config-old");
+            if old.exists() {
+                std::fs::remove_dir_all(&old)?;
+            }
+            if config.exists() {
+                std::fs::rename(&config, &old)?;
+            }
+            std::fs::rename(staging.keep(), &config)
+                .wrap_err_with(|| format!("creating {}", config.display()))?;
+            if old.exists() {
+                std::fs::remove_dir_all(&old)?;
+            }
+            std::fs::write(&run_file, &self.run)?;
         }
         let flags = PartFlags {
             dry_run: self.dry_run,
@@ -146,7 +159,7 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
     let root = std::env::current_dir()?;
     let mut command = user.command(&std::env::current_exe()?)?;
     command
-        .args(["bootstrap", "__as-user", "--part", &name])
+        .args(["bootstrap", "__as-user", "--part", &name, "--run", run_id()])
         .args(flags.args())
         .envs(crate::env::mise_env_for_child())
         .stdin(Stdio::piped());
@@ -179,6 +192,18 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
         bail!("bootstrap {name} as {} failed with {status}", user.name);
     }
     written.wrap_err_with(|| format!("copying the configuration for {}", user.name))
+}
+
+/// Names this root run, so the account's copy is replaced once per run.
+fn run_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        format!("{}-{nanos}", std::process::id())
+    })
 }
 
 #[cfg(test)]

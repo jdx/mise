@@ -109,7 +109,8 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
 - The bootstrap sees the account as `SUDO_USER`, `SUDO_UID`, and `SUDO_GID`,
   as if the account had run `sudo mise bootstrap`, and as
   `MISE_BOOTSTRAP_USER`. Hooks, tasks, and templates can read them, for
-  example `{{ env.MISE_BOOTSTRAP_USER }}`.
+  example <code v-pre>{{ env.MISE_BOOTSTRAP_USER }}</code>,
+  in root's run and in the account's parts alike.
 - `sudo` in a hook or task finds a wrapper first on `PATH`, in `bin/` of the
   pull directory. A real `sudo` run by root would set `SUDO_USER` to `root`,
   so the wrapper runs `sudo command`, with any of `-E`, `-H`, and `-n`,
@@ -130,7 +131,9 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   [state directory](/directories.html), normally
   `~/.local/state/mise/bootstrap-user/config`, which only the account can
   read, and applies the part from there, without hooks. Dotfiles linked from
-  the repository link into that copy, which each run replaces. The account never reads root's checkout, and root never writes into
+  the repository link into that copy, which the first such part of each run
+  replaces, so a relative [repository](/bootstrap/repos.html) cloned into it
+  is cloned again on the next run. The account never reads root's checkout, and root never writes into
   a directory the account owns, so root never works in a Homebrew prefix or
   home directory that the account could redirect. The account's own global
   config is not loaded: only the verified checkout applies. Secret inputs
