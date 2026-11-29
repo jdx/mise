@@ -8456,7 +8456,8 @@ pub fn is_glob_pattern(pattern: &str) -> bool {
 /// folder the glob does not enter a link to a folder outside the project either (see
 /// [`walk_task_include_glob`]). Callers still check each match, since a match can itself be
 /// a link that leads outside. A folder that `excludes` covers as written gives no tasks either
-/// way, as every match below it is excluded as written too, so it is dropped without counting
+/// way, as every match below it is excluded as written too (unless the glob climbs back out of
+/// it with `..`, as `vendor/*/../../allowed/*.toml` does), so it is dropped without counting
 /// as skipped by safe mode, which would stop `mise prune` and `mise lock` from cleaning up. A
 /// folder excluded only once its links are followed is not dropped for that: a match below it
 /// can be a link to a folder no exclude covers, so its matches are checked one by one like any
@@ -8479,8 +8480,13 @@ fn expand_bounded_task_include(
             } else {
                 dir.join(literal)
             };
+            // A glob that climbs with `..` can match outside the folder it starts in, so an
+            // exclude covering that folder says nothing about its matches.
+            let climbs = Path::new(replaced.as_ref())
+                .components()
+                .any(|component| component == Component::ParentDir);
             if parent.is_dir()
-                && (is_task_path_excluded_as_written(&parent, excludes)
+                && ((!climbs && is_task_path_excluded_as_written(&parent, excludes))
                     || skip_task_file_outside(&parent, Some(bounds)))
             {
                 return vec![];
