@@ -905,7 +905,18 @@ fn git_succeeds(mut command: Command) -> Result<bool> {
 pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
     let checkout = paths.checkout();
     if checkout.join(".git").exists() {
-        return Ok(());
+        // An older mise could stop between `git init` and `remote add`,
+        // leaving a checkout that never fetched; that one is made again. A
+        // checkout that has applied keeps a missing origin, which `decide`
+        // refuses as a changed URL.
+        if checkout_origin(paths)?.is_some() {
+            return Ok(());
+        }
+        let mut good = git(&checkout)?;
+        good.args(["rev-parse", "--verify", "--quiet", GOOD_REF]);
+        if git_succeeds(good)? {
+            return Ok(());
+        }
     }
     // made beside it and renamed into place, so a run stopped halfway never
     // leaves a checkout without its origin behind
@@ -984,7 +995,7 @@ pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
         && format != "SSH"
     {
         return Ok(Signature::Invalid {
-            status: format!("a {format} signature; pull mode accepts only SSH signatures"),
+            status: format!("a {format} signature; pull mode accepts only a single SSH signature"),
         });
     }
     let signers = paths.allowed_signers(pin);
@@ -1021,16 +1032,24 @@ pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
 
 /// The armor name of a commit object's signature, such as `SSH` for
 /// `-----BEGIN SSH SIGNATURE-----` or `PGP` for a GPG signature, or `None`
-/// for an unsigned commit.
+/// for an unsigned commit. A commit with more than one signature header is
+/// `ambiguous`: Git verifies only the one for the repository's hash, so the
+/// others could hide which kind it checks.
 pub fn signature_format(object: &str) -> Option<String> {
     let headers = object.split("\n\n").next().unwrap_or_default();
-    let signature = headers.lines().find_map(|line| {
-        line.strip_prefix("gpgsig ")
-            .or_else(|| line.strip_prefix("gpgsig-sha256 "))
-    })?;
-    let armor = signature.trim();
+    let signatures = headers
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("gpgsig ")
+                .or_else(|| line.strip_prefix("gpgsig-sha256 "))
+        })
+        .collect::<Vec<_>>();
+    let [signature] = signatures.as_slice() else {
+        return (!signatures.is_empty()).then(|| "ambiguous".to_string());
+    };
     Some(
-        armor
+        signature
+            .trim()
             .strip_prefix("-----BEGIN ")
             .and_then(|rest| rest.strip_suffix(" SIGNATURE-----"))
             .unwrap_or("unknown")
@@ -1466,6 +1485,9 @@ mod tests {
         let x509 = "tree 1\ngpgsig-sha256 -----BEGIN SIGNED MESSAGE-----\n x\n\nmsg\n";
         assert_eq!(signature_format(x509).as_deref(), Some("unknown"));
         // a signature quoted in the message is not one
+        // an SSH header beside a GPG one is refused, whichever comes first
+        let both = "tree 1\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n x\n -----END SSH SIGNATURE-----\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n";
+        assert_eq!(signature_format(both).as_deref(), Some("ambiguous"));
         let unsigned = "tree 1\nauthor a\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n";
         assert_eq!(signature_format(unsigned), None);
     }

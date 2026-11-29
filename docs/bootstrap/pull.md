@@ -178,8 +178,7 @@ The pull directory holds:
 
 ## Change or remove the setup
 
-`install` and `uninstall` wait for a run in progress to finish; `uninstall`
-gives up after 5 minutes without removing anything. Run `install` again to
+`install` waits for a run in progress to finish. Run `install` again to
 change the ref, the signers, the environments, or the interval. The new pin
 and its signers take effect together, because the pin names its signers file
 by digest. A different `--repo` also discards the checkout and the run state,
@@ -190,8 +189,10 @@ sudo mise bootstrap pull uninstall
 sudo mise bootstrap pull uninstall --purge
 ```
 
-`uninstall` stops and removes the service. If the service cannot be stopped,
-it removes nothing, so you can run it again. `--purge` also deletes the pull
+`uninstall` stops the service first, which ends a run the service started,
+then waits for a run started by hand to finish, and then removes the service.
+If the service cannot be stopped, or a run still holds the lock after 5
+minutes, it removes nothing, so you can run it again. `--purge` also deletes the pull
 directory, and refuses a directory with no `pull.toml`. What the bootstrap installed stays on the host either way.
 
 ## Sign commits {#signing}
@@ -234,8 +235,9 @@ The design follows from that:
 - **Signed commits only.** Unsigned commits, commits signed by a key that is
   not an allowed signer, and signatures that do not verify are refused. Git
   must verify the signature and report the key as fully trusted for the
-  signing principal. GPG and X.509 signatures are refused before Git checks
-  them, even when root's keyring would trust them.
+  signing principal. GPG and X.509 signatures, and commits with more than
+  one signature header, are refused before Git checks them, even when root's
+  keyring would trust them.
 - **No rollback.** A commit must descend from the last good commit. A ref
   moved back to an older signed commit is refused, because the older commit
   may have a known flaw. So is a rewritten history. To go back, sign a new

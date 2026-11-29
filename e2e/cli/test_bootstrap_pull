@@ -56,6 +56,9 @@ assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys
 # a relative local path is pinned as an absolute one
 assert_succeed "mise bootstrap pull install --repo fleet --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_contains "cat '$dir/pull.toml'" "repository = \"$(cd "$repo" && pwd -P)\""
+# so is one that does not exist yet
+assert_succeed "mise bootstrap pull install --repo ./later --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+assert_contains "cat '$dir/pull.toml'" "repository = \"$PWD/later\""
 assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_contains "cat '$dir/pull.toml'" "repository = \"$repo\""
 assert_contains "cat '$dir/pull.toml'" "allowed_signers_sha256 = "

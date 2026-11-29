@@ -329,10 +329,18 @@ impl BootstrapPullInstall {
 /// scp-style addresses such as `git@host:repo` stay as given.
 fn repository(repo: &str) -> Result<String> {
     let path = Path::new(repo);
-    if repo.contains("://") || path.is_absolute() || !path.exists() {
+    // Git reads `host:path` as scp-style when the colon comes before any slash
+    let scp = repo
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.contains('/'));
+    if repo.contains("://") || path.is_absolute() || scp {
         return Ok(repo.to_string());
     }
-    let path = dunce::canonicalize(path).wrap_err_with(|| format!("finding {repo}"))?;
+    let path = if path.exists() {
+        dunce::canonicalize(path).wrap_err_with(|| format!("finding {repo}"))?
+    } else {
+        std::env::current_dir()?.join(path.strip_prefix(".").unwrap_or(path))
+    };
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
@@ -518,14 +526,6 @@ impl BootstrapPullUninstall {
                     .to_string_lossy()
             );
         }
-        // A run in progress finishes first, and one the service starts
-        // while this holds the lock exits at once, so nothing is still
-        // applying when the service and its directory go.
-        let _lock = if paths.dir.is_dir() {
-            Some(wait_for_runs(&paths, Some(UNINSTALL_WAIT))?)
-        } else {
-            None
-        };
         let mut problems = vec![];
         if cfg!(target_os = "macos")
             && let Err(err) = launchd_bootout()
@@ -566,6 +566,14 @@ impl BootstrapPullUninstall {
                 problems.join("; ")
             );
         }
+        // The service is stopped first, which ends a run it started even
+        // when that run hangs, and starts no more. A run started by hand
+        // still finishes before the files go.
+        let _lock = if paths.dir.is_dir() {
+            Some(wait_for_runs(&paths, Some(UNINSTALL_WAIT))?)
+        } else {
+            None
+        };
         for file in &files {
             remove_path(file)?;
             info!("bootstrap pull: removed {}", file.display());
