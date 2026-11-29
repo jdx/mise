@@ -122,7 +122,14 @@ fn find_binary(plugin: &str) -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(plugin.to_string())
-        .or_insert_with(|| find_installed(&crate::dirs::INSTALLS, plugin))
+        .or_insert_with(|| {
+            let roots = Roots {
+                installs: &crate::dirs::INSTALLS,
+                state: &crate::dirs::STATE,
+                cache: &crate::dirs::CACHE,
+            };
+            find_installed(&roots, plugin)
+        })
         .clone()
 }
 
@@ -136,14 +143,43 @@ fn search_dirs(path: &std::ffi::OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The plugin binary inside a tool mise installed under `installs`, such as
-/// `github-remko-age-plugin-se/0.2.1/age-plugin-se`. Of several installed
-/// versions, the one installed last wins: version strings are not compared.
-fn find_installed(installs: &std::path::Path, plugin: &str) -> Option<PathBuf> {
+/// Where mise keeps its tools and its marks of installs it has not finished.
+struct Roots<'a> {
+    installs: &'a std::path::Path,
+    state: &'a std::path::Path,
+    cache: &'a std::path::Path,
+}
+
+impl Roots<'_> {
+    /// Whether mise started installing `tool`/`version` and has not finished:
+    /// its marker in the state directory, or in the cache, where mise
+    /// 2026.10.3 and earlier put it.
+    fn is_incomplete(&self, tool: &std::ffi::OsStr, version: &std::ffi::OsStr) -> bool {
+        self.state
+            .join("incomplete-installs")
+            .join(tool)
+            .join(version)
+            .join("incomplete")
+            .exists()
+            || self
+                .cache
+                .join(tool)
+                .join(version)
+                .join("incomplete")
+                .exists()
+    }
+}
+
+/// The plugin binary inside a tool mise installed, such as
+/// `github-remko-age-plugin-se/0.2.1/age-plugin-se`. Installs mise has not
+/// finished are skipped. Of several installed versions, the one whose install
+/// directory was created last wins: version strings are not compared, and a
+/// binary's own timestamp comes from its release archive.
+fn find_installed(roots: &Roots<'_>, plugin: &str) -> Option<PathBuf> {
     let binary = binary_name(plugin);
     let names = file::executable_names(&binary);
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    let tools = std::fs::read_dir(installs).ok()?;
+    let tools = std::fs::read_dir(roots.installs).ok()?;
     for tool in tools.flatten() {
         if !tool.file_name().to_string_lossy().contains(&binary) {
             continue;
@@ -154,14 +190,17 @@ fn find_installed(installs: &std::path::Path, plugin: &str) -> Option<PathBuf> {
         for version in versions.flatten() {
             let path = version.path();
             // `latest` and prefix links point at another version directory
-            if version.file_type().is_ok_and(|t| t.is_symlink()) || !path.is_dir() {
+            if version.file_type().is_ok_and(|t| t.is_symlink())
+                || !path.is_dir()
+                || roots.is_incomplete(&tool.file_name(), &version.file_name())
+            {
                 continue;
             }
+            let installed_at = std::fs::metadata(&path)
+                .and_then(|m| m.created().or_else(|_| m.modified()))
+                .unwrap_or(std::time::UNIX_EPOCH);
             for candidate in walk_for(&path, &names, 3) {
-                let modified = std::fs::metadata(&candidate)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                found.push((modified, candidate));
+                found.push((installed_at, candidate));
             }
         }
     }
@@ -746,32 +785,77 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn roots(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        (dir.join("installs"), dir.join("state"), dir.join("cache"))
+    }
+
+    fn find(dir: &std::path::Path, plugin: &str) -> Option<PathBuf> {
+        let (installs, state, cache) = roots(dir);
+        find_installed(
+            &Roots {
+                installs: &installs,
+                state: &state,
+                cache: &cache,
+            },
+            plugin,
+        )
+    }
+
     #[test]
     fn finds_a_plugin_mise_installed_but_not_on_path() {
-        let installs = tempfile::tempdir().unwrap();
-        let binary = installs
-            .path()
-            .join("github-remko-age-plugin-se/0.2.1/age-plugin-se");
+        let dir = tempfile::tempdir().unwrap();
+        let installs = roots(dir.path()).0;
+        let binary = installs.join("github-remko-age-plugin-se/0.2.1/age-plugin-se");
         executable(&binary);
         // another tool's binary of the same name is not taken
-        executable(
-            &installs
-                .path()
-                .join("other-tool/1.0/bin/age-plugin-yubikey"),
-        );
-        assert_eq!(find_installed(installs.path(), "se"), Some(binary));
-        assert_eq!(find_installed(installs.path(), "yubikey"), None);
-        assert_eq!(find_installed(installs.path(), "tpm"), None);
+        executable(&installs.join("other-tool/1.0/bin/age-plugin-yubikey"));
+        assert_eq!(find(dir.path(), "se"), Some(binary));
+        assert_eq!(find(dir.path(), "yubikey"), None);
+        assert_eq!(find(dir.path(), "tpm"), None);
     }
 
     #[test]
     fn a_link_to_a_version_is_not_a_second_candidate() {
-        let installs = tempfile::tempdir().unwrap();
-        let tool = installs.path().join("age-plugin-yubikey");
+        let dir = tempfile::tempdir().unwrap();
+        let tool = roots(dir.path()).0.join("age-plugin-yubikey");
         let binary = tool.join("0.5.1/bin/age-plugin-yubikey");
         executable(&binary);
         std::os::unix::fs::symlink(tool.join("0.5.1"), tool.join("latest")).unwrap();
-        assert_eq!(find_installed(installs.path(), "yubikey"), Some(binary));
+        assert_eq!(find(dir.path(), "yubikey"), Some(binary));
+    }
+
+    #[test]
+    fn an_unfinished_install_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (installs, state, cache) = roots(dir.path());
+        let tool = installs.join("github-remko-age-plugin-se");
+        let finished = tool.join("0.2.0/age-plugin-se");
+        executable(&finished);
+        // installed later, but not finished: marked in the state directory
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        executable(&tool.join("0.2.1/age-plugin-se"));
+        let marker = state.join("incomplete-installs/github-remko-age-plugin-se/0.2.1");
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join("incomplete"), "").unwrap();
+        assert_eq!(find(dir.path(), "se"), Some(finished.clone()));
+        // or in the cache, as mise 2026.10.3 and earlier marked it
+        std::fs::remove_dir_all(state.join("incomplete-installs")).unwrap();
+        let legacy = cache.join("github-remko-age-plugin-se/0.2.1");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("incomplete"), "").unwrap();
+        assert_eq!(find(dir.path(), "se"), Some(finished));
+    }
+
+    #[test]
+    fn the_version_installed_last_wins_whatever_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = roots(dir.path()).0.join("github-remko-age-plugin-se");
+        executable(&tool.join("0.2.1/age-plugin-se"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // a downgrade, installed after the newer release
+        let older = tool.join("0.1.4/age-plugin-se");
+        executable(&older);
+        assert_eq!(find(dir.path(), "se"), Some(older));
     }
 
     #[test]
