@@ -174,7 +174,7 @@ The pull directory holds:
 
 ## Change or remove the setup
 
-Run `install` again to change the ref, the signers, the environments, or the
+`install` and `uninstall` wait for a run in progress to finish. Run `install` again to change the ref, the signers, the environments, or the
 interval. A different `--repo` also discards the checkout and the run state,
 and the new repository starts from its head.
 
@@ -232,9 +232,16 @@ The design follows from that:
   may have a known flaw. So is a rewritten history. To go back, sign a new
   commit that reverts the change.
 - **Root-owned inputs.** When `run` runs as root, it refuses a pull directory,
-  pin, or signers file that is a symbolic link, belongs to another user, or
-  that another user can write, including any directory above them. The same
-  applies to the mise executable at `install`.
+  pin, or signers file that belongs to another user or that another user can
+  write, including any directory above them. A symbolic link on the way, such
+  as `/var` on macOS, is followed only when root owns it, and the pin and
+  signers file cannot be links themselves. The same applies to the mise
+  executable at `install`.
+- **Root-owned tools.** As root, `git`, `ssh-keygen`, and the `ssh` that Git
+  starts come only from `PATH` directories that root alone can change. A
+  user-owned `/opt/homebrew/bin` is skipped, so nobody can plant a `git` that
+  runs before the signature is checked. The bootstrap itself still gets the
+  full `PATH`, because it runs package managers such as Homebrew.
 - **Fails closed.** A failed fetch or verification changes nothing on the
   host. Git hooks, submodules, and HTTP redirects are off during the fetch.
   Only HTTPS, SSH, and local repositories are accepted, and Git remote helpers

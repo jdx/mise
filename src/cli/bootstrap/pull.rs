@@ -275,10 +275,11 @@ impl BootstrapPullInstall {
         pull::create_dir(&paths)?;
         #[cfg(unix)]
         if is_root() {
-            for dir in paths.dir.ancestors() {
-                pull::check_owned_by_root(dir)?;
-            }
+            pull::check_root_only_path(&paths.dir)?;
         }
+        // a run in progress would keep using the old pin, and could save its
+        // state over the reset below
+        let _lock = wait_for_runs(&paths)?;
         if new_repository {
             info!(
                 "bootstrap pull: {} replaces {}; discarding the checkout and run state",
@@ -319,16 +320,22 @@ impl BootstrapPullInstall {
 /// The executable, and every directory above it, must be root's alone.
 #[cfg(unix)]
 fn check_executable_is_root_owned(bin: &Path) -> Result<()> {
-    for path in bin.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        pull::check_owned_by_root(path).wrap_err_with(|| {
-            format!(
-                "the pull service runs {} as root; install a root-owned copy, for example with `sudo install -o root -m 755 {} /usr/local/libexec/mise`, and pass --mise-bin",
-                bin.display(),
-                bin.display()
-            )
-        })?;
+    pull::check_root_only_path(bin).wrap_err_with(|| {
+        format!(
+            "the pull service runs {} as root; install a root-owned copy, for example with `sudo install -o root -m 755 {} /usr/local/libexec/mise`, and pass --mise-bin",
+            bin.display(),
+            bin.display()
+        )
+    })
+}
+
+/// Holds the run lock, waiting for a run in progress to finish first.
+fn wait_for_runs(paths: &Paths) -> Result<fslock::LockFile> {
+    if let Some(lock) = pull::try_lock(paths)? {
+        return Ok(lock);
     }
-    Ok(())
+    info!("bootstrap pull: waiting for the run in progress to finish");
+    pull::lock(paths)
 }
 
 #[cfg(not(unix))]
@@ -427,25 +434,41 @@ impl BootstrapPullUninstall {
         if !files.is_empty() && !is_root() {
             bail!("removing the pull service needs root: run it with sudo");
         }
+        // A run in progress finishes first, and one the service starts
+        // while this holds the lock exits at once, so nothing is still
+        // applying when the service and its directory go.
+        let _lock = if paths.dir.is_dir() {
+            Some(wait_for_runs(&paths)?)
+        } else {
+            None
+        };
+        let mut problems = vec![];
+        let mut stop = |program: &str, args: &[&str]| {
+            if let Err(err) = run_command(program, args) {
+                warn!("bootstrap pull: {err:#}");
+                problems.push(format!("{program} {}", args.join(" ")));
+            }
+        };
+        let (service_path, timer_path) = pull::systemd_unit_paths();
+        let systemd = service_path.exists() || timer_path.exists();
         if cfg!(target_os = "macos") && pull::launchd_plist_path().exists() {
-            let target = format!("system/{}", pull::LAUNCHD_LABEL);
-            let _ = run_command("launchctl", &["bootout", &target]);
+            stop(
+                "launchctl",
+                &["bootout", &format!("system/{}", pull::LAUNCHD_LABEL)],
+            );
         }
-        let (service_path, _) = pull::systemd_unit_paths();
-        if service_path.exists() {
+        if systemd {
             let timer_unit = format!("{}.timer", pull::SYSTEMD_UNIT);
-            let _ = run_command("systemctl", &["disable", "--now", &timer_unit]);
+            let service_unit = format!("{}.service", pull::SYSTEMD_UNIT);
+            stop("systemctl", &["disable", "--now", &timer_unit]);
+            stop("systemctl", &["stop", &service_unit]);
         }
         for file in &files {
             remove_path(file)?;
             info!("bootstrap pull: removed {}", file.display());
         }
-        if service_path.exists()
-            || files
-                .iter()
-                .any(|f| f.extension() == Some("timer".as_ref()))
-        {
-            let _ = run_command("systemctl", &["daemon-reload"]);
+        if systemd {
+            stop("systemctl", &["daemon-reload"]);
         }
         if files.is_empty() {
             info!("bootstrap pull: no service is installed");
@@ -453,6 +476,12 @@ impl BootstrapPullUninstall {
         if self.purge {
             remove_path(&paths.dir)?;
             info!("bootstrap pull: removed {}", paths.dir.display());
+        }
+        if !problems.is_empty() {
+            bail!(
+                "the service files are removed, but stopping the service failed: {}",
+                problems.join("; ")
+            );
         }
         Ok(())
     }
@@ -474,13 +503,18 @@ impl RunLog {
 impl BootstrapPullRun {
     fn run(self) -> Result<()> {
         let paths = paths(self.dir.as_deref())?;
+        if !paths.pin().exists() {
+            // the same error as loading it, before the lock needs the directory
+            Pin::load(&paths)?;
+        }
         pull::check_root_owned(&paths)?;
-        let pin = Pin::load(&paths)?;
-        pin.validate()?;
+        // the lock comes first, so `install` cannot change the pin mid-run
         let Some(_lock) = pull::try_lock(&paths)? else {
             info!("bootstrap pull: another run is in progress");
             return Ok(());
         };
+        let pin = Pin::load(&paths)?;
+        pin.validate()?;
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
         };

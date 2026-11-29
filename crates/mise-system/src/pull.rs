@@ -563,23 +563,16 @@ pub fn create_dir(paths: &Paths) -> Result<()> {
 }
 
 /// When running as root, every file a run trusts must be root's alone: the
-/// directory, the pin and the allowed signers must be owned by root and
-/// writable by nobody else, along with every directory above them. Another
-/// user who could edit any of them could choose what root runs.
+/// directory, the pin and the allowed signers, and every directory above
+/// them. Another user who could edit any of them could choose what root runs.
 #[cfg(unix)]
 pub fn check_root_owned(paths: &Paths) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         return Ok(());
     }
-    let mut checked = vec![paths.pin(), paths.allowed_signers()];
-    let mut dir = Some(paths.dir.as_path());
-    while let Some(d) = dir {
-        checked.push(d.to_path_buf());
-        dir = d.parent();
-    }
-    for path in checked {
-        check_owned_by_root(&path)?;
-    }
+    check_root_only_path(&paths.dir)?;
+    check_root_only_file(&paths.pin())?;
+    check_root_only_file(&paths.allowed_signers())?;
     Ok(())
 }
 
@@ -588,12 +581,62 @@ pub fn check_root_owned(_paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// The file, and the link itself if it is one, must belong to root and not
-/// be writable by group or others. A sticky directory such as `/tmp` is
-/// still refused: another user could have created what sits in it.
+/// Whether only root can change what `meta` describes: owned by root, and
+/// writable by nobody else, except by the group when it is root's own.
 #[cfg(unix)]
-pub fn check_owned_by_root(path: &Path) -> Result<()> {
+fn root_only(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let group_write = meta.mode() & 0o020 != 0 && meta.gid() != 0;
+    meta.uid() == 0 && !group_write && meta.mode() & 0o002 == 0
+}
+
+#[cfg(unix)]
+fn refuse(path: &Path, meta: &std::fs::Metadata) -> eyre::Report {
+    use std::os::unix::fs::MetadataExt;
+    eyre!(
+        "refusing {}: it must be owned by root and writable only by root (owner {}, mode {:o})",
+        path.display(),
+        meta.uid(),
+        meta.mode() & 0o7777
+    )
+}
+
+/// Checks that only root can change `path` or what it resolves to: each
+/// component of the path as written, and each component of the path it
+/// resolves to. A symbolic link on the way, such as macOS's `/var`, is
+/// followed only when root owns the link and its directory. A sticky
+/// directory such as `/tmp` is refused: another user could have created
+/// what sits in it.
+#[cfg(unix)]
+pub fn check_root_only_path(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("{} is not an absolute path", path.display());
+    }
+    let check = |path: &Path| -> Result<()> {
+        // root first, so the first refusal names the outermost problem
+        for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let link = std::fs::symlink_metadata(component)
+                .wrap_err_with(|| format!("checking {}", component.display()))?;
+            if link.file_type().is_symlink() && !root_only(&link) {
+                return Err(refuse(component, &link));
+            }
+            let meta = std::fs::metadata(component)
+                .wrap_err_with(|| format!("checking {}", component.display()))?;
+            if !root_only(&meta) {
+                return Err(refuse(component, &meta));
+            }
+        }
+        Ok(())
+    };
+    check(path)?;
+    let resolved =
+        std::fs::canonicalize(path).wrap_err_with(|| format!("resolving {}", path.display()))?;
+    check(&resolved)
+}
+
+/// [`check_root_only_path`] for a file that must not itself be a link.
+#[cfg(unix)]
+pub fn check_root_only_file(path: &Path) -> Result<()> {
     let meta =
         std::fs::symlink_metadata(path).wrap_err_with(|| format!("checking {}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -602,15 +645,7 @@ pub fn check_owned_by_root(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        bail!(
-            "refusing {}: it must be owned by root and writable only by root (owner {}, mode {:o})",
-            path.display(),
-            meta.uid(),
-            meta.mode() & 0o7777
-        );
-    }
-    Ok(())
+    check_root_only_path(path)
 }
 
 /// Holds the run lock until dropped. Returns `None` when another run holds it.
@@ -618,6 +653,15 @@ pub fn try_lock(paths: &Paths) -> Result<Option<fslock::LockFile>> {
     let mut lock = fslock::LockFile::open(&paths.lock())
         .wrap_err_with(|| format!("opening {}", paths.lock().display()))?;
     Ok(lock.try_lock()?.then_some(lock))
+}
+
+/// Waits for the run lock, so no run is fetching or applying while the
+/// caller changes the pull directory.
+pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
+    let mut lock = fslock::LockFile::open(&paths.lock())
+        .wrap_err_with(|| format!("opening {}", paths.lock().display()))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Opens the log for appending, rotating it to `pull.log.1` first once it
@@ -642,12 +686,79 @@ pub fn open_log(paths: &Paths) -> Result<std::fs::File> {
 
 // --- Git ---------------------------------------------------------------
 
+/// The programs pull mode runs before a commit is verified, and the `PATH`
+/// it gives them.
+#[derive(Debug, Clone)]
+struct Tools {
+    git: PathBuf,
+    ssh_keygen: PathBuf,
+    /// Set as root: only the directories that root alone can change.
+    path: Option<std::ffi::OsString>,
+}
+
+/// As root, Git, `ssh-keygen` and the `ssh` that Git starts must come from
+/// directories that only root can change. On a Homebrew host
+/// `/opt/homebrew/bin` belongs to a user, who could otherwise plant a `git`
+/// that runs as root before any signature is checked. Other users get the
+/// programs on their `PATH`.
+fn tools() -> Result<&'static Tools> {
+    static TOOLS: std::sync::OnceLock<std::result::Result<Tools, String>> =
+        std::sync::OnceLock::new();
+    TOOLS
+        .get_or_init(|| find_tools().map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map_err(|err| eyre!("{err}"))
+}
+
+#[cfg(unix)]
+fn find_tools() -> Result<Tools> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(Tools {
+            git: "git".into(),
+            ssh_keygen: "ssh-keygen".into(),
+            path: None,
+        });
+    }
+    let search = std::env::var_os("PATH").unwrap_or_else(|| SERVICE_PATH.into());
+    let dirs = std::env::split_paths(&search)
+        .filter(|dir| check_root_only_path(dir).is_ok())
+        .collect::<Vec<_>>();
+    let find = |name: &str| -> Result<PathBuf> {
+        dirs.iter()
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file() && check_root_only_path(program).is_ok())
+            .ok_or_else(|| {
+                eyre!(
+                    "pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin"
+                )
+            })
+    };
+    Ok(Tools {
+        git: find("git")?,
+        ssh_keygen: find("ssh-keygen")?,
+        path: Some(std::env::join_paths(&dirs)?),
+    })
+}
+
+#[cfg(not(unix))]
+fn find_tools() -> Result<Tools> {
+    Ok(Tools {
+        git: "git".into(),
+        ssh_keygen: "ssh-keygen".into(),
+        path: None,
+    })
+}
+
 /// A Git command for the pull checkout. Git hooks, submodules, fsmonitor
 /// and redirects are off, only HTTPS, SSH and local repositories can be
 /// fetched, and Git never prompts.
-fn git(checkout: &Path) -> Command {
-    let mut command = Command::new("git");
+fn git(checkout: &Path) -> Result<Command> {
+    let tools = tools()?;
+    let mut command = Command::new(&tools.git);
     mise_util::git::sanitize_git_command(&mut command);
+    if let Some(path) = &tools.path {
+        command.env("PATH", path);
+    }
     command
         .arg("-C")
         .arg(checkout)
@@ -667,7 +778,7 @@ fn git(checkout: &Path) -> Command {
         .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    command
+    Ok(command)
 }
 
 fn git_output(mut command: Command) -> Result<String> {
@@ -698,10 +809,10 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
     std::fs::create_dir_all(&checkout)
         .wrap_err_with(|| format!("creating {}", checkout.display()))?;
     set_mode(&checkout, 0o700)?;
-    let mut init = git(&checkout);
+    let mut init = git(&checkout)?;
     init.args(["init", "--quiet"]);
     git_output(init)?;
-    let mut remote = git(&checkout);
+    let mut remote = git(&checkout)?;
     remote.args(["remote", "add", "origin", "--", &pin.repository]);
     git_output(remote)?;
     Ok(())
@@ -709,7 +820,7 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
 
 /// The checkout's `origin`, if it has one.
 pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
-    let mut command = git(&paths.checkout());
+    let mut command = git(&paths.checkout())?;
     command.args(["config", "--get", "remote.origin.url"]);
     let output = command.output().wrap_err("running git")?;
     Ok(output
@@ -720,7 +831,7 @@ pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
 
 /// Fetches the pinned ref from the pinned URL and returns the commit it names.
 pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
-    let mut command = git(&paths.checkout());
+    let mut command = git(&paths.checkout())?;
     command.args([
         "fetch",
         "--quiet",
@@ -734,7 +845,7 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
     ]);
     git_output(command)
         .wrap_err_with(|| format!("could not fetch {} from {}", pin.full_ref(), pin.repository))?;
-    let mut rev = git(&paths.checkout());
+    let mut rev = git(&paths.checkout())?;
     rev.args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{CANDIDATE_REF}^{{commit}}"));
     let commit =
@@ -757,20 +868,21 @@ pub fn verify(paths: &Paths, commit: &str) -> Result<Signature> {
     let signers = signers
         .to_str()
         .ok_or_else(|| eyre!("the pull directory must be a UTF-8 path"))?;
+    let ssh_program = format!("gpg.ssh.program={}", tools()?.ssh_keygen.display());
     let configure = |command: &mut Command| {
         command
             .args(["-c", "gpg.format=ssh"])
-            .args(["-c", "gpg.ssh.program=ssh-keygen"])
+            .args(["-c", &ssh_program])
             .args(["-c", &format!("gpg.ssh.allowedSignersFile={signers}")])
             .args(["-c", "gpg.ssh.revocationFile="])
             .args(["-c", "gpg.minTrustLevel=fully"]);
     };
-    let mut check = git(&paths.checkout());
+    let mut check = git(&paths.checkout())?;
     configure(&mut check);
     check.args(["verify-commit", "--", commit]);
     let verified = git_succeeds(check)?;
 
-    let mut show = git(&paths.checkout());
+    let mut show = git(&paths.checkout())?;
     configure(&mut show);
     show.args([
         "log",
@@ -822,7 +934,7 @@ pub fn relation(paths: &Paths, good: Option<&str>, commit: &str) -> Result<Relat
         return Ok(Relation::Same);
     }
     let is_ancestor = |a: &str, b: &str| {
-        let mut command = git(&paths.checkout());
+        let mut command = git(&paths.checkout())?;
         command.args(["merge-base", "--is-ancestor", a, b]);
         git_succeeds(command)
     };
@@ -838,10 +950,10 @@ pub fn relation(paths: &Paths, good: Option<&str>, commit: &str) -> Result<Relat
 /// Puts the checkout's files at `commit`, discarding anything else in the
 /// working tree except ignored files, such as a host's `mise.local.toml`.
 pub fn check_out(paths: &Paths, commit: &str) -> Result<()> {
-    let mut checkout = git(&paths.checkout());
+    let mut checkout = git(&paths.checkout())?;
     checkout.args(["checkout", "--quiet", "--force", "--detach", commit, "--"]);
     git_output(checkout)?;
-    let mut clean = git(&paths.checkout());
+    let mut clean = git(&paths.checkout())?;
     clean.args(["clean", "-ffdq"]);
     git_output(clean)?;
     Ok(())
@@ -849,7 +961,7 @@ pub fn check_out(paths: &Paths, commit: &str) -> Result<()> {
 
 /// Records `commit` as the last good one, so Git keeps it.
 pub fn mark_good(paths: &Paths, commit: &str) -> Result<()> {
-    let mut command = git(&paths.checkout());
+    let mut command = git(&paths.checkout())?;
     command.args(["update-ref", GOOD_REF, commit]);
     git_output(command)?;
     Ok(())
@@ -1265,6 +1377,27 @@ mod tests {
         let mut bad = pin;
         bad.interval_secs = 5;
         assert!(bad.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_only_paths_follow_root_owned_links() {
+        check_root_only_path(Path::new("/usr/bin")).unwrap();
+        // /var is a root-owned link to /private/var on macOS
+        if cfg!(target_os = "macos") {
+            check_root_only_path(Path::new("/var/db")).unwrap();
+        }
+        if !nix::unistd::geteuid().is_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let err = check_root_only_path(dir.path()).unwrap_err();
+            assert!(format!("{err:#}").contains("must be owned by root"));
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+            assert!(check_root_only_path(&link).is_err());
+        }
+        assert!(check_root_only_path(Path::new("relative")).is_err());
+        // a sticky, world-writable directory is not root's alone
+        assert!(check_root_only_path(Path::new("/tmp")).is_err());
     }
 
     #[test]
