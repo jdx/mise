@@ -2228,6 +2228,30 @@ pub(crate) fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf
     Ok(None)
 }
 
+/// `path` made absolute with each `..` resolved as the system resolves it: a `..` that goes up
+/// from a link goes to the directory above where the link leads, not above the link (see
+/// [`link_left_through_parent_dir`]). A command that only reads `path` reads the file the system
+/// opens for it, the one `cat` would show. A path with no such `..` is made absolute by name.
+pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
+    if link_left_through_parent_dir(path)?.is_none() {
+        return Ok(path.absolutize()?.to_path_buf());
+    }
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if config_root::is_link(&resolved) {
+                    resolved = std::fs::canonicalize(&resolved)?;
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => resolved.push(component),
+        }
+    }
+    Ok(resolved)
+}
+
 /// Refuses to write task script `script`, found in a task directory of config root `root`,
 /// through a link that leaves the root: the script itself, or a directory between the root and
 /// the script. See [`script_check_before_remove`] for the rule. Returns the path to write: the
@@ -4366,5 +4390,34 @@ mod hashed_path_filename_tests {
         assert_ne!(record("/a/b", "c"), record("/a", "b/c"));
         assert_ne!(record("/a/b", ""), record("/a", "b"));
         assert_eq!(record("/a", "b/c"), record("/a", "b/c"));
+    }
+
+    /// A `..` that goes up from a link resolves beside where the link leads, as `cat` would
+    /// open it; one with no link before it, and a path with no `..`, keep their names.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_dir_out_of_a_link_resolves_to_the_file_the_system_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(root.join("outside/deep/dir/sub")).unwrap();
+        std::fs::create_dir_all(root.join("proj/plain")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/dir"), root.join("proj/linked"))
+            .unwrap();
+        let proj = root.join("proj");
+        let opened = |path: &str| absolutize_as_opened(&proj.join(path)).unwrap();
+        assert_eq!(
+            opened("linked/../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../mise.toml"),
+            proj.join("linked/mise.toml")
+        );
+        assert_eq!(opened("plain/../mise.toml"), proj.join("mise.toml"));
+        assert_eq!(opened("linked/mise.toml"), proj.join("linked/mise.toml"));
     }
 }

@@ -4887,11 +4887,13 @@ pub fn resolve_target_config_path(opts: ConfigPathOptions) -> Result<PathBuf> {
     if let Some(ref path) = opts.path {
         // Absolutizing drops a `..` by name, so one that goes up from a link is refused first:
         // the system resolves it beside where the link leads, a different file from the one
-        // the absolute path names.
-        if !opts.read_only {
+        // the absolute path names. A caller that only reads gets the file the system opens.
+        let path = if opts.read_only {
+            config_file::absolutize_as_opened(path)?
+        } else {
             config_file::refuse_parent_dir_out_of_link("write", path)?;
-        }
-        let path = path.absolutize()?.to_path_buf();
+            path.absolutize()?.to_path_buf()
+        };
         if path.is_file() {
             return Ok(path);
         } else if path.is_dir() {
