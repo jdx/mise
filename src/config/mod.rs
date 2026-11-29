@@ -8358,20 +8358,22 @@ pub fn is_glob_pattern(pattern: &str) -> bool {
 
 /// Expand a task include like `expand_task_include`, but when safe mode bounds it, skip a glob
 /// whose fixed folder already resolves outside the project before walking that folder: a large
-/// folder outside would otherwise be scanned only for every match to be dropped. Callers still
-/// check each match, since a link below a folder inside the project can lead outside. A folder
-/// that `excludes` covers as written gives no tasks either way, as every match below it is
-/// excluded as written too, so it is dropped without counting as skipped by safe mode, which
-/// would stop `mise prune` and `mise lock` from cleaning up. A folder excluded only once its
-/// links are followed is not dropped for that: a match below it can be a link to a folder no
-/// exclude covers, so its matches are checked one by one like any other.
+/// folder outside would otherwise be scanned only for every match to be dropped. Below that
+/// folder the glob does not enter a link to a folder outside the project either (see
+/// [`glob_task_include_within`]). Callers still check each match, since a match can itself be
+/// a link that leads outside. A folder that `excludes` covers as written gives no tasks either
+/// way, as every match below it is excluded as written too, so it is dropped without counting
+/// as skipped by safe mode, which would stop `mise prune` and `mise lock` from cleaning up. A
+/// folder excluded only once its links are followed is not dropped for that: a match below it
+/// can be a link to a folder no exclude covers, so its matches are checked one by one like any
+/// other.
 fn expand_bounded_task_include(
     dir: &Path,
     pattern: &str,
     excludes: &[PathBuf],
     bounds: Option<&[PathBuf]>,
 ) -> Vec<PathBuf> {
-    if bounds.is_some() {
+    if let Some(bounds) = bounds {
         let replaced = file::replace_path(pattern);
         let replaced = replaced.to_string_lossy();
         if is_glob_pattern(&replaced) {
@@ -8380,14 +8382,168 @@ fn expand_bounded_task_include(
                 let parent = dir.join(literal);
                 if parent.is_dir()
                     && (is_task_path_excluded_as_written(&parent, excludes)
-                        || skip_task_file_outside(&parent, bounds))
+                        || skip_task_file_outside(&parent, Some(bounds)))
                 {
                     return vec![];
                 }
             }
+            if let Some(paths) = glob_task_include_within(dir, &replaced, excludes, bounds) {
+                return paths;
+            }
         }
     }
     expand_task_include(dir, pattern)
+}
+
+/// One component of a task include glob below its fixed folder.
+enum TaskGlobSegment {
+    /// `**`: any number of folders, none included.
+    AnyFolders,
+    Name(glob::Pattern),
+}
+
+/// The paths below `dir` that the task include glob `pattern` matches, as `glob` finds them,
+/// but found walking only the folders the glob can match in, and never entering a link to a
+/// folder outside `bounds` (see [`safe_mode_task_include_bounds`]): safe mode drops every
+/// match in such a folder, and listing it first can take long on one that is not the
+/// project's. A link that is itself a match is still returned, for the caller to judge, and a
+/// folder `excludes` covers as written is skipped without counting as skipped by safe mode, as
+/// in [`expand_bounded_task_include`]. `None` when the glob climbs with `..` or is not one
+/// this can walk; the caller then expands it as usual.
+fn glob_task_include_within(
+    dir: &Path,
+    pattern: &str,
+    excludes: &[PathBuf],
+    bounds: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    let literal = glob_literal_parent(pattern);
+    let root = dir.join(&literal);
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    let segments = Path::new(pattern)
+        .components()
+        .skip(literal.components().count())
+        .map(|component| match component {
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name == "**" {
+                    Some(TaskGlobSegment::AnyFolders)
+                } else if name.contains("**") || (name.starts_with('.') && is_glob_pattern(name)) {
+                    None
+                } else {
+                    glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
+                }
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Left to `glob`, which matches differently there: a wildcard that starts with a dot (which
+    // also matches `.` and `..`, above) and a `**` at the end (only folders, its own included).
+    if matches!(segments.last(), Some(TaskGlobSegment::AnyFolders) | None) {
+        return None;
+    }
+    if !root.is_dir() {
+        return Some(vec![]);
+    }
+    let names_below_root = |path: &Path| -> Vec<String> {
+        path.strip_prefix(&root)
+            .unwrap_or(path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+    let recursive = segments
+        .iter()
+        .any(|segment| matches!(segment, TaskGlobSegment::AnyFolders));
+    let mut walk = WalkDir::new(&root)
+        .follow_links(true)
+        .sort_by_file_name()
+        .max_depth(if recursive {
+            usize::MAX
+        } else {
+            segments.len()
+        })
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || task_glob_leads_on(&names_below_root(entry.path()), &segments, options)
+        });
+    let mut paths = vec![];
+    while let Some(entry) = walk.next() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let path = entry.path();
+        let matched = task_glob_matches(&names_below_root(path), &segments, options)
+            && !(pattern.ends_with(std::path::is_separator) && !entry.file_type().is_dir());
+        if matched {
+            paths.push(path.to_path_buf());
+        }
+        // Only a link leaves the folder it is in: below a folder that stays inside the
+        // bounds, anything else does too.
+        if entry.path_is_symlink() && entry.file_type().is_dir() {
+            let resolved = file::desymlink_path(path);
+            if !bounds.iter().any(|bound| resolved.starts_with(bound)) {
+                if !matched && !is_task_path_excluded_as_written(path, excludes) {
+                    skip_task_file_outside(path, Some(bounds));
+                }
+                walk.skip_current_dir();
+            }
+        }
+    }
+    // `glob` returns all matches by name within each folder; the walk visits a folder's
+    // matches before those below it, so sorting the paths gives the same order.
+    paths.sort();
+    Some(paths)
+}
+
+/// Whether the path below a task include glob's fixed folder named by `names` is the start of
+/// a path `segments` matches (or one itself).
+fn task_glob_leads_on(
+    names: &[String],
+    segments: &[TaskGlobSegment],
+    options: glob::MatchOptions,
+) -> bool {
+    match (names.split_first(), segments.split_first()) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some((_, rest)), Some((TaskGlobSegment::AnyFolders, after))) => {
+            task_glob_leads_on(names, after, options) || task_glob_leads_on(rest, segments, options)
+        }
+        (Some((name, rest)), Some((TaskGlobSegment::Name(pattern), after))) => {
+            pattern.matches_with(name, options) && task_glob_leads_on(rest, after, options)
+        }
+    }
+}
+
+/// Whether `segments` matches the path below a task include glob's fixed folder named by
+/// `names`.
+fn task_glob_matches(
+    names: &[String],
+    segments: &[TaskGlobSegment],
+    options: glob::MatchOptions,
+) -> bool {
+    match (names.split_first(), segments.split_first()) {
+        (None, None) => true,
+        (_, Some((TaskGlobSegment::AnyFolders, after)))
+            if task_glob_matches(names, after, options) =>
+        {
+            true
+        }
+        (Some((_, rest)), Some((TaskGlobSegment::AnyFolders, _))) => {
+            task_glob_matches(rest, segments, options)
+        }
+        (Some((name, rest)), Some((TaskGlobSegment::Name(pattern), after))) => {
+            pattern.matches_with(name, options) && task_glob_matches(rest, after, options)
+        }
+        _ => false,
+    }
 }
 
 /// Expand a task include pattern (which may be a glob) to a list of paths
