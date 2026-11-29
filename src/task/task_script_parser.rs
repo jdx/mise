@@ -59,6 +59,9 @@ pub(super) struct TaskScriptParser {
     /// The template functions quote their values for the shell that reads the script, which
     /// [`rendered_script_shell`] picks.
     run_shell: Option<String>,
+    /// Only the spec is wanted, so a `run` script that fails to render is skipped rather
+    /// than reported: the run renders it again, with the task's tools installed.
+    spec_only: bool,
 }
 
 impl TaskScriptParser {
@@ -68,7 +71,13 @@ impl TaskScriptParser {
             extras: TaskTemplateExtras::default(),
             baseline: None,
             run_shell: None,
+            spec_only: false,
         }
+    }
+
+    pub(super) fn with_spec_only(mut self, spec_only: bool) -> Self {
+        self.spec_only = spec_only;
+        self
     }
 
     pub(super) fn with_run_shell(mut self, shell: Option<String>) -> Self {
@@ -840,7 +849,18 @@ impl TaskScriptParser {
         let usage_ctx = Self::make_usage_ctx_from_spec_defaults(&spec_from_field);
         tera_ctx.insert("usage", &usage_ctx);
 
-        let scripts = if scripts_have_template {
+        let scripts = if scripts_have_template && self.spec_only {
+            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
+            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
+                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                    trace!(
+                        "task {}: script not rendered for its spec: {err}",
+                        task.name
+                    );
+                }
+            }
+            vec![]
+        } else if scripts_have_template {
             scripts
                 .iter()
                 .map(|s| {

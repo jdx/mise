@@ -2135,8 +2135,28 @@ impl Task {
         env: &EnvMap,
         extras: TaskTemplateExtras,
     ) -> Result<(usage::Spec, Vec<String>)> {
-        let parse = self.parse_usage_spec_with_vars_unscoped(config, cwd, env, extras);
+        let parse = self.parse_usage_spec_with_vars_unscoped(config, cwd, env, extras, false);
         in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    /// The task's usage spec, for reading its argument values before it runs (to render
+    /// `sources`, `outputs` or dependencies). Its `run` scripts render only so that `arg()`,
+    /// `option()` and `flag()` declare their args, and one that fails to render is left for
+    /// the run to report: the task's own `tools` are not installed yet, so a script that
+    /// reads `{{ tools.<name> }}` cannot render here (#16234).
+    pub(crate) async fn parse_usage_spec_for_values(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+    ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_with_vars_unscoped(
+            config,
+            None,
+            env,
+            TaskTemplateExtras::default(),
+            true,
+        );
+        Ok(in_task_template_scope(self.is_operators(), parse).await?.0)
     }
 
     async fn parse_usage_spec_with_vars_unscoped(
@@ -2145,6 +2165,7 @@ impl Task {
         cwd: Option<PathBuf>,
         env: &EnvMap,
         extras: TaskTemplateExtras,
+        spec_only: bool,
     ) -> Result<(usage::Spec, Vec<String>)> {
         let mut env = env.clone();
         if !self.raw_args {
@@ -2171,6 +2192,7 @@ impl Task {
             let (scripts, spec) = self
                 .make_script_parser(config, parser_dir, extras)
                 .await
+                .with_spec_only(spec_only)
                 .parse_run_scripts(config, self, &scripts_only, &env)
                 .await?;
             (spec, scripts)
@@ -4500,10 +4522,7 @@ async fn parse_usage_values(
 ) -> Result<IndexMap<String, tera::Value>> {
     let ts = config.get_toolset().await?;
     let env = ts.full_env(config).await?;
-    let (spec, _) = match task
-        .parse_usage_spec_with_vars(config, None, &env, TaskTemplateExtras::default())
-        .await
-    {
+    let spec = match task.parse_usage_spec_for_values(config, &env).await {
         Ok(parsed) => parsed,
         Err(err) if tolerate_spec_error => {
             trace!("Usage parser bypassed, spec failed to load: {err}");
