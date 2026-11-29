@@ -427,7 +427,8 @@ or `pre-*` hook starts. A hook that is running gets the signal and up to 10
 seconds to finish, with the commands it started, before mise kills it, so a
 cleanup hook does not overlap it. Then the `post-host` hooks of hosts that had
 started and the `post-run` hook still run. Press Ctrl-C again to stop those
-too.
+too. A hook that is killed by one of those signals, or exits with 129,
+130, or 143, stops the run the same way.
 
 These are commands from your config that run on this machine, so they follow
 the same trust rules as tasks: mise reads `[bootstrap]` only from

@@ -219,6 +219,14 @@ impl ControllerHooks {
         match (result, post) {
             (result, Ok(())) => result,
             (Ok(_), Err(error)) => Err(error),
+            // an interrupt wins, so the run stops whichever part saw it
+            (Err(error), Err(post))
+                if mise_util::exit::requested_exit_code(&error).is_none()
+                    && mise_util::exit::requested_exit_code(&post).is_some() =>
+            {
+                warn!("{}: {error:#}", host.name);
+                Err(post)
+            }
             (Err(error), Err(post)) => {
                 warn!("{}: {post:#}", host.name);
                 Err(error)
@@ -418,6 +426,16 @@ fn check_status(command: &str, status: std::process::ExitStatus) -> Result<()> {
         }
     }
     if !status.success() {
+        // a shell that caught the interrupt exits with 128 plus the signal,
+        // and may do so before this process has seen the signal itself
+        let code = status
+            .code()
+            .filter(|code| matches!(code, 129 | 130 | 143))
+            .or_else(|| mise_util::cancel::is_cancelled().then_some(130));
+        if let Some(code) = code {
+            mise_util::cancel::note_signal();
+            return Err(mise_util::exit::request(code));
+        }
         let first = command.lines().next().unwrap_or_default();
         bail!("`{first}` exited with {status}");
     }
@@ -644,6 +662,25 @@ mod tests {
             let hooks = hooks("pre-host = \"kill -INT $$\"").for_run(false, vec!["good".into()]);
             let error = hooks
                 .around_host(&host("good"), None, async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                mise_util::exit::requested_exit_code(&error),
+                Some(130),
+                "{error:#}"
+            );
+            assert!(mise_util::cancel::is_cancelled());
+            mise_util::cancel::reset();
+        }
+
+        #[tokio::test]
+        async fn an_interrupt_in_post_host_wins_over_a_failed_apply() {
+            let _turn = TURN.lock().await;
+            let hooks = hooks("post-host = \"exit 130\"").for_run(false, vec!["good".into()]);
+            let error = hooks
+                .around_host(&host("good"), None, async {
+                    Err::<(), _>(eyre!("apply broke"))
+                })
                 .await
                 .unwrap_err();
             assert_eq!(

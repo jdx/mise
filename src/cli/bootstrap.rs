@@ -5669,10 +5669,15 @@ impl BootstrapRemote {
                     (failed, skipped)
                 },
             );
-            let outcome = system::remote_hooks::RunOutcome {
-                success: false,
-                failed,
-                skipped,
+            // after an interrupt the lists are empty, as when one stops the hosts
+            let outcome = if is_interrupt(&error) {
+                system::remote_hooks::RunOutcome::default()
+            } else {
+                system::remote_hooks::RunOutcome {
+                    success: false,
+                    failed,
+                    skipped,
+                }
             };
             if let Err(post) = controller_hooks.post_run(&outcome).await {
                 error!("{post:#}");
