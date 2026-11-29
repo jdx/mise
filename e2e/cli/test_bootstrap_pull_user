@@ -101,3 +101,10 @@ assert "cat ~/.as-user-dotfile" "hello"
 assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run two <'$PWD/config.tar'"
 assert "cat ~/.as-user-dotfile" "again"
 assert_fail "test -e '$state/bootstrap-user/config/from-a-part'"
+
+# a dry run previews from a staging copy and leaves the live one alone
+echo dry >"$config/dotfile"
+tar -C "$config" -cf "$PWD/config.tar" .
+assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run three --dry-run <'$PWD/config.tar'"
+assert "cat '$state/bootstrap-user/config/dotfile'" "again"
+assert "cat ~/.as-user-dotfile" "again"

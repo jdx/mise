@@ -106,7 +106,14 @@ impl BootstrapAsUser {
         let run_file = ceiling.join("run");
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
-        if !same_run {
+        // A dry run previews from the staging copy: dotfiles linked into the
+        // live copy must not change before a real apply.
+        let workdir = if self.dry_run {
+            staging.path().to_path_buf()
+        } else {
+            config.clone()
+        };
+        if !same_run && !self.dry_run {
             let old = ceiling.join(".config-old");
             if old.exists() {
                 std::fs::remove_dir_all(&old)?;
@@ -114,13 +121,16 @@ impl BootstrapAsUser {
             if config.exists() {
                 std::fs::rename(&config, &old)?;
             }
-            std::fs::rename(staging.keep(), &config)
+            std::fs::rename(staging.path(), &config)
                 .wrap_err_with(|| format!("creating {}", config.display()))?;
             if old.exists() {
                 std::fs::remove_dir_all(&old)?;
             }
             std::fs::write(&run_file, &self.run)?;
         }
+        // kept until the part finishes; a staging copy that replaced the
+        // live one has been renamed away already
+        let _staging = staging;
         let flags = PartFlags {
             dry_run: self.dry_run,
             update: self.update,
@@ -131,10 +141,10 @@ impl BootstrapAsUser {
         let status = Command::new(std::env::current_exe()?)
             .args(["bootstrap", "--yes", "--only", &self.part])
             .args(flags.args())
-            .current_dir(&config)
+            .current_dir(&workdir)
             .stdin(Stdio::null())
             // the copy is what the root bootstrap trusted
-            .env("MISE_TRUSTED_CONFIG_PATHS", &config)
+            .env("MISE_TRUSTED_CONFIG_PATHS", &workdir)
             .env("MISE_CEILING_PATHS", &ceiling)
             // the account's own global config is not part of what the root
             // bootstrap applies

@@ -141,7 +141,9 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Linux systemd user units are skipped, as they
-are under `sudo mise bootstrap`.
+are under `sudo mise bootstrap`. Package and settings plugins also run as
+root, so a plugin whose `requires` names a tool from `[tools]` does not find
+the copy the account's tools part installed.
 
 The account must exist when you run `install`, and must not be root. The
 mise executable must be one the account can run, which a root-owned

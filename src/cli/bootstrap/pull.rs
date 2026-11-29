@@ -1103,7 +1103,14 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     // config search walks up from the canonical checkout, so the ceiling must
     // be canonical too: macOS's /var is a link to /private/var
     let ceiling = dunce::canonicalize(&paths.dir)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    // a self-update replaces the executable it runs, which must be the one
+    // the service runs, even when someone runs `pull run` with another mise
+    let exe = if pin.self_update {
+        pin.mise_bin.clone()
+    } else {
+        std::env::current_exe()?
+    };
+    let mut command = Command::new(exe);
     command.args(["bootstrap", "--yes"]);
     if pin.self_update {
         command.arg("--self-update");

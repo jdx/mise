@@ -3213,10 +3213,16 @@ impl Bootstrap {
                 .await?;
             let files = system::files::files_from_config(&config)?;
             let edits = system::edits::edits_from_config(&config)?;
-            if files.is_empty() && edits.is_empty() {
+            // a prune removes the account's dotfiles that are no longer declared
+            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
                 debug!("bootstrap: no [dotfiles] entries configured, skipping");
             } else {
                 as_user::run_part(user, BootstrapPart::Dotfiles, part_flags)?;
+            }
+            // as in the branch below: a hook may have changed root's config
+            if !self.dry_run {
+                config = Config::reset().await?;
+                hooks = system::hooks_from_config(&config);
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
                 .await?;
