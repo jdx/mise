@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+# With the paranoid config category, a task's script is trusted by its content.
+# A pipe put in an approved script's place is not hashed: the trust check opens
+# only a regular file, without blocking, so commands that look at the task end
+# instead of waiting on the pipe.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p scripts
+cat <<'TOML' >mise.toml
+[tasks.build]
+file = "scripts/build.sh"
+TOML
+cat <<'SH' >scripts/build.sh
+#!/usr/bin/env bash
+#USAGE flag "--fast"
+echo built
+SH
+chmod +x scripts/build.sh
+
+export MISE_PARANOID=config
+mise trust mise.toml
+mise trust scripts/build.sh
+assert_contains "mise tasks --usage" "--fast"
+
+rm scripts/build.sh
+mkfifo scripts/build.sh
+assert_succeed "timeout 20 mise tasks --usage >/dev/null 2>&1"
+assert_succeed "timeout 20 mise __complete_word__ --shell fish --line 'mise run build ' >/dev/null 2>&1"
+assert_fail "timeout 20 mise run build"

@@ -1831,7 +1831,7 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
             && path.is_file()
             && !looks_like_config_file(path));
     let hash = if env_file || paranoid.config() || (paranoid.env_files() && path.is_file()) {
-        Some(hash::file_hash_sha256(path, None)?)
+        Some(hash_of_regular_file(path)?)
     } else {
         None
     };
@@ -2697,10 +2697,28 @@ impl TrustRecord {
         };
         let current = match hash_of_read_content(path) {
             Some(read) => read,
-            None => hash::file_hash_sha256(path, None)?,
+            None => hash_of_regular_file(path)?,
         };
         Ok(hash == current)
     }
+}
+
+/// The sha256 of the file at `path`, read as a config file is: only a regular file, opened
+/// without blocking, and no more than [`crate::file::CONFIG_FILE_LIMIT`]. A trust check runs
+/// before the file is read for use, where a pipe put in an approved file's place would
+/// otherwise hang completion and every other command that only looks at a task.
+fn hash_of_regular_file(path: &Path) -> eyre::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = crate::file::open_regular_file(path)
+        .map_err(|err| eyre::eyre!("hashing {}: {err}", display_path(path)))?;
+    let mut body = Vec::new();
+    file.take(crate::file::CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > crate::file::CONFIG_FILE_LIMIT {
+        eyre::bail!("not hashing {}: it is too large", display_path(path));
+    }
+    Ok(hex::encode(Sha256::digest(&body)))
 }
 
 thread_local! {
