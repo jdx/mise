@@ -324,7 +324,7 @@ pub async fn plan(
             }
         }
     }
-    let checks = super::expect::from_config(config);
+    let checks = super::expect::from_config(config)?;
     if super::expect::is_available() && !checks.is_empty() {
         match super::expect::status(&checks) {
             Ok(statuses) => {

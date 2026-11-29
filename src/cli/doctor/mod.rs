@@ -852,7 +852,14 @@ impl Doctor {
                     .push(format!("failed to check macOS power settings: {err}")),
             }
         }
-        let checks = expect::from_config(config);
+        let checks = match expect::from_config(config) {
+            Ok(checks) => checks,
+            Err(err) => {
+                self.warnings
+                    .push(format!("failed to read macOS host checks: {err}"));
+                return;
+            }
+        };
         if expect::is_available() && !checks.is_empty() {
             match expect::status(&checks) {
                 Ok(statuses) => {

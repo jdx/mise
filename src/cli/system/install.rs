@@ -48,7 +48,7 @@ pub(crate) fn apply_macos_host(
             ));
         }
     }
-    let checks = expect::from_config(config);
+    let checks = expect::from_config(config)?;
     if !checks.is_empty() {
         if expect::is_available() {
             // a check that cannot run is reported like a failed one, after

@@ -81,16 +81,22 @@ pub fn unavailable_reason() -> String {
 }
 
 /// The merged `[bootstrap.settings.macos.power]`: names union across the config
-/// hierarchy, and a more local config sets a name's value.
+/// hierarchy, and a more local config sets a name's value. Independent
+/// bootstrap roots (`[bootstrap].config_roots`) each merge on their own, and
+/// two roots that set one name to different values are an error.
 pub fn requests_from_config(config: &Config) -> Result<Vec<PowerSetting>> {
-    let mut merged = IndexMap::new();
-    // config_files is ordered local -> global; reverse for global -> local
-    for cf in config.config_files().values().rev() {
-        if let Some(sys) = cf.bootstrap_config() {
-            for (name, value) in sys.macos.power {
-                merged.insert(name, value.as_pmset());
+    let mut merged: IndexMap<String, i64> = IndexMap::new();
+    for config_files in config.bootstrap_config_maps() {
+        let mut root = IndexMap::new();
+        // config_files is ordered local -> global; reverse for global -> local
+        for cf in config_files.values().rev() {
+            if let Some(sys) = cf.bootstrap_config() {
+                for (name, value) in sys.macos.power {
+                    root.insert(name, value.as_pmset());
+                }
             }
         }
+        merge_root(&mut merged, root)?;
     }
     merged
         .into_iter()
@@ -99,6 +105,21 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<PowerSetting>> {
             Ok(PowerSetting { name, value })
         })
         .collect()
+}
+
+fn merge_root(merged: &mut IndexMap<String, i64>, root: IndexMap<String, i64>) -> Result<()> {
+    for (name, value) in root {
+        match merged.get(&name) {
+            Some(existing) if *existing != value => bail!(
+                "[bootstrap.settings.macos.power]: bootstrap config roots set {name} to both {existing} and {value}"
+            ),
+            Some(_) => {}
+            None => {
+                merged.insert(name, value);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -348,6 +369,20 @@ AC Power:
             pmset_args(&[setting("sleep", 0), setting("autorestart", 1)]),
             ["-a", "sleep", "0", "autorestart", "1"]
         );
+    }
+
+    #[test]
+    fn config_roots_agree_or_conflict() {
+        let mut merged = IndexMap::new();
+        merge_root(&mut merged, IndexMap::from([("sleep".into(), 0)])).unwrap();
+        merge_root(
+            &mut merged,
+            IndexMap::from([("sleep".into(), 0), ("womp".into(), 1)]),
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        let err = merge_root(&mut merged, IndexMap::from([("sleep".into(), 1)])).unwrap_err();
+        assert!(err.to_string().contains("sleep to both 0 and 1"), "{err}");
     }
 
     #[test]

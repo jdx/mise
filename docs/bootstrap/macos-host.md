@@ -59,7 +59,10 @@ mise bootstrap macos defaults apply --dry-run
 ```
 
 Run `man pmset` for the settings your Mac has. Across config files, a more
-local config sets a name's value, and names from every file apply.
+local config sets a name's value, and names from every file apply. Roots that
+`[bootstrap].config_roots` selects all apply too; two roots that give one name
+different values are an error, and so are two roots that expect different
+states for one host check.
 
 ## System-wide preferences {#system-preferences}
 

@@ -3,7 +3,9 @@
 //! at the screen. Status reports drift, and apply fails with how to fix it by
 //! hand.
 
-use eyre::Result;
+use std::fmt;
+
+use eyre::{Result, bail};
 use serde::Serialize;
 
 pub use mise_config::bootstrap::{MacosAutoLogin, MacosExpectTomlConfig};
@@ -54,15 +56,42 @@ pub fn unavailable_reason() -> String {
 
 /// The merged `[bootstrap.settings.macos.expect]`: a more local config sets
 /// each check it declares.
-pub fn from_config(config: &Config) -> MacosExpectTomlConfig {
+pub fn from_config(config: &Config) -> Result<MacosExpectTomlConfig> {
     let mut merged = MacosExpectTomlConfig::default();
-    // config_files is ordered local -> global; take the most local value
-    for cf in config.config_files().values() {
-        if let Some(sys) = cf.bootstrap_config() {
-            merged.fill(sys.macos.expect);
+    for config_files in config.bootstrap_config_maps() {
+        let mut root = MacosExpectTomlConfig::default();
+        // config_files is ordered local -> global; take the most local value
+        for cf in config_files.values() {
+            if let Some(sys) = cf.bootstrap_config() {
+                root.fill(sys.macos.expect);
+            }
         }
+        merge_root(&mut merged, root)?;
     }
-    merged
+    Ok(merged)
+}
+
+/// Adds one independent bootstrap root's checks. Roots that expect different
+/// states of one check cannot both pass, so that is an error.
+fn merge_root(merged: &mut MacosExpectTomlConfig, root: MacosExpectTomlConfig) -> Result<()> {
+    fn one<T: PartialEq + fmt::Debug>(
+        name: &str,
+        merged: &mut Option<T>,
+        root: Option<T>,
+    ) -> Result<()> {
+        match (merged.as_ref(), root) {
+            (Some(existing), Some(value)) if *existing != value => bail!(
+                "[bootstrap.settings.macos.expect]: bootstrap config roots expect different values for {name}: {existing:?} and {value:?}"
+            ),
+            (None, Some(value)) => *merged = Some(value),
+            _ => {}
+        }
+        Ok(())
+    }
+    one("filevault", &mut merged.filevault, root.filevault)?;
+    one("auto_login", &mut merged.auto_login, root.auto_login)?;
+    one("screen_lock", &mut merged.screen_lock, root.screen_lock)?;
+    Ok(())
 }
 
 /// The checks `expect` declares, in a fixed order, without their results.
@@ -127,7 +156,7 @@ pub fn ensure(statuses: &[ExpectStatus]) -> Result<()> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    eyre::bail!(
+    bail!(
         "{} macOS host check(s) in [bootstrap.settings.macos.expect] failed; mise cannot change these:\n{lines}",
         failed.len()
     )
@@ -232,6 +261,7 @@ fn on_off(value: bool) -> &'static str {
 /// login or restart, count as on.
 fn filevault_is_on(status: &str) -> bool {
     !status.starts_with("FileVault is Off")
+        || status.contains("in progress")
         || status.contains("will be enabled")
         || status.contains("Deferred enablement")
 }
@@ -301,7 +331,7 @@ impl Probe for SystemProbe {
 fn command(program: &str, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new(program).args(args).output()?;
     if !output.status.success() {
-        eyre::bail!(
+        bail!(
             "{program} {} failed with {}: {}",
             args.join(" "),
             output.status,
@@ -417,6 +447,39 @@ mod tests {
     }
 
     #[test]
+    fn config_roots_agree_or_conflict() {
+        let mut merged = MacosExpectTomlConfig::default();
+        merge_root(
+            &mut merged,
+            MacosExpectTomlConfig {
+                filevault: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        merge_root(
+            &mut merged,
+            MacosExpectTomlConfig {
+                filevault: Some(false),
+                screen_lock: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.filevault, Some(false));
+        assert_eq!(merged.screen_lock, Some(false));
+        let err = merge_root(
+            &mut merged,
+            MacosExpectTomlConfig {
+                screen_lock: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("screen_lock"), "{err}");
+    }
+
+    #[test]
     fn filevault_in_transition() {
         assert!(filevault_is_on("FileVault is On."));
         assert!(filevault_is_on(
@@ -424,6 +487,13 @@ mod tests {
         ));
         assert!(filevault_is_on(
             "Decryption in progress: Percent completed = 40"
+        ));
+        // `fdesetup status` lines as the probe joins them
+        assert!(filevault_is_on(
+            "FileVault is Off. Decryption in progress: Percent completed = 40"
+        ));
+        assert!(filevault_is_on(
+            "FileVault is On. Encryption in progress: Percent completed = 3"
         ));
         assert!(filevault_is_on(
             "FileVault is Off. Deferred enablement appears to be active for user 'unknown'"

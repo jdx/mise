@@ -6871,7 +6871,7 @@ fn macos_host_status(
         }
         json!({ "available": true, "entries": entries })
     };
-    let checks = expect::from_config(config);
+    let checks = expect::from_config(config)?;
     let expect_json = if checks.is_empty() {
         json!({ "entries": [] })
     } else if !expect::is_available() {
