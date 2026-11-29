@@ -82,13 +82,14 @@ pub fn binary_name(plugin: &str) -> String {
 /// How to get a plugin binary, for an error that says it is missing.
 pub fn install_hint(plugin: &str) -> String {
     let binary = binary_name(plugin);
-    // the plugins with a mise registry entry, which is named after the binary
-    let in_registry = match plugin {
-        "se" | "yubikey" => true,
-        "tpm" => cfg!(target_os = "linux"),
-        _ => false,
+    // the plugins with a mise registry entry on this platform, each named
+    // after its binary (age-plugin-tpm is published for Linux only)
+    const IN_REGISTRY: &[&str] = if cfg!(target_os = "linux") {
+        &["se", "tpm", "yubikey"]
+    } else {
+        &["se", "yubikey"]
     };
-    if in_registry {
+    if IN_REGISTRY.contains(&plugin) {
         format!(
             "{binary} was not found on PATH or among the tools mise installed; install it with `mise use -g {binary}`"
         )
