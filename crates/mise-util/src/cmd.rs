@@ -338,6 +338,8 @@ pub struct CmdLineRunner<'a> {
     inherit_env: bool,
     stdio: PendingStdio,
     kill_on_drop: bool,
+    /// The arguments to show in place of the real ones, see [`Self::display_args`].
+    display_args: Option<Vec<String>>,
     /// Indices of the arguments added with `raw_arg`, which a Ctrl+C group
     /// leader has to add the same way.
     #[cfg(windows)]
@@ -1106,6 +1108,7 @@ impl<'a> CmdLineRunner<'a> {
             inherit_env: true,
             stdio: PendingStdio::defaults(),
             kill_on_drop: false,
+            display_args: None,
             #[cfg(windows)]
             raw_args: Vec::new(),
             #[cfg(windows)]
@@ -1234,6 +1237,15 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Show `args` instead of the real arguments wherever this command is displayed (its debug
+    /// line and errors). For arguments that were escaped after their values were known, such as
+    /// a cmd.exe command line: escaping can change a secret's text so the redactor no longer
+    /// finds it, so the caller builds the same arguments from redacted values.
+    pub fn display_args(mut self, args: Vec<String>) -> Self {
+        self.display_args = Some(args);
+        self
+    }
+
     pub fn redact(mut self, redactions: impl IntoIterator<Item = String>) -> Self {
         self.redactor = self.redactor.with_additional(redactions);
         self
@@ -1325,6 +1337,7 @@ impl<'a> CmdLineRunner<'a> {
             self.cmd = command.into();
             self.stdio = PendingStdio::defaults();
             self.inherit_env = false;
+            self.display_args = None;
             #[cfg(windows)]
             self.raw_args.clear();
         }
@@ -2874,7 +2887,10 @@ pub fn raw_write_lock_blocking() -> tokio::sync::RwLockWriteGuard<'static, ()> {
 /// as basic-auth userinfo on the URL), so redacting where the string is built
 /// covers every consumer instead of asking each one to remember.
 fn display_command(runner: &CmdLineRunner<'_>) -> String {
-    let args = runner.get_args().join(" ");
+    let args = match &runner.display_args {
+        Some(args) => args.join(" "),
+        None => runner.get_args().join(" "),
+    };
     crate::redactions::redact_global(&format!("{} {args}", runner.get_program()))
 }
 

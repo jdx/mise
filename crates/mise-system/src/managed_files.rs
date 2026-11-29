@@ -106,6 +106,15 @@ pub(crate) enum PrivilegedAction {
         path: PathBuf,
         recursive: bool,
     },
+    /// Write machine-wide macOS preferences, the ones in /Library/Preferences.
+    WriteSystemPreferences {
+        domain: String,
+        values: Vec<crate::defaults::SystemPreference>,
+    },
+    /// Change macOS power settings with `pmset -a`.
+    SetPower {
+        settings: Vec<crate::power::PowerSetting>,
+    },
     /// Turn Spotlight indexing on or off for every mounted volume with
     /// `mdutil -a -i`.
     SetSpotlightIndexing {
@@ -1548,9 +1557,11 @@ impl PrivilegedAction {
                 recursive: true, ..
             } => Ok(true),
             Self::RemoveFile { .. } | Self::RemoveDirectory { .. } => Ok(false),
-            // mdutil does not fail with a permission error that could be
-            // retried: it needs root from the start.
-            Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
+            // Core Foundation and pmset do not fail with a permission error that
+            // could be retried: they need root from the start.
+            Self::WriteSystemPreferences { .. }
+            | Self::SetPower { .. }
+            | Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
         }
     }
 
@@ -1569,6 +1580,22 @@ impl PrivilegedAction {
                 "remove directory {}{}",
                 path.display(),
                 if *recursive { " recursively" } else { "" }
+            ),
+            Self::WriteSystemPreferences { domain, values } => format!(
+                "write system preferences {} in {domain}",
+                values
+                    .iter()
+                    .map(|value| value.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::SetPower { settings } => format!(
+                "set power settings {}",
+                settings
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ),
             Self::SetSpotlightIndexing { enabled } => format!(
                 "turn Spotlight indexing {}",
@@ -1677,6 +1704,10 @@ impl PrivilegedAction {
             Self::RemoveDirectory { path, recursive } => {
                 remove_directory(&validate_privileged_target(path)?, *recursive)
             }
+            Self::WriteSystemPreferences { domain, values } => {
+                crate::defaults::write_system_preferences(domain, values)
+            }
+            Self::SetPower { settings } => crate::power::set(settings),
             Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
         }
     }

@@ -46,7 +46,7 @@ use eyre::bail;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
-use crate::defaults::{DefaultsRequest, DefaultsValue, HostScope, canonical_domain};
+use crate::defaults::{DefaultsRequest, DefaultsScope, DefaultsValue, HostScope, canonical_domain};
 use crate::host::{Config, ConfigMap};
 use crate::launchd::{LaunchdRequest, LaunchdTomlConfig};
 use crate::launchd_daemons::{LaunchdDaemonRequest, LaunchdDaemonTomlConfig};
@@ -73,6 +73,7 @@ pub mod deps;
 pub mod dotfile_groups;
 pub mod driver;
 pub mod edits;
+pub mod expect;
 pub mod files;
 #[cfg(target_os = "linux")]
 pub mod firewall;
@@ -97,6 +98,7 @@ pub use packages::options::{AppDeclaration, AppSpec};
 pub use packages::options::{
     ManagerPackageOptions, brew_tap_name, validate_app_cask, validate_app_declaration,
 };
+pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
 pub mod remote_exec;
@@ -271,6 +273,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         below(&mut self.remote.exclude, remote.exclude);
         fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
+        fill(&mut self.remote.forward, remote.forward);
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in
@@ -311,6 +314,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         let mut shared_entries = macos.defaults_entries;
         shared_entries.retain(|entry| {
             !(entry.host == HostScope::Any
+                && entry.scope == DefaultsScope::User
                 && entry.path.is_none()
                 && own_keys.contains(&(
                     canonical_domain(&entry.domain).to_string(),
@@ -322,6 +326,8 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
         self.macos.spotlight.indexing = self.macos.spotlight.indexing.or(macos.spotlight.indexing);
         fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
+        fill(&mut self.macos.power, macos.power);
+        self.macos.expect.fill(macos.expect);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {
                 lower.apps.append(&mut own.apps);
@@ -1250,7 +1256,13 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
                 let is_dock_apps =
                     dock_apps && key.0 == "com.apple.dock" && key.1 == "persistent-apps";
                 merged.insert(
-                    (canonical_domain(&key.0).into(), key.1, HostScope::Any, None),
+                    (
+                        canonical_domain(&key.0).into(),
+                        key.1,
+                        HostScope::Any,
+                        DefaultsScope::User,
+                        None,
+                    ),
                     (value, is_dock_apps),
                 );
             }
@@ -1260,6 +1272,7 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
                         canonical_domain(&entry.domain).into(),
                         entry.key,
                         entry.host,
+                        entry.scope,
                         entry.path,
                     ),
                     (entry.value, false),
@@ -1268,13 +1281,14 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
         }
     }
     let mut out = vec![];
-    for ((domain, key, host, path), (value, dock_apps)) in merged {
+    for ((domain, key, host, scope, path), (value, dock_apps)) in merged {
         match DefaultsValue::from_toml(&value) {
             Some(value) => out.push(DefaultsRequest {
                 dock_apps,
                 domain,
                 key,
                 host,
+                scope,
                 path,
                 value,
             }),
@@ -1521,6 +1535,7 @@ pub fn macos_defaults_entry_count(macos: &BootstrapMacosTomlConfig) -> usize {
                     canonical_domain(&domain).to_owned(),
                     key,
                     HostScope::Any,
+                    DefaultsScope::User,
                     None,
                 ),
                 value,
@@ -1533,6 +1548,7 @@ pub fn macos_defaults_entry_count(macos: &BootstrapMacosTomlConfig) -> usize {
                 canonical_domain(&entry.domain).to_owned(),
                 entry.key.clone(),
                 entry.host,
+                entry.scope,
                 entry.path.clone(),
             ),
             entry.value.clone(),
@@ -4999,6 +5015,7 @@ value = []"#;
             domain: "NSGlobalDomain".into(),
             key: "KeyRepeat".into(),
             host: HostScope::Current,
+            scope: DefaultsScope::User,
             path: None,
             value: tv("3"),
         });
