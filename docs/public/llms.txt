@@ -142,7 +142,7 @@
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.html): Use [bootstrap.files] and [bootstrap.directories] for paths that need specific content, an owner, a group, or a mode, such as configuration under /etc or a service's data directory.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.html): [bootstrap.secrets] names the secret values your bootstrap needs, such as tokens and passwords, without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.html): Use [bootstrap.services] to keep a program running in the background as your user on Linux, macOS, and Windows, or to start, stop, and enable the Linux systemd units that a package installed.
-- [Linux firewall](https://mise.jdx.dev/bootstrap/firewall.html): Declare a Linux host firewall in [bootstrap.linux.firewall] and mise applies it with nftables, firewalld, or UFW.
+- [Host firewall](https://mise.jdx.dev/bootstrap/firewall.html): Declare a Linux host firewall in [bootstrap.linux.firewall] and mise applies it with nftables, firewalld, or UFW.
 - [Docker Compose projects](https://mise.jdx.dev/bootstrap/compose.html): Use [bootstrap.compose] to keep a Docker Compose project running, stopped, or removed on a host. The same config can install Docker and write the project's files, which suits self-hosted services.
 - [Git repositories](https://mise.jdx.dev/bootstrap/repos.html): Declare Git checkouts in [bootstrap.repos], keyed by where each one should live. mise bootstrap clones missing ones before it applies dotfiles, so a new machine can clone your dotfiles repository and…
 - [Git configuration](https://mise.jdx.dev/bootstrap/git-config.html): [bootstrap.settings.git] sets keys in your global Git configuration, the file git config --global writes: $GIT_CONFIG_GLOBAL, ~/.gitconfig, or $XDG_CONFIG_HOME/git/config (by default…
@@ -255,9 +255,9 @@
 - [mise bootstrap files](https://mise.jdx.dev/cli/bootstrap/files.html): Manage system files and directories declared in [bootstrap]
 - [mise bootstrap files apply](https://mise.jdx.dev/cli/bootstrap/files/apply.html): Create, update, or remove the configured system files and directories
 - [mise bootstrap files status](https://mise.jdx.dev/cli/bootstrap/files/status.html): Show the state of the configured system files and directories
-- [mise bootstrap firewall](https://mise.jdx.dev/cli/bootstrap/firewall.html): Manage the Linux host firewall from [bootstrap.linux.firewall]
-- [mise bootstrap firewall apply](https://mise.jdx.dev/cli/bootstrap/firewall/apply.html): Apply the firewall from [bootstrap.linux.firewall]
-- [mise bootstrap firewall status](https://mise.jdx.dev/cli/bootstrap/firewall/status.html): Show the state of the firewall from [bootstrap.linux.firewall]
+- [mise bootstrap firewall](https://mise.jdx.dev/cli/bootstrap/firewall.html): Manage the host firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
+- [mise bootstrap firewall apply](https://mise.jdx.dev/cli/bootstrap/firewall/apply.html): Apply the firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
+- [mise bootstrap firewall status](https://mise.jdx.dev/cli/bootstrap/firewall/status.html): Show the state of the firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
 - [mise bootstrap linux](https://mise.jdx.dev/cli/bootstrap/linux.html): Manage systemd user units from [bootstrap.linux.systemd.units]
 - [mise bootstrap linux systemd-units](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units.html): Manage systemd user units from [bootstrap.linux.systemd.units]
 - [mise bootstrap linux systemd-units apply](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units/apply.html): Install and start the configured systemd user units

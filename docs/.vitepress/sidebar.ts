@@ -259,7 +259,7 @@ export const sidebar: SidebarItem[] = [
           { text: "System files and directories", link: "/bootstrap/files" },
           { text: "Secret inputs", link: "/bootstrap/secrets" },
           { text: "Services", link: "/bootstrap/services" },
-          { text: "Linux firewall", link: "/bootstrap/firewall" },
+          { text: "Host firewall", link: "/bootstrap/firewall" },
           { text: "Docker Compose projects", link: "/bootstrap/compose" },
         ],
       },
