@@ -577,7 +577,7 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-3. The remaining `files`, then `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
 4. `repos`, then `dotfiles`
 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
 6. `linux-systemd-units`, then `user` (the login shell)
@@ -668,6 +668,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice packages
                 choice accounts
                 choice files
+                choice ssh
                 choice services
                 choice firewall
                 choice compose
@@ -720,6 +721,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice packages
                 choice accounts
                 choice files
+                choice ssh
                 choice services
                 choice firewall
                 choice compose
@@ -783,6 +785,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __inspect-firewall-plan hide=#true effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __read-authorized-keys hide=#true {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __service-exec hide=#true help="Run a user service that carries an environment (Windows, internal)" {
@@ -2125,6 +2130,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice packages
                     choice accounts
                     choice files
+                    choice ssh
                     choice services
                     choice firewall
                     choice compose
@@ -2173,6 +2179,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice packages
                     choice accounts
                     choice files
+                    choice ssh
                     choice services
                     choice firewall
                     choice compose
@@ -2385,6 +2392,38 @@ It does not ask for confirmation.
             flag "-h --help" help="Print help" action=help builtin=#true
             arg "[PLUGIN]…" help="Plugins whose sections to show; all of them by default" required=#false var=#true
         }
+    }
+    cmd ssh subcommand_required=#true help="Manage SSH trust from `[bootstrap.ssh]`" {
+        long_help #"""
+Manage SSH trust from `[bootstrap.ssh]`
+
+`[bootstrap.ssh.authorized_keys.<user>]` sets the public keys that may log
+in as a user, in `~<user>/.ssh/authorized_keys`. `mode = "ensure"` adds the
+declared keys and keeps the others; `mode = "exact"` removes every key the
+config does not declare, after saving the old file next to it.
+`[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
+`~/.ssh/config` and leaves the rest of the file alone.
+
+Over SSH, or under sudo, an exact entry for the user you log in as is
+refused when none of its keys is authorized now (or, when sshd exposes it,
+when the key this session used is not declared), since applying it could
+lock you out. `--force` applies it anyway.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries" {
+            flag "-n --dry-run" help="Show what would change without changing anything"
+            flag "-y --yes" help="Skip the confirmation prompt"
+            flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" {
+            flag "-J --json" help="Output in JSON format"
+            flag --missing help="Exit with status 1 if any entry differs from the config (all are still listed)"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        example "mise bootstrap ssh status --missing" help="Exit with status 1 if any SSH entry differs from the config"
+        example "mise bootstrap ssh apply --dry-run" help="Show the changes, including every key an exact entry removes"
+        example "mise bootstrap ssh apply --yes" help="Apply without a prompt"
     }
     cmd status help="Show the state of every configured bootstrap part" effect=read {
         alias ls

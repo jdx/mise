@@ -11,7 +11,7 @@ use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
     accounts, compose, firewall, login_items, managed_files, packages::PackageTomlConfig, remote,
-    repos, secrets, services_common as services, templating::Templated,
+    repos, secrets, services_common as services, ssh, templating::Templated,
 };
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -108,6 +108,9 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// SSH trust: the keys that may log in as each user, and the current user's client Host entries
+    #[serde(default)]
+    pub ssh: ssh::SshTomlConfig,
     /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.

@@ -58,6 +58,9 @@ export const commands: { [key: string]: Command } = {
       "__inspect-system-files": {
         hide: true,
       },
+      "__read-authorized-keys": {
+        hide: true,
+      },
       "__service-exec": {
         hide: true,
       },
@@ -380,6 +383,17 @@ export const commands: { [key: string]: Command } = {
         },
       },
       settings: {
+        hide: false,
+        subcommands: {
+          apply: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+        },
+      },
+      ssh: {
         hide: false,
         subcommands: {
           apply: {

@@ -371,6 +371,15 @@ Write the settings that differ from `[bootstrap.settings]`
 \fBbootstrap settings status\fR
 Show each setting in `[bootstrap.settings]` and its current value
 .TP
+\fBbootstrap ssh\fR
+Manage SSH trust from `[bootstrap.ssh]`
+.TP
+\fBbootstrap ssh apply\fR
+Write the configured authorized keys and ~/.ssh/config Host entries
+.TP
+\fBbootstrap ssh status\fR
+Show the state of the configured authorized keys and ~/.ssh/config Host entries
+.TP
 \fBbootstrap status\fR
 Show the state of every configured bootstrap part
 .RS
@@ -1519,7 +1528,7 @@ parts as `\-\-only` and `\-\-skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre\-packages"`, then built\-in `packages`
-3. The remaining `files`, then `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
 4. `repos`, then `dotfiles`
 5. `mise\-shell\-activate`, `macos\-defaults`, and `macos\-launchd\-agents`
 6. `linux\-systemd\-units`, then `user` (the login shell)
@@ -3294,6 +3303,82 @@ Print help
 .TP
 \fB<PLUGIN>\fR
 Plugins whose sections to show; all of them by default
+.SH "MISE BOOTSTRAP SSH"
+Manage SSH trust from `[bootstrap.ssh]`
+
+`[bootstrap.ssh.authorized_keys.<user>]` sets the public keys that may log
+in as a user, in `~<user>/.ssh/authorized_keys`. `mode = "ensure"` adds the
+declared keys and keeps the others; `mode = "exact"` removes every key the
+config does not declare, after saving the old file next to it.
+`[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
+`~/.ssh/config` and leaves the rest of the file alone.
+
+Over SSH, or under sudo, an exact entry for the user you log in as is
+refused when none of its keys is authorized now (or, when sshd exposes it,
+when the key this session used is not declared), since applying it could
+lock you out. `\-\-force` applies it anyway.
+.PP
+\fBUsage:\fR mise bootstrap ssh [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Exit with status 1 if any SSH entry differs from the config
+.PP
+.RS 4
+mise bootstrap ssh status \-\-missing
+.RE
+.PP
+Show the changes, including every key an exact entry removes
+.PP
+.RS 4
+mise bootstrap ssh apply \-\-dry\-run
+.RE
+.PP
+Apply without a prompt
+.PP
+.RS 4
+mise bootstrap ssh apply \-\-yes
+.RE
+.SH "MISE BOOTSTRAP SSH APPLY"
+Write the configured authorized keys and ~/.ssh/config Host entries
+.PP
+\fBUsage:\fR mise bootstrap ssh apply [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show what would change without changing anything
+.TP
+\fB\-y, \-\-yes\fR
+Skip the confirmation prompt
+.TP
+\fB\-\-force\fR
+Apply an exact authorized_keys entry even when it could lock you out
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP SSH STATUS"
+Show the state of the configured authorized keys and ~/.ssh/config Host entries
+.PP
+\fBUsage:\fR mise bootstrap ssh status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-\-missing\fR
+Exit with status 1 if any entry differs from the config (all are still listed)
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP STATUS"
 Show the state of every configured bootstrap part
 

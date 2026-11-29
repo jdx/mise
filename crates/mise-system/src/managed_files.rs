@@ -601,6 +601,38 @@ fn validate_present_ancestors(
 }
 
 impl ManagedFileRequest {
+    /// A file another bootstrap section declares, such as `[bootstrap.ssh]`, with the content
+    /// it computed. With `block_id`, `content` is the body of that marked block.
+    pub(crate) fn generated(
+        path: PathBuf,
+        content: String,
+        owner: Option<String>,
+        group: Option<String>,
+        mode: Option<u32>,
+        block_id: Option<&str>,
+        origin: ResourceOrigin,
+    ) -> Self {
+        let block = block_id.map(|id| BlockEdit {
+            id: id.to_string(),
+            comment: crate::edits::infer_comment(&path).to_string(),
+        });
+        Self {
+            phase: ManagedFilePhase::PostPackages,
+            mode: mode.or((block.is_none()).then_some(DEFAULT_FILE_MODE)),
+            path,
+            content: Some(content),
+            owner,
+            group,
+            state: ManagedState::Present,
+            replace: false,
+            notify: vec![],
+            origin,
+            rendered_empty: false,
+            block,
+            inspection: None,
+        }
+    }
+
     fn from_toml(
         root_config: &Config,
         path: PathBuf,
@@ -905,6 +937,29 @@ fn resolve_source_path(base: &Path, source: &str) -> PathBuf {
 }
 
 impl ManagedDirectoryRequest {
+    /// A directory another bootstrap section needs, such as `~/.ssh` for `[bootstrap.ssh]`.
+    pub(crate) fn generated(
+        path: PathBuf,
+        owner: Option<String>,
+        group: Option<String>,
+        mode: u32,
+        origin: ResourceOrigin,
+    ) -> Self {
+        Self {
+            path,
+            phase: ManagedFilePhase::PostPackages,
+            owner,
+            group,
+            mode,
+            state: ManagedState::Present,
+            recursive: false,
+            replace: false,
+            notify: vec![],
+            origin,
+            inspection: None,
+        }
+    }
+
     fn from_toml(
         path: PathBuf,
         config: ManagedDirectoryTomlConfig,
@@ -1016,6 +1071,17 @@ pub fn apply_with_accounts(
     yes: bool,
 ) -> Result<ApplyReport> {
     validate_principals(files, directories, accounts, allow_pending_accounts)?;
+    apply_labeled(files, directories, "system files", dry_run, yes)
+}
+
+/// Apply files and directories, naming them `label` in the prompt and the summary.
+pub(crate) fn apply_labeled(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    label: &str,
+    dry_run: bool,
+    yes: bool,
+) -> Result<ApplyReport> {
     let mut plan = PrivilegedPlan::default();
     let mut report = ApplyReport::default();
     let mut unknown = vec![];
@@ -1103,23 +1169,20 @@ pub fn apply_with_accounts(
             );
         }
         if plan.actions.is_empty() && unknown.is_empty() {
-            info!("system files: already converged");
+            info!("{label}: already converged");
         }
         return Ok(report);
     }
     if plan.actions.is_empty() {
-        info!("system files: already converged");
+        info!("{label}: already converged");
         return Ok(report);
     }
     if !yes
         && console::user_attended_stderr()
-        && !mise_ui::prompt::confirm(format!(
-            "system files: apply {} change(s)?",
-            plan.actions.len()
-        ))?
-        .is_yes()
+        && !mise_ui::prompt::confirm(format!("{label}: apply {} change(s)?", plan.actions.len()))?
+            .is_yes()
     {
-        info!("system files: skipped");
+        info!("{label}: skipped");
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
@@ -1139,7 +1202,7 @@ pub fn apply_with_accounts(
             &input,
         )?;
     }
-    info!("system files: applied {change_count} change(s)");
+    info!("{label}: applied {change_count} change(s)");
     Ok(report)
 }
 
@@ -1899,7 +1962,7 @@ fn user_can_modify_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) -
         || entry.is_none_or(|entry| entry.uid == uid))
 }
 
-fn is_permission_denied(error: &eyre::Report) -> bool {
+pub(crate) fn is_permission_denied(error: &eyre::Report) -> bool {
     error.chain().any(|error| {
         let io_permission_denied = error
             .downcast_ref::<std::io::Error>()
@@ -2303,6 +2366,13 @@ fn edit_block(
     _mode: Option<u32>,
 ) -> Result<()> {
     bail!("managed system files are only supported on Unix")
+}
+
+/// The text of the regular file at `path`, or `None` when it is missing, read
+/// the way a block edit reads it: as root, without following untrusted symlinks.
+#[cfg(unix)]
+pub(crate) fn read_regular_file(path: &Path) -> Result<Option<String>> {
+    Ok(read_file_for_edit(path)?.map(|(text, _)| text))
 }
 
 /// The text and metadata of the regular file at `path`, or `None` when it is

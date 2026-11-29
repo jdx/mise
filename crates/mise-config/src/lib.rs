@@ -39,6 +39,7 @@ pub mod repos;
 pub mod schema;
 pub mod secrets;
 pub mod services_common;
+pub mod ssh;
 pub mod systemd;
 pub mod task;
 pub mod templating;

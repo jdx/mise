@@ -105,6 +105,7 @@ pub mod services;
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
+pub mod ssh;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;

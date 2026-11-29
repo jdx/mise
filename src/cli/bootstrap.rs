@@ -45,7 +45,7 @@ use crate::ui::table::MiseTable;
 ///
 /// 1. `accounts`, then `plugins` (package manager plugins)
 /// 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-/// 3. The remaining `files`, then `services`, `firewall`, and `compose`
+/// 3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
 /// 4. `repos`, then `dotfiles`
 /// 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
@@ -272,6 +272,7 @@ enum BootstrapPart {
     Packages,
     Accounts,
     Files,
+    Ssh,
     Services,
     Firewall,
     Compose,
@@ -295,11 +296,12 @@ enum BootstrapPart {
 impl BootstrapPart {
     // Keep this in sync with every enum variant. `--only` computes a
     // complement from ALL, so an omitted variant would always run.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Plugins,
         Self::Packages,
         Self::Accounts,
         Self::Files,
+        Self::Ssh,
         Self::Services,
         Self::Firewall,
         Self::Compose,
@@ -608,6 +610,7 @@ fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<Bootstrap
     let part = match resource.kind.as_str() {
         "package" => BootstrapPart::Packages,
         "file" | "directory" => BootstrapPart::Files,
+        "ssh-authorized-keys" | "ssh-config" => BootstrapPart::Ssh,
         "service" => BootstrapPart::Services,
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,
         "user" | "group" => BootstrapPart::Accounts,
@@ -676,6 +679,8 @@ enum Commands {
     InspectSystemFiles(BootstrapInspectSystemFiles),
     #[usage(name = "__inspect-firewall-plan", hide = true)]
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
+    #[usage(name = "__read-authorized-keys", hide = true)]
+    ReadAuthorizedKeys(BootstrapReadAuthorizedKeys),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
     Accounts(BootstrapAccounts),
@@ -703,6 +708,7 @@ enum Commands {
     Secrets(BootstrapSecrets),
     Services(BootstrapServices),
     Settings(BootstrapSettings),
+    Ssh(BootstrapSsh),
     Status(BootstrapStatus),
     #[usage(hide = true)]
     Systemd(BootstrapSystemdCompat),
@@ -917,6 +923,9 @@ struct BootstrapInspectFirewallPlan {}
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectSystemFiles {}
 
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapReadAuthorizedKeys {}
+
 /// Run a user service that carries an environment (Windows, internal)
 ///
 /// Task Scheduler's task XML has no environment block, so a service that
@@ -1041,6 +1050,71 @@ struct BootstrapFilesStatus {
     /// Prompt securely for missing bootstrap secret inputs
     #[usage(long)]
     prompt_secrets: bool,
+}
+
+/// Manage SSH trust from `[bootstrap.ssh]`
+///
+/// `[bootstrap.ssh.authorized_keys.<user>]` sets the public keys that may log
+/// in as a user, in `~<user>/.ssh/authorized_keys`. `mode = "ensure"` adds the
+/// declared keys and keeps the others; `mode = "exact"` removes every key the
+/// config does not declare, after saving the old file next to it.
+/// `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
+/// `~/.ssh/config` and leaves the rest of the file alone.
+///
+/// Over SSH, or under sudo, an exact entry for the user you log in as is
+/// refused when none of its keys is authorized now (or, when sshd exposes it,
+/// when the key this session used is not declared), since applying it could
+/// lock you out. `--force` applies it anyway.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap ssh status --missing",
+        help = "Exit with status 1 if any SSH entry differs from the config"
+    ),
+    example(
+        "mise bootstrap ssh apply --dry-run",
+        help = "Show the changes, including every key an exact entry removes"
+    ),
+    example("mise bootstrap ssh apply --yes", help = "Apply without a prompt")
+)]
+struct BootstrapSsh {
+    #[usage(subcommand)]
+    command: BootstrapSshCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapSshCommands {
+    Apply(BootstrapSshApply),
+    Status(BootstrapSshStatus),
+}
+
+/// Write the configured authorized keys and ~/.ssh/config Host entries
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapSshApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+
+    /// Apply an exact authorized_keys entry even when it could lock you out
+    #[usage(long)]
+    force: bool,
+}
+
+/// Show the state of the configured authorized keys and ~/.ssh/config Host entries
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapSshStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any entry differs from the config (all are still listed)
+    #[usage(long)]
+    missing: bool,
 }
 
 /// Manage services from `[bootstrap.services]`
@@ -2412,6 +2486,16 @@ impl Bootstrap {
                 )?;
                 notified_services.extend(report.notified_services);
             }
+        }
+
+        if skip.contains(&BootstrapPart::Ssh) {
+            debug!("bootstrap: ssh skipped");
+        } else if system::ssh::configured(&config) {
+            info!("bootstrap: ssh");
+            let requests = system::ssh::requests_from_config(&config)?;
+            system::ssh::apply(&requests, self.dry_run, self.yes, false)?;
+        } else {
+            debug!("bootstrap: no [bootstrap.ssh] configured");
         }
 
         if let Some(services) = &mut managed_services {
@@ -3816,6 +3900,7 @@ impl Commands {
             Self::ApplySystemPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::ReadAuthorizedKeys(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
@@ -3848,6 +3933,7 @@ impl Commands {
             Self::Remote(cmd) => Box::pin(cmd.run()),
             Self::Repos(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),
+            Self::Ssh(cmd) => Box::pin(cmd.run()),
             Self::Services(cmd) => Box::pin(cmd.run()),
             Self::Settings(cmd) => Box::pin(cmd.run()),
             Self::Status(cmd) => Box::pin(cmd.run()),
@@ -4165,6 +4251,76 @@ impl BootstrapInspectFirewallPlan {
 impl BootstrapInspectSystemFiles {
     fn run(self) -> Result<()> {
         system::managed_files::inspect_privileged_files_from_stdin()
+    }
+}
+
+impl BootstrapReadAuthorizedKeys {
+    fn run(self) -> Result<()> {
+        system::ssh::read_privileged_authorized_keys_from_stdin()
+    }
+}
+
+impl BootstrapSsh {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapSshCommands::Apply(command) => command.run().await,
+            BootstrapSshCommands::Status(command) => command.run().await,
+        }
+    }
+}
+
+impl BootstrapSshApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap ssh apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::ssh::requests_from_config(&config)?;
+        if requests.is_empty() {
+            info!("no [bootstrap.ssh] entries configured");
+            return Ok(());
+        }
+        system::ssh::apply(&requests, self.dry_run, self.yes, self.force)
+    }
+}
+
+impl BootstrapSshStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let requests = system::ssh::requests_from_config(&config)?;
+        system::ssh::warn_about_current(&requests);
+        let resources = system::ssh::plans(&requests)?;
+        let missing = resources
+            .iter()
+            .any(|resource| resource.action != ResourceAction::Noop);
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&resources)?);
+        } else if resources.is_empty() {
+            info!("no [bootstrap.ssh] entries configured");
+        } else {
+            let mut table = MiseTable::new(
+                false,
+                &["Action", "Resource", "Current", "Desired", "Config"],
+            );
+            for resource in resources {
+                table.add_row(vec![
+                    resource.action.to_string(),
+                    resource.id.to_string(),
+                    resource.current,
+                    resource.desired,
+                    resource
+                        .origin
+                        .map(|origin| origin.config.display_user())
+                        .unwrap_or_default(),
+                ]);
+            }
+            table.print()?;
+        }
+        if self.missing && missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
     }
 }
 
@@ -4901,6 +5057,7 @@ impl BootstrapStatus {
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
         self.collect_files(files, directories, unavailable_files, &mut report)?;
+        self.collect_ssh(config, &mut report)?;
         self.collect_services(&service_requests, &notified_services, &mut report);
         self.collect_user_services(config, &mut report).await?;
         self.collect_firewall(firewall_request.as_ref(), &mut report);
@@ -4950,6 +5107,26 @@ impl BootstrapStatus {
             );
         }
         report.json.insert("accounts".to_string(), json!(resources));
+    }
+
+    fn collect_ssh(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) -> Result<()> {
+        let requests = system::ssh::requests_from_config(config)?;
+        if requests.is_empty() {
+            return Ok(());
+        }
+        system::ssh::warn_about_current(&requests);
+        let resources = system::ssh::plans(&requests)?;
+        for resource in &resources {
+            report.row(
+                resource.id.kind.clone(),
+                resource.id.name.clone(),
+                resource.current.clone(),
+                resource.action.to_string(),
+                resource.action != ResourceAction::Noop,
+            );
+        }
+        report.json.insert("ssh".to_string(), json!(resources));
+        Ok(())
     }
 
     fn collect_files(

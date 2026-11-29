@@ -1466,6 +1466,36 @@ group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
 `,
+  "bootstrap.ssh": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"
+key_files = ["keys/jdx-secretive.pub", "keys/bamboo-tpm.pub"]
+
+[bootstrap.ssh.config."*"]
+identity_agent = "secretive"
+`,
+  "bootstrap.ssh.authorized_keys": toml`
+[bootstrap.ssh.authorized_keys.deploy]
+keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 ci@example"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"                   # or "ensure", the default
+key_files = ["keys/bamboo-tpm.pub"]
+`,
+  "bootstrap.ssh.config": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+identities_only = true
+`,
+  "bootstrap.ssh.config.<key>": toml`
+[bootstrap.ssh.config.bastion]
+hostname = "203.0.113.10"
+port = 2222
+identity_agent = "1password"
+`,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
 uris = "https://download.docker.com/linux/ubuntu"

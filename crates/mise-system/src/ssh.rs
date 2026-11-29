@@ -1,0 +1,1292 @@
+//! `[bootstrap.ssh]`: the keys that may log in as each user, and the current
+//! user's client `Host` entries.
+//!
+//! Neither section writes files itself. Each computes the content a file
+//! should have and hands it to [`crate::managed_files`] as a generated
+//! request, so owner, group and mode, symlink checks, and the privileged
+//! helper for another user's files all work as they do for
+//! `[bootstrap.files]`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use eyre::{Result, WrapErr, bail};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use crate::host::Config;
+use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest};
+use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
+
+pub use mise_config::ssh::{AuthorizedKeysMode, AuthorizedKeysTomlConfig, SshHostTomlConfig};
+
+/// The id of the marked region mise keeps in `~/.ssh/config`.
+const SSH_CONFIG_BLOCK_ID: &str = "ssh";
+
+const EXACT_HEADER: &str = "# managed by mise bootstrap ([bootstrap.ssh.authorized_keys]): keys not declared there are removed on apply\n";
+
+/// The agent sockets of apps that hold keys in hardware, by the name
+/// `identity_agent` accepts for them.
+fn agent_alias(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "secretive" if cfg!(target_os = "macos") => Some((
+            "Secretive",
+            "~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh",
+        )),
+        "1password" if cfg!(target_os = "macos") => Some((
+            "1Password",
+            "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+        )),
+        "1password" => Some(("1Password", "~/.1password/agent.sock")),
+        _ => None,
+    }
+}
+
+// --- authorized_keys lines -------------------------------------------------
+
+/// One key line of an authorized_keys file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AuthorizedKey {
+    options: Option<String>,
+    kind: String,
+    blob: String,
+    comment: String,
+}
+
+impl AuthorizedKey {
+    /// The line as mise writes it: single spaces between the fields.
+    fn line(&self) -> String {
+        let mut line = String::new();
+        if let Some(options) = &self.options {
+            line.push_str(options);
+            line.push(' ');
+        }
+        line.push_str(&self.kind);
+        line.push(' ');
+        line.push_str(&self.blob);
+        if !self.comment.is_empty() {
+            line.push(' ');
+            line.push_str(&self.comment);
+        }
+        line
+    }
+
+    fn same_key(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.blob == other.blob
+    }
+
+    /// The key and its options; the comment does not change what it authorizes.
+    fn same_grant(&self, other: &Self) -> bool {
+        self.same_key(other) && self.options == other.options
+    }
+
+    /// `SHA256:...`, as `ssh-keygen -l` prints it.
+    fn fingerprint(&self) -> String {
+        use sha2::Digest;
+        let raw = base64::prelude::BASE64_STANDARD
+            .decode(&self.blob)
+            .unwrap_or_default();
+        let digest = sha2::Sha256::digest(raw);
+        format!(
+            "SHA256:{}",
+            base64::prelude::BASE64_STANDARD_NO_PAD.encode(digest)
+        )
+    }
+
+    fn describe(&self) -> String {
+        if self.comment.is_empty() {
+            format!("{} {}", self.kind, self.fingerprint())
+        } else {
+            format!("{} {} {}", self.kind, self.fingerprint(), self.comment)
+        }
+    }
+
+    /// Whether the comment holds another key: what appending a key to a file
+    /// without a trailing newline produces.
+    fn holds_glued_key(&self) -> bool {
+        let mut words = self.comment.split_whitespace();
+        while let Some(word) = words.next() {
+            let glued = KEY_TYPES
+                .iter()
+                .any(|kind| word.len() > kind.len() && word.ends_with(kind));
+            if (glued || is_key_type(word))
+                && words.clone().next().is_some_and(|blob| {
+                    base64::prelude::BASE64_STANDARD.decode(blob).is_ok() && blob.len() > 20
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+const KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ssh-dss",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "sk-ssh-ed25519@openssh.com",
+];
+
+fn is_key_type(word: &str) -> bool {
+    KEY_TYPES.contains(&word)
+        || word
+            .strip_suffix("-cert-v01@openssh.com")
+            .is_some_and(|base| {
+                KEY_TYPES.contains(&base)
+                    || KEY_TYPES.contains(&format!("{base}@openssh.com").as_str())
+            })
+}
+
+/// Split off the first field of `line`, where double quotes keep spaces in
+/// it, as in `from="a, b" ssh-ed25519 ...`.
+fn split_field(line: &str) -> (&str, &str) {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, c) in line.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                return (&line[..index], line[index..].trim_start());
+            }
+            _ => {}
+        }
+    }
+    (line, "")
+}
+
+/// Parse one authorized_keys line. Blank lines and comments are `Ok(None)`.
+pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    let (first, rest) = split_field(line);
+    let (options, kind, rest) = if is_key_type(first) {
+        (None, first, rest)
+    } else {
+        let (kind, rest) = split_field(rest);
+        if !is_key_type(kind) {
+            bail!("not an SSH public key line: {}", abbreviate(line));
+        }
+        (Some(first.to_string()), kind, rest)
+    };
+    let (blob, comment) = split_field(rest);
+    let decoded = base64::prelude::BASE64_STANDARD
+        .decode(blob)
+        .ok()
+        .filter(|decoded| decoded.len() > 4);
+    let Some(decoded) = decoded else {
+        bail!(
+            "the key in this line is not valid base64: {}",
+            abbreviate(line)
+        );
+    };
+    // The blob starts with its own type, length-prefixed; a mismatch means
+    // the line was assembled from two keys.
+    let length = u32::from_be_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]) as usize;
+    if decoded.get(4..4 + length) != Some(kind.as_bytes()) {
+        bail!(
+            "the key in this line is not a {kind} key: {}",
+            abbreviate(line)
+        );
+    }
+    Ok(Some(AuthorizedKey {
+        options,
+        kind: kind.to_string(),
+        blob: blob.to_string(),
+        comment: comment.trim().to_string(),
+    }))
+}
+
+fn abbreviate(line: &str) -> String {
+    if line.chars().count() > 60 {
+        format!("{}...", line.chars().take(57).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// The keys an existing file holds, and how many lines mise could not read.
+fn parse_existing(text: &str) -> (Vec<AuthorizedKey>, usize) {
+    let mut keys = vec![];
+    let mut unreadable = 0;
+    for line in text.lines() {
+        match parse_key_line(line) {
+            Ok(Some(key)) => keys.push(key),
+            Ok(None) => {}
+            Err(_) => unreadable += 1,
+        }
+    }
+    (keys, unreadable)
+}
+
+/// The content an `exact` file has: a header, then each declared key once.
+pub(crate) fn exact_content(declared: &[AuthorizedKey]) -> String {
+    let mut content = EXACT_HEADER.to_string();
+    for key in declared {
+        content.push_str(&key.line());
+        content.push('\n');
+    }
+    content
+}
+
+/// The content an `ensure` file has: what it holds now, with the declared
+/// keys it lacks appended on lines of their own. A file without a trailing
+/// newline gets one first, so the next key is not glued to its last line.
+pub(crate) fn ensure_content(current: Option<&str>, declared: &[AuthorizedKey]) -> String {
+    let current = current.unwrap_or_default();
+    let (existing, _) = parse_existing(current);
+    let missing = declared
+        .iter()
+        .filter(|key| !existing.iter().any(|other| other.same_key(key)))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return current.to_string();
+    }
+    let mut content = current.to_string();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    for key in missing {
+        content.push_str(&key.line());
+        content.push('\n');
+    }
+    content
+}
+
+/// Why an `exact` apply could lock out the user running it, if it could.
+///
+/// `session` holds the keys this SSH session logged in with, when sshd
+/// exposes them (`ExposeAuthInfo`); otherwise any key authorized now counts.
+pub(crate) fn lockout_reason(
+    declared: &[AuthorizedKey],
+    current: &[AuthorizedKey],
+    session: Option<&[AuthorizedKey]>,
+) -> Option<String> {
+    if let Some(session) = session.filter(|session| !session.is_empty()) {
+        if session
+            .iter()
+            .any(|key| declared.iter().any(|declared| declared.same_key(key)))
+        {
+            return None;
+        }
+        return Some(format!(
+            "this session logged in with {}, which is not among the declared keys",
+            session
+                .iter()
+                .map(AuthorizedKey::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if current.is_empty()
+        || current
+            .iter()
+            .any(|key| declared.iter().any(|declared| declared.same_key(key)))
+    {
+        return None;
+    }
+    Some("none of the declared keys is authorized now".to_string())
+}
+
+// --- requests -------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct UserAccount {
+    name: String,
+    home: PathBuf,
+    /// The owner and group to declare; `None` for the user running mise,
+    /// whose files are written as themselves.
+    owner: Option<String>,
+    group: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthorizedKeysRequest {
+    pub user: String,
+    pub path: PathBuf,
+    pub mode: AuthorizedKeysMode,
+    declared: Vec<AuthorizedKey>,
+    current: Option<String>,
+    current_keys: Vec<AuthorizedKey>,
+    unreadable_lines: usize,
+    /// Whether the file belongs to the user running mise, whose access the
+    /// lockout guard protects.
+    login_user: bool,
+    origin: ResourceOrigin,
+    account: UserAccount,
+    directory: Option<ManagedDirectoryRequest>,
+    file: Option<ManagedFileRequest>,
+    backup: Option<ManagedFileRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SshConfigRequest {
+    pub path: PathBuf,
+    hosts: Vec<String>,
+    current_hosts: Option<usize>,
+    agents: Vec<(&'static str, PathBuf)>,
+    origin: ResourceOrigin,
+    directory: ManagedDirectoryRequest,
+    file: ManagedFileRequest,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SshRequests {
+    pub authorized_keys: Vec<AuthorizedKeysRequest>,
+    pub config: Option<SshConfigRequest>,
+}
+
+impl SshRequests {
+    pub fn is_empty(&self) -> bool {
+        self.authorized_keys.is_empty() && self.config.is_none()
+    }
+}
+
+fn origin_for(cf: &dyn crate::host::ConfigFileView) -> ResourceOrigin {
+    ResourceOrigin {
+        config: cf.get_path().to_path_buf(),
+        config_root: cf.config_root(),
+        environment: crate::host::environments_for_config_path(cf.get_path()),
+        source: None,
+    }
+}
+
+fn os_matches(selectors: &[String]) -> bool {
+    selectors.is_empty()
+        || selectors
+            .iter()
+            .any(|entry| mise_util::platform::os_selector_matches(entry))
+}
+
+/// Each user's declaration, with the directory its key files are relative to.
+type KeyDeclarations = IndexMap<String, (AuthorizedKeysTomlConfig, PathBuf, ResourceOrigin)>;
+type HostDeclarations = IndexMap<String, (SshHostTomlConfig, ResourceOrigin)>;
+
+/// The declared sections, merged across config files: for each user and
+/// each Host pattern, the most local declaration is used as a whole.
+fn declarations(config: &Config) -> (KeyDeclarations, HostDeclarations) {
+    let mut keys = IndexMap::new();
+    let mut hosts = IndexMap::new();
+    for cf in config.config_files().values() {
+        let Some(bootstrap) = cf.bootstrap_config() else {
+            continue;
+        };
+        let base = cf
+            .get_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let origin = origin_for(cf.as_ref());
+        for (user, entry) in bootstrap.ssh.authorized_keys {
+            if os_matches(&entry.os) {
+                keys.entry(user)
+                    .or_insert_with(|| (entry, base.clone(), origin.clone()));
+            }
+        }
+        for (pattern, entry) in bootstrap.ssh.config {
+            if os_matches(&entry.os) {
+                hosts
+                    .entry(pattern)
+                    .or_insert_with(|| (entry, origin.clone()));
+            }
+        }
+    }
+    (keys, hosts)
+}
+
+/// Whether any `[bootstrap.ssh]` entry applies to this machine.
+pub fn configured(config: &Config) -> bool {
+    let (keys, hosts) = declarations(config);
+    !keys.is_empty() || !hosts.is_empty()
+}
+
+/// Read, check and inspect every `[bootstrap.ssh]` entry.
+pub fn requests_from_config(config: &Config) -> Result<SshRequests> {
+    let (keys, hosts) = declarations(config);
+    if keys.is_empty() && hosts.is_empty() {
+        return Ok(SshRequests::default());
+    }
+    if cfg!(windows) {
+        bail!("[bootstrap.ssh] is only supported on Linux and macOS");
+    }
+    let mut requests = SshRequests::default();
+    for (user, (entry, base, origin)) in keys {
+        requests
+            .authorized_keys
+            .push(AuthorizedKeysRequest::declare(user, entry, &base, origin)?);
+    }
+    read_current_keys(&mut requests.authorized_keys)?;
+    let backup_suffix = chrono::Local::now().format("%Y%m%dT%H%M%S").to_string();
+    for request in &mut requests.authorized_keys {
+        request.compute(&backup_suffix);
+    }
+    if !hosts.is_empty() {
+        requests.config = Some(SshConfigRequest::declare(hosts)?);
+    }
+    inspect(&mut requests)?;
+    Ok(requests)
+}
+
+fn inspect(requests: &mut SshRequests) -> Result<()> {
+    let mut files = vec![];
+    let mut directories = vec![];
+    for request in &requests.authorized_keys {
+        directories.extend(request.directory.clone());
+        files.extend(request.backup.clone());
+        files.extend(request.file.clone());
+    }
+    if let Some(request) = &requests.config {
+        directories.push(request.directory.clone());
+        files.push(request.file.clone());
+    }
+    crate::managed_files::inspect_requests(&mut files, &mut directories)?;
+    let mut files = files.into_iter();
+    let mut directories = directories.into_iter();
+    for request in &mut requests.authorized_keys {
+        if request.directory.is_some() {
+            request.directory = directories.next();
+        }
+        if request.backup.is_some() {
+            request.backup = files.next();
+        }
+        if request.file.is_some() {
+            request.file = files.next();
+        }
+    }
+    if let Some(request) = &mut requests.config {
+        request.directory = directories.next().expect("inspected the ssh directory");
+        request.file = files.next().expect("inspected ~/.ssh/config");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lookup_account(name: &str) -> Result<UserAccount> {
+    let Some(user) = nix::unistd::User::from_name(name)
+        .wrap_err_with(|| format!("failed to look up user '{name}'"))?
+    else {
+        bail!(
+            "[bootstrap.ssh.authorized_keys.{name}]: user '{name}' does not exist; create it first, for example with [bootstrap.users]"
+        );
+    };
+    // Your own keys live under $HOME, like ~/.ssh/config; another user's
+    // under the home directory the account database names, as sshd reads it.
+    let current = nix::unistd::geteuid();
+    let (home, owner, group) = if user.uid == current {
+        (mise_util::dirs::HOME.to_path_buf(), None, None)
+    } else {
+        let group = nix::unistd::Group::from_gid(user.gid)?
+            .map(|group| group.name)
+            .ok_or_else(|| {
+                eyre::eyre!("user '{name}' has a primary group with no name; mise cannot set it")
+            })?;
+        (user.dir, Some(user.name.clone()), Some(group))
+    };
+    Ok(UserAccount {
+        name: user.name,
+        home,
+        owner,
+        group,
+    })
+}
+
+#[cfg(not(unix))]
+fn lookup_account(_name: &str) -> Result<UserAccount> {
+    bail!("[bootstrap.ssh] is only supported on Linux and macOS")
+}
+
+/// The user whose SSH access an apply must not cut: the one who ran sudo,
+/// or the user running mise.
+#[cfg(unix)]
+fn login_user() -> Option<String> {
+    if mise_ui::sudo::is_root()
+        && let Ok(user) = std::env::var("SUDO_USER")
+        && !user.is_empty()
+    {
+        return Some(user);
+    }
+    nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+}
+
+#[cfg(not(unix))]
+fn login_user() -> Option<String> {
+    None
+}
+
+/// Whether mise may be running in an SSH session. sudo drops the `SSH_*`
+/// variables, so running under sudo counts too.
+fn remote_session() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SUDO_USER"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The keys this SSH session authenticated with, from the file sshd names
+/// in `SSH_USER_AUTH` when `ExposeAuthInfo yes` is set.
+fn session_keys() -> Option<Vec<AuthorizedKey>> {
+    let path = std::env::var_os("SSH_USER_AUTH")?;
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|line| line.strip_prefix("publickey "))
+            .filter_map(|key| parse_key_line(key).ok().flatten())
+            .collect(),
+    )
+}
+
+impl AuthorizedKeysRequest {
+    fn declare(
+        user: String,
+        entry: AuthorizedKeysTomlConfig,
+        base: &Path,
+        origin: ResourceOrigin,
+    ) -> Result<Self> {
+        let label = format!("[bootstrap.ssh.authorized_keys.{user}]");
+        let mut declared: Vec<AuthorizedKey> = vec![];
+        for (index, key) in entry.keys.iter().enumerate() {
+            if key.trim().is_empty() {
+                bail!("{label}: keys[{index}] is empty");
+            }
+            for line in key.lines() {
+                declare_key(&mut declared, line, &format!("{label}: keys[{index}]"))?;
+            }
+        }
+        for file in &entry.key_files {
+            let path = resolve_key_file(base, file);
+            let text = std::fs::read_to_string(&path)
+                .wrap_err_with(|| format!("{label}: failed to read {}", path.display()))?;
+            let from = format!("{label}: {}", path.display());
+            let mut found = false;
+            for line in text.lines() {
+                found |= declare_key(&mut declared, line, &from)?;
+            }
+            if !found {
+                bail!("{from} holds no public key");
+            }
+        }
+        let account = lookup_account(&user)?;
+        let path = account.home.join(".ssh").join("authorized_keys");
+        Ok(Self {
+            login_user: login_user().as_deref() == Some(account.name.as_str()),
+            user,
+            path,
+            mode: entry.mode,
+            declared,
+            current: None,
+            current_keys: vec![],
+            unreadable_lines: 0,
+            origin,
+            account,
+            directory: None,
+            file: None,
+            backup: None,
+        })
+    }
+
+    fn compute(&mut self, backup_suffix: &str) {
+        let (keys, unreadable) = parse_existing(self.current.as_deref().unwrap_or_default());
+        self.current_keys = keys;
+        self.unreadable_lines = unreadable;
+        let desired = match self.mode {
+            AuthorizedKeysMode::Exact => exact_content(&self.declared),
+            AuthorizedKeysMode::Ensure => ensure_content(self.current.as_deref(), &self.declared),
+        };
+        // An `ensure` entry whose keys are all there, in a file that does
+        // not exist, has nothing to write.
+        if self.current.is_none() && self.mode == AuthorizedKeysMode::Ensure && desired.is_empty() {
+            return;
+        }
+        let owner = self.account.owner.clone();
+        let group = self.account.group.clone();
+        self.directory = Some(ManagedDirectoryRequest::generated(
+            self.path
+                .parent()
+                .expect("authorized_keys has a parent")
+                .to_path_buf(),
+            owner.clone(),
+            group.clone(),
+            0o700,
+            self.origin.clone(),
+        ));
+        if self.mode == AuthorizedKeysMode::Exact
+            && let Some(current) = self.current.as_ref().filter(|current| **current != desired)
+            && !current.trim().is_empty()
+        {
+            self.backup = Some(ManagedFileRequest::generated(
+                self.path
+                    .with_file_name(format!("authorized_keys.mise-backup-{backup_suffix}")),
+                current.clone(),
+                owner.clone(),
+                group.clone(),
+                Some(0o600),
+                None,
+                self.origin.clone(),
+            ));
+        }
+        self.file = Some(ManagedFileRequest::generated(
+            self.path.clone(),
+            desired,
+            owner,
+            group,
+            Some(0o600),
+            None,
+            self.origin.clone(),
+        ));
+    }
+
+    /// The declared keys the file lacks, and the keys an apply removes.
+    fn changes(&self) -> (Vec<&AuthorizedKey>, Vec<&AuthorizedKey>) {
+        let added = self
+            .declared
+            .iter()
+            .filter(|key| !self.current_keys.iter().any(|other| other.same_key(key)))
+            .collect();
+        let removed = match self.mode {
+            AuthorizedKeysMode::Ensure => vec![],
+            AuthorizedKeysMode::Exact => self
+                .current_keys
+                .iter()
+                .filter(|key| !self.declared.iter().any(|other| other.same_grant(key)))
+                .collect(),
+        };
+        (added, removed)
+    }
+
+    /// Why this apply could lock out the user running it, if it could.
+    fn lockout(&self) -> Option<String> {
+        if self.mode != AuthorizedKeysMode::Exact || !self.login_user || !remote_session() {
+            return None;
+        }
+        let session = session_keys();
+        lockout_reason(&self.declared, &self.current_keys, session.as_deref())
+    }
+
+    pub fn plan(&self) -> Result<ResourcePlan> {
+        let id = ResourceId::new("ssh-authorized-keys", &self.user);
+        let current = match &self.current {
+            None => "absent".to_string(),
+            Some(_) => {
+                let mut current = format!("{} key(s)", self.current_keys.len());
+                if self.unreadable_lines > 0 {
+                    current.push_str(&format!(", {} unreadable line(s)", self.unreadable_lines));
+                }
+                current
+            }
+        };
+        let (added, removed) = self.changes();
+        let mut desired = match self.mode {
+            AuthorizedKeysMode::Exact => format!("exactly {} key(s)", self.declared.len()),
+            AuthorizedKeysMode::Ensure => format!("{} key(s) present", self.declared.len()),
+        };
+        if !added.is_empty() || !removed.is_empty() {
+            desired.push_str(&format!(" (+{} -{})", added.len(), removed.len()));
+        }
+        let mut action = ResourceAction::Noop;
+        for plan in self
+            .directory
+            .iter()
+            .map(ManagedDirectoryRequest::plan)
+            .chain(self.file.iter().map(ManagedFileRequest::plan))
+        {
+            action = combine(action, plan?.action);
+        }
+        if action == ResourceAction::Update && self.current.is_none() {
+            action = ResourceAction::Create;
+        }
+        Ok(ResourcePlan::new(id, current, desired, action).with_origin(self.origin.clone()))
+    }
+}
+
+/// Add the key on `line` to `declared` unless it is there already. Returns
+/// whether the line held a key.
+fn declare_key(declared: &mut Vec<AuthorizedKey>, line: &str, from: &str) -> Result<bool> {
+    let Some(key) = parse_key_line(line).wrap_err_with(|| from.to_string())? else {
+        return Ok(false);
+    };
+    if key.holds_glued_key() {
+        bail!("{from}: this line holds two keys run together; put each key on its own line");
+    }
+    if !declared.iter().any(|other| other.same_grant(&key)) {
+        declared.push(key);
+    }
+    Ok(true)
+}
+
+fn combine(left: ResourceAction, right: ResourceAction) -> ResourceAction {
+    use ResourceAction::*;
+    match (left, right) {
+        (Unknown, _) | (_, Unknown) => Unknown,
+        (Noop, other) | (other, Noop) => other,
+        (Create, _) | (_, Create) => Create,
+        (left, _) => left,
+    }
+}
+
+fn resolve_key_file(base: &Path, file: &str) -> PathBuf {
+    if let Some(rest) = file.strip_prefix("~/") {
+        mise_util::dirs::HOME.join(rest)
+    } else {
+        base.join(file)
+    }
+}
+
+/// Read each target's current authorized_keys: directly when mise can, and
+/// through the privileged helper for another user's file it cannot read.
+fn read_current_keys(requests: &mut [AuthorizedKeysRequest]) -> Result<()> {
+    let mut privileged = vec![];
+    for (index, request) in requests.iter_mut().enumerate() {
+        match read_authorized_keys(&request.path) {
+            Ok(current) => request.current = current,
+            Err(error) if crate::managed_files::is_permission_denied(&error) => {
+                privileged.push(index);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if privileged.is_empty() {
+        return Ok(());
+    }
+    let input = PrivilegedReadPlan {
+        users: privileged
+            .iter()
+            .map(|index| requests[*index].account.name.clone())
+            .collect(),
+    };
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    let output = crate::sudo::run_with_input_output(
+        &executable,
+        &[
+            "--no-config".to_string(),
+            "--no-env".to_string(),
+            "--no-hooks".to_string(),
+            "bootstrap".to_string(),
+            "__read-authorized-keys".to_string(),
+        ],
+        &serde_json::to_vec(&input)?,
+    )?;
+    let contents: Vec<Option<String>> = serde_json::from_slice(&output)?;
+    if contents.len() != privileged.len() {
+        bail!("privileged authorized_keys read returned an unexpected result count");
+    }
+    for (index, content) in privileged.into_iter().zip(contents) {
+        requests[index].current = content;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_authorized_keys(path: &Path) -> Result<Option<String>> {
+    // A directory mise cannot search reads as permission denied, not missing.
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::metadata(parent)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    crate::managed_files::read_regular_file(path)
+}
+
+#[cfg(not(unix))]
+fn read_authorized_keys(_path: &Path) -> Result<Option<String>> {
+    bail!("[bootstrap.ssh] is only supported on Linux and macOS")
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PrivilegedReadPlan {
+    users: Vec<String>,
+}
+
+/// The privileged helper behind `mise bootstrap __read-authorized-keys`: it
+/// takes user names, not paths, so it reads nothing but authorized_keys.
+pub fn read_privileged_authorized_keys_from_stdin() -> Result<()> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let plan: PrivilegedReadPlan = serde_json::from_str(&input)?;
+    let contents = plan
+        .users
+        .iter()
+        .map(|user| {
+            let account = lookup_account(user)?;
+            read_authorized_keys(&account.home.join(".ssh").join("authorized_keys"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    calm_io::stdoutln!("{}", serde_json::to_string(&contents)?)?;
+    Ok(())
+}
+
+// --- ~/.ssh/config --------------------------------------------------------
+
+/// A value as ssh_config reads it: quoted when it holds a space.
+fn config_value(field: &str, pattern: &str, value: &str) -> Result<String> {
+    if value.is_empty() || value.contains('"') || value.chars().any(char::is_control) {
+        bail!(
+            "[bootstrap.ssh.config.\"{pattern}\"]: {field} must be non-empty, on one line, and without double quotes"
+        );
+    }
+    Ok(if value.chars().any(char::is_whitespace) {
+        format!("\"{value}\"")
+    } else {
+        value.to_string()
+    })
+}
+
+/// The body of the managed region: one `Host` entry per pattern, in the
+/// order declared, except that a catch-all `Host *` goes last, since
+/// ssh takes the first value it finds for each option.
+pub(crate) fn render_hosts(
+    hosts: &IndexMap<String, SshHostTomlConfig>,
+) -> Result<(String, Vec<(&'static str, PathBuf)>)> {
+    let mut body = String::new();
+    let mut agents = vec![];
+    let mut ordered = hosts.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(pattern, _)| pattern.trim() == "*");
+    for (pattern, entry) in ordered {
+        let pattern = pattern.trim();
+        if pattern.is_empty()
+            || pattern.contains('"')
+            || pattern.starts_with('#')
+            || pattern.chars().any(char::is_control)
+        {
+            bail!("[bootstrap.ssh.config]: invalid Host pattern {pattern:?}");
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&format!("Host {pattern}\n"));
+        let mut option = |name: &str, field: &str, value: Option<String>| -> Result<()> {
+            if let Some(value) = value {
+                body.push_str(&format!(
+                    "  {name} {}\n",
+                    config_value(field, pattern, &value)?
+                ));
+            }
+            Ok(())
+        };
+        option("HostName", "hostname", entry.hostname.clone())?;
+        option("User", "user", entry.user.clone())?;
+        option("Port", "port", entry.port.map(|port| port.to_string()))?;
+        let agent = match entry.identity_agent.as_deref() {
+            Some(name @ ("secretive" | "1password")) => {
+                let Some((app, socket)) = agent_alias(name) else {
+                    bail!(
+                        "[bootstrap.ssh.config.\"{pattern}\"]: identity_agent = \"{name}\" is only available on macOS"
+                    );
+                };
+                agents.push((app, expand_home(socket)));
+                Some(socket.to_string())
+            }
+            other => other.map(str::to_string),
+        };
+        option("IdentityAgent", "identity_agent", agent)?;
+        option("IdentityFile", "identity_file", entry.identity_file.clone())?;
+        option(
+            "IdentitiesOnly",
+            "identities_only",
+            entry
+                .identities_only
+                .map(|only| if only { "yes" } else { "no" }.to_string()),
+        )?;
+        if entry.hostname.is_none()
+            && entry.user.is_none()
+            && entry.port.is_none()
+            && entry.identity_agent.is_none()
+            && entry.identity_file.is_none()
+            && entry.identities_only.is_none()
+        {
+            bail!("[bootstrap.ssh.config.\"{pattern}\"]: declare at least one option");
+        }
+    }
+    Ok((body, agents))
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => mise_util::dirs::HOME.join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// How many `Host` lines the managed region of `text` holds, or `None`
+/// when it has none.
+pub(crate) fn managed_host_count(text: &str) -> Option<usize> {
+    let begin = format!(">>> mise:{SSH_CONFIG_BLOCK_ID} >>>");
+    let end = format!("<<< mise:{SSH_CONFIG_BLOCK_ID} <<<");
+    let mut lines = text.lines().skip_while(|line| !line.contains(&begin));
+    lines.next()?;
+    Some(
+        lines
+            .take_while(|line| !line.contains(&end))
+            .filter(|line| line.trim_start().starts_with("Host "))
+            .count(),
+    )
+}
+
+impl SshConfigRequest {
+    fn declare(hosts: HostDeclarations) -> Result<Self> {
+        let origin = hosts
+            .values()
+            .next()
+            .map(|(_, origin)| origin.clone())
+            .expect("at least one host");
+        let entries = hosts
+            .iter()
+            .map(|(pattern, (entry, _))| (pattern.clone(), entry.clone()))
+            .collect::<IndexMap<_, _>>();
+        let (body, agents) = render_hosts(&entries)?;
+        let directory = mise_util::dirs::HOME.join(".ssh");
+        let path = directory.join("config");
+        let current_hosts = match std::fs::read_to_string(&path) {
+            Ok(text) => managed_host_count(&text),
+            Err(_) => None,
+        };
+        Ok(Self {
+            hosts: entries.keys().cloned().collect(),
+            current_hosts,
+            agents,
+            directory: ManagedDirectoryRequest::generated(
+                directory,
+                None,
+                None,
+                0o700,
+                origin.clone(),
+            ),
+            file: ManagedFileRequest::generated(
+                path.clone(),
+                body,
+                None,
+                None,
+                None,
+                Some(SSH_CONFIG_BLOCK_ID),
+                origin.clone(),
+            ),
+            path,
+            origin,
+        })
+    }
+
+    pub fn plan(&self) -> Result<ResourcePlan> {
+        let id = ResourceId::new("ssh-config", self.path.to_string_lossy());
+        let current = match self.current_hosts {
+            Some(count) => format!("{count} managed host(s)"),
+            None => "no managed region".to_string(),
+        };
+        let desired = format!(
+            "{} managed host(s): {}",
+            self.hosts.len(),
+            self.hosts.join(", ")
+        );
+        let action = combine(self.directory.plan()?.action, self.file.plan()?.action);
+        Ok(ResourcePlan::new(id, current, desired, action).with_origin(self.origin.clone()))
+    }
+
+    fn warn_missing_agents(&self) {
+        for (app, socket) in &self.agents {
+            if !socket.exists() {
+                warn!(
+                    "ssh: {app}'s agent socket {} does not exist yet; install and open {app} so ssh can reach its keys",
+                    socket.display()
+                );
+            }
+        }
+    }
+}
+
+// --- status and apply ------------------------------------------------------
+
+/// The status rows of every request.
+pub fn plans(requests: &SshRequests) -> Result<Vec<ResourcePlan>> {
+    let mut plans = requests
+        .authorized_keys
+        .iter()
+        .map(AuthorizedKeysRequest::plan)
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(config) = &requests.config {
+        plans.push(config.plan()?);
+    }
+    Ok(plans)
+}
+
+/// Warnings about the current state that an apply does not change by itself.
+pub fn warn_about_current(requests: &SshRequests) {
+    for request in &requests.authorized_keys {
+        if request
+            .current_keys
+            .iter()
+            .any(AuthorizedKey::holds_glued_key)
+        {
+            warn!(
+                "ssh: {} has a line that holds two keys run together, as appending to a file without a trailing newline leaves it; only the first key on that line works",
+                request.path.display()
+            );
+        }
+        if request.mode == AuthorizedKeysMode::Ensure {
+            for key in &request.declared {
+                if !request
+                    .current_keys
+                    .iter()
+                    .any(|other| other.same_grant(key))
+                    && request.current_keys.iter().any(|other| other.same_key(key))
+                {
+                    warn!(
+                        "ssh: {} already authorizes {} with other options; mise keeps that line (use mode = \"exact\" to replace it)",
+                        request.path.display(),
+                        key.describe()
+                    );
+                }
+            }
+        }
+    }
+    if let Some(config) = &requests.config {
+        config.warn_missing_agents();
+    }
+}
+
+/// Apply every request. `force` lets an `exact` entry remove the keys the
+/// running SSH session may depend on.
+pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> Result<()> {
+    let mut refusals = vec![];
+    for request in &requests.authorized_keys {
+        if let Some(reason) = request.lockout() {
+            if force {
+                warn!(
+                    "ssh: replacing {} although {reason} (--force)",
+                    request.path.display()
+                );
+            } else {
+                refusals.push(format!("{}: {reason}", request.path.display()));
+            }
+        }
+    }
+    if !refusals.is_empty() && !dry_run {
+        bail!(
+            "refusing to apply [bootstrap.ssh.authorized_keys] in exact mode, which could lock you out of this SSH session:\n  {}\nAdd a key you log in with to the config, or run `mise bootstrap ssh apply --force` if you have another way in.",
+            refusals.join("\n  ")
+        );
+    }
+    for refusal in &refusals {
+        warn!(
+            "ssh: apply would refuse {refusal}; add a key you log in with, or apply with --force"
+        );
+    }
+    warn_about_current(requests);
+    for request in &requests.authorized_keys {
+        let (_, removed) = request.changes();
+        if request.mode != AuthorizedKeysMode::Exact || removed.is_empty() {
+            continue;
+        }
+        warn!(
+            "ssh: exact authorized_keys for {} removes {} key(s) the config does not declare:",
+            request.user,
+            removed.len()
+        );
+        for key in &removed {
+            warn!("ssh:   - {}", key.describe());
+        }
+        if let (Some(current), Some(backup)) = (&request.current, &request.backup) {
+            if dry_run {
+                let desired = exact_content(&request.declared);
+                let path = request.path.display().to_string();
+                let mut options = diffy::DiffOptions::new();
+                options.set_original_filename(path.clone());
+                options.set_modified_filename(format!("{path} (desired)"));
+                let patch = options.create_patch(current, &desired);
+                miseprint!("{}", diffy::PatchFormatter::new().fmt_patch(&patch))?;
+            }
+            info!(
+                "ssh: the current file is saved to {} first",
+                backup.path.display()
+            );
+        }
+    }
+    let mut files = vec![];
+    let mut directories: Vec<ManagedDirectoryRequest> = vec![];
+    let mut seen = HashSet::new();
+    let mut add_directory =
+        |directory: &ManagedDirectoryRequest, directories: &mut Vec<ManagedDirectoryRequest>| {
+            if seen.insert(directory.path.clone()) {
+                directories.push(directory.clone());
+            }
+        };
+    for request in &requests.authorized_keys {
+        if let Some(directory) = &request.directory {
+            add_directory(directory, &mut directories);
+        }
+        files.extend(request.backup.clone());
+        files.extend(request.file.clone());
+    }
+    if let Some(config) = &requests.config {
+        add_directory(&config.directory, &mut directories);
+        files.push(config.file.clone());
+    }
+    crate::managed_files::apply_labeled(&files, &directories, "ssh", dry_run, yes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDF8ui0ORl/Abze/g20BYijE4hFFtXr6pII+T5NyQBsfwp8cemP10sSOp7+a7r4mAMDMRX74VnzU+QD5x+Nv1tU=";
+    const ED25519: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933";
+    const ED25519_B: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIt6VsE03GmzktEJtJP5RihheGAEt9LD85ALwirUmZOJ";
+
+    fn key(line: &str) -> AuthorizedKey {
+        parse_key_line(line).unwrap().unwrap()
+    }
+
+    #[test]
+    fn parses_options_types_and_comments() {
+        let parsed = key(&format!(
+            "from=\"10.0.0.0/8, 192.168.0.1\",no-pty {ECDSA} jdx@bamboo-tpm->jdx-win-ci 2026-11-28"
+        ));
+        assert_eq!(
+            parsed.options.as_deref(),
+            Some("from=\"10.0.0.0/8, 192.168.0.1\",no-pty")
+        );
+        assert_eq!(parsed.kind, "ecdsa-sha2-nistp256");
+        assert_eq!(parsed.comment, "jdx@bamboo-tpm->jdx-win-ci 2026-11-28");
+        assert!(parse_key_line("  # a comment").unwrap().is_none());
+        assert!(parse_key_line("").unwrap().is_none());
+        assert!(parse_key_line("not a key").is_err());
+        assert!(parse_key_line("ssh-ed25519 !!!!").is_err());
+        // a blob of another type is rejected
+        let mismatched = ED25519.replacen("ssh-ed25519", "ssh-rsa", 1);
+        assert!(parse_key_line(&mismatched).is_err());
+    }
+
+    #[test]
+    fn detects_keys_glued_by_a_missing_newline() {
+        let glued = key(&format!("{ED25519} jdx@old{ED25519_B} jdx@new"));
+        assert!(glued.holds_glued_key());
+        assert!(!key(&format!("{ED25519} jdx@old")).holds_glued_key());
+    }
+
+    #[test]
+    fn ensure_adds_missing_keys_on_their_own_line() {
+        let declared = vec![key(ED25519), key(&format!("{ECDSA} bamboo"))];
+        // no trailing newline: the next key must not be glued on
+        let current = format!("{ED25519_B} other");
+        let content = ensure_content(Some(&current), &declared);
+        assert_eq!(
+            content,
+            format!("{ED25519_B} other\n{ED25519}\n{ECDSA} bamboo\n")
+        );
+        let (keys, unreadable) = parse_existing(&content);
+        assert_eq!((keys.len(), unreadable), (3, 0));
+        // nothing missing: the file is left exactly as it is
+        let same = format!("{ED25519} renamed comment\n{ECDSA}");
+        assert_eq!(ensure_content(Some(&same), &declared), same);
+        assert_eq!(ensure_content(None, &declared[..1]), format!("{ED25519}\n"));
+    }
+
+    #[test]
+    fn exact_writes_only_the_declared_keys() {
+        let declared = vec![key(ED25519), key(ECDSA)];
+        let content = exact_content(&declared);
+        assert!(content.starts_with("# managed by mise"));
+        assert!(content.ends_with(&format!("{ED25519}\n{ECDSA}\n")));
+        assert_eq!(parse_existing(&content).0, declared);
+    }
+
+    #[test]
+    fn lockout_guard() {
+        let declared = vec![key(ED25519)];
+        // an authorized key stays: fine
+        assert!(lockout_reason(&declared, &[key(ED25519), key(ECDSA)], None).is_none());
+        // none of the current keys stays
+        assert!(lockout_reason(&declared, &[key(ECDSA)], None).is_some());
+        // nothing authorized now: no key to lose
+        assert!(lockout_reason(&declared, &[], None).is_none());
+        // the session's own key decides when sshd exposes it
+        assert!(lockout_reason(&declared, &[key(ED25519)], Some(&[key(ECDSA)])).is_some());
+        assert!(lockout_reason(&declared, &[key(ECDSA)], Some(&[key(ED25519)])).is_none());
+    }
+
+    #[test]
+    fn renders_host_entries_with_catch_all_last() {
+        let mut hosts = IndexMap::new();
+        hosts.insert(
+            "*".to_string(),
+            SshHostTomlConfig {
+                identity_agent: Some("~/My Agent/agent.sock".into()),
+                ..Default::default()
+            },
+        );
+        hosts.insert(
+            "m1 m2".to_string(),
+            SshHostTomlConfig {
+                hostname: Some("10.0.0.5".into()),
+                user: Some("jdx".into()),
+                identity_agent: Some("~/.ssh/tpm-agent.sock".into()),
+                identity_file: Some("~/.ssh/id_ecdsa_tpm.pub".into()),
+                identities_only: Some(true),
+                ..Default::default()
+            },
+        );
+        let (body, agents) = render_hosts(&hosts).unwrap();
+        assert_eq!(
+            body,
+            "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n"
+        );
+        assert!(agents.is_empty());
+        let mut bad = IndexMap::new();
+        bad.insert("x".to_string(), SshHostTomlConfig::default());
+        assert!(render_hosts(&bad).is_err());
+        bad.insert(
+            "y".to_string(),
+            SshHostTomlConfig {
+                user: Some("a\"b".into()),
+                ..Default::default()
+            },
+        );
+        assert!(render_hosts(&bad).is_err());
+    }
+
+    #[test]
+    fn managed_region_keeps_the_users_content() {
+        let mut hosts = IndexMap::new();
+        hosts.insert(
+            "ci".to_string(),
+            SshHostTomlConfig {
+                user: Some("jdx".into()),
+                ..Default::default()
+            },
+        );
+        let (body, _) = render_hosts(&hosts).unwrap();
+        let mine = "Host personal\n  User me";
+        let once =
+            crate::edits::splice_block(mine, "#", SSH_CONFIG_BLOCK_ID, &body, "config").unwrap();
+        assert!(once.starts_with("Host personal\n  User me\n# >>> mise:ssh >>>"));
+        assert_eq!(managed_host_count(&once), Some(1));
+        assert_eq!(managed_host_count(mine), None);
+        // reapplying a changed body replaces only the region
+        hosts.insert(
+            "ci2".to_string(),
+            SshHostTomlConfig {
+                port: Some(2222),
+                ..Default::default()
+            },
+        );
+        let (body, _) = render_hosts(&hosts).unwrap();
+        let twice =
+            crate::edits::splice_block(&once, "#", SSH_CONFIG_BLOCK_ID, &body, "config").unwrap();
+        assert!(twice.starts_with("Host personal\n  User me\n# >>> mise:ssh >>>"));
+        assert_eq!(managed_host_count(&twice), Some(2));
+        assert_eq!(twice.matches(">>> mise:ssh >>>").count(), 1);
+    }
+}

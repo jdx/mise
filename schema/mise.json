@@ -10717,6 +10717,106 @@
             "maxLength": 32
           }
         },
+        "ssh": {
+          "type": "object",
+          "description": "SSH trust: the keys that may log in as each user, and the current user's client Host entries",
+          "properties": {
+            "authorized_keys": {
+              "type": "object",
+              "description": "the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys",
+              "additionalProperties": {
+                "type": "object",
+                "description": "the public keys that may log in as one user",
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "description": "authorized_keys lines: optional options, the key type, the base64 key and an optional comment",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "key_files": {
+                    "type": "array",
+                    "description": "files of authorized_keys lines, such as .pub files, relative to the declaring config file or starting with ~/; blank lines and # comments are skipped",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "mode": {
+                    "description": "\"ensure\" adds the declared keys and keeps the others; \"exact\" writes only the declared keys and removes every other one, after a backup",
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "description": "add the declared keys that are missing and keep every other key",
+                        "const": "ensure"
+                      },
+                      {
+                        "type": "string",
+                        "description": "keep only the declared keys; the previous file is saved next to it first",
+                        "const": "exact"
+                      }
+                    ]
+                  },
+                  "os": {
+                    "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                    "$ref": "#/$defs/os_filter"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "propertyNames": {
+                "description": "a local user name",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
+              }
+            },
+            "config": {
+              "type": "object",
+              "description": "Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as \"*\" or \"ci-* !ci-old\"",
+              "additionalProperties": {
+                "type": "object",
+                "description": "one Host entry in ~/.ssh/config",
+                "properties": {
+                  "hostname": {
+                    "type": "string",
+                    "description": "HostName: the real host name or address to connect to"
+                  },
+                  "user": {
+                    "type": "string",
+                    "description": "User: the user to log in as"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "description": "Port: the port to connect to",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  "identity_agent": {
+                    "type": "string",
+                    "description": "IdentityAgent: the agent socket to use, such as ~/.ssh/tpm-agent.sock; \"secretive\" and \"1password\" name those apps' macOS sockets, and \"none\" turns the agent off"
+                  },
+                  "identity_file": {
+                    "type": "string",
+                    "description": "IdentityFile: the key to offer; for a key held by an agent, the .pub file picks it"
+                  },
+                  "identities_only": {
+                    "type": "boolean",
+                    "description": "IdentitiesOnly: offer only the configured identity, not every key the agent holds"
+                  },
+                  "os": {
+                    "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                    "$ref": "#/$defs/os_filter"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "propertyNames": {
+                "description": "one or more ssh_config Host patterns, separated by spaces",
+                "pattern": "^[^\\s\"#][^\"#\\n\\r]*$"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "settings": {
           "type": "object",
           "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",

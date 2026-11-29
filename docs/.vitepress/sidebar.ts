@@ -253,6 +253,7 @@ export const sidebar: SidebarItem[] = [
         items: [
           { text: "Linux users and groups", link: "/bootstrap/accounts" },
           { text: "System files and directories", link: "/bootstrap/files" },
+          { text: "SSH keys and agents", link: "/bootstrap/ssh" },
           { text: "Secret inputs", link: "/bootstrap/secrets" },
           { text: "Services", link: "/bootstrap/services" },
           { text: "Linux firewall", link: "/bootstrap/firewall" },
