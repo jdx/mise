@@ -907,15 +907,19 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
     if checkout.join(".git").exists() {
         // An older mise could stop between `git init` and `remote add`,
         // leaving a checkout that never fetched; that one is made again. A
-        // checkout that has applied keeps a missing origin, which `decide`
+        // checkout that has fetched keeps a missing origin, which `decide`
         // refuses as a changed URL.
         if checkout_origin(paths)?.is_some() {
             return Ok(());
         }
-        let mut good = git(&checkout)?;
-        good.args(["rev-parse", "--verify", "--quiet", GOOD_REF]);
-        if git_succeeds(good)? {
-            return Ok(());
+        // a checkout that fetched holds the candidate ref, even when its
+        // first apply failed, and is kept for `decide` to refuse
+        for fetched in [GOOD_REF, CANDIDATE_REF] {
+            let mut has = git(&checkout)?;
+            has.args(["rev-parse", "--verify", "--quiet", fetched]);
+            if git_succeeds(has)? {
+                return Ok(());
+            }
         }
     }
     // made beside it and renamed into place, so a run stopped halfway never
@@ -1228,6 +1232,7 @@ pub fn systemd_units(pin: &Pin, paths: &Paths) -> (String, String) {
          Type=oneshot\n\
          # a hung run would hold the lock, and stall uninstall, forever\n\
          TimeoutStartSec=4h\n\
+         TimeoutStopSec=90s\n\
          ExecStart={exec}\n\
          WorkingDirectory={dir}\n\
          Environment=PATH={path}\n\

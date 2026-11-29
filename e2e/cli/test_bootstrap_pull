@@ -143,6 +143,15 @@ assert_fail "test -e '$dir/state.json'"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v7"
 
+# a checkout whose first apply failed and then lost its origin is refused,
+# not rebuilt
+other="$PWD/pull-other"
+commit ops v8 'exit 4'
+assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$other' --no-service"
+assert_fail "mise bootstrap pull run --dir '$other'" "mise bootstrap failed"
+git -C "$other/checkout" remote remove origin
+assert_fail "mise bootstrap pull run --dir '$other' --force" "pull mode never follows a changed URL"
+
 assert_contains "mise bootstrap pull status --dir '$dir' --json" '"good_commit": "'
 # a signers file that no longer matches the pin's digest is refused
 cp "$dir"/allowed_signers.* "$keys/saved"

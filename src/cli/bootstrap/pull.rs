@@ -437,6 +437,58 @@ fn print_service(pin: &Pin, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// How long a command that stops the service may take. A unit can set
+/// `TimeoutStopSec=infinity`, so `uninstall` does not leave this to systemd.
+const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs a command that stops the service, killing it after
+/// [`STOP_DEADLINE`]. A command that ran out of time is an error, so the
+/// caller keeps the service's files.
+fn run_stop_command(program: &str, args: &[&str]) -> Result<()> {
+    use std::io::Read;
+    debug!("bootstrap pull: {program} {}", args.join(" "));
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .wrap_err_with(|| format!("running {program}"))?;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_string(&mut text);
+        }
+        text
+    });
+    let deadline = std::time::Instant::now() + STOP_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{program} {} did not finish within {}s",
+                args.join(" "),
+                STOP_DEADLINE.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let stderr = reader.join().unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "{program} {} failed ({status}): {}",
+            args.join(" "),
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
 fn run_command(program: &str, args: &[&str]) -> Result<()> {
     debug!("bootstrap pull: {program} {}", args.join(" "));
     let output = Command::new(program)
@@ -483,7 +535,7 @@ fn launchd_bootout() -> Result<()> {
         return Ok(());
     }
     let target = format!("system/{}", pull::LAUNCHD_LABEL);
-    let result = run_command("launchctl", &["bootout", &target]);
+    let result = run_stop_command("launchctl", &["bootout", &target]);
     for _ in 0..50 {
         if !launchd_loaded()? {
             return Ok(());
@@ -557,7 +609,7 @@ impl BootstrapPullUninstall {
         // exits 3 for that; any other failure, such as no connection to
         // systemd, leaves the state unknown and keeps the files.
         let mut stop = |unit: &str, args: &[&str]| {
-            if let Err(err) = run_command("systemctl", args) {
+            if let Err(err) = run_stop_command("systemctl", args) {
                 let inactive = Command::new("systemctl")
                     .args(["is-active", "--quiet", unit])
                     .stdin(Stdio::null())
