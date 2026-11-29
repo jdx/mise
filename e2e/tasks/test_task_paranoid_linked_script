@@ -211,6 +211,21 @@ mise trust "$outside/dir/.hidden.sh"
 assert_fail_contains "mise run hidden x 2>&1" "reached through a symlink inside"
 assert_not_contains_text "$(press_tab 'mise run hidden ')" 'from-hidden'
 assert_contains "mise run deploy x" "ran x"
+# `mise trust` judges a task's script as the run does, whatever its name: it approves
+# a dot-named link to a file in the project, which completion then reads, and still
+# refuses the dot-named script reached through a link out of the project.
+write_script scripts/ship.sh ship
+ln -s scripts/ship.sh .ship
+cat <<'TOML' >>mise.toml
+
+[tasks.ship]
+file = ".ship"
+TOML
+mise trust mise.toml
+assert_not_contains_text "$(press_tab 'mise run ship ')" 'from-ship'
+assert_contains "mise trust .ship 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run ship ')" 'from-ship'
+assert_fail_contains "mise trust linked/.hidden.sh 2>&1" "reached through a symlink inside"
 
 # A `..` after a link steps out of where the link leads, as the filesystem resolves
 # it, not back to the directory that holds the link: `linked/../link.sh` is the

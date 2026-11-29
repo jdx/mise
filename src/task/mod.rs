@@ -4001,6 +4001,28 @@ fn name_from_path(prefix: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<St
     Ok(name)
 }
 
+/// Whether `path`, as written, is the script a task of `config` runs: the path its `file` names,
+/// rendered as the run renders it. A task's script is judged as a script whatever its name, so
+/// `mise trust` approves a dot-named one, such as `.deploy`, as the run and completion judge it,
+/// not as the config its name would make it.
+pub async fn is_script_of_a_task(config: &Arc<Config>, path: &Path) -> bool {
+    use path_absolutize::Absolutize;
+    let Ok(path) = path.absolutize().map(Cow::into_owned) else {
+        return false;
+    };
+    let Ok(tasks) = config.tasks().await else {
+        return false;
+    };
+    for task in tasks.values() {
+        if let Ok(Some(file)) = task.file_path(config).await
+            && file.absolutize().is_ok_and(|file| file == path)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract monorepo path from a task name
 /// e.g., "//projects/frontend:test" -> Some("projects/frontend")
 /// e.g., "//projects/frontend:test:nested" -> Some("projects/frontend")

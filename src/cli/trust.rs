@@ -147,7 +147,7 @@ impl Trust {
             Self::trust_descendant_env_files(&descendants)?;
             Ok(())
         } else if self.config_file.is_some() {
-            self.trust()
+            self.trust().await
         } else {
             // With no path, trust what the project loads: its config and, in paranoid mode, the
             // env files and scripts that config reads.
@@ -903,7 +903,7 @@ impl Trust {
         warn_trusted_via_settings(&roots);
         Ok(())
     }
-    fn trust(&self) -> Result<()> {
+    async fn trust(&self) -> Result<()> {
         let (path, found) = match self.config_file()? {
             // A directory is the project whichever file in it the names in effect pick.
             Some(filename) => (cli_trust_root(&filename, self.named_file()), filename),
@@ -918,7 +918,17 @@ impl Trust {
         // The config found is checked as written, as loading checks it: its trust root has lost
         // a `..` that goes up from a link.
         config_file::refuse_config_through_parent_dir_out_of_link(&found)?;
-        config_file::ensure_trust_can_approve(&path)?;
+        // A task's script is judged as a script whatever its name, as its run is: a dot-named
+        // link to a file in the project, such as `.deploy`, is not linked out, and a dot-named
+        // script below a link out of the project is. Only paranoid mode refuses either.
+        if Settings::get().paranoid.config()
+            && self.named_file()
+            && Self::is_task_script(&found).await
+        {
+            config_file::ensure_script_trust_can_approve(&path)?;
+        } else {
+            config_file::ensure_trust_can_approve(&path)?;
+        }
         // Trusting a project lifts its ignore, which `--ignore` records on the project's root
         // even when the file picked here lives in a root nested in it.
         if !self.named_file()
@@ -941,6 +951,22 @@ impl Trust {
         let cfr = path.canonicalize()?;
         info!("trusted {}", display_path_escaped(&cfr));
         Ok(())
+    }
+
+    /// Whether `file`, a file the user named, is the script a task of the configs that load
+    /// runs. Untrusted configs are skipped, not loaded, so only a task that could run counts.
+    async fn is_task_script(file: &Path) -> bool {
+        if !file.is_file() {
+            return false;
+        }
+        config::skip_untrusted_configs();
+        match config::Config::get().await {
+            Ok(config) => crate::task::is_script_of_a_task(&config, file).await,
+            Err(err) => {
+                debug!("loading config to find the task that runs a script: {err:#}");
+                false
+            }
+        }
     }
 
     /// Trusts the nearest untrusted config. Returns whether there was one.
