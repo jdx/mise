@@ -2237,7 +2237,7 @@ Needs exactly one of `--github-relay-repo` or `--github-relay-all-repos`.
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
-        cmd status help="Check inventory hosts without changing them" {
+        cmd status help="Check inventory hosts without changing them" effect=read {
             long_help #"""
 Check inventory hosts without changing them
 

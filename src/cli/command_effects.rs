@@ -152,6 +152,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     // Runs the configured bootstrap, including destructive resource states and
     // arbitrary project hooks/tasks, on another machine.
     ("bootstrap remote", Destructive),
+    // connects and plans in a staging directory it removes; changes nothing on the host
+    ("bootstrap remote status", Read),
     ("bootstrap repos", Read),
     ("bootstrap repos apply", Write),
     ("bootstrap repos status", Read),

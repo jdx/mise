@@ -6,6 +6,7 @@ description: "Check inventory hosts without changing them"
 # `mise bootstrap remote status`
 
 - **Usage:** `mise bootstrap remote status [FLAGS] [TARGET]…`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Check inventory hosts without changing them
