@@ -2187,11 +2187,21 @@ impl Bootstrap {
         if let Some(mut command) = self.command.take() {
             // `mise bootstrap --dry-run settings apply` must not write settings,
             // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
-            // files.
+            // files, nor `mise bootstrap --dry-run macos defaults apply`
+            // preferences or Spotlight indexing.
             if self.dry_run {
                 match &mut command {
                     Commands::Settings(BootstrapSettings {
                         command: BootstrapSettingsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
+                    Commands::MacosDefaults(BootstrapMacosDefaultsCompat {
+                        command: BootstrapMacosDefaultsCompatCommands::Apply(apply),
+                    })
+                    | Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::Defaults(BootstrapMacosDefaults {
+                                command: BootstrapMacosDefaultsCommands::Apply(apply),
+                            }),
                     }) => apply.dry_run = true,
                     Commands::Macos(BootstrapMacos {
                         command:

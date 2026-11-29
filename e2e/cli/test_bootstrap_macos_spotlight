@@ -39,6 +39,8 @@ EOF_CONFIG
       ;;
     differs)
       assert_contains 'cat dry-run.txt' "sudo mdutil -a -i $want"
+      # bootstrap's own --dry-run reaches the subcommand, so it does not run mdutil
+      assert_contains 'mise bootstrap --dry-run macos defaults apply 2>&1' "sudo mdutil -a -i $want"
       assert "echo $plan_action" update
       assert_fail 'mise bootstrap macos defaults status --missing'
       ;;
