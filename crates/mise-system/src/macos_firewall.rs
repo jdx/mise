@@ -102,15 +102,18 @@ pub fn merge_toml_config(
     );
     or(&mut inherited.allow_lockout, local.allow_lockout);
     // A local rule replaces an inherited rule for the same application, however either spells
-    // its path; `from_toml` reports a path that cannot be expanded.
+    // its path; `from_toml` reports a path that cannot be expanded. Only inherited rules are
+    // replaced, so two spellings of one path in the local table still fail as a duplicate.
     let key = |path: &str| expand_app_path(path, home).unwrap_or_else(|_| path.to_string());
-    for (path, app) in local.apps {
-        let local_key = key(&path);
-        inherited
-            .apps
-            .retain(|inherited_path, _| key(inherited_path) != local_key);
-        inherited.apps.insert(path, app);
-    }
+    let local_keys = local
+        .apps
+        .keys()
+        .map(|path| key(path))
+        .collect::<HashSet<_>>();
+    inherited
+        .apps
+        .retain(|inherited_path, _| !local_keys.contains(&key(inherited_path)));
+    inherited.apps.extend(local.apps);
     inherited
 }
 
@@ -1018,6 +1021,18 @@ Automatically allow downloaded signed software DISABLED.\n";
                 MacosFirewallApp::Block
             )]
         );
+    }
+
+    #[test]
+    fn merging_keeps_duplicates_within_one_table() {
+        let included: MacosFirewallTomlConfig =
+            toml::from_str("apps = { \"/Applications/B.app\" = \"allow\" }").unwrap();
+        let own: MacosFirewallTomlConfig = toml::from_str(
+            "apps = { \"/Applications/A.app\" = \"allow\", \"/Applications/A.app/\" = \"block\" }",
+        )
+        .unwrap();
+        let merged = merge_toml_config(included, own, None);
+        assert!(MacosFirewallRequest::from_toml(merged, None, Some(false)).is_err());
     }
 
     #[test]
