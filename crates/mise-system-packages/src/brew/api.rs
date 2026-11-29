@@ -51,11 +51,7 @@ async fn formula_from(base: &str, aliases: &AliasIndex, name: &str) -> Result<Fo
 /// A formula name that 404s is often a cask declared as `brew:` instead of
 /// `brew-cask:`; say so when the cask API knows the name.
 async fn with_cask_hint(base: &str, name: &str, err: Report) -> Report {
-    // json_cached keeps only the message of the underlying reqwest error
-    if !err
-        .chain()
-        .any(|cause| cause.to_string().contains("(404 Not Found)"))
-    {
+    if !is_not_found(&err) {
         return err;
     }
     match HTTP_FETCH.head(format!("{base}/cask/{name}.json")).await {
@@ -67,6 +63,13 @@ async fn with_cask_hint(base: &str, name: &str, err: Report) -> Report {
             err
         }
     }
+}
+
+/// Whether `err` is a 404. `json_cached` keeps only the message of the
+/// underlying reqwest error, so the status is read from that.
+pub(super) fn is_not_found(err: &Report) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().contains("(404 Not Found)"))
 }
 
 /// A homebrew/core formula whose metadata could not be fetched. Typed so that
@@ -90,6 +93,16 @@ pub fn failed_formula_name(err: &Report) -> Option<&str> {
 /// Fetch homebrew/core formula metadata by its canonical name only.
 pub(super) async fn formula_exact(name: &str) -> Result<Formula> {
     formula_exact_from(API_BASE, name).await
+}
+
+/// Like [`formula_exact`], but also answers for an alias or old name that the
+/// bulk index already on disk resolves, such as `pkg-config` for `pkgconf`.
+/// Nothing beyond the exact lookup is downloaded to find out.
+pub(super) async fn formula_exact_or_indexed_alias(name: &str) -> Result<Formula> {
+    if let Some(formula) = bulk_formula(API_BASE, name, true).await {
+        return Ok(formula);
+    }
+    formula_exact(name).await
 }
 
 async fn formula_exact_from(base: &str, name: &str) -> Result<Formula> {
@@ -227,7 +240,24 @@ pub(super) async fn formula_with_tap_name(
              so mise can fetch metadata directly without the brew CLI"
         );
     };
-    match HTTP_FETCH.json_cached::<Formula, _>(url).await {
+    let fetched = match super::tap::published_metadata_url(owner, tap, tap_url, &url).await {
+        Some(probe) => {
+            let fetched = HTTP_FETCH.json_cached::<Formula, _>(probe).await;
+            super::tap::remember_no_published_metadata(
+                owner,
+                tap,
+                tap_url,
+                &url,
+                fetched.as_ref().err(),
+            )
+            .await;
+            fetched
+        }
+        None => Err(eyre::eyre!(
+            "the tap publishes no API metadata for '{formula_name}'"
+        )),
+    };
+    match fetched {
         Ok(formula) => Ok(formula),
         Err(api_err) => {
             super::tap::formula_from_ruby(owner, tap, formula_name, tap_url, provision_ruby)

@@ -65,7 +65,32 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             Some(HOMEBREW_CASK_RAW.to_string()),
         ),
     };
-    match fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await {
+    let fetched = match tap_name {
+        Some((owner, tap, token)) if owner != "homebrew" || tap != "cask" => {
+            let tap_url = req.tap_url.as_deref();
+            match super::super::tap::published_metadata_url(owner, tap, tap_url, &url).await {
+                Some(probe) => {
+                    let fetched =
+                        fetch_cask_url(requested_token, &probe, raw_base.clone(), official_api)
+                            .await;
+                    super::super::tap::remember_no_published_metadata(
+                        owner,
+                        tap,
+                        tap_url,
+                        &url,
+                        fetched.as_ref().err(),
+                    )
+                    .await;
+                    fetched
+                }
+                None => Err(eyre::eyre!(
+                    "the tap publishes no API metadata for '{token}'"
+                )),
+            }
+        }
+        _ => fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await,
+    };
+    match fetched {
         Ok(cask) => Ok(cask),
         Err(api_err) => {
             let (owner, tap) = match tap_name {

@@ -27,16 +27,6 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
-struct GithubCommit {
-    sha: String,
-}
-
-#[derive(Deserialize)]
-struct GithubRepository {
-    default_branch: String,
-}
-
-#[derive(Deserialize)]
 struct GithubTree {
     tree: Vec<GithubTreeEntry>,
     #[serde(default)]
@@ -266,25 +256,178 @@ fn macos_version() -> String {
 async fn resolve_tap_source(owner: &str, tap: &str, tap_url: Option<&str>) -> Result<TapSource> {
     let raw_base = api::tap_raw_base(owner, tap, tap_url)
         .ok_or_else(|| eyre::eyre!("only GitHub tap URLs can be fetched directly"))?;
-    let (repo_owner, repo) = github_repository(owner, tap, tap_url)?;
-    let api_base = format!("https://api.github.com/repos/{repo_owner}/{repo}");
-    let repository: GithubRepository = HTTP_FETCH
-        .json_cached(api_base.clone())
-        .await
-        .wrap_err("failed to resolve tap repository")?;
-    let commit: GithubCommit = HTTP_FETCH
-        .json_cached(format!(
-            "{api_base}/commits/{}",
-            urlencoding::encode(&repository.default_branch)
-        ))
-        .await
-        .wrap_err("failed to resolve tap default branch")?;
+    let api_base = tap_api_base(owner, tap, tap_url)?;
+    let commit = tap_head(&api_base).await?;
     Ok(TapSource {
-        raw_base: raw_base.trim_end_matches("/HEAD").to_string() + "/" + &commit.sha,
+        raw_base: pinned_raw_base(&raw_base, &commit),
         api_base,
-        commit: commit.sha,
+        commit,
         checkout: None,
     })
+}
+
+fn tap_api_base(owner: &str, tap: &str, tap_url: Option<&str>) -> Result<String> {
+    let (repo_owner, repo) = github_repository(owner, tap, tap_url)?;
+    Ok(format!("https://api.github.com/repos/{repo_owner}/{repo}"))
+}
+
+fn pinned_raw_base(raw_base: &str, commit: &str) -> String {
+    raw_base.trim_end_matches("/HEAD").to_string() + "/" + commit
+}
+
+/// Heads already looked up by this process, so every formula and cask from
+/// one tap shares a single request.
+type HeadCell = std::sync::Arc<tokio::sync::OnceCell<std::result::Result<String, String>>>;
+static TAP_HEADS: LazyLock<Mutex<HashMap<String, HeadCell>>> = LazyLock::new(Default::default);
+
+/// The commit at the head of the tap's default branch.
+///
+/// `commits/HEAD` names the default branch itself, so its name is never looked
+/// up. The answer is kept on disk with its ETag and the next run asks
+/// conditionally: an unchanged tap costs one 304, which GitHub does not count
+/// against the rate limit.
+async fn tap_head(api_base: &str) -> Result<String> {
+    let cell = TAP_HEADS
+        .lock()
+        .unwrap()
+        .entry(api_base.to_string())
+        .or_default()
+        .clone();
+    cell.get_or_init(|| async {
+        fetch_tap_head(api_base)
+            .await
+            .map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .clone()
+    .map_err(|err| eyre::eyre!(err))
+    .wrap_err("failed to resolve the tap's default branch head")
+}
+
+async fn fetch_tap_head(api_base: &str) -> Result<String> {
+    use reqwest::StatusCode;
+    use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH};
+
+    let url = url::Url::parse(&format!("{api_base}/commits/HEAD"))?;
+    let state_path = cache_path("tap-heads", url.as_str());
+    let stored = std::fs::read_to_string(&state_path).ok().and_then(|text| {
+        let (etag, sha) = text.split_once('\n')?;
+        let sha = sha.trim();
+        is_full_sha(sha).then(|| (etag.to_string(), sha.to_string()))
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github.sha"),
+    );
+    if let Some((etag, _)) = &stored
+        && let Ok(etag) = HeaderValue::from_str(etag)
+    {
+        headers.insert(IF_NONE_MATCH, etag);
+    }
+    let headers = mise_util::http::with_host_auth(&url, &headers)?;
+    let resp = HTTP_FETCH
+        .get_async_with_headers_allow_error_status(url.clone(), &headers)
+        .await?;
+    if resp.status() == StatusCode::NOT_MODIFIED
+        && let Some((_, sha)) = stored
+    {
+        return Ok(sha);
+    }
+    mise_util::http::check_status(&resp)?;
+    let etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let sha = resp.text().await?.trim().to_string();
+    if !is_full_sha(&sha) {
+        bail!("unexpected response for the tap's head commit: {sha:?}");
+    }
+    match etag {
+        Some(etag) if !etag.contains('\n') => {
+            store_cache_file(&state_path, url.as_str(), &format!("{etag}\n{sha}"));
+        }
+        _ => forget_cache_file(&state_path),
+    }
+    Ok(sha)
+}
+
+fn is_full_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Where to ask for a tap's published API metadata (`api/formula/<name>.json`
+/// or `api/cask/<token>.json` under the tap's `HEAD`), or `None` when the tap
+/// had none for it at the commit still at its head.
+///
+/// Most taps publish no API metadata at all, so without this every run would
+/// pay a 404 (two, with the unauthenticated retry) before evaluating the Ruby
+/// definition. Once [`remember_no_published_metadata`] has seen that 404, the
+/// file is asked for again only after the tap gets a new commit. A head that
+/// cannot be resolved asks as before.
+pub(super) async fn published_metadata_url(
+    owner: &str,
+    tap: &str,
+    tap_url: Option<&str>,
+    head_url: &str,
+) -> Option<String> {
+    published_metadata_url_at(tap_api_base(owner, tap, tap_url), head_url).await
+}
+
+async fn published_metadata_url_at(api_base: Result<String>, head_url: &str) -> Option<String> {
+    let path = cache_path("tap-no-metadata", head_url);
+    let Ok(absent_at) = std::fs::read_to_string(&path) else {
+        return Some(head_url.to_string());
+    };
+    let head = match api_base {
+        Ok(api_base) => tap_head(&api_base).await,
+        Err(err) => Err(err),
+    };
+    match head {
+        Ok(head) if head == absent_at.trim() => None,
+        // Asked at `HEAD` rather than at the new commit, so a mirror that
+        // `url_replacements` names for the `HEAD` path still answers.
+        Ok(_) => Some(head_url.to_string()),
+        Err(err) => {
+            debug!("brew: {err:#}; asking {head_url} for published metadata");
+            Some(head_url.to_string())
+        }
+    }
+}
+
+/// Record that the tap has no published metadata at `head_url`, or forget it
+/// when `err` is anything but a 404: a failure that may be transient must not
+/// keep the next run from asking. Keyed by the tap's head as this process saw
+/// it, so the next commit asks again.
+pub(super) async fn remember_no_published_metadata(
+    owner: &str,
+    tap: &str,
+    tap_url: Option<&str>,
+    head_url: &str,
+    err: Option<&eyre::Report>,
+) {
+    remember_no_published_metadata_at(tap_api_base(owner, tap, tap_url), head_url, err).await;
+}
+
+async fn remember_no_published_metadata_at(
+    api_base: Result<String>,
+    head_url: &str,
+    err: Option<&eyre::Report>,
+) {
+    let path = cache_path("tap-no-metadata", head_url);
+    if !err.is_some_and(api::is_not_found) {
+        forget_cache_file(&path);
+        return;
+    }
+    let head = match api_base {
+        Ok(api_base) => tap_head(&api_base).await,
+        Err(err) => Err(err),
+    };
+    match head {
+        Ok(head) => store_cache_file(&path, head_url, &head),
+        Err(err) => debug!("brew: not caching missing metadata at {head_url}: {err:#}"),
+    }
 }
 
 async fn usable_system_ruby() -> Option<PathBuf> {
@@ -472,7 +615,7 @@ pub(super) async fn tap_checkout(
 ) -> Result<PathBuf> {
     use mise_util::file::{self, ExtractOptions, ExtractionFormat};
 
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_full_sha(commit) {
         bail!("tap commit '{commit}' is not a full commit SHA");
     }
     let repository = raw_base
@@ -579,13 +722,19 @@ async fn fetch_ruby_source(
 /// Every URL routed here names a commit or tree sha (`git/trees/<sha>`, or a
 /// raw file under `raw_base`, which `resolve_tap_source` pins to the commit),
 /// so its body can never change and needs no revalidation. Caching them on disk
-/// turns an unchanged tap into one `commits/<branch>` request per run instead
-/// of the full walk down to the Ruby file. The branch head itself is still
+/// turns an unchanged tap into one conditional `commits/HEAD` request per run
+/// instead of the full walk down to the Ruby file. The head itself is still
 /// asked every time, so a new tap commit is seen at once.
 ///
 /// Keyed by the URL after `url_replacements`, like the bulk index, so changing
 /// a mirror changes where the next run reads from.
 fn immutable_cache_path(url: &str) -> PathBuf {
+    cache_path("taps", url)
+}
+
+/// A file under the brew cache's `subdir`, named for `url` after
+/// `url_replacements`.
+fn cache_path(subdir: &str, url: &str) -> PathBuf {
     let source = match url::Url::parse(url) {
         Ok(mut parsed) => {
             mise_util::http::apply_url_replacements(&mut parsed);
@@ -595,12 +744,16 @@ fn immutable_cache_path(url: &str) -> PathBuf {
     };
     mise_util::dirs::CACHE
         .join("system-brew")
-        .join("taps")
+        .join(subdir)
         .join(mise_util::hash::hash_sha256_to_str(&source))
 }
 
+fn forget_cache_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 fn forget_immutable(url: &str) {
-    let _ = std::fs::remove_file(immutable_cache_path(url));
+    forget_cache_file(&immutable_cache_path(url));
 }
 
 fn cached_immutable(url: &str) -> Option<String> {
@@ -631,13 +784,16 @@ async fn immutable_json<T: serde::de::DeserializeOwned>(url: String) -> Result<T
 }
 
 fn store_immutable(url: &str, text: &str) {
-    let path = immutable_cache_path(url);
+    store_cache_file(&immutable_cache_path(url), url, text);
+}
+
+fn store_cache_file(path: &Path, url: &str, text: &str) {
     // Best effort: a cache that cannot be written costs the next run a request,
     // never this one its answer.
     if let Err(err) = path
         .parent()
         .map_or(Ok(()), create_owner_only_dir)
-        .and_then(|()| mise_util::file::write_atomic(&path, text))
+        .and_then(|()| mise_util::file::write_atomic(path, text))
     {
         debug!("brew: could not cache {url}: {err:#}");
     }
@@ -889,6 +1045,91 @@ mod tests {
             assert_eq!(formula_source_path(directory, &tree, "foo"), Some(expected));
             assert_eq!(formula_source_path(directory, &tree, ".foo"), None);
         }
+    }
+
+    const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    async fn mock_head(server: &mut mockito::Server, repo: &str, sha: &str) -> String {
+        let api_base = format!("{}/repos/{repo}", server.url());
+        // A port reused from an earlier run must not answer from its cache.
+        forget_cache_file(&cache_path(
+            "tap-heads",
+            &format!("{api_base}/commits/HEAD"),
+        ));
+        server
+            .mock("GET", format!("/repos/{repo}/commits/HEAD").as_str())
+            .with_header("etag", &format!("\"{sha}\""))
+            .with_body(sha)
+            .create_async()
+            .await;
+        api_base
+    }
+
+    #[tokio::test]
+    async fn asks_for_an_unchanged_tap_head_conditionally() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let api_base = format!("{}/repos/o/homebrew-t", server.url());
+        forget_cache_file(&cache_path(
+            "tap-heads",
+            &format!("{api_base}/commits/HEAD"),
+        ));
+        let fresh = server
+            .mock("GET", "/repos/o/homebrew-t/commits/HEAD")
+            .match_header("accept", "application/vnd.github.sha")
+            .match_header("if-none-match", mockito::Matcher::Missing)
+            .with_header("etag", "\"e1\"")
+            .with_body(HEAD_A)
+            .expect(1)
+            .create_async()
+            .await;
+        let unchanged = server
+            .mock("GET", "/repos/o/homebrew-t/commits/HEAD")
+            .match_header("if-none-match", "\"e1\"")
+            .with_status(304)
+            .expect(1)
+            .create_async()
+            .await;
+
+        assert_eq!(fetch_tap_head(&api_base).await?, HEAD_A);
+        assert_eq!(fetch_tap_head(&api_base).await?, HEAD_A);
+        fresh.assert_async().await;
+        unchanged.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_published_metadata_a_tap_lacked_at_its_head() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let unchanged = mock_head(&mut server, "o/homebrew-same", HEAD_A).await;
+        let moved = mock_head(&mut server, "o/homebrew-moved", HEAD_B).await;
+        let head_url = format!("{}/raw/HEAD/api/formula/foo.json", server.url());
+        forget_cache_file(&cache_path("tap-no-metadata", &head_url));
+        let not_found = eyre::eyre!("HTTP status client error (404 Not Found) for url");
+        let unavailable = eyre::eyre!("HTTP status server error (503 Service Unavailable)");
+
+        assert_eq!(
+            published_metadata_url_at(Ok(unchanged.clone()), &head_url).await,
+            Some(head_url.clone())
+        );
+        remember_no_published_metadata_at(Ok(unchanged.clone()), &head_url, Some(&not_found)).await;
+        assert_eq!(
+            published_metadata_url_at(Ok(unchanged.clone()), &head_url).await,
+            None
+        );
+        // A new commit may have published it.
+        assert_eq!(
+            published_metadata_url_at(Ok(moved), &head_url).await,
+            Some(head_url.clone())
+        );
+        // A failure that may pass does not keep the next run from asking.
+        remember_no_published_metadata_at(Ok(unchanged.clone()), &head_url, Some(&unavailable))
+            .await;
+        assert_eq!(
+            published_metadata_url_at(Ok(unchanged), &head_url).await,
+            Some(head_url.clone())
+        );
+        Ok(())
     }
 
     #[tokio::test]
