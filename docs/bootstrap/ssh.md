@@ -239,8 +239,9 @@ goes last, so a specific entry can override it. Your own lines above the region
 come first, so a `Host *` of yours with an `IdentityAgent` wins over the
 region's; move it below the region or into the config.
 
-A value with a space is written in double quotes. A value that holds a double
-quote or a newline is rejected.
+A value with a space or an apostrophe, or one that starts with `#`, is written
+in double quotes. A value that holds a double quote or a newline is rejected,
+and so is a Host pattern with a quote or apostrophe in it.
 
 Entries merge by Host pattern across the
 [config hierarchy](/configuration.html#configuration-hierarchy): the most local

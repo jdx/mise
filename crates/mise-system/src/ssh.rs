@@ -1269,8 +1269,9 @@ pub fn read_privileged_authorized_keys_from_stdin() -> Result<()> {
 // --- ~/.ssh/config --------------------------------------------------------
 
 /// A value as ssh_config reads it back as one argument: quoted when it holds
-/// a space or would start a comment, with each backslash doubled, since
-/// ssh's argument splitter takes `\\` as an escape.
+/// a space or an apostrophe (which ssh would read as an opening quote) or
+/// would start a comment, with each backslash doubled, since ssh's argument
+/// splitter takes `\\` as an escape.
 fn config_value(field: &str, pattern: &str, value: &str) -> Result<String> {
     if value.is_empty() || value.contains('"') || value.chars().any(char::is_control) {
         bail!(
@@ -1279,7 +1280,8 @@ fn config_value(field: &str, pattern: &str, value: &str) -> Result<String> {
     }
     let escaped = value.replace('\\', "\\\\");
     Ok(
-        if value.starts_with('#') || value.chars().any(char::is_whitespace) {
+        if value.starts_with('#') || value.contains('\'') || value.chars().any(char::is_whitespace)
+        {
             format!("\"{escaped}\"")
         } else {
             escaped
@@ -1300,7 +1302,7 @@ pub(crate) fn render_hosts(
     for (pattern, entry) in ordered {
         let pattern = pattern.trim();
         if pattern.is_empty()
-            || pattern.contains('"')
+            || pattern.contains(['"', '\''])
             || pattern.starts_with('#')
             || pattern.chars().any(char::is_control)
         {
@@ -1967,11 +1969,23 @@ mod tests {
             SshHostTomlConfig {
                 identity_file: Some("#ci-key".into()),
                 identity_agent: Some(r"C:\agent".into()),
+                user: Some("o'brien".into()),
                 ..Default::default()
             },
         );
         let (body, _) = render_hosts(&odd).unwrap();
         assert!(body.contains("  IdentityFile \"#ci-key\"\n"), "{body}");
+        // ssh reads an unquoted apostrophe as an opening quote
+        assert!(body.contains("  User \"o'brien\"\n"), "{body}");
+        let mut apostrophe = IndexMap::new();
+        apostrophe.insert(
+            "o'brien-*".to_string(),
+            SshHostTomlConfig {
+                user: Some("jdx".into()),
+                ..Default::default()
+            },
+        );
+        assert!(render_hosts(&apostrophe).is_err());
         assert!(body.contains(r"  IdentityAgent C:\\agent"), "{body}");
     }
 
