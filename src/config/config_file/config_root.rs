@@ -265,9 +265,9 @@ fn is_project_script(path: &Path) -> bool {
 
 /// Whether the absolute `path` is, as written, below a default task directory, such as
 /// `mise-tasks` or `.mise/tasks`, of the project that holds it: the nearest directory above it
-/// with a project config or a default task directory of its own. A directory higher up named
-/// like a task directory does not count, so a project kept at `.../mise-tasks/proj` is not a
-/// task directory's files.
+/// with a project config or a default task directory of its own, links not counted, as for
+/// [`linked_script_project`]. A directory higher up named like a task directory does not count,
+/// so a project kept at `.../mise-tasks/proj` is not a task directory's files.
 fn is_in_default_task_dir(path: &Path) -> bool {
     let includes = crate::config::default_task_includes();
     let named_like_one = |dir: &Path| includes.iter().any(|include| dir.ends_with(include));
@@ -277,7 +277,7 @@ fn is_in_default_task_dir(path: &Path) -> bool {
     }
     path.ancestors()
         .skip(1)
-        .find(|dir| holds_script_project(dir))
+        .find(|dir| !is_link(dir) && holds_script_project(dir))
         .and_then(|root| path.strip_prefix(root).ok())
         .is_some_and(|rel| includes.iter().any(|include| rel.starts_with(include)))
 }
@@ -807,6 +807,15 @@ mod tests {
             linked_project(&project.join("mise-tasks/linked/.hidden.sh")),
             Some(project.clone())
         );
+
+        // a task directory counts only below the project that holds it: a project kept in a
+        // directory named like one is not that directory's files
+        assert!(is_in_default_task_dir(&project.join("mise-tasks/.deploy")));
+        let nested = root.join("mise-tasks/proj");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(".test.mise.toml"), "").unwrap();
+        assert!(!is_in_default_task_dir(&nested.join(".hidden")));
+        assert!(is_in_default_task_dir(&nested.join("mise-tasks/.hidden")));
     }
 
     #[test]
