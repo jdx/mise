@@ -259,13 +259,15 @@ pub fn last_applied_changes(before: Option<&str>, after: Option<&str>) -> Option
     let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
     let after = parse(after?)?;
     let applied_at = after.get("applied_at")?.as_str()?;
-    let previous = parse(before?)?;
-    if previous
-        .get("applied_at")
-        .and_then(serde_json::Value::as_str)
-        == Some(applied_at)
-    {
-        return None;
+    // the record before: `null`, or one with its own `applied_at`; anything
+    // else cannot rule out that `after` is that same, older record
+    match parse(before?)? {
+        serde_json::Value::Null => {}
+        previous => {
+            if previous.get("applied_at")?.as_str()? == applied_at {
+                return None;
+            }
+        }
     }
     after
         .get("steps")?
@@ -503,6 +505,9 @@ mod tests {
         // the record before the run could not be read
         assert_eq!(last_applied_changes(None, Some(new)), None);
         assert_eq!(last_applied_changes(Some("not json"), Some(new)), None);
+        assert_eq!(last_applied_changes(Some("{}"), Some(new)), None);
+        let no_time = r#"{"applied_at":7}"#;
+        assert_eq!(last_applied_changes(Some(no_time), Some(new)), None);
         // the run wrote nothing new
         assert_eq!(last_applied_changes(Some(old), Some(old)), None);
         // no record, an older mise, or something unexpected

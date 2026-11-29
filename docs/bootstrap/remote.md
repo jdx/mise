@@ -266,8 +266,11 @@ task command in a session of its own, so the earlier answer does not count.
 `--ask-sudo-password` asks once per host, before anything changes there:
 
 1. Before any host starts, mise connects to each host in turn and runs
-   `sudo -n -v`. A host whose sudo needs no password (every rule for the account
-   is `NOPASSWD`, or there is no sudo at all) is not asked.
+   `sudo -k -n -v`. A host whose sudo needs no password (every rule for the
+   account is `NOPASSWD`, or there is no sudo at all) is not asked. On a host
+   whose sudoers sets `verifypw` to `any` or `never`, this check passes when any
+   one rule is `NOPASSWD`, and a sudo that needs a password then fails in the
+   run.
 2. For each other host, one at a time, mise asks `sudo password on <host>`,
    sends the answer over SSH to `sudo -k -S -v` on the host to check it, and
    asks again up to three times if sudo rejects it. Prompts never interleave,

@@ -54,7 +54,7 @@ pub enum Access {
 /// The checks [`prepare`] runs on a host. A trait so the controller's logic
 /// can be tested without SSH.
 pub trait SudoProbe {
-    /// Whether `sudo -n -v` succeeds: no password needed right now
+    /// Whether `sudo -k -n -v` succeeds: no password needed
     fn passwordless(&self) -> impl Future<Output = Result<bool>>;
     /// Whether `sudo -k -S -v` accepts `password`
     fn accepts(&self, password: &str) -> impl Future<Output = Result<bool>>;
@@ -182,9 +182,12 @@ pub const CHECK_PASSWORD_ARGV: &[&str] = &["sudo", "-k", "-S", "-p", "", "-v"];
 /// The remote command that succeeds when sudo needs no password. With
 /// sudoers' default `verifypw=all`, `sudo -n -v` succeeds only when every rule
 /// for the account is `NOPASSWD`, so a host where some command the run needs
-/// still asks for one is not taken for passwordless.
+/// still asks for one is not taken for passwordless; `-k` keeps a cached
+/// credential, which runs in other sessions would not see, from passing for
+/// that. A host that sets `verifypw=any` or `never` can still pass with mixed
+/// rules, and then a sudo that needs a password fails in the run.
 pub const PASSWORDLESS_SCRIPT: &str =
-    "command -v sudo >/dev/null 2>&1 || exit 0; sudo -n -v </dev/null >/dev/null 2>&1";
+    "command -v sudo >/dev/null 2>&1 || exit 0; sudo -k -n -v </dev/null >/dev/null 2>&1";
 /// Prints the host's sudo and PATH, for the wrapper.
 pub const LOCATE_SCRIPT: &str = "command -v sudo || exit 0; printf '%s\\n' \"$PATH\"";
 
