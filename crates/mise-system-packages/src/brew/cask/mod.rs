@@ -1248,8 +1248,10 @@ impl SystemPackageManager for BrewCaskManager {
     /// provisions Ruby would never run. So provision it here, but only when a
     /// cask actually needs it.
     async fn prepare_mutation(&self, pkgs: &[PackageRequest]) -> Result<()> {
+        // A probe that fails is not a reason to stop the run: casks with
+        // published metadata never need Ruby, so look at what needs it.
         if !self.manager.uses_homebrew_caskroom()
-            || super::tap::available_metadata_ruby().await?.is_some()
+            || matches!(super::tap::available_metadata_ruby().await, Ok(Some(_)))
         {
             return Ok(());
         }
