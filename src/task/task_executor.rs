@@ -1947,7 +1947,10 @@ impl TaskExecutor {
     ) -> Result<()> {
         let config = Config::get().await?;
         let script = script.trim_start();
-        let display_script = self.display_script_with_args(script, args, ctx.task)?;
+        // Each argument is redacted before it is quoted for the shell: quoting can change a
+        // secret's text (cmd escapes `%` as `^%`), and the redactor matches the text as given.
+        let display_args = args.iter().map(|arg| config.redact(arg)).collect_vec();
+        let display_script = self.display_script_with_args(script, &display_args, ctx.task)?;
         // For display, skip leading shebang/blank/`set ...` boilerplate and join
         // backslash-continued lines so the header shows the first real command as a
         // single logical line (see display_first_command). When show_full_cmd is set,

@@ -309,6 +309,25 @@ fn test_cmd_verbatim_args() {
         sv(&["/s", "/c", r#""echo ^%PATH^% "a "^%"b"""#])
     );
 
+    // cmd parses a pipe's side again in the cmd it starts for it, which would undo a single `^`.
+    assert_eq!(
+        cmd_verbatim_args(
+            &[c()],
+            "echo said | sort",
+            &[r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()]
+        ),
+        sv(&[
+            "/s",
+            "/c",
+            r#""echo said | sort ^^^"x\^^^" ^^^& echo INJECTED^^^" ^^^%PATH^^^%""#
+        ])
+    );
+    // A quoted value keeps its literal `^`: carets inside real quotes are text in both parses.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "a | b", &["x^y z".to_string()]),
+        sv(&["/s", "/c", r#""a | b "x^y z"""#])
+    );
+
     // An explicit `/s` in the shell flags is not duplicated.
     assert_eq!(
         cmd_verbatim_args(&["/s".to_string(), c()], "echo hi", &[]),
@@ -578,4 +597,20 @@ fn test_cmd_verbatim_args_separator_inside_quotes_or_escaped() {
         cmd_verbatim_args(&[c()], "echo a^& if (\nexit /b 1", &[]),
         sv(&["/s", "/c", r#""echo a^& if (&exit /b 1""#])
     );
+}
+
+#[test]
+fn test_ends_in_pipe() {
+    assert!(ends_in_pipe("a | b"));
+    assert!(ends_in_pipe("(a & b) | c"));
+    // The block is the right side of the pipe, so what follows it is piped too.
+    assert!(ends_in_pipe("a | (b & c)"));
+    assert!(!ends_in_pipe("a"));
+    assert!(!ends_in_pipe("a || b"));
+    assert!(!ends_in_pipe("a | b & c"));
+    assert!(!ends_in_pipe("a | b && c"));
+    assert!(!ends_in_pipe("(a | b) & c"));
+    assert!(!ends_in_pipe("if 1==1 (a | b)"));
+    assert!(!ends_in_pipe(r#"echo "a | b""#));
+    assert!(!ends_in_pipe("echo a ^| b"));
 }

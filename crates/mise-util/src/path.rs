@@ -259,9 +259,12 @@ pub fn inject_powershell_no_profile(shell: &mut Vec<String>) {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) -> Vec<String> {
     let mut body = join_cmd_script_lines(script);
+    // cmd parses each side of a pipe twice, once here and again in the cmd it starts for that
+    // side, so arguments that land in a pipe need a `^` for each parse.
+    let caret = if ends_in_pipe(&body) { "^^^" } else { "^" };
     for arg in args {
         body.push(' ');
-        body.push_str(&escape_arg_for_cmd_line(arg));
+        body.push_str(&escape_arg_for_cmd(arg, caret));
     }
     let mut out: Vec<String> = Vec::with_capacity(shell_flags.len() + 2);
     if !shell_flags.iter().any(|f| f.eq_ignore_ascii_case("/s")) {
@@ -371,6 +374,35 @@ fn last_cmd_segment(line: &str) -> &str {
     line[start..].trim()
 }
 
+/// Whether text appended to `line` would be part of a pipe: the last `&`, `&&`, `||` or `|` that
+/// is neither inside double quotes nor escaped with `^` is a single `|`. A parenthesized block
+/// counts as one command, so a separator inside it does not decide this.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ends_in_pipe(line: &str) -> bool {
+    let mut piped = false;
+    let mut outer = Vec::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            _ if in_quotes => {}
+            '^' => {
+                chars.next();
+            }
+            '(' => outer.push(std::mem::take(&mut piped)),
+            ')' => piped = outer.pop().unwrap_or(false),
+            '|' => piped = chars.next_if_eq(&'|').is_none(),
+            '&' => {
+                chars.next_if_eq(&'&');
+                piped = false;
+            }
+            _ => {}
+        }
+    }
+    piped
+}
+
 /// MSVCRT/`CommandLineToArgvW`-style quoting for a single argument, matching the
 /// rules `std::process::Command` uses on Windows, so the *child program* (parsed
 /// by the C runtime) sees the value as one argument. It does not protect a value
@@ -418,10 +450,16 @@ pub fn quote_arg_for_cmd_body(arg: &str) -> String {
 /// with a `"` is escaped with `^` throughout instead: cmd ignores `\"`, so the
 /// escaped quote would end its quoting and expose what follows.
 pub fn escape_arg_for_cmd_line(arg: &str) -> String {
+    escape_arg_for_cmd(arg, "^")
+}
+
+/// [`escape_arg_for_cmd_line`] with `caret` written for each escape, so a line cmd parses twice
+/// (a side of a pipe) can take `^^^`. Carets inside real quotes are text, not escapes, and stay.
+fn escape_arg_for_cmd(arg: &str, caret: &str) -> String {
     let quoted = quote_arg_for_cmd_body(arg);
     if !arg.contains('"') {
         if !quoted.starts_with('"') {
-            return quoted.replace('%', "^%");
+            return quoted.replace('%', &format!("{caret}%"));
         }
         // Backslashes before a quote added here are doubled, as the closing
         // quote needs, so the child does not read `\"` as a literal quote.
@@ -432,12 +470,12 @@ pub fn escape_arg_for_cmd_line(arg: &str) -> String {
                 format!("{segment}{}", "\\".repeat(trailing))
             })
             .collect();
-        return format!("\"{}\"", segments.join("\"^%\""));
+        return format!("\"{}\"", segments.join(&format!("\"{caret}%\"")));
     }
     let mut escaped = String::with_capacity(quoted.len() * 2);
     for c in quoted.chars() {
         if matches!(c, '(' | ')' | '%' | '!' | '^' | '"' | '<' | '>' | '&' | '|') {
-            escaped.push('^');
+            escaped.push_str(caret);
         }
         escaped.push(c);
     }

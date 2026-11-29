@@ -9,6 +9,9 @@ run = "type"
 
 [tasks.argv]
 run = "pwsh -NoProfile -File argv.ps1"
+
+[tasks.piped_argv]
+run = "echo start | pwsh -NoProfile -File argv.ps1"
 '@ | Out-File -FilePath "mise.toml" -Encoding utf8
 
         # Prints each argument the child program receives, one per line.
@@ -42,6 +45,15 @@ foreach ($a in $args) { "<$a>" }
         $LASTEXITCODE | Should -Be 0
         Test-Path "injected.txt" | Should -Be $false
         $output | Should -Be "<$payload>"
+    }
+
+    It 'escapes an argument that lands on the right side of a pipe' {
+        # cmd parses each side of a pipe a second time, which undoes one level of escaping.
+        $payload = 'x" & type nul > injected.txt & rem "'
+        $output = mise run piped_argv $payload '%USERNAME%'
+        $LASTEXITCODE | Should -Be 0
+        Test-Path "injected.txt" | Should -Be $false
+        $output | Should -Be @("<$payload>", '<%USERNAME%>')
     }
 
     It 'passes a percent sign through without expanding it' {
