@@ -964,10 +964,10 @@ struct BootstrapServiceExec {
     digest: String,
 }
 
-/// Manage Linux users and groups
+/// Manage Linux and macOS users and groups
 ///
 /// Creates, updates, or removes the local accounts declared in
-/// `[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+/// `[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 /// `apply --dry-run` before changing user IDs, group memberships, or account
 /// state.
 #[derive(Debug, usage_rs::Args)]
@@ -983,7 +983,7 @@ enum BootstrapAccountsCommands {
     Status(BootstrapAccountsStatus),
 }
 
-/// Create, update, or remove the configured Linux users and groups
+/// Create, update, or remove the configured Linux and macOS users and groups
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapAccountsApply {
     /// Show what would change without changing anything
@@ -995,7 +995,7 @@ struct BootstrapAccountsApply {
     yes: bool,
 }
 
-/// Show the state of the configured Linux users and groups
+/// Show the state of the configured Linux and macOS users and groups
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapAccountsStatus {
     /// Output in JSON format
@@ -2411,9 +2411,13 @@ impl Bootstrap {
             // `mise bootstrap --dry-run settings apply` must not write settings,
             // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
             // files, nor `mise bootstrap --dry-run macos defaults apply`
-            // preferences or Spotlight indexing.
+            // preferences or Spotlight indexing, nor
+            // `mise bootstrap --dry-run accounts apply` users and groups.
             if self.dry_run {
                 match &mut command {
+                    Commands::Accounts(BootstrapAccounts {
+                        command: BootstrapAccountsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
                     Commands::Settings(BootstrapSettings {
                         command: BootstrapSettingsCommands::Apply(apply),
                     }) => apply.dry_run = true,
@@ -2492,7 +2496,7 @@ impl Bootstrap {
         let accounts_enabled = !skip.contains(&BootstrapPart::Accounts);
         let files_enabled = !skip.contains(&BootstrapPart::Files);
         let configured_accounts =
-            if accounts_enabled || (cfg!(target_os = "linux") && files_enabled) {
+            if accounts_enabled || (system::accounts::SUPPORTED && files_enabled) {
                 Some(system::accounts::prepare_requests_from_config(&config)?)
             } else {
                 None
@@ -4656,7 +4660,7 @@ impl BootstrapFilesApply {
         } else {
             None
         };
-        let accounts = if cfg!(target_os = "linux") {
+        let accounts = if system::accounts::SUPPORTED {
             Some(system::accounts::requests_from_config(&config)?)
         } else {
             None
@@ -4693,8 +4697,10 @@ impl BootstrapFilesStatus {
         system::managed_files::validate_principals(
             &files,
             &directories,
-            cfg!(target_os = "linux").then_some(&accounts),
-            false,
+            system::accounts::SUPPORTED.then_some(&accounts),
+            // Report a file owned by an account bootstrap declares but has
+            // not created yet as pending, as a dry run does.
+            true,
         )?;
         let mut resources = directories
             .into_iter()
@@ -5661,8 +5667,10 @@ impl BootstrapStatus {
         system::managed_files::validate_principals(
             &files,
             &directories,
-            cfg!(target_os = "linux").then_some(&accounts),
-            false,
+            system::accounts::SUPPORTED.then_some(&accounts),
+            // Report a file owned by an account bootstrap declares but has
+            // not created yet as pending, as a dry run does.
+            true,
         )?;
         let service_requests = system::services::status_requests_from_config(config)?;
         let firewall_request = system::firewall::status_request_from_config(config)?;
