@@ -532,33 +532,6 @@ async fn next_signal() -> Result<i32> {
 mod tests {
     use super::*;
 
-    fn hooks(toml: &str) -> ControllerHooks {
-        let table: RemoteHooksTomlConfig = toml::from_str(toml).unwrap();
-        ControllerHooks::from_tables([(PathBuf::from("mise.toml"), table)]).unwrap()
-    }
-
-    fn host(name: &str) -> RemoteHost {
-        RemoteHost {
-            name: name.to_string(),
-            host: format!("{name}.local"),
-            user: Some("admin".to_string()),
-            port: None,
-            identity_file: None,
-            source: PathBuf::from("."),
-            mise_env: None,
-            copy_links: false,
-            copy_link: vec![],
-            exclude: vec![],
-            ssh_options: vec![],
-            tags: ["mac", "ci"].into_iter().map(String::from).collect(),
-            vars: Default::default(),
-            install_mise: None,
-            mise_bin: None,
-            remote_mise: None,
-            bootstrap_command: None,
-        }
-    }
-
     #[test]
     fn accepts_every_shape_and_keeps_file_order() {
         let global: RemoteHooksTomlConfig = toml::from_str(
@@ -628,6 +601,33 @@ mod tests {
     #[cfg(unix)]
     mod run {
         use super::*;
+
+        fn hooks(toml: &str) -> ControllerHooks {
+            let table: RemoteHooksTomlConfig = toml::from_str(toml).unwrap();
+            ControllerHooks::from_tables([(PathBuf::from("mise.toml"), table)]).unwrap()
+        }
+
+        fn host(name: &str) -> RemoteHost {
+            RemoteHost {
+                name: name.to_string(),
+                host: format!("{name}.local"),
+                user: Some("admin".to_string()),
+                port: None,
+                identity_file: None,
+                source: PathBuf::from("."),
+                mise_env: None,
+                copy_links: false,
+                copy_link: vec![],
+                exclude: vec![],
+                ssh_options: vec![],
+                tags: ["mac", "ci"].into_iter().map(String::from).collect(),
+                vars: Default::default(),
+                install_mise: None,
+                mise_bin: None,
+                remote_mise: None,
+                bootstrap_command: None,
+            }
+        }
 
         /// An interrupt marks the whole process cancelled, which would stop
         /// the other tests' hooks, so these tests take turns.

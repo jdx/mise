@@ -5679,10 +5679,19 @@ impl BootstrapRemote {
                     skipped,
                 }
             };
-            if let Err(post) = controller_hooks.post_run(&outcome).await {
-                error!("{post:#}");
-            }
-            return Err(error.wrap_err("no remote target was started"));
+            let error = error.wrap_err("no remote target was started");
+            return match controller_hooks.post_run(&outcome).await {
+                // an interrupt in post-run keeps its exit code
+                Err(post) if !is_interrupt(&error) && is_interrupt(&post) => {
+                    error!("{error:#}");
+                    Err(post)
+                }
+                Err(post) => {
+                    error!("{post:#}");
+                    Err(error)
+                }
+                Ok(()) => Err(error),
+            };
         }
         let ran = system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
             let host = run_hosts[index];
@@ -5795,15 +5804,20 @@ impl BootstrapRemote {
             } else {
                 format!(" ({} target(s) not started)", skipped.len())
             };
-            let post_run = match post_run {
-                Ok(()) => String::new(),
-                Err(error) => format!("\n{error:#}"),
-            };
-            bail!(
-                "remote bootstrap failed on {} target(s){skipped}:\n  {}{post_run}",
+            let summary = format!(
+                "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
             );
+            match post_run {
+                Ok(()) => bail!("{summary}"),
+                // an interrupt in post-run keeps its exit code
+                Err(error) if is_interrupt(&error) => {
+                    error!("{summary}");
+                    return Err(error);
+                }
+                Err(error) => bail!("{summary}\n{error:#}"),
+            }
         }
         post_run?;
         printed?;

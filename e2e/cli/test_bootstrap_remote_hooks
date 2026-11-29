@@ -75,6 +75,7 @@ run = 'echo "post-host \$MISE_BOOTSTRAP_REMOTE_HOST \$MISE_BOOTSTRAP_REMOTE_OUTC
 [bootstrap.remote.hooks.post-run]
 run = [
   'echo "post-run \$MISE_BOOTSTRAP_REMOTE_OUTCOME failed=[\$MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS] skipped=[\$MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS]" >>"$log"',
+  'test ! -e "$flags/post-run-interrupt" || exit 143',
 ]
 
 [bootstrap.hooks]
@@ -121,7 +122,11 @@ touch "$flags/pre-run"
 assert_fail "mise bootstrap remote --all --yes --only final-hook" "no remote target was started"
 assert_fail "test -s $ssh_log"
 assert "cat $log" "post-run failure failed=[] skipped=[mini-1 mini-2]"
-rm "$flags/pre-run"
+
+# An interrupt in post-run keeps its exit code over the pre-run failure.
+touch "$flags/post-run-interrupt"
+assert 'mise bootstrap remote --all --yes --only final-hook >/dev/null 2>&1 || echo $?' "143"
+rm "$flags/pre-run" "$flags/post-run-interrupt"
 
 # A dry run prints the hooks and runs none of them.
 : >"$log"
