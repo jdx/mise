@@ -399,6 +399,41 @@ fn test_glob_task_include_within_follows_a_link_back_up() -> Result<()> {
     Ok(())
 }
 
+/// A path round a loop `**` cuts off is not under an exclude written for the shorter path, so
+/// `glob` finds a task in an excluded folder by it when the task is a link to a file no exclude
+/// covers. The walk does not look for it, so it counts as incomplete, and `mise prune` keeps
+/// the tools such a task could need.
+#[test]
+fn test_walk_task_include_glob_is_incomplete_when_a_loop_hides_an_excluded_folder() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir_all(root.join("allowed"))?;
+    fs::write(root.join("allowed/t.toml"), "")?;
+    fs::create_dir_all(root.join("tasks/a"))?;
+    std::os::unix::fs::symlink(root.join("allowed/t.toml"), root.join("tasks/a/t.toml"))?;
+    fs::create_dir_all(root.join("tasks/b"))?;
+    std::os::unix::fs::symlink(root.join("tasks"), root.join("tasks/b/loop"))?;
+    let bounds = vec![root.clone()];
+    let excludes = vec![root.join("tasks/a")];
+    let longer = root.join("tasks/b/loop/a/t.toml");
+    assert!(!is_task_path_excluded(&longer, &excludes));
+    assert_eq!(glob(&root, "tasks/b/loop/a/*.toml")?, vec![longer]);
+    let walk = |pattern: &str, excludes: &[PathBuf]| {
+        walk_task_include_glob(&root, pattern, excludes, &bounds, 1_000).unwrap()
+    };
+    assert!(walk("tasks/**/*.toml", &excludes).incomplete);
+    // nothing is excluded, so the shorter path finds every task
+    assert!(!walk("tasks/**/*.toml", &[]).incomplete);
+    // from `tasks/b` the walk reaches the task by the longer path itself
+    let from_b = walk("tasks/b/**/*.toml", &excludes);
+    assert!(!from_b.incomplete);
+    assert_eq!(from_b.paths, vec![root.join("tasks/b/loop/a/t.toml")]);
+    fs::remove_file(root.join("tasks/b/loop"))?;
+    // no loop: the exclude covers every path to the task
+    assert!(!walk("tasks/**/*.toml", &excludes).incomplete);
+    Ok(())
+}
+
 /// A folder the walk cannot list, or listing past the entry limit, makes the walk incomplete,
 /// so safe mode records the include as skipped.
 #[test]
