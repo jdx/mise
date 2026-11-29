@@ -423,7 +423,10 @@ config's root: the project directory, or `MISE_GLOBAL_CONFIG_ROOT` (default
 `$HOME`) for the global config. In `[bootstrap.files]` content templates it is
 the directory that contains the declaring file; see
 [render content as a template](/bootstrap/files.html#render-content-as-a-template).
-A managed file's content template also gets <code v-pre>{{ target }}</code>. `[bootstrap.files]` templates and
+A managed file's content template also gets <code v-pre>{{ target }}</code>.
+Every bootstrap template gets <code v-pre>{{ bootstrap.host }}</code>, the
+machine being set up, with the inventory values and `vars` of a
+[remote host](/bootstrap/remote.html#per-host-values). `[bootstrap.files]` templates and
 `[dotfiles]` entries with `mode = "template"` can call
 <code v-pre>{{ secret(name="...") }}</code>; block, line, and merge edits with
 `template = "tera"` cannot.

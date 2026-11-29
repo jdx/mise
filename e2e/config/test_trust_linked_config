@@ -50,3 +50,6 @@ mise trust --ignore other
 assert_not_contains "mise -C other env 2>&1" "LINKED_VALUE=from-api"
 assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD/other mise -C other env" "LINKED_VALUE=from-api"
 assert_contains "MISE_PARANOID=1 MISE_TRUSTED_CONFIG_PATHS=$PWD/other mise -C other env" "LINKED_VALUE=from-api"
+# and `mise doctor` lists that config as ignored only while it is not loaded
+assert_contains "mise -C other doctor --json 2>/dev/null | jq -c .ignored_config_files" "other/mise.toml"
+assert "MISE_TRUSTED_CONFIG_PATHS=$PWD/other mise -C other doctor --json 2>/dev/null | jq -c .ignored_config_files" "[]"

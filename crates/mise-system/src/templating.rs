@@ -43,6 +43,7 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
             let config_root = crate::host::config_root(config_path);
             ctx.insert("config_root", &config_root.to_string_lossy());
         }
+        crate::host_context::insert(&mut ctx);
         self.render_with(&ctx, config_path)
     }
 

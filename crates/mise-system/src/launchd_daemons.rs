@@ -204,7 +204,7 @@ pub(crate) fn render_plist(request: &LaunchdDaemonRequest) -> Result<Vec<u8>> {
 
 fn plist_value(request: &LaunchdDaemonRequest) -> Value {
     let mut dict = Dictionary::new();
-    for (key, value) in launchd::plist_dictionary(&request.job) {
+    for (key, value) in launchd::plist_dictionary(&request.job, None) {
         let label = key == "Label";
         dict.insert(key, value);
         // next to the label, where a reader of the plist looks for who it runs as
