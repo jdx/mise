@@ -1367,6 +1367,29 @@ mod tests {
         check_unpacked_keg(staging.path(), &staged_keg, &rack.join("1.0"), "foo", "1.0")
     }
 
+    /// only the keg `opt/<name>` points at counts as installed: an unlinked
+    /// keg (a failed pour) and an older linked one both still need installing
+    #[test]
+    fn keg_installed_requires_the_linked_version() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_tmp, prefix) = canonical_tempdir()?;
+        let _guard = BrewPrefixGuard::set(&prefix);
+        let rack = prefix.join("Cellar").join("qmk");
+        mise_util::file::create_dir_all(rack.join("1.1.7"))?;
+        mise_util::file::create_dir_all(rack.join("1.1.8"))?;
+        assert!(!keg_installed("qmk", "1.1.8"), "unlinked keg");
+
+        mise_util::file::create_dir_all(prefix.join("opt"))?;
+        symlink(rack.join("1.1.7"), prefix.join("opt").join("qmk"))?;
+        assert!(!keg_installed("qmk", "1.1.8"), "older version linked");
+        assert!(keg_installed("qmk", "1.1.7"));
+
+        std::fs::remove_file(prefix.join("opt").join("qmk"))?;
+        symlink(rack.join("1.1.8"), prefix.join("opt").join("qmk"))?;
+        assert!(keg_installed("qmk", "1.1.8"));
+        Ok(())
+    }
+
     /// a bottle can ship INSTALL_RECEIPT.json, or the keg-only marker, as a
     /// symlink; mise replaces the link and leaves its target alone
     #[test]

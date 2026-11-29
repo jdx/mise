@@ -164,11 +164,12 @@ fn closure_deps<'a>(formula: &'a Formula, tag: &str, installed: bool) -> Vec<&'a
     }
 }
 
-/// whether the formula's current version is installed and linked
-fn current_keg_installed(formula: &Formula) -> bool {
+/// whether the formula's current version (revision included) is installed and
+/// linked, as `keg_installed` reports it for a name and version
+fn current_keg_installed(formula: &Formula, keg_installed: impl Fn(&str, &str) -> bool) -> bool {
     formula
         .pkg_version()
-        .is_ok_and(|version| super::pour::keg_installed(&formula.name, &version))
+        .is_ok_and(|version| keg_installed(&formula.name, &version))
 }
 
 pub(super) async fn resolve_closure_with_taps(
@@ -299,7 +300,7 @@ async fn resolve_closure(
                     formula.tap.clone_from(&effective_tap_name);
                 }
                 let tag = dep_tag(&formula, &host_tag);
-                let is_installed = current_keg_installed(&formula);
+                let is_installed = current_keg_installed(&formula, super::pour::keg_installed);
                 if is_installed {
                     installed.insert(canonical_key.clone());
                 }
@@ -676,6 +677,25 @@ mod tests {
             names(closure_deps(&formula, &tag, false)),
             ["avrdude", "rust"]
         );
+    }
+
+    #[test]
+    fn only_the_current_version_counts_as_installed() {
+        let formula = |version: &str, revision: u32| -> Formula {
+            serde_json::from_value(serde_json::json!({
+                "name": "qmk",
+                "versions": {"stable": version},
+                "revision": revision,
+            }))
+            .unwrap()
+        };
+        // 1.1.8 is the keg on disk (installed and linked)
+        let keg_installed = |name: &str, version: &str| name == "qmk" && version == "1.1.8";
+
+        assert!(current_keg_installed(&formula("1.1.8", 0), keg_installed));
+        // an upgrade to a new version or revision still has to be installed
+        assert!(!current_keg_installed(&formula("1.1.9", 0), keg_installed));
+        assert!(!current_keg_installed(&formula("1.1.8", 1), keg_installed));
     }
 
     #[test]
