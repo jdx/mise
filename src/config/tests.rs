@@ -365,6 +365,79 @@ fn test_glob_task_include_within_matches_glob() -> Result<()> {
     Ok(())
 }
 
+/// A link back to a folder above it inside the project is followed as `glob` follows it, for
+/// the rest of a glob of fixed depth. `**` does not go round: it stops at a link back to a
+/// folder it is already in, whose files it finds by the shorter path.
+#[test]
+fn test_glob_task_include_within_follows_a_link_back_up() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir_all(root.join("tasks/own"))?;
+    fs::write(root.join("tasks/own/build.toml"), "")?;
+    std::os::unix::fs::symlink(&root, root.join("tasks/up"))?;
+    let bounds = vec![root.clone()];
+    for pattern in [
+        "tasks/*/tasks/*/build.toml",
+        "tasks/up/tasks/own/build.toml",
+    ] {
+        let found = glob_task_include_within(&root, pattern, &[], &bounds);
+        assert_eq!(found, Some(glob(&root, pattern)?), "{pattern}");
+    }
+    assert_eq!(
+        glob_task_include_within(&root, "tasks/*/tasks/*/build.toml", &[], &bounds),
+        Some(vec![root.join("tasks/up/tasks/own/build.toml")])
+    );
+    assert_eq!(
+        walk_task_include_glob(&root, "tasks/**/build.toml", &[], &bounds, 1_000),
+        Some(TaskGlobWalk {
+            // `tasks/up/tasks` is `tasks` again, which `**` is already in
+            paths: vec![root.join("tasks/own/build.toml")],
+            incomplete: false,
+        })
+    );
+    Ok(())
+}
+
+/// A folder the walk cannot list, or listing past the entry limit, makes the walk incomplete,
+/// so safe mode records the include as skipped.
+#[test]
+fn test_walk_task_include_glob_reports_what_it_could_not_list() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    for dir in ["tasks/a", "tasks/b", "tasks/locked"] {
+        fs::create_dir_all(root.join(dir))?;
+        fs::write(root.join(dir).join("build.toml"), "")?;
+    }
+    let bounds = vec![root.clone()];
+    let walk = |pattern: &str, limit: usize| {
+        walk_task_include_glob(&root, pattern, &[], &bounds, limit).unwrap()
+    };
+    assert!(!walk("tasks/*/build.toml", 1_000).incomplete);
+    assert!(walk("tasks/**/build.toml", 3).incomplete);
+
+    let locked = root.join("tasks/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    // root can list any folder, so only check where the folder is really unreadable
+    let unreadable = fs::read_dir(&locked).is_err();
+    let result = walk("tasks/*/*.toml", 1_000);
+    let recursive = walk("tasks/**/*.toml", 1_000);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    if unreadable {
+        assert!(result.incomplete);
+        assert!(recursive.incomplete);
+        assert_eq!(
+            result.paths,
+            vec![
+                root.join("tasks/a/build.toml"),
+                root.join("tasks/b/build.toml")
+            ]
+        );
+    }
+    Ok(())
+}
+
 /// In safe mode a task include glob does not walk into a link to a folder outside the
 /// project: nothing below it is listed. A link that is itself a match is still returned, for
 /// the caller to skip.
