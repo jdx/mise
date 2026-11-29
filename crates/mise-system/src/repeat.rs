@@ -69,23 +69,29 @@ fn expand_with(
 ) -> (BootstrapTomlConfig, Vec<String>) {
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
-    for (name, block) in std::mem::take(&mut bootstrap.repeat) {
-        let mut unknown = vec![];
-        match expand_block(&name, &block, ctx, config_path, &mut unknown) {
-            Ok(generated) => {
-                for field in unknown {
-                    warnings.push(format!(
-                        "unknown field in {display}: bootstrap.repeat.{name}.{field}"
-                    ));
+    for (name, mut block) in std::mem::take(&mut bootstrap.repeat) {
+        let included = std::mem::take(&mut block.included);
+        let blocks = std::iter::once((block, false)).chain(included.into_iter().map(|b| (b, true)));
+        for (block, included) in blocks {
+            let mut unknown = vec![];
+            match expand_block(&name, &block, ctx, config_path, &mut unknown) {
+                Ok(generated) => {
+                    for field in unknown {
+                        warnings.push(format!(
+                            "unknown field in {display}: bootstrap.repeat.{name}.{field}"
+                        ));
+                    }
+                    let both = add_entries(&mut bootstrap, generated);
+                    // an included block's copy yields quietly, as an included entry does
+                    for key in both.into_iter().filter(|_| !included) {
+                        warnings.push(format!(
+                            "[bootstrap.repeat.{name}] in {display}: {key} is also declared \
+                             outside the block; keeping that declaration"
+                        ));
+                    }
                 }
-                for key in add_entries(&mut bootstrap, generated) {
-                    warnings.push(format!(
-                        "[bootstrap.repeat.{name}] in {display}: {key} is also declared outside \
-                         the block; keeping that declaration"
-                    ));
-                }
+                Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
             }
-            Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
         }
     }
     (bootstrap, warnings)
@@ -100,7 +106,10 @@ fn expand_block(
     unknown: &mut Vec<String>,
 ) -> Result<BootstrapTomlConfig> {
     let mut tera = get_tera_without_exec(config_path.parent());
-    let items = items(&block.for_each, &mut tera, ctx, config_path)?;
+    let Some(for_each) = &block.for_each else {
+        bail!("for_each is required: a number, an array, or a template");
+    };
+    let items = items(for_each, &mut tera, ctx, config_path)?;
     let body = block.body();
     let mut out = BootstrapTomlConfig::default();
     for (index, item) in items.into_iter().enumerate() {
@@ -180,7 +189,6 @@ fn items(
             };
             let rendered = rendered.trim();
             match serde_json::from_str(rendered) {
-                _ if rendered.is_empty() => vec![],
                 Ok(serde_json::Value::Number(n)) if n.as_i64().is_some() => {
                     count(n.as_i64().unwrap_or_default())?
                 }
@@ -239,7 +247,9 @@ fn render_body(
                 .collect();
             render_table(entry, tera, ctx, config_path)?;
             for (field, value) in kept {
-                entry.insert(field.into(), value);
+                if entry.insert(field.into(), value).is_some() {
+                    bail!("two keys of {key:?} render to {field:?}");
+                }
             }
         }
         if rendered.insert(key.clone(), entry).is_some() {
@@ -535,6 +545,10 @@ mod tests {
             ("100000", "at most 1000"),
             ("true", "must be a number, an array, or a template"),
             (r#""{{ nope }}""#, "failed to render for_each"),
+            (
+                r#""{% if false %}2{% endif %}""#,
+                "not a whole number or a JSON array",
+            ),
         ] {
             let err = expand_err(
                 &format!(
@@ -624,5 +638,67 @@ mod tests {
         // so a plain copy still matches the same file declared in another root
         assert_eq!(out.files["/etc/plain"].repeat, None);
         assert!(out.files["/etc/templated"].repeat.is_some());
+    }
+
+    #[test]
+    fn a_block_without_for_each_warns_and_the_rest_stays() {
+        let (out, warnings) = expand_with(
+            bootstrap(
+                r#"
+                [directories."/srv/static"]
+                [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+                "#,
+            ),
+            &ctx(None),
+            Path::new("/home/u/proj/mise.toml"),
+        );
+        assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
+        assert!(warnings[0].contains("for_each is required"), "{warnings:?}");
+    }
+
+    #[test]
+    fn an_included_block_of_the_same_name_fills_in_below() {
+        use crate::BootstrapMerge;
+        let mut own = bootstrap(
+            r#"
+            [repeat.workers]
+            for_each = 1
+            [repeat.workers.directories."/srv/local-{{ repeat.item }}"]
+            mode = "0700"
+            [repeat.workers.directories."/srv/both-{{ repeat.item }}"]
+            mode = "0700"
+            "#,
+        );
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.workers]
+            for_each = 1
+            [repeat.workers.directories."/srv/base-{{ repeat.item }}"]
+            [repeat.workers.directories."/srv/both-{{ repeat.item }}"]
+            mode = "0755"
+            "#,
+        ));
+        let (out, warnings) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(
+            out.directories.keys().collect::<Vec<_>>(),
+            ["/srv/local-1", "/srv/both-1", "/srv/base-1"]
+        );
+        assert_eq!(out.directories["/srv/both-1"].mode.as_deref(), Some("0700"));
+    }
+
+    #[test]
+    fn a_kept_field_cannot_collide_with_a_rendered_key() {
+        let err = expand_err(
+            r#"
+            [repeat.f]
+            for_each = ["content"]
+            [repeat.f.files."/etc/x"]
+            content = "first"
+            "{{ repeat.item }}" = "second"
+            "#,
+            &ctx(None),
+        );
+        assert!(err.contains(r#"render to "content""#), "{err}");
     }
 }

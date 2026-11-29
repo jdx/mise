@@ -224,7 +224,15 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
-        fill(&mut self.repeat, lower.repeat);
+        // blocks of the same name both expand, the included one filling in keys below
+        for (name, shared) in lower.repeat {
+            match self.repeat.entry(name) {
+                indexmap::map::Entry::Occupied(mut own) => own.get_mut().included.push(shared),
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(shared);
+                }
+            }
+        }
         fill(&mut self.apt.sources, lower.apt.sources);
         fill(&mut self.dnf.repos, lower.dnf.repos);
         fill(&mut self.mise_shell_activate, lower.mise_shell_activate);

@@ -80,7 +80,9 @@ server {
 """
 ```
 
-A block expands to at most 1000 copies.
+`for_each` is required. To declare no copies, make it render `0` or `[]`; a
+template that renders nothing at all is an error. A block expands to at most
+1000 copies.
 
 ## What a copy can use
 
@@ -132,6 +134,10 @@ files treat a copy exactly like an entry you wrote out by hand:
   with the same key.
 - An entry written outside the block wins over a copy with the same key, and
   mise warns about the copy.
+- A block in an [included config](/configuration.html#include) with the same
+  name as one in the including file is not replaced: both expand, and the
+  included block's copies fill in only the keys the including file does not
+  declare.
 - Every copy needs its own key. A key that does not change between items, such
   as a log directory every runner shares, is an error; declare it outside the
   block.
@@ -139,8 +145,8 @@ files treat a copy exactly like an entry you wrote out by hand:
   file. mise stops managing them, and, as for any deleted entry, leaves what
   they created in place. Remove those yourself, or declare them absent before
   lowering the count where the section supports `state = "absent"`.
-- A block that cannot be expanded, for example because `for_each` does not
-  render to a number or a list, warns and declares nothing, like any other
+- A block that cannot be expanded, for example because `for_each` is missing or
+  does not render to a number or a list, warns and declares nothing, like any other
   invalid entry.
 
 ## See also

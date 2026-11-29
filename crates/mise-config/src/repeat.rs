@@ -15,8 +15,11 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RepeatTomlConfig {
     /// the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as "{{ bootstrap.host.vars.runners | default(value=1) }}"
-    #[schemars(schema_with = "for_each_schema")]
-    pub for_each: toml::Value,
+    // Optional to serde so a block without it warns when it expands instead of rejecting the
+    // whole file; required in the schema.
+    #[serde(default)]
+    #[schemars(required, schema_with = "for_each_schema")]
+    pub for_each: Option<toml::Value>,
     /// [bootstrap.files] entries keyed by target path, one set per item; keys and strings are templates
     #[serde(default)]
     #[schemars(schema_with = "entries")]
@@ -55,6 +58,11 @@ pub struct RepeatTomlConfig {
     /// Linux systemd user units, one set per item
     #[serde(default)]
     pub linux: RepeatLinuxTomlConfig,
+    // Blocks of the same name from included files, expanded after this one; their copies fill
+    // in keys this block and the file do not declare, as included entries do.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub included: Vec<RepeatTomlConfig>,
 }
 
 /// macOS entries of a repeat block
@@ -146,8 +154,8 @@ fn entries(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 fn for_each_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "anyOf": [
-            {"type": "integer", "minimum": 0},
-            {"type": "array"},
+            {"type": "integer", "minimum": 0, "maximum": 1000},
+            {"type": "array", "maxItems": 1000},
             {"type": "string"}
         ]
     })

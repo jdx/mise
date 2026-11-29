@@ -9639,10 +9639,12 @@
                 "anyOf": [
                   {
                     "type": "integer",
-                    "minimum": 0
+                    "minimum": 0,
+                    "maximum": 1000
                   },
                   {
-                    "type": "array"
+                    "type": "array",
+                    "maxItems": 1000
                   },
                   {
                     "type": "string"
@@ -9755,7 +9757,6 @@
                 "additionalProperties": false
               }
             },
-            "required": ["for_each"],
             "additionalProperties": false
           },
           "propertyNames": {
