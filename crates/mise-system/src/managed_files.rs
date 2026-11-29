@@ -1247,6 +1247,12 @@ fn missing_principals(
         )
     {
         if let Some(owner) = owner {
+            if is_numeric_id(owner) && numeric_id(owner).is_none() {
+                bail!(
+                    "owner '{owner}' of managed {kind} {} is not a usable UID",
+                    path.display()
+                );
+            }
             match accounts
                 .and_then(|accounts| accounts.users.iter().find(|request| request.name == owner))
             {
@@ -1273,6 +1279,12 @@ fn missing_principals(
             }
         }
         if let Some(group) = group {
+            if is_numeric_id(group) && numeric_id(group).is_none() {
+                bail!(
+                    "group '{group}' of managed {kind} {} is not a usable GID",
+                    path.display()
+                );
+            }
             match accounts
                 .and_then(|accounts| accounts.groups.iter().find(|request| request.name == group))
             {
@@ -5081,26 +5093,36 @@ mod tests {
     #[test]
     fn reserved_numeric_ids_fail_before_any_change() {
         let temp = tempfile::tempdir().unwrap();
-        for (owner, group) in [(Some("4294967295"), None), (None, Some("4294967295"))] {
-            let directory_path = temp.path().join("dir");
-            let file_path = directory_path.join("file");
-            let mut directory = directory(directory_path.to_str().unwrap(), ManagedState::Present);
-            let mut file = file(file_path.to_str().unwrap(), ManagedState::Present);
-            file.owner = owner.map(str::to_string);
-            file.group = group.map(str::to_string);
-            directory.mode = 0o755;
-            let error = apply_with_accounts(
-                &[file],
-                &[directory],
-                None,
-                false,
-                MissingPrincipals::Fail,
-                false,
-                true,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("does not exist"), "{error}");
-            assert!(!directory_path.exists());
+        for id in ["4294967295", "99999999999"] {
+            for (owner, group) in [(Some(id), None), (None, Some(id))] {
+                // An earlier step can create a missing name, but never make an
+                // unusable number usable, so even a dry run fails.
+                for missing in [
+                    MissingPrincipals::Fail,
+                    MissingPrincipals::MayBeCreatedEarlier,
+                ] {
+                    let directory_path = temp.path().join("dir");
+                    let file_path = directory_path.join("file");
+                    let mut directory =
+                        directory(directory_path.to_str().unwrap(), ManagedState::Present);
+                    let mut file = file(file_path.to_str().unwrap(), ManagedState::Present);
+                    file.owner = owner.map(str::to_string);
+                    file.group = group.map(str::to_string);
+                    directory.mode = 0o755;
+                    let error = apply_with_accounts(
+                        &[file],
+                        &[directory],
+                        None,
+                        false,
+                        missing,
+                        false,
+                        true,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("is not a usable"), "{error}");
+                    assert!(!directory_path.exists());
+                }
+            }
         }
     }
 }
