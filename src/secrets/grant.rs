@@ -809,7 +809,9 @@ pub(crate) async fn age_read_problems(task: &Task, grant: &SecretGrant) -> Vec<P
         return vec![];
     }
     let mut texts = vec![];
-    for (directive, _) in task.render_env_directives() {
+    let directives = task.render_env_directives();
+    crate::agecrypt::prefetch_age_directives(directives.iter().map(|(d, _)| d)).await;
+    for (directive, _) in directives {
         if let EnvDirective::Age { key, .. } = &directive
             && let Ok(plain) = crate::agecrypt::decrypt_age_directive(&directive).await
         {

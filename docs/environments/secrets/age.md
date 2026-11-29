@@ -107,6 +107,11 @@ mise tries identities from these sources, in order:
    [`age.ssh_identity_files`](/configuration/settings.html#age.ssh_identity_files),
    then `~/.ssh/id_ed25519` and `~/.ssh/id_rsa`
 
+Plugin identities (`AGE-PLUGIN-...` lines) from any of the first four sources
+come after all of these, so a software identity that can decrypt a value is
+used without touching hardware. See
+[Hardware-backed keys](#hardware-backed-keys).
+
 Paths in `age.key_file`, `age.identity_files` and `age.ssh_identity_files`
 resolve against the config root of the file that sets them. They support
 templates, including <span v-pre>`{{ config_root }}`</span> and values from
@@ -128,6 +133,94 @@ to opt out:
 [env]
 DB_PASSWORD = { age = "<base64>", redact = false }
 ```
+
+## Hardware-backed keys {#hardware-backed-keys}
+
+An identity can live in hardware that never hands out the private key: the
+Mac's Secure Enclave, a TPM on Linux, or a YubiKey. age reaches these through
+plugins, programs named `age-plugin-<name>` that hold the key and unwrap values
+for mise. mise supports any age plugin, including:
+
+| Hardware               | Plugin                                                            | Install                                      |
+| ---------------------- | ----------------------------------------------------------------- | -------------------------------------------- |
+| Secure Enclave (macOS) | [age-plugin-se](https://github.com/remko/age-plugin-se)           | `mise use -g github:remko/age-plugin-se`     |
+| TPM 2.0 (Linux)        | [age-plugin-tpm](https://github.com/Foxboron/age-plugin-tpm)      | `mise use -g github:Foxboron/age-plugin-tpm` |
+| YubiKey (PIV)          | [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey) | `mise use -g age-plugin-yubikey`             |
+
+mise looks for the plugin on `PATH`, then among the tools it has installed, so
+a plugin installed with `mise use -g` works whether or not mise is activated.
+mise does not run a plugin through a mise shim.
+
+A plugin's identity file holds an `AGE-PLUGIN-<NAME>-1...` line. That line is
+only a handle to the key in hardware, not the key itself. Put the file in
+[`age.identity_files`](/configuration/settings.html#age.identity_files) or
+[`age.key_file`](/configuration/settings.html#age.key_file), or set
+`MISE_AGE_KEY` to its contents.
+
+### Secure Enclave with Touch ID {#secure-enclave}
+
+Create a key in the Secure Enclave that needs Touch ID each time it decrypts.
+Use `--access-control=any-biometry-or-passcode` instead to allow the login
+password when Touch ID is unavailable:
+
+```sh
+mise use -g github:remko/age-plugin-se
+mise exec -- age-plugin-se keygen --access-control=any-biometry -o ~/.config/mise/se.txt
+# Public key: age1se1...
+```
+
+Tell mise where the identity is:
+
+```toml [~/.config/mise/config.toml]
+[settings.age]
+identity_files = ["~/.config/mise/se.txt"]
+```
+
+Encrypt to the public key, and to a software identity kept somewhere safe as
+a backup: a Secure Enclave key cannot be copied off the Mac, so values
+encrypted only to it are lost with the Mac.
+
+```sh
+mise set --age-encrypt --prompt \
+  --age-recipient age1se1... \
+  --age-recipient age1... \
+  DB_PASSWORD
+```
+
+```toml [mise.toml]
+[env]
+DB_PASSWORD = { age = "<base64>" }
+```
+
+When you run a command that needs `DB_PASSWORD`, macOS asks for Touch ID.
+
+### When plugins run {#when-plugins-run}
+
+- mise starts a plugin only to decrypt a value that no software identity can
+  decrypt. Values encrypted to an SSH key or `age.txt` identity this machine
+  has never start one.
+- When an environment has several hardware-encrypted values, mise unwraps them
+  all in one plugin session, and keeps the unwrapped keys for the rest of the
+  command. Whether that means one Touch ID or PIN prompt for all of them
+  depends on the plugin: age-plugin-yubikey asks for the PIN once per session,
+  for example.
+- Encrypting to a plugin recipient (`age1se1...`, `age1yubikey1...`) runs the
+  plugin too, but needs no hardware.
+- Messages from a plugin go to stderr. When a plugin asks for a PIN or a
+  passphrase, mise prompts on the terminal; without one, decryption fails with
+  an error that says what the plugin asked for. Touch ID and similar
+  confirmations are the plugin's own dialogs.
+
+If an identity file names a plugin that is not installed, mise says which one
+and how to install it when a value fails to decrypt.
+
+### Secretive and other SSH agents {#ssh-agents}
+
+SSH keys held in hardware, such as those [Secretive](https://github.com/maxgoedjen/secretive)
+keeps in the Secure Enclave, cannot be used as age SSH identities or recipients.
+age supports only `ssh-ed25519` and `ssh-rsa` keys, and Secretive's keys are
+ECDSA P-256; age also cannot decrypt through an SSH agent. On macOS, use
+age-plugin-se for a key in the Secure Enclave.
 
 ## Storage format {#storage-format}
 

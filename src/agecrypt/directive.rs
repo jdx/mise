@@ -17,7 +17,7 @@ use eyre::{Result, WrapErr, eyre};
 
 use super::{
     ZSTD_COMPRESSION_LEVEL, default_recipient_strings, load_all_identities, parse_recipient,
-    ssh_public_key_for_private, unusable_identity_hint,
+    ssh_public_key_for_private,
 };
 use crate::config::Settings;
 use crate::config::env_directive::{AgeFormat, EnvDirective, EnvDirectiveOptions};
@@ -65,24 +65,76 @@ pub async fn create_age_directive(
     })
 }
 
+/// The age file an `[env]` age value stores.
+fn directive_ciphertext(value: &str, format: &Option<AgeFormat>) -> Result<Vec<u8>> {
+    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(value)
+        .wrap_err("[experimental] Failed to decode base64")?;
+    Ok(match format {
+        Some(AgeFormat::Zstd) => {
+            zstd::decode_all(&decoded[..]).wrap_err("[experimental] Failed to decompress zstd")?
+        }
+        Some(AgeFormat::Raw) | None => decoded,
+    })
+}
+
+/// Before decrypting several age values, unwraps the file keys of those that
+/// need a hardware identity (an age plugin) in one plugin session, so the
+/// user confirms with Touch ID or enters a PIN once, not once per value.
+/// Values a software identity opens never start a plugin. Errors are left
+/// for [`decrypt_age_directive`] to report.
+pub async fn prefetch_age_directives<'a>(directives: impl IntoIterator<Item = &'a EnvDirective>) {
+    if !Settings::get().experimental_enabled(&mise_config::experimental::AGE) {
+        return;
+    }
+    let ages: Vec<_> = directives
+        .into_iter()
+        .filter_map(|directive| match directive {
+            EnvDirective::Age { value, format, .. } => Some((value, format)),
+            _ => None,
+        })
+        .collect();
+    if ages.len() < 2 {
+        return;
+    }
+    let loaded = load_all_identities().await;
+    // Without a plugin identity there is nothing to batch: decrypting each
+    // value afterwards is all the work there is.
+    if loaded.plugin_identities.is_empty() {
+        return;
+    }
+    let ciphertexts = ages
+        .into_iter()
+        .filter_map(|(value, format)| directive_ciphertext(value, format).ok());
+    // A value a software identity opens needs no plugin, even when its
+    // header also names a hardware recipient.
+    let software: Vec<&dyn Identity> = loaded
+        .identities
+        .iter()
+        .take(loaded.identities.len() - loaded.plugin_identities.len())
+        .map(|i| i.as_ref() as &dyn Identity)
+        .collect();
+    let ciphertexts: Vec<Vec<u8>> = ciphertexts
+        .filter(|c| {
+            Decryptor::new(&c[..])
+                .and_then(|d| d.decrypt(software.iter().copied()))
+                .is_err()
+        })
+        .collect();
+    loaded.prefetch(&ciphertexts);
+}
+
 pub async fn decrypt_age_directive(directive: &EnvDirective) -> Result<String> {
     Settings::get().ensure_experimental(mise_config::experimental::AGE.what)?;
     match directive {
         EnvDirective::Age { value, format, .. } => {
-            let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(value)
-                .wrap_err("[experimental] Failed to decode base64")?;
-
-            let ciphertext = match format {
-                Some(AgeFormat::Zstd) => zstd::decode_all(&decoded[..])
-                    .wrap_err("[experimental] Failed to decompress zstd")?,
-                Some(AgeFormat::Raw) | None => decoded,
-            };
+            let ciphertext = directive_ciphertext(value, format)?;
 
             let loaded = load_all_identities().await;
             if loaded.identities.is_empty() {
                 return Err(eyre!(
-                    "[experimental] No age identities found for decryption"
+                    "[experimental] No age identities found for decryption{}",
+                    loaded.hint()
                 ));
             }
 
@@ -102,7 +154,7 @@ pub async fn decrypt_age_directive(directive: &EnvDirective) -> Result<String> {
                 Err(e) => {
                     return Err(eyre!(
                         "[experimental] Failed to decrypt: {e}{}",
-                        unusable_identity_hint(&loaded.unusable)
+                        loaded.hint()
                     ));
                 }
             }

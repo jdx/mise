@@ -7405,6 +7405,7 @@ name = "mise-util"
 version = "2026.9.0"
 dependencies = [
  "age 0.12.1",
+ "age-core 0.12.0",
  "aho-corasick",
  "axum",
  "base64 0.23.1",
