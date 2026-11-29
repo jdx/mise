@@ -197,6 +197,10 @@ const CHECK_POLL: Duration = Duration::from_millis(50);
 /// How long a check may run before mise says it is waiting on it.
 const SLOW_CHECK: Duration = Duration::from_secs(1);
 
+/// How long past its deadline an entry whose check passed while another
+/// entry restarted may take to pass that check again.
+const RECHECK_GRACE: Duration = Duration::from_secs(30);
+
 /// The polling state shared by [`apply_when_ready`] and
 /// [`apply_when_ready_blocking`].
 struct Waiter<T> {
@@ -306,13 +310,18 @@ impl<T> Waiter<T> {
                         .is_some_and(|applied| pending.check_started < applied))
             {
                 // passed, but before a restart that may have changed what
-                // the service is doing: check again now
+                // the service is doing: check again now. The other restart
+                // may have outlasted this entry's timeout, so the recheck
+                // gets `RECHECK_GRACE` past the deadline.
                 debug!(
                     "{section}: {}: checking restart_when again",
                     pending.gated.name
                 );
                 result = None;
                 pending.next_check = now;
+                if let Some(grace) = now.checked_add(RECHECK_GRACE) {
+                    pending.deadline = pending.deadline.max(grace);
+                }
             }
             let Gated { name, check, .. } = &pending.gated;
             if result == Some(true) {
@@ -652,6 +661,30 @@ mod tests {
         // both pass at first, but `b` passed before `a` restarted, so `b`
         // is checked a third time before it restarts
         assert_eq!(applied, [("a".to_string(), 2), ("b".to_string(), 3)]);
+    }
+
+    #[test]
+    fn a_pass_during_a_long_restart_gets_a_recheck_past_its_deadline() {
+        let mut applied = vec![];
+        let outcome = blocking_with(
+            "test",
+            vec![
+                gated("a", "ready", 20, RestartWhenTimeout::Fail),
+                gated("b", "ready", 20, RestartWhenTimeout::Fail),
+            ],
+            false,
+            fake_check,
+            &mut |item| {
+                // restarting `a` outlasts `b`'s timeout
+                if item == "a" {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                applied.push(item);
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.unwrap(), Outcome::default());
+        assert_eq!(applied, ["a", "b"]);
     }
 
     #[test]
