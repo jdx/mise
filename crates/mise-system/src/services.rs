@@ -531,13 +531,6 @@ pub fn apply_with_notifications(
     let (gated, actions): (Vec<_>, Vec<_>) = actions
         .into_iter()
         .partition(|action| gates.contains_key(&(action.user, action.unit.clone())));
-    if !actions.is_empty() {
-        apply_now(actions)?;
-        info!("services: applied changes");
-    }
-    if gated.is_empty() {
-        return Ok(GatedServices::default());
-    }
     let gated = gated
         .into_iter()
         .map(|action| crate::restart_gate::Gated {
@@ -546,14 +539,30 @@ pub fn apply_with_notifications(
             item: action,
         })
         .collect::<Vec<_>>();
-    Ok(GatedServices {
-        wait: Some(Box::new(move || {
-            crate::restart_gate::apply_when_ready_blocking("services", gated, false, |action| {
-                apply_now(vec![action])
-            })?;
-            Ok(())
-        })),
-    })
+    let gated = if gated.is_empty() {
+        GatedServices::default()
+    } else {
+        GatedServices {
+            wait: Some(Box::new(move || {
+                crate::restart_gate::apply_when_ready_blocking(
+                    "services",
+                    gated,
+                    false,
+                    |action| apply_now(vec![action]),
+                )?;
+                Ok(())
+            })),
+        }
+    };
+    if !actions.is_empty() {
+        if let Err(err) = apply_now(actions) {
+            // a gated restart that a managed file's `notify` asked for is not
+            // asked for again by a later run, so it is still applied
+            return gated.wait_after(Err(err));
+        }
+        info!("services: applied changes");
+    }
+    Ok(gated)
 }
 
 /// Apply `actions`: user units from this process, system units through the
