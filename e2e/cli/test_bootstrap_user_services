@@ -163,6 +163,15 @@ command = "/bin/sleep 300"
 TOML
   assert_succeed "mise bootstrap services apply --yes"
   assert "test -f $HOME/Library/LaunchAgents/dev.mise.mise-e2e-sleep.plist && echo yes" "yes"
+  # an account with no desktop login (a CI service account) has no gui/<uid>
+  # domain, so the agent goes to the background user/<uid> domain
+  gui_domain="$(launchctl print "gui/$(id -u)" 2>/dev/null || true)"
+  if [[ $gui_domain == *"session = Aqua"* ]]; then
+    assert_not_contains "cat $HOME/Library/LaunchAgents/dev.mise.mise-e2e-sleep.plist" "LimitLoadToSessionType"
+  else
+    assert_contains "cat $HOME/Library/LaunchAgents/dev.mise.mise-e2e-sleep.plist" "LimitLoadToSessionType"
+    assert_succeed "launchctl print user/$(id -u)/dev.mise.mise-e2e-sleep"
+  fi
   assert "mise bootstrap services status --json | jq -r '.[0] | \"\\(.current) \\(.action)\"'" "running noop"
   assert_contains "mise bootstrap status --json | jq -r '.user_services[0].definition'" "SuccessfulExit"
   assert_succeed "mise bootstrap services status --missing"

@@ -1531,11 +1531,24 @@ impl Config {
     }
 
     pub async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
+        Ok(self.get_tracked_config_files_and_unread().await?.files)
+    }
+
+    /// The tracked configs, and the ones this process could not read. See
+    /// [`TrackedConfigFiles::unread`].
+    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
-    async fn load_tracked_config_files(&self) -> Result<ConfigMap> {
+    async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
+        let mut unread = vec![];
+        // A file that is gone needs nothing kept for it.
+        let mut skip_unread = |path: &PathBuf| {
+            if path.exists() {
+                unread.push(path.clone());
+            }
+        };
         let mut idiomatic_settings_by_root =
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
@@ -1553,6 +1566,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             // A tracked file keeps its original type even when the current
@@ -1590,6 +1604,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             if matches!(
@@ -1648,17 +1663,24 @@ impl Config {
                 // Reported once per process, however often it is read: warned
                 // about, or counted into a quiet scan's summary, which points at
                 // `mise prune --dry-run` to name it.
-                Err(failure) if failure.reported => debug!("{}", failure.message),
+                Err(failure) if failure.reported => {
+                    debug!("{}", failure.message);
+                    skip_unread(&path);
+                }
                 Err(failure) => {
                     report_tracked_problem(&failure.message);
                     failure.reported = true;
+                    skip_unread(&path);
                 }
             }
             if let Some(stamp) = stamp {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
             }
         }
-        Ok(config_files)
+        Ok(TrackedConfigFiles {
+            files: config_files,
+            unread,
+        })
     }
 
     pub fn global_config(&self) -> Result<MiseToml> {
@@ -9720,6 +9742,16 @@ fn included_task_definitions(
 }
 
 /// The tracked configs this process has parsed, by path, with the state they were read in.
+/// The tracked configs a command loaded.
+pub(crate) struct TrackedConfigFiles {
+    pub(crate) files: ConfigMap,
+    /// Tracked configs that exist but that this process could not read: untrusted here (a
+    /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
+    /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
+    /// config wants must leave things alone while any is listed.
+    pub(crate) unread: Vec<PathBuf>,
+}
+
 type TrackedParse = (
     TrackedStamp,
     std::result::Result<Arc<dyn ConfigFile>, TrackedFailure>,

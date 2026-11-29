@@ -2,10 +2,13 @@
 //!
 //! Entries are rendered to `~/Library/LaunchAgents/dev.mise.<name>.plist` and
 //! loaded with `launchctl bootstrap gui/$UID ...` when explicitly applied.
+//! A user with no desktop login has no `gui/$UID` domain; their agents are
+//! loaded into the background `user/$UID` domain instead (see [`Session`]).
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use eyre::{Result, bail};
 use indexmap::IndexMap;
@@ -59,20 +62,30 @@ pub struct LaunchdStatus {
 
 impl LaunchdRequest {
     pub(crate) fn from_toml(name: String, config: LaunchdTomlConfig) -> Result<Self> {
+        Self::from_toml_as("agent", name, config)
+    }
+
+    /// Validate and build a job, naming it as a `kind` ("agent" or "daemon") in errors.
+    pub(crate) fn from_toml_as(
+        kind: &str,
+        name: String,
+        config: LaunchdTomlConfig,
+    ) -> Result<Self> {
+        let job = format!("{kind} '{name}'");
         if !valid_name(&name) {
-            bail!("agent name '{name}' must contain only letters, numbers, '.', '_', or '-'");
+            bail!("{kind} name '{name}' must contain only letters, numbers, '.', '_', or '-'");
         }
         let Some(program) = config.program.map(|s| s.trim().to_string()) else {
-            bail!("agent '{name}' must set `program`");
+            bail!("{job} must set `program`");
         };
         if program.is_empty() {
-            bail!("agent '{name}' must set a non-empty `program`");
+            bail!("{job} must set a non-empty `program`");
         }
         if config.keep_alive && config.keep_alive_on_failure {
-            bail!("agent '{name}' cannot set both `keep_alive` and `keep_alive_on_failure`");
+            bail!("{job} cannot set both `keep_alive` and `keep_alive_on_failure`");
         }
         if config.nice.is_some_and(|nice| !(-20..=20).contains(&nice)) {
-            bail!("agent '{name}' `nice` must be between -20 and 20");
+            bail!("{job} `nice` must be between -20 and 20");
         }
         // Validated rather than passed through: launchd silently ignores a
         // `ProcessType` it does not recognize, so a typo would leave the job in
@@ -80,16 +93,16 @@ impl LaunchdRequest {
         let process_type = config
             .process_type
             .as_deref()
-            .map(|value| canonical_process_type(value, &name))
+            .map(|value| canonical_process_type(value, &job))
             .transpose()?;
         if let Some(interval) = &config.start_calendar_interval {
-            interval.validate(&name)?;
+            interval.validate(&job)?;
         }
         if let Some(limits) = &config.soft_resource_limits {
-            limits.validate(&name, "soft_resource_limits")?;
+            limits.validate(&job, "soft_resource_limits")?;
         }
         if let Some(limits) = &config.hard_resource_limits {
-            limits.validate(&name, "hard_resource_limits")?;
+            limits.validate(&job, "hard_resource_limits")?;
         }
         // setrlimit(2) refuses a soft limit above the hard limit, and launchd
         // only logs that refusal, so the job would start with its default
@@ -102,7 +115,7 @@ impl LaunchdRequest {
                     && soft_value > hard_value
                 {
                     bail!(
-                        "agent '{name}' `soft_resource_limits` {key} ({soft_value}) must not exceed \
+                        "{job} `soft_resource_limits` {key} ({soft_value}) must not exceed \
                          `hard_resource_limits` {key} ({hard_value})"
                     );
                 }
@@ -110,7 +123,7 @@ impl LaunchdRequest {
         }
         for dir in &config.queue_directories {
             if dir.trim().is_empty() {
-                bail!("agent '{name}' `queue_directories` must not contain empty entries");
+                bail!("{job} `queue_directories` must not contain empty entries");
             }
             // checked against the raw string rather than `Path::is_absolute` on the
             // expanded value: the plist is consumed by macOS launchd, so POSIX rules
@@ -118,7 +131,7 @@ impl LaunchdRequest {
             // `Path::new("/var/spool").is_absolute()` is false (root, but no prefix)
             if !is_absolute_launchd_path(dir) {
                 bail!(
-                    "agent '{name}' `queue_directories` entry '{dir}' must be an absolute path \
+                    "{job} `queue_directories` entry '{dir}' must be an absolute path \
                      (launchd requires absolute paths; `~` and `~/` are expanded)"
                 );
             }
@@ -127,10 +140,10 @@ impl LaunchdRequest {
         for (stream, events) in config.launch_events {
             let mut event_dict = Dictionary::new();
             for (event, properties) in events {
-                let value = DefaultsValue::from_toml(&toml::Value::Table(properties))
-                    .ok_or_else(|| {
+                let value =
+                    DefaultsValue::from_toml(&toml::Value::Table(properties)).ok_or_else(|| {
                         eyre::eyre!(
-                            "agent '{name}' `launch_events.{stream}.{event}` contains an unsupported \
+                            "{job} `launch_events.{stream}.{event}` contains an unsupported \
                              datetime value; use strings, booleans, numbers, arrays, or tables"
                         )
                     })?;
@@ -225,6 +238,7 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
                 ])
             );
             miseprintln!("write {}", shell_words::join([path.display().to_string()]));
+            print_stale_bootouts(&req.label).await?;
             miseprintln!(
                 "{}",
                 shell_words::join([
@@ -261,6 +275,9 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
         }
         std::fs::create_dir_all(launch_agents_dir())?;
         std::fs::write(&path, plist)?;
+        for stale in stale_domains(session(), current_uid()) {
+            bootout_label(&stale, &req.label).await?;
+        }
         bootout(&domain, &path).await?;
         launchctl(&[
             "bootstrap".to_string(),
@@ -269,6 +286,14 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
         ])
         .await?;
         launchctl(&["enable".to_string(), target.clone()]).await?;
+        if session() == Session::Background {
+            warn!(
+                "LaunchAgent {}: no desktop login for this user, so it was loaded into {domain}; \
+                 launchd may not start it again after a restart until the user logs in. \
+                 For an agent that must survive a restart, log in at the desktop and apply again",
+                req.label
+            );
+        }
         if req.kickstart {
             // bootstrap just loaded the new definition. Do not kill a process
             // RunAtLoad/KeepAlive already started: a second spawn can wait for
@@ -310,6 +335,7 @@ pub(crate) async fn unload(label: &str, dry_run: bool) -> Result<()> {
     let domain = launchctl_domain();
     let path = launch_agents_dir().join(format!("{label}.plist"));
     if dry_run {
+        print_stale_bootouts(label).await?;
         miseprintln!(
             "{}",
             shell_words::join([
@@ -320,6 +346,9 @@ pub(crate) async fn unload(label: &str, dry_run: bool) -> Result<()> {
             ])
         );
         return Ok(());
+    }
+    for stale in stale_domains(session(), current_uid()) {
+        bootout_label(&stale, label).await?;
     }
     bootout(&domain, &path).await
 }
@@ -356,8 +385,25 @@ pub(crate) fn render_plist(request: &LaunchdRequest) -> Result<Vec<u8>> {
 }
 
 fn plist_value(request: &LaunchdRequest) -> Value {
+    plist_value_in(request, session())
+}
+
+fn plist_value_in(request: &LaunchdRequest, session: Session) -> Value {
+    Value::Dictionary(plist_dictionary(request, session.session_type()))
+}
+
+/// The plist of a job, as a dictionary a LaunchDaemon adds its keys to.
+/// `session_type` is the `LimitLoadToSessionType` of an agent; a
+/// LaunchDaemon, which loads into the system domain, has none.
+pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&str>) -> Dictionary {
     let mut dict = Dictionary::new();
     dict.insert("Label".into(), Value::String(request.label.clone()));
+    if let Some(session_type) = session_type {
+        dict.insert(
+            "LimitLoadToSessionType".into(),
+            Value::String(session_type.into()),
+        );
+    }
     let mut program_args = vec![Value::String(expand_path_string(&request.program))];
     program_args.extend(request.args.iter().cloned().map(Value::String));
     dict.insert("ProgramArguments".into(), Value::Array(program_args));
@@ -444,7 +490,7 @@ fn plist_value(request: &LaunchdRequest) -> Value {
             Value::Dictionary(resource_limits_value(limits)),
         );
     }
-    Value::Dictionary(dict)
+    dict
 }
 
 fn resource_limits_value(limits: &LaunchdResourceLimits) -> Dictionary {
@@ -511,8 +557,96 @@ fn plist_path(request: &LaunchdRequest) -> PathBuf {
     launch_agents_dir().join(format!("{}.plist", request.label))
 }
 
+/// The launchd session mise loads this user's agents into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// The user is logged in at the desktop: the `gui/<uid>` domain, which
+    /// launchd loads `~/Library/LaunchAgents` into at each login.
+    Gui,
+    /// The user has no desktop login (a service account, or an account
+    /// reached only over SSH), so there is no `gui/<uid>` domain to load
+    /// into. Agents go to the per-user `user/<uid>` domain, whose session type
+    /// is `Background`; launchd only accepts an agent there whose plist asks
+    /// for that session type. Nothing loads them again after a restart.
+    Background,
+}
+
+impl Session {
+    /// The session for a user, from what `launchctl print gui/<uid>` printed
+    /// (`None` when it failed). Only a domain in the `Aqua` session is a
+    /// desktop login: launchctl run outside one can resolve `gui/<uid>` to a
+    /// domain that refuses agents (`125: Domain does not support specified
+    /// action`).
+    fn from_gui_print(output: Option<&str>) -> Self {
+        let aqua = output.is_some_and(|output| {
+            output
+                .lines()
+                .map(str::trim)
+                .any(|line| line == "session = Aqua")
+        });
+        if aqua { Self::Gui } else { Self::Background }
+    }
+
+    fn domain(self, uid: u32) -> String {
+        match self {
+            Self::Gui => format!("gui/{uid}"),
+            Self::Background => format!("user/{uid}"),
+        }
+    }
+
+    /// The `LimitLoadToSessionType` the plist must carry. A LaunchAgent
+    /// without one loads only into a GUI (`Aqua`) session.
+    fn session_type(self) -> Option<&'static str> {
+        match self {
+            Self::Gui => None,
+            Self::Background => Some("Background"),
+        }
+    }
+}
+
+/// The session for the current user, looked up once from
+/// `launchctl print gui/<uid>`. Where launchctl cannot run at all (not
+/// macOS), the answer is the GUI session, which only matters to plist
+/// rendering there.
+fn session() -> Session {
+    static SESSION: OnceLock<Session> = OnceLock::new();
+    *SESSION.get_or_init(|| {
+        let gui = Session::Gui.domain(current_uid());
+        let output = match std::process::Command::new("launchctl")
+            .args(["print", &gui])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return Session::Gui,
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let session = Session::from_gui_print(output.status.success().then_some(stdout.as_ref()));
+        if session == Session::Background {
+            debug!(
+                "launchd: no {gui} domain (no desktop login); using {}",
+                session.domain(current_uid())
+            );
+        }
+        session
+    })
+}
+
 fn launchctl_domain() -> String {
-    format!("gui/{}", current_uid())
+    session().domain(current_uid())
+}
+
+/// Domains an agent mise loaded earlier may still be loaded in, other than
+/// the current one. An agent loaded while the user had no desktop login
+/// stays in `user/<uid>` after they log in, so a GUI-session apply boots it
+/// out of there too rather than leave a second copy running.
+fn stale_domains(session: Session, uid: u32) -> Vec<String> {
+    match session {
+        Session::Gui => vec![Session::Background.domain(uid)],
+        Session::Background => vec![],
+    }
 }
 
 #[cfg(unix)]
@@ -568,7 +702,7 @@ const PROCESS_TYPES: [&str; 4] = ["Background", "Standard", "Adaptive", "Interac
 /// A value that differs only in case or surrounding space is still a typo worth
 /// naming precisely, so the error suggests the canonical form rather than
 /// silently accepting it.
-fn canonical_process_type(value: &str, name: &str) -> Result<String> {
+fn canonical_process_type(value: &str, job: &str) -> Result<String> {
     if let Some(exact) = PROCESS_TYPES.iter().find(|candidate| **candidate == value) {
         return Ok((*exact).to_string());
     }
@@ -578,7 +712,7 @@ fn canonical_process_type(value: &str, name: &str) -> Result<String> {
         .map(|candidate| format!(" (did you mean '{candidate}'?)"))
         .unwrap_or_default();
     Err(eyre::eyre!(
-        "agent '{name}' `process_type` must be one of {}, got '{value}'{suggestion}",
+        "{job} `process_type` must be one of {}, got '{value}'{suggestion}",
         PROCESS_TYPES.join(", ")
     ))
 }
@@ -593,9 +727,14 @@ fn expand_path_string(path: &str) -> String {
 }
 
 async fn is_loaded(label: &str) -> Result<bool> {
-    let target = format!("{}/{}", launchctl_domain(), label);
+    target_is_loaded(&format!("{}/{}", launchctl_domain(), label)).await
+}
+
+/// Whether launchd knows the service `target`, such as `system/dev.mise.x`.
+/// `launchctl print` needs no privilege for this, even in the system domain.
+pub(crate) async fn target_is_loaded(target: &str) -> Result<bool> {
     let output = tokio::process::Command::new("launchctl")
-        .args(["print", &target])
+        .args(["print", target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -636,7 +775,50 @@ async fn bootout(domain: &str, path: &Path) -> Result<()> {
     }
 }
 
-fn bootout_missing_error(error: &str) -> bool {
+/// Whether the service `label` is loaded in `domain`.
+async fn loaded_in(domain: &str, label: &str) -> Result<bool> {
+    Ok(tokio::process::Command::new("launchctl")
+        .args(["print", &format!("{domain}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await?
+        .success())
+}
+
+/// Print, for a dry run, the bootout of each copy of `label` that a real run
+/// would stop in a stale domain.
+async fn print_stale_bootouts(label: &str) -> Result<()> {
+    for stale in stale_domains(session(), current_uid()) {
+        if loaded_in(&stale, label).await? {
+            miseprintln!(
+                "{}",
+                shell_words::join([
+                    "launchctl".to_string(),
+                    "bootout".to_string(),
+                    format!("{stale}/{label}"),
+                ])
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Boot the service `label` out of `domain` by name, if it is loaded there.
+async fn bootout_label(domain: &str, label: &str) -> Result<()> {
+    if !loaded_in(domain, label).await? {
+        return Ok(());
+    }
+    let target = format!("{domain}/{label}");
+    match launchctl(&["bootout".to_string(), target]).await {
+        Ok(()) => Ok(()),
+        Err(err) if bootout_missing_error(&err.to_string()) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn bootout_missing_error(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("no such process")
         || error.contains("could not find specified service")
@@ -648,6 +830,10 @@ fn bootout_missing_error(error: &str) -> bool {
         // The trailing colon scopes this to errno 5 exactly, so codes
         // like 50/51 are not swallowed.
         || error.contains("boot-out failed: 5:")
+        // the domain itself is gone (`gui/<uid>` after the user logged
+        // out), so nothing can be loaded in it
+        || error.contains("could not find domain")
+        || error.contains("boot-out failed: 112:")
 }
 
 #[cfg(test)]
@@ -1306,6 +1492,44 @@ mod tests {
     }
 
     #[test]
+    fn a_user_without_a_desktop_login_gets_the_background_domain() {
+        let login =
+            "gui/501 = {\n\ttype = login\n\tcreator = loginwindow[623]\n\tsession = Aqua\n}";
+        assert_eq!(Session::from_gui_print(Some(login)), Session::Gui);
+        // `launchctl print` failed: no such domain
+        assert_eq!(Session::from_gui_print(None), Session::Background);
+        // a domain that resolves but is not a desktop login
+        let user = "user/450 = {\n\ttype = user\n\tsession = Background\n}";
+        assert_eq!(Session::from_gui_print(Some(user)), Session::Background);
+        assert_eq!(Session::Gui.domain(501), "gui/501");
+        assert_eq!(Session::Background.domain(450), "user/450");
+    }
+
+    #[test]
+    fn only_a_background_agent_asks_for_the_background_session() {
+        let request = request_with_process_type("Background").unwrap();
+        let gui = plist_value_in(&request, Session::Gui);
+        assert!(
+            !gui.as_dictionary()
+                .unwrap()
+                .contains_key("LimitLoadToSessionType")
+        );
+        let background = plist_value_in(&request, Session::Background);
+        assert_eq!(
+            background.as_dictionary().unwrap()["LimitLoadToSessionType"],
+            Value::String("Background".into())
+        );
+        // a plist written for one session is rewritten for the other
+        assert_ne!(gui, background);
+    }
+
+    #[test]
+    fn a_gui_apply_clears_an_agent_left_in_the_background_domain() {
+        assert_eq!(stale_domains(Session::Gui, 501), vec!["user/501"]);
+        assert!(stale_domains(Session::Background, 450).is_empty());
+    }
+
+    #[test]
     fn test_bootout_missing_errors() {
         assert!(bootout_missing_error(
             "`launchctl bootout gui/501 foo` failed: No such process"
@@ -1321,6 +1545,17 @@ mod tests {
         ));
         assert!(!bootout_missing_error(
             "`launchctl bootout gui/501 foo` failed: Boot-out failed: 50: Network is down"
+        ));
+        assert!(bootout_missing_error(
+            "`launchctl bootout gui/450 foo` failed: Could not find domain for user gui: 450"
+        ));
+        assert!(bootout_missing_error(
+            "`launchctl bootout gui/450 foo` failed: Boot-out failed: 112: Could not find domain"
+        ));
+        // 125 is what a bootout into a domain that exists but refuses agents
+        // returns; mise no longer targets one, and it is not "not loaded"
+        assert!(!bootout_missing_error(
+            "`launchctl bootout gui/450 foo` failed: Boot-out failed: 125: Domain does not support specified action"
         ));
     }
 }
