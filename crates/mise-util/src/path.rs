@@ -421,11 +421,10 @@ fn has_pipe(line: &str) -> bool {
             '^' => {
                 chars.next();
             }
-            '|' => {
-                if chars.next() != Some('|') {
-                    return true;
-                }
-            }
+            '|' => match chars.next() {
+                Some('|') => {}
+                _ => return true,
+            },
             _ => {}
         }
     }
