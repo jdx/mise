@@ -138,7 +138,7 @@ impl TasksAdd {
     }
 
     fn add_toml_task(&self) -> Result<Report> {
-        let path = self.target.config_path()?;
+        let path = self.target.config_path(self.dry_run)?;
         write::ensure_toml(&path)?;
         let before = if path.exists() {
             file::read_to_string(&path)?

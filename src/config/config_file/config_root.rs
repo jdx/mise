@@ -228,11 +228,12 @@ pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
         .min_by_key(|project| project.components().count())
 }
 
-/// The project around the config at `path` when the project its name gives is itself a link,
-/// such as `sub/mise.toml` below a `sub` that links out of the checkout: [`linked_project`]
-/// looks only below that directory, so the link at its top is no one's content. The project is
-/// the nearest directory above the link that is a project of its own (see [`is_project_dir`]),
-/// and again the one above that while it is a link too.
+/// The project around the config at `path` when the project its name gives is a link or lies
+/// below one, such as `sub/mise.toml` or `sub/inner/mise.toml` below a `sub` that links out of
+/// the checkout: [`linked_project`] looks only below that directory, so the link above it is no
+/// one's content. The project is the nearest directory above the link that is a project of its
+/// own (see [`is_project_dir`]), and again the one above that while it is or lies below a link
+/// too.
 ///
 /// A link that no project holds, such as `~/src/proj` linked to `/data/proj`, is where the user
 /// put the project, so the linked directory stays the project and `None` is returned. The home
@@ -243,13 +244,18 @@ pub(crate) fn project_around_linked_root(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = path.absolutize().ok()?.to_path_buf();
+    let below_home = |dir: &&Path| !crate::dirs::HOME.starts_with(dir);
     let mut project = outer_project(&path);
     let mut around = None;
-    while is_link(&project) {
-        let Some(enclosing) = project
+    while let Some(link) = project
+        .ancestors()
+        .take_while(below_home)
+        .find(|dir| is_link(dir))
+    {
+        let Some(enclosing) = link
             .ancestors()
             .skip(1)
-            .take_while(|dir| !crate::dirs::HOME.starts_with(dir))
+            .take_while(below_home)
             .map(|dir| project_by_name(&dir.join("mise.toml")))
             .find(|dir| is_project_dir(dir))
         else {
@@ -631,6 +637,49 @@ mod tests {
         assert_eq!(
             linked_lockfile_project(&nested.join(".mise/mise.lock")),
             Some(nested.clone())
+        );
+    }
+
+    /// A config whose root is a link out of the project, or a plain directory anywhere below one,
+    /// belongs to the project that holds the link. A link no project holds leaves the config
+    /// where it is.
+    #[test]
+    fn a_root_at_or_below_a_link_out_of_the_project_belongs_to_the_project_around_it() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("inner/deeper")).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // the name the unit tests load as `mise.toml`
+        std::fs::write(project.join(".test.mise.toml"), "").unwrap();
+        symlink(&outside, project.join("sub")).unwrap();
+
+        for config in [
+            "sub/mise.toml",
+            "sub/inner/mise.toml",
+            "sub/inner/deeper/mise.toml",
+        ] {
+            assert_eq!(
+                project_around_linked_root(&project.join(config)),
+                Some(project.clone()),
+                "{config}"
+            );
+        }
+        // a plain directory of the project with no link above it
+        std::fs::create_dir_all(project.join("plain")).unwrap();
+        assert_eq!(
+            project_around_linked_root(&project.join("plain/mise.toml")),
+            None
+        );
+        // a link that no project holds is where the user put the project
+        let loose = root.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        symlink(&outside, loose.join("sub")).unwrap();
+        assert_eq!(
+            project_around_linked_root(&loose.join("sub/inner/mise.toml")),
+            None
         );
     }
 
