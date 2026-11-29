@@ -1368,12 +1368,10 @@ pub fn systemd_units(pin: &Pin, paths: &Paths) -> (String, String) {
          TimeoutStartSec=4h10min\n\
          TimeoutStopSec=90s\n\
          ExecStart={exec}\n\
-         WorkingDirectory={dir}\n\
          Environment=PATH={path}\n\
          Environment=HOME=/root\n",
         repo = pin.repository.replace('\n', " "),
         git_ref = pin.git_ref,
-        dir = systemd_quote(&paths.dir.to_string_lossy()),
         path = SERVICE_PATH,
     );
     let timer = format!(
