@@ -131,13 +131,31 @@ pub fn unavailable_reason() -> String {
 /// config hierarchy the most local config that sets it wins; independent
 /// bootstrap roots selected with `[bootstrap] config_roots` must agree.
 pub fn indexing_from_config(config: &Config) -> Result<Option<bool>> {
-    merge_roots(config.bootstrap_config_maps().iter().map(|config_files| {
-        // config_files is ordered local -> global
-        config_files
-            .values()
-            .filter_map(|cf| cf.bootstrap_config())
-            .find_map(|sys| sys.macos.spotlight.indexing)
-    }))
+    merge_roots(root_values(config))
+}
+
+/// Whether any bootstrap root sets `indexing`, without checking that the
+/// roots agree: off macOS the section is skipped, so a conflict does not
+/// matter there.
+pub fn is_declared(config: &Config) -> bool {
+    root_values(config)
+        .into_iter()
+        .any(|indexing| indexing.is_some())
+}
+
+/// What each independent bootstrap root sets, its most local config winning.
+fn root_values(config: &Config) -> Vec<Option<bool>> {
+    config
+        .bootstrap_config_maps()
+        .iter()
+        .map(|config_files| {
+            // config_files is ordered local -> global
+            config_files
+                .values()
+                .filter_map(|cf| cf.bootstrap_config())
+                .find_map(|sys| sys.macos.spotlight.indexing)
+        })
+        .collect()
 }
 
 /// Combine what each independent root declares, failing when two disagree.

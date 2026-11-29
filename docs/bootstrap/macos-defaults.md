@@ -227,7 +227,7 @@ drift until the next apply. Status shows the setting as `spotlight indexing`,
 with the volumes that differ, and `mise bootstrap plan` lists it as
 `spotlight:indexing`. The most local config that sets `indexing` wins. When
 `[bootstrap] config_roots` selects several roots, they must agree on it; if they
-do not, the `macos-defaults` step fails without running `mdutil`.
+do not, the `macos-defaults` step on macOS fails without running `mdutil`.
 
 ## Raw defaults
 

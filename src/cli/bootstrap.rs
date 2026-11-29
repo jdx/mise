@@ -6787,13 +6787,19 @@ struct SpotlightRow {
 /// is declared, and the `macos_spotlight` JSON object.
 fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde_json::Value)> {
     use crate::system::spotlight;
-    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+    if !spotlight::is_declared(config) {
         return Ok((None, json!({})));
-    };
+    }
     if !spotlight::is_available() {
+        // skipped here, so roots that disagree are not an error; show the
+        // value only when they agree
+        let indexing = spotlight::indexing_from_config(config).ok().flatten();
         let reason = spotlight::unavailable_reason();
         let row = SpotlightRow {
-            desired: spotlight::on_off(indexing).to_string(),
+            desired: indexing
+                .map(spotlight::on_off)
+                .unwrap_or_default()
+                .to_string(),
             current: String::new(),
             state: format!("skipped ({reason})"),
             missing: false,
@@ -6806,6 +6812,9 @@ fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde
         });
         return Ok((Some(row), json));
     }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok((None, json!({})));
+    };
     let status = spotlight::status(indexing)?;
     let row = SpotlightRow {
         desired: status.desired(),

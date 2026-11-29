@@ -181,14 +181,18 @@ pub(crate) async fn apply_defaults_with_report(
 /// and returns why, for the follow-up summary.
 pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<Option<String>> {
     use crate::system::spotlight;
-    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+    if !spotlight::is_declared(config) {
         return Ok(None);
-    };
+    }
+    // off macOS the section is skipped, so roots that disagree do not matter
     if !spotlight::is_available() {
         let reason = spotlight::unavailable_reason();
         debug!("spotlight: skipping, {reason}");
         return Ok(Some(format!("macOS Spotlight: skipped ({reason})")));
     }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok(None);
+    };
     spotlight::apply(indexing, dry_run, yes)?;
     Ok(None)
 }
