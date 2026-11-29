@@ -86,6 +86,34 @@ pub fn confirm_with_labels<S: Into<String>>(
     yes_label: Option<&str>,
     no_label: Option<&str>,
 ) -> eyre::Result<Confirmation> {
+    let answer = ask_confirm(message, default_yes, yes_label, no_label)?;
+    if skips_work(answer) {
+        DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(answer)
+}
+
+/// Callers skip the work on any answer but yes: no, EOF before an answer,
+/// or no one to ask.
+fn skips_work(answer: Confirmation) -> bool {
+    !answer.is_yes()
+}
+
+static DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a confirmation in this process got any answer but yes (no, no
+/// answer, or no one to ask), so a command that carries on (`mise bootstrap`)
+/// does not report the skipped work as done.
+pub fn any_declined() -> bool {
+    DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn ask_confirm<S: Into<String>>(
+    message: S,
+    default_yes: bool,
+    yes_label: Option<&str>,
+    no_label: Option<&str>,
+) -> eyre::Result<Confirmation> {
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 
@@ -239,6 +267,14 @@ fn dialog_answer(answer: &str) -> Confirmation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_answer_but_yes_counts_as_declined() {
+        assert!(!skips_work(Confirmation::Yes));
+        assert!(skips_work(Confirmation::No));
+        assert!(skips_work(Confirmation::Unanswered));
+        assert!(skips_work(Confirmation::Unavailable));
+    }
 
     #[test]
     fn dialog_needs_both_ends_of_the_terminal() {

@@ -730,10 +730,10 @@ mod tests {
     /// The account checks file owners use: an existing user passes, a
     /// missing one names the daemon, and one `[bootstrap.users]` declares
     /// absent is refused even when pending accounts are allowed.
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(unix)]
     #[test]
     fn checks_the_user_like_a_file_owner() {
-        use crate::accounts::{AccountRequests, AccountState, UserRequest};
+        use crate::accounts::{AccountRequests, UserRequest};
         let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
             .unwrap()
             .unwrap()
@@ -751,12 +751,7 @@ mod tests {
 
         let accounts = AccountRequests {
             groups: vec![],
-            users: vec![UserRequest {
-                name: "mise-no-such-user".into(),
-                state: AccountState::Absent,
-                group: None,
-                groups: None,
-            }],
+            users: vec![UserRequest::absent("mise-no-such-user")],
         };
         let err = validate_principals(std::slice::from_ref(&request), Some(&accounts), true)
             .unwrap_err()

@@ -60,10 +60,10 @@ use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
 pub mod account_tools;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod accounts;
-#[cfg(not(target_os = "linux"))]
-#[path = "accounts_non_linux.rs"]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[path = "accounts_unsupported.rs"]
 pub mod accounts;
 pub mod command_line_tools;
 pub mod compose;
@@ -85,6 +85,7 @@ pub mod history;
 pub mod hooks;
 pub mod host;
 pub mod host_context;
+pub mod last_applied;
 pub mod launchd;
 pub mod launchd_daemons;
 pub mod login_items;
@@ -100,10 +101,12 @@ pub use packages::options::{
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
+pub mod pull;
 pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
 pub mod remote_repository;
+pub mod remote_status;
 pub mod remote_sudo;
 pub mod repos;
 pub mod resources;

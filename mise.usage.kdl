@@ -820,22 +820,22 @@ and stays for its lifetime as the process Task Scheduler tracks.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="The user service to run"
     }
-    cmd accounts subcommand_required=#true help="Manage Linux users and groups" effect=read {
+    cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
         long_help #"""
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 `apply --dry-run` before changing user IDs, group memberships, or account
 state.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Create, update, or remove the configured Linux users and groups" effect=destructive {
+        cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the state of the configured Linux users and groups" effect=read {
+        cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any account differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -2090,6 +2090,13 @@ A resource's state is unknown when mise cannot reach its declared state on its o
 """#
         }
         flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
+        flag --unprivileged help="Never ask for a sudo password; report state only root can read as unknown" {
+            long_help #"""
+Never ask for a sudo password; report state only root can read as unknown
+
+Files, directories, and the firewall that only root can inspect show `unknown (needs sudo)` instead, unless mise runs as root or `sudo -n` already works (a NOPASSWD rule or cached credentials). `mise bootstrap remote status` plans hosts this way.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise bootstrap plan" help="Show the planned changes"
         example "mise bootstrap plan --json" help="Print the plan as JSON"
@@ -2117,6 +2124,134 @@ It does not ask for confirmation.
         }
         cmd status help="Show whether declared package manager plugins are installed" effect=read {
             flag --missing help="Exit with status 1 if a declared plugin is not installed"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+    }
+    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" effect=read {
+        long_help #"""
+Keep this host converged with a configuration repository, as root
+
+`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+its commits, then installs a LaunchDaemon (macOS) or a systemd timer
+(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+fetches the ref from the pinned URL and applies its commit with
+`mise bootstrap --yes` only if the commit's SSH signature verifies against
+the pinned signers and it fast-forwards the last commit that applied.
+Unsigned commits, other signers, rewound or rewritten history, and a
+checkout whose origin changed are refused and reported by `status`.
+
+See https://mise.jdx.dev/bootstrap/pull.html.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd install help="Pin a repository and its signers, and install the service that applies it" effect=destructive {
+            long_help #"""
+Pin a repository and its signers, and install the service that applies it
+
+Run as root. Copies `--allowed-signers` into the pull directory and writes
+`pull.toml` there with the URL, ref, environments and interval; nothing in
+the repository can change them later. Then writes
+`/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist` and loads it, or
+writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
+and enables the timer. The first run starts right away.
+
+The service runs the mise executable that runs `install`, or `--mise-bin`.
+It must be owned by root and writable only by root, as must every
+directory above it.
+
+Installing again replaces the pin. A different `--repo` or `--ref` also
+discards the checkout and the run state, so the new ref starts from its
+head. Different `--env` values apply the current commit again.
+"""#
+            flag --repo help="The repository to apply: an HTTPS or SSH URL, or a local path" required=#true {
+                arg <GIT_URL>
+            }
+            flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" default=main {
+                arg <REF>
+            }
+            flag --allowed-signers help="File of SSH keys allowed to sign applied commits" required=#true {
+                long_help #"""
+File of SSH keys allowed to sign applied commits
+
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line.
+"""#
+                arg <FILE>
+            }
+            flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true {
+                long_help #"""
+Config environments for the bootstrap, as `MISE_ENV`
+
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses.
+"""#
+                arg <ENV> delimiter=,
+            }
+            flag --interval help="How often to fetch, such as `30m` or `1h` (at least one minute)" default="30m" {
+                arg <DURATION>
+            }
+            flag --mise-bin help="The mise executable the service runs (default: this one)" {
+                arg <PATH>
+            }
+            flag --dir help="Directory for the pin, state, log and checkout" {
+                long_help #"""
+Directory for the pin, state, log and checkout
+
+Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+"""#
+                arg <DIR>
+            }
+            flag --no-service help="Write the pin, but no service; run `mise bootstrap pull run` yourself"
+            flag "-n --dry-run" help="Show what would be written without writing it"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "sudo mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers ./allowed_signers --env mac-ci" help="Apply the main branch of a fleet repository every 30 minutes"
+            example "sudo mise bootstrap pull install --repo git@github.com:example/fleet.git --ref refs/tags/live --allowed-signers ./allowed_signers --interval 10m" help="Follow a tag instead of a branch"
+        }
+        cmd run help="Fetch, verify and apply the pinned repository once" effect=destructive {
+            long_help #"""
+Fetch, verify and apply the pinned repository once
+
+What the service runs. Fetches the pinned ref from the pinned URL and
+applies its commit only if it is signed by an allowed signer and
+fast-forwards the last good commit. The bootstrap runs non-interactively,
+from the checkout, with its output appended to `pull.log`.
+
+When the bootstrap fails, the checkout goes back to the last good commit
+and the failing commit is retried with a growing backoff: on the next run,
+then after waiting twice as long each time, up to a day. A new commit is
+tried at once. Exits with status 1 when the run fetched nothing, refused
+the commit, or failed to apply it.
+"""#
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag --force help="Apply even when the commit already applied or is backing off" {
+                long_help #"""
+Apply even when the commit already applied or is backing off
+
+The commit is verified as usual.
+"""#
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="Show the pinned repository, the applied commit, the last run and the last error" effect=read {
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag "-J --json" help="Output in JSON format"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap pull status" help="Show the state of pull mode"
+            example "mise bootstrap pull status --json" help="Print the pin, state and last-applied record as JSON"
+        }
+        cmd uninstall help="Stop and remove the pull service" effect=destructive {
+            long_help #"""
+Stop and remove the pull service
+
+Unloads and deletes the LaunchDaemon or the systemd units. The pull
+directory stays unless `--purge` is given. What the bootstrap applied
+stays on the host either way.
+"""#
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag --purge help="Also delete the pull directory: the pin, state, log and checkout"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
@@ -2340,6 +2475,51 @@ Needs exactly one of `--github-relay-repo` or `--github-relay-all-repos`.
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+        cmd status help="Check inventory hosts without changing them" effect=read {
+            long_help #"""
+Check inventory hosts without changing them
+
+For each host in `[bootstrap.remote.hosts]`, shows whether it answers over
+SSH, its mise version next to this one, the record of its last successful
+bootstrap (source commit, age, and who applied it), and whether it has
+drifted from the config: a `mise bootstrap plan` taken on the host, with
+the number of pending changes per resource kind.
+
+Like `mise bootstrap remote`, it uploads the source and stages mise in a
+temporary directory on each host, then removes them. It never asks for a
+password: SSH runs in batch mode, and resources only root can inspect show
+`unknown (needs sudo)` unless `sudo -n` works on the host. Hosts are
+checked in parallel, up to `--jobs` at a time.
+
+Selects hosts by name, `--tag`, or `--all`; with none of them, every
+inventory host. Exits with status 1 when a host is unreachable, cannot be
+checked, or has pending changes, unless `--no-fail` is given. A host with
+only unknown resources does not fail.
+
+The plan covers what `mise bootstrap plan` covers; dotfiles, tools, and the
+other parts it does not plan are not checked for drift.
+"""#
+            flag --all help="Select every inventory host (the default when no host or tag is given)"
+            flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
+                arg <TAG>
+            }
+            flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+                arg <SECONDS>
+            }
+            flag "-j --jobs" help="How many hosts to check at once" default="4" {
+                arg <N>
+            }
+            flag --timeout help="Give up on a host after this many seconds, counted from connecting" default="600" {
+                arg <SECONDS>
+            }
+            flag "-J --json" help="Output in JSON format"
+            flag --no-fail help="Exit 0 even when a host is unreachable or has drifted"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+            example "mise bootstrap remote status" help="Check every inventory host"
+            example "mise bootstrap remote status --tag mac-ci" help="Check the hosts tagged mac-ci"
+            example "mise bootstrap remote status mac2 --json" help="Print one host's status as JSON"
+        }
         cmd exec help="Run one command on inventory hosts over SSH" {
             long_help #"""
 Run one command on inventory hosts over SSH
@@ -2577,12 +2757,28 @@ Checking dotfiles can render trusted templates, which may run `exec()`.
 still lists every entry.
 """#
         flag "-J --json" help="Output in JSON format"
+        flag --last-applied help="Show only the record of the last successful `mise bootstrap` apply" {
+            long_help #"""
+Show only the record of the last successful `mise bootstrap` apply
+
+Every apply that finishes without an error records the mise version,
+time, user, config environments, a hash of the loaded config files, the
+source commit for a `mise bootstrap remote` run, and resource counts per
+kind. The record is kept in `/var/db/mise/bootstrap/last-applied.json`
+(macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
+can write there without a password prompt, and in
+`$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
+shown. With `--json`, prints `null` when there is none. No bootstrap
+configuration is read or checked.
+"""#
+        }
         flag --missing help="Exit with status 1 if anything differs from the config (all entries are still listed)"
         flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise bootstrap status" help="List every configured part and its state"
         example "mise bootstrap status --missing" help="Exit with status 1 if anything differs from the config"
         example "mise bootstrap status --json" help="Print the state as JSON"
+        example "mise bootstrap status --last-applied" help="Show only when bootstrap last applied, by whom, and what it changed"
     }
     cmd systemd hide=#true subcommand_required=#true help="Manage systemd user units (use `mise bootstrap linux systemd-units`)" effect=read {
         long_help #"""

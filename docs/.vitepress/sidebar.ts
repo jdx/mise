@@ -220,6 +220,7 @@ export const sidebar: SidebarItem[] = [
           { text: "GitHub relay (mise ssh)", link: "/bootstrap/github-relay" },
         ],
       },
+      { text: "Pull mode", link: "/bootstrap/pull" },
       {
         text: "Packages",
         link: "/bootstrap/packages/",

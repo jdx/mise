@@ -466,6 +466,7 @@ async fn run_host(
         connect_timeout: options.connect_timeout,
         // one connection per host: a control master would only outlive it
         control_path: None,
+        quiet: false,
         // exec writes its own prefixes, around output it reads itself
         prefix: None,
         // as in `mise bootstrap remote`: hosts running at the same time must

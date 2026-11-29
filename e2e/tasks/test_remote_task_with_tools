@@ -4,6 +4,24 @@
 
 set -euo pipefail
 
+# Serve the remote task from a local git repository: cloning jdx/mise from
+# GitHub takes minutes on a busy runner.
+PORT_FILE="$TMPDIR/mise_git_http_port"
+READY_FILE="$TMPDIR/mise_git_http_ready"
+INFO_FILE="$TMPDIR/mise_git_http_info"
+MISE_GIT_HTTP_PORT_FILE="$PORT_FILE" \
+  MISE_GIT_HTTP_READY_FILE="$READY_FILE" \
+  MISE_GIT_HTTP_INFO_FILE="$INFO_FILE" \
+  python3 "${TEST_ROOT}/helpers/scripts/git_http_backend_server.py" 0 &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+for _ in $(seq 1 30); do
+  [[ -f $READY_FILE && -f $PORT_FILE ]] && break
+  sleep 1
+done
+[[ -f $READY_FILE && -f $PORT_FILE ]] || fail "git HTTP server did not start within 30 seconds"
+LOCAL_GIT_URL="http://localhost:$(cat "$PORT_FILE")/repo.git"
+
 echo "=== Setting up test for remote task with tools ==="
 
 # Create a parent directory with tool definition
@@ -27,11 +45,11 @@ fi
 
 cd child
 
-# Child mise.toml with remote task from mise repo (NO tools defined here)
+# Child mise.toml with a remote git task (NO tools defined here)
 # This task runs its arguments with tools from the parent mise.toml.
-cat >mise.toml <<'EOF'
+cat >mise.toml <<EOF
 [tasks.remote_lint]
-file = "git::https://github.com/jdx/mise.git//xtasks/show-output-on-failure?ref=v2025.1.17"
+file = "git::${LOCAL_GIT_URL}//xtasks/exec/run-args?ref=v2025.1.17"
 EOF
 
 # Trust and try to run the remote task

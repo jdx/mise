@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::collections::HashSet;
 
 use eyre::{Result, WrapErr, bail, eyre};
@@ -122,6 +122,10 @@ pub(crate) enum PrivilegedAction {
     },
 }
 
+/// The current state of a resource that only root can inspect, in a plan
+/// that may not ask for a password.
+pub const NEEDS_SUDO: &str = "unknown (needs sudo)";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PrivilegedPlan {
     pub actions: Vec<PrivilegedAction>,
@@ -201,6 +205,9 @@ enum PathInspection {
     UntrustedParent {
         symlink: PathBuf,
     },
+    /// Only root can read the path, and this run may not ask for a password
+    /// (`mise bootstrap plan --unprivileged`). Never produced by the helper.
+    NeedsElevation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -270,7 +277,7 @@ pub fn status_requests_from_config(
             Err(error) => return Err(error),
         }
     }
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     inspect_paths(&mut files, &mut directories)?;
     Ok((files, directories, unavailable))
@@ -282,21 +289,21 @@ pub fn prepare_requests_from_config(
 ) -> Result<(Vec<ManagedFileRequest>, Vec<ManagedDirectoryRequest>)> {
     let mut files = files_from_config(config, secrets)?;
     let mut directories = directories_from_config(config)?;
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     Ok((files, directories))
 }
 
-#[cfg(target_os = "linux")]
-fn ignore_non_linux_account_principals(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ignore_unsupported_account_principals(
     _config: &Config,
     _files: &mut [ManagedFileRequest],
     _directories: &mut [ManagedDirectoryRequest],
 ) {
 }
 
-#[cfg(not(target_os = "linux"))]
-fn ignore_non_linux_account_principals(
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ignore_unsupported_account_principals(
     config: &Config,
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -312,7 +319,7 @@ fn ignore_non_linux_account_principals(
     clear_ignored_principals(files, directories, &users, &groups);
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 fn clear_ignored_principals(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -340,7 +347,7 @@ fn clear_ignored_principals(
     {
         if owner.as_ref().is_some_and(|owner| users.contains(owner)) {
             warn!(
-                "ignoring owner '{}' for managed {kind} '{}' because [bootstrap.users] is Linux-only",
+                "ignoring owner '{}' for managed {kind} '{}' because this platform does not support [bootstrap.users]",
                 owner.as_deref().expect("matching owner is present"),
                 path.display()
             );
@@ -348,7 +355,7 @@ fn clear_ignored_principals(
         }
         if group.as_ref().is_some_and(|group| groups.contains(group)) {
             warn!(
-                "ignoring group '{}' for managed {kind} '{}' because [bootstrap.groups] is Linux-only",
+                "ignoring group '{}' for managed {kind} '{}' because this platform does not support [bootstrap.groups]",
                 group.as_deref().expect("matching group is present"),
                 path.display()
             );
@@ -374,6 +381,13 @@ fn files_from_config(
             ManagedFileRequest::from_toml(config, path, file, &base, origin, secrets)
         })
         .collect()
+}
+
+/// Whether a `[bootstrap.files]` entry is rendered as a template.
+pub fn has_template_files(config: &Config) -> Result<bool> {
+    Ok(merged_files_from_config(config)?
+        .values()
+        .any(|(file, _, _)| file.template))
 }
 
 fn merged_files_from_config(
@@ -1624,6 +1638,50 @@ fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
     }
 }
 
+/// Write `content` to `path` as a root-owned file, creating `directories`
+/// (root-owned, mode 0755) first. Runs the writes directly as root, and
+/// otherwise through the `__apply-system-plan` helper, which elevates.
+#[cfg(unix)]
+pub fn write_root_owned_file(directories: &[PathBuf], path: &Path, content: &str) -> Result<()> {
+    let mut actions = directories
+        .iter()
+        .map(|directory| PrivilegedAction::CreateDirectory {
+            path: directory.clone(),
+            owner: Some("root".to_string()),
+            group: None,
+            mode: 0o755,
+            replace: false,
+        })
+        .collect::<Vec<_>>();
+    actions.push(PrivilegedAction::WriteFile {
+        path: path.to_path_buf(),
+        content: content.to_string(),
+        owner: Some("root".to_string()),
+        group: None,
+        mode: 0o644,
+        replace: true,
+    });
+    if runs_as_root() {
+        for action in actions {
+            action.apply()?;
+        }
+        return Ok(());
+    }
+    let input = serde_json::to_vec(&PrivilegedPlan { actions })?;
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    crate::sudo::run_with_input(
+        &executable,
+        &[
+            "--no-config".to_string(),
+            "--no-env".to_string(),
+            "--no-hooks".to_string(),
+            "bootstrap".to_string(),
+            "__apply-system-plan".to_string(),
+        ],
+        &input,
+    )
+}
+
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     let plan: PrivilegedPlan = serde_json::from_reader(std::io::stdin().lock())?;
     for action in plan.actions {
@@ -1741,6 +1799,12 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
         .as_ref()
         .ok_or_else(|| eyre!("managed file was not inspected: {}", request.path.display()))?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (ManagedState::Absent, PathInspection::Missing) => Ok(ResourcePlan::new(
             id,
             "absent",
@@ -1872,9 +1936,22 @@ fn inspect_paths(
     if privileged.is_empty() {
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        for target in targets {
+            match target {
+                Target::File(index) => {
+                    files[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+                Target::Directory(index) => {
+                    directories[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+            }
+        }
+        return Ok(());
+    }
     let input = serde_json::to_vec(&PrivilegedInspectionPlan { paths: privileged })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    let output = crate::sudo::run_with_input_output(
+    let output = match crate::sudo::run_with_input_output(
         &executable,
         &[
             "--no-config".to_string(),
@@ -1884,7 +1961,24 @@ fn inspect_paths(
             "__inspect-system-files".to_string(),
         ],
         &input,
-    )?;
+    ) {
+        Ok(output) => output,
+        // `sudo -n` refused the helper even though `sudo -n true` worked
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
+            for target in targets {
+                match target {
+                    Target::File(index) => {
+                        files[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                    Target::Directory(index) => {
+                        directories[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let inspections: Vec<PathInspection> = serde_json::from_slice(&output)?;
     if inspections.len() != targets.len() {
         bail!("privileged path inspection returned an unexpected result count");
@@ -1916,6 +2010,12 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
         )
     })?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (_, PathInspection::UntrustedParent { symlink }) => Ok(ResourcePlan::new(
             id,
             format!("unknown ({})", untrusted_parent_reason(symlink)),

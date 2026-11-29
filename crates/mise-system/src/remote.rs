@@ -423,6 +423,174 @@ pub async fn run(
     run_inner(host, options, artifacts, repository, fleet).await
 }
 
+/// Check one host for `mise bootstrap remote status`: open an SSH session,
+/// read the host's mise version and last-applied record, upload the source,
+/// and take a plan with the staged mise that never asks for a password.
+/// Nothing on the host changes outside the staging directory, which is
+/// removed afterwards. Failures are part of the report, except an interrupt.
+pub async fn status(
+    host: &RemoteHost,
+    connect_timeout: u16,
+    timeout: std::time::Duration,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
+) -> Result<super::remote_status::HostStatus> {
+    use super::remote_status::{Drift, HostStatus};
+    let mut report = HostStatus {
+        name: host.name.clone(),
+        destination: host.destination(),
+        local_mise_version: MISE_VERSION.clone(),
+        ..Default::default()
+    };
+    let (Some(ssh), Some(tar)) = (
+        mise_util::file::which_spawnable("ssh"),
+        mise_util::file::which_spawnable("tar"),
+    ) else {
+        bail!("`mise bootstrap remote status` needs ssh and tar on PATH");
+    };
+    let control_directory = if cfg!(unix) {
+        Some(
+            tempfile::Builder::new()
+                .prefix("mise-ssh-")
+                .tempdir_in("/tmp")?,
+        )
+    } else {
+        None
+    };
+    let session = SshSession {
+        ssh,
+        host,
+        relay: false,
+        connect_timeout,
+        control_path: control_directory
+            .as_ref()
+            .map(|directory| directory.path().join("control")),
+        quiet: true,
+        prefix: None,
+        batch_mode: false,
+    };
+    let mut staging = None;
+    // a remote command that stalls without output would hold the check
+    // forever; dropping it on the deadline kills its ssh
+    let result = interruptible(async {
+        tokio::time::timeout(timeout, async {
+            let path = session
+                .output_async(&["sh", "-c", staging_creation_script()])
+                .await?
+                .trim()
+                .to_string();
+            validate_staging_path(&path)?;
+            staging = Some(path.clone());
+            report.reachable = true;
+            report.mise_version = installed_mise_version(&session).await;
+            let project = format!("{path}/project");
+            session
+                .status_async(&["mkdir", "-p", &project], false)
+                .await?;
+            upload_source(&session, &tar, &project).await?;
+            let provisioned = provision_mise(&session, &path, &project, true, artifacts).await?;
+            let mise = provisioned.path.clone();
+            // a configured `remote_mise` is the host's own mise, wherever it
+            // lives, and is what the checks below run
+            if report.mise_version.is_none() && host.remote_mise.is_some() {
+                report.mise_version = mise_version_at(&session, &mise).await;
+            }
+            report.last_applied = match session
+                .output_async(&[
+                    &mise,
+                    "--no-config",
+                    "bootstrap",
+                    "status",
+                    "--last-applied",
+                    "--json",
+                ])
+                .await
+                .and_then(|output| Ok(serde_json::from_str(output.trim())?))
+            {
+                Ok(record) => record,
+                Err(error) => {
+                    debug!("no last-applied record from {}: {error:#}", host.name);
+                    report.last_applied_error = Some(format!("{error:#}"));
+                    None
+                }
+            };
+            let mut argv = bootstrap_env(&session, &path, &project, true, &[])?;
+            argv.extend(provisioned.durable_env());
+            argv.extend([
+                mise,
+                "--cd".to_string(),
+                project,
+                "bootstrap".to_string(),
+                "plan".to_string(),
+                "--json".to_string(),
+                "--unprivileged".to_string(),
+            ]);
+            let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            report.drift = Some(
+                match session
+                    .output_limited_async(&argv, SshSession::PLAN_OUTPUT_LIMIT)
+                    .await
+                    .and_then(|output| Drift::from_plan_json(&output))
+                {
+                    Ok(drift) => drift,
+                    Err(error) => Drift::failed(format!("{error:#}")),
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| bail!("timed out after {}s", timeout.as_secs()))
+    })
+    .await;
+    let checked = result.is_ok();
+    let result = finish_session(&session, staging.as_deref(), false, result).await;
+    if let Err(error) = result {
+        let interrupted = matches!(
+            mise_util::exit::requested_exit_code(&error),
+            Some(129 | 130 | 143)
+        );
+        if checked && !interrupted {
+            // the check finished; finish_session already warned that the
+            // staging directory was left behind, which is not drift
+            return Ok(report);
+        }
+        // only an interrupt ends the whole check; SSH's own 255 is this host's failure
+        if interrupted {
+            return Err(error);
+        }
+        report.error = Some(match mise_util::exit::requested_exit_code(&error) {
+            Some(255) if !report.reachable => "ssh connection failed".to_string(),
+            Some(code) => format!("remote command failed with exit code {code}"),
+            None => format!("{error:#}"),
+        });
+    }
+    Ok(report)
+}
+
+/// The version of the mise the host keeps: at its `install_mise` path, or
+/// else the first one its login shell finds.
+async fn installed_mise_version(session: &SshSession<'_>) -> Option<String> {
+    let mut candidates = vec![];
+    if let Some(install_mise) = &session.host.install_mise
+        && let Ok(path) = resolve_remote_install_path(session, install_mise).await
+    {
+        candidates.push(path);
+    }
+    if let Ok(path) = resolve_remote_mise(session).await {
+        candidates.push(path);
+    }
+    for candidate in candidates {
+        if let Some(version) = mise_version_at(session, &candidate).await {
+            return Some(version);
+        }
+    }
+    None
+}
+
+async fn mise_version_at(session: &SshSession<'_>, mise: &str) -> Option<String> {
+    let output = session.output_async(&[mise, "--version"]).await.ok()?;
+    super::remote_status::parse_mise_version(&output)
+}
+
 /// Observe cancellation inside resource ownership, so cleanup can still be awaited.
 pub async fn interruptible<T>(
     operation: impl std::future::Future<Output = Result<T>>,
@@ -468,6 +636,7 @@ async fn run_inner(
         control_path: control_directory
             .as_ref()
             .map(|directory| directory.path().join("control")),
+        quiet: false,
         prefix: fleet.prefix,
         batch_mode: fleet.batch_mode,
     };
@@ -587,9 +756,18 @@ async fn run_staged(
         };
     let preview_directory = format!("{staging}/preview");
     session.output_async(&["mkdir", "-p", &project]).await?;
+    // read on both sides of the archive, so the record names the commit the
+    // host was sent: one that changed while it was archived is unknown
+    let local_source = repository
+        .is_none()
+        .then(|| super::last_applied::Source::local(&session.host.source));
     if repository.is_none() {
         upload_source(session, tar, &project).await?;
     }
+    let local_source = local_source.map(|before| {
+        let after = super::last_applied::Source::local(&session.host.source);
+        before.unless_changed(&after)
+    });
     let provisioned =
         provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
     let mise = provisioned.path.clone();
@@ -687,36 +865,34 @@ async fn run_staged(
     } else {
         project
     };
-    let mut argv = vec!["env".to_string()];
-    if session.host.mise_env.is_none() {
-        // Clear inherited values, including the aliases mise falls back to, but let the
-        // host's own miserc choose. `env` only takes -u before NAME=VALUE words.
-        for name in ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"] {
-            argv.extend(["-u".to_string(), name.to_string()]);
-        }
-    }
-    argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
-    // One `env` word, quoted with the rest of the command, so no value in the
-    // inventory entry is ever read by the host's shell.
-    argv.push(format!(
-        "{}={}",
-        crate::host_context::ENV_VAR,
-        session.host.host_context()?
-    ));
     #[cfg(unix)]
-    if let Some((_, env)) = &sudo {
-        argv.extend(env.iter().cloned());
-    }
-    if repository.is_none() || preview_setup {
-        // The staging directory sits in the target's shared /tmp, so config
-        // search stops there: a mise.toml another user left above it is never
-        // loaded. A real repository bootstrap runs in the target's own global
-        // config directory and keeps the target's own ceiling.
-        argv.push(format!("MISE_CEILING_PATHS={staging}"));
-    }
-    if let Some(mise_env) = &session.host.mise_env {
-        // An explicit empty list selects no environments; the empty value masks the aliases.
-        argv.push(format!("MISE_ENV={}", mise_env.join(",")));
+    let sudo_env = sudo
+        .as_ref()
+        .map(|(_, env)| env.as_slice())
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    let sudo_env: &[String] = &[];
+    let mut argv = bootstrap_env(
+        session,
+        staging,
+        &project,
+        repository.is_none() || preview_setup,
+        sudo_env,
+    )?;
+    argv.extend(provisioned.durable_env());
+    let source = match repository {
+        Some(repository) => super::last_applied::Source {
+            commit: Some(repository.revision.clone()),
+            dirty: None,
+            controller: Some(super::last_applied::controller()),
+        },
+        None => local_source.unwrap_or_default(),
+    };
+    // a separate leading `env`, so the command the host runs keeps its shape:
+    // `env SOURCE=... env -u MISE_ENV ... MISE_ENV=... mise --cd ...`
+    let assignments = source.env_assignments();
+    if !assignments.is_empty() {
+        argv.splice(0..0, std::iter::once("env".to_string()).chain(assignments));
     }
     if preview_setup {
         argv.push(format!("MISE_CONFIG_DIR={project}"));
@@ -855,6 +1031,47 @@ async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
         .ok()
 }
 
+/// The `env` words that start a bootstrap command in `project` on the host:
+/// trust the project, select the host's config environments, and, with
+/// `ceiling`, stop config search at the staging directory.
+fn bootstrap_env(
+    session: &SshSession<'_>,
+    staging: &str,
+    project: &str,
+    ceiling: bool,
+    sudo_env: &[String],
+) -> Result<Vec<String>> {
+    let mut argv = vec!["env".to_string()];
+    if session.host.mise_env.is_none() {
+        // Clear inherited values, including the aliases mise falls back to, but let the
+        // host's own miserc choose. `env` only takes -u before NAME=VALUE words.
+        for name in ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"] {
+            argv.extend(["-u".to_string(), name.to_string()]);
+        }
+    }
+    argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
+    // One `env` word, quoted with the rest of the command, so no value in the
+    // inventory entry is ever read by the host's shell.
+    argv.push(format!(
+        "{}={}",
+        crate::host_context::ENV_VAR,
+        session.host.host_context()?
+    ));
+    argv.extend(sudo_env.iter().cloned());
+    if ceiling {
+        // The staging directory sits in the target's shared /tmp, so config
+        // search stops there: a mise.toml another user left above it is never
+        // loaded. A real repository bootstrap runs in the target's own global
+        // config directory and keeps the target's own ceiling.
+        argv.push(format!("MISE_CEILING_PATHS={staging}"));
+    }
+    if let Some(mise_env) = &session.host.mise_env {
+        // An explicit empty list selects no environments; the empty value masks the aliases.
+        argv.push(format!("MISE_ENV={}", mise_env.join(",")));
+    }
+    Ok(argv)
+}
+
 /// Reads the forwarded secrets file named by `$1` into the environment and
 /// runs the rest of its arguments. The file is read and removed before any
 /// value in it is set, so no value (a `file` or `PATH`, say) can change which
@@ -988,6 +1205,7 @@ pub async fn prepare_sudo(
         host,
         connect_timeout,
         control_path: None,
+        quiet: false,
         prefix: None,
         batch_mode: false,
     };
@@ -1067,6 +1285,7 @@ pub async fn ssh(
         relay: true,
         connect_timeout: 10,
         control_path: Some(directory.path().join("control")),
+        quiet: false,
         prefix: None,
         batch_mode: false,
     };
@@ -1365,11 +1584,19 @@ impl RemoteHost {
 }
 
 async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> Result<()> {
-    info!(
-        "{}: uploading {}",
-        session.host.name,
-        session.host.source.display()
-    );
+    if session.quiet {
+        debug!(
+            "{}: uploading {}",
+            session.host.name,
+            session.host.source.display()
+        );
+    } else {
+        info!(
+            "{}: uploading {}",
+            session.host.name,
+            session.host.source.display()
+        );
+    }
     let temporary = tempfile::tempdir()?;
     let archive = temporary.path().join("source.tar.gz");
     let archive_source = if session.host.copy_links || session.host.copy_link.is_empty() {
@@ -1621,28 +1848,35 @@ async fn provision_mise(
                 })?
         }
     };
-    let (remote, installed) = match &session.host.install_mise {
+    let (remote, installed, durable) = match &session.host.install_mise {
         // A dry run stays inside the staging directory it already cleans up.
         Some(install_mise) if dry_run => {
             let target = resolve_remote_install_path(session, install_mise).await?;
             let expected = mise_util::hash::file_hash_sha256(&binary, None)?;
             if installed_mise_matches(session, &expected, &target).await? {
-                info!(
-                    "{}: mise is already installed at {target}",
-                    session.host.name
-                );
-                (target, None)
+                if !session.quiet {
+                    info!(
+                        "{}: mise is already installed at {target}",
+                        session.host.name
+                    );
+                }
+                (target, None, None)
             } else {
-                info!("{}: would install mise to {target}", session.host.name);
-                (stage_mise(session, &binary, staging).await?, None)
+                if !session.quiet {
+                    info!("{}: would install mise to {target}", session.host.name);
+                }
+                // the staged mise runs the plan, but services are compared
+                // with the definitions the installed one would write
+                let staged = stage_mise(session, &binary, staging).await?;
+                (staged, None, Some(target))
             }
         }
         Some(install_mise) => {
             let target = resolve_remote_install_path(session, install_mise).await?;
             let wrote = install_remote_mise(session, &binary, &target).await?;
-            (target, Some(wrote))
+            (target, Some(wrote), None)
         }
-        None => (stage_mise(session, &binary, staging).await?, None),
+        None => (stage_mise(session, &binary, staging).await?, None, None),
     };
     report_remote_mise_version(session, &remote).await.wrap_err_with(|| {
         format!(
@@ -1653,6 +1887,7 @@ async fn provision_mise(
     Ok(ProvisionedMise {
         path: remote,
         installed,
+        durable,
     })
 }
 
@@ -1662,6 +1897,19 @@ struct ProvisionedMise {
     /// `Some(true)` when this run wrote the `install_mise` executable,
     /// `Some(false)` when an identical one was already there.
     installed: Option<bool>,
+    /// The `install_mise` path when a dry run staged a different mise in its
+    /// place: the executable service definitions name.
+    durable: Option<String>,
+}
+
+impl ProvisionedMise {
+    /// The env assignment that tells the host's mise where its durable
+    /// executable is, for a dry run or a check that runs a staged one.
+    fn durable_env(&self) -> Option<String> {
+        self.durable
+            .as_ref()
+            .map(|path| format!("{}={path}", super::user_services::DURABLE_MISE_ENV))
+    }
 }
 
 impl ProvisionedMise {
@@ -1669,6 +1917,7 @@ impl ProvisionedMise {
         Self {
             path,
             installed: None,
+            durable: None,
         }
     }
 }
@@ -2822,6 +3071,9 @@ pub(crate) struct SshSession<'a> {
     pub(crate) host: &'a RemoteHost,
     pub(crate) connect_timeout: u16,
     pub(crate) control_path: Option<PathBuf>,
+    /// Never prompt (`BatchMode=yes`) and keep the output of remote commands
+    /// off this terminal, for `remote status`, which prints only its report.
+    pub(crate) quiet: bool,
     /// Prefix every line of a command's output with this, and never give the
     /// host the terminal: other hosts may be writing to it too
     pub(crate) prefix: Option<String>,
@@ -2838,6 +3090,14 @@ impl SshSession<'_> {
         }
         let mut command = tokio::process::Command::new(&self.ssh);
         command.args(self.args(tty, remote_argv)).kill_on_drop(true);
+        if self.quiet {
+            command.stdin(Stdio::null());
+            return self
+                .quiet_status(command, || {
+                    format!("remote command on '{}' failed", self.host.name)
+                })
+                .await;
+        }
         #[cfg(unix)]
         let status = mise_util::github_relay::unix::wait_command(&mut command, None).await?;
         #[cfg(not(unix))]
@@ -2913,10 +3173,10 @@ impl SshSession<'_> {
                 format!("ControlPath={}", control_path.display()),
             ]);
         }
-        if self.batch_mode || !console::user_attended_stderr() {
+        if self.quiet || self.batch_mode || !console::user_attended_stderr() {
             args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
         }
-        if tty && console::user_attended_stderr() {
+        if tty && !self.quiet && console::user_attended_stderr() {
             args.push("-tt".to_string());
         } else {
             // even when the SSH config says `RequestTTY force`: a terminal on
@@ -2943,6 +3203,13 @@ impl SshSession<'_> {
     /// only up to [`Self::OUTPUT_LIMIT`]: a host that keeps writing ends the
     /// command with an error instead of filling memory.
     async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
+        self.output_limited_async(remote_argv, Self::OUTPUT_LIMIT)
+            .await
+    }
+
+    /// [`Self::output_async`] with a larger cap, for an answer that grows
+    /// with the config, such as `mise bootstrap plan --json`.
+    async fn output_limited_async(&self, remote_argv: &[&str], limit: u64) -> Result<String> {
         let args = self.args(false, remote_argv);
         let shown = self.shown(&args);
         debug!("$ {shown}");
@@ -2959,8 +3226,8 @@ impl SshSession<'_> {
         // once, even while the other stream is still open; returning drops the
         // child, which kills it
         let (stdout, stderr) = tokio::try_join!(
-            self.read_limited(stdout, Self::OUTPUT_LIMIT),
-            self.read_limited(stderr, Self::OUTPUT_LIMIT),
+            self.read_limited(stdout, limit),
+            self.read_limited(stderr, limit),
         )?;
         let status = child.wait().await?;
         checked_output(
@@ -2981,6 +3248,8 @@ impl SshSession<'_> {
     }
 
     const OUTPUT_LIMIT: u64 = 1024 * 1024;
+    /// Pretty-printed plan JSON for a host with thousands of resources.
+    const PLAN_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
     /// Read `reader` to its end, failing as soon as it has given more than
     /// `limit` bytes.
@@ -3015,12 +3284,19 @@ impl SshSession<'_> {
                     format!("remote upload to '{}' failed\n$ {shown}", self.host.name)
                 });
         }
-        let status = tokio::process::Command::new(&self.ssh)
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command
             .args(args)
             .stdin(Stdio::from(input))
-            .kill_on_drop(true)
-            .status()
-            .await?;
+            .kill_on_drop(true);
+        if self.quiet {
+            return self
+                .quiet_status(command, || {
+                    format!("remote upload to '{}' failed\n$ {shown}", self.host.name)
+                })
+                .await;
+        }
+        let status = command.status().await?;
         if !status.success() {
             bail!(
                 "remote upload to '{}' failed with {status}\n$ {shown}",
@@ -3028,6 +3304,34 @@ impl SshSession<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Run `command` with its output off the terminal, keeping what the host
+    /// wrote to stderr for the error, which is all `remote status` reports.
+    async fn quiet_status(
+        &self,
+        mut command: tokio::process::Command,
+        context: impl FnOnce() -> String,
+    ) -> Result<()> {
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let (stderr, status) =
+            tokio::join!(self.read_limited(stderr, Self::OUTPUT_LIMIT), child.wait());
+        let status = status?;
+        if status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&stderr.unwrap_or_default())
+            .trim()
+            .to_string();
+        let context = context();
+        if stderr.is_empty() {
+            bail!("{context} with {status}");
+        }
+        bail!("{context} with {status}: {stderr}");
     }
 
     /// Like [`Self::status_with_stdin_async`], for input held in memory that
@@ -3101,6 +3405,9 @@ impl SshSession<'_> {
         command
             .args(self.args(false, &["rm", "-rf", "--", path]))
             .kill_on_drop(true);
+        if self.quiet {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), command.status())
             .await
             .map_err(|_| eyre!("remote cleanup timed out"))??;
@@ -3380,6 +3687,7 @@ mod tests {
             host: &host,
             connect_timeout: 5,
             control_path: None,
+            quiet: false,
             prefix: None,
             batch_mode: false,
         };

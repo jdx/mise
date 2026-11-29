@@ -141,6 +141,7 @@ mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo
 ## Subcommands
 
 - [`mise bootstrap remote exec [FLAGS] [TARGET]… <-- COMMAND>…`](/cli/bootstrap/remote/exec.html)
+- [`mise bootstrap remote status [FLAGS] [TARGET]…`](/cli/bootstrap/remote/status.html)
 
 <!-- generated reference navigation -->
 

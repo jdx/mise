@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+# A task's own `tools` appear in the `tools` map its `run` scripts render with
+# https://github.com/jdx/mise/issues/16234
+
+cat <<EOF >mise.toml
+[tasks.plain]
+tools.tiny = "1.0.0"
+run = "echo version={{ tools.tiny.version }} path={{ tools.tiny.path }}"
+
+[tasks.with-args]
+tools.tiny = "1.0.0"
+usage = 'arg "<name>"'
+run = "echo {{ usage.name }} version={{ tools.tiny.version }}"
+
+# mise reads the usage values for sources before the task's tools are installed
+[tasks.usage-in-sources]
+tools.tiny = "1.0.0"
+usage = 'arg "<name>"'
+sources = ['{{ usage.name }}.txt']
+run = "echo {{ usage.name }} version={{ tools.tiny.version }}"
+
+[tasks.sub]
+usage = 'arg "<value>"'
+run = "echo sub={{ usage.value }}"
+
+# a templated run entry renders with the task's tools too
+[tasks.entries]
+tools.tiny = "1.0.0"
+usage = 'arg "<name>"'
+run = [
+  { task = "sub {{ tools.tiny.version }}" },
+  "echo {{ usage.name }} version={{ tools.tiny.version }}",
+]
+EOF
+
+assert_contains "mise run plain" "version=1.0.0 path=$MISE_DATA_DIR/installs/tiny/1.0.0"
+assert_contains "mise run with-args hello" "hello version=1.0.0"
+assert_contains "mise run usage-in-sources hello" "hello version=1.0.0"
+assert_contains "mise run entries hello" "sub=1.0.0"
+assert_contains "mise run entries hello" "hello version=1.0.0"
+
+# usage defaults are read before the task's tools are installed (for dependencies,
+# sources and outputs), so they render with the project's tools everywhere
+cat <<EOF >mise.toml
+[tools]
+tiny = "1.0.0"
+
+[tasks.sub]
+usage = 'arg "<value>"'
+run = "echo sub={{ usage.value }}"
+
+[tasks.default-from-tools]
+tools.tiny = "2.0.0"
+usage = 'arg "[v]" default="{{ tools.tiny.version }}"'
+depends = ['sub {{ usage.v }}']
+run = [{ task = "sub {{ usage.v }}" }, "echo script={{ usage.v }} task={{ tools.tiny.version }}"]
+
+[tasks.script-default-from-tools]
+tools.tiny = "2.0.0"
+depends = ['sub {{ usage.v }}']
+run = "echo script={{ arg(name='v', default=tools.tiny.version) }} task={{ tools.tiny.version }}"
+
+# an option declared only in a branch the task's tools select is still declared
+[tasks.branch-from-tools]
+tools.tiny = "2.0.0"
+run = "{% if tools.tiny.version == '2.0.0' %}echo mode={{ option(name='mode', default='fast') }}{% else %}echo old{% endif %}"
+
+# its run entries read the values of such an option too
+[tasks.branch-entries]
+tools.tiny = "2.0.0"
+run = [
+  { task = "sub {{ usage.mode }}" },
+  "{% if tools.tiny.version == '2.0.0' %}echo mode={{ option(name='mode', default='fast') }}{% endif %}",
+]
+EOF
+
+assert_contains "mise run default-from-tools" "sub=1.0.0"
+assert_contains "mise run default-from-tools" "script=1.0.0 task=2.0.0"
+assert_not_contains "mise run default-from-tools" "sub=2.0.0"
+assert_contains "mise run script-default-from-tools" "sub=1.0.0"
+assert_contains "mise run script-default-from-tools" "script=1.0.0 task=2.0.0"
+assert_contains "mise run branch-from-tools" "mode=fast"
+assert_contains "mise run branch-from-tools --mode slow" "mode=slow"
+assert_contains "mise run branch-entries --mode slow" "sub=slow"
+assert_contains "mise run branch-entries" "sub=fast"
+
+# also through the path that resolves the env of a config with `[env]`
+cat <<EOF >mise.toml
+[env]
+FOO = "bar"
+
+[tasks.plain]
+tools.tiny = "1.0.0"
+run = "echo version={{ tools.tiny.version }} foo=\$FOO"
+EOF
+
+assert_contains "mise run plain" "version=1.0.0 foo=bar"

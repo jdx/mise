@@ -146,6 +146,17 @@ pub(crate) trait TaskToolValueExt {
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()>;
 }
 
+/// What a run adds to a task's template context beyond [`Task::tera_ctx`], which only knows the
+/// config's own toolset and vars.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskTemplateExtras {
+    /// Vars resolved from the task's own config hierarchy (monorepo tasks).
+    pub(crate) vars: Option<IndexMap<String, String>>,
+    /// The `tools` map of the toolset the task runs with, which includes the task's own
+    /// `tools`.
+    pub(crate) tools: Option<Arc<HashMap<String, crate::toolset::ToolInfos>>>,
+}
+
 /// `future`, a render of a task's templates, in that task's scope: a task only the operator wrote
 /// ([`Task::is_operators`]) keeps `env` and `vars` for its templates in safe mode, in its
 /// metadata, its `run` scripts and its usage spec alike. Any other task's templates lose them,
@@ -2417,18 +2428,52 @@ impl Task {
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<(usage::Spec, Vec<String>)> {
-        let file = match self.file_path(config).await? {
-            Some(path) => {
-                // A script the run would refuse is not read, nor is what its spec includes.
-                self.ensure_linked_script_can_run(&path)?;
-                Some(TaskScript::read(path))
-            }
-            None => None,
-        };
-        self.parse_usage_spec_with_file(config, cwd, env, extra_vars, file)
+        let file = self.read_script_to_run(config).await?;
+        self.parse_usage_spec_with_file(config, cwd, env, extras, file)
             .await
+    }
+
+    /// The script a `file` task runs, read, after the check that the run would not refuse it:
+    /// a script the run would refuse is not read, nor is what its spec includes.
+    async fn read_script_to_run(&self, config: &Arc<Config>) -> Result<Option<TaskScript>> {
+        match self.file_path(config).await? {
+            Some(path) => {
+                self.ensure_linked_script_can_run(&path)?;
+                Ok(Some(TaskScript::read(path)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The task's usage spec, for reading its argument values. Its `run` scripts render only
+    /// so that `arg()`, `option()` and `flag()` declare their args, and one that fails to
+    /// render is left for the run to report: before the task runs (to render `sources`,
+    /// `outputs` or dependencies) its own `tools` are not installed yet, so a script that
+    /// reads `{{ tools.<name> }}` cannot render (#16234).
+    pub(crate) async fn parse_usage_spec_for_values(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+    ) -> Result<usage::Spec> {
+        let file = self.read_script_to_run(config).await?;
+        self.parse_usage_spec_for_values_from(config, env, extras, file)
+            .await
+    }
+
+    /// [`Self::parse_usage_spec_for_values`] read from `file`, the script [`Self::file_path`]
+    /// resolved and already read, for a caller that checked that text before the parse.
+    async fn parse_usage_spec_for_values_from(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+        file: Option<TaskScript>,
+    ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_with_file_unscoped(config, None, env, extras, file, true);
+        Ok(in_task_template_scope(self.is_operators(), parse).await?.0)
     }
 
     /// [`Self::parse_usage_spec_with_vars`] with `file`, the script [`Self::file_path`]
@@ -2438,10 +2483,10 @@ impl Task {
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         file: Option<TaskScript>,
     ) -> Result<(usage::Spec, Vec<String>)> {
-        let parse = self.parse_usage_spec_with_file_unscoped(config, cwd, env, extra_vars, file);
+        let parse = self.parse_usage_spec_with_file_unscoped(config, cwd, env, extras, file, false);
         in_task_template_scope(self.is_operators(), parse).await
     }
 
@@ -2450,8 +2495,9 @@ impl Task {
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         file: Option<TaskScript>,
+        spec_only: bool,
     ) -> Result<(usage::Spec, Vec<String>)> {
         let mut env = env.clone();
         if !self.raw_args {
@@ -2477,8 +2523,9 @@ impl Task {
                 None => self.dir(config).await?,
             };
             let (scripts, spec) = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
+                .with_spec_only(spec_only)
                 .parse_run_scripts(config, self, &scripts_only, &env)
                 .await?;
             (spec, scripts)
@@ -2498,7 +2545,7 @@ impl Task {
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> TaskScriptParser {
         let parser = TaskScriptParser::new(cwd);
         // Skipped for a task with no sources: `task_source_files()` returns an
@@ -2521,10 +2568,7 @@ impl Task {
                 }
             }
         };
-        match extra_vars {
-            Some(vars) => parser.with_extra_vars(vars),
-            None => parser,
-        }
+        parser.with_extras(extras)
     }
 
     /// Parse usage spec for display purposes without expensive environment rendering
@@ -2752,11 +2796,11 @@ impl Task {
         cwd: Option<PathBuf>,
         args: &[String],
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        let render = self
-            .render_run_scripts_with_args_unscoped(config, cwd, args, env, extra_vars, run_shell);
+        let render =
+            self.render_run_scripts_with_args_unscoped(config, cwd, args, env, extras, run_shell);
         in_task_template_scope(self.is_operators(), render).await
     }
 
@@ -2766,11 +2810,11 @@ impl Task {
         cwd: Option<PathBuf>,
         args: &[String],
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
         let parsed = self
-            .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
+            .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
             .await;
         let (spec, scripts) = match parsed {
             Ok(parsed) => parsed,
@@ -2780,7 +2824,7 @@ impl Task {
                 let mut without_usage = self.clone();
                 without_usage.usage = String::new();
                 let fallback = without_usage
-                    .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
+                    .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
                     .await
                     .map_err(|retry_err| {
                         eyre!("{retry_err}\n\nthe task's usage spec also failed to load:\n{err}")
@@ -2806,7 +2850,7 @@ impl Task {
             };
             let scripts_only = self.run_script_strings();
             let scripts = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
                 .with_run_shell(run_shell)
                 .parse_run_scripts_with_args(config, self, &scripts_only, &env, &args, &spec)
@@ -4952,16 +4996,19 @@ pub async fn parse_usage_values_from_task(
     config: &Arc<Config>,
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, false).await
+    parse_usage_values(config, task, TaskTemplateExtras::default(), false).await
 }
 
-/// Like [`parse_usage_values_from_task`] for a task that bypasses the usage parser: a spec
-/// that fails to load yields no values, while toolset and environment errors still propagate.
-pub(crate) async fn parse_usage_values_from_bypassed_task(
+/// Like [`parse_usage_values_from_task`] for the templated `run` entries of a running task,
+/// whose usage spec renders with the same `extras` as its scripts. A task that bypasses the
+/// usage parser never uses its values, so a spec that fails to load yields none, while
+/// toolset and environment errors still propagate.
+pub(crate) async fn parse_usage_values_for_run_entries(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, true).await
+    parse_usage_values(config, task, extras, task.should_bypass_usage_parser()).await
 }
 
 /// Like [`parse_usage_values_from_task`] for a command that builds the dependency graph to
@@ -4982,8 +5029,8 @@ pub async fn parse_usage_values_for_inspection(
     if trusted {
         let ts = config.get_toolset().await?;
         let env = ts.full_env(config).await?;
-        let (spec, _) = task
-            .parse_usage_spec_with_file(config, None, &env, None, file)
+        let spec = task
+            .parse_usage_spec_for_values_from(config, &env, TaskTemplateExtras::default(), file)
             .await?;
         return Ok(usage_values_from_spec(task, &spec));
     }
@@ -4995,14 +5042,12 @@ pub async fn parse_usage_values_for_inspection(
 async fn parse_usage_values(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
     tolerate_spec_error: bool,
 ) -> Result<IndexMap<String, tera::Value>> {
     let ts = config.get_toolset().await?;
     let env = ts.full_env(config).await?;
-    let (spec, _) = match task
-        .parse_usage_spec_with_vars(config, None, &env, None)
-        .await
-    {
+    let spec = match task.parse_usage_spec_for_values(config, &env, extras).await {
         Ok(parsed) => parsed,
         Err(err) if tolerate_spec_error => {
             trace!("Usage parser bypassed, spec failed to load: {err}");
