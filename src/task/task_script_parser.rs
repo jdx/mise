@@ -854,21 +854,32 @@ impl TaskScriptParser {
         let spec_from_field: usage::Spec = parse_task_usage_field(&task.name, &rendered_usage)?;
         let usage_ctx = Self::make_usage_ctx_from_spec_defaults(&spec_from_field);
         tera_ctx.insert("usage", &usage_ctx);
-        self.inject_tools(&mut tera_ctx);
 
-        let scripts = if scripts_have_template && self.spec_only {
-            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
-            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
-                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
-                    trace!(
-                        "task {}: script not rendered for its spec: {err}",
-                        task.name
-                    );
-                }
+        // `arg()`, `option()` and `flag()` defaults are read with the project's tools only,
+        // like the `usage` field: they are also read before the task's tools are installed,
+        // to pick its dependencies, `sources` and `outputs`, and every reader must get the
+        // same values. A script that cannot render without the task's tools declares its
+        // args from the render below instead.
+        let separate_spec_render = self.spec_only || self.extras.tools.is_some();
+        let mut spec_complete = true;
+        for s in scripts
+            .iter()
+            .filter(|s| separate_spec_render && contains_template_syntax(s))
+        {
+            if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                trace!(
+                    "task {}: script not rendered for its spec: {err}",
+                    task.name
+                );
+                spec_complete = false;
             }
-            vec![]
-        } else if scripts_have_template {
-            scripts
+        }
+
+        let (arg_order, input_args, input_flags, scripts) = if self.spec_only {
+            (arg_order, input_args, input_flags, vec![])
+        } else if self.extras.tools.is_none() {
+            // Nothing differs from the spec render, so its output is the scripts.
+            let scripts = scripts
                 .iter()
                 .map(|s| {
                     if contains_template_syntax(s) {
@@ -877,9 +888,32 @@ impl TaskScriptParser {
                         Ok(s.trim().to_string())
                     }
                 })
-                .collect::<Result<Vec<String>>>()?
+                .collect::<Result<Vec<String>>>()?;
+            (arg_order, input_args, input_flags, scripts)
         } else {
-            scripts.iter().map(|s| s.trim().to_string()).collect()
+            self.inject_tools(&mut tera_ctx);
+            let (mut tera, tools_arg_order, tools_input_args, tools_input_flags) =
+                self.setup_tera_for_spec_parsing(task);
+            let scripts = scripts
+                .iter()
+                .map(|s| {
+                    if contains_template_syntax(s) {
+                        Self::render_script_with_context(&mut tera, s, &tera_ctx)
+                    } else {
+                        Ok(s.trim().to_string())
+                    }
+                })
+                .collect::<Result<Vec<String>>>()?;
+            if spec_complete {
+                (arg_order, input_args, input_flags, scripts)
+            } else {
+                (
+                    tools_arg_order,
+                    tools_input_args,
+                    tools_input_flags,
+                    scripts,
+                )
+            }
         };
         let mut cmd = usage::SpecCommand::default();
         // TODO: ensure no gaps in args, e.g.: 1,2,3,4,5

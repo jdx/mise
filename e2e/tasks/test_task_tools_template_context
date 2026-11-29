@@ -32,17 +32,6 @@ run = [
   { task = "sub {{ tools.tiny.version }}" },
   "echo {{ usage.name }} version={{ tools.tiny.version }}",
 ]
-
-# usage defaults are read before the task's tools are installed (for dependencies,
-# sources and outputs), so they render with the project's tools everywhere
-[tools]
-tiny = "1.0.0"
-
-[tasks.default-from-tools]
-tools.tiny = "2.0.0"
-usage = 'arg "[v]" default="{{ tools.tiny.version }}"'
-depends = ['sub {{ usage.v }}']
-run = [{ task = "sub {{ usage.v }}" }, "echo script={{ usage.v }} task={{ tools.tiny.version }}"]
 EOF
 
 assert_contains "mise run plain" "version=1.0.0 path=$MISE_DATA_DIR/installs/tiny/1.0.0"
@@ -50,8 +39,34 @@ assert_contains "mise run with-args hello" "hello version=1.0.0"
 assert_contains "mise run usage-in-sources hello" "hello version=1.0.0"
 assert_contains "mise run entries hello" "sub=1.0.0"
 assert_contains "mise run entries hello" "hello version=1.0.0"
+
+# usage defaults are read before the task's tools are installed (for dependencies,
+# sources and outputs), so they render with the project's tools everywhere
+cat <<EOF >mise.toml
+[tools]
+tiny = "1.0.0"
+
+[tasks.sub]
+usage = 'arg "<value>"'
+run = "echo sub={{ usage.value }}"
+
+[tasks.default-from-tools]
+tools.tiny = "2.0.0"
+usage = 'arg "[v]" default="{{ tools.tiny.version }}"'
+depends = ['sub {{ usage.v }}']
+run = [{ task = "sub {{ usage.v }}" }, "echo script={{ usage.v }} task={{ tools.tiny.version }}"]
+
+[tasks.script-default-from-tools]
+tools.tiny = "2.0.0"
+depends = ['sub {{ usage.v }}']
+run = "echo script={{ arg(name='v', default=tools.tiny.version) }} task={{ tools.tiny.version }}"
+EOF
+
 assert_contains "mise run default-from-tools" "sub=1.0.0"
 assert_contains "mise run default-from-tools" "script=1.0.0 task=2.0.0"
+assert_not_contains "mise run default-from-tools" "sub=2.0.0"
+assert_contains "mise run script-default-from-tools" "sub=1.0.0"
+assert_contains "mise run script-default-from-tools" "script=1.0.0 task=2.0.0"
 
 # also through the path that resolves the env of a config with `[env]`
 cat <<EOF >mise.toml
