@@ -318,7 +318,11 @@ impl BootstrapMerge for BootstrapTomlConfig {
         }
 
         or(&mut self.linux.firewall, lower.linux.firewall);
-        or(&mut self.macos.firewall, macos.firewall);
+        // the firewall merges key by key, as it does across config files
+        self.macos.firewall = match (self.macos.firewall.take(), macos.firewall) {
+            (Some(own), Some(lower)) => Some(macos_firewall::merge_toml_config(lower, own)),
+            (own, lower) => own.or(lower),
+        };
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);
         or(&mut self.user.login_shell, lower.user.login_shell);
         or(&mut self.brew.adopt, lower.brew.adopt);

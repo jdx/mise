@@ -6,7 +6,7 @@ use eyre::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
-use crate::macos_firewall::{self, MacosFirewallRequest, MacosFirewallTomlConfig};
+use crate::macos_firewall::{self, MacosFirewallRequest};
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
 pub use mise_config::firewall::FirewallTomlConfig;
 
@@ -28,7 +28,7 @@ pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallReq
 
 #[cfg(target_os = "macos")]
 fn macos_request(config: &Config) -> Result<Option<FirewallRequest>> {
-    let Some(toml) = macos_config(config) else {
+    let Some(toml) = macos_config(config, Some(&mise_util::dirs::HOME))? else {
         return Ok(None);
     };
     let request = MacosFirewallRequest::from_toml(toml, Some(&mise_util::dirs::HOME), over_ssh())?;
@@ -39,7 +39,7 @@ fn macos_request(config: &Config) -> Result<Option<FirewallRequest>> {
 
 #[cfg(not(target_os = "macos"))]
 fn macos_request(config: &Config) -> Result<Option<FirewallRequest>> {
-    if macos_config(config).is_some() {
+    if macos_configured(config) {
         warn_once!("ignoring [bootstrap.macos.firewall] on non-macOS host");
     }
     Ok(None)
@@ -55,6 +55,9 @@ pub fn request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
                 );
             }
             bail!("bootstrap firewall management is only supported on Linux and macOS");
+        }
+        if !cfg!(target_os = "macos") && macos_configured(config) {
+            bail!("[bootstrap.macos.firewall] is only supported on macOS");
         }
         return Ok(None);
     };
@@ -72,7 +75,7 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
 
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
     match &request.macos {
-        Some(macos) => macos.validate_safety(),
+        Some(macos) => macos.validate_safety(None),
         None => Ok(()),
     }
 }
@@ -83,10 +86,13 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
     if let Some(macos) = &mut request.macos {
         // A lockout-prone declaration is reported as unknown so read-only commands still work,
         // and apply refuses it.
-        macos.inspection = Some(match macos.validate_safety() {
-            Err(error) => Err(error.to_string()),
-            Ok(()) => inspect_live().map_err(|error| error.to_string()),
-        });
+        macos.inspection = Some(
+            macos
+                .validate_safety(None)
+                .and_then(|()| inspect_live())
+                .and_then(|live| macos.validate_safety(Some(&live)).map(|()| live))
+                .map_err(|error| error.to_string()),
+        );
     }
     Ok(())
 }
@@ -117,7 +123,11 @@ pub fn apply(request: &FirewallRequest, dry_run: bool, yes: bool) -> Result<()> 
         bail!("[bootstrap.linux.firewall] is only supported on Linux");
     };
     if !dry_run {
-        macos.validate_safety()?;
+        let live = match &macos.inspection {
+            Some(Ok(live)) => Some(live),
+            _ => None,
+        };
+        macos.validate_safety(live)?;
     }
     let plan = macos.plans();
     let changes = plan
@@ -204,13 +214,14 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     let Some(macos) = request.macos else {
         bail!("[bootstrap.linux.firewall] is only supported on Linux");
     };
-    macos.validate_safety()?;
+    macos.validate_safety(None)?;
     for (path, app) in &macos.apps {
         if *app != macos_firewall::MacosFirewallApp::Absent && !Path::new(path).exists() {
             bail!("[bootstrap.macos.firewall] app '{path}' does not exist");
         }
     }
     let live = inspect_live()?;
+    macos.validate_safety(Some(&live))?;
     for args in macos.commands(&live) {
         socketfilterfw(&args)?;
     }
@@ -308,16 +319,28 @@ fn linux_configured(config: &Config) -> bool {
     })
 }
 
+fn macos_configured(config: &Config) -> bool {
+    config.config_files().values().any(|cf| {
+        cf.bootstrap_config()
+            .is_some_and(|bootstrap| bootstrap.macos.firewall.is_some())
+    })
+}
+
 /// `[bootstrap.macos.firewall]` merged from the most global file to the most local one.
-fn macos_config(config: &Config) -> Option<MacosFirewallTomlConfig> {
-    let mut merged: Option<MacosFirewallTomlConfig> = None;
+#[cfg(target_os = "macos")]
+fn macos_config(
+    config: &Config,
+    home: Option<&std::path::Path>,
+) -> Result<Option<macos_firewall::MacosFirewallTomlConfig>> {
+    let mut merged: Option<macos_firewall::MacosFirewallTomlConfig> = None;
     for cf in config.config_files().values().rev() {
         if let Some(local) = cf.bootstrap_config().and_then(|b| b.macos.firewall) {
+            let local = macos_firewall::normalize_toml_apps(local, home)?;
             merged = Some(macos_firewall::merge_toml_config(
                 merged.unwrap_or_default(),
                 local,
             ));
         }
     }
-    merged
+    Ok(merged)
 }

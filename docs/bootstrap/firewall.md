@@ -257,6 +257,8 @@ as the Linux firewall.
 - `allow_signed` lets built-in signed software, such as macOS's own services,
   receive incoming connections. `allow_signed_downloaded` does the same for
   downloaded software with a valid signature.
+  Older macOS versions report only one signed-software setting; there mise
+  leaves `allow_signed_downloaded` alone, because it cannot read it back.
 - `stealth_mode` stops the Mac from answering pings and connection attempts to
   closed ports.
 - Each key of `apps` is an absolute path to an application bundle or an
@@ -265,8 +267,9 @@ as the Linux firewall.
   removes it.
 
 mise reads everything back from `socketfilterfw`, so it keeps no record of what
-it applied. An option you leave out, and an application you do not list, stay
-as they are; deleting a line from the config changes nothing on the Mac. When
+it applied. Declaring the section turns the firewall on unless you set
+`state = "disabled"`, as on Linux. Every other option you leave out, and an
+application you do not list, stay as they are; deleting a line from the config changes nothing on the Mac. When
 several config files declare `[bootstrap.macos.firewall]`, the most local value
 of each key wins, and `apps` merge by path.
 
@@ -289,7 +292,11 @@ Three settings can still cut off SSH:
   `/usr/libexec/sshd-session` in `apps`.
 
 When mise runs over SSH, or cannot tell whether it does, it refuses each of
-these unless `state = "disabled"` or `allow_lockout = true`. mise knows it runs
+these unless `state = "disabled"` or `allow_lockout = true`. When the firewall
+is off, mise also checks the settings that turning it on keeps from the Mac, so
+a config with only `state = "enabled"` is refused on a Mac that already has
+block all set. An sshd path counts however it is spelled, such as
+`/usr/libexec/../libexec/sshd-keygen-wrapper` or a symlink to it. mise knows it runs
 over SSH from `SSH_CONNECTION`, or from an `sshd` process among its parents.
 `allow_signed = false` is accepted when `apps` also allows
 `/usr/libexec/sshd-keygen-wrapper`:
