@@ -703,6 +703,17 @@ fn test_bounded_task_include_climbing_out_of_an_excluded_folder() -> Result<()> 
         expand_bounded_task_include(&project, "vendor/*/*.toml", &excludes, Some(&bounds))
             .is_empty()
     );
+    // A `..` in the fixed folder does not climb out of it.
+    let allowed = project.join("allowed");
+    assert!(
+        expand_bounded_task_include(
+            &allowed,
+            "../vendor/*/*.toml",
+            &[allowed.join("../vendor")],
+            Some(&bounds)
+        )
+        .is_empty()
+    );
     let found = expand_bounded_task_include(
         &project,
         "vendor/*/../../allowed/*.toml",

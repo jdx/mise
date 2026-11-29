@@ -8477,12 +8477,13 @@ fn expand_bounded_task_include(
             let parent = if literal.as_os_str().is_empty() {
                 dir.to_path_buf()
             } else {
-                dir.join(literal)
+                dir.join(&literal)
             };
-            // A glob that climbs with `..` can match outside the folder it starts in, so an
-            // exclude covering that folder says nothing about its matches.
+            // A glob that climbs with `..` past its fixed folder can match outside the folder
+            // it starts in, so an exclude covering that folder says nothing about its matches.
             let climbs = Path::new(replaced.as_ref())
                 .components()
+                .skip(literal.components().count())
                 .any(|component| component == Component::ParentDir);
             if parent.is_dir()
                 && ((!climbs && is_task_path_excluded_as_written(&parent, excludes))
