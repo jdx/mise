@@ -287,8 +287,10 @@ here usually needs an absolute path or a variable in `environment`.
 
 ## LaunchDaemons
 
-A LaunchDaemon runs in launchd's system domain: it starts at boot, without
-anyone logged in, as root or as the account in `user`. Use one for a server or
+A LaunchDaemon runs in launchd's system domain: launchd loads it at boot,
+without anyone logged in, and runs its program as root or as the account in
+`user`. The program starts at boot only with `run_at_load` (or `keep_alive`);
+otherwise it starts on its trigger, such as `start_interval`. Use one for a server or
 a CI runner on a Mac that nobody logs in to. Declare it in
 `[bootstrap.macos.launchd.daemons]` with the same keys as an agent, plus
 `user`, `group`, and `requires_paths`:

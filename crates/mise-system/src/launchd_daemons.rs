@@ -392,6 +392,9 @@ pub(crate) fn describe(step: Step, request: &LaunchdDaemonRequest) -> String {
 /// Apply each daemon's [`steps`]; with `dry_run`, print them instead.
 pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<()> {
     for mut status in statuses {
+        if !dry_run {
+            refresh(&mut status).await?;
+        }
         let request = &status.request;
         let steps = steps(&status.state, status.loaded, request.job.kickstart);
         // Refuse before unloading: something other than a file at the plist
@@ -418,11 +421,45 @@ pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<
                         Err(err) => return Err(err),
                     }
                 }
+                Step::Kickstart => {
+                    let args = launchctl_args(step, request).unwrap_or_default();
+                    if let Err(err) = launchctl_elevated(&args) {
+                        // A retry would find the daemon loaded with a
+                        // matching plist and skip it, never starting it.
+                        // Unload it so the next run loads and starts it again.
+                        let bootout = launchctl_args(Step::Bootout, request).unwrap_or_default();
+                        let _ = launchctl_elevated(&bootout);
+                        return Err(err);
+                    }
+                }
                 _ => launchctl_elevated(&launchctl_args(step, request).unwrap_or_default())?,
             }
         }
     }
     Ok(())
+}
+
+/// Read again whether the daemon is loaded, just before changing it: time
+/// passes between `status` and `apply` (a prompt, other parts of bootstrap),
+/// and a daemon loaded meanwhile must be unloaded before its plist is
+/// replaced, or it would keep running the old one.
+async fn refresh(status: &mut LaunchdDaemonStatus) -> Result<()> {
+    if matches!(status.state, LaunchdDaemonState::Waiting(_)) {
+        return Ok(());
+    }
+    status.loaded = launchd::target_is_loaded(&status.request.target()).await?;
+    status.state = refreshed_state(&status.state, status.loaded);
+    Ok(())
+}
+
+fn refreshed_state(state: &LaunchdDaemonState, loaded: bool) -> LaunchdDaemonState {
+    match state {
+        LaunchdDaemonState::Loaded | LaunchdDaemonState::Unloaded if loaded => {
+            LaunchdDaemonState::Loaded
+        }
+        LaunchdDaemonState::Loaded | LaunchdDaemonState::Unloaded => LaunchdDaemonState::Unloaded,
+        state => state.clone(),
+    }
 }
 
 async fn wait_unloaded(target: &str) -> Result<()> {
@@ -464,6 +501,29 @@ mod tests {
             panic!("a daemon plist is a dictionary");
         };
         dict
+    }
+
+    #[test]
+    fn a_daemon_loaded_after_status_is_unloaded_before_its_plist_is_written() {
+        let state = refreshed_state(&LaunchdDaemonState::Missing, true);
+        assert_eq!(
+            steps(&state, true, false),
+            [
+                Step::Bootout,
+                Step::WaitUnloaded,
+                Step::WritePlist,
+                Step::Enable,
+                Step::Bootstrap
+            ]
+        );
+        assert_eq!(
+            refreshed_state(&LaunchdDaemonState::Unloaded, true),
+            LaunchdDaemonState::Loaded
+        );
+        assert_eq!(
+            refreshed_state(&LaunchdDaemonState::Loaded, false),
+            LaunchdDaemonState::Unloaded
+        );
     }
 
     #[test]

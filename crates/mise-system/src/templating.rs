@@ -73,13 +73,43 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
 }
 
 fn remove_ignored_fields(raw: &mut toml::Value, ignored: &[String]) {
-    let Some(table) = raw.as_table_mut() else {
-        return;
-    };
     for field in ignored {
-        if table.contains_key(field) {
-            table.remove(field);
+        // serde_ignored writes `?` for the `Some` around an optional table
+        let segments: Vec<&str> = field.split('.').filter(|s| *s != "?").collect();
+        remove_path(raw, &segments);
+    }
+}
+
+/// Remove the value at `segments`, a serde_ignored path split on dots. A key
+/// may itself contain dots, so at each level the longest run of segments that
+/// names a key wins.
+fn remove_path(value: &mut toml::Value, segments: &[&str]) -> bool {
+    match value {
+        toml::Value::Table(table) => {
+            for len in (1..=segments.len()).rev() {
+                let key = segments[..len].join(".");
+                if len == segments.len() {
+                    if table.remove(&key).is_some() {
+                        return true;
+                    }
+                } else if let Some(child) = table.get_mut(&key)
+                    && remove_path(child, &segments[len..])
+                {
+                    return true;
+                }
+            }
+            false
         }
+        toml::Value::Array(values) => {
+            let Some((index, rest)) = segments.split_first() else {
+                return false;
+            };
+            match (index.parse::<usize>(), rest.is_empty()) {
+                (Ok(i), false) => values.get_mut(i).is_some_and(|v| remove_path(v, rest)),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -178,6 +208,37 @@ mod tests {
         assert_eq!(
             rendered.job.program.as_deref(),
             Some("/home/u/proj/bin/serve")
+        );
+    }
+
+    /// An unknown key inside a nested table is dropped where it is, and the
+    /// known keys next to it stay.
+    #[test]
+    fn test_drops_a_nested_unknown_key_before_rendering() {
+        use crate::launchd_daemons::LaunchdDaemonTomlConfig;
+        let mut daemon: Templated<LaunchdDaemonTomlConfig> = toml::from_str(
+            r#"
+            program = "{{ config_root }}/bin/serve"
+            soft_resource_limits = { core = 0, bogus = "{{ undefined_variable }}" }
+            "#,
+        )
+        .unwrap();
+        daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+        assert_eq!(daemon.ignored_fields(), ["soft_resource_limits.?.bogus"]);
+        let rendered = daemon
+            .render_with(&ctx(), Path::new("/home/u/proj/mise.toml"))
+            .unwrap();
+        assert_eq!(
+            rendered.job.program.as_deref(),
+            Some("/home/u/proj/bin/serve")
+        );
+        assert_eq!(
+            rendered
+                .job
+                .soft_resource_limits
+                .as_ref()
+                .and_then(|l| l.core),
+            Some(0)
         );
     }
 
