@@ -80,6 +80,28 @@ pub fn names(expect: &MacosExpectTomlConfig) -> Vec<&'static str> {
     names
 }
 
+/// Each declared check and the state it expects, without probing the host.
+pub fn expected(expect: &MacosExpectTomlConfig) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    if let Some(expected) = expect.filevault {
+        out.push(("filevault", on_off(expected).to_string()));
+    }
+    if let Some(auto_login) = &expect.auto_login {
+        let expected = match auto_login {
+            MacosAutoLogin::Enabled(true) => {
+                current_user().unwrap_or_else(|_| "the user running bootstrap".to_string())
+            }
+            MacosAutoLogin::Enabled(false) => "off".to_string(),
+            MacosAutoLogin::User(user) => user.clone(),
+        };
+        out.push(("auto_login", expected));
+    }
+    if let Some(expected) = expect.screen_lock {
+        out.push(("screen_lock", on_off(expected).to_string()));
+    }
+    out
+}
+
 /// Run every declared check. Side-effect free.
 pub fn status(expect: &MacosExpectTomlConfig) -> Result<Vec<ExpectStatus>> {
     let probe = SystemProbe;

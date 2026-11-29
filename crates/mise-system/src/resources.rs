@@ -333,11 +333,11 @@ pub async fn plan(
                 }
             }
             Err(err) => {
-                for name in super::expect::names(&checks) {
+                for (name, expected) in super::expect::expected(&checks) {
                     plan.insert(ResourcePlan::new(
                         ResourceId::new("expect", name),
                         format!("unknown ({err})"),
-                        "",
+                        expected,
                         ResourceAction::Unknown,
                     ))?;
                 }
