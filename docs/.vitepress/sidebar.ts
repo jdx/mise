@@ -274,6 +274,10 @@ export const sidebar: SidebarItem[] = [
       {
         text: "Platform-specific",
         items: [
+          {
+            text: "Xcode Command Line Tools",
+            link: "/bootstrap/command-line-tools",
+          },
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd user units", link: "/bootstrap/systemd" },

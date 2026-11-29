@@ -228,7 +228,16 @@ Install and start the configured systemd user units
 Show the state of the configured systemd user units
 .TP
 \fBbootstrap macos\fR
-Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
+Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+.TP
+\fBbootstrap macos command\-line\-tools\fR
+Install the Xcode Command Line Tools without the GUI dialog
+.TP
+\fBbootstrap macos command\-line\-tools apply\fR
+Install the Xcode Command Line Tools if they are missing
+.TP
+\fBbootstrap macos command\-line\-tools status\fR
+Show whether the Xcode Command Line Tools are installed
 .TP
 \fBbootstrap macos defaults\fR
 Manage macOS preferences such as Dock, Finder, and keyboard settings
@@ -2018,12 +2027,76 @@ Exit with status 1 if any unit differs from the config (all are still listed)
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP MACOS"
-Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
+Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+
+Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+from `[bootstrap.macos] command_line_tools`.
 .PP
 \fBUsage:\fR mise bootstrap macos [OPTIONS] <COMMAND>
 .PP
 \fBOptions:\fR
 .PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP MACOS COMMAND-LINE-TOOLS"
+Install the Xcode Command Line Tools without the GUI dialog
+
+With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+installs the tools before system packages when they are missing. These
+commands check or install them on their own, whatever the config says.
+
+The tools count as installed when `xcode\-select \-p` succeeds and
+/Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+with `softwareupdate`, as root, so it works over SSH where
+`xcode\-select \-\-install` would open a dialog nobody can click.
+.PP
+\fBUsage:\fR mise bootstrap macos command\-line\-tools [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP MACOS COMMAND-LINE-TOOLS APPLY"
+Install the Xcode Command Line Tools if they are missing
+.PP
+\fBUsage:\fR mise bootstrap macos command\-line\-tools apply [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show what would change without changing anything
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Say whether the tools would be installed
+.PP
+.RS 4
+mise bootstrap macos command\-line\-tools apply \-\-dry\-run
+.RE
+.PP
+.PP
+.RS 4
+mise bootstrap macos command\-line\-tools apply
+.RE
+.SH "MISE BOOTSTRAP MACOS COMMAND-LINE-TOOLS STATUS"
+Show whether the Xcode Command Line Tools are installed
+.PP
+\fBUsage:\fR mise bootstrap macos command\-line\-tools status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-\-missing\fR
+Exit with status 1 if the tools are not installed
 .TP
 \fB\-h, \-\-help\fR
 Print help

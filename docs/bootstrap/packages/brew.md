@@ -255,7 +255,9 @@ in Homebrew's API, installs the build dependencies as bottles, and then runs
 the formula's install steps against the prefix. The result gets a
 Homebrew-compatible receipt, as a bottle does.
 
-Source builds need Xcode Command Line Tools on macOS, or gcc and make on Linux.
+Source builds need the Xcode Command Line Tools on macOS, or gcc and make on
+Linux. Set [`command_line_tools = true`](/bootstrap/command-line-tools.html) in
+`[bootstrap.macos]` to have `mise bootstrap` install them first.
 mise implements the commonly used parts of Homebrew's formula language, such as
 configure, CMake, and Meson builds, resources, and patches. A formula that uses
 something else, such as `virtualenv_install_with_resources` or a VCS download,

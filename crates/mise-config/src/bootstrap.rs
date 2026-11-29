@@ -409,6 +409,9 @@ pub struct BootstrapUserTomlConfig {
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapMacosTomlConfig {
+    /// install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`
+    #[serde(default)]
+    pub command_line_tools: Option<bool>,
     // The curated tables compile into `[bootstrap.macos.defaults]`. They and `defaults` stay raw
     // TOML so shapes from newer mise versions parse fine on older ones, and a malformed domain
     // warns instead of failing the whole config.
