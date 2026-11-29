@@ -93,6 +93,22 @@ pub fn set_inspection_without_prompt(on: bool) {
     NO_PROMPT_INSPECTION.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether elevated commands must fail rather than ask for a password: set by
+/// [`set_inspection_without_prompt`] or inside [`without_prompt`]. The real
+/// command then runs as `sudo -n` (or doas/run0 with their no-prompt flag),
+/// because a rule may allow `sudo -n true` without allowing mise's helper.
+pub fn prompts_disabled() -> bool {
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Run `f` with [`prompts_disabled`] on, restoring the previous state after.
+pub fn without_prompt<T>(f: impl FnOnce() -> T) -> T {
+    let previous = NO_PROMPT_INSPECTION.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let result = f();
+    NO_PROMPT_INSPECTION.store(previous, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
 /// Whether an inspection that needs root should be reported as unknown
 /// rather than run, under [`set_inspection_without_prompt`].
 pub fn inspection_needs_prompt() -> bool {
@@ -131,7 +147,12 @@ pub fn argv(program: &str, args: &[String]) -> Vec<String> {
 
 pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) -> Vec<String> {
     if !runs_unelevated() && Settings::get().system_packages.sudo {
-        build_argv(program, args, envs, !console::user_attended_stderr())
+        build_argv(
+            program,
+            args,
+            envs,
+            !console::user_attended_stderr() || prompts_disabled(),
+        )
     } else {
         std::iter::once(program.to_string())
             .chain(args.iter().cloned())
@@ -177,6 +198,9 @@ fn build_argv(
     let elevator = elevator();
     let flag = noninteractive_flag(&elevator);
     let is_run0 = flag == Some("--no-ask-password");
+    // sudo has been probed with `sudo -n true` when unattended; without
+    // prompts the real command must not ask either
+    let flag = flag.or_else(|| (is_sudo(&elevator) && prompts_disabled()).then_some("-n"));
     let mut argv = vec![elevator];
     argv.extend(flag.filter(|_| noninteractive).map(str::to_string));
     if is_run0 {

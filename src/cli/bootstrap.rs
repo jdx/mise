@@ -682,7 +682,8 @@ fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<Bootstrap
     let part = match resource.kind.as_str() {
         "package" => BootstrapPart::Packages,
         "file" | "directory" => BootstrapPart::Files,
-        "service" => BootstrapPart::Services,
+        "service" | "user-service" => BootstrapPart::Services,
+        "compose" => BootstrapPart::Compose,
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,
         "user" | "group" => BootstrapPart::Accounts,
         "repo" => BootstrapPart::Repos,
@@ -7387,6 +7388,24 @@ mod tests {
     };
     use crate::cli::{Cli, Commands};
     use crate::system::remote;
+
+    #[test]
+    fn skipped_parts_cover_compose_and_user_services() {
+        use super::{BootstrapPart, bootstrap_resource_is_skipped};
+        use crate::system::resources::ResourceId;
+        let skip =
+            std::collections::HashSet::from([BootstrapPart::Compose, BootstrapPart::Services]);
+        for kind in ["compose", "service", "user-service"] {
+            assert!(
+                bootstrap_resource_is_skipped(&ResourceId::new(kind, "x"), &skip),
+                "{kind}"
+            );
+        }
+        assert!(!bootstrap_resource_is_skipped(
+            &ResourceId::new("file", "/x"),
+            &skip
+        ));
+    }
 
     #[test]
     fn unavailable_defaults_json_retains_configured_entries() {

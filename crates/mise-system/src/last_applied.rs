@@ -342,7 +342,11 @@ pub fn write(record: &LastApplied) -> Result<PathBuf> {
     if let Some(path) = system_path()
         && crate::sudo::elevates_without_prompt()
     {
-        match crate::managed_files::write_root_owned_file(&system_directories(), &path, &content) {
+        // `sudo -n true` working does not mean the helper is allowed too, so
+        // the helper itself runs without a prompt and falls back on refusal
+        match crate::sudo::without_prompt(|| {
+            crate::managed_files::write_root_owned_file(&system_directories(), &path, &content)
+        }) {
             Ok(()) => return Ok(path),
             Err(error) => debug!(
                 "could not write {}: {error:#}; writing the per-user record",

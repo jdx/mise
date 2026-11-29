@@ -1599,7 +1599,7 @@ fn inspect_paths(
     }
     let input = serde_json::to_vec(&PrivilegedInspectionPlan { paths: privileged })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    let output = crate::sudo::run_with_input_output(
+    let output = match crate::sudo::run_with_input_output(
         &executable,
         &[
             "--no-config".to_string(),
@@ -1609,7 +1609,25 @@ fn inspect_paths(
             "__inspect-system-files".to_string(),
         ],
         &input,
-    )?;
+    ) {
+        Ok(output) => output,
+        // `sudo -n` refused the helper even though `sudo -n true` worked
+        Err(error) if crate::sudo::prompts_disabled() => {
+            log::debug!("privileged path inspection without a prompt failed: {error:#}");
+            for target in targets {
+                match target {
+                    Target::File(index) => {
+                        files[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                    Target::Directory(index) => {
+                        directories[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let inspections: Vec<PathInspection> = serde_json::from_slice(&output)?;
     if inspections.len() != targets.len() {
         bail!("privileged path inspection returned an unexpected result count");
