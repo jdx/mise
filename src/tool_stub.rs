@@ -336,7 +336,8 @@ bin = "t"
         let content = "tool = \"aqua:o/t\"\nbin = \"top\"\n[platforms.windows-arm64]\nbin = \"w\"\n[platforms.darwin-x64]\nbin = \"m\"\n";
         let aqua = stub(content);
         assert_eq!(
-            aqua.bin_for_configured_platform("windows", "arm64").as_deref(),
+            aqua.bin_for_configured_platform("windows", "arm64")
+                .as_deref(),
             Some("w")
         );
         // under another spelling of the platform too
@@ -345,7 +346,8 @@ bin = "t"
             Some("m")
         );
         assert_eq!(
-            aqua.bin_for_configured_platform("linux", "riscv64").as_deref(),
+            aqua.bin_for_configured_platform("linux", "riscv64")
+                .as_deref(),
             Some("top")
         );
 
@@ -356,7 +358,8 @@ bin = "t"
             host.0, host.1
         ));
         assert_eq!(
-            http.bin_for_configured_platform("windows", "arm64").as_deref(),
+            http.bin_for_configured_platform("windows", "arm64")
+                .as_deref(),
             Some("host")
         );
     }
