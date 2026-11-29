@@ -100,7 +100,9 @@ written_to = {{ target }}
 ```
 
 A file template can use `vars`, `env`, <code v-pre>{{ target }}</code> (the
-destination path), and <code v-pre>{{ config_root }}</code>. Here
+destination path), <code v-pre>{{ bootstrap.host }}</code> (the machine being
+set up; see [per-host values](/bootstrap/remote.html#per-host-values)), and
+<code v-pre>{{ config_root }}</code>. Here
 `config_root` is the directory that contains the declaring config file, for
 example `.mise/` for `.mise/config.toml` or `~/.config/mise` for the global
 config. This differs from [systemd units](/bootstrap/systemd.html),
