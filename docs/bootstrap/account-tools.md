@@ -20,6 +20,11 @@ tools = { rust = "1.91.1" }
 env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
 ```
 
+mise installs as the account, so the account must be able to create or write
+`CARGO_HOME` and `RUSTUP_HOME`. mise does not create those directories for it;
+declare `/opt/mise-ci` in [`[bootstrap.directories]`](/bootstrap/files.html)
+with `mise-ci` as its owner, or create it some other way first.
+
 Preview it, then apply it:
 
 ```sh
@@ -74,8 +79,9 @@ brackets after the tool name:
 tools = { node = ["22", "24"], "rust[profile=minimal]" = "stable" }
 ```
 
-mise checks each tool with `mise where` as the account, installs only the
-missing ones, and leaves installed versions in place. A version that resolves
+mise runs `mise install` as the account with every declared tool, so only the
+missing ones are installed and installed versions stay in place. Status and
+`--dry-run` check each tool with `mise where` as the account. A version that resolves
 to a new release, such as `"latest"`, is installed when it is not yet present;
 older installs stay.
 

@@ -136,9 +136,21 @@ fn request_from_toml(
     validate_account(&account)?;
     let mut tools = vec![];
     for (tool, versions) in config.tools {
-        if tool.trim().is_empty() || tool.starts_with('-') || tool.chars().any(char::is_whitespace)
+        // Bracket options may hold quoted spaces, as in "node[postinstall='corepack enable']";
+        // the name before them may not.
+        let name = tool.split_once('[').map_or(tool.as_str(), |(name, _)| name);
+        if name.trim().is_empty()
+            || tool.starts_with('-')
+            || name.chars().any(char::is_whitespace)
+            || tool.chars().any(char::is_control)
         {
             bail!("[bootstrap.tools.{account}] has an invalid tool name '{tool}'");
+        }
+        // `mise install` reads a tarball URL as the whole tool, with no version after it.
+        if name.starts_with("npm:http://") || name.starts_with("npm:https://") {
+            bail!(
+                "[bootstrap.tools.{account}] cannot install the npm tarball URL '{tool}'; use a package name and version"
+            );
         }
         let versions = versions.versions();
         if versions.is_empty() {
@@ -245,11 +257,11 @@ pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
             })
             .map(|status| status.tool.clone())
             .collect::<Vec<_>>();
-        if missing.is_empty() {
-            info!("tools for {}: already installed", request.account);
-            continue;
-        }
         if dry_run {
+            if missing.is_empty() {
+                info!("tools for {}: already installed", request.account);
+                continue;
+            }
             for status in statuses
                 .iter()
                 .filter(|status| status.account == request.account)
@@ -269,21 +281,22 @@ pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
             }
             continue;
         }
-        pending.push(AccountToolsRequest {
-            tools: missing,
-            ..request.clone()
-        });
+        pending.push((request, missing));
     }
-    if pending.is_empty() {
-        return Ok(());
-    }
-    run_helper(PlanMode::Install, &pending)?;
-    for request in &pending {
-        info!(
-            "installed {} for {}",
-            request.tools.join(", "),
-            request.account
-        );
+    // Every declared tool goes to `mise install`, which skips the ones installed with
+    // exactly these options. `mise where` can answer for an install of the version made
+    // with other options, so it only decides what is reported.
+    let all = pending
+        .iter()
+        .map(|(request, _)| (*request).clone())
+        .collect::<Vec<_>>();
+    run_helper(PlanMode::Install, &all)?;
+    for (request, missing) in &pending {
+        if missing.is_empty() {
+            info!("tools for {}: already installed", request.account);
+        } else {
+            info!("installed {} for {}", missing.join(", "), request.account);
+        }
     }
     Ok(())
 }
@@ -404,7 +417,9 @@ impl AccountCredentials {
         let gid = self.gid;
         let groups = self.groups.clone();
         let current = nix::unistd::geteuid();
-        if current != uid {
+        // A root helper sets the account's groups even when the account is root: the
+        // caller's group and supplementary groups are not the account's.
+        if current != uid || current.is_root() {
             if !current.is_root() {
                 bail!(
                     "installing tools for '{}' needs root, and this helper runs as uid {current}",
@@ -609,6 +624,8 @@ env = { HOME = "/tmp" }"#,
             r#"{ rust = "" }"#,
             r#"{ rust = "1 2" }"#,
             r#"{ rust = [] }"#,
+            r#"{ "my tool" = "1" }"#,
+            r#"{ "npm:https://example.com/tool.tgz" = "latest" }"#,
         ] {
             let config = parse(&format!("tools = {tools}"));
             assert!(
@@ -616,6 +633,13 @@ env = { HOME = "/tmp" }"#,
                 "{tools}"
             );
         }
+    }
+
+    #[test]
+    fn bracket_options_may_hold_spaces() {
+        let config = parse(r#"tools = { "node[postinstall='corepack enable']" = "24" }"#);
+        let request = request_from_toml("mise-ci".to_string(), config).unwrap();
+        assert_eq!(request.tools, ["node[postinstall='corepack enable']@24"]);
     }
 
     #[test]

@@ -10929,7 +10929,7 @@
               },
               "env": {
                 "type": "object",
-                "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER, LOGNAME, SHELL and PATH come from the account",
+                "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be",
                 "additionalProperties": {
                   "type": "string"
                 },

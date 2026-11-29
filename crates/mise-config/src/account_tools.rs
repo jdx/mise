@@ -13,7 +13,7 @@ pub struct AccountToolsTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"minLength": 1}))]
     pub tools: IndexMap<String, AccountToolVersions>,
-    /// environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER, LOGNAME, SHELL and PATH come from the account
+    /// environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}))]
     pub env: IndexMap<String, String>,
