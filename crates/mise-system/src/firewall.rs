@@ -128,6 +128,12 @@ struct FirewallStateFile {
 }
 
 pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
+    if config.config_files().values().any(|cf| {
+        cf.bootstrap_config()
+            .is_some_and(|bootstrap| bootstrap.macos.firewall.is_some())
+    }) {
+        warn_once!("ignoring [bootstrap.macos.firewall] on non-macOS host");
+    }
     let mut merged = None;
     // config_files is ordered local -> global; merge global -> local so a
     // more local scalar or same-named rule overrides its inherited value.
@@ -233,6 +239,10 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
 }
 
 impl FirewallRequest {
+    pub fn policy_id(&self) -> ResourceId {
+        ResourceId::new("firewall", "linux")
+    }
+
     fn from_toml(config: FirewallTomlConfig) -> Result<Self> {
         let mut rules = vec![];
         let mut names = HashSet::new();

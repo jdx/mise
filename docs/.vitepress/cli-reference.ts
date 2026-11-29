@@ -65,9 +65,13 @@ const guides: Record<string, [string, string]> = {
   "bootstrap accounts": ["Linux users and groups", "/bootstrap/accounts.html"],
   "bootstrap compose": ["Docker Compose projects", "/bootstrap/compose.html"],
   "bootstrap files": ["System files and directories", "/bootstrap/files.html"],
-  "bootstrap firewall": ["Linux firewall", "/bootstrap/firewall.html"],
+  "bootstrap firewall": ["Host firewall", "/bootstrap/firewall.html"],
   "bootstrap linux": ["systemd user units", "/bootstrap/systemd.html"],
   "bootstrap macos": ["macOS defaults", "/bootstrap/macos-defaults.html"],
+  "bootstrap macos command-line-tools": [
+    "Xcode Command Line Tools",
+    "/bootstrap/command-line-tools.html",
+  ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
   "bootstrap mise-shell-activate": [
     "Shell activation and login shell",

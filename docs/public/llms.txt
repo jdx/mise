@@ -138,14 +138,16 @@
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.html): The zypper manager installs and removes packages on openSUSE and SUSE Linux Enterprise with zypper. It uses sudo when mise is not running as root.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.html): Package manager plugins add managers to [bootstrap.packages] for machine-wide state that another program owns, such as VS Code extensions, Helm plugins, krew plugins, and GitHub CLI extensions.
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.html): [bootstrap.groups] and [bootstrap.users] declare local Linux accounts, such as a service user and its groups.
+- [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.html): [tools] installs tools for the account that runs mise bootstrap. [bootstrap.tools.<account>] installs tools as another account on the same machine, into that account's own mise data directory, such as…
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.html): Use [bootstrap.files] and [bootstrap.directories] for paths that need specific content, an owner, a group, or a mode, such as configuration under /etc or a service's data directory.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.html): [bootstrap.secrets] names the secret values your bootstrap needs, such as tokens and passwords, without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.html): Use [bootstrap.services] to keep a program running in the background as your user on Linux, macOS, and Windows, or to start, stop, and enable the Linux systemd units that a package installed.
-- [Linux firewall](https://mise.jdx.dev/bootstrap/firewall.html): Declare a Linux host firewall in [bootstrap.linux.firewall] and mise applies it with nftables, firewalld, or UFW.
+- [Host firewall](https://mise.jdx.dev/bootstrap/firewall.html): Declare a Linux host firewall in [bootstrap.linux.firewall] and mise applies it with nftables, firewalld, or UFW.
 - [Docker Compose projects](https://mise.jdx.dev/bootstrap/compose.html): Use [bootstrap.compose] to keep a Docker Compose project running, stopped, or removed on a host. The same config can install Docker and write the project's files, which suits self-hosted services.
 - [Git repositories](https://mise.jdx.dev/bootstrap/repos.html): Declare Git checkouts in [bootstrap.repos], keyed by where each one should live. mise bootstrap clones missing ones before it applies dotfiles, so a new machine can clone your dotfiles repository and…
 - [Git configuration](https://mise.jdx.dev/bootstrap/git-config.html): [bootstrap.settings.git] sets keys in your global Git configuration, the file git config --global writes: $GIT_CONFIG_GLOBAL, ~/.gitconfig, or $XDG_CONFIG_HOME/git/config (by default…
 - [Shell activation and login shell](https://mise.jdx.dev/bootstrap/shell.html): [bootstrap.mise_shell_activate] writes mise activation into your shell startup files, and [bootstrap.user] sets your login shell.
+- [Xcode Command Line Tools](https://mise.jdx.dev/bootstrap/command-line-tools.html): A new Mac has no git, clang, or make until the Xcode Command Line Tools are installed. xcode-select --install opens a dialog, which nobody can click on a machine you set up over SSH, such as a CI…
 - [macOS defaults](https://mise.jdx.dev/bootstrap/macos-defaults.html): Declare macOS preferences in mise.toml, and mise bootstrap, or mise bootstrap macos defaults apply, writes them the way the defaults command does.
 - [macOS LaunchAgents](https://mise.jdx.dev/bootstrap/launchd.html): Declare LaunchAgents for your macOS user in [bootstrap.macos.launchd.agents]. mise bootstrap, or mise bootstrap macos launchd-agents apply, writes each agent to…
 - [systemd user units](https://mise.jdx.dev/bootstrap/systemd.html): Declare systemd user services and timers in [bootstrap.linux.systemd.units]. mise bootstrap, or mise bootstrap linux systemd-units apply, writes each to ~/.config/systemd/user/dev.mise.<name>.service…
@@ -252,20 +254,26 @@
 - [mise bootstrap files](https://mise.jdx.dev/cli/bootstrap/files.html): Manage system files and directories declared in [bootstrap]
 - [mise bootstrap files apply](https://mise.jdx.dev/cli/bootstrap/files/apply.html): Create, update, or remove the configured system files and directories
 - [mise bootstrap files status](https://mise.jdx.dev/cli/bootstrap/files/status.html): Show the state of the configured system files and directories
-- [mise bootstrap firewall](https://mise.jdx.dev/cli/bootstrap/firewall.html): Manage the Linux host firewall from [bootstrap.linux.firewall]
-- [mise bootstrap firewall apply](https://mise.jdx.dev/cli/bootstrap/firewall/apply.html): Apply the firewall from [bootstrap.linux.firewall]
-- [mise bootstrap firewall status](https://mise.jdx.dev/cli/bootstrap/firewall/status.html): Show the state of the firewall from [bootstrap.linux.firewall]
+- [mise bootstrap firewall](https://mise.jdx.dev/cli/bootstrap/firewall.html): Manage the host firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
+- [mise bootstrap firewall apply](https://mise.jdx.dev/cli/bootstrap/firewall/apply.html): Apply the firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
+- [mise bootstrap firewall status](https://mise.jdx.dev/cli/bootstrap/firewall/status.html): Show the state of the firewall from [bootstrap.linux.firewall] or [bootstrap.macos.firewall]
 - [mise bootstrap linux](https://mise.jdx.dev/cli/bootstrap/linux.html): Manage systemd user units from [bootstrap.linux.systemd.units]
 - [mise bootstrap linux systemd-units](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units.html): Manage systemd user units from [bootstrap.linux.systemd.units]
 - [mise bootstrap linux systemd-units apply](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units/apply.html): Install and start the configured systemd user units
 - [mise bootstrap linux systemd-units status](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units/status.html): Show the state of the configured systemd user units
-- [mise bootstrap macos](https://mise.jdx.dev/cli/bootstrap/macos.html): Manage macOS preferences and LaunchAgents from [bootstrap.settings.macos] and [bootstrap.macos.launchd]
+- [mise bootstrap macos](https://mise.jdx.dev/cli/bootstrap/macos.html): Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+- [mise bootstrap macos command-line-tools](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools.html): Install the Xcode Command Line Tools without the GUI dialog
+- [mise bootstrap macos command-line-tools apply](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools/apply.html): Install the Xcode Command Line Tools if they are missing
+- [mise bootstrap macos command-line-tools status](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools/status.html): Show whether the Xcode Command Line Tools are installed
 - [mise bootstrap macos defaults](https://mise.jdx.dev/cli/bootstrap/macos/defaults.html): Manage macOS preferences such as Dock, Finder, and keyboard settings
 - [mise bootstrap macos defaults apply](https://mise.jdx.dev/cli/bootstrap/macos/defaults/apply.html): Write the configured macOS preferences
 - [mise bootstrap macos defaults status](https://mise.jdx.dev/cli/bootstrap/macos/defaults/status.html): Show the state of the configured macOS preferences
 - [mise bootstrap macos launchd-agents](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents.html): Manage macOS LaunchAgents from [bootstrap.macos.launchd.agents]
 - [mise bootstrap macos launchd-agents apply](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents/apply.html): Install and load LaunchAgents from [bootstrap.macos.launchd.agents]
 - [mise bootstrap macos launchd-agents status](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents/status.html): Show the state of the configured LaunchAgents
+- [mise bootstrap macos launchd-daemons](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons.html): Manage macOS LaunchDaemons from [bootstrap.macos.launchd.daemons]
+- [mise bootstrap macos launchd-daemons apply](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons/apply.html): Install and load LaunchDaemons from [bootstrap.macos.launchd.daemons]
+- [mise bootstrap macos launchd-daemons status](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons/status.html): Show the state of the configured LaunchDaemons
 - [mise bootstrap mise-shell-activate](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate.html): Manage mise shell activation from [bootstrap.mise_shell_activate]
 - [mise bootstrap mise-shell-activate apply](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate/apply.html): Write mise activation into the configured shell startup files
 - [mise bootstrap mise-shell-activate status](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate/status.html): Show the state of the configured shell activation
@@ -286,6 +294,7 @@
 - [mise bootstrap plugins apply](https://mise.jdx.dev/cli/bootstrap/plugins/apply.html): Install package manager plugins declared in [bootstrap.plugins]
 - [mise bootstrap plugins status](https://mise.jdx.dev/cli/bootstrap/plugins/status.html): Show whether declared package manager plugins are installed
 - [mise bootstrap remote](https://mise.jdx.dev/cli/bootstrap/remote.html): Bootstrap one or more machines over SSH
+- [mise bootstrap remote exec](https://mise.jdx.dev/cli/bootstrap/remote/exec.html): Run one command on inventory hosts over SSH
 - [mise bootstrap repos](https://mise.jdx.dev/cli/bootstrap/repos.html): Manage Git repositories from [bootstrap.repos]
 - [mise bootstrap repos apply](https://mise.jdx.dev/cli/bootstrap/repos/apply.html): Clone missing Git repositories and check out configured refs
 - [mise bootstrap repos exec](https://mise.jdx.dev/cli/bootstrap/repos/exec.html): Run a command in each configured Git repository

@@ -6,12 +6,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::defaults::HostScope;
-use crate::launchd::LaunchdTomlConfig;
+use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
 use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
-    accounts, compose, firewall, login_items, managed_files, packages::PackageTomlConfig, remote,
-    repos, secrets, services_common as services, templating::Templated,
+    account_tools, accounts, compose, firewall, login_items, managed_files,
+    packages::PackageTomlConfig, remote, repos, secrets, services_common as services,
+    templating::Templated,
 };
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -108,6 +109,13 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// tools that mise bootstrap installs as another account, keyed by account name
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$",
+        "description": "the name of an account on this machine"
+    }))]
+    pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
     /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.
@@ -215,6 +223,16 @@ pub struct MacosSettingsTomlConfig {
     #[serde(default)]
     #[schemars(with = "Option<login_items::LoginItemsTomlConfig>")]
     pub login_items: Option<MacosLoginItemsSettings>,
+    /// Spotlight, the machine-wide search index; set with sudo
+    #[serde(default)]
+    pub spotlight: MacosSpotlightTomlConfig,
+}
+
+/// `[bootstrap.settings.macos.spotlight]`
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct MacosSpotlightTomlConfig {
+    /// whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine
+    pub indexing: Option<bool>,
 }
 
 /// `[bootstrap.settings.macos.login_items]` as written, so the move can tell an omitted `apps`
@@ -319,6 +337,9 @@ impl BootstrapMacosTomlConfig {
             }
         }
         self.defaults_entries.extend(new.defaults_entries);
+        if new.spotlight.indexing.is_some() {
+            self.spotlight.indexing = new.spotlight.indexing;
+        }
         // Merge field by field, so `exclusive = true` alone in the new spelling keeps the apps
         // the old spelling declares, while an explicit `apps = []` clears them.
         if let Some(new) = new.login_items {
@@ -406,6 +427,9 @@ pub struct BootstrapUserTomlConfig {
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapMacosTomlConfig {
+    /// install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`
+    #[serde(default)]
+    pub command_line_tools: Option<bool>,
     // The curated tables compile into `[bootstrap.macos.defaults]`. They and `defaults` stay raw
     // TOML so shapes from newer mise versions parse fine on older ones, and a malformed domain
     // warns instead of failing the whole config.
@@ -428,6 +452,9 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::MacosFirewallTomlConfig>,
     /// macOS launchd bootstrap config
     #[serde(default)]
     pub launchd: BootstrapMacosLaunchdTomlConfig,
@@ -435,6 +462,11 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub login_items: Option<login_items::LoginItemsTomlConfig>,
+    // Only `[bootstrap.settings.macos.spotlight]` sets this: it is new, so it has no spelling
+    // under `[bootstrap.macos]`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub spotlight: MacosSpotlightTomlConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -476,6 +508,11 @@ pub struct BootstrapMacosLaunchdTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
     pub agents: IndexMap<String, Templated<LaunchdTomlConfig>>,
+    /// macOS system LaunchDaemons to write and load with `mise bootstrap macos launchd-daemons apply`
+    // Keyed like agents; the label is `dev.mise.<name>` too.
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
+    pub daemons: IndexMap<String, Templated<LaunchdDaemonTomlConfig>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -614,6 +651,34 @@ mod macos_settings_tests {
 
     fn bootstrap(toml: &str) -> BootstrapTomlConfig {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn spotlight_is_read_from_the_new_spelling() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            indexing = false
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, Some(false));
+    }
+
+    #[test]
+    fn an_empty_spotlight_table_leaves_indexing_undeclared() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            [settings.macos.dock]
+            autohide = true
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, None);
+        assert!(!config.macos.dock.is_empty());
     }
 
     #[test]
