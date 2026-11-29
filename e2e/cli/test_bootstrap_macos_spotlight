@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# [bootstrap.settings.macos.spotlight]. Nothing here needs root: status and
+# dry runs read `mdutil -as` as the current user.
+require_cmd jq
+
+cat >mise.toml <<'EOF_CONFIG'
+[bootstrap.settings.macos.spotlight]
+indexing = false
+EOF_CONFIG
+
+if [[ $(uname) != Darwin ]]; then
+  assert_contains 'mise bootstrap macos defaults status' 'skipped'
+  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_spotlight.available"' false
+  assert 'mise bootstrap status --json | jq -r ".macos_spotlight.indexing"' false
+  # inert off macOS, so a cross-platform config still applies
+  assert_succeed 'mise bootstrap macos defaults apply --yes'
+  assert_succeed 'mise bootstrap --only macos-defaults --yes'
+  exit 0
+fi
+
+assert 'mise bootstrap macos defaults status --json | jq -r ".macos_spotlight.available"' true
+
+# Whatever the runner's Spotlight state, the dry run must match status for
+# both values: the command when indexing differs, "already" when it holds.
+for indexing in false true; do
+  cat >mise.toml <<EOF_CONFIG
+[bootstrap.settings.macos.spotlight]
+indexing = $indexing
+EOF_CONFIG
+  if [[ $indexing == true ]]; then want=on; else want=off; fi
+  state=$(mise bootstrap macos defaults status --json | jq -r '.macos_spotlight.state')
+  plan_action=$(mise bootstrap plan --json | jq -r '.resources[] | select(.id.kind == "spotlight") | .action')
+  mise bootstrap macos defaults apply --dry-run >dry-run.txt 2>&1
+  case $state in
+    set)
+      assert_contains 'cat dry-run.txt' "indexing already $want"
+      assert "echo $plan_action" noop
+      assert_succeed 'mise bootstrap macos defaults status --missing'
+      ;;
+    differs)
+      assert_contains 'cat dry-run.txt' "sudo mdutil -a -i $want"
+      assert "echo $plan_action" update
+      assert_fail 'mise bootstrap macos defaults status --missing'
+      ;;
+    *)
+      fail "unexpected spotlight state '$state'"
+      ;;
+  esac
+done

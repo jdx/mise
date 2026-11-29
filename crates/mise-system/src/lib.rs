@@ -106,6 +106,7 @@ pub mod services;
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
+pub mod spotlight;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;
@@ -308,6 +309,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         });
         below(&mut self.macos.defaults_entries, shared_entries);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
+        self.macos.spotlight.indexing = self.macos.spotlight.indexing.or(macos.spotlight.indexing);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {
                 lower.apps.append(&mut own.apps);

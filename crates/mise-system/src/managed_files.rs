@@ -106,6 +106,11 @@ pub(crate) enum PrivilegedAction {
         path: PathBuf,
         recursive: bool,
     },
+    /// Turn Spotlight indexing on or off for every mounted volume with
+    /// `mdutil -a -i`.
+    SetSpotlightIndexing {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -982,6 +987,29 @@ impl ManagedDirectoryRequest {
 }
 
 impl PrivilegedPlan {
+    /// Apply every action, as the current user while that works and through
+    /// the `bootstrap __apply-system-plan` helper with sudo from the first
+    /// action that needs elevation.
+    pub(crate) fn apply(self) -> Result<()> {
+        let privileged_plan = self.apply_until_elevation_required()?;
+        if privileged_plan.actions.is_empty() {
+            return Ok(());
+        }
+        let input = serde_json::to_vec(&privileged_plan)?;
+        let executable = std::env::current_exe()?.to_string_lossy().to_string();
+        crate::sudo::run_with_input(
+            &executable,
+            &[
+                "--no-config".to_string(),
+                "--no-env".to_string(),
+                "--no-hooks".to_string(),
+                "bootstrap".to_string(),
+                "__apply-system-plan".to_string(),
+            ],
+            &input,
+        )
+    }
+
     /// Apply actions as the current user until elevation is required. Actions
     /// that could mutate state before reporting a permission error are sent to
     /// the privileged helper without first attempting them.
@@ -1123,22 +1151,7 @@ pub fn apply_with_accounts(
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
-    let privileged_plan = plan.apply_until_elevation_required()?;
-    if !privileged_plan.actions.is_empty() {
-        let input = serde_json::to_vec(&privileged_plan)?;
-        let executable = std::env::current_exe()?.to_string_lossy().to_string();
-        crate::sudo::run_with_input(
-            &executable,
-            &[
-                "--no-config".to_string(),
-                "--no-env".to_string(),
-                "--no-hooks".to_string(),
-                "bootstrap".to_string(),
-                "__apply-system-plan".to_string(),
-            ],
-            &input,
-        )?;
-    }
+    plan.apply()?;
     info!("system files: applied {change_count} change(s)");
     Ok(report)
 }
@@ -1252,6 +1265,9 @@ impl PrivilegedAction {
                 recursive: true, ..
             } => Ok(true),
             Self::RemoveFile { .. } | Self::RemoveDirectory { .. } => Ok(false),
+            // mdutil does not fail with a permission error that could be
+            // retried: it needs root from the start.
+            Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
         }
     }
 
@@ -1271,8 +1287,22 @@ impl PrivilegedAction {
                 path.display(),
                 if *recursive { " recursively" } else { "" }
             ),
+            Self::SetSpotlightIndexing { enabled } => format!(
+                "turn Spotlight indexing {}",
+                crate::spotlight::on_off(*enabled)
+            ),
         }
     }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    nix::unistd::geteuid().is_root()
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
 }
 
 fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
@@ -1364,6 +1394,7 @@ impl PrivilegedAction {
             Self::RemoveDirectory { path, recursive } => {
                 remove_directory(&validate_privileged_target(path)?, *recursive)
             }
+            Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
         }
     }
 }

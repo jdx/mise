@@ -1771,7 +1771,9 @@ enum BootstrapLinuxCommands {
 /// `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 /// Preferences are written the way `defaults write` writes them. mise does not
 /// restart apps: Dock, Finder, and some others show a change only after they
-/// relaunch. Other `[bootstrap.settings.<plugin>]` sections are applied by
+/// relaunch. It also turns Spotlight indexing on or off for every volume as
+/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil`.
+/// Other `[bootstrap.settings.<plugin>]` sections are applied by
 /// bootstrap settings plugins through `mise bootstrap settings`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -2687,6 +2689,9 @@ impl Bootstrap {
                 if let Some(reason) = report.skipped_reason {
                     follow_up.add_skipped(format!("macOS login items: skipped ({reason})"));
                 }
+            }
+            if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+                follow_up.add_skipped(skipped);
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
@@ -5448,6 +5453,18 @@ impl BootstrapStatus {
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
         self.collect_login_items(config, report).await?;
+        let (spotlight_row, spotlight_json) = spotlight_status(config)?;
+        if let Some(row) = spotlight_row {
+            let current = if row.missing {
+                format!("{} (want {})", row.current, row.desired)
+            } else {
+                row.current
+            };
+            report.row("spotlight", "indexing", current, row.state, row.missing);
+        }
+        report
+            .json
+            .insert("macos_spotlight".to_string(), spotlight_json);
         let defaults = system::defaults_from_config(config);
         if defaults.is_empty() {
             report
@@ -6750,8 +6767,66 @@ impl BootstrapMacosDefaultsApply {
             self.yes,
         )
         .await?;
+        if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+            debug!("{skipped}");
+        }
         Ok(())
     }
+}
+
+/// The `[bootstrap.settings.macos.spotlight]` row of a status table.
+struct SpotlightRow {
+    desired: String,
+    current: String,
+    state: String,
+    missing: bool,
+}
+
+/// The state of `[bootstrap.settings.macos.spotlight]`: a table row when it
+/// is declared, and the `macos_spotlight` JSON object.
+fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde_json::Value)> {
+    use crate::system::spotlight;
+    let Some(indexing) = spotlight::indexing_from_config(config) else {
+        return Ok((None, json!({})));
+    };
+    if !spotlight::is_available() {
+        let reason = spotlight::unavailable_reason();
+        let row = SpotlightRow {
+            desired: spotlight::on_off(indexing).to_string(),
+            current: String::new(),
+            state: format!("skipped ({reason})"),
+            missing: false,
+        };
+        let json = json!({
+            "available": false,
+            "reason": reason,
+            "indexing": indexing,
+            "state": "skipped",
+        });
+        return Ok((Some(row), json));
+    }
+    let status = spotlight::status(indexing)?;
+    let row = SpotlightRow {
+        desired: status.desired(),
+        current: status.current(),
+        state: status.state_str().to_string(),
+        missing: !status.is_set(),
+    };
+    let json = json!({
+        "available": true,
+        "indexing": indexing,
+        "current": status.current(),
+        "state": status.state_str(),
+        "volumes": status.volumes.iter().map(|volume| json!({
+            "volume": volume.volume,
+            "indexing": match &volume.indexing {
+                spotlight::VolumeIndexing::Enabled => "on".to_string(),
+                spotlight::VolumeIndexing::Disabled => "off".to_string(),
+                spotlight::VolumeIndexing::Other(text) => text.clone(),
+            },
+        })).collect::<Vec<_>>(),
+    });
+    Ok((Some(row), json))
 }
 
 fn unavailable_defaults_json(
@@ -6842,6 +6917,18 @@ impl BootstrapMacosDefaultsStatus {
                     );
                 }
             }
+        }
+        let (spotlight_row, spotlight_json) = spotlight_status(&config)?;
+        if let Some(row) = spotlight_row {
+            any_missing |= row.missing;
+            rows.push(vec![
+                "spotlight".to_string(),
+                "indexing".to_string(),
+                row.desired,
+                row.current,
+                row.state,
+            ]);
+            json_out.insert("macos_spotlight".to_string(), spotlight_json);
         }
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);

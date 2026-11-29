@@ -10828,6 +10828,17 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "spotlight": {
+                  "type": "object",
+                  "description": "Spotlight, the machine-wide search index; set with sudo",
+                  "properties": {
+                    "indexing": {
+                      "type": "boolean",
+                      "description": "whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine"
+                    }
+                  },
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false

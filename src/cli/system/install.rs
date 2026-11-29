@@ -177,6 +177,22 @@ pub(crate) async fn apply_defaults_with_report(
     })
 }
 
+/// Apply `[bootstrap.settings.macos.spotlight]`. Off macOS it does nothing
+/// and returns why, for the follow-up summary.
+pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<Option<String>> {
+    use crate::system::spotlight;
+    let Some(indexing) = spotlight::indexing_from_config(config) else {
+        return Ok(None);
+    };
+    if !spotlight::is_available() {
+        let reason = spotlight::unavailable_reason();
+        debug!("spotlight: skipping, {reason}");
+        return Ok(Some(format!("macOS Spotlight: skipped ({reason})")));
+    }
+    spotlight::apply(indexing, dry_run, yes)?;
+    Ok(None)
+}
+
 /// Apply `[bootstrap.macos.login_items]`: add the declared apps that are not
 /// login items and, with `exclusive`, remove the undeclared ones. Inert
 /// off-macOS.
