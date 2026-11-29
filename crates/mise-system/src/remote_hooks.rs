@@ -366,7 +366,7 @@ async fn run_command(
     let Some((program, shell_args)) = shell.split_first() else {
         bail!("default inline shell args must not be empty");
     };
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = std::process::Command::new(program);
     cmd.args(shell_args).arg(command);
     for name in ENV_NAMES {
         cmd.env_remove(name);
@@ -377,23 +377,27 @@ async fn run_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     }
-    // A hook without the terminal gets a process group of its own, so an
-    // interrupt reaches, and waits for, every command it started. One with
-    // the terminal must stay in the foreground group to read from it; a Ctrl-C
-    // there reaches its commands anyway.
-    #[cfg(unix)]
-    let grouped = prefix.is_some();
-    #[cfg(unix)]
-    if grouped {
-        cmd.process_group(0);
-    }
-    let mut child = cmd
+    // Isolated the way mise isolates task commands: a hook without the
+    // terminal gets a process group of its own, so an interrupt reaches, and
+    // waits for, every command it started, unless an outer mise already
+    // manages the group (then its signals reach the hook). A hook with the
+    // terminal stays in the foreground group to read from it; a Ctrl-C there
+    // reaches its commands anyway.
+    mise_util::cmd::prepare_task_child(&mut cmd);
+    let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| eyre!("failed to run it with {program}: {err}"))?;
     let pid = child.id();
+    let _tracked = mise_util::cmd::RunningPidGuard::new(pid);
+    // whether the hook leads a process group of its own
+    #[cfg(unix)]
+    let grouped = pid.is_some_and(|pid| {
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        nix::unistd::getpgid(Some(pid)) == Ok(pid)
+    });
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let interrupted = {
+    let (code, stopped) = {
         let wait = async {
             let copy = async {
                 use crate::remote_fleet::{Stream, copy_prefixed};
@@ -420,40 +424,30 @@ async fn run_command(
         // other hosts must not start while this one's cleanup runs
         note_interrupt(code);
         let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
-        // The signal is passed on (to the hook's own group, when it has one),
-        // and the hook gets time to stop, with its commands, before a cleanup
-        // hook can start changing the same things.
+        // The signal is passed on (to the hook's group, when it has one), and
+        // the hook gets time to stop, with its commands, before a cleanup hook
+        // can start changing the same things.
         #[cfg(unix)]
         if let Some(pid) = pid {
-            use nix::sys::signal::{Signal, kill, killpg};
+            use nix::sys::signal::Signal;
             let signal = match code {
                 129 => Signal::SIGHUP,
                 143 => Signal::SIGTERM,
                 _ => Signal::SIGINT,
             };
-            let pid = nix::unistd::Pid::from_raw(pid as i32);
-            let _ = if grouped {
-                killpg(pid, signal)
-            } else {
-                kill(pid, signal)
-            };
+            mise_util::cmd::signal_child_tree(pid, signal);
         }
-        #[cfg(not(unix))]
-        let _ = pid;
         let stopped = tokio::time::timeout_at(deadline, &mut wait).await.is_ok();
-        (code, stopped, deadline)
+        // the shell can exit before the commands it started
+        #[cfg(unix)]
+        let stopped = match pid {
+            Some(pid) if stopped && grouped => tokio::time::timeout_at(deadline, group_gone(pid))
+                .await
+                .is_ok(),
+            _ => stopped,
+        };
+        (code, stopped)
     };
-    let (code, mut stopped, deadline) = interrupted;
-    // the shell can exit before the commands it started
-    #[cfg(unix)]
-    if stopped
-        && grouped
-        && let Some(pid) = pid
-    {
-        stopped = tokio::time::timeout_at(deadline, group_gone(pid))
-            .await
-            .is_ok();
-    }
     if !stopped {
         warn!(
             "a hook did not stop within {}s of the interrupt; killing it",
@@ -461,8 +455,7 @@ async fn run_command(
         );
         #[cfg(unix)]
         if grouped && let Some(pid) = pid {
-            let pgid = nix::unistd::Pid::from_raw(pid as i32);
-            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            mise_util::cmd::signal_child_tree(pid, nix::sys::signal::Signal::SIGKILL);
         }
         let _ = child.kill().await;
     }
@@ -859,6 +852,10 @@ mod tests {
         #[tokio::test]
         async fn an_interrupt_waits_for_the_commands_a_hook_started() {
             let _turn = TURN.lock().await;
+            // under an outer mise task the hook shares its group, as it should
+            if std::env::var_os("MISE_TASK_PGID_MANAGED").is_some() {
+                return;
+            }
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("drained");
             // the shell exits at once on SIGTERM; the command it started takes a moment
