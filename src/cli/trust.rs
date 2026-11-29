@@ -675,15 +675,36 @@ pub(super) fn untrust_config_file(
             // The command names the root: without a path it would act on the nearest config, whose
             // root can be another one, such as a nested root left after the project's own config
             // was removed. The path is absolute, since a quoted `~` would not expand.
-            warn!(
-                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
-                display_path_escaped(&root),
-                shell_arg(&root)
-            );
+            warn!("{}", worktrees_grant_hint(&root, cfg!(windows)));
         }
     }
 
     Ok(())
+}
+
+/// The warning that `root` is still trusted through a grant for all worktrees, with the command
+/// that removes the grant. Like [`script_target_hint`], the command quotes `root` with
+/// [`shell_arg`] on Unix and, on Windows, only for the shell `MISE_SHELL` names; when no quoting
+/// is known to be safe there, it names the path on its own, with control characters escaped.
+fn worktrees_grant_hint(root: &Path, windows: bool) -> String {
+    let argument = if windows {
+        config_file::shell_path_argument(root)
+    } else {
+        Some(shell_arg(root))
+    };
+    let lead = format!(
+        "{} is trusted in all worktrees of its git repository, so it will still be trusted.",
+        display_path_escaped(root)
+    );
+    match argument {
+        Some(arg) => {
+            format!("{lead} Use `mise trust --untrust --worktrees {arg}` or `mise trust --ignore`.")
+        }
+        None => format!(
+            "{lead} Run `mise trust --untrust --worktrees` with the path {}, quoted for your shell, or use `mise trust --ignore`.",
+            style::escape_controls(&root.display().to_string())
+        ),
+    }
 }
 
 /// The hint that tells a user who named a link to a task script to approve its target instead.
@@ -1299,6 +1320,38 @@ mod tests {
             hint.ends_with(r"`mise trust $'/work/a\x1b[2Jb.sh'`"),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn worktrees_grant_hint_quotes_for_bash_on_unix() {
+        assert_eq!(
+            worktrees_grant_hint(Path::new("/work/it's here"), false),
+            "/work/it's here is trusted in all worktrees of its git repository, so it will still \
+             be trusted. Use `mise trust --untrust --worktrees '/work/it'\\''s here'` or \
+             `mise trust --ignore`."
+        );
+        let hint = worktrees_grant_hint(Path::new("/work/a\x1b[2Jb"), false);
+        assert!(
+            hint.contains(r"`mise trust --untrust --worktrees $'/work/a\x1b[2Jb'`"),
+            "{hint}"
+        );
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+    }
+
+    #[test]
+    fn worktrees_grant_hint_names_the_path_alone_on_windows() {
+        // A control character has no quoting that is safe in every Windows shell, whatever
+        // `MISE_SHELL` names, so the hint prints the path escaped and no command to paste.
+        let hint = worktrees_grant_hint(Path::new("C:\\work\\it's\x1b[2J & x"), true);
+        assert!(
+            hint.ends_with(
+                "Run `mise trust --untrust --worktrees` with the path \
+                 C:\\work\\it's\\u{1b}[2J & x, quoted for your shell, or use `mise trust --ignore`."
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("--worktrees C:"), "{hint}");
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
     }
 
     #[test]
