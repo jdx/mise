@@ -273,8 +273,8 @@ task command in a session of its own, so the earlier answer does not count.
    asks again up to three times if sudo rejects it. Prompts never interleave,
    even with `--parallel`.
 3. The hosts then run, in parallel if you asked for it. On each one, the
-   bootstrap finds a small `sudo` wrapper first on `PATH` that adds `-A`, and
-   `SUDO_ASKPASS` names a helper that reads the password from a socket that SSH
+   bootstrap finds a small `sudo` wrapper first on `PATH` that adds `-A` and
+   drops sudo's own `-n` (which would refuse the answer), and `SUDO_ASKPASS` names a helper that reads the password from a socket that SSH
    forwards back to mise on this machine. Every sudo of the run gets its answer
    there, whether a hook, a step, or a task command calls it.
 

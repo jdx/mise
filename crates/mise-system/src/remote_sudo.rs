@@ -200,7 +200,7 @@ pub fn remote_setup(staging: &str, mise: &str, sudo: &str, path: &str) -> Result
     }
     let directory = format!("{staging}/sudo");
     let socket = format!("{staging}/sudo.sock");
-    let wrapper = format!("#!/bin/sh\nexec {} -A \"$@\"\n", shell_quote(sudo));
+    let wrapper = wrapper_script(sudo);
     let askpass = format!(
         "#!/bin/sh\nexec {} ssh --sudo-askpass {}\n",
         shell_quote(mise),
@@ -224,6 +224,47 @@ pub fn remote_setup(staging: &str, mise: &str, sudo: &str, path: &str) -> Result
         socket,
         script,
     })
+}
+
+/// The body of the `sudo` wrapper, after the line that sets `sudo`. It adds
+/// `-A` and drops `-n` (`--non-interactive`) from sudo's own options, since
+/// sudo refuses askpass with `-n` and this run has a checked password to
+/// answer with. Options after the command, or after `--`, are the command's
+/// and stay as they are.
+const WRAPPER_BODY: &str = r#"opts=1 value=0 n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  if [ "$value" = 1 ]; then
+    value=0
+  elif [ "$opts" = 1 ]; then
+    case $a in
+      --) opts=0 ;;
+      -n | --non-interactive) continue ;;
+      --close-from | --chdir | --group | --prompt | --chroot | --role | --command-timeout | --type | --other-user | --user) value=1 ;;
+      --*) ;;
+      -?*)
+        # short options: only the ones before the first that takes a value
+        # are flags, and a value-taking last letter reads the next word
+        pre=${a%%[CDgpRrTtUu]*}
+        rest=${a#"$pre"}
+        case $rest in ?) value=1 ;; esac
+        pre=$(printf '%s' "$pre" | tr -d n)
+        a=$pre$rest
+        [ "$a" = - ] && continue
+        ;;
+      *) opts=0 ;;
+    esac
+  fi
+  set -- "$@" "$a"
+done
+exec "$sudo" -A "$@"
+"#;
+
+/// The `sudo` wrapper that goes first on the host's PATH for the run.
+fn wrapper_script(sudo: &str) -> String {
+    format!("#!/bin/sh\nsudo={}\n{WRAPPER_BODY}", shell_quote(sudo))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -431,11 +472,53 @@ mod tests {
                 "SUDO_ASKPASS=/tmp/mise-bootstrap.abc/sudo/askpass",
             ]
         );
-        assert!(setup.script.contains("exec /usr/bin/sudo -A \"$@\""));
+        assert!(setup.script.contains("sudo=/usr/bin/sudo\n"));
+        assert!(setup.script.contains("exec \"$sudo\" -A \"$@\""));
         assert!(setup.script.contains(
             "exec /tmp/mise-bootstrap.abc/mise ssh --sudo-askpass /tmp/mise-bootstrap.abc/sudo.sock"
         ));
         assert!(setup.script.contains("umask 077"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_adds_askpass_and_drops_non_interactive() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // a fake sudo that prints each argument on a line
+        let fake = dir.path().join("fake-sudo");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        let wrapper = dir.path().join("sudo");
+        std::fs::write(&wrapper, wrapper_script(fake.to_str().unwrap())).unwrap();
+        for path in [&fake, &wrapper] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new(&wrapper)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&["-n", "true"]), ["-A", "true"]);
+        assert_eq!(run(&["--non-interactive", "true"]), ["-A", "true"]);
+        assert_eq!(run(&["-nE", "true"]), ["-A", "-E", "true"]);
+        assert_eq!(run(&["-nu", "root", "id"]), ["-A", "-u", "root", "id"]);
+        assert_eq!(run(&["-u", "-n", "id"]), ["-A", "-u", "-n", "id"]);
+        assert_eq!(run(&["-unobody", "-n", "id"]), ["-A", "-unobody", "id"]);
+        assert_eq!(
+            run(&["--user", "n", "-n", "id"]),
+            ["-A", "--user", "n", "id"]
+        );
+        // the command's own -n stays
+        assert_eq!(run(&["echo", "-n", "x"]), ["-A", "echo", "-n", "x"]);
+        assert_eq!(run(&["--", "-n"]), ["-A", "--", "-n"]);
+        assert_eq!(run(&["a b", ""]), ["-A", "a b", ""]);
     }
 
     #[test]

@@ -601,7 +601,7 @@ async fn run_staged(
     // before the repository is installed, which can already need sudo
     #[cfg(unix)]
     let sudo = match sudo_password {
-        Some(password) => start_sudo_answers(session, staging, &mise, password).await?,
+        Some(password) => Some(start_sudo_answers(session, staging, &mise, password).await?),
         None => None,
     };
     #[cfg(not(unix))]
@@ -836,22 +836,24 @@ async fn start_relay(
 
 /// Set up the host to answer its sudo from `password` for the rest of the
 /// run (see [`super::remote_sudo`]): returns the server, which must live as
-/// long as the run, and the environment for the bootstrap. `None` when the
-/// host has no sudo.
+/// long as the run, and the environment for the bootstrap.
 #[cfg(unix)]
 async fn start_sudo_answers(
     session: &SshSession<'_>,
     staging: &str,
     mise: &str,
     password: super::remote_sudo::Password,
-) -> Result<Option<(super::remote_sudo::PasswordServer, Vec<String>)>> {
+) -> Result<(super::remote_sudo::PasswordServer, Vec<String>)> {
     use super::remote_sudo;
     let located = session
         .output_async(&["sh", "-c", remote_sudo::LOCATE_SCRIPT])
         .await?;
     let mut lines = located.lines();
+    // the password was checked with this host's sudo, so a host where it is
+    // not found now fails before anything changes, instead of running on
+    // without answers
     let (Some(sudo), path) = (lines.next(), lines.next().unwrap_or_default()) else {
-        return Ok(None);
+        bail!("sudo was not found on the host's PATH");
     };
     let setup = remote_sudo::remote_setup(staging, mise, sudo, path)?;
     session
@@ -875,7 +877,7 @@ async fn start_sudo_answers(
     if !status.success() {
         bail!("forwarding the sudo socket to {} failed", session.host.name);
     }
-    Ok(Some((server, setup.env)))
+    Ok((server, setup.env))
 }
 
 /// Find out what `host`'s sudo needs and get its password up front
