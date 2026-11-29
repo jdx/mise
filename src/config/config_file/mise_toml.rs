@@ -4272,6 +4272,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bootstrap_macos_launchd_daemons() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".test-daemons.mise.toml");
+        file::write(
+            &p,
+            r#"
+        [bootstrap.macos.launchd.daemons."ci.actions-runner"]
+        user = "mise-ci"
+        group = "mise-ci"
+        program = "/opt/mise-ci/actions-runner/run.sh"
+        working_directory = "/opt/mise-ci/actions-runner"
+        environment = { HOME = "/opt/mise-ci/home" }
+        run_at_load = true
+        keep_alive = true
+        process_type = "Standard"
+        stdout_path = "/opt/mise-ci/log/actions-runner.log"
+        requires_paths = ["/opt/mise-ci/actions-runner/.runner"]
+        "#,
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let system = cf.bootstrap_config().unwrap();
+        let daemon = system
+            .macos
+            .launchd
+            .daemons
+            .get("ci.actions-runner")
+            .unwrap();
+        assert_eq!(daemon.user.as_deref(), Some("mise-ci"));
+        assert_eq!(daemon.group.as_deref(), Some("mise-ci"));
+        assert_eq!(
+            daemon.requires_paths,
+            ["/opt/mise-ci/actions-runner/.runner"]
+        );
+        assert_eq!(
+            daemon.job.program.as_deref(),
+            Some("/opt/mise-ci/actions-runner/run.sh")
+        );
+        assert!(daemon.job.run_at_load);
+        assert!(daemon.job.keep_alive);
+        assert_eq!(daemon.job.process_type.as_deref(), Some("Standard"));
+        assert!(system.macos.launchd.agents.is_empty());
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
     async fn test_update_bootstrap_package() {
         let _config = Config::get().await.unwrap();
         let p = CWD.as_ref().unwrap().join(".test.mise.toml");
@@ -6181,6 +6227,24 @@ run = "cargo build"
         "spm:https://gitlab.com/o/r.git" = "latest"
         "spm:o/r" = "latest"
         "core:spm:https://github.com/o/r.git" = "latest"
+        "#}));
+        // a URL key off a public forge picks the host that gets the user's
+        // netrc and git credential-helper logins
+        for tool in [
+            "npm:git+https://git.example.test/o/r.git",
+            "npm:https://pkg.example.test/tool.tgz",
+            "pipx:git+https://git.example.test/o/r.git",
+        ] {
+            assert!(
+                !is_safe_config_body(&format!("[tools]\n\"{tool}\" = \"latest\"\n")),
+                "{tool}"
+            );
+        }
+        assert!(is_safe_config_body(indoc! {r#"
+        [tools]
+        "npm:github:o/r" = "latest"
+        "npm:git+https://github.com/o/r.git" = "latest"
+        "pipx:git+https://github.com/psf/black.git" = "latest"
         "#}));
         // tasks with templates render (and can exec) while loading
         assert!(!is_safe_config_body(indoc! {r#"
