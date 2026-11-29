@@ -92,3 +92,26 @@ assert_contains "echo '$output'" "SHARED_VAR=task_override"
 assert_contains "echo '$output'" "GCP_VAR=gcp_value"
 
 echo "=== All tests passed! ==="
+
+# A subproject task's env reads its own vars, which read the subproject's env
+# (https://github.com/jdx/mise/issues/16233)
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["infra/stacks/*"]
+
+[env]
+FLAVOR = "root"
+EOF
+cat <<EOF >infra/stacks/gcp/mise.toml
+[env]
+FLAVOR = "sub"
+
+[tasks.mode]
+vars = { mode = "{{ env.FLAVOR }}" }
+env = { MODE = "{{ vars.mode }}" }
+run = 'echo "MODE=\$MODE"'
+EOF
+unset MISE_ENV
+assert "mise run '//infra/stacks/gcp:mode'" "MODE=sub"

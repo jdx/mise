@@ -50,6 +50,7 @@ impl SystemBrewUntap {
             cwd: None,
             prefer_toml: true,
             prevent_home_local: true,
+            read_only: self.dry_run,
             ..Default::default()
         })?;
         if self.dry_run {

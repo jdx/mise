@@ -186,7 +186,7 @@ fn installed_skip_reason(
         }
     };
     let Ok(live) = read_app_version(&live_path) else {
-        return Ok(Some("skipped: installed app version is unreadable"));
+        return Ok(Some(unreadable_app_version_reason(&live_path)));
     };
     if !app_version_outdated(
         &cask.version,
@@ -209,6 +209,49 @@ fn pkg_app_is_running(pkg_ids: &[String]) -> bool {
     pkg_receipt_apps(pkg_ids)
         .iter()
         .any(|app| app_is_running(app))
+}
+
+/// Why the installed app's version could not be read. mise refuses to read
+/// through a directory that untrusted users can write to, so a bundle
+/// installed that way (by an older mise or another installer) says so and how
+/// to fix it. The write test matches `open_trusted_directory`: anyone may
+/// write, or the group may and it is not one of the current user's.
+fn unreadable_app_version_reason(app: &Path) -> &'static str {
+    let writable_by_others = |path: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let Ok(metadata) = path.symlink_metadata() else {
+                return false;
+            };
+            if !metadata.is_dir() {
+                return false;
+            }
+            let mode = metadata.permissions().mode();
+            if mode & 0o002 != 0 {
+                return true;
+            }
+            if mode & 0o020 == 0 {
+                return false;
+            }
+            let gid = metadata.gid();
+            let uid = nix::unistd::geteuid().as_raw();
+            let trusted_group = gid == nix::unistd::getegid().as_raw()
+                || Some(gid) == sudo_invoking_id(uid, "SUDO_GID")
+                || current_process_groups().is_ok_and(|groups| groups.contains(&gid));
+            !trusted_group
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    };
+    if writable_by_others(app) || writable_by_others(&app.join("Contents")) {
+        "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
+    } else {
+        "skipped: installed app version is unreadable"
+    }
 }
 
 /// Decides a self-updating pkg cask's upgrade from its installed package
@@ -1239,6 +1282,52 @@ impl SystemPackageManager for BrewCaskManager {
         // installed. An inline declaration names its own URL and checksum, so
         // the pin is the only thing it can install.
         !self.manager.uses_homebrew_caskroom()
+    }
+
+    /// A third-party tap cask with no published metadata is read by
+    /// evaluating its Ruby definition, and the installed-state query that
+    /// follows never provisions a Ruby. On a fresh Mac, whose only Ruby is too
+    /// old, that query would report the cask unresolved, and the install that
+    /// provisions Ruby would never run. So provision it here, but only when a
+    /// cask actually needs it, and in an interactive run only once the user
+    /// agrees: the install prompt comes after this, too late to decline it.
+    async fn prepare_mutation(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        // A probe that fails is not a reason to stop the run: casks with
+        // published metadata never need Ruby, so look at what needs it.
+        if !self.manager.uses_homebrew_caskroom()
+            || matches!(super::tap::available_metadata_ruby().await, Ok(Some(_)))
+        {
+            return Ok(());
+        }
+        let mut needs_ruby = vec![];
+        for req in pkgs {
+            if let Err(err) = self
+                .resolve_cask(req, &ManagerPackageOptions::None, false)
+                .await
+                && super::tap::RubyRequired::caused(&err)
+            {
+                needs_ruby.push(req.to_string());
+            }
+        }
+        if needs_ruby.is_empty() {
+            return Ok(());
+        }
+        let name = self.name();
+        if opts.ask {
+            let msg = format!(
+                "{name}: install Ruby to evaluate the tap definitions of {}?",
+                needs_ruby.join(", ")
+            );
+            if !mise_ui::prompt::confirm(msg)?.is_yes() {
+                return Ok(());
+            }
+        }
+        // A failure here is not the whole run's: the query reports each
+        // cask that still needs Ruby with the run's other failures.
+        if let Err(err) = crate::host::provision_ruby().await {
+            warn!("{name}: could not install Ruby to evaluate tap definitions: {err:#}");
+        }
+        Ok(())
     }
 
     async fn installed(&self, pkgs: &[PackageRequest]) -> Result<Vec<PackageStatus>> {

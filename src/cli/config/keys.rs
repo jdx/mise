@@ -261,7 +261,7 @@ pub(super) fn complete(
     override_file: bool,
 ) -> Vec<Candidate<'static>> {
     let file = file.map(|bytes| PathBuf::from(String::from_utf8_lossy(bytes).into_owned()));
-    let target = super::target_file(file, global, system, override_file)
+    let target = super::target_file(file, global, system, override_file, true)
         .ok()
         .flatten();
     candidates(ctx.prefix, target.as_deref())
