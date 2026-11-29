@@ -770,11 +770,20 @@ async fn run_staged(
         session
             .output_async(&[&mise, "bootstrap", "--forwarded-env", probe_name, "-h"])
             .await
-            .wrap_err_with(|| {
-                format!(
-                    "the mise on remote host '{}' ({mise}) is too old to receive forwarded secrets; update it, or set remote_mise, mise_bin, or bootstrap_command to a newer one",
-                    session.host.name
-                )
+            .map_err(|err| {
+                // only a refusal of the flag means an older mise; a dropped
+                // connection or a broken install keeps its own error
+                if format!("{err:#}").contains("--forwarded-env") {
+                    eyre::eyre!(
+                        "the mise on remote host '{}' ({mise}) is too old to receive forwarded secrets; update it, or set remote_mise, mise_bin, or bootstrap_command to a newer one",
+                        session.host.name
+                    )
+                } else {
+                    err.wrap_err(format!(
+                        "could not check that the mise on remote host '{}' ({mise}) can receive forwarded secrets",
+                        session.host.name
+                    ))
+                }
             })?;
         let values = options
             .forwarded_secrets
@@ -2973,19 +2982,40 @@ impl SshSession<'_> {
         use tokio::io::AsyncWriteExt as _;
         let args = self.args(false, remote_argv);
         info!("$ {} {}", self.ssh.display(), shell_words::join(&args));
-        let mut child = tokio::process::Command::new(&self.ssh)
-            .args(args)
-            .stdin(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command.args(args).stdin(Stdio::piped()).kill_on_drop(true);
+        if self.prefix.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        let mut child = command.spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
-        let written = stdin.write_all(&input).await;
-        drop(stdin);
-        let status = child.wait().await?;
-        written?;
+        // a write error is reported after the exit status, which says more
+        let feed = async move {
+            let written = stdin.write_all(&input).await;
+            drop(stdin);
+            Ok::<_, std::io::Error>(written)
+        };
+        let (written, status) = if let Some(prefix) = &self.prefix {
+            // with other hosts on the screen, a remote error must say which
+            // host it came from
+            use super::remote_fleet::{Stream, copy_prefixed};
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let (written, (), (), status) = tokio::try_join!(
+                feed,
+                copy_prefixed(stdout, prefix, Stream::Stdout),
+                copy_prefixed(stderr, prefix, Stream::Stderr),
+                child.wait(),
+            )?;
+            (written, status)
+        } else {
+            let written = feed.await?;
+            (written, child.wait().await?)
+        };
         if !status.success() {
             bail!("remote upload to '{}' failed with {status}", self.host.name);
         }
+        written?;
         Ok(())
     }
 

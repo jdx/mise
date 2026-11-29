@@ -662,6 +662,9 @@ pub struct ForwardedSecrets {
     /// Values read from the environment or a prompt, so each host does not ask
     /// again. A command's value is never kept: it runs again for every host.
     cache: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Held while a secret's command runs: commands share this terminal, so
+    /// hosts bootstrapped in parallel run theirs one at a time.
+    terminal: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -792,6 +795,7 @@ impl ForwardedSecrets {
             prompt,
             config: Some(config),
             cache: Default::default(),
+            terminal: Default::default(),
         })
     }
 
@@ -857,7 +861,10 @@ impl ForwardedSecrets {
                 None => match env_value(declaration).map_err(|detail| eyre::eyre!(detail))? {
                     Some(value) => self.keep(declaration, value)?,
                     None => match &secret.command {
-                        Some(command) => run_secret_command(declaration, command, host).await?,
+                        Some(command) => {
+                            let _terminal = self.terminal.lock().await;
+                            run_secret_command(declaration, command, host).await?
+                        }
                         None if self.prompt => {
                             self.keep(declaration, prompt_value(declaration)?)?
                         }
