@@ -191,7 +191,7 @@ impl ToolStubFile {
     /// `bin` is that platform's.
     pub fn bin_for_this_platform(&self) -> Option<String> {
         let settings = crate::config::Settings::get();
-        self.bin_for_configured_platform(&settings.os(), &settings.arch())
+        self.bin_for_configured_platform(settings.os(), settings.arch())
     }
 
     /// [`Self::bin_for_this_platform`] where the configured platform is `os`-`arch`.
