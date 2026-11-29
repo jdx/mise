@@ -26,13 +26,24 @@ pub fn is_installed() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
-    let selected = std::process::Command::new("xcode-select")
+    developer_dir_selected() && tools_on_disk()
+}
+
+/// Whether `xcode-select -p` names a developer directory that exists.
+fn developer_dir_selected() -> bool {
+    std::process::Command::new("xcode-select")
         .arg("-p")
-        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    selected && Path::new(INSTALL_DIR).join("usr/bin/git").is_file()
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && Path::new(String::from_utf8_lossy(&output.stdout).trim()).is_dir()
+        })
+}
+
+/// Whether the tools' own `git` is present, selected or not.
+fn tools_on_disk() -> bool {
+    Path::new(INSTALL_DIR).join("usr/bin/git").is_file()
 }
 
 /// Install the tools unless they are installed already. The install runs as
@@ -72,12 +83,31 @@ pub fn apply(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run as root by [`apply`]: create the marker, find the label, install it, and
-/// remove the marker whatever happens.
+/// Run as root by [`apply`]: install the tools unless they are on disk, then
+/// select them with `xcode-select` unless a valid developer directory is.
 pub fn install_privileged() -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("the Xcode Command Line Tools can only be installed on macOS");
     }
+    // tools already on disk only need selecting; reinstalling could upgrade them
+    if !tools_on_disk() {
+        install_with_softwareupdate()?;
+    }
+    if !developer_dir_selected() {
+        info!("command_line_tools: selecting {INSTALL_DIR} with xcode-select");
+        let status = std::process::Command::new("xcode-select")
+            .args(["--switch", INSTALL_DIR])
+            .status()?;
+        if !status.success() {
+            bail!("xcode-select --switch {INSTALL_DIR} failed with {status}");
+        }
+    }
+    Ok(())
+}
+
+/// Create the marker, find the label, and install it; the marker is removed
+/// whatever happens.
+fn install_with_softwareupdate() -> Result<()> {
     let _marker = Marker::create()?;
     let output = std::process::Command::new("softwareupdate")
         .arg("--list")

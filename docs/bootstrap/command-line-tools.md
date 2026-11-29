@@ -26,13 +26,15 @@ packages.
 
 ## How mise checks and installs the tools
 
-The tools count as installed when `xcode-select -p` succeeds and
-`/Library/Developer/CommandLineTools/usr/bin/git` exists. `/usr/bin/git` alone
+The tools count as installed when `xcode-select -p` names a directory that
+exists and `/Library/Developer/CommandLineTools/usr/bin/git` exists. `/usr/bin/git` alone
 proves nothing: until the tools are installed, it only opens the dialog.
 
 To install them, mise runs a helper as root through `sudo` (see
 [Root privileges and sudo](/bootstrap/packages/#sudo)). The helper does what
-the dialog does behind the scenes:
+the dialog does behind the scenes. When
+`/Library/Developer/CommandLineTools/usr/bin/git` is already on disk, it skips
+the first four steps:
 
 1. It creates `/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress`,
    which makes `softwareupdate` offer the tools.
@@ -42,6 +44,8 @@ the dialog does behind the scenes:
    newest version.
 3. It runs `softwareupdate --install "<label>" --verbose`.
 4. It removes the marker file, even when the install fails.
+5. Unless `xcode-select -p` already names a directory that exists, it runs
+   `xcode-select --switch /Library/Developer/CommandLineTools`.
 
 Afterwards mise checks again and fails if the tools are still missing.
 
@@ -57,7 +61,9 @@ mise bootstrap macos command-line-tools apply
 
 `status --missing` exits with status 1 when the tools are not installed, and
 `status --json` prints the state as JSON. `mise bootstrap --dry-run` says
-whether it would install the tools.
+whether it would install the tools. When the config sets
+`command_line_tools = true`, `mise bootstrap status` lists the tools too, and
+`mise bootstrap status --missing` fails while they are missing.
 
 Once installed, the tools are updated like any other macOS update, through
 System Settings or `softwareupdate`; mise does not upgrade or remove them.

@@ -5071,6 +5071,7 @@ impl BootstrapStatus {
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
+        self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
         self.collect_files(files, directories, unavailable_files, &mut report)?;
@@ -5106,6 +5107,31 @@ impl BootstrapStatus {
             );
         }
         report.json.insert("secrets".to_string(), json!(statuses));
+    }
+
+    /// Report the Xcode Command Line Tools only on macOS and only when the
+    /// config asks for them, so an unset or false key adds no row.
+    fn collect_command_line_tools(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) {
+        if !cfg!(target_os = "macos") || !system::command_line_tools_from_config(config) {
+            return;
+        }
+        let installed = system::command_line_tools::is_installed();
+        let state = if installed { "installed" } else { "missing" };
+        report.row(
+            "command-line-tools",
+            "Xcode Command Line Tools",
+            system::command_line_tools::INSTALL_DIR,
+            state,
+            !installed,
+        );
+        report.json.insert(
+            "command_line_tools".to_string(),
+            json!({
+                "installed": installed,
+                "path": system::command_line_tools::INSTALL_DIR,
+                "state": state,
+            }),
+        );
     }
 
     fn collect_accounts(
