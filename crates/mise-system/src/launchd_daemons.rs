@@ -422,12 +422,18 @@ pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<
                     status.file.write()?;
                 }
                 Step::WaitUnloaded => wait_unloaded(&request.target()).await?,
-                Step::Bootout => {
+                Step::Bootout => bootout(request)?,
+                Step::Bootstrap => {
                     let args = launchctl_args(step, request).unwrap_or_default();
-                    match launchctl_elevated(&args) {
-                        Ok(()) => {}
-                        Err(err) if launchd::bootout_missing_error(&err.to_string()) => {}
-                        Err(err) => return Err(err),
+                    if let Err(err) = launchctl_elevated(&args) {
+                        // Something loaded the label after `refresh` looked,
+                        // so it runs a definition other than the plist just
+                        // written. Replace it with this one.
+                        if !launchd::target_is_loaded(&request.target()).await? {
+                            return Err(err);
+                        }
+                        unload(request).await?;
+                        launchctl_elevated(&args)?;
                     }
                 }
                 Step::Kickstart => {
@@ -436,8 +442,14 @@ pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<
                         // A retry would find the daemon loaded with a
                         // matching plist and skip it, never starting it.
                         // Unload it so the next run loads and starts it again.
-                        let bootout = launchctl_args(Step::Bootout, request).unwrap_or_default();
-                        let _ = launchctl_elevated(&bootout);
+                        if let Err(unload_err) = unload(request).await {
+                            bail!(
+                                "{err}\n{} stays loaded without being started, so the next run \
+                                 will not start it either ({unload_err}); run `{}` and apply again",
+                                request.target(),
+                                describe(Step::Bootout, request)
+                            );
+                        }
                         return Err(err);
                     }
                 }
@@ -457,6 +469,21 @@ async fn refresh(status: &mut LaunchdDaemonStatus) -> Result<()> {
     status.loaded = launchd::target_is_loaded(&status.request.target()).await?;
     status.state = daemon_state(&status.request, &mut status.file, status.loaded)?;
     Ok(())
+}
+
+fn bootout(request: &LaunchdDaemonRequest) -> Result<()> {
+    let args = launchctl_args(Step::Bootout, request).unwrap_or_default();
+    match launchctl_elevated(&args) {
+        Ok(()) => Ok(()),
+        Err(err) if launchd::bootout_missing_error(&err.to_string()) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Boot the daemon out and wait until launchd has let it go.
+async fn unload(request: &LaunchdDaemonRequest) -> Result<()> {
+    bootout(request)?;
+    wait_unloaded(&request.target()).await
 }
 
 async fn wait_unloaded(target: &str) -> Result<()> {
@@ -517,6 +544,7 @@ mod tests {
 
     /// `refresh` goes through the same check as `status`, so a daemon that
     /// is not loaded with a matching plist waits for its `requires_paths`.
+    #[cfg(unix)]
     #[test]
     fn an_unloaded_daemon_waits_for_a_missing_required_path() {
         let request = daemon(
