@@ -425,7 +425,11 @@ commands instead of running them.
 Ctrl-C, or a SIGTERM or SIGHUP sent to mise, stops the run: no further host
 or `pre-*` hook starts. A hook that is running gets the signal and up to 10
 seconds to finish, with the commands it started, before mise kills it, so a
-cleanup hook does not overlap it. Then the `post-host` hooks of hosts that had
+cleanup hook does not overlap it. A hook with prefixed output runs in a process
+group of its own, so mise signals and waits for every command in it. A hook
+that has the terminal stays in the terminal's process group so it can read
+input: a Ctrl-C there reaches its commands, but a signal sent only to mise is
+passed on to the hook's shell alone. Then the `post-host` hooks of hosts that had
 started and the `post-run` hook still run. Press Ctrl-C again to stop those
 too. A hook that is killed by one of those signals, or exits with 129,
 130, or 143, stops the run the same way.

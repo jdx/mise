@@ -205,7 +205,7 @@ impl ControllerHooks {
         // an interrupted host stops the others before its post-host hook runs:
         // `run_hosts` only sees the interrupt once this returns
         if let Err(error) = &result
-            && mise_util::exit::requested_exit_code(error).is_some()
+            && is_interrupt(error)
         {
             mise_util::cancel::note_signal();
         }
@@ -226,10 +226,7 @@ impl ControllerHooks {
             (result, Ok(())) => result,
             (Ok(_), Err(error)) => Err(error),
             // an interrupt wins, so the run stops whichever part saw it
-            (Err(error), Err(post))
-                if mise_util::exit::requested_exit_code(&error).is_none()
-                    && mise_util::exit::requested_exit_code(&post).is_some() =>
-            {
+            (Err(error), Err(post)) if !is_interrupt(&error) && is_interrupt(&post) => {
                 warn!("{}: {error:#}", host.name);
                 Err(post)
             }
@@ -298,6 +295,16 @@ impl ControllerHooks {
     }
 }
 
+/// Whether `error` is an interrupt, by the codes the fleet stops for. A remote
+/// apply also returns an exit request for an ordinary failed command, such as
+/// `ssh` exiting with 1, and that one must not stop the other hosts.
+fn is_interrupt(error: &eyre::Report) -> bool {
+    matches!(
+        mise_util::exit::requested_exit_code(error),
+        Some(129 | 130 | 143)
+    )
+}
+
 fn outcome_name(success: bool) -> String {
     if success { "success" } else { "failure" }.to_string()
 }
@@ -349,6 +356,16 @@ async fn run_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     }
+    // A hook without the terminal gets a process group of its own, so an
+    // interrupt reaches, and waits for, every command it started. One with
+    // the terminal must stay in the foreground group to read from it; a Ctrl-C
+    // there reaches its commands anyway.
+    #[cfg(unix)]
+    let grouped = prefix.is_some();
+    #[cfg(unix)]
+    if grouped {
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .kill_on_drop(true)
         .spawn()
@@ -381,36 +398,63 @@ async fn run_command(
         };
         // other hosts must not start while this one's cleanup runs
         mise_util::cancel::note_signal();
-        // The hook stays in mise's process group, so a Ctrl-C at the terminal
-        // reached it and its commands too; a signal sent to mise alone is passed
-        // on. Then it gets time to stop, and its commands with it, before a
-        // cleanup hook can start changing the same things.
+        let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
+        // The signal is passed on (to the hook's own group, when it has one),
+        // and the hook gets time to stop, with its commands, before a cleanup
+        // hook can start changing the same things.
         #[cfg(unix)]
         if let Some(pid) = pid {
-            use nix::sys::signal::{Signal, kill};
+            use nix::sys::signal::{Signal, kill, killpg};
             let signal = match code {
                 129 => Signal::SIGHUP,
                 143 => Signal::SIGTERM,
                 _ => Signal::SIGINT,
             };
-            let _ = kill(nix::unistd::Pid::from_raw(pid as i32), signal);
+            let pid = nix::unistd::Pid::from_raw(pid as i32);
+            let _ = if grouped {
+                killpg(pid, signal)
+            } else {
+                kill(pid, signal)
+            };
         }
         #[cfg(not(unix))]
         let _ = pid;
-        let stopped = tokio::time::timeout(INTERRUPT_GRACE, &mut wait)
+        let stopped = tokio::time::timeout_at(deadline, &mut wait).await.is_ok();
+        (code, stopped, deadline)
+    };
+    let (code, mut stopped, deadline) = interrupted;
+    // the shell can exit before the commands it started
+    #[cfg(unix)]
+    if stopped
+        && grouped
+        && let Some(pid) = pid
+    {
+        stopped = tokio::time::timeout_at(deadline, group_gone(pid))
             .await
             .is_ok();
-        (code, stopped)
-    };
-    let (code, stopped) = interrupted;
+    }
     if !stopped {
         warn!(
             "a hook did not stop within {}s of the interrupt; killing it",
             INTERRUPT_GRACE.as_secs()
         );
+        #[cfg(unix)]
+        if grouped && let Some(pid) = pid {
+            let pgid = nix::unistd::Pid::from_raw(pid as i32);
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+        }
         let _ = child.kill().await;
     }
     Err(mise_util::exit::request(code))
+}
+
+/// Returns once no process is left in the process group `pgid`.
+#[cfg(unix)]
+async fn group_gone(pgid: u32) {
+    let pgid = nix::unistd::Pid::from_raw(pgid as i32);
+    while nix::sys::signal::killpg(pgid, None) != Err(nix::errno::Errno::ESRCH) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// How long an interrupted hook gets to stop before it is killed.
@@ -596,6 +640,10 @@ mod tests {
             .for_run(false, vec!["good".into(), "bad".into()])
         }
 
+        fn hooks_with(toml: &str) -> ControllerHooks {
+            hooks(toml).for_run(false, vec!["good".into()])
+        }
+
         fn read_log(dir: &std::path::Path) -> String {
             std::fs::read_to_string(dir.join("log")).unwrap_or_default()
         }
@@ -750,6 +798,60 @@ mod tests {
             let log = std::fs::read_to_string(&log).unwrap();
             assert!(log.contains("post a") && log.contains("post b"), "{log}");
             assert!(!log.contains(" c"), "{log}");
+        }
+
+        #[tokio::test]
+        async fn a_failed_remote_command_is_not_an_interrupt() {
+            let _turn = TURN.lock().await;
+            let hooks = hooks("post-host = \"true\"").for_run(false, vec!["good".into()]);
+            let error = hooks
+                .around_host(&host("good"), None, async {
+                    Err::<(), _>(mise_util::exit::request(1))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(mise_util::exit::requested_exit_code(&error), Some(1));
+            assert!(!mise_util::cancel::is_cancelled());
+            // and a post-host interrupt still wins over it
+            let hooks = hooks_with("post-host = \"exit 130\"");
+            let error = hooks
+                .around_host(&host("good"), None, async {
+                    Err::<(), _>(mise_util::exit::request(1))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(mise_util::exit::requested_exit_code(&error), Some(130));
+            mise_util::cancel::reset();
+        }
+
+        #[tokio::test]
+        async fn an_interrupt_waits_for_the_commands_a_hook_started() {
+            let _turn = TURN.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("drained");
+            // the shell exits at once on SIGTERM; the command it started takes a moment
+            let hooks = hooks_with(&format!(
+                "pre-host = '(trap \"sleep 0.3; touch {}\" TERM; sleep 5 & wait) & wait'",
+                marker.display()
+            ));
+            let good = host("good");
+            let run = hooks.around_host(&good, Some("good | "), async { Ok(()) });
+            let signal = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+            };
+            let (result, ()) = tokio::join!(run, signal);
+            mise_util::cancel::reset();
+            let error = result.unwrap_err();
+            assert_eq!(
+                mise_util::exit::requested_exit_code(&error),
+                Some(143),
+                "{error:#}"
+            );
+            assert!(
+                marker.exists(),
+                "returned before the hook's command stopped"
+            );
         }
 
         #[tokio::test]
