@@ -710,12 +710,12 @@ const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 6
 /// The lock goes with the process.
 #[cfg(unix)]
 fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: u64) {
-    use nix::unistd::{Pid, getpgrp, getpid, setpgid};
+    use nix::unistd::Pid;
     // a service run leads its own process group. Started from a pipeline or
     // another program, the run starts one, so the timeout stops exactly the
     // run and the commands it started, never the program that started it
     if getpgrp() != getpid()
-        && let Err(err) = setpgid(Pid::from_raw(0), Pid::from_raw(0))
+        && let Err(err) = start_process_group()
     {
         warn!("bootstrap pull: could not start a process group: {err}");
     }
@@ -774,6 +774,30 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
             kill(getpid(), Signal::SIGKILL)
         };
     });
+}
+
+/// The run's process ID.
+#[cfg(unix)]
+fn getpid() -> nix::unistd::Pid {
+    nix::unistd::Pid::from_raw(std::process::id() as i32)
+}
+
+/// The run's process group.
+#[cfg(unix)]
+fn getpgrp() -> nix::unistd::Pid {
+    // SAFETY: getpgrp takes no arguments and cannot fail
+    nix::unistd::Pid::from_raw(unsafe { nix::libc::getpgrp() })
+}
+
+/// Makes the run the leader of a new process group.
+#[cfg(unix)]
+fn start_process_group() -> std::io::Result<()> {
+    // SAFETY: setpgid(0, 0) only changes this process's own group
+    if unsafe { nix::libc::setpgid(0, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Set once the run has passed its time limit.
@@ -1045,6 +1069,9 @@ struct RunFailure {
 /// steps that need root run directly instead of through sudo.
 fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
+    // config search walks up from the canonical checkout, so the ceiling must
+    // be canonical too: macOS's /var is a link to /private/var
+    let ceiling = dunce::canonicalize(&paths.dir)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(["bootstrap", "--yes"])
@@ -1055,7 +1082,7 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
         .env("MISE_TRUSTED_CONFIG_PATHS", &checkout)
         // config search stops at the pull directory: a mise.toml above it is
         // not part of what was verified
-        .env("MISE_CEILING_PATHS", &paths.dir)
+        .env("MISE_CEILING_PATHS", &ceiling)
         .env("MISE_YES", "1")
         // a MISE_CD from the service's environment would move the bootstrap
         // out of the verified checkout
