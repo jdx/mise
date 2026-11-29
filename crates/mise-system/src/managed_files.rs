@@ -1071,16 +1071,20 @@ pub fn apply_with_accounts(
     yes: bool,
 ) -> Result<ApplyReport> {
     validate_principals(files, directories, accounts, allow_pending_accounts)?;
-    apply_labeled(files, directories, "system files", dry_run, yes)
+    apply_labeled(files, directories, "system files", dry_run, yes, true)
 }
 
-/// Apply files and directories, naming them `label` in the prompt and the summary.
+/// Apply files and directories, naming them `label` in the prompt and the
+/// summary. With `elevate` false, a change mise cannot make as the current
+/// user is an error instead of a step through the privileged helper, so the
+/// files stay owned by that user.
 pub(crate) fn apply_labeled(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     label: &str,
     dry_run: bool,
     yes: bool,
+    elevate: bool,
 ) -> Result<ApplyReport> {
     let mut plan = PrivilegedPlan::default();
     let mut report = ApplyReport::default();
@@ -1186,7 +1190,14 @@ pub(crate) fn apply_labeled(
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
-    plan.run()?;
+    if elevate {
+        plan.run()?;
+    } else if let Some(action) = plan.apply_until_elevation_required()?.actions.first() {
+        bail!(
+            "{label}: cannot {} as the current user; fix its owner or permissions and run the apply again",
+            action.description()
+        );
+    }
     info!("{label}: applied {change_count} change(s)");
     Ok(report)
 }

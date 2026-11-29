@@ -1142,8 +1142,20 @@ fn read_current_keys(requests: &mut [AuthorizedKeysRequest]) -> Result<()> {
         }
         match read_ssh_file(&request.path) {
             Ok(current) => request.current = current,
-            Err(error) if crate::managed_files::is_permission_denied(&error) => {
+            // Your own file is read where mise plans to write it, under
+            // $HOME; the helper, running as root, would read the account
+            // database's home instead.
+            Err(error)
+                if crate::managed_files::is_permission_denied(&error)
+                    && request.account.owner.is_some() =>
+            {
                 privileged.push(index);
+            }
+            Err(error) if crate::managed_files::is_permission_denied(&error) => {
+                return Err(error.wrap_err(format!(
+                    "cannot read your own {}; fix its owner or permissions",
+                    request.path.display()
+                )));
             }
             Err(error) => return Err(error),
         }
@@ -1524,25 +1536,27 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             );
         }
     }
-    let mut files = vec![];
-    let mut directories: Vec<ManagedDirectoryRequest> = vec![];
-    let mut seen = HashSet::new();
-    let mut add_directory =
-        |directory: &ManagedDirectoryRequest, directories: &mut Vec<ManagedDirectoryRequest>| {
-            if seen.insert(directory.path.clone()) {
-                directories.push(directory.clone());
-            }
-        };
+    // Your own files and the ones another user owns go in separate
+    // batches: once a write for another user needs the privileged helper,
+    // everything after it runs as root, and your own files, which carry no
+    // owner, would come out owned by root.
+    let mut own = Batch::default();
+    let mut others = Batch::default();
     for request in &requests.authorized_keys {
+        let batch = if request.account.owner.is_none() {
+            &mut own
+        } else {
+            &mut others
+        };
         if let Some(directory) = &request.directory {
-            add_directory(directory, &mut directories);
+            batch.add_directory(directory);
         }
-        files.extend(request.backup.clone());
-        files.extend(request.file.clone());
+        batch.files.extend(request.backup.clone());
+        batch.files.extend(request.file.clone());
     }
     if let Some(config) = &requests.config {
-        add_directory(&config.directory, &mut directories);
-        files.push(config.file.clone());
+        own.add_directory(&config.directory);
+        own.files.push(config.file.clone());
     }
     for request in requests.authorized_keys.iter().filter(|r| r.pending) {
         if !dry_run {
@@ -1558,7 +1572,12 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         );
     }
     if dry_run {
-        crate::managed_files::apply_labeled(&files, &directories, "ssh", true, yes)?;
+        let mut all = own;
+        all.files.extend(others.files);
+        for directory in &others.directories {
+            all.add_directory(directory);
+        }
+        crate::managed_files::apply_labeled(&all.files, &all.directories, "ssh", true, yes, true)?;
         return Ok(());
     }
     for backup in requests
@@ -1597,8 +1616,43 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             );
         }
     }
-    crate::managed_files::apply_labeled(&files, &directories, "ssh", false, true)?;
+    // An empty batch would only add a second "already converged" line.
+    if !own.files.is_empty() || others.files.is_empty() {
+        crate::managed_files::apply_labeled(
+            &own.files,
+            &own.directories,
+            "ssh",
+            false,
+            true,
+            false,
+        )?;
+    }
+    if !others.files.is_empty() {
+        crate::managed_files::apply_labeled(
+            &others.files,
+            &others.directories,
+            "ssh",
+            false,
+            true,
+            true,
+        )?;
+    }
     Ok(())
+}
+
+/// Files and directories one [`crate::managed_files::apply_labeled`] call writes.
+#[derive(Default)]
+struct Batch {
+    files: Vec<ManagedFileRequest>,
+    directories: Vec<ManagedDirectoryRequest>,
+}
+
+impl Batch {
+    fn add_directory(&mut self, directory: &ManagedDirectoryRequest) {
+        if !self.directories.iter().any(|d| d.path == directory.path) {
+            self.directories.push(directory.clone());
+        }
+    }
 }
 
 #[cfg(test)]

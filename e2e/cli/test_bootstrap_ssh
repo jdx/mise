@@ -158,6 +158,14 @@ assert_succeed "mise bootstrap ssh apply --yes"
 assert "cat '$keys'" "$A jdx@secretive"
 assert "mode_of '$HOME/.ssh'" "700"
 
+# your own file is never read through sudo, which would read the account
+# database's home instead of $HOME
+if [[ "$(id -u)" != 0 ]]; then
+  chmod 000 "$keys"
+  assert_fail_contains "mise bootstrap ssh status" "cannot read your own $keys"
+  chmod 600 "$keys"
+fi
+
 # --- ~/.ssh/config ----------------------------------------------------------
 
 config="$HOME/.ssh/config"
