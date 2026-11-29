@@ -160,17 +160,21 @@ impl Trust {
         }
     }
     pub(crate) fn clean() -> Result<()> {
-        // Holding the trust lock keeps this from removing the temporary file a trust write is
-        // about to rename over a `.hash` sidecar. A state directory where the lock cannot be
-        // taken, such as a read-only one, does not stop the prune: it leaves those files alone.
+        // The scan asks whether each entry's target exists, which can stall on an offline
+        // network share, so it runs without the trust lock and only the removal holds it. Holding
+        // it there also keeps the removal from taking the temporary file a trust write is about
+        // to rename over a `.hash` sidecar. A state directory where the lock cannot be taken,
+        // such as a read-only one, does not stop the prune: it leaves those files alone.
+        let stale = Self::stale_in(&dirs::TRUSTED_CONFIGS)?;
         let lock = config_file::lock_trust_records()
             .inspect_err(|err| debug!("pruning trust records without the lock: {err}"));
-        Self::clean_in(&dirs::TRUSTED_CONFIGS, lock.is_ok())?;
+        Self::remove_stale(stale, lock.is_ok())?;
         drop(lock);
-        Self::clean_in(&dirs::IGNORED_CONFIGS, false)
+        let stale = Self::stale_in(&dirs::IGNORED_CONFIGS)?;
+        Self::remove_stale(stale, false)
     }
 
-    /// Remove the entries whose target is gone.
+    /// Finds the entries whose target is gone, for [`Self::remove_stale`] to remove.
     ///
     /// Resolve first. Asking whether the *entry* exists answers the wrong question: mise records
     /// these as symlinks on unix and, since Windows symlinks need a privilege mise does not
@@ -190,45 +194,119 @@ impl Trust {
     /// all, not a path, so they are skipped here and removed with the
     /// entry they belong to — the way `config_file::untrust` already removes them all together.
     ///
-    /// Nor is the temporary file a trust write renames over a `.hash` sidecar. `locked` says
-    /// whether the caller holds `config_file::lock_trust_records`, which every such write holds
-    /// from start to rename: with it, one found here is what a crash left behind and is removed;
-    /// without it, it may be a write in progress and is left alone.
-    fn clean_in(dir: &Path, locked: bool) -> Result<()> {
-        if dir.is_dir() {
-            for path in file::ls(dir)? {
-                if is_trust_hash_in_writing(&path) {
+    /// Nor is the temporary file a trust write renames over a `.hash` sidecar; it is listed
+    /// apart, for the removal to decide on.
+    fn stale_in(dir: &Path) -> Result<Vec<Stale>> {
+        let mut stale = vec![];
+        if !dir.is_dir() {
+            return Ok(stale);
+        }
+        for path in file::ls(dir)? {
+            if is_trust_hash_in_writing(&path) {
+                stale.push(Stale::HashInWriting(path));
+                continue;
+            }
+            if is_trust_metadata(&path) {
+                continue;
+            }
+            let Some(seen) = EntryStamp::of(&path)? else {
+                continue; // gone since the listing
+            };
+            let keep = match &seen.target {
+                // `try_exists` rather than `exists`, which reports a metadata error — an
+                // offline network share, a home directory that is not unlocked — as "not
+                // there". Keep the entry when the answer is unknown: prune removes records,
+                // and losing trust for a project that does exist is the costlier mistake.
+                Some(target) => target.try_exists().unwrap_or_else(|err| {
+                    debug!("keeping {}: {err}", display_path(&path));
+                    true
+                }),
+                None => false,
+            };
+            if !keep {
+                stale.push(Stale::Entry(path, seen));
+            }
+        }
+        Ok(stale)
+    }
+
+    /// Removes what [`Self::stale_in`] found, with nothing that can stall: an entry only if it is
+    /// still the one the scan judged, so one a `mise trust` replaced since stays, and it goes
+    /// with its metadata. `locked` says whether the caller holds
+    /// `config_file::lock_trust_records`, which every write of a `.hash` sidecar holds from
+    /// start to rename: with it, a temporary file still there is what a crash left behind and is
+    /// removed; without it, it may be a write in progress and is left alone.
+    fn remove_stale(stale: Vec<Stale>, locked: bool) -> Result<()> {
+        for stale in stale {
+            match stale {
+                Stale::HashInWriting(path) => {
                     if locked {
-                        remove_file(&path)?;
+                        remove_if_present(&path)?;
                     }
-                    continue;
                 }
-                if is_trust_metadata(&path) {
-                    continue;
-                }
-                let keep = match file::resolve_symlink(&path)? {
-                    // `try_exists` rather than `exists`, which reports a metadata error — an
-                    // offline network share, a home directory that is not unlocked — as "not
-                    // there". Keep the entry when the answer is unknown: prune removes records,
-                    // and losing trust for a project that does exist is the costlier mistake.
-                    Some(target) => target.try_exists().unwrap_or_else(|err| {
-                        debug!("keeping {}: {err}", display_path(&path));
-                        true
-                    }),
-                    None => false,
-                };
-                if !keep {
-                    remove_file(&path)?;
+                Stale::Entry(path, seen) => {
+                    if EntryStamp::of(&path)?.as_ref() != Some(&seen) {
+                        debug!("keeping {}: changed since the scan", display_path(&path));
+                        continue;
+                    }
+                    remove_if_present(&path)?;
                     for ext in TRUST_METADATA_EXTENSIONS {
-                        let sibling = config_file::with_appended_extension(&path, ext);
-                        if sibling.exists() {
-                            remove_file(&sibling)?;
-                        }
+                        remove_if_present(&config_file::with_appended_extension(&path, ext))?;
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Something in a trust or ignore directory that [`Trust::clean`] means to remove.
+enum Stale {
+    /// An entry whose target is gone, as the scan saw it.
+    Entry(PathBuf, EntryStamp),
+    /// The temporary file of a `.hash` sidecar's write.
+    HashInWriting(PathBuf),
+}
+
+/// What a trust entry was when the prune scanned it: the path it records and the file itself,
+/// so an entry rewritten since, even with the same path, is told apart. mise writes a record by
+/// renaming a new file over it, which on unix gives it a new inode.
+#[derive(Debug, PartialEq)]
+struct EntryStamp {
+    target: Option<PathBuf>,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl EntryStamp {
+    /// The stamp of the entry at `path`, or `None` when there is none. Reads only the entry,
+    /// never its target.
+    fn of(path: &Path) -> Result<Option<Self>> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        Ok(Some(Self {
+            target: file::resolve_symlink(path)?,
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode,
+        }))
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -1088,6 +1166,12 @@ mod tests {
     /// is deleted it reports `false` whether or not anything removed the entry. Every "was
     /// removed" assertion below would then pass on unix without testing what it names, leaving
     /// only Windows — where the entry is a plain file — actually checking anything.
+    impl Trust {
+        fn clean_in(dir: &Path, locked: bool) -> Result<()> {
+            Self::remove_stale(Self::stale_in(dir)?, locked)
+        }
+    }
+
     fn entry_present(path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok()
     }
@@ -1233,6 +1317,52 @@ mod tests {
         Trust::clean_in(&store, true).unwrap();
         assert!(!entry_present(&writing), "under the lock it is a leftover");
         assert!(entry_present(&entry));
+    }
+
+    /// The scan runs without the trust lock, so `mise trust` can replace an entry between the
+    /// scan finding it stale and the removal. The replacement stays, whether it points somewhere
+    /// else or rewrites the same path; an entry left as the scan saw it still goes.
+    #[test]
+    fn an_entry_replaced_after_the_scan_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let live = tmp.path().join("live-project");
+        std::fs::create_dir_all(&live).unwrap();
+        let gone = tmp.path().join("gone-project");
+        for name in ["retargeted", "rewritten", "untouched"] {
+            file::make_symlink_or_file(&gone, &store.join(name)).unwrap();
+        }
+
+        let stale = Trust::stale_in(&store).unwrap();
+        assert_eq!(stale.len(), 3);
+        file::make_symlink_or_file(&live, &store.join("retargeted")).unwrap();
+        #[cfg(unix)]
+        file::make_symlink_or_file(&gone, &store.join("rewritten")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::remove_file(store.join("rewritten")).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+
+        assert!(entry_present(&store.join("retargeted")));
+        #[cfg(unix)]
+        assert!(entry_present(&store.join("rewritten")));
+        assert!(!entry_present(&store.join("untouched")));
+    }
+
+    /// A temporary hash file seen by the scan, which runs without the lock, may be a write that
+    /// renames it away before the removal takes the lock; the removal then finds nothing to do.
+    #[test]
+    fn a_hash_write_finished_after_the_scan_is_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let writing = store.join(".a-b-0f.hash.Ab12Cd");
+        std::fs::write(&writing, "0f").unwrap();
+
+        let stale = Trust::stale_in(&store).unwrap();
+        std::fs::rename(&writing, store.join("a-b-0f.hash")).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+        assert!(entry_present(&store.join("a-b-0f.hash")));
     }
 
     #[test]
