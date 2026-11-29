@@ -243,18 +243,28 @@ fn validate_options(options: &str, line: &str) -> Result<()> {
 /// rejects, which makes it ignore the line, is not written.
 fn validate_option_value(name: &str, value: &str, line: &str) -> Result<()> {
     let port = |port: &str| port == "*" || port.parse::<u16>().is_ok_and(|port| port > 0);
+    // `host:port` as sshd's `hpdelim` splits it: at the first colon, unless
+    // the host is in brackets, as an IPv6 address must be
+    let host_port = |entry: &str| -> Option<(String, String)> {
+        if let Some(rest) = entry.strip_prefix('[') {
+            let (host, rest) = rest.split_once(']')?;
+            let port = rest.strip_prefix(':')?;
+            Some((host.to_string(), port.to_string()))
+        } else {
+            let (host, port) = entry.split_once(':')?;
+            Some((host.to_string(), port.to_string()))
+        }
+    };
     let valid = match name {
         "permitopen" => value.split(',').all(|entry| {
-            entry
-                .trim()
-                .rsplit_once(':')
-                .is_some_and(|(host, p)| !host.is_empty() && port(p))
+            host_port(entry.trim()).is_some_and(|(host, p)| !host.is_empty() && port(&p))
         }),
         "permitlisten" => value.split(',').all(|entry| {
             let entry = entry.trim();
-            match entry.rsplit_once(':') {
-                Some((host, p)) => !host.is_empty() && port(p),
-                None => port(entry),
+            if entry.contains(':') {
+                host_port(entry).is_some_and(|(host, p)| !host.is_empty() && port(&p))
+            } else {
+                port(entry)
             }
         }),
         "expiry-time" => {
@@ -1653,12 +1663,13 @@ mod tests {
         );
         assert!(
             parse_key_line(&format!(
-                "permitopen=\"host:22\",permitlisten=\"8080\",expiry-time=\"20270101\",environment=\"A_B=c\",tunnel=\"0\" {ED25519}"
+                "permitopen=\"host:22,[2001:db8::1]:22\",permitlisten=\"8080\",expiry-time=\"20270101\",environment=\"A_B=c\",tunnel=\"0\" {ED25519}"
             ))
             .is_ok()
         );
         for bad in [
             "permitopen=\"invalid\"",
+            "permitopen=\"2001:db8::1:22\"",
             "permitlisten=\"host:0\"",
             "expiry-time=\"2027\"",
             "environment=\"no-equals\"",
