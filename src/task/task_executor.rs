@@ -121,6 +121,8 @@ struct TaskRunEntriesContext<'a> {
     /// The task holds task locks, so it keeps its permit and terminal while tasks its run
     /// entries start run under them.
     holds_locks: bool,
+    /// The `tools` map of the toolset the task runs with, for its templated run entries.
+    template_extras: &'a TaskTemplateExtras,
 }
 
 struct PreparedTaskContext {
@@ -1396,6 +1398,7 @@ impl TaskExecutor {
                         semaphore,
                         permit,
                         holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
+                        template_extras: &template_extras,
                     },
                 )
                 .await?;
@@ -1545,6 +1548,7 @@ impl TaskExecutor {
             semaphore,
             permit,
             holds_locks,
+            template_extras,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -1574,6 +1578,9 @@ impl TaskExecutor {
             let config_root = task.config_root.clone().unwrap_or_default();
             let tera = crate::tera::get_tera(Some(&config_root));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
+            if let Some(tools) = &template_extras.tools {
+                tera_ctx.insert("tools", tools);
+            }
             if !usage_values.is_empty() {
                 tera_ctx.insert("usage", &usage_values);
             }

@@ -19,11 +19,26 @@ tools.tiny = "1.0.0"
 usage = 'arg "<name>"'
 sources = ['{{ usage.name }}.txt']
 run = "echo {{ usage.name }} version={{ tools.tiny.version }}"
+
+[tasks.sub]
+usage = 'arg "<value>"'
+run = "echo sub={{ usage.value }}"
+
+# a templated run entry renders with the task's tools too
+[tasks.entries]
+tools.tiny = "1.0.0"
+usage = 'arg "<name>"'
+run = [
+  { task = "sub {{ tools.tiny.version }}" },
+  "echo {{ usage.name }} version={{ tools.tiny.version }}",
+]
 EOF
 
 assert_contains "mise run plain" "version=1.0.0 path=$MISE_DATA_DIR/installs/tiny/1.0.0"
 assert_contains "mise run with-args hello" "hello version=1.0.0"
 assert_contains "mise run usage-in-sources hello" "hello version=1.0.0"
+assert_contains "mise run entries hello" "sub=1.0.0"
+assert_contains "mise run entries hello" "hello version=1.0.0"
 
 # also through the path that resolves the env of a config with `[env]`
 cat <<EOF >mise.toml
