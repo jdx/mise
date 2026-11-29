@@ -2666,9 +2666,11 @@ impl Lock {
     /// told apart by backend and download options, so another variant of the version that
     /// a skipped task keeps does not count as one the visible request lost. A request whose
     /// options changed held no entry with its new options, so an entry of its backend that
-    /// was bound to the same selector is its old pin, whatever options that entry has. One
-    /// that moved to another backend held no entry of that backend at all, so an entry of the
-    /// same tool bound to the same selector is its old pin, whatever backend locked it.
+    /// was bound to the same selector is its old pin, whatever options that entry has. An
+    /// entry another backend locked is not counted: the lockfile does not record which config
+    /// bound a selector, so a request that moved there from that backend cannot be told from a
+    /// new one beside a skipped task that still uses it, and that task's builds are not ones
+    /// the visible request lost.
     fn replaced_versions(
         &self,
         previous: &Lockfile,
@@ -2715,14 +2717,11 @@ impl Lock {
                     };
                 let replaces = |tool: &lockfile::LockfileTool| {
                     requests.iter().any(|(backend, specifier, options)| {
-                        let held = |options: Option<&BTreeMap<String, String>>| {
-                            previous_tools
-                                .iter()
-                                .any(|old| bound(old, backend, specifier, options))
-                        };
                         bound(tool, backend, specifier, options.as_ref())
-                            || (bound(tool, backend, specifier, None) && !held(options.as_ref()))
-                            || (tool.specifiers.contains(specifier) && !held(None))
+                            || (bound(tool, backend, specifier, None)
+                                && !previous_tools
+                                    .iter()
+                                    .any(|old| bound(old, backend, specifier, options.as_ref())))
                     })
                 };
                 let dropped: BTreeSet<Replaced> = previous_tools
@@ -5112,12 +5111,12 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_regression_with_a_skipped_task_file_checks_a_request_that_moved_backend() {
-        // The visible request `latest` moved from `github:jdx/old-dummy` with asset pattern
-        // `b-*` to `github:jdx/dummy` with `a-*`, and from 1.0.0 to 2.0.0, which has no
-        // windows build. Its old pin keeps the old backend and options, so safe mode keeps
-        // it, but no entry of the new backend was bound to `latest`: that pin was the
-        // request's, and the request lost windows.
+    fn test_platform_regression_with_a_skipped_task_file_allows_a_request_beside_another_backends_pin()
+     {
+        // A skipped task binds `latest` to `github:jdx/old-dummy` 1.0.0, which has a windows
+        // build. A new visible request binds `latest` to `github:jdx/dummy`, whose 2.0.0 has
+        // none. The lockfile cannot tell that from a request that moved off the old backend,
+        // so the old pin, which safe mode keeps, is not counted as one the request lost.
         let cmd = lock_cmd(&[]);
         let (old_backend, backend) = ("github:jdx/old-dummy", "github:jdx/dummy");
         let (ba, visible) = lock_tool_with_options(
@@ -5207,23 +5206,12 @@ mod tests {
             &BTreeMap::new(),
             true,
         );
-        assert_eq!(
-            replaced.get("dummy"),
-            Some(&vec![Replaced {
-                version: "1.0.0".to_string(),
-                entry: Some((Some(old_backend.to_string()), old_options.clone())),
-            }]),
-            "{replaced:?}"
-        );
+        assert_eq!(replaced.get("dummy"), None, "{replaced:?}");
         let errors = cmd.generated_platform_regression_errors(
             &previous, &generated, &tools, &platforms, &replaced,
         );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
-            "{errors:?}"
-        );
-        // Merge mode keeps the old pin in place and checks it the same way.
+        assert!(errors.is_empty(), "{errors:?}");
+        // Merge mode keeps the old pin in place and accepts the request the same way.
         let mut merged = previous.clone();
         entry(
             &mut merged,
@@ -5241,8 +5229,7 @@ mod tests {
             status: LockTaskStatus::Unresolved,
         }];
         let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

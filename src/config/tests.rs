@@ -431,6 +431,13 @@ fn test_walk_task_include_glob_is_incomplete_when_a_loop_hides_an_excluded_folde
     fs::remove_file(root.join("tasks/b/loop"))?;
     // no loop: the exclude covers every path to the task
     assert!(!walk("tasks/**/*.toml", &excludes).incomplete);
+    // a loop back to `tasks/b` only goes round `tasks/b`, not the excluded `tasks/a`
+    std::os::unix::fs::symlink(root.join("tasks/b"), root.join("tasks/b/self"))?;
+    assert!(!walk("tasks/**/*.toml", &excludes).incomplete);
+    // an excluded folder below a loop's folder is found by its ancestors
+    fs::create_dir_all(root.join("tasks/b/c/d"))?;
+    let below = vec![root.join("tasks/b/c/d")];
+    assert!(walk("tasks/**/*.toml", &below).incomplete);
     Ok(())
 }
 

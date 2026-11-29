@@ -8719,12 +8719,12 @@ fn walk_task_include_glob(
     // An exclude as written does not cover the longer path round a loop `**` cut off, so below
     // a folder the walk skipped for one, `glob` can find matches by that path (a link in it to
     // a file no exclude covers) that the walk never looked for.
-    let loop_hides_excluded = walker.loops.iter().any(|target| {
-        walker
-            .excluded
-            .iter()
-            .any(|excluded| excluded.starts_with(target))
-    });
+    // Each skipped folder is looked up by its ancestors, so this takes the folders times
+    // their depth, not the folders times the loops.
+    let loop_hides_excluded = walker
+        .excluded
+        .iter()
+        .any(|excluded| excluded.ancestors().any(|dir| walker.loops.contains(dir)));
     Some(TaskGlobWalk {
         paths: current,
         incomplete: walker.incomplete || loop_hides_excluded,
@@ -8755,7 +8755,7 @@ struct TaskGlobWalker<'a> {
     listed: HashMap<PathBuf, Vec<std::ffi::OsString>>,
     /// Where the links back to a folder `**` was already in lead, for those below which the
     /// glob could still match.
-    loops: Vec<PathBuf>,
+    loops: HashSet<PathBuf>,
     /// Where the folders the walk did not enter for an exclude as written lead.
     excluded: Vec<PathBuf>,
     incomplete: bool,
@@ -8779,7 +8779,7 @@ impl<'a> TaskGlobWalker<'a> {
             // Each component goes through each folder once (see `walk_task_include_glob`).
             work: limit.saturating_mul(segments.len().max(1)),
             listed: HashMap::new(),
-            loops: vec![],
+            loops: HashSet::new(),
             excluded: vec![],
             incomplete: false,
             skipped_outside: false,
@@ -8903,7 +8903,7 @@ impl<'a> TaskGlobWalker<'a> {
             };
             if chain.contains(&canonical) {
                 if task_glob_matches_below(&self.names(&child), self.segments) {
-                    self.loops.push(canonical);
+                    self.loops.insert(canonical);
                 }
                 continue;
             }
