@@ -362,11 +362,20 @@ pub async fn add_repos_and_hooks(
         .filter(|id| late_names.contains(id))
         .cloned()
         .collect::<Vec<_>>();
+    // macOS power settings and host checks run in the defaults step, after
+    // repos and dotfiles, between the `defaults` hooks
+    let is_macos_host = |id: &ResourceId| matches!(id.kind.as_str(), "power" | "expect");
+    let macos_host = plan
+        .ids()
+        .filter(|id| is_macos_host(id))
+        .cloned()
+        .collect::<Vec<_>>();
     // accounts, files, services, the firewall, and Compose all run before repos
     let earlier = plan
         .ids()
         .filter(|id| id.kind != "package" || builtin_packages.contains(id))
         .filter(|id| !late_names.contains(id))
+        .filter(|id| !is_macos_host(id))
         .cloned()
         .collect::<Vec<_>>();
     // post-package files, services, the firewall, and Compose follow the
@@ -404,6 +413,11 @@ pub async fn add_repos_and_hooks(
             order_after(plan, repo, resource)?;
         }
     }
+    for resource in &macos_host {
+        for predecessor in earlier.iter().chain(&repos) {
+            order_after(plan, resource, predecessor)?;
+        }
+    }
     // plugin packages run after tools, so after everything planned here
     let plugin_packages = plan
         .ids()
@@ -411,12 +425,17 @@ pub async fn add_repos_and_hooks(
         .cloned()
         .collect::<Vec<_>>();
     for package in &plugin_packages {
-        for resource in earlier.iter().chain(&repos) {
+        for resource in earlier.iter().chain(&repos).chain(&macos_host) {
             order_after(plan, package, resource)?;
         }
     }
     for service in &late {
-        for resource in earlier.iter().chain(&repos).chain(&plugin_packages) {
+        for resource in earlier
+            .iter()
+            .chain(&repos)
+            .chain(&macos_host)
+            .chain(&plugin_packages)
+        {
             order_after(plan, service, resource)?;
         }
     }
@@ -463,6 +482,7 @@ pub async fn add_repos_and_hooks(
             BootstrapHookPhase::PostPackages => pending.extend(packages.iter().cloned()),
             BootstrapHookPhase::PreRepos => pending.extend(earlier.iter().cloned()),
             BootstrapHookPhase::PostRepos => pending.extend(repos.iter().cloned()),
+            BootstrapHookPhase::PostDefaults => pending.extend(macos_host.iter().cloned()),
             BootstrapHookPhase::Final => {
                 // late user services run after every earlier hook
                 if let Some(last) = &previous {
@@ -495,6 +515,7 @@ pub async fn add_repos_and_hooks(
         let targets: &[ResourceId] = match phase {
             BootstrapHookPhase::PrePackages => &all_packages,
             BootstrapHookPhase::PreRepos => &repos,
+            BootstrapHookPhase::PreDefaults => &macos_host,
             _ => &[],
         };
         if let Some(last) = previous

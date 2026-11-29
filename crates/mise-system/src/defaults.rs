@@ -484,7 +484,6 @@ fn selected_value<'a>(
     Ok(current)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn patch_value(current: &mut plist::Value, path: &[String], value: plist::Value) -> Result<()> {
     let Some((key, rest)) = path.split_first() else {
         eyre::bail!("defaults patch path must not be empty");
@@ -511,7 +510,6 @@ fn patch_value(current: &mut plist::Value, path: &[String], value: plist::Value)
 }
 
 /// Prepare every value before writing, including all patches of the same key.
-#[cfg(any(target_os = "macos", test))]
 fn prepare_writes(
     requests: &[DefaultsRequest],
     mut read: impl FnMut(&str, &str, HostScope) -> Result<Option<plist::Value>>,
