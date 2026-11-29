@@ -926,8 +926,8 @@ impl Trust {
             && Self::is_task_script(&found).await
         {
             config_file::ensure_script_trust_can_approve(&path)?;
-        } else {
-            config_file::ensure_trust_can_approve(&path)?;
+        } else if let Err(err) = config_file::ensure_trust_can_approve(&path) {
+            return Err(self.with_script_target_hint(err, &path));
         }
         // Trusting a project lifts its ignore, which `--ignore` records on the project's root
         // even when the file picked here lives in a root nested in it.
@@ -951,6 +951,27 @@ impl Trust {
         let cfr = path.canonicalize()?;
         info!("trusted {}", display_path_escaped(&cfr));
         Ok(())
+    }
+
+    /// `err`, the refusal of `path` as linked config, with a second way out when `path` may be a
+    /// script instead. A task whose `file` is a template is not matched to the file it renders
+    /// to, so a dot-named link to a file in the project, such as `.deploy`, is judged as config
+    /// by its name. The link leads nowhere outside the project, and a script is approved by the
+    /// file it leads to, so naming that file approves the script the task runs.
+    fn with_script_target_hint(&self, err: eyre::Report, path: &Path) -> eyre::Report {
+        let in_project_link = self.named_file()
+            && Settings::get().paranoid.config()
+            && !config::has_own_config_filename(path)
+            && config_file::ensure_script_trust_can_approve(path).is_ok();
+        let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        match path.canonicalize() {
+            Ok(target) if in_project_link && target.is_file() && target != written => eyre::eyre!(
+                "{err}\nIf a task runs it as its script, approve the file it leads to instead: \
+                 mise trust {}",
+                shell_arg(&target)
+            ),
+            _ => err,
+        }
     }
 
     /// Whether `file`, a file the user named, is the script a task of the configs that load

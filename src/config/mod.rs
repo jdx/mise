@@ -2786,7 +2786,7 @@ fn user_config_filenames_from(var: impl Fn(&str) -> Option<String>) -> Vec<Strin
 /// The search starts in the directory holding `path`, so it covers every directory above the
 /// file whatever directory mise runs in: `mise trust app/.mise/config.staging.toml` from the
 /// parent decides the same as from inside `app`.
-pub(crate) fn has_own_config_filename(path: &Path) -> bool {
+pub fn has_own_config_filename(path: &Path) -> bool {
     let start = path
         .absolutize()
         .ok()

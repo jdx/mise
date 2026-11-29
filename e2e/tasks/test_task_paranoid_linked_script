@@ -308,3 +308,20 @@ write_script notes.sh notes
 assert_contains "mise trust notes.sh 2>&1" "mise trusted"
 assert_contains "mise trust .deploy 2>&1" "mise trusted"
 assert_fail "test -e $HOME/exec-ran"
+
+# A templated `file` is not matched, so a dot-named link it renders to is judged as
+# config by its name and refused. The link leads to a file in the project, so the
+# refusal also names that file, and approving it approves the script the task runs.
+write_script scripts/tplain.sh tplain
+ln -s scripts/tplain.sh .tlink
+cat <<'TOML' >>mise.toml
+
+[tasks.tdeploy]
+file = "{{ config_root }}/.tlink"
+TOML
+mise trust mise.toml
+assert_not_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
+assert_fail_contains "mise trust .tlink 2>&1" "approve the file it leads to instead: mise trust '$(pwd -P)/scripts/tplain.sh'"
+assert_contains "mise trust '$(pwd -P)/scripts/tplain.sh' 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
+assert_contains "mise run tdeploy x" "ran x"
