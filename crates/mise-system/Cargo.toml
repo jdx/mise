@@ -40,7 +40,6 @@ hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 ipnet = { version = "2", features = ["serde"] }
 itertools = "0.15"
-junction = "2"
 log = "0.4"
 mise-bootstrap = { path = "../mise-bootstrap", version = "0.1" }
 mise-settings = { path = "../mise-settings", version = "2026" }
@@ -120,6 +119,9 @@ eyre = "0.6"
 minisign-verify = "0.3"
 schemars = "1"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+junction = "2"
 
 [features]
 # Compiles the Lua that vfox embeds instead of linking the Lua 5.1 on the system.
