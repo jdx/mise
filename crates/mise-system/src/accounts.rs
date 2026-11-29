@@ -4,9 +4,7 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
-use eyre::WrapErr;
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -1776,7 +1774,7 @@ impl CreatedHome {
 /// Returns the home only when this call created it: `create_dir` fails if
 /// something appeared at the path after the existence check.
 fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if std::fs::symlink_metadata(path).is_ok() {
         // Follow a symlink, so a home moved to another volume is accepted,
@@ -1787,25 +1785,48 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
         info!("home directory {} already exists", path.display());
         return Ok(None);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::create_dir(path)?;
-    // Set the mode and owner through a handle, never the path again: a
-    // directory swapped for a symlink after `create_dir` fails to open, so the
-    // change cannot land on whatever the link points to.
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-        .open(path)
-        .and_then(|directory| directory.metadata().map(|metadata| (directory, metadata)));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        bail!("home {} has no parent directory", path.display());
+    };
+    std::fs::create_dir_all(parent)?;
+    // Create the home inside an open handle on its parent and open it from
+    // there without following a link, then set its mode and owner through
+    // that handle. Swapping the home, or any directory above it, for a
+    // symlink after this point cannot redirect those changes: they land only
+    // on the directory created here.
+    let parent_dir = nix::fcntl::open(
+        parent,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .wrap_err_with(|| format!("could not open {}", parent.display()))?;
+    nix::sys::stat::mkdirat(
+        &parent_dir,
+        name,
+        nix::sys::stat::Mode::from_bits_truncate(0o700),
+    )
+    .wrap_err_with(|| format!("could not create home {}", path.display()))?;
+    let opened = nix::fcntl::openat(
+        &parent_dir,
+        name,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_DIRECTORY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(std::io::Error::from)
+    .map(std::fs::File::from)
+    .and_then(|directory| directory.metadata().map(|metadata| (directory, metadata)));
     let (directory, metadata) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             // Do not leave a root-owned directory that the next run would
-            // accept as an existing home. `remove_dir` removes only an empty
-            // directory, and a symlink swapped in is not one.
-            if let Err(cleanup) = std::fs::remove_dir(path) {
+            // accept as an existing home. Removing relative to the parent
+            // handle touches only an empty directory, never a symlink.
+            if let Err(cleanup) =
+                nix::unistd::unlinkat(&parent_dir, name, nix::unistd::UnlinkatFlags::RemoveDir)
+            {
                 warn!("could not remove {}: {cleanup}", path.display());
             }
             return Err(eyre!("could not open new home {}: {error}", path.display()));
