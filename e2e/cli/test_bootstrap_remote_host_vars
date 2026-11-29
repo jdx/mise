@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+
+# `bootstrap.host` gives bootstrap templates the inventory entry the run was
+# started for, and the machine's own values on a local run.
+
+mkdir -p fakebin source "$HOME/sshd"
+ssh_log="$PWD/ssh.log"
+remote_stage="/tmp/mise-bootstrap.e2e-host-vars-$$"
+export SSH_LOG="$ssh_log"
+export REMOTE_STAGE="$remote_stage"
+mise_bin=$(command -v mise)
+
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SSH_LOG"
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin command mktemp "$@"
+  exit $?
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+chmod +x fakebin/mktemp
+export PATH="$PWD/fakebin:$PATH"
+
+cat >source/mise.toml <<EOF
+[bootstrap.remote]
+vars = { group = "ci", note = "default" }
+
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.test"
+user = "admin"
+port = 2222
+tags = ["ci"]
+remote_mise = "$mise_bin"
+vars = { note = "it's \$HOME; \`rm -rf /\`", runners = 2 }
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.files."~/sshd/allow.conf"]
+template = true
+content = """
+AllowUsers {{ bootstrap.host.user }}
+name={{ bootstrap.host.name }} host={{ bootstrap.host.host }} remote={{ bootstrap.host.remote }}
+group={{ bootstrap.host.vars.group | default(value="none") }} runners={{ bootstrap.host.vars.runners | default(value=0) }}
+note={{ bootstrap.host.vars.note | default(value="") }}
+"""
+
+[bootstrap.hooks]
+final = "printf '%s\\\\n' '{{ bootstrap.host.name }}' >>'$PWD/hook.log'"
+EOF
+
+cd source || exit 1
+
+# An inventory user, inventory vars over the file's defaults, and a value the
+# host's shell would expand if it were ever part of a command string.
+assert_succeed "mise bootstrap remote mini-1 --yes --only files,final-hook"
+assert "cat ~/sshd/allow.conf" "AllowUsers admin
+name=mini-1 host=mini-1.test remote=true
+group=ci runners=2
+note=it's \$HOME; \`rm -rf /\`"
+assert_contains "cat $ssh_log" "MISE_BOOTSTRAP_HOST="
+assert "tail -n 1 ../hook.log" "mini-1"
+
+# Without an inventory user, the template gets the user the bootstrap ran as.
+: >"$ssh_log"
+assert_succeed "mise bootstrap remote mini-2 --yes --only files"
+assert_contains "cat ~/sshd/allow.conf" "AllowUsers $(id -un)"
+assert_contains "cat ~/sshd/allow.conf" "group=ci runners=0"
+
+# A local bootstrap describes this machine and has no inventory vars.
+assert_succeed "mise bootstrap --yes --only files"
+assert_contains "cat ~/sshd/allow.conf" "AllowUsers $(id -un)"
+assert_contains "cat ~/sshd/allow.conf" "remote=false"
+assert_contains "cat ~/sshd/allow.conf" "group=none runners=0"
