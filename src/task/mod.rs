@@ -4922,7 +4922,7 @@ pub(crate) async fn parse_usage_values_from_bypassed_task(
 /// files an untrusted task's spec names (see [`refuse_usage_file_reads`]), so such a task's
 /// values come from the spec the listing commands parse, read from the script just checked,
 /// and without the commands that parsing it would run (see [`remove_spec_commands`]).
-pub(crate) async fn parse_usage_values_for_inspection(
+pub async fn parse_usage_values_for_inspection(
     config: &Arc<Config>,
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {

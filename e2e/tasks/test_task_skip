@@ -29,3 +29,21 @@ EOF2
 assert_contains "mise run all" "running setup"
 assert_contains "MISE_TASK_SKIP=build mise run all" "running setup"
 assert_not_contains "MISE_TASK_SKIP=build mise run all" "running build"
+
+# The daemons the run starts are those of the same dependencies: a `{{usage.*}}`
+# one of a skipped root task is checked like any other.
+cat <<'EOF2' >mise.toml
+[tasks.setup]
+daemons = ["nope"]
+run = "echo running setup"
+
+[tasks.build]
+usage = 'arg "<step>" default="setup"'
+depends = ["{{usage.step}}"]
+run = "echo running build"
+
+[tasks.all]
+depends = ["build"]
+run = "echo running all"
+EOF2
+assert_fail_contains "MISE_EXPERIMENTAL=1 MISE_TASK_SKIP=build mise run build 2>&1" "not defined in [daemons]"
