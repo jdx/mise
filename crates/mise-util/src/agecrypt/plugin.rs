@@ -23,8 +23,9 @@
 //! still checked against the key, so a key only opens the file it came from.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use age::secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -97,6 +98,20 @@ pub fn install_hint(plugin: &str) -> String {
     }
 }
 
+/// The first plugin binary in the absolute, non-shim entries of `path` that
+/// is not `mise_bin`. A shim directory left on PATH from another `HOME` or
+/// `MISE_DATA_DIR` is not one `search_dirs` knows, and its entry would run
+/// mise again, so a candidate that is the mise binary is passed over.
+fn find_on_path(path: &OsStr, plugin: &str, mise_bin: &Path) -> Option<PathBuf> {
+    let names = file::executable_names(&binary_name(plugin));
+    search_dirs(path).into_iter().find_map(|dir| {
+        names.iter().map(|name| dir.join(name)).find(|candidate| {
+            file::is_executable(candidate)
+                && !same_file::is_same_file(candidate, mise_bin).unwrap_or(false)
+        })
+    })
+}
+
 /// The plugin binary: from PATH without the mise shim directories, else from
 /// a tool mise installed. PATH is read now, not when mise started.
 ///
@@ -104,15 +119,8 @@ pub fn install_hint(plugin: &str) -> String {
 /// knows the toolset, so a plugin installed with `mise use -g` is on PATH only
 /// in a shell where mise is already activated with its tool paths.
 fn find_binary(plugin: &str) -> Option<PathBuf> {
-    let names = file::executable_names(&binary_name(plugin));
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        search_dirs(&path).into_iter().find_map(|dir| {
-            names
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|candidate| file::is_executable(candidate))
-        })
-    });
+    let on_path = std::env::var_os("PATH")
+        .and_then(|path| find_on_path(&path, plugin, &crate::env::MISE_BIN));
     if on_path.is_some() || crate::testing::in_tests() {
         return on_path;
     }
@@ -145,9 +153,9 @@ fn search_dirs(path: &std::ffi::OsStr) -> Vec<PathBuf> {
 
 /// Where mise keeps its tools and its marks of installs it has not finished.
 struct Roots<'a> {
-    installs: &'a std::path::Path,
-    state: &'a std::path::Path,
-    cache: &'a std::path::Path,
+    installs: &'a Path,
+    state: &'a Path,
+    cache: &'a Path,
 }
 
 impl Roots<'_> {
@@ -208,7 +216,7 @@ fn find_installed(roots: &Roots<'_>, plugin: &str) -> Option<PathBuf> {
 }
 
 /// Executables named one of `names` in `dir`, down to `depth` levels.
-fn walk_for(dir: &std::path::Path, names: &[String], depth: usize) -> Vec<PathBuf> {
+fn walk_for(dir: &Path, names: &[String], depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -779,17 +787,17 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn executable(path: &std::path::Path) {
+    fn executable(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn roots(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    fn roots(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         (dir.join("installs"), dir.join("state"), dir.join("cache"))
     }
 
-    fn find(dir: &std::path::Path, plugin: &str) -> Option<PathBuf> {
+    fn find(dir: &Path, plugin: &str) -> Option<PathBuf> {
         let (installs, state, cache) = roots(dir);
         find_installed(
             &Roots {
@@ -856,6 +864,23 @@ mod tests {
         let older = tool.join("0.1.4/age-plugin-se");
         executable(&older);
         assert_eq!(find(dir.path(), "se"), Some(older));
+    }
+
+    #[test]
+    fn a_mise_shim_from_another_data_dir_is_passed_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mise_bin = tmp.path().join("mise");
+        executable(&mise_bin);
+        let foreign_shims = tmp.path().join("old-home/shims");
+        std::fs::create_dir_all(&foreign_shims).unwrap();
+        std::os::unix::fs::symlink(&mise_bin, foreign_shims.join("age-plugin-se")).unwrap();
+        let bin = tmp.path().join("bin");
+        let plugin = bin.join("age-plugin-se");
+        executable(&plugin);
+        let path = std::env::join_paths([&foreign_shims, &bin]).unwrap();
+        assert_eq!(find_on_path(&path, "se", &mise_bin), Some(plugin));
+        let only_shims = std::env::join_paths([&foreign_shims]).unwrap();
+        assert_eq!(find_on_path(&only_shims, "se", &mise_bin), None);
     }
 
     #[test]

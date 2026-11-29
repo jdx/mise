@@ -827,7 +827,7 @@ mod plugin_session_tests {
     #[tokio::test]
     async fn one_plugin_session_unwraps_every_value() {
         let mut fake = FakePlugin::install();
-        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
         let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
         let ciphertexts: Vec<Vec<u8>> = (0..3)
             .map(|i| encrypt_bytes(format!("value {i}").as_bytes(), &recipients).unwrap())
@@ -851,7 +851,7 @@ mod plugin_session_tests {
     #[tokio::test]
     async fn a_value_is_unwrapped_by_the_plugin_once_per_process() {
         let mut fake = FakePlugin::install();
-        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
         let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
         let ciphertext = encrypt_bytes(b"cached", &recipients).unwrap();
         for _ in 0..3 {
@@ -870,7 +870,7 @@ mod plugin_session_tests {
         let other = age::x25519::Identity::generate();
         fake.vars.set(
             "MISE_AGE_KEY",
-            &format!(
+            format!(
                 "{}\n{}",
                 software.to_string().expose_secret(),
                 FakePlugin::identity_line()
@@ -899,7 +899,7 @@ mod plugin_session_tests {
         let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
         let ciphertext = encrypt_bytes(b"hardware only", &recipients).unwrap();
         std::fs::remove_file(fake.dir.path().join("age-plugin-se")).unwrap();
-        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
 
         let err = decrypt_bytes_mode(&ciphertext, true)
             .await
@@ -920,7 +920,7 @@ mod plugin_session_tests {
     #[tokio::test]
     async fn a_prompt_without_a_terminal_fails_with_what_was_asked() {
         let mut fake = FakePlugin::install();
-        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
         let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
         let ciphertext = encrypt_bytes(b"needs a PIN", &recipients).unwrap();
         fake.vars.set("MISE_TEST_PLUGIN_MODE", "cancel");
@@ -936,7 +936,7 @@ mod plugin_session_tests {
     #[tokio::test]
     async fn a_plugin_answering_only_the_first_file_still_decrypts_the_rest() {
         let mut fake = FakePlugin::install();
-        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
         let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
         let ciphertexts: Vec<Vec<u8>> = (0..3)
             .map(|i| encrypt_bytes(format!("first-only {i}").as_bytes(), &recipients).unwrap())
