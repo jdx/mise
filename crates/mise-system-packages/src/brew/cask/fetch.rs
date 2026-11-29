@@ -16,7 +16,8 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             .and_then(super::super::api::github_raw_base)
     {
         let url = format!("{raw_base}/api/cask/{name}.json");
-        match fetch_cask_url(name, &url, Some(normalize_cask_raw_base(raw_base)), false).await {
+        let raw_base = Some(normalize_cask_raw_base(raw_base));
+        match fetch_tap_cask_url(("", ""), req.tap_url.as_deref(), name, &url, raw_base).await {
             Ok(cask) => return Ok(cask),
             Err(err) => debug!(
                 "brew-cask: {name} unavailable in parent tap metadata ({err}); falling back to official metadata"
@@ -65,7 +66,21 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             Some(HOMEBREW_CASK_RAW.to_string()),
         ),
     };
-    match fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await {
+    let fetched = match tap_name {
+        Some((owner, tap, _)) if owner != "homebrew" || tap != "cask" => {
+            let tap_url = req.tap_url.as_deref();
+            fetch_tap_cask_url(
+                (owner, tap),
+                tap_url,
+                requested_token,
+                &url,
+                raw_base.clone(),
+            )
+            .await
+        }
+        _ => fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await,
+    };
+    match fetched {
         Ok(cask) => Ok(cask),
         Err(api_err) => {
             let (owner, tap) = match tap_name {
@@ -96,6 +111,27 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             Ok(cask)
         }
     }
+}
+
+/// A tap's published cask metadata at `url`, which names the tap's `HEAD`.
+/// A tap that had none at its current head is not asked again until it moves;
+/// see [`super::super::tap::published_metadata_url`]. `(owner, tap)` is empty
+/// when `tap_url` names the repository.
+async fn fetch_tap_cask_url(
+    (owner, tap): (&str, &str),
+    tap_url: Option<&str>,
+    requested_token: &str,
+    url: &str,
+    raw_base: Option<String>,
+) -> Result<Cask> {
+    use super::super::tap;
+    let probe = tap::published_metadata_url(owner, tap, tap_url, url).await;
+    let Some(probe_url) = &probe.url else {
+        bail!("the tap publishes no API metadata for '{requested_token}'");
+    };
+    let fetched = fetch_cask_url(requested_token, probe_url, raw_base, false).await;
+    tap::remember_no_published_metadata(&probe, url, fetched.as_ref().err());
+    fetched
 }
 
 pub(super) fn normalize_cask_raw_base(mut raw_base: String) -> String {

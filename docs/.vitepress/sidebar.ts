@@ -258,6 +258,7 @@ export const sidebar: SidebarItem[] = [
             link: "/bootstrap/account-tools",
           },
           { text: "System files and directories", link: "/bootstrap/files" },
+          { text: "SSH keys and agents", link: "/bootstrap/ssh" },
           { text: "Secret inputs", link: "/bootstrap/secrets" },
           { text: "Services", link: "/bootstrap/services" },
           { text: "Host firewall", link: "/bootstrap/firewall" },
