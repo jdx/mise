@@ -82,19 +82,20 @@ pub fn binary_name(plugin: &str) -> String {
 /// How to get a plugin binary, for an error that says it is missing.
 pub fn install_hint(plugin: &str) -> String {
     let binary = binary_name(plugin);
-    let tool = match plugin {
-        "se" => Some("github:remko/age-plugin-se"),
-        "yubikey" => Some("age-plugin-yubikey"),
-        "tpm" if cfg!(target_os = "linux") => Some("github:Foxboron/age-plugin-tpm"),
-        _ => None,
+    // the plugins with a mise registry entry, which is named after the binary
+    let in_registry = match plugin {
+        "se" | "yubikey" => true,
+        "tpm" => cfg!(target_os = "linux"),
+        _ => false,
     };
-    match tool {
-        Some(tool) => format!(
-            "{binary} was not found on PATH or among the tools mise installed; install it with `mise use -g {tool}`"
-        ),
-        None => format!(
+    if in_registry {
+        format!(
+            "{binary} was not found on PATH or among the tools mise installed; install it with `mise use -g {binary}`"
+        )
+    } else {
+        format!(
             "{binary} was not found on PATH or among the tools mise installed; install it and put it on PATH"
-        ),
+        )
     }
 }
 
