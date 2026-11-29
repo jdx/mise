@@ -1417,6 +1417,8 @@ pub fn installed_service_files() -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Unix paths: on Windows, `/srv/fleet` is not absolute.
+    #[cfg(unix)]
     #[test]
     fn finds_local_repository_paths() {
         let path = |repo: &str| local_repository_path(repo).unwrap();
