@@ -8322,7 +8322,7 @@ fn select_task_include_files(
         require_trust,
     };
     let (toml_files, scripts): (Vec<_>, Vec<_>) =
-        list_task_include_files(root, excludes, bounds, |_| true)?
+        list_task_include_files(root, excludes, bounds, TASK_DIR_ENTRY_LIMIT, |_| true)?
             .into_iter()
             .partition(|p| is_task_toml(p));
     Ok(TaskIncludeFiles {
@@ -8332,15 +8332,16 @@ fn select_task_include_files(
 }
 
 /// The TOML task files of [`select_task_include_files`], with no script opened to see whether
-/// it is one.
+/// it is one. The walk visits at most `limit` entries and fails where discovery's would.
 fn select_task_include_toml_files(
     root: &Path,
     excludes: &[PathBuf],
     bounds: Option<&[PathBuf]>,
     require_trust: bool,
+    limit: usize,
 ) -> Result<Vec<TaskIncludeFile>> {
     Ok(
-        list_task_include_files(root, excludes, bounds, is_task_toml)?
+        list_task_include_files(root, excludes, bounds, limit, is_task_toml)?
             .into_iter()
             .map(|path| TaskIncludeFile {
                 path,
@@ -8437,11 +8438,13 @@ fn task_include_file_kept(root: &Path, path: &Path, bounds: Option<&[PathBuf]>) 
 }
 
 /// The files [`select_task_include_files`] selects, in load order, of those `wanted` keeps.
-/// `wanted` is asked first, so a file it drops is never opened.
+/// `wanted` is asked first, so a file it drops is never opened. A directory walk visits at most
+/// `limit` entries, [`TASK_DIR_ENTRY_LIMIT`] outside tests.
 fn list_task_include_files(
     root: &Path,
     excludes: &[PathBuf],
     bounds: Option<&[PathBuf]>,
+    limit: usize,
     wanted: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>> {
     if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
@@ -8454,7 +8457,7 @@ fn list_task_include_files(
         return Ok(vec![]);
     }
     Ok(
-        collect_task_files_within(root, &task_include_dir_excludes(excludes), bounds)?
+        collect_task_files_with_limit(root, &task_include_dir_excludes(excludes), bounds, limit)?
             .into_iter()
             .filter(|p| wanted(p) && task_include_file_kept(root, p, bounds))
             .collect(),
@@ -8809,26 +8812,42 @@ fn task_root_declares_script(
             )
         })
         .any(|include| {
-            // A file with a config's name is never taken for a script here.
-            (!has_own_config_filename(path)
-                && task_include_selects_script(
-                    &include,
-                    path,
-                    &plan.excludes,
-                    plan.bounds.as_deref(),
-                ))
-                || select_task_include_toml_files(
-                    &include,
-                    &plan.excludes,
-                    plan.bounds.as_deref(),
-                    plan.require_local_task_include_trust,
-                )
-                .is_ok_and(|toml_files| {
-                    toml_files
-                        .iter()
-                        .any(|toml_file| task_toml_names_script(toml_file, &root.dir, path))
-                })
+            task_include_declares_script(
+                &include,
+                &root.dir,
+                path,
+                &plan.excludes,
+                plan.bounds.as_deref(),
+                plan.require_local_task_include_trust,
+                TASK_DIR_ENTRY_LIMIT,
+            )
         })
+}
+
+/// Whether the include path `include` of the task root at `root_dir` selects `path` as a
+/// script, or holds a TOML task file whose task names it as its `file`. The include's directory
+/// is walked as discovery walks it, with the same `limit`, for its TOML files; a walk that fails
+/// there, past the limit or on a folder it cannot list, makes discovery load nothing from the
+/// include, so nothing in it counts, not even `path`.
+fn task_include_declares_script(
+    include: &Path,
+    root_dir: &Path,
+    path: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    require_trust: bool,
+    limit: usize,
+) -> bool {
+    let Ok(toml_files) =
+        select_task_include_toml_files(include, excludes, bounds, require_trust, limit)
+    else {
+        return false;
+    };
+    // A file with a config's name is never taken for a script here.
+    (!has_own_config_filename(path) && task_include_selects_script(include, path, excludes, bounds))
+        || toml_files
+            .iter()
+            .any(|toml_file| task_toml_names_script(toml_file, root_dir, path))
 }
 
 /// Whether a task's `file`, as written, names `path`, an absolute path. Relative to `root`, the
