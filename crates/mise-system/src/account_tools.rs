@@ -22,7 +22,7 @@ const RESERVED_ENV: &[&str] = &["HOME", "USER", "LOGNAME"];
 /// The search path the account's mise starts with, unless `env` sets `PATH`.
 #[cfg(target_os = "macos")]
 const DEFAULT_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// The tools of one account, as `tool@version` arguments for `mise install`.
@@ -78,22 +78,34 @@ struct AccountToolsPlan {
     requests: Vec<AccountToolsRequest>,
 }
 
-/// The declared accounts, the most local config's declaration of each winning as a whole.
+/// The declared accounts. Within one config root the most local declaration of an account wins
+/// as a whole; two roots that declare the same account must agree.
 pub fn requests_from_config(config: &Config) -> Result<Vec<AccountToolsRequest>> {
-    let mut declared: IndexMap<String, AccountToolsTomlConfig> = IndexMap::new();
-    for cf in config.config_files().values() {
-        if let Some(bootstrap) = cf.bootstrap_config() {
-            for (account, tools) in bootstrap.tools {
-                declared.entry(account).or_insert(tools);
+    let mut composed: IndexMap<String, AccountToolsRequest> = IndexMap::new();
+    for config_files in config.bootstrap_config_maps() {
+        let mut declared: IndexMap<String, AccountToolsTomlConfig> = IndexMap::new();
+        for cf in config_files.values() {
+            if let Some(bootstrap) = cf.bootstrap_config() {
+                for (account, tools) in bootstrap.tools {
+                    declared.entry(account).or_insert(tools);
+                }
+            }
+        }
+        for (account, declaration) in declared {
+            let request = request_from_toml(account.clone(), declaration)?;
+            match composed.get(&account) {
+                Some(existing) if *existing != request => {
+                    bail!("[bootstrap.tools.{account}] is declared differently in two config roots")
+                }
+                Some(_) => {}
+                None => {
+                    composed.insert(account, request);
+                }
             }
         }
     }
-    let requests = declared
-        .into_iter()
-        .map(|(account, config)| request_from_toml(account, config))
-        .collect::<Result<Vec<_>>>()?;
-    let requests = requests
-        .into_iter()
+    let requests = composed
+        .into_values()
         .filter(|request| !request.tools.is_empty())
         .collect::<Vec<_>>();
     if !requests.is_empty() && !cfg!(unix) {
@@ -470,11 +482,8 @@ fn drop_privileges(
     use nix::libc;
     // SAFETY: plain syscalls on values owned by the caller.
     unsafe {
-        #[cfg(target_os = "macos")]
-        let len = groups.len() as libc::c_int;
-        #[cfg(not(target_os = "macos"))]
-        let len = groups.len() as libc::size_t;
-        if libc::setgroups(len, groups.as_ptr()) != 0 {
+        // the count is a c_int on the BSDs and macOS and a size_t on Linux
+        if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         if libc::setgid(gid.as_raw()) != 0 {
