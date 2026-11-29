@@ -329,15 +329,17 @@ impl BootstrapPullInstall {
 }
 
 /// Whether installing `pin` discards the checkout and run state: the
-/// previous pin named another repository, or the checkout's origin is not
-/// the pinned URL, so an install that stopped after writing the new pin
+/// previous pin named another repository, or the checkout's origin is
+/// missing or not the pinned URL, so an install that stopped after writing the new pin
 /// finishes the reset when run again.
 fn replaces_repository(paths: &Paths, pin: &Pin, previous: Option<&Pin>) -> Result<bool> {
     if previous.is_some_and(|p| p.repository != pin.repository) {
         return Ok(true);
     }
+    // a missing origin counts too: runs refuse it, and install is how an
+    // operator recovers
     Ok(paths.checkout().join(".git").exists()
-        && pull::checkout_origin(paths)?.is_some_and(|origin| origin != pin.repository))
+        && pull::checkout_origin(paths)?.as_deref() != Some(pin.repository.as_str()))
 }
 
 /// `--repo` as the pin stores it: a local path becomes absolute, because the
@@ -442,14 +444,20 @@ fn print_service(pin: &Pin, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// How long a command that stops the service may take. A unit can set
-/// `TimeoutStopSec=infinity`, so `uninstall` does not leave this to systemd.
+/// How long a command that stops or queries the service may take. A unit
+/// can set `TimeoutStopSec=infinity`, so `uninstall` does not leave this to
+/// the service manager.
 const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Runs a command that stops the service, killing it after
-/// [`STOP_DEADLINE`]. A command that ran out of time is an error, so the
-/// caller keeps the service's files.
-fn run_stop_command(program: &str, args: &[&str]) -> Result<()> {
+/// A service-manager command that finished within [`STOP_DEADLINE`].
+struct Finished {
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+/// Runs a service-manager command, killing it after [`STOP_DEADLINE`]. Not
+/// finishing in time, or not starting, is an error; a non-zero exit is not.
+fn run_bounded(program: &str, args: &[&str]) -> Result<Finished> {
     use std::io::Read;
     debug!("bootstrap pull: {program} {}", args.join(" "));
     let mut child = Command::new(program)
@@ -483,15 +491,10 @@ fn run_stop_command(program: &str, args: &[&str]) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    let stderr = reader.join().unwrap_or_default();
-    if !status.success() {
-        bail!(
-            "{program} {} failed ({status}): {}",
-            args.join(" "),
-            stderr.trim()
-        );
-    }
-    Ok(())
+    Ok(Finished {
+        status,
+        stderr: reader.join().unwrap_or_default(),
+    })
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<()> {
@@ -517,13 +520,7 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
 /// the state unknown, which is an error rather than "not loaded".
 fn launchd_loaded() -> Result<bool> {
     let target = format!("system/{}", pull::LAUNCHD_LABEL);
-    let status = Command::new("launchctl")
-        .args(["print", &target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .wrap_err("running launchctl")?;
+    let status = run_bounded("launchctl", &["print", &target])?.status;
     match status.code() {
         Some(0) => Ok(true),
         Some(113) => Ok(false),
@@ -540,14 +537,22 @@ fn launchd_bootout() -> Result<()> {
         return Ok(());
     }
     let target = format!("system/{}", pull::LAUNCHD_LABEL);
-    let result = run_stop_command("launchctl", &["bootout", &target]);
+    // a bootout that did not finish in time is a failure whatever launchd
+    // reports afterwards
+    let finished = run_bounded("launchctl", &["bootout", &target])?;
     for _ in 0..50 {
         if !launchd_loaded()? {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    result?;
+    if !finished.status.success() {
+        bail!(
+            "launchctl bootout {target} failed ({}): {}",
+            finished.status,
+            finished.stderr.trim()
+        );
+    }
     bail!("{target} is still loaded after launchctl bootout")
 }
 
@@ -613,22 +618,29 @@ impl BootstrapPullUninstall {
         // a stopped install never wrote, counts as stopped. `is-active`
         // exits 3 for that; any other failure, such as no connection to
         // systemd, leaves the state unknown and keeps the files.
+        // A command that did not finish in time is a failure whatever
+        // systemd reports afterwards.
         let mut stop = |unit: &str, args: &[&str]| {
-            if let Err(err) = run_stop_command("systemctl", args) {
-                let inactive = Command::new("systemctl")
-                    .args(["is-active", "--quiet", unit])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.code() == Some(3));
-                if inactive {
-                    debug!("bootstrap pull: {unit} is not active: {err:#}");
-                } else {
-                    warn!("bootstrap pull: {err:#}");
-                    problems.push(format!("systemctl {}", args.join(" ")));
+            let failure = match run_bounded("systemctl", args) {
+                Ok(finished) if finished.status.success() => return,
+                Ok(finished) => {
+                    let inactive = run_bounded("systemctl", &["is-active", "--quiet", unit])
+                        .is_ok_and(|query| query.status.code() == Some(3));
+                    if inactive {
+                        debug!("bootstrap pull: {unit} is not active");
+                        return;
+                    }
+                    format!(
+                        "systemctl {} failed ({}): {}",
+                        args.join(" "),
+                        finished.status,
+                        finished.stderr.trim()
+                    )
                 }
-            }
+                Err(err) => format!("{err:#}"),
+            };
+            warn!("bootstrap pull: {failure}");
+            problems.push(format!("systemctl {}", args.join(" ")));
         };
         let (service_path, timer_path) = pull::systemd_unit_paths();
         let systemd = service_path.exists() || timer_path.exists();

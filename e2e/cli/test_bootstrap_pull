@@ -152,6 +152,9 @@ assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$k
 assert_fail "mise bootstrap pull run --dir '$other'" "mise bootstrap failed"
 git -C "$other/checkout" remote remove origin
 assert_fail "mise bootstrap pull run --dir '$other' --force" "pull mode never follows a changed URL"
+# installing again is how to recover it
+assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$other' --no-service"
+assert_fail "mise bootstrap pull run --dir '$other'" "mise bootstrap failed"
 
 assert_contains "mise bootstrap pull status --dir '$dir' --json" '"good_commit": "'
 # a signers file that no longer matches the pin's digest is refused
