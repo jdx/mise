@@ -264,16 +264,7 @@ pub async fn status(requests: &[LaunchdDaemonRequest]) -> Result<Vec<LaunchdDaem
     for request in requests {
         let loaded = launchd::target_is_loaded(&request.target()).await?;
         let mut file = request.system_file()?;
-        let state = match file_state(file.inspect()?, loaded) {
-            // A daemon that already matches is current whatever its
-            // `requires_paths` hold, which only gates loading it; checking
-            // them first could ask for sudo when nothing has to change.
-            LaunchdDaemonState::Loaded => LaunchdDaemonState::Loaded,
-            state => match missing_required_path(request)? {
-                Some(path) => LaunchdDaemonState::Waiting(path),
-                None => state,
-            },
-        };
+        let state = daemon_state(request, &mut file, loaded)?;
         out.push(LaunchdDaemonStatus {
             path: request.plist_path(),
             request: request.clone(),
@@ -283,6 +274,24 @@ pub async fn status(requests: &[LaunchdDaemonRequest]) -> Result<Vec<LaunchdDaem
         });
     }
     Ok(out)
+}
+
+/// The state of a daemon whose plist is `file`, given whether it is loaded.
+fn daemon_state(
+    request: &LaunchdDaemonRequest,
+    file: &mut SystemFile,
+    loaded: bool,
+) -> Result<LaunchdDaemonState> {
+    Ok(match file_state(file.inspect()?, loaded) {
+        // A daemon that already matches is current whatever its
+        // `requires_paths` hold, which only gates loading it; checking
+        // them first could ask for sudo when nothing has to change.
+        LaunchdDaemonState::Loaded => LaunchdDaemonState::Loaded,
+        state => match missing_required_path(request)? {
+            Some(path) => LaunchdDaemonState::Waiting(path),
+            None => state,
+        },
+    })
 }
 
 fn file_state(action: ResourceAction, loaded: bool) -> LaunchdDaemonState {
@@ -439,27 +448,15 @@ pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<
     Ok(())
 }
 
-/// Read again whether the daemon is loaded, just before changing it: time
-/// passes between `status` and `apply` (a prompt, other parts of bootstrap),
-/// and a daemon loaded meanwhile must be unloaded before its plist is
-/// replaced, or it would keep running the old one.
+/// Work out the daemon's state again just before changing it: time passes
+/// between `status` and `apply` (a prompt, other parts of bootstrap). A
+/// daemon loaded meanwhile must be unloaded before its plist is replaced, or
+/// it would keep running the old one; one unloaded meanwhile must not be
+/// loaded while a path in `requires_paths` is missing.
 async fn refresh(status: &mut LaunchdDaemonStatus) -> Result<()> {
-    if matches!(status.state, LaunchdDaemonState::Waiting(_)) {
-        return Ok(());
-    }
     status.loaded = launchd::target_is_loaded(&status.request.target()).await?;
-    status.state = refreshed_state(&status.state, status.loaded);
+    status.state = daemon_state(&status.request, &mut status.file, status.loaded)?;
     Ok(())
-}
-
-fn refreshed_state(state: &LaunchdDaemonState, loaded: bool) -> LaunchdDaemonState {
-    match state {
-        LaunchdDaemonState::Loaded | LaunchdDaemonState::Unloaded if loaded => {
-            LaunchdDaemonState::Loaded
-        }
-        LaunchdDaemonState::Loaded | LaunchdDaemonState::Unloaded => LaunchdDaemonState::Unloaded,
-        state => state.clone(),
-    }
 }
 
 async fn wait_unloaded(target: &str) -> Result<()> {
@@ -505,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_daemon_loaded_after_status_is_unloaded_before_its_plist_is_written() {
-        let state = refreshed_state(&LaunchdDaemonState::Missing, true);
+        let state = file_state(ResourceAction::Create, true);
         assert_eq!(
             steps(&state, true, false),
             [
@@ -516,14 +513,26 @@ mod tests {
                 Step::Bootstrap
             ]
         );
-        assert_eq!(
-            refreshed_state(&LaunchdDaemonState::Unloaded, true),
-            LaunchdDaemonState::Loaded
-        );
-        assert_eq!(
-            refreshed_state(&LaunchdDaemonState::Loaded, false),
-            LaunchdDaemonState::Unloaded
-        );
+    }
+
+    /// `refresh` goes through the same check as `status`, so a daemon that
+    /// is not loaded with a matching plist waits for its `requires_paths`.
+    #[test]
+    fn an_unloaded_daemon_waits_for_a_missing_required_path() {
+        let request = daemon(
+            r#"
+            program = "/opt/app/run"
+            requires_paths = ["/nonexistent/mise-test/ready"]
+            "#,
+        )
+        .unwrap();
+        let mut file = request.system_file().unwrap();
+        for loaded in [false, true] {
+            assert_eq!(
+                daemon_state(&request, &mut file, loaded).unwrap(),
+                LaunchdDaemonState::Waiting(PathBuf::from("/nonexistent/mise-test/ready"))
+            );
+        }
     }
 
     #[test]
