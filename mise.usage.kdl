@@ -2043,7 +2043,7 @@ It does not ask for confirmation.
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
-    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" {
+    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" effect=read {
         long_help #"""
 Keep this host converged with a configuration repository, as root
 
@@ -2059,7 +2059,7 @@ checkout whose origin changed are refused and reported by `status`.
 See https://mise.jdx.dev/bootstrap/pull.html.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd install help="Pin a repository and its signers, and install the service that applies it" {
+        cmd install help="Pin a repository and its signers, and install the service that applies it" effect=destructive {
             long_help #"""
 Pin a repository and its signers, and install the service that applies it
 
@@ -2119,7 +2119,7 @@ Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pul
             example "sudo mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers ./allowed_signers --env mac-ci" help="Apply the main branch of a fleet repository every 30 minutes"
             example "sudo mise bootstrap pull install --repo git@github.com:example/fleet.git --ref refs/tags/live --allowed-signers ./allowed_signers --interval 10m" help="Follow a tag instead of a branch"
         }
-        cmd run help="Fetch, verify and apply the pinned repository once" {
+        cmd run help="Fetch, verify and apply the pinned repository once" effect=destructive {
             long_help #"""
 Fetch, verify and apply the pinned repository once
 
@@ -2146,7 +2146,7 @@ The commit is verified as usual.
             }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the pinned repository, the applied commit, the last run and the last error" {
+        cmd status help="Show the pinned repository, the applied commit, the last run and the last error" effect=read {
             flag --dir help="Directory pull mode uses (see `install --dir`)" {
                 arg <DIR>
             }
@@ -2155,7 +2155,7 @@ The commit is verified as usual.
             example "mise bootstrap pull status" help="Show the state of pull mode"
             example "mise bootstrap pull status --json" help="Print the pin, state and last-applied record as JSON"
         }
-        cmd uninstall help="Stop and remove the pull service" {
+        cmd uninstall help="Stop and remove the pull service" effect=destructive {
             long_help #"""
 Stop and remove the pull service
 

@@ -6,6 +6,7 @@ description: "Fetch, verify and apply the pinned repository once"
 # `mise bootstrap pull run`
 
 - **Usage:** `mise bootstrap pull run [--dir <DIR>] [--force]`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Fetch, verify and apply the pinned repository once

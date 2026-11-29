@@ -6,6 +6,7 @@ description: "Stop and remove the pull service"
 # `mise bootstrap pull uninstall`
 
 - **Usage:** `mise bootstrap pull uninstall [--dir <DIR>] [--purge]`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Stop and remove the pull service

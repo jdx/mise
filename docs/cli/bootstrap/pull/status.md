@@ -6,6 +6,7 @@ description: "Show the pinned repository, the applied commit, the last run and t
 # `mise bootstrap pull status`
 
 - **Usage:** `mise bootstrap pull status [--dir <DIR>] [-J --json]`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Show the pinned repository, the applied commit, the last run and the last error

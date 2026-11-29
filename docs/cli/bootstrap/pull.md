@@ -6,6 +6,7 @@ description: "Keep this host converged with a configuration repository, as root"
 # `mise bootstrap pull`
 
 - **Usage:** `mise bootstrap pull <SUBCOMMAND>`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Keep this host converged with a configuration repository, as root

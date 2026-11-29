@@ -6,6 +6,7 @@ description: "Pin a repository and its signers, and install the service that app
 # `mise bootstrap pull install`
 
 - **Usage:** `mise bootstrap pull install <FLAGS>`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Pin a repository and its signers, and install the service that applies it
