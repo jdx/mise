@@ -33,6 +33,20 @@ directory, or to an inventory host's `source`. A remote dry run still connects,
 sends the project, stages mise, and inspects the host. It skips only the
 bootstrap's changes, so it is not an offline plan.
 
+mise prints one line per step it takes on the host, then everything the host's
+`mise bootstrap` prints, including its prompts:
+
+```text
+mise bootstrap remote devbox (you@devbox)
+mise devbox: uploading /home/you/project/.
+mise devbox: staging mise
+mise devbox: using mise 2026.11.0 linux-x64 (2026-11-20)
+mise devbox: running mise bootstrap
+```
+
+Add `-v` (or set `MISE_VERBOSE=1`) to also see each internal `ssh` command mise
+runs. When one of them fails, the error names the command and what it printed.
+
 ::: warning The host does not keep mise
 By default, mise runs from a temporary staging directory and removes it
 afterwards. The host keeps the tools it installed under `~/.local/share/mise`,
@@ -268,7 +282,8 @@ package manager.
 mise installs the executable it would otherwise have staged, then runs the
 bootstrap with it, so the host ends on the version you ran. Replacing a mise
 that is running is safe, and an identical executable is not uploaded again. A
-dry run reports the install path but uses a temporary copy.
+dry run reports whether mise is already installed at the install path; if it
+would install it, the dry run uses a temporary copy.
 
 ::: warning Protect the install directory
 mise does not use sudo to install itself, so the SSH user must be able to write

@@ -317,6 +317,17 @@ assert_succeed "'$install_target' version"
 assert_contains "cat $ssh_log" "mise-install"
 assert_contains "cat $ssh_log" "'$install_target' --cd"
 assert_fail "test -d $remote_stage"
+# internal SSH commands stay out of the default output; each phase gets one line
+assert_contains_text "$install_out" "install.test: installing mise to $install_target"
+assert_contains_text "$install_out" "install.test: running mise bootstrap"
+assert_not_contains_text "$install_out" "ControlMaster"
+assert_not_contains_text "$install_out" "mise-install"
+assert_contains "mise -v bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --dry-run --yes --skip tools 2>&1" "ControlMaster"
+
+# a dry run reports an identical install as installed, as the real run does
+assert_contains \
+  "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --dry-run --yes --skip tools 2>&1" \
+  "install.test: mise is already installed at $install_target"
 
 : >"$ssh_log"
 assert_succeed "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --yes --skip tools"
@@ -331,7 +342,7 @@ assert_fail "mise bootstrap remote --host install.test --source . --mise-bin bin
 : >"$ssh_log"
 assert_contains \
   "mise bootstrap remote cache --mise-bin bin/mise --install-mise='$install_target' --dry-run --yes --skip tools 2>&1" \
-  "would install mise to $install_target"
+  "cache: mise is already installed at $install_target"
 
 cat >>mise.toml <<'EOF'
 
