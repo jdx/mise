@@ -138,6 +138,7 @@
 - [zypper](https://mise.jdx.dev/bootstrap/packages/zypper.html): The zypper manager installs and removes packages on openSUSE and SUSE Linux Enterprise with zypper. It uses sudo when mise is not running as root.
 - [Package manager plugins](https://mise.jdx.dev/bootstrap/packages/plugins.html): Package manager plugins add managers to [bootstrap.packages] for machine-wide state that another program owns, such as VS Code extensions, Helm plugins, krew plugins, and GitHub CLI extensions.
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.html): [bootstrap.groups] and [bootstrap.users] declare local Linux accounts, such as a service user and its groups.
+- [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.html): [tools] installs tools for the account that runs mise bootstrap. [bootstrap.tools.<account>] installs tools as another account on the same machine, into that account's own mise data directory, such as…
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.html): Use [bootstrap.files] and [bootstrap.directories] for paths that need specific content, an owner, a group, or a mode, such as configuration under /etc or a service's data directory.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.html): [bootstrap.secrets] names the secret values your bootstrap needs, such as tokens and passwords, without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.html): Use [bootstrap.services] to keep a program running in the background as your user on Linux, macOS, and Windows, or to start, stop, and enable the Linux systemd units that a package installed.
@@ -293,6 +294,7 @@
 - [mise bootstrap plugins apply](https://mise.jdx.dev/cli/bootstrap/plugins/apply.html): Install package manager plugins declared in [bootstrap.plugins]
 - [mise bootstrap plugins status](https://mise.jdx.dev/cli/bootstrap/plugins/status.html): Show whether declared package manager plugins are installed
 - [mise bootstrap remote](https://mise.jdx.dev/cli/bootstrap/remote.html): Bootstrap one or more machines over SSH
+- [mise bootstrap remote exec](https://mise.jdx.dev/cli/bootstrap/remote/exec.html): Run one command on inventory hosts over SSH
 - [mise bootstrap remote status](https://mise.jdx.dev/cli/bootstrap/remote/status.html): Check inventory hosts without changing them
 - [mise bootstrap repos](https://mise.jdx.dev/cli/bootstrap/repos.html): Manage Git repositories from [bootstrap.repos]
 - [mise bootstrap repos apply](https://mise.jdx.dev/cli/bootstrap/repos/apply.html): Clone missing Git repositories and check out configured refs

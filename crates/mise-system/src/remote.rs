@@ -2894,20 +2894,20 @@ fn parse_libc_flavor(output: &str) -> Option<LibcFlavor> {
     }
 }
 
-struct SshSession<'a> {
-    relay: bool,
-    ssh: PathBuf,
-    host: &'a RemoteHost,
-    connect_timeout: u16,
-    control_path: Option<PathBuf>,
+pub(crate) struct SshSession<'a> {
+    pub(crate) relay: bool,
+    pub(crate) ssh: PathBuf,
+    pub(crate) host: &'a RemoteHost,
+    pub(crate) connect_timeout: u16,
+    pub(crate) control_path: Option<PathBuf>,
     /// Never prompt (`BatchMode=yes`) and keep the output of remote commands
     /// off this terminal, for `remote status`, which prints only its report.
-    quiet: bool,
+    pub(crate) quiet: bool,
     /// Prefix every line of a command's output with this, and never give the
     /// host the terminal: other hosts may be writing to it too
-    prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
     /// OpenSSH `BatchMode` even with someone at the terminal
-    batch_mode: bool,
+    pub(crate) batch_mode: bool,
 }
 
 impl SshSession<'_> {
@@ -2972,7 +2972,12 @@ impl SshSession<'_> {
         Ok(())
     }
 
-    fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+    pub(crate) fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+        self.args_for_command(tty, shell_words::join(remote_argv))
+    }
+
+    /// [`Self::args`] with the remote command line already written.
+    pub(crate) fn args_for_command(&self, tty: bool, command: String) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             format!("ConnectTimeout={}", self.connect_timeout),
@@ -3016,7 +3021,7 @@ impl SshSession<'_> {
             args.extend(["-o".to_string(), option.clone()]);
         }
         args.push(self.host.destination());
-        args.push(shell_words::join(remote_argv));
+        args.push(command);
         args
     }
 
@@ -3211,7 +3216,7 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
     validate_value(kind, value)?;
     if value.starts_with('-') || value.chars().any(char::is_whitespace) {
         bail!("invalid remote {kind}: {value}");

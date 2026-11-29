@@ -59,6 +59,7 @@ use crate::systemd::{SystemdRequest, SystemdTomlConfig};
 use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
+pub mod account_tools;
 #[cfg(target_os = "linux")]
 pub mod accounts;
 #[cfg(not(target_os = "linux"))]
@@ -98,6 +99,7 @@ pub use packages::options::{
 };
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
+pub mod remote_exec;
 pub mod remote_fleet;
 pub mod remote_repository;
 pub mod remote_status;
@@ -208,6 +210,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.secrets, lower.secrets);
         fill(&mut self.groups, lower.groups);
         fill(&mut self.users, lower.users);
+        fill(&mut self.tools, lower.tools);
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
@@ -3029,6 +3032,18 @@ mod tests {
         let merged = own.macos.login_items.unwrap();
         assert_eq!(merged.apps, ["/Applications/A.app", "/Applications/B.app"]);
         assert_eq!(merged.exclusive, Some(true));
+    }
+
+    #[test]
+    fn merge_below_keeps_included_account_tools_below_its_own() {
+        let parse = |s: &str| -> BootstrapTomlConfig { toml::from_str(s).unwrap() };
+        let mut own = parse(r#"tools.ci = { tools = { node = "24" } }"#);
+        own.merge_below(parse(
+            r#"tools.ci = { tools = { node = "22" } }
+tools.deploy = { tools = { jq = "1.7.1" } }"#,
+        ));
+        assert_eq!(own.tools["ci"].tools["node"].versions(), ["24"]);
+        assert_eq!(own.tools["deploy"].tools["jq"].versions(), ["1.7.1"]);
     }
 
     #[test]
