@@ -246,29 +246,40 @@ fn script_link_project(path: &Path) -> Option<PathBuf> {
 }
 
 /// Whether the absolute `path` is a file such as a task's script, which [`linked_script_project`]
-/// judges, rather than config: a file not named like config, or any file below a default task
-/// directory such as `mise-tasks`, whose files are tasks whatever their names. Files the user
-/// placed are judged as config, as global config is: anything under the global or system config
-/// directory.
+/// judges, rather than config: a file not named like config, or a file below a default task
+/// directory such as `mise-tasks`, whose files are tasks whatever their names. A file with one
+/// of mise's config names is config wherever it is. Files the user placed are judged as config,
+/// as global config is: anything under the global or system config directory.
 fn is_project_script(path: &Path) -> bool {
     let named_as_script = path
         .file_name()
         .is_some_and(|name| !names_project_config(&name.to_string_lossy()))
         && !super::looks_like_config_file(path);
-    (named_as_script || is_in_default_task_dir(path))
+    let task_in_task_dir =
+        || !crate::config::has_own_config_filename(path) && is_in_default_task_dir(path);
+    (named_as_script || task_in_task_dir())
         && ![&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
             .iter()
             .any(|dir| path.starts_with(dir))
 }
 
 /// Whether the absolute `path` is, as written, below a default task directory, such as
-/// `mise-tasks` or `.mise/tasks`, of a directory above it.
+/// `mise-tasks` or `.mise/tasks`, of the project that holds it: the nearest directory above it
+/// with a project config or a default task directory of its own. A directory higher up named
+/// like a task directory does not count, so a project kept at `.../mise-tasks/proj` is not a
+/// task directory's files.
 fn is_in_default_task_dir(path: &Path) -> bool {
-    path.ancestors().skip(1).any(|dir| {
-        crate::config::default_task_includes()
-            .iter()
-            .any(|include| dir.ends_with(include))
-    })
+    let includes = crate::config::default_task_includes();
+    let named_like_one = |dir: &Path| includes.iter().any(|include| dir.ends_with(include));
+    // Most paths have no such name above them, so projects are looked for only when one does.
+    if !path.ancestors().skip(1).any(named_like_one) {
+        return false;
+    }
+    path.ancestors()
+        .skip(1)
+        .find(|dir| holds_script_project(dir))
+        .and_then(|root| path.strip_prefix(root).ok())
+        .is_some_and(|rel| includes.iter().any(|include| rel.starts_with(include)))
 }
 
 /// The link that a `..` in `path`, as written, goes up from, with the nearest project above

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# A project kept in a directory named like a default task directory, here
+# `.../mise-tasks/proj`, still has its config judged as config: paranoid mode
+# refuses a `mise.toml` reached through a symlink inside the project, even one
+# that stays in it, instead of approving it by content as a task script.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p mise-tasks/proj/shared
+cat >mise-tasks/proj/shared/real.toml <<'TOML'
+[env]
+LINKED_VALUE = "from-link"
+TOML
+ln -s shared/real.toml mise-tasks/proj/mise.toml
+cd mise-tasks/proj || exit 1
+
+for paranoid in 1 config; do
+  export MISE_PARANOID=$paranoid
+  assert_fail_contains "mise trust mise.toml 2>&1" "paranoid mode cannot approve it"
+  assert_fail_contains "mise env 2>&1" "reached through a symlink inside"
+done
+
+# The remedy it names still loads the config.
+assert_contains "MISE_TRUSTED_CONFIG_PATHS='$PWD' mise env" "LINKED_VALUE=from-link"
