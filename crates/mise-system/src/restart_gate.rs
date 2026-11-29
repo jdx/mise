@@ -169,19 +169,52 @@ impl CheckProcess {
     /// The check's result once it has exited. Whatever it left running in
     /// its process group is stopped then.
     fn try_finish(&mut self) -> Result<Option<bool>> {
+        if !self.exited()? {
+            return Ok(None);
+        }
+        // the shell has exited but is not reaped yet, so its pid still names
+        // the group
+        self.kill_group();
         let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
         debug!("restart_when `{}`: {status}", self.run);
-        self.kill_group();
         self.finished = true;
         Ok(Some(status.success()))
     }
 
+    /// Whether the shell has exited, without reaping it: until it is reaped
+    /// its pid, which names its process group, cannot be reused.
+    #[cfg(unix)]
+    fn exited(&self) -> Result<bool> {
+        use nix::libc;
+        // SAFETY: `info` is a plain C struct that `waitid` fills in, and
+        // `WNOWAIT` leaves the child to be reaped by `try_wait`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // with `WNOHANG`, a child that has not exited leaves `info` zeroed
+        // SAFETY: `waitid` succeeded, so `info` is initialized.
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    #[cfg(not(unix))]
+    fn exited(&self) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Stop the check's process group, which holds what the shell started.
-    /// The group is named by the shell's pid. A group's id is not reused
-    /// while the group has members, and this runs either before the shell
-    /// is reaped or right after, so in practice it reaches no other group.
+    /// The group is named by the shell's pid, so this runs only before the
+    /// shell is reaped, while no other process or group can take that id.
     fn kill_group(&self) {
         #[cfg(unix)]
         {
@@ -230,6 +263,8 @@ struct Waiter<T> {
     /// When the latest entry finished applying. A check that started before
     /// then may have passed before that restart and gone stale during it.
     applied_at: Option<Instant>,
+    /// [`RECHECK_GRACE`], shorter in tests.
+    recheck_grace: Duration,
 }
 
 impl<T> Waiter<T> {
@@ -264,6 +299,7 @@ impl<T> Waiter<T> {
             dry_run,
             start,
             applied_at: None,
+            recheck_grace: RECHECK_GRACE,
         }
     }
 
@@ -311,7 +347,7 @@ impl<T> Waiter<T> {
                 None if pending.next_check <= now => {
                     pending.check_started = now;
                     if std::mem::take(&mut pending.recheck)
-                        && let Some(grace) = now.checked_add(RECHECK_GRACE)
+                        && let Some(grace) = now.checked_add(self.recheck_grace)
                     {
                         // the other restart may have outlasted this entry's
                         // timeout, so the recheck gets a window of its own
@@ -494,7 +530,13 @@ fn blocking_with<T>(
     start: fn(&str) -> Result<Started>,
     apply: &mut dyn FnMut(T) -> Result<()>,
 ) -> Result<Outcome> {
-    let mut waiter = Waiter::new(section, items, dry_run, start);
+    run_blocking(Waiter::new(section, items, dry_run, start), apply)
+}
+
+fn run_blocking<T>(
+    mut waiter: Waiter<T>,
+    apply: &mut dyn FnMut(T) -> Result<()>,
+) -> Result<Outcome> {
     loop {
         if let Some(item) = waiter.poll()? {
             apply(item)?;
@@ -765,6 +807,62 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_recheck_gets_its_grace_after_a_restart_longer_than_the_grace() {
+        // `a`'s check passes first; `b`'s passes while `a` restarts, for
+        // longer than `b`'s 500ms timeout and the 600ms grace. `b`'s
+        // recheck starts after that restart and still has the whole grace
+        let check = |name: &str, run: &str| Gated {
+            name: name.to_string(),
+            check: RestartWhen {
+                run: run.to_string(),
+                timeout: Duration::from_millis(500),
+                interval: Duration::from_millis(5),
+                on_timeout: RestartWhenTimeout::Fail,
+            },
+            item: name.to_string(),
+        };
+        let mut waiter = Waiter::new(
+            "test",
+            vec![check("a", "true"), check("b", "sleep 0.2")],
+            false,
+            start_check,
+        );
+        waiter.recheck_grace = Duration::from_millis(600);
+        let mut applied = vec![];
+        let outcome = run_blocking(waiter, &mut |item| {
+            if item == "a" {
+                std::thread::sleep(Duration::from_millis(900));
+            }
+            applied.push(item);
+            Ok(())
+        });
+        assert_eq!(outcome.unwrap(), Outcome::default());
+        assert_eq!(applied, ["a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_what_a_finished_check_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("still-running");
+        // the shell exits at once, leaving a helper in its process group
+        let run = format!("(sleep 0.3; touch '{}') & exit 0", marker.display());
+        let Started::Process(mut process) = start_check(&run).unwrap() else {
+            unreachable!()
+        };
+        let passed = loop {
+            if let Some(passed) = process.try_finish().unwrap() {
+                break passed;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(passed);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!marker.exists(), "the helper outlived its check");
+    }
+
     fn run_real(items: Vec<Gated<String>>) -> (Result<Outcome>, Vec<String>) {
         let mut applied = vec![];
         let outcome = blocking_with("test", items, false, start_check, &mut |item| {
