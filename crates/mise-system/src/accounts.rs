@@ -1105,9 +1105,13 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                     && let Some(rollback) = rollback
                 {
                     // `dscl` writes a record one attribute at a time. Remove a
-                    // half-created one, so the next run creates it again instead
-                    // of seeing an account that exists.
-                    if let Err(error) = rollback.run() {
+                    // half-created one, and any group memberships it gained, so
+                    // the next run creates it again instead of seeing an
+                    // account that exists.
+                    if let Err(error) = rollback
+                        .macos_steps(&DsclDirectory)
+                        .and_then(|steps| steps.into_iter().try_for_each(AccountStep::run))
+                    {
                         warn!("failed to remove a partially created account: {error}");
                     }
                 }
@@ -1424,11 +1428,15 @@ impl AccountAction {
 }
 
 impl AccountAction {
-    /// The step that undoes a macOS create that failed partway.
-    fn macos_rollback(&self) -> Option<AccountStep> {
+    /// The action that undoes a macOS create that failed partway. Removing a
+    /// user also takes it out of the groups it was already added to.
+    fn macos_rollback(&self) -> Option<AccountAction> {
         match self {
-            Self::CreateGroup { name, .. } => Some(dscl(&["-delete", &format!("/Groups/{name}")])),
-            Self::CreateUser { name, .. } => Some(dscl(&["-delete", &format!("/Users/{name}")])),
+            Self::CreateGroup { name, .. } => Some(Self::RemoveGroup { name: name.clone() }),
+            Self::CreateUser { name, .. } => Some(Self::RemoveUser {
+                name: name.clone(),
+                remove_home: false,
+            }),
             _ => None,
         }
     }
@@ -2114,22 +2122,54 @@ mod tests {
 
     #[test]
     fn macos_rolls_back_only_created_records() {
-        assert_eq!(
+        assert!(
             AccountAction::RemoveUser {
                 name: "example".to_string(),
                 remove_home: false,
             }
-            .macos_rollback(),
-            None
+            .macos_rollback()
+            .is_none()
         );
+        let rollback = AccountAction::CreateGroup {
+            name: "example".to_string(),
+            gid: Some(450),
+            system: false,
+        }
+        .macos_rollback()
+        .unwrap();
         assert_eq!(
-            AccountAction::CreateGroup {
-                name: "example".to_string(),
-                gid: Some(450),
-                system: false,
-            }
-            .macos_rollback(),
-            Some(run("dscl", &[".", "-delete", "/Groups/example"]))
+            rollback.macos_steps(&EMPTY_DIRECTORY).unwrap(),
+            vec![run("dscl", &[".", "-delete", "/Groups/example"])]
+        );
+
+        // A user that failed after joining a group leaves that group too.
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        request.primary_gid = Some(450);
+        let rollback = request.action().unwrap().unwrap().macos_rollback().unwrap();
+        let directory = FakeDirectory {
+            primary_group_users: vec![],
+            memberships: vec!["_developer".to_string()],
+        };
+        assert_eq!(
+            rollback.macos_steps(&directory).unwrap(),
+            vec![
+                run(
+                    "dseditgroup",
+                    &[
+                        "-o",
+                        "edit",
+                        "-n",
+                        ".",
+                        "-d",
+                        "example",
+                        "-t",
+                        "user",
+                        "_developer"
+                    ]
+                ),
+                run("dscl", &[".", "-delete", "/Users/example"]),
+            ]
         );
     }
 
