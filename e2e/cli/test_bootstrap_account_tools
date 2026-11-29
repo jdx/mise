@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname -s)" != "Linux" ]] || ! sudo -n true 2>/dev/null; then
+  echo "skipping: bootstrap account tool tests require Linux and passwordless sudo"
+  exit 0
+fi
+for command in useradd userdel groupadd groupdel; do
+  if ! command -v "$command" >/dev/null && [[ ! -x "/usr/sbin/$command" ]] && [[ ! -x "/sbin/$command" ]]; then
+    echo "skipping: bootstrap account tool tests require shadow-utils"
+    exit 0
+  fi
+done
+
+account="misebt$$"
+# Outside the test directory: the account must be able to run mise, and its
+# home lives where only it can read it.
+root="$(mktemp -d /tmp/mise-account-tools.XXXXXX)"
+chmod 0755 "$root"
+mkdir "$root/bin"
+cp "$(command -v mise)" "$root/bin/mise"
+chmod 0755 "$root/bin/mise"
+mise="$root/bin/mise"
+home="$root/home"
+data="$root/home/data"
+
+cleanup() {
+  sudo userdel --remove "$account" >/dev/null 2>&1 || true
+  sudo groupdel "$account" >/dev/null 2>&1 || true
+  sudo rm -rf "$root"
+}
+trap cleanup EXIT
+
+# The account cannot enter the directory bootstrap runs from.
+chmod 0700 "$PWD"
+
+cat <<EOF >mise.toml
+[bootstrap.groups.$account]
+system = true
+
+[bootstrap.users.$account]
+system = true
+group = "$account"
+home = "$home"
+shell = "/usr/bin/false"
+create_home = true
+
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { MISE_DATA_DIR = "$data" }
+EOF
+
+# Before the account exists, the dry run cannot check and says so.
+assert_contains "$mise bootstrap --only accounts,tools --dry-run --yes 2>&1" "would install jq@1.7.1 for $account"
+assert_fail "getent passwd $account"
+
+"$mise" bootstrap --only accounts --yes
+# The bootstrap user cannot read the account's home.
+sudo chmod 0700 "$home"
+"$mise" bootstrap --only tools --yes
+assert "sudo test -d $data/installs/jq/1.7.1 && echo ok" "ok"
+assert "sudo stat -c %U $data/installs/jq/1.7.1" "$account"
+
+assert_contains "$mise bootstrap status 2>&1" "$account: jq@1.7.1"
+assert_contains "$mise bootstrap status --json" '"state": "installed"'
+assert_contains "$mise bootstrap --only tools --dry-run --yes 2>&1" "tools for $account: already installed"
+
+# Values the account owns cannot be overridden.
+cat <<EOF >mise.toml
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { HOME = "/root" }
+EOF
+assert_fail "$mise bootstrap --only tools --yes" "cannot set HOME"

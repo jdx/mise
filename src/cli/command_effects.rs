@@ -56,6 +56,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("backends switch", Write),
     ("bin-paths", Read),
     ("bootstrap", Destructive),
+    ("bootstrap __account-tools-plan", Destructive),
     ("bootstrap __apply-account-plan", Destructive),
     ("bootstrap __apply-firewall-plan", Destructive),
     ("bootstrap __apply-service-plan", Destructive),

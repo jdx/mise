@@ -49,7 +49,7 @@ use crate::ui::table::MiseTable;
 /// 4. `repos`, then `dotfiles`
 /// 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
-/// 7. `tools`
+/// 7. `tools`, then `[bootstrap.tools]` for other accounts
 /// 8. Plugin `packages`, then user `services` with `requires_tools = true`
 /// 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 ///
@@ -666,6 +666,8 @@ impl Bootstrap {
 enum Commands {
     #[usage(name = "__apply-account-plan", hide = true)]
     ApplyAccountPlan(BootstrapApplyAccountPlan),
+    #[usage(name = "__account-tools-plan", hide = true)]
+    AccountToolsPlan(BootstrapAccountToolsPlan),
     #[usage(name = "__apply-service-plan", hide = true)]
     ApplyServicePlan(BootstrapApplyServicePlan),
     #[usage(name = "__apply-firewall-plan", hide = true)]
@@ -913,6 +915,9 @@ struct BootstrapApplyFirewallPlan {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectFirewallPlan {}
+
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapAccountToolsPlan {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectSystemFiles {}
@@ -2771,6 +2776,11 @@ impl Bootstrap {
                 info!("bootstrap: upgrading tools");
                 Upgrade::new_bare(self.dry_run, self.yes).run().await?;
             }
+            let account_tools = system::account_tools::requests_from_config(&config)?;
+            if !account_tools.is_empty() {
+                info!("bootstrap: tools for other accounts");
+                system::account_tools::apply(&account_tools, self.dry_run)?;
+            }
             if !self.dry_run {
                 config = Config::reset().await?;
                 hooks = system::hooks_from_config(&config);
@@ -3816,6 +3826,7 @@ impl Commands {
             Self::ApplySystemPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::AccountToolsPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
@@ -4153,6 +4164,12 @@ impl BootstrapApplyServicePlan {
 impl BootstrapApplyFirewallPlan {
     fn run(self) -> Result<()> {
         system::firewall::apply_privileged_plan_from_stdin()
+    }
+}
+
+impl BootstrapAccountToolsPlan {
+    fn run(self) -> Result<()> {
+        system::account_tools::run_privileged_plan_from_stdin()
     }
 }
 
@@ -4913,6 +4930,7 @@ impl BootstrapStatus {
         self.collect_systemd(config, &mut report).await?;
         self.collect_user(config, &mut report)?;
         self.collect_tools(config, &mut report).await?;
+        self.collect_account_tools(config, &mut report)?;
         self.collect_plugin_deps(config, &mut report).await?;
         Ok(report)
     }
@@ -5747,6 +5765,35 @@ impl BootstrapStatus {
                 "state": json_state,
             }),
         );
+        Ok(())
+    }
+
+    fn collect_account_tools(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let requests = system::account_tools::requests_from_config(config)?;
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let statuses = system::account_tools::inspect(&requests);
+        for status in &statuses {
+            let state = match &status.reason {
+                Some(reason) => format!("{} ({reason})", status.state),
+                None => status.state.to_string(),
+            };
+            report.row(
+                "account-tool",
+                format!("{}: {}", status.account, status.tool),
+                status.path.clone().unwrap_or_default(),
+                state,
+                status.state != system::account_tools::AccountToolState::Installed,
+            );
+        }
+        report
+            .json
+            .insert("account_tools".to_string(), json!(statuses));
         Ok(())
     }
 

@@ -1523,7 +1523,7 @@ parts as `\-\-only` and `\-\-skip` accept them, followed by any condition.
 4. `repos`, then `dotfiles`
 5. `mise\-shell\-activate`, `macos\-defaults`, and `macos\-launchd\-agents`
 6. `linux\-systemd\-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final\-hook`
 

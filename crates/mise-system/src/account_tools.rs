@@ -1,0 +1,616 @@
+//! `[bootstrap.tools.<account>]`: tools mise bootstrap installs as another account.
+//!
+//! The bootstrap user cannot write another account's data directory, and often cannot read its
+//! home, so mise does not install these itself. It sends the plan to an elevated copy of itself
+//! (`mise bootstrap __account-tools-plan`), which starts mise once more as the account: with the
+//! account's IDs and groups, an environment built from the account's passwd entry and the
+//! declared `env`, `/` as its working directory, and `--no-config`, so neither the bootstrap
+//! user's config nor a config in the account's home decides what gets installed.
+
+use std::collections::BTreeMap;
+
+use eyre::{Result, bail};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use crate::host::Config;
+pub use mise_config::account_tools::{AccountToolVersions, AccountToolsTomlConfig};
+
+/// The variables mise sets from the account's passwd entry; config cannot replace them.
+const RESERVED_ENV: &[&str] = &["HOME", "USER", "LOGNAME"];
+
+/// The search path the account's mise starts with, unless `env` sets `PATH`.
+#[cfg(target_os = "macos")]
+const DEFAULT_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The tools of one account, as `tool@version` arguments for `mise install`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountToolsRequest {
+    pub account: String,
+    pub tools: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountToolState {
+    Installed,
+    Missing,
+    Unknown,
+}
+
+impl std::fmt::Display for AccountToolState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Installed => "installed",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// What the account's mise reported for one tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountToolStatus {
+    pub account: String,
+    pub tool: String,
+    pub state: AccountToolState,
+    /// The install directory, when installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why the state is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanMode {
+    Inspect,
+    Install,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AccountToolsPlan {
+    mode: PlanMode,
+    requests: Vec<AccountToolsRequest>,
+}
+
+/// The declared accounts, the most local config's declaration of each winning as a whole.
+pub fn requests_from_config(config: &Config) -> Result<Vec<AccountToolsRequest>> {
+    let mut declared: IndexMap<String, AccountToolsTomlConfig> = IndexMap::new();
+    for cf in config.config_files().values() {
+        if let Some(bootstrap) = cf.bootstrap_config() {
+            for (account, tools) in bootstrap.tools {
+                declared.entry(account).or_insert(tools);
+            }
+        }
+    }
+    let requests = declared
+        .into_iter()
+        .map(|(account, config)| request_from_toml(account, config))
+        .collect::<Result<Vec<_>>>()?;
+    let requests = requests
+        .into_iter()
+        .filter(|request| !request.tools.is_empty())
+        .collect::<Vec<_>>();
+    if !requests.is_empty() && !cfg!(unix) {
+        bail!("[bootstrap.tools] is only supported on Linux and macOS");
+    }
+    Ok(requests)
+}
+
+fn request_from_toml(
+    account: String,
+    config: AccountToolsTomlConfig,
+) -> Result<AccountToolsRequest> {
+    validate_account(&account)?;
+    let mut tools = vec![];
+    for (tool, versions) in config.tools {
+        if tool.trim().is_empty() || tool.starts_with('-') || tool.chars().any(char::is_whitespace)
+        {
+            bail!("[bootstrap.tools.{account}] has an invalid tool name '{tool}'");
+        }
+        let versions = versions.versions();
+        if versions.is_empty() {
+            bail!("[bootstrap.tools.{account}] lists no version for '{tool}'");
+        }
+        for version in versions {
+            if version.is_empty() || version.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                bail!(
+                    "[bootstrap.tools.{account}] has an invalid version '{version}' for '{tool}'"
+                );
+            }
+            let arg = format!("{tool}@{version}");
+            if !tools.contains(&arg) {
+                tools.push(arg);
+            }
+        }
+    }
+    let mut env = BTreeMap::new();
+    for (key, value) in config.env {
+        let valid = key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            bail!("[bootstrap.tools.{account}].env has an invalid variable name '{key}'");
+        }
+        if RESERVED_ENV.contains(&key.as_str()) {
+            bail!(
+                "[bootstrap.tools.{account}].env cannot set {key}; mise takes it from the account"
+            );
+        }
+        if value.contains('\0') {
+            bail!("[bootstrap.tools.{account}].env.{key} contains a NUL byte");
+        }
+        env.insert(key, value);
+    }
+    Ok(AccountToolsRequest {
+        account,
+        tools,
+        env,
+    })
+}
+
+fn validate_account(account: &str) -> Result<()> {
+    let body = account.strip_suffix('$').unwrap_or(account);
+    let valid = body
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && account.len() <= 255;
+    if !valid {
+        bail!("[bootstrap.tools] has an invalid account name '{account}'");
+    }
+    Ok(())
+}
+
+/// Ask each account's mise whether its tools are installed. Read-only, but it needs elevation;
+/// when that is unavailable every tool is reported as unknown with the reason.
+pub fn inspect(requests: &[AccountToolsRequest]) -> Vec<AccountToolStatus> {
+    if requests.is_empty() {
+        return vec![];
+    }
+    match run_helper(PlanMode::Inspect, requests) {
+        Ok(statuses) => statuses,
+        Err(err) => unknown_statuses(requests, &format!("{err:#}")),
+    }
+}
+
+fn unknown_statuses(requests: &[AccountToolsRequest], reason: &str) -> Vec<AccountToolStatus> {
+    requests
+        .iter()
+        .flat_map(|request| {
+            request.tools.iter().map(|tool| AccountToolStatus {
+                account: request.account.clone(),
+                tool: tool.clone(),
+                state: AccountToolState::Unknown,
+                path: None,
+                reason: Some(reason.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// Install each account's missing tools, or say which ones would be installed.
+pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let statuses = if dry_run {
+        inspect(requests)
+    } else {
+        run_helper(PlanMode::Inspect, requests)?
+    };
+    let mut pending = vec![];
+    for request in requests {
+        let missing = statuses
+            .iter()
+            .filter(|status| {
+                status.account == request.account && status.state != AccountToolState::Installed
+            })
+            .map(|status| status.tool.clone())
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            info!("tools for {}: already installed", request.account);
+            continue;
+        }
+        if dry_run {
+            for status in statuses
+                .iter()
+                .filter(|status| status.account == request.account)
+            {
+                match status.state {
+                    AccountToolState::Installed => {}
+                    AccountToolState::Missing => {
+                        info!("would install {} for {}", status.tool, status.account)
+                    }
+                    AccountToolState::Unknown => info!(
+                        "would install {} for {} unless already installed (could not check: {})",
+                        status.tool,
+                        status.account,
+                        status.reason.as_deref().unwrap_or("unknown")
+                    ),
+                }
+            }
+            continue;
+        }
+        pending.push(AccountToolsRequest {
+            tools: missing,
+            ..request.clone()
+        });
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    run_helper(PlanMode::Install, &pending)?;
+    for request in &pending {
+        info!(
+            "installed {} for {}",
+            request.tools.join(", "),
+            request.account
+        );
+    }
+    Ok(())
+}
+
+fn run_helper(mode: PlanMode, requests: &[AccountToolsRequest]) -> Result<Vec<AccountToolStatus>> {
+    let input = serde_json::to_vec(&AccountToolsPlan {
+        mode,
+        requests: requests.to_vec(),
+    })?;
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    let output = crate::sudo::run_with_input_output(
+        &executable,
+        &[
+            "--no-config".to_string(),
+            "--no-env".to_string(),
+            "--no-hooks".to_string(),
+            "bootstrap".to_string(),
+            "__account-tools-plan".to_string(),
+        ],
+        &input,
+    )?;
+    Ok(serde_json::from_slice(&output)?)
+}
+
+/// The elevated side: read the plan from stdin, run mise as each account, and write the
+/// statuses to stdout as JSON.
+#[cfg(unix)]
+pub fn run_privileged_plan_from_stdin() -> Result<()> {
+    let plan: AccountToolsPlan = serde_json::from_reader(std::io::stdin().lock())?;
+    let mut statuses = vec![];
+    for request in &plan.requests {
+        let account = match AccountCredentials::lookup(&request.account) {
+            Ok(account) => account,
+            Err(err) if plan.mode == PlanMode::Inspect => {
+                statuses.extend(unknown_statuses(
+                    std::slice::from_ref(request),
+                    &format!("{err:#}"),
+                ));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        match plan.mode {
+            PlanMode::Inspect => {
+                for tool in &request.tools {
+                    statuses.push(account.inspect(request, tool));
+                }
+            }
+            PlanMode::Install => account.install(request)?,
+        }
+    }
+    let stdout = serde_json::to_string(&statuses)?;
+    calm_io::stdoutln!("{stdout}")?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn run_privileged_plan_from_stdin() -> Result<()> {
+    bail!("[bootstrap.tools] is only supported on Linux and macOS");
+}
+
+#[cfg(unix)]
+struct AccountCredentials {
+    name: String,
+    uid: nix::unistd::Uid,
+    gid: nix::unistd::Gid,
+    groups: Vec<nix::libc::gid_t>,
+    home: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl AccountCredentials {
+    fn lookup(name: &str) -> Result<Self> {
+        let Some(user) = nix::unistd::User::from_name(name)? else {
+            bail!(
+                "account '{name}' does not exist; declare it in [bootstrap.users] or create it first"
+            );
+        };
+        let groups = supplementary_groups(name, user.gid.as_raw())?;
+        Ok(Self {
+            name: user.name,
+            uid: user.uid,
+            gid: user.gid,
+            groups,
+            home: user.dir,
+        })
+    }
+
+    /// `mise` as this account: its IDs and groups, a clean environment, and `/` as the
+    /// working directory, which every account can enter whatever the caller's cwd was.
+    fn command(
+        &self,
+        request: &AccountToolsRequest,
+        args: &[&str],
+    ) -> Result<std::process::Command> {
+        use std::os::unix::process::CommandExt;
+
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--no-config").args(args);
+        cmd.env_clear();
+        cmd.env("HOME", &self.home)
+            .env("USER", &self.name)
+            .env("LOGNAME", &self.name)
+            // the account may have no login shell, such as /usr/bin/false
+            .env("SHELL", "/bin/sh")
+            .env("PATH", DEFAULT_PATH)
+            .env("MISE_YES", "1");
+        for key in ["TERM", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.envs(&request.env);
+        cmd.current_dir("/");
+        cmd.stdin(std::process::Stdio::null());
+        let uid = self.uid;
+        let gid = self.gid;
+        let groups = self.groups.clone();
+        let current = nix::unistd::geteuid();
+        if current != uid {
+            if !current.is_root() {
+                bail!(
+                    "installing tools for '{}' needs root, and this helper runs as uid {current}",
+                    self.name
+                );
+            }
+            // SAFETY: only async-signal-safe syscalls run between fork and exec. The group
+            // list was built before the fork.
+            unsafe {
+                cmd.pre_exec(move || drop_privileges(uid, gid, &groups));
+            }
+        }
+        Ok(cmd)
+    }
+
+    fn inspect(&self, request: &AccountToolsRequest, tool: &str) -> AccountToolStatus {
+        let status = |state, path: Option<String>, reason: Option<String>| AccountToolStatus {
+            account: request.account.clone(),
+            tool: tool.to_string(),
+            state,
+            path,
+            reason,
+        };
+        let output = self
+            .command(request, &["where", tool])
+            .and_then(|mut cmd| self.spawn_error(cmd.output()));
+        match output {
+            Ok(output) if output.status.success() => {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                status(AccountToolState::Installed, Some(path), None)
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("not installed") {
+                    status(AccountToolState::Missing, None, None)
+                } else {
+                    let reason = stderr
+                        .lines()
+                        .map(str::trim)
+                        .rfind(|line| !line.is_empty())
+                        .unwrap_or("mise where failed")
+                        .to_string();
+                    status(AccountToolState::Unknown, None, Some(reason))
+                }
+            }
+            Err(err) => status(AccountToolState::Unknown, None, Some(format!("{err:#}"))),
+        }
+    }
+
+    fn install(&self, request: &AccountToolsRequest) -> Result<()> {
+        let mut args = vec!["install"];
+        args.extend(request.tools.iter().map(String::as_str));
+        let mut cmd = self.command(request, &args)?;
+        // stdout carries this helper's JSON answer, so the install's output goes to stderr
+        cmd.stdout(std::io::stderr());
+        let status = self.spawn_error(cmd.status())?;
+        if !status.success() {
+            bail!(
+                "installing {} for {} failed with {status}",
+                request.tools.join(", "),
+                self.name
+            );
+        }
+        Ok(())
+    }
+
+    fn spawn_error<T>(&self, result: std::io::Result<T>) -> Result<T> {
+        result.map_err(|err| {
+            let exe = std::env::current_exe()
+                .map(|exe| exe.display().to_string())
+                .unwrap_or_else(|_| "mise".to_string());
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                eyre::eyre!(
+                    "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise",
+                    self.name
+                )
+            } else {
+                eyre::eyre!("failed to run {exe} as '{}': {err}", self.name)
+            }
+        })
+    }
+}
+
+#[cfg(unix)]
+fn drop_privileges(
+    uid: nix::unistd::Uid,
+    gid: nix::unistd::Gid,
+    groups: &[nix::libc::gid_t],
+) -> std::io::Result<()> {
+    use nix::libc;
+    // SAFETY: plain syscalls on values owned by the caller.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        let len = groups.len() as libc::c_int;
+        #[cfg(not(target_os = "macos"))]
+        let len = groups.len() as libc::size_t;
+        if libc::setgroups(len, groups.as_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setgid(gid.as_raw()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setuid(uid.as_raw()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// The account's groups, primary group first, as `initgroups` would set them.
+#[cfg(unix)]
+fn supplementary_groups(name: &str, gid: nix::libc::gid_t) -> Result<Vec<nix::libc::gid_t>> {
+    use nix::libc;
+    let cname = std::ffi::CString::new(name)?;
+    let mut capacity: libc::c_int = 32;
+    loop {
+        let mut count = capacity;
+        #[cfg(target_os = "macos")]
+        {
+            let mut groups = vec![0 as libc::c_int; capacity as usize];
+            // SAFETY: `groups` holds `count` entries.
+            let ret = unsafe {
+                libc::getgrouplist(
+                    cname.as_ptr(),
+                    gid as libc::c_int,
+                    groups.as_mut_ptr(),
+                    &mut count,
+                )
+            };
+            if ret != -1 {
+                groups.truncate(count as usize);
+                // macOS accepts at most NGROUPS_MAX groups in setgroups
+                groups.truncate(16);
+                return Ok(groups.into_iter().map(|g| g as libc::gid_t).collect());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut groups = vec![0 as libc::gid_t; capacity as usize];
+            // SAFETY: `groups` holds `count` entries.
+            let ret =
+                unsafe { libc::getgrouplist(cname.as_ptr(), gid, groups.as_mut_ptr(), &mut count) };
+            if ret != -1 {
+                groups.truncate(count as usize);
+                return Ok(groups);
+            }
+        }
+        if capacity >= 65536 {
+            bail!("account '{name}' is in too many groups");
+        }
+        capacity = (capacity * 2).max(count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(toml: &str) -> AccountToolsTomlConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn versions_become_install_arguments() {
+        let request = request_from_toml(
+            "mise-ci".to_string(),
+            parse(
+                r#"
+                tools = { rust = "1.91.1", "rust[profile=minimal]" = "stable", node = ["22", "24", "22"] }
+                env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+                "#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            request.tools,
+            [
+                "rust@1.91.1",
+                "rust[profile=minimal]@stable",
+                "node@22",
+                "node@24"
+            ]
+        );
+        assert_eq!(request.env["CARGO_HOME"], "/opt/mise-ci/cargo");
+        assert_eq!(request.env["RUSTUP_HOME"], "/opt/mise-ci/rustup");
+    }
+
+    #[test]
+    fn the_account_decides_home_and_user() {
+        let err = request_from_toml(
+            "mise-ci".to_string(),
+            parse(
+                r#"tools = { rust = "1" }
+env = { HOME = "/tmp" }"#,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot set HOME"), "{err}");
+    }
+
+    #[test]
+    fn rejects_arguments_that_would_read_as_flags() {
+        for tools in [
+            r#"{ "--help" = "1" }"#,
+            r#"{ rust = "" }"#,
+            r#"{ rust = "1 2" }"#,
+            r#"{ rust = [] }"#,
+        ] {
+            let config = parse(&format!("tools = {tools}"));
+            assert!(
+                request_from_toml("mise-ci".to_string(), config).is_err(),
+                "{tools}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_account_names() {
+        for name in ["mise-ci", "_www", "first.last", "machine$"] {
+            validate_account(name).unwrap();
+        }
+        for name in ["", "-u", "a b", "../etc", "9lives"] {
+            assert!(validate_account(name).is_err(), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_current_account_belongs_to_its_primary_group() {
+        let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .unwrap()
+            .unwrap();
+        let groups = supplementary_groups(&user.name, user.gid.as_raw()).unwrap();
+        assert!(groups.contains(&user.gid.as_raw()), "{groups:?}");
+    }
+}

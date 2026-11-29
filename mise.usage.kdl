@@ -581,7 +581,7 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 4. `repos`, then `dotfiles`
 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
 6. `linux-systemd-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
@@ -768,6 +768,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
     }
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd __apply-account-plan hide=#true effect=destructive {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __account-tools-plan hide=#true effect=destructive {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __apply-service-plan hide=#true effect=destructive {

@@ -57,6 +57,7 @@ use crate::systemd::{SystemdRequest, SystemdTomlConfig};
 use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
+pub mod account_tools;
 #[cfg(target_os = "linux")]
 pub mod accounts;
 #[cfg(not(target_os = "linux"))]
