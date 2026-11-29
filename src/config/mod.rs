@@ -1531,11 +1531,24 @@ impl Config {
     }
 
     pub async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
+        Ok(self.get_tracked_config_files_and_unread().await?.files)
+    }
+
+    /// The tracked configs, and the ones this process could not read. See
+    /// [`TrackedConfigFiles::unread`].
+    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
-    async fn load_tracked_config_files(&self) -> Result<ConfigMap> {
+    async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
+        let mut unread = vec![];
+        // A file that is gone needs nothing kept for it.
+        let mut skip_unread = |path: &PathBuf| {
+            if path.exists() {
+                unread.push(path.clone());
+            }
+        };
         let mut idiomatic_settings_by_root =
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
@@ -1553,6 +1566,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             // A tracked file keeps its original type even when the current
@@ -1590,6 +1604,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             if matches!(
@@ -1648,17 +1663,24 @@ impl Config {
                 // Reported once per process, however often it is read: warned
                 // about, or counted into a quiet scan's summary, which points at
                 // `mise prune --dry-run` to name it.
-                Err(failure) if failure.reported => debug!("{}", failure.message),
+                Err(failure) if failure.reported => {
+                    debug!("{}", failure.message);
+                    skip_unread(&path);
+                }
                 Err(failure) => {
                     report_tracked_problem(&failure.message);
                     failure.reported = true;
+                    skip_unread(&path);
                 }
             }
             if let Some(stamp) = stamp {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
             }
         }
-        Ok(config_files)
+        Ok(TrackedConfigFiles {
+            files: config_files,
+            unread,
+        })
     }
 
     pub fn global_config(&self) -> Result<MiseToml> {
@@ -2956,23 +2978,15 @@ pub static ALL_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
         .filter(|p| !is_override_config(p))
         .collect()
 });
+/// The config files discovery found but left out because they are ignored.
+///
+/// Decided by [`config_path_is_ignored`], the check discovery itself makes, so a file is listed
+/// here exactly when it is not loaded: `trusted_config_paths` matched against the project that
+/// holds a link, and a global config that the ignore of a home-directory project leaves loaded.
 pub static IGNORED_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
     load_config_paths(&DEFAULT_CONFIG_FILENAMES, true)
         .into_iter()
-        .filter(|p| {
-            let ctr = config_trust_root(p);
-            // The `ignored_config_paths` setting is a hard block; the persisted
-            // ignore list is overridden by `trusted_config_paths`, matching
-            // is_trusted so a settings-trusted config is not reported as ignored.
-            if config_file::is_config_ignored_via_setting(p) {
-                return true;
-            }
-            // A root nested in an ignored project is ignored with it, as discovery leaves it out.
-            (config_file::is_persisted_ignored(&ctr)
-                || config_file::is_persisted_ignored(p)
-                || config_file::project_is_ignored(p))
-                && !config_file::is_trusted_via_config_paths(p)
-        })
+        .filter(|p| config_path_is_ignored(p, false))
         .collect()
 });
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -5229,11 +5243,20 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             })
             .collect()
     };
-    let global_tools = declared_tools(true);
+    let mut global_tools = declared_tools(true);
     let mut project_tools = declared_tools(false);
-    // What global config declares or aliases, which is all that safe mode takes
-    // for the operator's own; see `safe_mode_withholds_credentials`.
-    let mut global_names = global_tools.clone();
+    let mut global_alias_tools = BTreeSet::new();
+    // The URLs those global tool keys and backend aliases fetch: a tool whose
+    // name global config declares is vouched for only at the URL it declares,
+    // not at the one an older install or a project alias saved for the name.
+    let login_url = |tool: &str| {
+        let tool = crate::args::split_bracketed_opts(tool).map_or(tool, |(name, _)| name);
+        crate::backend::url_logins::tool_key_login_url_without_credentials(tool)
+    };
+    let mut global_urls = global_tools
+        .iter()
+        .filter_map(|tool| login_url(tool))
+        .collect::<BTreeSet<_>>();
 
     // Iterate in reverse order (global -> local) so the closest config wins.
     for config_file in config_files.values().rev() {
@@ -5249,8 +5272,12 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             }
             if project {
                 project_tools.insert(plugin.clone());
-            } else if safe_mode {
-                global_names.insert(plugin.clone());
+            } else if safe_mode && plugin_aliases.backend.is_some() {
+                // Only an alias that maps the tool to a backend chose where it
+                // is fetched from; one that only maps versions vouches for no
+                // remote.
+                global_alias_tools.insert(plugin.clone());
+                global_urls.extend(plugin_aliases.backend.as_deref().and_then(login_url));
             }
             if safe_mode
                 && let Some(backend) = &plugin_aliases.backend
@@ -5279,7 +5306,9 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     }
     trace!("load_aliases: {}", aliases.len());
     record_safe_mode_project_tools(project_tools);
-    SAFE_MODE_GLOBAL_TOOLS.lock().unwrap().extend(global_names);
+    global_tools.extend(global_alias_tools);
+    record_safe_mode_global_tools(global_tools);
+    record_safe_mode_global_tool_urls(global_urls);
 
     Ok(aliases)
 }
@@ -5297,14 +5326,25 @@ pub(crate) fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
 /// carry options of its own for a tool that global config declares too, so the
 /// project's record wins in [`is_safe_mode_project_tool`].
 pub(crate) fn record_safe_mode_tool(ba: &BackendArg, project: bool) {
-    let tools = if project {
-        &SAFE_MODE_PROJECT_TOOLS
-    } else {
-        &SAFE_MODE_GLOBAL_TOOLS
-    };
-    let mut tools = tools.lock().unwrap();
-    tools.insert(ba.short.clone());
-    tools.insert(ba.full_without_opts());
+    let names = BTreeSet::from([ba.short.clone(), ba.full_without_opts()]);
+    if project {
+        record_safe_mode_project_tools(names);
+        return;
+    }
+    // As for what `load_aliases` records, global config vouches for the URL
+    // the key names, not for one an older install saved for the name.
+    record_safe_mode_global_tool_urls(
+        crate::backend::url_logins::tool_key_login_url_without_credentials(&ba.full_without_opts())
+            .into_iter()
+            .collect(),
+    );
+    record_safe_mode_global_tools(names);
+}
+
+/// Adds to the tools recorded for [`is_safe_mode_global_tool`], as
+/// [`record_safe_mode_project_tools`] does for project tools.
+pub(crate) fn record_safe_mode_global_tools(tools: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOLS.lock().unwrap().extend(tools);
 }
 
 #[cfg(test)]
@@ -5344,18 +5384,40 @@ mod safe_mode_project_tools_tests {
         assert!(!is_safe_mode_project_tool(&unrecorded));
         assert!(safe_mode_withholds_credentials(&unrecorded));
     }
+
+    #[test]
+    fn only_a_tool_global_config_declares_is_a_global_tool() {
+        record_safe_mode_global_tools(BTreeSet::from(["http:global-declared-tool".to_string()]));
+        assert!(is_safe_mode_global_tool(&BackendArg::from(
+            "http:global-declared-tool"
+        )));
+        assert!(!is_safe_mode_global_tool(&BackendArg::from(
+            "http:inactive-undeclared-tool"
+        )));
+    }
+
+    #[test]
+    fn a_global_request_for_a_project_tool_is_not_a_global_config_tool() {
+        record_safe_mode_project_tools(BTreeSet::from(
+            ["http:project-and-global-tool".to_string()],
+        ));
+        let request = |tool: &str| {
+            crate::toolset::ToolRequest::new(
+                Arc::new(BackendArg::from(tool)),
+                "1.0.0",
+                ToolSource::MiseToml(global_config_path()),
+            )
+            .unwrap()
+        };
+        assert!(!request("http:project-and-global-tool").is_global_config_tool());
+        assert!(request("http:global-only-tool").is_global_config_tool());
+    }
 }
 
 /// The tools that project config declares or aliases, recorded in safe mode by
 /// [`load_aliases`] and [`record_safe_mode_tool`]; see
 /// [`is_safe_mode_project_tool`].
 static SAFE_MODE_PROJECT_TOOLS: std::sync::Mutex<BTreeSet<String>> =
-    std::sync::Mutex::new(BTreeSet::new());
-
-/// The tools that global or system config declares or aliases, recorded in safe
-/// mode by [`load_aliases`] and [`record_safe_mode_tool`]; see
-/// [`safe_mode_withholds_credentials`].
-static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
     std::sync::Mutex::new(BTreeSet::new());
 
 /// Whether, in safe mode, project config requests `ba`: declares or aliases it, or
@@ -5377,12 +5439,41 @@ pub(crate) fn is_safe_mode_project_tool(ba: &BackendArg) -> bool {
 /// them: every other tool's options may come from config nobody reviewed, including
 /// one that nothing recorded yet.
 pub(crate) fn safe_mode_withholds_credentials(ba: &BackendArg) -> bool {
-    is_safe_mode_project_tool(ba) || !safe_mode_tools_name(&SAFE_MODE_GLOBAL_TOOLS, ba)
+    is_safe_mode_project_tool(ba) || !is_safe_mode_global_tool(ba)
 }
 
 fn safe_mode_tools_name(tools: &std::sync::Mutex<BTreeSet<String>>, ba: &BackendArg) -> bool {
     let tools = tools.lock().unwrap();
     tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
+}
+
+/// The tools that global or system config declares or maps to a backend,
+/// recorded in safe mode by [`load_aliases`] and [`record_safe_mode_tool`]; see
+/// [`is_safe_mode_global_tool`] and [`safe_mode_withholds_credentials`].
+static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether, in safe mode, global or system config declares or aliases `ba`.
+/// Work that runs outside a tool's request (`mise outdated --inactive`, say)
+/// has only this to tell an operator's tool from one nobody asked for.
+pub(crate) fn is_safe_mode_global_tool(ba: &BackendArg) -> bool {
+    safe_mode_tools_name(&SAFE_MODE_GLOBAL_TOOLS, ba)
+}
+
+/// The URLs that tool keys and backend aliases of global or system config
+/// fetch, recorded in safe mode by [`load_aliases`].
+static SAFE_MODE_GLOBAL_TOOL_URLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Adds to the URLs recorded for [`is_safe_mode_global_tool_url`].
+pub(crate) fn record_safe_mode_global_tool_urls(urls: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().extend(urls);
+}
+
+/// Whether, in safe mode, a tool key or backend alias of global or system
+/// config fetches `url`.
+pub(crate) fn is_safe_mode_global_tool_url(url: &str) -> bool {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().contains(url)
 }
 
 fn load_shell_aliases(config_files: &ConfigMap) -> Result<EnvWithSources> {
@@ -10724,6 +10815,16 @@ fn included_task_definitions(
 }
 
 /// The tracked configs this process has parsed, by path, with the state they were read in.
+/// The tracked configs a command loaded.
+pub(crate) struct TrackedConfigFiles {
+    pub(crate) files: ConfigMap,
+    /// Tracked configs that exist but that this process could not read: untrusted here (a
+    /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
+    /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
+    /// config wants must leave things alone while any is listed.
+    pub(crate) unread: Vec<PathBuf>,
+}
+
 type TrackedParse = (
     TrackedStamp,
     std::result::Result<Arc<dyn ConfigFile>, TrackedFailure>,

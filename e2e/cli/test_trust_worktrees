@@ -118,3 +118,8 @@ assert_contains "mise trust --worktrees 2>&1" "trusted ~/workdir/nested-grant in
 rm mise.toml
 mise trust
 assert_contains "mise untrust 2>&1" "~/workdir/nested-grant is trusted in all worktrees"
+# and the warning names the root, so the command it gives removes that grant
+assert_contains "mise trust 2>&1 && mise untrust 2>&1" "mise trust --untrust --worktrees '$(pwd -P)'\`"
+assert_contains "mise trust --untrust --worktrees $(pwd -P) 2>&1" "untrusted ~/workdir/nested-grant in all worktrees"
+mise trust
+assert_not_contains "mise untrust 2>&1" "trusted in all worktrees"

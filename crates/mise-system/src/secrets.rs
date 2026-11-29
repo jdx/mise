@@ -257,12 +257,9 @@ impl SecretValues {
             TeraEngine::V2(tera) => self.register_v2(tera, deferred),
             TeraEngine::V1(tera) => self.register_v1(tera, deferred),
         };
-        let rendered = crate::host::render_config_str(
-            &mut tera,
-            input,
-            config.bootstrap_tera_ctx(config_path),
-            config_path,
-        );
+        let mut context = config.bootstrap_tera_ctx(config_path).clone();
+        crate::host_context::insert(&mut context);
+        let rendered = crate::host::render_config_str(&mut tera, input, &context, config_path);
         self.finish_render(Some(config), used, rendered)
     }
 
@@ -311,6 +308,7 @@ impl SecretValues {
         }
         context.insert("config_root", &base.to_string_lossy());
         context.insert("target", &target.to_string_lossy());
+        crate::host_context::insert(&mut context);
         let rendered = match config {
             Some((_, config_path)) => crate::host::render_config_str(
                 &mut TeraEngine::V2(Box::new(tera)),
