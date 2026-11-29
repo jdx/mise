@@ -696,43 +696,82 @@ fn refuse(path: &Path, meta: &std::fs::Metadata) -> eyre::Report {
     )
 }
 
-/// Checks that only root can change `path` or what it resolves to: each
-/// component of the path as written, and each component of the path it
-/// resolves to. A symbolic link on the way, such as macOS's `/var`, is
-/// followed only when root owns the link and its directory. A sticky
-/// directory such as `/tmp` is refused: another user could have created
-/// what sits in it.
+/// Checks that only root can change `path` or what it resolves to. The path
+/// is resolved one component at a time, the way the kernel does, and every
+/// directory and file entered on the way must be root's alone, including the
+/// directories inside a link's target. A symbolic link, such as macOS's
+/// `/var`, is followed only when root owns it. A sticky directory such as
+/// `/tmp` is refused: another user could have created what sits in it.
 #[cfg(unix)]
 pub fn check_root_only_path(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    walk_path(path, |_, meta| {
+        if meta.file_type().is_symlink() {
+            // Linux reports every link as mode 0777, and a link's own mode
+            // means nothing: only a writer of its directory, which was
+            // checked before it, can replace it
+            meta.uid() == 0
+        } else {
+            root_only(meta)
+        }
+    })
+    .map(|_| ())
+}
+
+/// Resolves `path` component by component, asking `trusted` about each
+/// directory entered, each link followed, and the final file, root first.
+/// Returns the resolved path.
+#[cfg(unix)]
+fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -> Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    // the most links the kernel follows while resolving one path
+    const MAX_LINKS: usize = 40;
     if !path.is_absolute() {
         bail!("{} is not an absolute path", path.display());
     }
-    let check = |path: &Path| -> Result<()> {
-        // root first, so the first refusal names the outermost problem
-        for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let link = std::fs::symlink_metadata(component)
-                .wrap_err_with(|| format!("checking {}", component.display()))?;
-            // Linux reports every link as mode 0777, and a link's own mode
-            // means nothing: only a writer of its directory, checked as the
-            // previous component, can replace it
-            {
-                use std::os::unix::fs::MetadataExt;
-                if link.file_type().is_symlink() && link.uid() != 0 {
-                    return Err(refuse(component, &link));
+    let check = |path: &Path| -> Result<std::fs::Metadata> {
+        let meta = std::fs::symlink_metadata(path)
+            .wrap_err_with(|| format!("checking {}", path.display()))?;
+        if !trusted(path, &meta) {
+            return Err(refuse(path, &meta));
+        }
+        Ok(meta)
+    };
+    let mut resolved = PathBuf::from("/");
+    check(&resolved)?;
+    let mut pending: VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        match component.components().next() {
+            Some(Component::RootDir) => resolved = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                let meta = check(&next)?;
+                if meta.file_type().is_symlink() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        bail!("resolving {}: too many symbolic links", path.display());
+                    }
+                    let target = std::fs::read_link(&next)
+                        .wrap_err_with(|| format!("reading {}", next.display()))?;
+                    for c in target.components().rev() {
+                        pending.push_front(PathBuf::from(c.as_os_str()));
+                    }
+                } else {
+                    resolved = next;
                 }
             }
-            let meta = std::fs::metadata(component)
-                .wrap_err_with(|| format!("checking {}", component.display()))?;
-            if !root_only(&meta) {
-                return Err(refuse(component, &meta));
-            }
+            _ => {}
         }
-        Ok(())
-    };
-    check(path)?;
-    let resolved =
-        std::fs::canonicalize(path).wrap_err_with(|| format!("resolving {}", path.display()))?;
-    check(&resolved)
+    }
+    Ok(resolved)
 }
 
 /// [`check_root_only_path`] for a file that must not itself be a link.
@@ -1304,6 +1343,45 @@ pub fn installed_service_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS's `/etc` is a root-owned link to `/private/etc`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_owned_system_links_are_followed() {
+        check_root_only_path(Path::new("/etc")).unwrap();
+        assert!(check_root_only_path(Path::new("/private/tmp")).is_err());
+    }
+
+    /// A link whose target passes through a directory others can write is
+    /// refused, even when the link and the final directory are both safe.
+    #[cfg(unix)]
+    #[test]
+    fn walk_checks_directories_inside_link_targets() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let safe = base.join("safe");
+        let open = base.join("open");
+        std::fs::create_dir(&safe).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&safe, open.join("bridge")).unwrap();
+        symlink(open.join("bridge"), base.join("pull")).unwrap();
+        symlink(&safe, base.join("direct")).unwrap();
+        // only what is inside the temporary directory is judged
+        let trusted = |path: &Path, meta: &std::fs::Metadata| {
+            !path.starts_with(&base) || meta.file_type().is_symlink() || meta.mode() & 0o022 == 0
+        };
+        let err = walk_path(&base.join("pull"), trusted).unwrap_err();
+        assert!(err.to_string().contains("open"), "{err}");
+        assert_eq!(walk_path(&base.join("direct"), trusted).unwrap(), safe);
+        assert_eq!(
+            walk_path(&base.join("direct/../safe"), trusted).unwrap(),
+            safe
+        );
+    }
 
     #[cfg(unix)]
     #[test]

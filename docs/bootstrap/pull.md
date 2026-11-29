@@ -247,7 +247,8 @@ The design follows from that:
 - **Root-owned inputs.** When `run` runs as root, it refuses a pull directory,
   pin, or signers file that belongs to another user or that another user can
   write, including any directory above them. A symbolic link on the way, such
-  as `/var` on macOS, is followed only when root owns it, and the pin and
+  as `/var` on macOS, is followed only when root owns it, and every directory
+  its target passes through is checked the same way. The pin and
   signers file cannot be links themselves. The same applies to the mise
   executable at `install`.
 - **Root-owned tools.** As root, `git`, `ssh-keygen`, and the `ssh` that Git
