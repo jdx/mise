@@ -131,9 +131,11 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   [state directory](/directories.html), normally
   `~/.local/state/mise/bootstrap-user/config`, which only the account can
   read, and applies the part from there, without hooks. Dotfiles linked from
-  the repository link into that copy, which the first such part of each run
-  replaces, so a relative [repository](/bootstrap/repos.html) cloned into it
-  is cloned again on the next run. The account never reads root's checkout, and root never writes into
+  the repository link into that copy. The first such part of each run
+  replaces it, and each later part refreshes the files root's checkout has,
+  so a relative [repository](/bootstrap/repos.html) cloned into it stays for
+  the rest of the run and is cloned again on the next. The account never
+  reads root's checkout, and root never writes into
   a directory the account owns, so root never works in a Homebrew prefix or
   home directory that the account could redirect. The account's own global
   config is not loaded: only the verified checkout applies. Secret inputs

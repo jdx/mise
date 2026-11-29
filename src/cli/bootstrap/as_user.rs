@@ -2,6 +2,7 @@
 //! that account is and how mise starts as it are in
 //! `mise_system::bootstrap_user`; this module starts the part and runs it.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
@@ -59,6 +60,35 @@ pub(super) struct PartFlags {
     pub prune_dotfiles: bool,
 }
 
+/// Moves every entry of `src` into `dest`, replacing what `dest` has at the
+/// same path and keeping entries only `dest` has.
+fn overlay(src: &Path, dest: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(src).wrap_err_with(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let existing = std::fs::symlink_metadata(&to).ok();
+        if entry.file_type()?.is_dir() {
+            match existing {
+                Some(meta) if meta.is_dir() => {
+                    overlay(&from, &to)?;
+                    continue;
+                }
+                Some(_) => std::fs::remove_file(&to)?,
+                None => {}
+            }
+        } else if let Some(meta) = existing {
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&to)?;
+            } else {
+                std::fs::remove_file(&to)?;
+            }
+        }
+        std::fs::rename(&from, &to).wrap_err_with(|| format!("updating {}", to.display()))?;
+    }
+    Ok(())
+}
+
 impl PartFlags {
     fn args(self) -> Vec<&'static str> {
         [
@@ -84,7 +114,7 @@ impl BootstrapAsUser {
         }
         // A stable directory of the account's own, not a temporary one: a
         // dotfile linked from the copy must keep working after this run.
-        // Each part replaces the copy with the one root sends.
+        // Each part refreshes the copy from the one root sends.
         let base = crate::dirs::STATE.join("bootstrap-user");
         std::fs::create_dir_all(&base).wrap_err_with(|| format!("creating {}", base.display()))?;
         #[cfg(unix)]
@@ -100,9 +130,11 @@ impl BootstrapAsUser {
         #[cfg(unix)]
         bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
         let config = ceiling.join("config");
-        // Only the first part of a root run replaces the copy: a later part
-        // must still find what an earlier one put there, such as a
-        // repository that `[bootstrap.repos]` cloned into the project.
+        // The first part of a root run replaces the copy. A later part lays
+        // root's copy over it: files root's checkout has, which a root hook
+        // may have changed since, are refreshed, and what an earlier part
+        // added, such as a repository `[bootstrap.repos]` cloned into the
+        // project, stays.
         let run_file = ceiling.join("run");
         let same_run =
             config.is_dir() && std::fs::read_to_string(&run_file).is_ok_and(|run| run == self.run);
@@ -127,6 +159,8 @@ impl BootstrapAsUser {
                 std::fs::remove_dir_all(&old)?;
             }
             std::fs::write(&run_file, &self.run)?;
+        } else if !self.dry_run {
+            overlay(staging.path(), &config)?;
         }
         // kept until the part finishes; a staging copy that replaced the
         // live one has been renamed away already

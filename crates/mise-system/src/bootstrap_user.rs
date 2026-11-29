@@ -180,6 +180,7 @@ impl BootstrapUser {
 
 /// What the account's mise keeps from root's environment: the search path,
 /// so it finds the same programs, and how mise displays and logs.
+#[cfg(unix)]
 const PASSED_ENV: &[&str] = &[
     "PATH",
     "TERM",

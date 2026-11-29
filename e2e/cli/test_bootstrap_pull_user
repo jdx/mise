@@ -89,14 +89,15 @@ assert "cat '$state/bootstrap-user/config/dotfile'" "hello"
 # the account's copy is its own
 assert "stat -c %a '$state/bootstrap-user' 2>/dev/null || stat -f %Lp '$state/bootstrap-user'" "700"
 
-# a later part of the same run keeps the copy, and what a part added to it,
-# such as a repository cloned into the project
+# a later part of the same run refreshes the copy from root's checkout, which
+# a root hook may have changed, and keeps what a part added to it, such as a
+# repository cloned into the project
 echo cloned >"$state/bootstrap-user/config/from-a-part"
 echo again >"$config/dotfile"
 tar -C "$config" -cf "$PWD/config.tar" .
 assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run one <'$PWD/config.tar'"
 assert "cat '$state/bootstrap-user/config/from-a-part'" "cloned"
-assert "cat ~/.as-user-dotfile" "hello"
+assert "cat ~/.as-user-dotfile" "again"
 # the next run replaces it
 assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run two <'$PWD/config.tar'"
 assert "cat ~/.as-user-dotfile" "again"
