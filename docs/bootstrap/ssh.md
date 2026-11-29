@@ -138,7 +138,10 @@ entry for the user you log in as is refused when:
   that needed two keys (`AuthenticationMethods publickey,publickey`) needs
   both kept. Or
 - sshd does not expose them, the file authorizes at least one key now, and
-  none of those keys stays.
+  none of those keys stays. Or
+- sshd does not expose them, or exposes one mise cannot read, and the file
+  has a line mise cannot read as a key, such as a key type it does not know.
+  Exact mode removes that line, and it may be the one you log in with.
 
 A key stays only when the lines that authorize it now come first among its declared lines, with the same options and in the same order; a new line for that key goes after them. sshd uses the first line for a key that lets the client in, so a changed, reordered, or inserted line may change which one applies. Adding
 `from=` or `restrict` to the key you log in with may refuse your next login,

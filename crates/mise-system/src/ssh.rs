@@ -485,10 +485,15 @@ pub(crate) fn ensure_content(current: Option<&str>, declared: &[AuthorizedKey]) 
 /// Why an `exact` apply could lock out the user running it, if it could.
 ///
 /// `session` holds the keys this SSH session logged in with, when sshd
-/// exposes them (`ExposeAuthInfo`); otherwise any key authorized now counts.
+/// exposes them (`ExposeAuthInfo`) and mise can read every one of them;
+/// otherwise any key authorized now counts. `unreadable` is the number of
+/// lines in the file now that mise cannot read as keys: an exact apply drops
+/// them, and without the session's keys mise cannot tell that the login does
+/// not use one.
 pub(crate) fn lockout_reason(
     declared: &[AuthorizedKey],
     current: &[AuthorizedKey],
+    unreadable: usize,
     session: Option<&[AuthorizedKey]>,
 ) -> Option<String> {
     // A key keeps working when its grants in the file now open its declared
@@ -537,6 +542,11 @@ pub(crate) fn lockout_reason(
         return Some(format!(
             "this session logged in with {}, which the declared keys drop or authorize with other options",
             lost.join(", ")
+        ));
+    }
+    if unreadable > 0 {
+        return Some(format!(
+            "the file has {unreadable} line(s) mise cannot read as keys, which an exact apply removes; this session may log in with one of them"
         ));
     }
     if current.is_empty() || current.iter().any(kept) {
@@ -894,16 +904,16 @@ fn remote_session() -> bool {
 }
 
 /// The keys this SSH session authenticated with, from the file sshd names
-/// in `SSH_USER_AUTH` when `ExposeAuthInfo yes` is set.
+/// in `SSH_USER_AUTH` when `ExposeAuthInfo yes` is set. `None` when there is
+/// no such file or mise cannot read one of its keys, so the guard does not
+/// decide from part of the login.
 fn session_keys() -> Option<Vec<AuthorizedKey>> {
     let path = std::env::var_os("SSH_USER_AUTH")?;
     let text = std::fs::read_to_string(path).ok()?;
-    Some(
-        text.lines()
-            .filter_map(|line| line.strip_prefix("publickey "))
-            .filter_map(|key| parse_existing_line(key).ok().flatten())
-            .collect(),
-    )
+    text.lines()
+        .filter_map(|line| line.strip_prefix("publickey "))
+        .map(|key| parse_existing_line(key).ok().flatten())
+        .collect()
 }
 
 impl AuthorizedKeysRequest {
@@ -1051,7 +1061,12 @@ impl AuthorizedKeysRequest {
             return None;
         }
         let session = session_keys();
-        lockout_reason(&self.declared, &self.current_keys, session.as_deref())
+        lockout_reason(
+            &self.declared,
+            &self.current_keys,
+            self.unreadable_lines,
+            session.as_deref(),
+        )
     }
 
     pub fn plan(&self) -> Result<ResourcePlan> {
@@ -1509,16 +1524,26 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
     warn_about_current(requests);
     for request in &requests.authorized_keys {
         let (_, removed) = request.changes();
-        if request.mode != AuthorizedKeysMode::Exact || removed.is_empty() {
+        if request.mode != AuthorizedKeysMode::Exact
+            || (removed.is_empty() && request.unreadable_lines == 0)
+        {
             continue;
         }
-        warn!(
-            "ssh: exact authorized_keys for {} removes {} key(s) the config does not declare:",
-            request.user,
-            removed.len()
-        );
+        if !removed.is_empty() {
+            warn!(
+                "ssh: exact authorized_keys for {} removes {} key(s) the config does not declare:",
+                request.user,
+                removed.len()
+            );
+        }
         for key in &removed {
             warn!("ssh:   - {}", key.describe());
+        }
+        if request.unreadable_lines > 0 {
+            warn!(
+                "ssh: exact authorized_keys for {} also removes {} line(s) mise cannot read as keys",
+                request.user, request.unreadable_lines
+            );
         }
         if let (Some(current), Some(backup)) = (&request.current, &request.backup) {
             if dry_run {
@@ -1769,41 +1794,41 @@ mod tests {
     fn lockout_guard() {
         let declared = vec![key(ED25519)];
         // an authorized key stays: fine
-        assert!(lockout_reason(&declared, &[key(ED25519), key(ECDSA)], None).is_none());
+        assert!(lockout_reason(&declared, &[key(ED25519), key(ECDSA)], 0, None).is_none());
         // none of the current keys stays
-        assert!(lockout_reason(&declared, &[key(ECDSA)], None).is_some());
+        assert!(lockout_reason(&declared, &[key(ECDSA)], 0, None).is_some());
         // nothing authorized now: no key to lose
-        assert!(lockout_reason(&declared, &[], None).is_none());
+        assert!(lockout_reason(&declared, &[], 0, None).is_none());
         // the session's own key decides when sshd exposes it
-        assert!(lockout_reason(&declared, &[key(ED25519)], Some(&[key(ECDSA)])).is_some());
-        assert!(lockout_reason(&declared, &[key(ECDSA)], Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&declared, &[key(ED25519)], 0, Some(&[key(ECDSA)])).is_some());
+        assert!(lockout_reason(&declared, &[key(ECDSA)], 0, Some(&[key(ED25519)])).is_none());
         // every key a multi-key login used must stay
         let both = [key(ED25519), key(ECDSA)];
-        assert!(lockout_reason(&declared, &both, Some(&both)).is_some());
-        assert!(lockout_reason(&both, &both, Some(&both)).is_none());
+        assert!(lockout_reason(&declared, &both, 0, Some(&both)).is_some());
+        assert!(lockout_reason(&both, &both, 0, Some(&both)).is_none());
         // the same key with new restrictions may refuse the next login
         let restricted = vec![key(&format!("from=\"10.0.0.0/8\" {ED25519}"))];
-        assert!(lockout_reason(&restricted, &[key(ED25519)], Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&restricted, &[key(ED25519)], None).is_some());
-        assert!(lockout_reason(&restricted, &restricted, Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&restricted, &[key(ED25519)], 0, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&restricted, &[key(ED25519)], 0, None).is_some());
+        assert!(lockout_reason(&restricted, &restricted, 0, Some(&[key(ED25519)])).is_none());
         // with an open and a restricted grant of one key, keeping only the
         // restricted one may refuse the client
         let two_grants = [key(ED25519), restricted[0].clone()];
-        assert!(lockout_reason(&restricted, &two_grants, Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&restricted, &two_grants, None).is_some());
-        assert!(lockout_reason(&two_grants, &two_grants, Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&restricted, &two_grants, 0, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&restricted, &two_grants, 0, None).is_some());
+        assert!(lockout_reason(&two_grants, &two_grants, 0, Some(&[key(ED25519)])).is_none());
         // the same grants in another order change which one sshd uses
         let reversed = [two_grants[1].clone(), two_grants[0].clone()];
-        assert!(lockout_reason(&reversed, &two_grants, Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&reversed, &two_grants, None).is_some());
+        assert!(lockout_reason(&reversed, &two_grants, 0, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&reversed, &two_grants, 0, None).is_some());
         // a new grant ahead of the current one changes the grant sshd uses
         let verify = key(&format!("verify-required {ED25519}"));
         let no_verify = key(&format!("no-verify-required {ED25519}"));
         let ahead = [verify.clone(), no_verify.clone()];
         let behind = [no_verify.clone(), verify];
         let only_no_verify = std::slice::from_ref(&no_verify);
-        assert!(lockout_reason(&ahead, only_no_verify, Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&ahead, only_no_verify, None).is_some());
+        assert!(lockout_reason(&ahead, only_no_verify, 0, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&ahead, only_no_verify, 0, None).is_some());
         // nor between two grants it keeps, which a client that one `from=`
         // refuses would reach
         let ranged = key(&format!("from=\"10.0.0.0/8\",no-verify-required {ED25519}"));
@@ -1813,19 +1838,25 @@ mod tests {
             key(&format!("verify-required {ED25519}")),
             no_verify.clone(),
         ];
-        assert!(lockout_reason(&between, &now, Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&between, &now, None).is_some());
+        assert!(lockout_reason(&between, &now, 0, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&between, &now, 0, None).is_some());
         let after = [
             ranged,
             no_verify.clone(),
             key(&format!("verify-required {ED25519}")),
         ];
-        assert!(lockout_reason(&after, &now, Some(&[key(ED25519)])).is_none());
-        assert!(lockout_reason(&behind, &[no_verify], Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&after, &now, 0, Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&behind, &[no_verify], 0, Some(&[key(ED25519)])).is_none());
         // a repeated identical grant does not count as another order
         let repeated = [key(ED25519), key(ED25519), restricted[0].clone()];
-        assert!(lockout_reason(&two_grants, &repeated, Some(&[key(ED25519)])).is_none());
-        assert!(lockout_reason(&two_grants, &repeated, None).is_none());
+        assert!(lockout_reason(&two_grants, &repeated, 0, Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&two_grants, &repeated, 0, None).is_none());
+
+        // a line mise cannot read may be how this session logs in: an exact
+        // apply drops it, so only a fully read session can clear it
+        assert!(lockout_reason(&declared, &[key(ED25519)], 1, None).is_some());
+        assert!(lockout_reason(&declared, &[], 1, None).is_some());
+        assert!(lockout_reason(&declared, &[key(ED25519)], 1, Some(&[key(ED25519)])).is_none());
     }
 
     #[test]

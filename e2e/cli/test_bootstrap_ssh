@@ -109,6 +109,16 @@ assert_contains "cat '$keys'" "jdx@bamboo-tpm"
 assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes --force"
 assert "grep -v '^#' '$keys'" "$A jdx@secretive"
 
+# a line mise cannot read as a key may be how this session logs in
+echo "sk-unknown-key-type AAAA jdx@future" >>"$keys"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "also removes 1 line(s) mise cannot read as keys"
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap ssh apply --yes" "cannot read as keys"
+assert_contains "cat '$keys'" "jdx@future"
+# the session's own key, read in full, clears it
+printf 'publickey %s\n' "$A" >"$HOME/session-auth"
+assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes"
+assert_not_contains "cat '$keys'" "jdx@future"
+
 # --- bad declarations -----------------------------------------------------
 
 cat <<EOF >mise.toml
