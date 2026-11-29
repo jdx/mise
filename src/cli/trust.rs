@@ -6,7 +6,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{Settings, config_file, config_files_in_dir, is_global_config};
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
-use crate::ui::style::display_path_escaped;
+use crate::ui::style::{self, display_path_escaped};
 use crate::{config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
@@ -686,6 +686,27 @@ pub(super) fn untrust_config_file(
     Ok(())
 }
 
+/// The hint that tells a user who named a link to a task script to approve its target instead.
+/// On Unix the command quotes `target` for bash and zsh with [`shell_arg`]. On Windows, where
+/// PowerShell and cmd.exe read those quotes differently, the path is quoted only for the shell
+/// `MISE_SHELL` names, as the `mise untrust` hint does; when no quoting is known to be safe there,
+/// the hint names the path on its own, with control characters escaped, and prints no command.
+fn script_target_hint(target: &Path, windows: bool) -> String {
+    let argument = if windows {
+        config_file::shell_path_argument(target)
+    } else {
+        Some(shell_arg(target))
+    };
+    let lead = "If a task runs it as its script, approve the file it leads to instead:";
+    match argument {
+        Some(arg) => format!("{lead} `mise trust {arg}`"),
+        None => format!(
+            "{lead} run `mise trust` with the path {}, quoted for your shell.",
+            style::escape_controls(&target.display().to_string())
+        ),
+    }
+}
+
 /// `path` as one argument for a command printed to the terminal, decoding back to the same path
 /// when pasted. A plain path is single-quoted, so no part of it, such as a brace expression, is
 /// expanded. A path with a control character or, on Unix, bytes that are not UTF-8 is written in
@@ -964,12 +985,10 @@ impl Trust {
             && !config::has_own_config_filename(path)
             && config_file::ensure_script_trust_can_approve(path).is_ok();
         let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        match path.canonicalize() {
-            Ok(target) if in_project_link && target.is_file() && target != written => eyre::eyre!(
-                "{err}\nIf a task runs it as its script, approve the file it leads to instead: \
-                 mise trust {}",
-                shell_arg(&target)
-            ),
+        match dunce::canonicalize(path) {
+            Ok(target) if in_project_link && target.is_file() && target != written => {
+                eyre::eyre!("{err}\n{}", script_target_hint(&target, cfg!(windows)))
+            }
             _ => err,
         }
     }
@@ -1266,6 +1285,33 @@ mod tests {
             r"$'/tmp/it\'s\\\x1b'"
         );
         assert_eq!(shell_arg(Path::new("/tmp/\u{9b}")), r"$'/tmp/\xc2\x9b'");
+    }
+
+    #[test]
+    fn script_target_hint_quotes_for_bash_on_unix() {
+        assert_eq!(
+            script_target_hint(Path::new("/work/it's here/build.sh"), false),
+            "If a task runs it as its script, approve the file it leads to instead: \
+             `mise trust '/work/it'\\''s here/build.sh'`"
+        );
+        let hint = script_target_hint(Path::new("/work/a\x1b[2Jb.sh"), false);
+        assert!(
+            hint.ends_with(r"`mise trust $'/work/a\x1b[2Jb.sh'`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn script_target_hint_names_the_path_alone_on_windows() {
+        // A control character has no quoting that is safe in every Windows shell, whatever
+        // `MISE_SHELL` names, so the hint prints the path escaped and no command to paste.
+        let hint = script_target_hint(Path::new("C:\\work\\it's\x1b[2J & x.ps1"), true);
+        assert_eq!(
+            hint,
+            "If a task runs it as its script, approve the file it leads to instead: run \
+             `mise trust` with the path C:\\work\\it's\\u{1b}[2J & x.ps1, quoted for your shell."
+        );
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
     }
 
     #[cfg(unix)]

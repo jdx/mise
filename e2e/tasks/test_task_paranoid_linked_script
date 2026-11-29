@@ -321,7 +321,7 @@ file = "{{ config_root }}/.tlink"
 TOML
 mise trust mise.toml
 assert_not_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
-assert_fail_contains "mise trust .tlink 2>&1" "approve the file it leads to instead: mise trust '$(pwd -P)/scripts/tplain.sh'"
+assert_fail_contains "mise trust .tlink 2>&1" "approve the file it leads to instead: \`mise trust '$(pwd -P)/scripts/tplain.sh'\`"
 assert_contains "mise trust '$(pwd -P)/scripts/tplain.sh' 2>&1" "mise trusted"
 assert_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
 assert_contains "mise run tdeploy x" "ran x"
