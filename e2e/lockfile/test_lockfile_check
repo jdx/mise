@@ -171,7 +171,7 @@ asset_pattern = "hello-world-1.0.0.tar.gz"
 additional_asset_patterns = ["fd-8.7.0.tar.gz"]
 TOML
 cat <<'TOML' >good.lock
-lockfile_version = 4
+lockfile_version = 5
 
 [[tools."github:jdx/mise-test-fixtures"]]
 version = "1.0.0"
@@ -208,7 +208,7 @@ version = "1.0.0"
 platforms.macos-arm64.asset_pattern = "hello-world-1.0.0.tar.gz"
 TOML
 cat <<'TOML' >mise.lock
-lockfile_version = 4
+lockfile_version = 5
 
 [[tools."github:jdx/mise-test-fixtures"]]
 version = "1.0.0"

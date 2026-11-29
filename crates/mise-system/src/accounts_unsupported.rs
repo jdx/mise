@@ -25,6 +25,20 @@ pub struct UserRequest {
     pub groups: Option<BTreeSet<String>>,
 }
 
+impl UserRequest {
+    /// A user that `[bootstrap.users]` declares absent, for tests elsewhere in
+    /// the crate.
+    #[cfg(test)]
+    pub(crate) fn absent(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            state: AccountState::Absent,
+            group: None,
+            groups: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AccountRequests {
     pub groups: Vec<GroupRequest>,

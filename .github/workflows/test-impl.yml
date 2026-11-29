@@ -47,7 +47,10 @@ jobs:
       full-ci: ${{ steps.classify.outputs.full-ci }}
       deps-changed: ${{ steps.deps.outputs.deps-changed }}
       # 'true' runs the Windows jobs on the self-hosted pool, anything else on windows-latest.
-      windows-self-hosted: ${{ steps.windows-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
+      windows-self-hosted: ${{ steps.self-hosted-queue.outputs.windows-self-hosted || steps.windows-runner.outputs.windows-self-hosted }}
+      # 'true' runs unit-macos on the self-hosted Mac minis (label jdx-mac-trusted-v1),
+      # anything else on Namespace (trusted) or macos-latest.
+      macos-self-hosted: ${{ steps.self-hosted-queue.outputs.macos-self-hosted || steps.macos-runner.outputs.macos-self-hosted }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -111,26 +114,49 @@ jobs:
           echo "windows-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
           echo "Windows jobs: self-hosted=$SELF_HOSTED (trusted=${{ inputs.trusted }}, windows-hosted=${{ inputs.windows-hosted }}, WINDOWS_SELF_HOSTED=${{ vars.WINDOWS_SELF_HOSTED }})"
 
-      # Overflow to hosted runners when the self-hosted queue is deep. GitHub has no
-      # "queued jobs by label" API and listing runners needs admin rights, so walk the
-      # oldest in-flight runs of the test workflow (2 + MAX_RUNS requests, plus one
-      # for every 100 runs in flight past the first 100 of a status) and measure
-      # how long the oldest job still queued for the label has waited. A failed
-      # request, an empty result or a parse failure ends the step without an
-      # override, which leaves the self-hosted decision above.
-      # So does a request that stalls: the step's own time limit fails the step,
-      # which continue-on-error passes over, where the job's limit would cancel
-      # the job and skip every job that needs it.
+      # unit-macos uses the self-hosted Mac minis only for trusted runs with
+      # MACOS_SELF_HOSTED=true. Unset or anything else keeps the Namespace and
+      # GitHub-hosted runners. A job queued for the Macs longer than the threshold
+      # below sends later runs to Namespace, but turn it off before taking the Macs
+      # offline: jobs already queued for an offline self-hosted runner still wait.
+      - name: Choose macOS runner
+        id: macos-runner
+        env:
+          TRUSTED: ${{ inputs.trusted }}
+          MACOS_SELF_HOSTED: ${{ vars.MACOS_SELF_HOSTED }}
+        run: |
+          # Compared in the shell: expression comparisons ignore case, and only
+          # exactly "true" opts in.
+          SELF_HOSTED=false
+          if [ "$TRUSTED" = true ] && [ "$MACOS_SELF_HOSTED" = true ]; then
+            SELF_HOSTED=true
+          fi
+          echo "macos-self-hosted=$SELF_HOSTED" >> "$GITHUB_OUTPUT"
+          echo "macOS jobs: self-hosted=$SELF_HOSTED (trusted=$TRUSTED, MACOS_SELF_HOSTED=$MACOS_SELF_HOSTED)"
+
+      # Overflow to hosted runners when a self-hosted queue is deep, for each label
+      # whose self-hosted decision above is 'true'. GitHub has no "queued jobs by
+      # label" API and listing runners needs admin rights, so walk the oldest
+      # in-flight runs of the test workflow (2 + MAX_RUNS requests, plus one for
+      # every 100 runs in flight past the first 100 of a status) and measure, per
+      # label, how long the oldest job still queued for it has waited. Each run's
+      # jobs are read once for both labels.
+      # A failed request, an empty result or a parse failure ends the step without
+      # an override, which leaves the self-hosted decisions above. So does a
+      # request that stalls: the step's own time limit fails the step, which
+      # continue-on-error passes over, where the job's limit would cancel the job
+      # and skip every job that needs it.
       # Only API data is used here; nothing from the checkout runs with this token.
-      - name: Check Windows queue depth
-        id: windows-queue
-        if: ${{ inputs.trusted && !inputs.windows-hosted && vars.WINDOWS_SELF_HOSTED == 'true' }}
+      - name: Check self-hosted queue depth
+        id: self-hosted-queue
+        if: ${{ steps.windows-runner.outputs.windows-self-hosted == 'true' || steps.macos-runner.outputs.macos-self-hosted == 'true' }}
         continue-on-error: true
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RUNNER_LABEL: jdx-win-trusted-v1
+          WINDOWS_SELF_HOSTED: ${{ steps.windows-runner.outputs.windows-self-hosted }}
+          MACOS_SELF_HOSTED: ${{ steps.macos-runner.outputs.macos-self-hosted }}
           # Fall back to hosted runners when the oldest queued job has waited longer than this.
           MAX_WAIT_MINUTES: "15"
           MAX_RUNS: "8"
@@ -145,6 +171,13 @@ jobs:
             exit 0
           }
 
+          # Each checked label, the output it overrides and where its jobs go instead.
+          declare -A output=([jdx-win-trusted-v1]=windows-self-hosted [jdx-mac-trusted-v1]=macos-self-hosted)
+          declare -A hosted=([jdx-win-trusted-v1]=windows-latest [jdx-mac-trusted-v1]="the Namespace macOS runners")
+          labels=()
+          [ "$WINDOWS_SELF_HOSTED" = true ] && labels+=(jdx-win-trusted-v1)
+          [ "$MACOS_SELF_HOSTED" = true ] && labels+=(jdx-mac-trusted-v1)
+
           listed=""
           # The API lists the newest runs first, so the oldest are on the last
           # page: read them all.
@@ -158,37 +191,50 @@ jobs:
           # line, which sorts first and would take one of the MAX_RUNS places.
           runs=$(printf '%s' "$listed" | sort | cut -f2 | grep -E '^[0-9]+$' | head -n "$MAX_RUNS")
 
-          # A run created earlier can queue its Windows jobs later, so the oldest
-          # queued job is the minimum over the runs, not the first one found.
-          oldest=""
+          # A run created earlier can queue its self-hosted jobs later, so the
+          # oldest queued job is the minimum over the runs, not the first one found.
+          declare -A oldest=()
           for id in $runs; do
-            created=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" | jq -r --arg label "$RUNNER_LABEL" \
-              '[.jobs[] | select(.status == "queued" and ((.labels // []) | index($label))) | .created_at] | min // empty') ||
+            jobs=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100") ||
               keep_self_hosted "Could not read the jobs of run $id"
-            [ -n "$created" ] || continue
-            queued_at=$(date -d "$created" +%s) ||
-              keep_self_hosted "Could not parse the queue time of a job in run $id"
-            if [ -z "$oldest" ] || [ "$queued_at" -lt "$oldest" ]; then
-              oldest=$queued_at
-            fi
-            # Past the threshold already: an older job elsewhere would not change the decision.
-            if [ $((now - oldest)) -gt "$max_wait" ]; then
+            all_past=true
+            for label in "${labels[@]}"; do
+              created=$(jq -r --arg label "$label" \
+                '[.jobs[] | select(.status == "queued" and ((.labels // []) | index($label))) | .created_at] | min // empty' <<<"$jobs") ||
+                keep_self_hosted "Could not read the jobs of run $id"
+              if [ -n "$created" ]; then
+                queued_at=$(date -d "$created" +%s) ||
+                  keep_self_hosted "Could not parse the queue time of a job in run $id"
+                if [ -z "${oldest[$label]}" ] || [ "$queued_at" -lt "${oldest[$label]}" ]; then
+                  oldest[$label]=$queued_at
+                fi
+              fi
+              if [ -z "${oldest[$label]}" ] || [ $((now - oldest[$label])) -le "$max_wait" ]; then
+                all_past=false
+              fi
+            done
+            # Every label past the threshold already: older jobs elsewhere would not
+            # change a decision.
+            if $all_past; then
               break
             fi
           done
 
-          if [ -z "$oldest" ]; then
-            keep_self_hosted "No job is queued for $RUNNER_LABEL"
-          fi
-          # Compared in seconds: whole minutes would let a job wait up to a minute longer.
-          waited=$((now - oldest))
-          shown="$((waited / 60))m$((waited % 60))s"
-          if [ "$waited" -gt "$max_wait" ]; then
-            echo "A job queued for $RUNNER_LABEL has waited $shown (> ${MAX_WAIT_MINUTES}m): using windows-latest"
-            echo "windows-self-hosted=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "The oldest job queued for $RUNNER_LABEL has waited $shown (<= ${MAX_WAIT_MINUTES}m): using the self-hosted runners"
-          fi
+          for label in "${labels[@]}"; do
+            if [ -z "${oldest[$label]}" ]; then
+              echo "No job is queued for $label: using the self-hosted runners"
+              continue
+            fi
+            # Compared in seconds: whole minutes would let a job wait up to a minute longer.
+            waited=$((now - oldest[$label]))
+            shown="$((waited / 60))m$((waited % 60))s"
+            if [ "$waited" -gt "$max_wait" ]; then
+              echo "A job queued for $label has waited $shown (> ${MAX_WAIT_MINUTES}m): using ${hosted[$label]}"
+              echo "${output[$label]}=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "The oldest job queued for $label has waited $shown (<= ${MAX_WAIT_MINUTES}m): using the self-hosted runners"
+            fi
+          done
 
   build-ubuntu:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
@@ -258,14 +304,15 @@ jobs:
 
   unit:
     name: unit-macos
-    runs-on: ${{ !inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache' }}
+    runs-on: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && fromJSON('["self-hosted", "jdx-mac-trusted-v1"]') || (!inputs.trusted && 'macos-latest' || 'namespace-profile-endev-macos-arm64;overrides.cache-tag=cache') }}
     timeout-minutes: 180
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
     env:
       # Enable the mise Cargo wrapper for unit tests and E2E rebuilds.
       MBX_DISABLE: "0"
-      MBX_CACHE_DIR: ${{ github.workspace }}/.mbx-cache
+      # The self-hosted Macs keep one mbx store between jobs (see classify-changes).
+      MBX_CACHE_DIR: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && '/opt/mise-ci/mbx-cache' || format('{0}/.mbx-cache', github.workspace) }}
       # One mbx for the whole job: the copy the action installs, which builds
       # the bootstrap binary before mise exists. mbx points build scripts at a
       # C compiler shim (HOST_CC) under a directory named after its own install
@@ -286,13 +333,15 @@ jobs:
           persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.head_ref }}
+      # The self-hosted Macs keep their mbx store and Cargo downloads between
+      # jobs, so neither Namespace cache applies there.
       - name: Cache mbx objects on Namespace
-        if: inputs.trusted
+        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: ${{ env.MBX_CACHE_DIR }}
       - name: Cache Cargo downloads on Namespace
-        if: inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: inputs.trusted && needs.classify-changes.outputs.macos-self-hosted != 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: |
@@ -306,7 +355,9 @@ jobs:
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v1
+      # The self-hosted Macs have these installed as part of their host setup.
       - name: Install test tools
+        if: needs.classify-changes.outputs.macos-self-hosted != 'true'
         run: brew install fd tmux
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - run: |

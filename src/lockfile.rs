@@ -794,9 +794,10 @@ fn read_parsed_lockfile_in(
     Ok(lockfile)
 }
 
-pub const CURRENT_LOCKFILE_VERSION: u32 = 4;
+pub const CURRENT_LOCKFILE_VERSION: u32 = 5;
 const FORGE_IDS_LOCKFILE_VERSION: u32 = 3;
 const PACKAGE_PROVENANCE_LOCKFILE_VERSION: u32 = 4;
+const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -804,6 +805,7 @@ const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
     (2, jiff::civil::date(2026, 9, 13)),
     (3, jiff::civil::date(2026, 9, 27)),
     (4, jiff::civil::date(2026, 11, 3)),
+    (5, jiff::civil::date(2026, 11, 28)),
 ];
 
 /// Whether `version` is outdated today, in local time. `utc_today` is the
@@ -993,10 +995,23 @@ impl AubeLock {
         })
     }
 
+    /// The sidecar text as it was read, which its digest in `mise.lock`
+    /// covers. Never hand this to aube: see [`Self::to_install_yaml`].
     pub(crate) fn to_yaml(&self) -> Result<String> {
         if !self.graph_text.is_empty() {
             return Ok(self.graph_text.clone());
         }
+        self.to_install_yaml()
+    }
+
+    /// The graph for aube to install: `graph` serialized again, never
+    /// `graph_text`. Every check on a graph reads `graph`, mise's own parse
+    /// of the text, while aube parses YAML by other rules (U+0085, U+2028 and
+    /// U+2029 end a line, and so a comment, in its YAML 1.1 parser; its fast
+    /// path splits lines on `\n` alone), so the original text can be a
+    /// different graph to aube. The serializer escapes those characters in
+    /// strings, so aube reads back the graph that was checked.
+    pub(crate) fn to_install_yaml(&self) -> Result<String> {
         let value = toml_to_yaml(toml::Value::Table(self.graph.clone()));
         Ok(yaml::to_string(&value)?)
     }
@@ -1126,6 +1141,20 @@ pub struct Lockfile {
     /// Basename includes version+build (e.g., "ncurses-6.4-h7ea286d_0")
     #[serde(skip)]
     conda_packages: BTreeMap<String, BTreeMap<String, CondaPackageInfo>>,
+    /// The repository each npm package, by its backend, stays pinned to after
+    /// pruning removed every entry that named it: a version locked again at a
+    /// release from before the package published provenance keeps no pin of
+    /// its own, and the next upgrade is still checked against this one. No
+    /// request resolves to it. See [`record_dropped_package_pins`].
+    #[serde(skip)]
+    package_pins: BTreeMap<String, PackageProvenance>,
+    /// The repositories an npm package's entries pinned it to when they
+    /// disagreed and `mise lock` replaced them, by backend. A version with no
+    /// entry of its own has no repository to be checked against while this
+    /// is recorded, so installing it is refused, as the entries refused it.
+    /// No request resolves to it. See [`Lockfile::package_entries`].
+    #[serde(skip)]
+    package_pin_conflicts: BTreeMap<String, BTreeSet<String>>,
     /// Revision of the source lockfile for each entry in a merged lookup.
     #[serde(skip)]
     entry_lockfile_versions: BTreeMap<LockfileEntryKey, u32>,
@@ -1246,6 +1275,8 @@ impl Default for Lockfile {
             generated_header_url: None,
             tools: BTreeMap::new(),
             conda_packages: BTreeMap::new(),
+            package_pins: BTreeMap::new(),
+            package_pin_conflicts: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
         }
@@ -2826,6 +2857,23 @@ impl Lockfile {
             );
         }
 
+        if let Some(package_pins) = table.remove("package-pins") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pins require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pins = package_pins.try_into()?;
+        }
+        if let Some(conflicts) = table.remove("package-pin-conflicts") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pin conflicts require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pin_conflicts = conflicts.try_into()?;
+        }
+
         if lockfile_version < 2
             && lockfile
                 .tools
@@ -2965,6 +3013,33 @@ impl Lockfile {
             }
         }
 
+        let package_pins = self.package_pins_to_write();
+        let package_pin_conflicts = self.package_pin_conflicts_to_write();
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            let message = format!(
+                "recording that an npm package's pins disagree requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            let message = format!(
+                "keeping an npm package's pin after its pinned entries are pruned requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+
         if self.lockfile_version > 0 {
             lockfile.insert(
                 "lockfile_version".to_string(),
@@ -3001,6 +3076,21 @@ impl Lockfile {
                 conda_packages.insert(platform.clone(), platform_table.into());
             }
             lockfile.insert("conda-packages".to_string(), conda_packages.into());
+        }
+
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            lockfile.insert(
+                "package-pins".to_string(),
+                toml::Value::try_from(package_pins)?,
+            );
+        }
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            lockfile.insert(
+                "package-pin-conflicts".to_string(),
+                toml::Value::try_from(package_pin_conflicts)?,
+            );
         }
 
         // Write tools section
@@ -3188,8 +3278,10 @@ impl Lockfile {
 
     pub fn retain_graph_entries(&mut self, mut keep: impl FnMut(&str, &LockfileTool) -> bool) {
         for (short, entries) in &mut self.tools {
+            let previous = entries.clone();
             entries
                 .retain(|entry| (entry.uv.is_none() && entry.aube.is_none()) || keep(short, entry));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
@@ -3228,8 +3320,10 @@ impl Lockfile {
                 .iter()
                 .map(|entry| in_scope(short, entry) && superseded(entry, entries))
                 .collect_vec();
+            let previous = entries.clone();
             let mut drop = drop.into_iter();
             entries.retain(|_| !drop.next().unwrap_or(false));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
@@ -3266,6 +3360,156 @@ impl Lockfile {
         &self.tools
     }
 
+    /// The pin kept for `backend`'s package after its pinned entries were
+    /// pruned; see [`record_dropped_package_pins`].
+    pub(crate) fn package_pin(&self, backend: Option<&str>) -> Option<&PackageProvenance> {
+        self.package_pins.get(backend?)
+    }
+
+    /// Keeps the pins `previous` had kept, and records those its entries held
+    /// for packages that `self` still locks but no longer pins, as
+    /// [`record_dropped_package_pins`] does.
+    pub(crate) fn keep_package_pins_of(&mut self, previous: &Lockfile) {
+        for (backend, pin) in &previous.package_pins {
+            self.package_pins
+                .entry(backend.clone())
+                .or_insert_with(|| pin.clone());
+        }
+        // By package, not by tool key: a pinned alias can go while an
+        // unpinned alias of the same package stays.
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous.all_entries(), &current);
+    }
+
+    /// Every entry of every tool key.
+    fn all_entries(&self) -> Vec<LockfileTool> {
+        self.tools.values().flatten().cloned().collect()
+    }
+
+    /// The backends whose locked package is pinned to more than one
+    /// repository, by its entries under every alias or by a recorded conflict,
+    /// found in one pass over the entries.
+    pub fn disagreeing_packages(&self) -> BTreeSet<String> {
+        let mut repositories: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for tool in self.tools.values().flatten() {
+            if let (Some(backend), Some(provenance)) = (&tool.backend, &tool.provenance) {
+                repositories
+                    .entry(backend)
+                    .or_default()
+                    .insert(&provenance.repository);
+            }
+        }
+        for (backend, recorded) in &self.package_pin_conflicts {
+            if let Some(pinned) = repositories.get_mut(backend.as_str()) {
+                pinned.extend(recorded.iter().map(String::as_str));
+            } else if self
+                .tools
+                .values()
+                .flatten()
+                .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            {
+                repositories.insert(backend, recorded.iter().map(String::as_str).collect());
+            }
+        }
+        repositories
+            .into_iter()
+            .filter(|(_, repositories)| repositories.len() > 1)
+            .map(|(backend, _)| backend.to_string())
+            .collect()
+    }
+
+    /// The entries of `backend`'s package under every tool key. Aliases of one
+    /// package share its repository pin, so a new release under any of them
+    /// takes the pin the package's entries hold, wherever they are keyed.
+    ///
+    /// A recorded conflict (see [`Lockfile::package_pin_conflicts`]) comes
+    /// back as one versionless entry per repository, so the pins disagree for
+    /// every version without an entry of its own, as they did before.
+    pub fn package_entries(&self, backend: Option<&str>) -> Option<Vec<LockfileTool>> {
+        let backend = backend?;
+        Some(
+            self.tools
+                .values()
+                .flatten()
+                .filter(|tool| tool.backend.as_deref() == Some(backend))
+                .cloned()
+                .chain(self.package_pin_conflict_entries(backend))
+                .collect(),
+        )
+    }
+
+    /// The versionless entries that stand for `backend`'s recorded conflict.
+    /// They only answer which repositories the package is pinned to; nothing
+    /// writes them or resolves a request to them.
+    pub(crate) fn package_pin_conflict_entries(&self, backend: &str) -> Vec<LockfileTool> {
+        self.package_pin_conflicts
+            .get(backend)
+            .into_iter()
+            .flatten()
+            .map(|repository| LockfileTool {
+                version: String::new(),
+                backend: Some(backend.to_string()),
+                specifiers: BTreeSet::new(),
+                options: BTreeMap::new(),
+                platforms: BTreeMap::new(),
+                aube: None,
+                uv: None,
+                provenance: Some(PackageProvenance {
+                    repository: repository.clone(),
+                }),
+                unsupported_platforms: BTreeSet::new(),
+            })
+            .collect()
+    }
+
+    /// Records that `backend`'s package is pinned to each of `repositories`,
+    /// which disagree, so a version without an entry of its own stays refused
+    /// after `mise lock` replaces the entries that named them.
+    pub(crate) fn record_package_pin_conflict(
+        &mut self,
+        backend: &str,
+        repositories: BTreeSet<String>,
+    ) {
+        self.package_pin_conflicts
+            .entry(backend.to_string())
+            .or_default()
+            .extend(repositories);
+    }
+
+    /// The recorded conflicts of packages the lockfile still locks.
+    fn package_pin_conflicts_to_write(&self) -> BTreeMap<&str, &BTreeSet<String>> {
+        self.package_pin_conflicts
+            .iter()
+            .filter(|(backend, repositories)| {
+                repositories.len() > 1
+                    && self
+                        .tools
+                        .values()
+                        .flatten()
+                        .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            })
+            .map(|(backend, repositories)| (backend.as_str(), repositories))
+            .collect()
+    }
+
+    /// The kept pins still needed: those of a package that the lockfile locks
+    /// and whose entries name no repository.
+    fn package_pins_to_write(&self) -> BTreeMap<&str, &PackageProvenance> {
+        self.package_pins
+            .iter()
+            .filter(|(backend, _)| {
+                let mut package = self
+                    .tools
+                    .values()
+                    .flatten()
+                    .filter(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+                    .peekable();
+                package.peek().is_some() && package.all(|tool| tool.provenance.is_none())
+            })
+            .map(|(backend, pin)| (backend.as_str(), pin))
+            .collect()
+    }
+
     /// Keep only tools matching configured short names or backend identifiers.
     /// Also removes conda packages that become unreferenced.
     pub fn retain_tools_by_short_or_backend(
@@ -3274,9 +3518,12 @@ impl Lockfile {
         keep_backends: &BTreeSet<String>,
     ) {
         let (keep_shorts, keep_backends) = (stored_form(keep_shorts), stored_form(keep_backends));
+        let previous = self.all_entries();
         self.tools.retain(|short, versions| {
             Self::should_keep_tool(short, versions, &keep_shorts, &keep_backends)
         });
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous, &current);
         self.cleanup_unreferenced_conda_packages();
     }
 
@@ -3286,7 +3533,9 @@ impl Lockfile {
         if let Some(key) = self.tool_key(short).cloned()
             && let Some(tools) = self.tools.get_mut(&key)
         {
+            let previous = tools.clone();
             tools.retain(|t| keep_versions.contains(&t.version));
+            record_dropped_package_pins(&mut self.package_pins, &previous, tools);
             if tools.is_empty() {
                 self.tools.remove(&key);
             }
@@ -3406,6 +3655,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let package = self.package_entries(backend);
         let tools = self.tools.entry(key).or_default();
         // Platform option migration is handled while merging freshly resolved
         // entries. Writes here always target the exact resolved option variant.
@@ -3425,6 +3675,20 @@ impl Lockfile {
             if !info.is_empty() {
                 platforms.insert(platform_key.to_string(), info);
             }
+            // The package's repository pin follows it into an entry for a version or
+            // options not locked before, as `merge_tool_entries` does, so pruning the
+            // old entries does not drop it. When the package's entries pin it to more
+            // than one repository, no entry is written: an unpinned one would let the
+            // version install unverified.
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(
+                package.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
+                return;
+            };
             tools.push(LockfileTool {
                 version: version.to_string(),
                 backend: backend.map(|s| s.to_string()),
@@ -3433,7 +3697,7 @@ impl Lockfile {
                 platforms,
                 aube: None,
                 uv: None,
-                provenance: None,
+                provenance,
                 unsupported_platforms: BTreeSet::new(),
             });
         }
@@ -3460,6 +3724,7 @@ impl Lockfile {
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let package = self.package_entries(backend);
         let tools = self.tools.entry(key).or_default();
         // Find the entry without merging into it: `set_platform_info` would
         // replace an existing platform's `conda_deps`.
@@ -3471,6 +3736,16 @@ impl Lockfile {
                 tool.unsupported_platforms.insert(platform_key.to_string());
             }
         } else {
+            // A new entry takes the package's pin, as in `set_platform_info`.
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(
+                package.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
+                return;
+            };
             tools.push(LockfileTool {
                 version: version.to_string(),
                 backend: backend.map(|s| s.to_string()),
@@ -3479,7 +3754,7 @@ impl Lockfile {
                 platforms: BTreeMap::new(),
                 aube: None,
                 uv: None,
-                provenance: None,
+                provenance,
                 unsupported_platforms: BTreeSet::from([platform_key.to_string()]),
             });
         }
@@ -4547,6 +4822,12 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
             root_packages.entry(basename).or_insert(info);
         }
     }
+    for (backend, pin) in other.package_pins {
+        root.package_pins.entry(backend).or_insert(pin);
+    }
+    for (backend, repositories) in other.package_pin_conflicts {
+        root.record_package_pin_conflict(&backend, repositories);
+    }
 }
 
 /// Groups the resolved toolset plus this session's newly installed versions by
@@ -4999,9 +5280,40 @@ pub(crate) async fn update_lockfiles(
             } else {
                 build_rekey_decisions(versions, existing_lockfile.tools_for(&short))
             };
-            let (mut merged_tools, consumed_keys) = merge_tool_entries(
+            let key = existing_lockfile
+                .tool_key(&short)
+                .cloned()
+                .unwrap_or_else(|| short.clone());
+            // Only the other keys' entries of a package this request locks,
+            // borrowed: a pin is all the merge reads from them.
+            let backends: HashSet<&str> = entries
+                .iter()
+                .filter_map(|entry| entry.backend.as_deref())
+                .collect();
+            let other_aliases = existing_lockfile
+                .tools
+                .iter()
+                .filter(|(other, _)| **other != key)
+                .flat_map(|(_, tools)| tools)
+                .filter(|tool| {
+                    tool.backend
+                        .as_deref()
+                        .is_some_and(|backend| backends.contains(backend))
+                })
+                .collect_vec();
+            let conflict_entries = backends
+                .iter()
+                .flat_map(|backend| existing_lockfile.package_pin_conflict_entries(backend))
+                .collect_vec();
+            let other_aliases = other_aliases
+                .into_iter()
+                .chain(&conflict_entries)
+                .collect_vec();
+            let merged = merge_tool_entries(
                 entries,
                 existing_lockfile.tools_for(&short),
+                &existing_lockfile.package_pins,
+                &other_aliases,
                 |version, platform| {
                     rekey_decisions
                         .get(&(version.to_string(), platform.to_key()))
@@ -5009,6 +5321,20 @@ pub(crate) async fn update_lockfiles(
                         .flatten()
                 },
             );
+            let (mut merged_tools, consumed_keys) = match merged {
+                Ok(merged) => merged,
+                Err(err) => {
+                    // Pins that disagree leave a version with no entry no
+                    // repository to verify against. Installing that version
+                    // is refused, so keep the package's entries as they are
+                    // rather than fail the update for every other tool.
+                    warn!(
+                        "not updating {short} in {}: {err:#}",
+                        display_path(&lockfile_path)
+                    );
+                    continue;
+                }
+            };
             if is_monorepo_root_lockfile {
                 preserve_absent_tool_entries(
                     &mut merged_tools,
@@ -5036,6 +5362,13 @@ pub(crate) async fn update_lockfiles(
                     &mut merged_tools,
                     existing_lockfile.tools_for(&short),
                     specifiers,
+                );
+            }
+            if let Some(previous) = existing_lockfile.tools_for(&short).cloned() {
+                record_dropped_package_pins(
+                    &mut existing_lockfile.package_pins,
+                    &previous,
+                    &merged_tools,
                 );
             }
             existing_lockfile.tools.insert(
@@ -6535,8 +6868,10 @@ where
 fn merge_tool_entries<F>(
     entries: Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
+    package_pins: &BTreeMap<String, PackageProvenance>,
+    other_aliases: &[&LockfileTool],
     mut resolve: F,
-) -> MergeToolEntriesResult
+) -> Result<MergeToolEntriesResult>
 where
     F: FnMut(&str, &Platform) -> Option<BTreeMap<String, String>>,
 {
@@ -6583,22 +6918,32 @@ where
         })
         .collect();
 
+    // The repository an npm package was built from does not depend on its
+    // install options, its version or the alias that locked it, so a pin
+    // follows the package into an entry written for changed options, for a
+    // release not locked before, or under a new alias.
+    let package = existing_tools
+        .into_iter()
+        .flatten()
+        .chain(other_aliases.iter().copied());
+    for entry in by_key.values_mut() {
+        if entry.provenance.is_none() {
+            let recorded = entry
+                .backend
+                .as_deref()
+                .and_then(|backend| package_pins.get(backend));
+            entry.provenance = pinned_package_provenance(
+                package.clone(),
+                recorded,
+                &entry.version,
+                entry.backend.as_deref(),
+            )?;
+        }
+    }
+
     // Merge with existing tools to preserve platform info
     if let Some(existing) = existing_tools {
         for existing_tool in existing {
-            // The repository an npm package was built from does not depend on
-            // its install options, so a pin follows the same release into an
-            // entry written for changed options.
-            if let Some(provenance) = &existing_tool.provenance {
-                for ((version, _), entry) in by_key.iter_mut() {
-                    if *version == existing_tool.version
-                        && entry.backend == existing_tool.backend
-                        && entry.provenance.is_none()
-                    {
-                        entry.provenance = Some(provenance.clone());
-                    }
-                }
-            }
             let key = (existing_tool.version.clone(), existing_tool.options.clone());
             if let Some(entry) = by_key.get_mut(&key) {
                 entry.specifiers.extend(existing_tool.specifiers.clone());
@@ -6693,7 +7038,7 @@ where
                 .then_with(|| a.options.cmp(&b.options))
         })
         .collect();
-    (tools, consumed_keys)
+    Ok((tools, consumed_keys))
 }
 
 fn preserve_absent_tool_entries(
@@ -7029,16 +7374,29 @@ impl Lockfile {
 
 /// Whether an aube dependency graph resolves every package from the registry
 /// by integrity hash alone. It is an allowlist of the exact shapes a registry
-/// graph has, so a source mise cannot name (a URL, git or `owner/repo`
-/// shorthand, a path or tarball file, `link:`, `file:`, `portal:`, an `npm:`
-/// alias) never matches:
+/// graph has: every section, entry field and value must be one listed here,
+/// so a source mise cannot name (a URL, git or `owner/repo` shorthand, a path
+/// or tarball file, `link:`, `file:`, `portal:`, an `npm:` alias) never
+/// matches, and neither does a field this check does not know, whatever aube
+/// does with it:
 ///
-/// - only the sections a registry graph needs are present;
+/// - only the sections a registry graph needs are present, each of the type
+///   aube writes (`settings`, `importers`, `packages`, `snapshots` and `time`
+///   are tables), and `settings` holds only aube's boolean settings;
+/// - the only importer is the install prefix itself, `.`: aube installs
+///   another importer key as a workspace directory relative to it;
 /// - every package key is `name@version` and its resolution is one non-empty
-///   `integrity`, with no `aliasOf`;
+///   `integrity`;
+/// - an importer, package or snapshot entry carries only the fields aube
+///   writes for a registry package (not `aliasOf` or `version`, which belong
+///   to aliases and URL sources), each of the type aube writes;
 /// - every importer and snapshot dependency names a package with that
-///   integrity entry, by a plain name and version.
+///   integrity entry, by a plain name and version;
+/// - every `bundledDependencies` entry is a plain package name: aube links the
+///   commands of `node_modules/<entry>` below the package, so a path there
+///   would reach outside what the registry served.
 fn aube_graph_names_only_registry(lock: &AubeLock) -> bool {
+    use toml::Value;
     const SECTIONS: [&str; 6] = [
         "lockfileVersion",
         "settings",
@@ -7047,14 +7405,49 @@ fn aube_graph_names_only_registry(lock: &AubeLock) -> bool {
         "snapshots",
         "time",
     ];
+    const SETTINGS: [&str; 3] = [
+        "autoInstallPeers",
+        "excludeLinksFromLockfile",
+        "lockfileIncludeTarballUrl",
+    ];
     const DEPENDENCIES: [&str; 4] = [
         "dependencies",
         "devDependencies",
         "optionalDependencies",
         "peerDependencies",
     ];
+    const IMPORTER: [&str; 5] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "skippedOptionalDependencies",
+    ];
+    const PACKAGE: [&str; 10] = [
+        "resolution",
+        "engines",
+        "cpu",
+        "os",
+        "libc",
+        "deprecated",
+        "hasBin",
+        "peerDependencies",
+        "peerDependenciesMeta",
+        "bundledDependencies",
+    ];
+    const SNAPSHOT: [&str; 7] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "transitivePeerDependencies",
+        "optional",
+        "bundledDependencies",
+    ];
+    // npm names never start with `.` or `_`, and `.` or `..` would be a path.
     let part_ok = |s: &str| {
         !s.is_empty()
+            && !s.starts_with(['.', '_'])
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._~-".contains(c))
     };
@@ -7086,8 +7479,38 @@ fn aube_graph_names_only_registry(lock: &AubeLock) -> bool {
         (name_ok(name) && version_ok(version))
             .then(|| format!("{name}@{}", version.split('(').next().unwrap_or(version)))
     };
+    let only_fields = |entry: &Value, fields: &[&str]| {
+        entry
+            .as_table()
+            .is_some_and(|entry| entry.keys().all(|key| fields.contains(&key.as_str())))
+    };
+    let is_name = |value: &Value| value.as_str().is_some_and(name_ok);
+    let names = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|names| names.iter().all(is_name))
+    };
+    // aube reads `os`, `cpu` and `libc` as one string or a list of them.
+    let strings = |value: &Value| match value {
+        Value::String(_) => true,
+        Value::Array(values) => values.iter().all(Value::is_str),
+        _ => false,
+    };
+    let string_values = |value: &Value| {
+        value
+            .as_table()
+            .is_some_and(|table| table.values().all(Value::is_str))
+    };
+    let optional =
+        |entry: &Value, field: &str, ok: &dyn Fn(&Value) -> bool| entry.get(field).is_none_or(ok);
+    // `true` bundles the snapshot's dependencies, which are checked as names.
+    let bundled_ok = |entry: &Value| {
+        optional(entry, "bundledDependencies", &|bundled| {
+            bundled.is_bool() || names(bundled)
+        })
+    };
     let graph = &lock.graph;
-    let table = |name: &str| graph.get(name).and_then(toml::Value::as_table);
+    let table = |name: &str| graph.get(name).and_then(Value::as_table);
     let (Some(importers), Some(packages)) = (table("importers"), table("packages")) else {
         return false;
     };
@@ -7100,51 +7523,109 @@ fn aube_graph_names_only_registry(lock: &AubeLock) -> bool {
         let peers = &key[release.len()..];
         version_ok(&format!("{version}{peers}")).then(|| (name.to_string(), version.to_string()))
     };
+    let package_ok = |package: &Value| {
+        only_fields(package, &PACKAGE)
+            && package
+                .get("resolution")
+                .and_then(Value::as_table)
+                .is_some_and(|resolution| {
+                    resolution.len() == 1
+                        && resolution
+                            .get("integrity")
+                            .and_then(Value::as_str)
+                            .is_some_and(|integrity| !integrity.is_empty())
+                })
+            && optional(package, "engines", &string_values)
+            && ["cpu", "os", "libc"]
+                .iter()
+                .all(|field| optional(package, field, &strings))
+            && optional(package, "deprecated", &Value::is_str)
+            && optional(package, "hasBin", &Value::is_bool)
+            // A peer range is a range, as an importer's specifier is: a `link:`,
+            // `npm:` alias or tarball there would not resolve from the registry.
+            && optional(package, "peerDependencies", &|peers| {
+                peers.as_table().is_some_and(|t| {
+                    t.iter()
+                        .all(|(k, v)| name_ok(k) && v.as_str().is_some_and(specifier_ok))
+                })
+            })
+            && optional(package, "peerDependenciesMeta", &|meta| {
+                meta.as_table().is_some_and(|meta| {
+                    meta.iter().all(|(name, meta)| {
+                        name_ok(name)
+                            && only_fields(meta, &["optional"])
+                            && optional(meta, "optional", &Value::is_bool)
+                    })
+                })
+            })
+            && bundled_ok(package)
+    };
     graph.keys().all(|key| SECTIONS.contains(&key.as_str()))
-        && packages.iter().all(|(key, package)| {
-            split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
-                && package.get("aliasOf").is_none()
-                && package
-                    .get("resolution")
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|resolution| {
-                        resolution.len() == 1
-                            && resolution
-                                .get("integrity")
-                                .and_then(toml::Value::as_str)
-                                .is_some_and(|integrity| !integrity.is_empty())
-                    })
-        })
-        && importers.values().all(|importer| {
-            DEPENDENCIES.iter().all(|section| {
-                importer
-                    .get(section)
-                    .is_none_or(|deps| match deps.as_table() {
-                        Some(deps) => deps.iter().all(|(name, dep)| {
-                            let field = |field: &str| dep.get(field).and_then(toml::Value::as_str);
-                            field("specifier").is_some_and(specifier_ok)
-                                && field("version")
-                                    .is_some_and(|version| has_package(name, version))
-                        }),
-                        None => false,
-                    })
+        && graph
+            .get("lockfileVersion")
+            .is_none_or(|version| version.is_str() || version.is_integer() || version.is_float())
+        && graph.get("settings").is_none_or(|settings| {
+            settings.as_table().is_some_and(|settings| {
+                settings
+                    .iter()
+                    .all(|(key, value)| SETTINGS.contains(&key.as_str()) && value.is_bool())
             })
         })
-        && table("snapshots").is_none_or(|snapshots| {
-            snapshots.iter().all(|(key, snapshot)| {
-                split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
-                    && DEPENDENCIES.iter().all(|section| {
-                        snapshot
-                            .get(section)
-                            .is_none_or(|deps| match deps.as_table() {
-                                Some(deps) => deps.iter().all(|(name, version)| {
-                                    version
-                                        .as_str()
-                                        .is_some_and(|version| has_package(name, version))
-                                }),
-                                None => false,
-                            })
-                    })
+        && graph.get("time").is_none_or(string_values)
+        && packages.iter().all(|(key, package)| {
+            split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
+                && package_ok(package)
+        })
+        // A tool installs into one prefix, the `.` importer. aube reads any
+        // other importer key as a workspace directory relative to that
+        // prefix, such as `..`.
+        && importers.iter().all(|(key, importer)| {
+            key == "."
+                && only_fields(importer, &IMPORTER)
+                && IMPORTER.iter().all(|section| {
+                    importer
+                        .get(section)
+                        .is_none_or(|deps| match deps.as_table() {
+                            Some(deps) => deps.iter().all(|(name, dep)| {
+                                let field = |field: &str| dep.get(field).and_then(Value::as_str);
+                                // A skipped optional dependency is installed from nowhere:
+                                // aube writes the `0.0.0` placeholder for its version and
+                                // reads only the specifier back.
+                                let dep_version_ok = |version: &str| match *section {
+                                    "skippedOptionalDependencies" => {
+                                        name_ok(name) && version_ok(version)
+                                    }
+                                    _ => has_package(name, version),
+                                };
+                                only_fields(dep, &["specifier", "version"])
+                                    && field("specifier").is_some_and(specifier_ok)
+                                    && field("version").is_some_and(dep_version_ok)
+                            }),
+                            None => false,
+                        })
+                })
+        })
+        && graph.get("snapshots").is_none_or(|snapshots| {
+            snapshots.as_table().is_some_and(|snapshots| {
+                snapshots.iter().all(|(key, snapshot)| {
+                    split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
+                        && only_fields(snapshot, &SNAPSHOT)
+                        && optional(snapshot, "optional", &Value::is_bool)
+                        && optional(snapshot, "transitivePeerDependencies", &names)
+                        && bundled_ok(snapshot)
+                        && DEPENDENCIES.iter().all(|section| {
+                            snapshot
+                                .get(section)
+                                .is_none_or(|deps| match deps.as_table() {
+                                    Some(deps) => deps.iter().all(|(name, version)| {
+                                        version
+                                            .as_str()
+                                            .is_some_and(|version| has_package(name, version))
+                                    }),
+                                    None => false,
+                                })
+                        })
+                })
             })
         })
 }
@@ -7759,7 +8240,9 @@ pub(crate) fn credential_query_param(text: &str) -> Option<String> {
         .find(|name| mise_util::redactions::is_credential_query_param(name))
 }
 
-fn strip_lock_option_credentials(value: &str) -> String {
+/// One option value without credentials, as `mise.lock` records it. Install
+/// manifests and install identities record options through this too.
+pub(crate) fn strip_lock_option_credentials(value: &str) -> String {
     let value = mise_util::redactions::strip_url_credentials_in_value(value);
     // An npm credential setting is masked as the installer reads it: split into
     // shell words the way `npm_args` is, so a value made of quoted and unquoted
@@ -8076,33 +8559,152 @@ pub(crate) fn ensure_locked_url_matches_version(
 /// The backend `short`'s lock entries record for `version`; see
 /// [`locked_backend`].
 /// The repository `mise.lock` pins the package to, whatever install options
-/// the entry was written with: the repository belongs to the package, so
-/// changing an option must not drop the pin before the install is verified.
+/// the entry was written with, and whatever version when `version` has no
+/// entry yet: the repository belongs to the package, so changing an option or
+/// upgrading must not drop the pin before the install is verified.
 pub(crate) fn get_locked_npm_provenance(
     config: &Config,
     request: &ToolRequest,
-    short: &str,
     version: &str,
     backend: &str,
-) -> Option<PackageProvenance> {
+) -> Result<Option<PackageProvenance>> {
     if !Settings::get().lockfile_enabled() {
-        return None;
+        return Ok(None);
     }
     // Only the lockfile that owns the request: a tool an override config
     // declares must not inherit a pin from the project's lockfile.
-    let lockfile = match request.lockfile_source()? {
-        ToolSource::MiseToml(path) => read_lockfile_for(config, path),
-        source if source.path().is_some() => {
-            Arc::new(read_lockfile_for_tool_source(config, source).ok()?)
+    let lockfile = match request.lockfile_source() {
+        Some(ToolSource::MiseToml(path)) => read_lockfile_for(config, path),
+        Some(source) if source.path().is_some() => {
+            match read_lockfile_for_tool_source(config, source) {
+                Ok(lockfile) => Arc::new(lockfile),
+                Err(_) => return Ok(None),
+            }
         }
-        _ => read_all_lockfiles(config),
+        Some(_) => read_all_lockfiles(config),
+        None => return Ok(None),
     };
-    lockfile
-        .tools_for(short)
-        .into_iter()
-        .flatten()
-        .filter(|tool| tool.version == version && tool.backend.as_deref() == Some(backend))
-        .find_map(|tool| tool.provenance.clone())
+    let recorded = lockfile.package_pins.get(backend);
+    // The package's entries under every alias, so a new release of an alias
+    // with entries of its own still takes the pin another alias holds.
+    let package = lockfile.package_entries(Some(backend)).unwrap_or_default();
+    pinned_package_provenance(&package, recorded, version, Some(backend))
+}
+
+/// The repository `entries` pin `backend`'s package to for `version`. A
+/// version with an entry keeps its own pin, or its lack of one, so a release
+/// from before the package published provenance can stay locked beside a
+/// pinned one. A version with no entry yet, such as the one an upgrade moves
+/// to, takes the repository the package's pinned entries name, so a release
+/// built anywhere else is refused and its new entry keeps the pin. When those
+/// entries name more than one repository, the package's repository is not
+/// known, so a version with no entry is an error rather than an unpinned
+/// install: the user has to reconcile the pins first. The same holds for a
+/// version whose entries, under different aliases or options, pin it to more
+/// than one repository: no one of them is taken. When no entry is pinned,
+/// the version takes `recorded`, the pin the lockfile kept for the package
+/// after pruning removed its pinned entries.
+pub(crate) fn pinned_package_provenance<'a>(
+    entries: impl IntoIterator<Item = &'a LockfileTool> + Clone,
+    recorded: Option<&PackageProvenance>,
+    version: &str,
+    backend: Option<&str>,
+) -> Result<Option<PackageProvenance>> {
+    let package = || {
+        entries
+            .clone()
+            .into_iter()
+            .filter(move |tool| tool.backend.as_deref() == backend)
+    };
+    let has_version = package().any(|tool| tool.version == version);
+    let pins = package()
+        .filter(|tool| !has_version || tool.version == version)
+        .filter_map(|tool| tool.provenance.as_ref())
+        .map(|pin| pin.repository.as_str())
+        .unique()
+        .collect_vec();
+    match pins.as_slice() {
+        // A version locked without a pin, under every alias, stays unpinned.
+        [] if has_version => Ok(None),
+        [] => Ok(recorded.cloned()),
+        [repository] => Ok(Some(PackageProvenance {
+            repository: repository.to_string(),
+        })),
+        repositories => bail!(
+            "mise.lock pins {} to more than one repository ({}), so {version} has no repository to verify its provenance against; \
+             remove the lock entries whose pin is stale, and the package's `[package-pin-conflicts]` record if it has one, then try again",
+            backend.unwrap_or("the package"),
+            repositories.join(", ")
+        ),
+    }
+}
+
+/// The pin for a new entry of `version`, or `None` when the package's entries
+/// disagree, so the caller writes no entry. The conflict is warned about once.
+fn new_entry_provenance(
+    entries: &[LockfileTool],
+    recorded: Option<&PackageProvenance>,
+    version: &str,
+    backend: Option<&str>,
+) -> Option<Option<PackageProvenance>> {
+    match pinned_package_provenance(entries, recorded, version, backend) {
+        Ok(pin) => Some(pin),
+        Err(err) => {
+            warn_once!("{err:#}");
+            None
+        }
+    }
+}
+
+/// Keeps in `pins` the repository a package of `previous` was pinned to when
+/// `current`, the same tool's entries after an update or a prune, still locks
+/// the package but no longer names a repository for it: the pinned entries
+/// went, and the ones left are releases from before the package published
+/// provenance. A pin kept this way only covers versions with no entry, so it
+/// answers no request, and is dropped once an entry names a repository again
+/// or the package has no entries (see [`Lockfile::package_pins_to_write`]).
+/// A package whose entries named more than one repository has none to keep.
+fn record_dropped_package_pins(
+    pins: &mut BTreeMap<String, PackageProvenance>,
+    previous: &[LockfileTool],
+    current: &[LockfileTool],
+) {
+    let previous_pins = previous
+        .iter()
+        .filter_map(|tool| Some((tool.backend.as_deref()?, tool.provenance.as_ref()?)))
+        .into_group_map();
+    for (backend, repositories) in previous_pins {
+        let [pin] = repositories
+            .into_iter()
+            .unique_by(|pin| &pin.repository)
+            .collect_vec()[..]
+        else {
+            continue;
+        };
+        let mut package = current
+            .iter()
+            .filter(|tool| tool.backend.as_deref() == Some(backend))
+            .peekable();
+        if package.peek().is_some() && package.all(|tool| tool.provenance.is_none()) {
+            pins.insert(backend.to_string(), pin.clone());
+        }
+    }
+}
+
+/// Whether `entries` pin one backend's package to more than one repository, which
+/// leaves a version they do not cover no repository to verify against.
+pub fn package_pins_disagree(entries: &[LockfileTool]) -> bool {
+    entries
+        .iter()
+        .filter_map(|tool| {
+            Some((
+                tool.backend.as_deref(),
+                &tool.provenance.as_ref()?.repository,
+            ))
+        })
+        .into_group_map()
+        .values()
+        .any(|repositories| repositories.iter().unique().count() > 1)
 }
 
 pub(crate) fn get_locked_backend_for_version(

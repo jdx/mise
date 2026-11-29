@@ -437,6 +437,31 @@ impl GroupRequest {
 }
 
 impl UserRequest {
+    /// A user that `[bootstrap.users]` declares absent, for tests elsewhere in
+    /// the crate.
+    #[cfg(test)]
+    pub(crate) fn absent(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            state: AccountState::Absent,
+            uid: None,
+            group: None,
+            groups: None,
+            exclusive_groups: false,
+            home: None,
+            shell: None,
+            comment: None,
+            system: false,
+            create_home: false,
+            move_home: false,
+            remove_home: false,
+            hidden: None,
+            primary_gid: None,
+            platform: Platform::current(),
+            inspection: UserInspection::Missing,
+        }
+    }
+
     fn from_toml(platform: Platform, name: String, config: UserTomlConfig) -> Result<Self> {
         validate_name("user", &name)?;
         if config.state == AccountState::Present && config.group.is_none() {
