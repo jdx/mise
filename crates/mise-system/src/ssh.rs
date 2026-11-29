@@ -428,7 +428,7 @@ fn declarations(config: &Config) -> Result<(KeyDeclarations, HostDeclarations)> 
         let (root_keys, root_hosts) = root_declarations(&config_files);
         for (user, declaration) in root_keys {
             match keys.get(&user) {
-                Some(existing) if existing.0 != declaration.0 => bail!(
+                Some(existing) if !same_keys(existing, &declaration) => bail!(
                     "conflicting [bootstrap.ssh.authorized_keys.{user}] declarations\n\n  first:\n    {}\n\n  second:\n    {}",
                     existing.2.conflict_description(),
                     declaration.2.conflict_description()
@@ -456,6 +456,22 @@ fn declarations(config: &Config) -> Result<(KeyDeclarations, HostDeclarations)> 
     Ok((keys, hosts))
 }
 
+/// Whether two roots declare the same keys: the same entry, with key files
+/// that resolve to the same paths from each declaring directory.
+fn same_keys(
+    (first, first_base, _): &(AuthorizedKeysTomlConfig, PathBuf, ResourceOrigin),
+    (second, second_base, _): &(AuthorizedKeysTomlConfig, PathBuf, ResourceOrigin),
+) -> bool {
+    let resolve = |entry: &AuthorizedKeysTomlConfig, base: &Path| {
+        entry
+            .key_files
+            .iter()
+            .map(|file| resolve_key_file(base, file))
+            .collect::<Vec<_>>()
+    };
+    first == second && resolve(first, first_base) == resolve(second, second_base)
+}
+
 /// One bootstrap root's declarations, the most local first.
 fn root_declarations(config_files: &crate::host::ConfigMap) -> (KeyDeclarations, HostDeclarations) {
     let mut keys = IndexMap::new();
@@ -470,14 +486,18 @@ fn root_declarations(config_files: &crate::host::ConfigMap) -> (KeyDeclarations,
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         let origin = origin_for(cf.as_ref());
-        for (user, entry) in bootstrap.ssh.authorized_keys {
+        // The selectors have done their job once an entry applies, so they
+        // must not make two roots' matching entries read as different.
+        for (user, mut entry) in bootstrap.ssh.authorized_keys {
             if os_matches(&entry.os) {
+                entry.os.clear();
                 keys.entry(user)
                     .or_insert_with(|| (entry, base.clone(), origin.clone()));
             }
         }
-        for (pattern, entry) in bootstrap.ssh.config {
+        for (pattern, mut entry) in bootstrap.ssh.config {
             if os_matches(&entry.os) {
+                entry.os.clear();
                 hosts
                     .entry(pattern)
                     .or_insert_with(|| (entry, origin.clone()));
