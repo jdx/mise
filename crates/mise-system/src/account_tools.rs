@@ -253,7 +253,19 @@ pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
     // can answer for an install made with other options, or for an older release of
     // "latest", so it only decides what is reported, by comparing before and after.
     run_helper(PlanMode::Install, requests)?;
-    let after = run_helper(PlanMode::Inspect, requests).unwrap_or_default();
+    let after = match run_helper(PlanMode::Inspect, requests) {
+        Ok(after) => after,
+        Err(err) => {
+            for request in requests {
+                info!(
+                    "installed or kept {} for {} (could not check which: {err:#})",
+                    request.tools.join(", "),
+                    request.account
+                );
+            }
+            return Ok(());
+        }
+    };
     for request in requests {
         let installed = before
             .iter()

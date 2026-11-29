@@ -90,8 +90,11 @@ installs it.
 
 ## How configs combine
 
-When several config files declare the same account, the most local declaration
-is used as a whole. mise does not merge `tools` or `env` across files.
+When several config files in one config root declare the same account, the
+most local declaration is used as a whole, and an included file's declaration
+sits below the file that includes it. mise does not merge `tools` or `env`
+across files. Declarations of one account in different config roots must agree,
+or mise stops with an error.
 
 ## Reference
 
