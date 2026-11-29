@@ -212,9 +212,10 @@ pub(crate) struct Bootstrap {
 
     /// Environment variables `mise bootstrap remote` forwarded to this run
     ///
-    /// Their values are redacted from the start. A mise too old to know the
-    /// flag refuses it before running anything, so a forwarded secret never
-    /// reaches a mise that would print it.
+    /// Their values are redacted from mise's own output, such as hook command
+    /// lines, from the start; what a hook or task prints itself is not. A mise
+    /// too old to know the flag refuses it before running anything, so a
+    /// forwarded secret never reaches a mise that would print it.
     #[usage(long, hide = true, value_name = "NAME")]
     forwarded_env: Vec<String>,
 

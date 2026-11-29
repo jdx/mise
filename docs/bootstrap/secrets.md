@@ -179,7 +179,7 @@ to the host's name. Its standard error and input stay attached to your terminal,
 so a command can ask you to log in; trailing newlines are removed from its
 output. A value from the environment or a prompt is read once and reused for
 every host. A value can be at most 64 KiB, and it cannot go in a variable
-that changes how the host runs mise, such as `PATH`, `IFS`, `HOME`, `MISE_ENV`,
+that changes how the host runs mise, such as `PATH`, `IFS`, `HOME`, `MISE_ENV`, `MISE_NO_CONFIG`,
 or an `LD_` or `DYLD_` variable. When a command exits non-zero or prints nothing, mise stops that
 host's bootstrap and names the secret. A forwarded input with no command, unset
 on this machine, stops the run before mise connects to any host.

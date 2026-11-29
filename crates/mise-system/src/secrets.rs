@@ -701,6 +701,14 @@ const RESERVED_FORWARDED_ENV: &[&str] = &[
     "MISE_ENV",
     "MISE_PROFILE",
     "MISE_ENVIRONMENT",
+    // the host command sets these to load the staged project
+    "MISE_TRUSTED_CONFIG_PATHS",
+    "MISE_CEILING_PATHS",
+    "MISE_CONFIG_DIR",
+    "MISE_GLOBAL_CONFIG_FILE",
+    crate::host_context::ENV_VAR,
+    // turns off the config the host's bootstrap applies
+    "MISE_NO_CONFIG",
     // the wrapper's own variable, see remote::FORWARDED_SECRETS_SCRIPT
     "__mise_forwarded_secrets",
 ];
@@ -960,7 +968,7 @@ async fn run_secret_command(
     }
     let status = child.wait().await?;
     if !status.success() {
-        bail!("bootstrap secret '{name}': its command failed with {status}: {command}");
+        bail!("bootstrap secret '{name}': its command failed with {status}");
     }
     let mut value = String::from_utf8(output).map_err(|_| {
         eyre::eyre!("bootstrap secret '{name}': its command printed non-Unicode data")
@@ -969,7 +977,7 @@ async fn run_secret_command(
     let trimmed = value.trim_end_matches(['\n', '\r']).len();
     value.truncate(trimmed);
     if value.is_empty() && !declaration.allow_empty {
-        bail!("bootstrap secret '{name}': its command printed nothing: {command}");
+        bail!("bootstrap secret '{name}': its command printed nothing");
     }
     if value.len() > FORWARDED_VALUE_LIMIT {
         bail!(
