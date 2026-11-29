@@ -1,0 +1,4 @@
+backends = ["aqua:remko/age-plugin-se", "github:remko/age-plugin-se"]
+description = "age plugin for Apple's Secure Enclave, for age identities protected by Touch ID or the login password"
+test = { cmd = "age-plugin-se --version", expected = "v{{version}}" }
+version_order = "semver"
