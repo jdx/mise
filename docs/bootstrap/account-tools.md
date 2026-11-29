@@ -25,11 +25,12 @@ mise installs as the account, so the account must be able to create or write
 declare `/opt/mise-ci` in [`[bootstrap.directories]`](/bootstrap/files.html)
 with `mise-ci` as its owner, or create it some other way first.
 
-Preview it, then apply it:
+Preview it, then apply it. `files` applies `[bootstrap.directories]` before
+`tools` installs; add `accounts` when bootstrap also creates the account:
 
 ```sh
-mise bootstrap --only tools --dry-run
-mise bootstrap --only tools
+mise bootstrap --only files,tools --dry-run
+mise bootstrap --only files,tools
 ```
 
 `mise bootstrap status` lists each tool as an `account-tool` row, with the
