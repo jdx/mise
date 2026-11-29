@@ -110,9 +110,13 @@ A dry run warns instead of failing.
 | `auto_login`  | A user name, `true` for the user running bootstrap, or `false` for none | `autoLoginUser` in `/Library/Preferences/com.apple.loginwindow`, and `/etc/kcpassword` |
 | `screen_lock` | Boolean: a password is required after sleep or the screen saver         | `sysadminctl -screenLock status`, for the user running bootstrap                       |
 
-Automatic login passes only when `/etc/kcpassword` exists too. macOS writes it
-when you enter the user's password under System Settings → Users & Groups →
-Automatically log in as, and it needs FileVault off.
+Automatic login passes only when `/etc/kcpassword` exists too and FileVault is
+off, since FileVault asks for a password before macOS logs anyone in. macOS
+writes `/etc/kcpassword` when you enter the user's password under System
+Settings → Users & Groups → Automatically log in as.
+
+A check that mise cannot run, for example because `sysadminctl` fails, is
+reported as failed with an unknown state, and the other checks still report.
 
 These checks are built in rather than arbitrary commands, so their output is
 parsed the same way on every Mac and each can say how to fix it. For state

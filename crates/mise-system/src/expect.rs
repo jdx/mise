@@ -176,80 +176,117 @@ trait Probe {
     fn screen_lock(&self) -> Result<String>;
 }
 
+/// Runs every declared check. A probe that fails gives that check an unknown,
+/// failed status, so the other checks still report.
 fn status_with(expect: &MacosExpectTomlConfig, probe: &impl Probe) -> Result<Vec<ExpectStatus>> {
     let mut out = vec![];
+    let expected = expected(expect);
+    let mut push = |name: &'static str, result: Result<ExpectStatus>| {
+        out.push(result.unwrap_or_else(|err| {
+            ExpectStatus {
+                name,
+                expected: expected
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_default(),
+                current: format!("unknown ({err})"),
+                ok: false,
+                fix: "find out why mise cannot read this state, then run bootstrap again".into(),
+            }
+        }));
+    };
     if let Some(expected) = expect.filevault {
-        let current = probe.filevault()?;
-        let on = filevault_is_on(&current);
-        out.push(ExpectStatus {
-            name: "filevault",
-            expected: on_off(expected).into(),
-            current,
-            ok: on == expected,
-            fix: if expected {
-                "turn FileVault on in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup enable`".into()
-            } else {
-                "turn FileVault off in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup disable`, then wait for decryption to finish".into()
-            },
-        });
+        push("filevault", filevault_status(expected, probe));
     }
     if let Some(auto_login) = &expect.auto_login {
-        let expected_user = match auto_login {
-            MacosAutoLogin::Enabled(true) => Some(probe.user()?),
-            MacosAutoLogin::Enabled(false) => None,
-            MacosAutoLogin::User(user) => Some(user.clone()),
-        };
-        let current_user = probe.auto_login_user()?;
-        let kcpassword = probe.kcpassword();
-        let current = match (&current_user, kcpassword) {
-            (Some(user), true) => user.clone(),
-            (Some(user), false) => format!("{user} (no /etc/kcpassword)"),
-            (None, _) => "off".to_string(),
-        };
-        let (expected, ok, fix) = match expected_user {
-            Some(user) => (
-                user.clone(),
-                current_user.as_deref() == Some(user.as_str()) && kcpassword,
-                format!(
-                    "in System Settings > Users & Groups, set \"Automatically log in as\" to {user} and enter its password (FileVault must be off)"
-                ),
-            ),
-            None => (
-                "off".to_string(),
-                current_user.is_none(),
-                "in System Settings > Users & Groups, set \"Automatically log in as\" to Off"
-                    .to_string(),
-            ),
-        };
-        out.push(ExpectStatus {
-            name: "auto_login",
-            expected,
-            current,
-            ok,
-            fix,
-        });
+        push("auto_login", auto_login_status(auto_login, probe));
     }
     if let Some(expected) = expect.screen_lock {
-        let reported = probe.screen_lock()?;
-        let on = screen_lock_is_on(&reported);
-        let current = match on {
-            Some(_) => reported,
-            None if reported.is_empty() => "unknown (no output from sysadminctl)".to_string(),
-            None => format!("unknown ({reported})"),
-        };
-        out.push(ExpectStatus {
-            name: "screen_lock",
-            expected: on_off(expected).into(),
-            current,
-            ok: on == Some(expected),
-            fix: if expected {
-                "run `sysadminctl -screenLock immediate -password -` as this user, or turn on \"Require password after screen saver begins or display is turned off\" in System Settings > Lock Screen".into()
-            } else {
-                "run `sysadminctl -screenLock off -password -` as this user, or set \"Require password after screen saver begins or display is turned off\" to Never in System Settings > Lock Screen".into()
-            },
-        });
+        push("screen_lock", screen_lock_status(expected, probe));
     }
     Ok(out)
+}
+
+fn filevault_status(expected: bool, probe: &impl Probe) -> Result<ExpectStatus> {
+    let current = probe.filevault()?;
+    let on = filevault_is_on(&current);
+    Ok(ExpectStatus {
+        name: "filevault",
+        expected: on_off(expected).into(),
+        current,
+        ok: on == expected,
+        fix: if expected {
+            "turn FileVault on in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup enable`".into()
+        } else {
+            "turn FileVault off in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup disable`, then wait for decryption to finish".into()
+        },
+    })
+}
+
+/// Automatic login needs `autoLoginUser`, `/etc/kcpassword`, and FileVault
+/// off, since FileVault asks for a password before macOS logs anyone in.
+fn auto_login_status(auto_login: &MacosAutoLogin, probe: &impl Probe) -> Result<ExpectStatus> {
+    let expected_user = match auto_login {
+        MacosAutoLogin::Enabled(true) => Some(probe.user()?),
+        MacosAutoLogin::Enabled(false) => None,
+        MacosAutoLogin::User(user) => Some(user.clone()),
+    };
+    let current_user = probe.auto_login_user()?;
+    let kcpassword = probe.kcpassword();
+    let filevault_on = match (&expected_user, &current_user) {
+        (Some(_), Some(_)) => filevault_is_on(&probe.filevault()?),
+        _ => false,
+    };
+    let current = match (&current_user, kcpassword) {
+        (Some(user), _) if filevault_on => format!("{user} (blocked by FileVault)"),
+        (Some(user), true) => user.clone(),
+        (Some(user), false) => format!("{user} (no /etc/kcpassword)"),
+        (None, _) => "off".to_string(),
+    };
+    let (expected, ok, fix) = match expected_user {
+        Some(user) => (
+            user.clone(),
+            current_user.as_deref() == Some(user.as_str()) && kcpassword && !filevault_on,
+            format!(
+                "in System Settings > Users & Groups, set \"Automatically log in as\" to {user} and enter its password (FileVault must be off)"
+            ),
+        ),
+        None => (
+            "off".to_string(),
+            current_user.is_none(),
+            "in System Settings > Users & Groups, set \"Automatically log in as\" to Off"
+                .to_string(),
+        ),
+    };
+    Ok(ExpectStatus {
+        name: "auto_login",
+        expected,
+        current,
+        ok,
+        fix,
+    })
+}
+
+fn screen_lock_status(expected: bool, probe: &impl Probe) -> Result<ExpectStatus> {
+    let reported = probe.screen_lock()?;
+    let on = screen_lock_is_on(&reported);
+    let current = match on {
+        Some(_) => reported,
+        None if reported.is_empty() => "unknown (no output from sysadminctl)".to_string(),
+        None => format!("unknown ({reported})"),
+    };
+    Ok(ExpectStatus {
+        name: "screen_lock",
+        expected: on_off(expected).into(),
+        current,
+        ok: on == Some(expected),
+        fix: if expected {
+            "run `sysadminctl -screenLock immediate -password -` as this user, or turn on \"Require password after screen saver begins or display is turned off\" in System Settings > Lock Screen".into()
+        } else {
+            "run `sysadminctl -screenLock off -password -` as this user, or set \"Require password after screen saver begins or display is turned off\" to Never in System Settings > Lock Screen".into()
+        },
+    })
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -381,6 +418,9 @@ mod tests {
             Ok("runner".into())
         }
         fn screen_lock(&self) -> Result<String> {
+            if self.screen_lock == "ERR" {
+                eyre::bail!("sysadminctl failed");
+            }
             Ok(self.screen_lock.into())
         }
     }
@@ -391,6 +431,45 @@ mod tests {
             auto_login: Some(MacosAutoLogin::Enabled(true)),
             screen_lock: Some(false),
         }
+    }
+
+    #[test]
+    fn auto_login_needs_filevault_off() {
+        let probe = FakeProbe {
+            filevault: "FileVault is On.",
+            auto_login_user: Some("runner"),
+            kcpassword: true,
+            screen_lock: "screenLock is off",
+        };
+        let expect = MacosExpectTomlConfig {
+            auto_login: Some(MacosAutoLogin::Enabled(true)),
+            ..Default::default()
+        };
+        let statuses = status_with(&expect, &probe).unwrap();
+        assert!(!statuses[0].ok);
+        assert_eq!(statuses[0].current, "runner (blocked by FileVault)");
+    }
+
+    #[test]
+    fn a_failed_probe_keeps_the_other_results() {
+        let probe = FakeProbe {
+            filevault: "FileVault is On.",
+            auto_login_user: None,
+            kcpassword: false,
+            screen_lock: "ERR",
+        };
+        let statuses = status_with(&unattended(), &probe).unwrap();
+        assert_eq!(statuses.len(), 3);
+        assert!(statuses.iter().all(|status| !status.ok));
+        assert_eq!(statuses[0].current, "FileVault is On.");
+        assert_eq!(statuses[2].expected, "off");
+        assert!(
+            statuses[2].current.contains("sysadminctl failed"),
+            "{}",
+            statuses[2].current
+        );
+        let err = ensure(&statuses).unwrap_err().to_string();
+        assert!(err.starts_with("3 macOS host check(s)"), "{err}");
     }
 
     #[test]
