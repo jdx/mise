@@ -1,0 +1,454 @@
+//! `mise bootstrap remote exec`: run one command on inventory hosts over SSH.
+//!
+//! The connection uses the same OpenSSH arguments as `mise bootstrap remote`
+//! ([`SshSession::args`]): connect timeout, `BatchMode` when nobody is at the
+//! terminal, `-tt` for a TTY, and the host's port, identity file, and `-o`
+//! options. Each argv element is quoted for the remote POSIX shell, so the
+//! command reaches the host as the same words it was given here.
+
+use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use eyre::{Result, eyre};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::remote::{RemoteHost, SshSession};
+
+#[derive(Clone, Debug, Default)]
+pub struct ExecOptions {
+    /// The executable and its arguments, one element per word
+    pub command: Vec<String>,
+    /// Run the command through `sudo --`
+    pub sudo: bool,
+    /// Ask OpenSSH for a terminal on the host (`-tt`), for prompts such as sudo's
+    pub tty: bool,
+    /// Run on every host at once instead of one after another
+    pub parallel: bool,
+    pub connect_timeout: u16,
+}
+
+/// How a command ended on one host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostOutcome {
+    pub name: String,
+    /// The exit status of `ssh`: the remote command's, or 255 when SSH itself
+    /// failed. `None` when `ssh` was ended by a signal.
+    pub code: Option<i32>,
+}
+
+impl HostOutcome {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// What each `ssh` reads on its stdin.
+#[derive(Clone)]
+enum Input {
+    Inherit,
+    Null,
+    /// Piped stdin, read once and given to every host.
+    Shared(SharedStdin),
+}
+
+/// Stdin read once and replayed to each host: a host gets what has been read
+/// so far, then the rest as it arrives. A host whose command exits stops
+/// receiving, so an input that never ends holds up no host that does not read it.
+#[derive(Clone)]
+struct SharedStdin {
+    data: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// How many bytes `data` holds, and whether the input has ended.
+    progress: Arc<tokio::sync::watch::Sender<(usize, bool)>>,
+}
+
+impl SharedStdin {
+    fn new() -> Self {
+        Self {
+            data: Default::default(),
+            progress: Arc::new(tokio::sync::watch::Sender::new((0, false))),
+        }
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        let len = {
+            let mut data = self.data.lock().unwrap();
+            data.extend_from_slice(bytes);
+            data.len()
+        };
+        self.progress.send_modify(|progress| progress.0 = len);
+    }
+
+    fn end(&self) {
+        self.progress.send_modify(|progress| progress.1 = true);
+    }
+
+    /// Read this process's stdin on a thread of its own: a thread blocked on a
+    /// read that never returns does not keep mise from exiting, where a tokio
+    /// blocking task would hold up the runtime's shutdown.
+    fn from_stdin() -> Self {
+        let shared = Self::new();
+        let reader = shared.clone();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reader.push(&buf[..n]),
+                }
+            }
+            reader.end();
+        });
+        shared
+    }
+
+    async fn feed(&self, mut stdin: tokio::process::ChildStdin) {
+        let mut progress = self.progress.subscribe();
+        let mut sent = 0;
+        loop {
+            let (len, ended) = *progress.borrow_and_update();
+            if len > sent {
+                let chunk = self.data.lock().unwrap()[sent..len].to_vec();
+                // a command that does not read its input closes the pipe
+                // early; that is not a failure of the run
+                if stdin.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                sent = len;
+            } else if ended || progress.changed().await.is_err() {
+                // dropping `stdin` closes the pipe, which ends the input
+                return;
+            }
+        }
+    }
+}
+
+/// Run `options.command` on each host, sequentially or with
+/// `options.parallel` all at once, and report how it ended on each.
+///
+/// With one host, stdin, stdout, and stderr belong to that host's `ssh`. With
+/// more, each output line is prefixed with the host's name (unless a TTY was
+/// asked for, where prompts need the terminal as it is), and piped stdin is
+/// read once and sent to every host.
+pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<Vec<HostOutcome>> {
+    let ssh = mise_util::file::which_spawnable("ssh")
+        .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let input = if hosts.len() <= 1 || (stdin_is_terminal && !options.parallel) {
+        Input::Inherit
+    } else if stdin_is_terminal {
+        Input::Null
+    } else {
+        Input::Shared(SharedStdin::from_stdin())
+    };
+    crate::remote::interruptible(exec_with(&ssh, hosts, options, input)).await
+}
+
+async fn exec_with(
+    ssh: &Path,
+    hosts: &[RemoteHost],
+    options: &ExecOptions,
+    input: Input,
+) -> Result<Vec<HostOutcome>> {
+    let width = hosts.iter().map(|host| host.name.len()).max().unwrap_or(0);
+    let prefix = |host: &RemoteHost| {
+        (hosts.len() > 1 && !options.tty).then(|| format!("{:width$} | ", host.name))
+    };
+    if options.parallel {
+        let runs = hosts
+            .iter()
+            .map(|host| run_host(ssh, host, options, input.clone(), prefix(host)));
+        futures_util::future::try_join_all(runs).await
+    } else {
+        let mut outcomes = vec![];
+        for host in hosts {
+            outcomes.push(run_host(ssh, host, options, input.clone(), prefix(host)).await?);
+        }
+        Ok(outcomes)
+    }
+}
+
+/// The words the remote shell runs: the command, behind `sudo --` if asked.
+pub fn remote_argv(command: &[String], sudo: bool) -> Vec<String> {
+    let mut argv = vec![];
+    if sudo {
+        argv.extend(["sudo".to_string(), "--".to_string()]);
+    }
+    argv.extend_from_slice(command);
+    argv
+}
+
+async fn run_host(
+    ssh: &Path,
+    host: &RemoteHost,
+    options: &ExecOptions,
+    input: Input,
+    prefix: Option<String>,
+) -> Result<HostOutcome> {
+    let session = SshSession {
+        relay: false,
+        ssh: PathBuf::from(ssh),
+        host,
+        connect_timeout: options.connect_timeout,
+        // one connection per host: a control master would only outlive it
+        control_path: None,
+    };
+    let argv = remote_argv(&options.command, options.sudo);
+    let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+    let args = session.args(options.tty, &argv);
+    debug!("$ {} {}", ssh.display(), shell_words::join(&args));
+    let mut command = tokio::process::Command::new(ssh);
+    command.args(args).kill_on_drop(true);
+    command.stdin(match &input {
+        Input::Inherit => Stdio::inherit(),
+        Input::Null => Stdio::null(),
+        Input::Shared(_) => Stdio::piped(),
+    });
+    if prefix.is_some() {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| eyre!("failed to run ssh for '{}': {error}", host.name))?;
+    let stdin = child.stdin.take();
+    let output = prefix.as_ref().map(|prefix| {
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        (prefix, stdout, stderr)
+    });
+    let copy = async {
+        if let Some((prefix, stdout, stderr)) = output {
+            tokio::try_join!(
+                copy_prefixed(stdout, prefix, Stream::Stdout),
+                copy_prefixed(stderr, prefix, Stream::Stderr),
+            )?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    // the host is done when its command exits, whether or not it took all
+    // of the input
+    let wait = async {
+        let feed = async {
+            if let (Some(stdin), Input::Shared(shared)) = (stdin, &input) {
+                shared.feed(stdin).await;
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            status = child.wait() => status,
+            () = feed => unreachable!("feeding never finishes on its own"),
+        }
+    };
+    let (copied, status) = tokio::join!(copy, wait);
+    copied?;
+    let status = status?;
+    Ok(HostOutcome {
+        name: host.name.clone(),
+        code: status.code(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Longest piece of output written as one line; a host that never ends a line
+/// is cut into pieces this long instead of being held in memory.
+const MAX_LINE: u64 = 64 * 1024;
+
+async fn copy_prefixed(
+    reader: impl AsyncRead + Unpin,
+    prefix: &str,
+    stream: Stream,
+) -> std::io::Result<()> {
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut line = vec![];
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            return Ok(());
+        }
+        let out = prefixed_line(prefix, &line);
+        // one write under the lock, so lines from hosts running in parallel
+        // never interleave
+        match stream {
+            Stream::Stdout => std::io::stdout().lock().write_all(&out)?,
+            Stream::Stderr => std::io::stderr().lock().write_all(&out)?,
+        }
+    }
+}
+
+fn prefixed_line(prefix: &str, line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + line.len() + 1);
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Words a POSIX shell splits `line` into, found by running it.
+    #[cfg(unix)]
+    fn shell_words_of(line: &str) -> Vec<String> {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {line}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every argv element reaches the remote shell as one word, unchanged,
+    /// whatever it holds.
+    #[cfg(unix)]
+    #[test]
+    fn argv_elements_survive_the_remote_shell() {
+        let command: Vec<String> = [
+            "launchctl",
+            "print",
+            "system/dev.mise.ci.actions-runner",
+            "two words",
+            "it's",
+            "\"double\"",
+            "$HOME",
+            "`id`",
+            "$(id)",
+            "a;b && c | d > e",
+            "back\\slash",
+            "*",
+            "~",
+            "--flag=x y",
+            "line\nbreak",
+            "",
+        ]
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+        let joined = shell_words::join(remote_argv(&command, false));
+        assert_eq!(shell_words_of(&joined), command);
+    }
+
+    #[test]
+    fn sudo_runs_the_command_after_a_double_dash() {
+        let command = vec!["-n".to_string(), "x".to_string()];
+        assert_eq!(remote_argv(&command, true), ["sudo", "--", "-n", "x"]);
+        assert_eq!(remote_argv(&command, false), ["-n", "x"]);
+    }
+
+    #[test]
+    fn lines_get_the_prefix_and_end_with_a_newline() {
+        assert_eq!(prefixed_line("mac1 | ", b"hello\n"), b"mac1 | hello\n");
+        assert_eq!(prefixed_line("mac1 | ", b"partial"), b"mac1 | partial\n");
+    }
+
+    fn host(name: &str) -> RemoteHost {
+        crate::remote::ad_hoc_host(name, std::env::temp_dir(), &[]).unwrap()
+    }
+
+    /// A stand-in `ssh` that runs the remote command line with the local
+    /// shell, so the whole path from argv to output is exercised.
+    #[cfg(unix)]
+    fn fake_ssh(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ssh
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_each_hosts_exit_status_and_feeds_piped_stdin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ssh = fake_ssh(temp.path());
+        let out = temp.path().join("out");
+        let script = format!(
+            "cat >> {}; exit $(printf %s \"$1\" | wc -c)",
+            shell_words::quote(&out.to_string_lossy())
+        );
+        let hosts = [host("a"), host("bb")];
+        for parallel in [false, true] {
+            std::fs::write(&out, "")?;
+            let options = ExecOptions {
+                command: vec!["sh".into(), "-c".into(), script.clone(), "sh".into()]
+                    .into_iter()
+                    .chain(["xyz".to_string()])
+                    .collect(),
+                parallel,
+                connect_timeout: 10,
+                ..Default::default()
+            };
+            let shared = SharedStdin::new();
+            shared.push(b"secret\n");
+            shared.end();
+            let outcomes = exec_with(&ssh, &hosts, &options, Input::Shared(shared)).await?;
+            assert_eq!(
+                outcomes,
+                [
+                    HostOutcome {
+                        name: "a".into(),
+                        code: Some(3)
+                    },
+                    HostOutcome {
+                        name: "bb".into(),
+                        code: Some(3)
+                    },
+                ]
+            );
+            assert_eq!(std::fs::read_to_string(&out)?, "secret\nsecret\n");
+        }
+        Ok(())
+    }
+
+    /// Input that never ends holds up no host whose command does not read it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_input_does_not_hold_up_a_finished_command() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ssh = fake_ssh(temp.path());
+        let shared = SharedStdin::new();
+        shared.push(b"partial");
+        let options = ExecOptions {
+            command: vec!["true".into()],
+            parallel: true,
+            connect_timeout: 10,
+            ..Default::default()
+        };
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            exec_with(
+                &ssh,
+                &[host("a"), host("b")],
+                &options,
+                Input::Shared(shared),
+            ),
+        )
+        .await??;
+        assert!(outcomes.iter().all(HostOutcome::success));
+        Ok(())
+    }
+}

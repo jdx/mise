@@ -432,6 +432,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "bootstrap __service-exec",
         "runs the command a user service declares",
     ),
+    (
+        "bootstrap remote exec",
+        "runs an arbitrary command on remote hosts",
+    ),
     ("direnv exec", "runs an arbitrary command"),
     ("doctor project", "runs project-defined diagnostic commands"),
     ("en", "starts an interactive shell"),

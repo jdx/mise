@@ -329,6 +329,9 @@ Show whether declared package manager plugins are installed
 \fBbootstrap remote\fR
 Bootstrap one or more machines over SSH
 .TP
+\fBbootstrap remote exec\fR
+Run one command on inventory hosts over SSH
+.TP
 \fBbootstrap repos\fR
 Manage Git repositories from `[bootstrap.repos]`
 .TP
@@ -2800,7 +2803,7 @@ The `\-\-github\-relay\-*` flags let targets read private GitHub repositories
 through this machine's credentials for the length of the run, without
 copying a token to them. See https://mise.jdx.dev/bootstrap/github\-relay.html.
 .PP
-\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ...
+\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ... [COMMAND]
 .PP
 \fBOptions:\fR
 .PP
@@ -2963,6 +2966,105 @@ Let the host read one private GitHub repository during the run
 .PP
 .RS 4
 mise bootstrap remote \-\-host devbox \-\-github\-relay\-read\-only \-\-github\-relay\-repo example/setup
+.RE
+.SH "MISE BOOTSTRAP REMOTE EXEC"
+Run one command on inventory hosts over SSH
+
+Selects hosts from `[bootstrap.remote.hosts]` the same way
+`mise bootstrap remote` does (by name, `\-\-tag`, or `\-\-all`, plus any
+`\-\-host` destination) and connects with the same SSH settings: the host's
+user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+not needed on the host.
+
+Each word after `\-\-` reaches the remote shell quoted, so arguments arrive as
+given; pipes or redirection need an explicit `sh \-c '...'`. Stdin is
+forwarded, so a secret can be piped in without appearing in the command.
+
+Hosts run one after another unless `\-\-parallel` is given. With more than
+one host, each output line starts with the host's name, piped stdin is sent
+to every host, and a summary lists each host's exit status. With one host,
+mise exits with the command's status.
+.PP
+\fBUsage:\fR mise bootstrap remote exec [OPTIONS] [<TARGET>] ... <COMMAND> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-all\fR
+Select every inventory host
+.TP
+\fB\-\-tag\fR \fI<TAG>\fR
+Select configured hosts with this tag; repeat to match any tag
+.TP
+\fB\-\-host\fR \fI<[USER@]HOST>\fR
+SSH destination that is not in the inventory (`[user@]host`); repeat for more
+.TP
+\fB\-\-sudo\fR
+Run the command with `sudo` on each host
+.TP
+\fB\-t, \-\-tty\fR
+Allocate a terminal on the host, for prompts such as sudo's password
+
+Output is not prefixed with host names, since a prompt needs the terminal as it is. Only takes effect when stderr is a terminal.
+.TP
+\fB\-\-parallel\fR
+Run on every selected host at once instead of one after another
+.TP
+\fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
+SSH connection timeout in seconds
+.RS
+\fIDefault: \fR10
+.RE
+.TP
+\fB\-i, \-\-identity\-file\fR \fI<PATH>\fR
+SSH identity file, overriding the inventory and SSH config
+.TP
+\fB\-\-port\fR \fI<PORT>\fR
+SSH port, overriding the inventory and SSH config
+.TP
+\fB\-\-ssh\-option\fR \fI<OPTION>\fR
+OpenSSH `\-o` option; repeat for multiple options
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TARGET>\fR
+Inventory host names from `[bootstrap.remote.hosts]`
+.TP
+\fB<COMMAND>\fR
+Command and arguments to run on each host, after `\-\-`
+\fBExamples:\fR
+.PP
+Run a command on one inventory host
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\- uptime
+.RE
+.PP
+Inspect a LaunchDaemon on every host tagged mac\-ci
+.PP
+.RS 4
+mise bootstrap remote exec \-\-tag mac\-ci \-\-sudo \-\- launchctl print system/dev.mise.ci.actions\-runner
+.RE
+.PP
+Allocate a terminal so sudo can ask for a password
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\-sudo \-t \-\- softwareupdate \-\-install \-\-all
+.RE
+.PP
+Pipe a secret to the host without putting it in the command
+.PP
+.RS 4
+gh auth token | mise bootstrap remote exec mac1 \-\- sh \-c 'cat > ~/.runner\-token'
+.RE
+.PP
+Run on every inventory host at once
+.PP
+.RS 4
+mise bootstrap remote exec \-\-all \-\-parallel \-\- sw_vers \-productVersion
 .RE
 .SH "MISE BOOTSTRAP REPOS"
 Manage Git repositories from `[bootstrap.repos]`

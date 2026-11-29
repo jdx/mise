@@ -2241,12 +2241,12 @@ fn parse_libc_flavor(output: &str) -> Option<LibcFlavor> {
     }
 }
 
-struct SshSession<'a> {
-    relay: bool,
-    ssh: PathBuf,
-    host: &'a RemoteHost,
-    connect_timeout: u16,
-    control_path: Option<PathBuf>,
+pub(crate) struct SshSession<'a> {
+    pub(crate) relay: bool,
+    pub(crate) ssh: PathBuf,
+    pub(crate) host: &'a RemoteHost,
+    pub(crate) connect_timeout: u16,
+    pub(crate) control_path: Option<PathBuf>,
 }
 
 impl SshSession<'_> {
@@ -2262,7 +2262,7 @@ impl SshSession<'_> {
         }
         Ok(())
     }
-    fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+    pub(crate) fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             format!("ConnectTimeout={}", self.connect_timeout),

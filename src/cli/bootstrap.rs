@@ -1278,6 +1278,9 @@ struct BootstrapComposeStatus {
     )
 )]
 struct BootstrapRemote {
+    #[usage(subcommand)]
+    command: Option<BootstrapRemoteCommands>,
+
     /// Adopt global configuration or shared dotfile history on each target
     #[usage(long, value_name = "GIT_URL|OWNER/REPO", conflicts = ["source", "copy_link", "copy_links", "exclude"])]
     adopt: Option<String>,
@@ -1457,6 +1460,104 @@ struct BootstrapRemote {
     /// End borrowed access after a duration such as `1h`; `0s` lasts the whole run (needs `--github-relay-read-only`)
     #[usage(long, value_name = "DURATION")]
     github_relay_max_duration: Option<String>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapRemoteCommands {
+    Exec(BootstrapRemoteExec),
+}
+
+/// Run one command on inventory hosts over SSH
+///
+/// Selects hosts from `[bootstrap.remote.hosts]` the same way
+/// `mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
+/// `--host` destination) and connects with the same SSH settings: the host's
+/// user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+/// not needed on the host.
+///
+/// Each word after `--` reaches the remote shell quoted, so arguments arrive as
+/// given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
+/// forwarded, so a secret can be piped in without appearing in the command.
+///
+/// Hosts run one after another unless `--parallel` is given. With more than
+/// one host, each output line starts with the host's name, piped stdin is sent
+/// to every host, and a summary lists each host's exit status. With one host,
+/// mise exits with the command's status.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap remote exec mac1 -- uptime",
+        help = "Run a command on one inventory host"
+    ),
+    example(
+        "mise bootstrap remote exec --tag mac-ci --sudo -- launchctl print system/dev.mise.ci.actions-runner",
+        help = "Inspect a LaunchDaemon on every host tagged mac-ci"
+    ),
+    example(
+        "mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all",
+        help = "Allocate a terminal so sudo can ask for a password"
+    ),
+    example(
+        "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'cat > ~/.runner-token'",
+        help = "Pipe a secret to the host without putting it in the command"
+    ),
+    example(
+        "mise bootstrap remote exec --all --parallel -- sw_vers -productVersion",
+        help = "Run on every inventory host at once"
+    )
+)]
+struct BootstrapRemoteExec {
+    /// Inventory host names from `[bootstrap.remote.hosts]`
+    #[usage(value_name = "TARGET")]
+    targets: Vec<String>,
+
+    /// Command and arguments to run on each host, after `--`
+    #[usage(double_dash = "required", required = true)]
+    command: Vec<String>,
+
+    /// Select every inventory host
+    #[usage(long)]
+    all: bool,
+
+    /// Select configured hosts with this tag; repeat to match any tag
+    #[usage(long, value_name = "TAG")]
+    tag: Vec<String>,
+
+    /// SSH destination that is not in the inventory (`[user@]host`); repeat for more
+    #[usage(long, value_name = "[USER@]HOST")]
+    host: Vec<String>,
+
+    /// Run the command with `sudo` on each host
+    #[usage(long)]
+    sudo: bool,
+
+    /// Allocate a terminal on the host, for prompts such as sudo's password
+    ///
+    /// Output is not prefixed with host names, since a prompt needs the
+    /// terminal as it is. Only takes effect when stderr is a terminal.
+    #[usage(long, short = 't', conflicts = "parallel")]
+    tty: bool,
+
+    /// Run on every selected host at once instead of one after another
+    #[usage(long)]
+    parallel: bool,
+
+    /// SSH connection timeout in seconds
+    #[usage(long, value_name = "SECONDS", default_value_t = 10, default = "10")]
+    connect_timeout: u16,
+
+    /// SSH identity file, overriding the inventory and SSH config
+    #[usage(long, short = 'i', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    identity_file: Option<std::path::PathBuf>,
+
+    /// SSH port, overriding the inventory and SSH config
+    #[usage(long)]
+    port: Option<u16>,
+
+    /// OpenSSH `-o` option; repeat for multiple options
+    #[usage(long, value_name = "OPTION")]
+    ssh_option: Vec<String>,
 }
 
 /// Inspect bootstrap secret inputs without revealing their values
@@ -4593,6 +4694,15 @@ impl BootstrapSecrets {
 
 impl BootstrapRemote {
     async fn run(self) -> Result<()> {
+        if let Some(BootstrapRemoteCommands::Exec(exec)) = self.command {
+            if !self.targets.is_empty() || self.all || !self.tag.is_empty() || !self.host.is_empty()
+            {
+                bail!(
+                    "select hosts after `exec`, for example `mise bootstrap remote exec --all -- <command>`"
+                );
+            }
+            return exec.run().await;
+        }
         warn_legacy_part_aliases(&self.only, &self.skip);
         crate::ui::ctrlc::exit_on_ctrl_c(false);
         let relay = crate::github_relay::Scope::from_flags(
@@ -4738,6 +4848,86 @@ impl BootstrapRemote {
             );
         }
         info!("remote bootstrap completed on {} target(s)", selected.len());
+        Ok(())
+    }
+}
+
+impl BootstrapRemoteExec {
+    async fn run(self) -> Result<()> {
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        if self.connect_timeout == 0 {
+            bail!("--connect-timeout must be greater than zero");
+        }
+        if self.command.is_empty() {
+            bail!("give the command to run after `--`");
+        }
+        let config = Config::get().await?;
+        let inventory = system::remote::hosts_from_config(&config, &[])?;
+        let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
+        let cwd = std::env::current_dir()?;
+        for destination in &self.host {
+            let host = system::remote::ad_hoc_host(destination, cwd.clone(), &[])?;
+            if selected.insert(host.name.clone(), host).is_some() {
+                bail!("remote target '{destination}' was selected more than once");
+            }
+        }
+        if selected.is_empty() {
+            if inventory.is_empty() {
+                bail!(
+                    "no remote targets configured; pass --host [user@]host or add [bootstrap.remote.hosts]"
+                );
+            }
+            bail!(
+                "select a remote target by name, --tag, or --all (configured: {})",
+                inventory.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        let overrides = system::remote::RemoteOverrides {
+            // nothing is uploaded, so the host's source is not checked
+            from_git: true,
+            port: self.port,
+            identity_file: self.identity_file,
+            ssh_options: self.ssh_option,
+            ..Default::default()
+        };
+        let mut hosts = vec![];
+        for mut host in selected.into_values() {
+            host.apply_overrides(&overrides)
+                .wrap_err_with(|| format!("remote host '{}' is invalid", host.name))?;
+            hosts.push(host);
+        }
+        let options = system::remote_exec::ExecOptions {
+            command: self.command,
+            sudo: self.sudo,
+            tty: self.tty,
+            parallel: self.parallel,
+            connect_timeout: self.connect_timeout,
+        };
+        let outcomes = system::remote_exec::exec(&hosts, &options).await?;
+        if let [outcome] = outcomes.as_slice() {
+            return match outcome.code {
+                Some(0) => Ok(()),
+                Some(code) => Err(crate::exit::request(code)),
+                None => bail!("ssh to {} was ended by a signal", outcome.name),
+            };
+        }
+        let failed = outcomes.iter().filter(|o| !o.success()).count();
+        for outcome in &outcomes {
+            let status = match outcome.code {
+                Some(0) => "ok".to_string(),
+                Some(255) => "exit 255 (ssh failed, or the command exited 255)".to_string(),
+                Some(code) => format!("exit {code}"),
+                None => "ended by a signal".to_string(),
+            };
+            if outcome.success() {
+                info!("{}: {status}", outcome.name);
+            } else {
+                error!("{}: {status}", outcome.name);
+            }
+        }
+        if failed > 0 {
+            bail!("command failed on {failed} of {} host(s)", outcomes.len());
+        }
         Ok(())
     }
 }
