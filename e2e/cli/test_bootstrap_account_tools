@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 
-if [[ "$(uname -s)" != "Linux" ]] || ! sudo -n true 2>/dev/null; then
-  echo "skipping: bootstrap account tool tests require Linux and passwordless sudo"
+# e2e:writable-rootfs — creating the account writes to /etc, which the e2e
+# Docker sandbox mounts read-only by default
+
+# Runs as root in the CI container, or elsewhere with passwordless sudo.
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "skipping: bootstrap account tool tests require Linux"
   exit 0
 fi
+if [[ "$(id -u)" == 0 ]]; then
+  as_root() { "$@"; }
+elif sudo -n true 2>/dev/null; then
+  as_root() { sudo "$@"; }
+else
+  echo "skipping: bootstrap account tool tests require root or passwordless sudo"
+  exit 0
+fi
+# the assertions run their commands in a new bash
+export -f as_root
 for command in useradd userdel groupadd groupdel; do
   if ! command -v "$command" >/dev/null && [[ ! -x "/usr/sbin/$command" ]] && [[ ! -x "/sbin/$command" ]]; then
     echo "skipping: bootstrap account tool tests require shadow-utils"
@@ -24,9 +38,9 @@ home="$root/home"
 data="$root/home/data"
 
 cleanup() {
-  sudo userdel --remove "$account" >/dev/null 2>&1 || true
-  sudo groupdel "$account" >/dev/null 2>&1 || true
-  sudo rm -rf "$root"
+  as_root userdel --remove "$account" >/dev/null 2>&1 || true
+  as_root groupdel "$account" >/dev/null 2>&1 || true
+  as_root rm -rf "$root"
 }
 trap cleanup EXIT
 
@@ -55,10 +69,10 @@ assert_fail "getent passwd $account"
 
 "$mise" bootstrap --only accounts --yes
 # The bootstrap user cannot read the account's home.
-sudo chmod 0700 "$home"
+as_root chmod 0700 "$home"
 "$mise" bootstrap --only tools --yes
-assert "sudo test -d $data/installs/jq/1.7.1 && echo ok" "ok"
-assert "sudo stat -c %U $data/installs/jq/1.7.1" "$account"
+assert "as_root test -d $data/installs/jq/1.7.1 && echo ok" "ok"
+assert "as_root stat -c %U $data/installs/jq/1.7.1" "$account"
 
 assert_contains "$mise bootstrap status 2>&1" "$account: jq@1.7.1"
 assert_contains "$mise bootstrap status --json" '"state": "installed"'

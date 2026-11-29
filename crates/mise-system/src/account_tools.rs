@@ -33,6 +33,21 @@ pub struct AccountToolsRequest {
     pub env: BTreeMap<String, String>,
 }
 
+impl AccountToolsRequest {
+    /// Whether two declarations install the same tools with the same environment, whatever
+    /// order they list them in.
+    fn same_installs(&self, other: &Self) -> bool {
+        let sorted = |tools: &[String]| {
+            let mut tools = tools.to_vec();
+            tools.sort();
+            tools
+        };
+        self.account == other.account
+            && self.env == other.env
+            && sorted(&self.tools) == sorted(&other.tools)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountToolState {
@@ -94,7 +109,7 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<AccountToolsRequest>>
         for (account, declaration) in declared {
             let request = request_from_toml(account.clone(), declaration)?;
             match composed.get(&account) {
-                Some(existing) if *existing != request => {
+                Some(existing) if !existing.same_installs(&request) => {
                     bail!("[bootstrap.tools.{account}] is declared differently in two config roots")
                 }
                 Some(_) => {}
@@ -601,6 +616,16 @@ env = { HOME = "/tmp" }"#,
                 "{tools}"
             );
         }
+    }
+
+    #[test]
+    fn order_does_not_make_two_declarations_differ() {
+        let request = |tools: &str| {
+            request_from_toml("ci".to_string(), parse(&format!("tools = {tools}"))).unwrap()
+        };
+        let a = request(r#"{ node = "22", jq = "1.7.1" }"#);
+        assert!(a.same_installs(&request(r#"{ jq = "1.7.1", node = "22" }"#)));
+        assert!(!a.same_installs(&request(r#"{ jq = "1.7.1", node = "24" }"#)));
     }
 
     #[test]
