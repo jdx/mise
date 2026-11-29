@@ -788,6 +788,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
     cmd __inspect-firewall-plan hide=#true effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
+    cmd __install-command-line-tools hide=#true effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd __service-exec hide=#true help="Run a user service that carries an environment (Windows, internal)" {
         long_help #"""
 Run a user service that carries an environment (Windows, internal)
@@ -1625,8 +1628,41 @@ on macOS and Windows, use `[bootstrap.services]`.
             }
         }
     }
-    cmd macos subcommand_required=#true help="Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`" effect=read {
+    cmd macos subcommand_required=#true help="Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools" effect=read {
+        long_help #"""
+Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+
+Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+from `[bootstrap.macos] command_line_tools`.
+"""#
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd command-line-tools subcommand_required=#true help="Install the Xcode Command Line Tools without the GUI dialog" effect=read {
+            long_help #"""
+Install the Xcode Command Line Tools without the GUI dialog
+
+With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+installs the tools before system packages when they are missing. These
+commands check or install them on their own, whatever the config says.
+
+The tools count as installed when `xcode-select -p` succeeds and
+/Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+with `softwareupdate`, as root, so it works over SSH where
+`xcode-select --install` would open a dialog nobody can click.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install the Xcode Command Line Tools if they are missing" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos command-line-tools apply --dry-run" help="Say whether the tools would be installed"
+                example "mise bootstrap macos command-line-tools apply"
+            }
+            cmd status help="Show whether the Xcode Command Line Tools are installed" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if the tools are not installed"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
         cmd defaults subcommand_required=#true help="Manage macOS preferences such as Dock, Finder, and keyboard settings" effect=read {
             long_help #"""
 Manage macOS preferences such as Dock, Finder, and keyboard settings

@@ -9648,6 +9648,10 @@
           "type": "object",
           "description": "macOS-specific bootstrap config",
           "properties": {
+            "command_line_tools": {
+              "type": "boolean",
+              "description": "install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`"
+            },
             "dock": {
               "$ref": "#/$defs/bootstrap_macos_dock",
               "deprecated": true

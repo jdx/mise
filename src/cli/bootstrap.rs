@@ -680,6 +680,8 @@ enum Commands {
     InspectSystemFiles(BootstrapInspectSystemFiles),
     #[usage(name = "__inspect-firewall-plan", hide = true)]
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
+    #[usage(name = "__install-command-line-tools", hide = true)]
+    InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
     Accounts(BootstrapAccounts),
@@ -918,6 +920,9 @@ struct BootstrapApplyFirewallPlan {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectFirewallPlan {}
+
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapInstallCommandLineTools {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectSystemFiles {}
@@ -1737,7 +1742,11 @@ struct BootstrapReposStatus {
     missing: bool,
 }
 
-/// Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
+/// Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+///
+/// Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+/// LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+/// from `[bootstrap.macos] command_line_tools`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 struct BootstrapMacos {
@@ -1747,6 +1756,7 @@ struct BootstrapMacos {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapMacosCommands {
+    CommandLineTools(BootstrapCommandLineTools),
     Defaults(BootstrapMacosDefaults),
     #[usage(name = "launchd-agents", alias = "launchd")]
     LaunchdAgents(BootstrapLaunchd),
@@ -1832,6 +1842,56 @@ struct BootstrapMacosDefaultsStatus {
     json: bool,
 
     /// Exit with status 1 if any preference differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Install the Xcode Command Line Tools without the GUI dialog
+///
+/// With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+/// installs the tools before system packages when they are missing. These
+/// commands check or install them on their own, whatever the config says.
+///
+/// The tools count as installed when `xcode-select -p` succeeds and
+/// /Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+/// with `softwareupdate`, as root, so it works over SSH where
+/// `xcode-select --install` would open a dialog nobody can click.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapCommandLineTools {
+    #[usage(subcommand)]
+    command: BootstrapCommandLineToolsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapCommandLineToolsCommands {
+    Apply(BootstrapCommandLineToolsApply),
+    Status(BootstrapCommandLineToolsStatus),
+}
+
+/// Install the Xcode Command Line Tools if they are missing
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos command-line-tools apply --dry-run",
+        help = "Say whether the tools would be installed"
+    ),
+    example("mise bootstrap macos command-line-tools apply")
+)]
+struct BootstrapCommandLineToolsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show whether the Xcode Command Line Tools are installed
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapCommandLineToolsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if the tools are not installed
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -2199,6 +2259,16 @@ impl Bootstrap {
                     _ => {}
                 }
             }
+            if self.dry_run
+                && let Commands::Macos(BootstrapMacos {
+                    command:
+                        BootstrapMacosCommands::CommandLineTools(BootstrapCommandLineTools {
+                            command: BootstrapCommandLineToolsCommands::Apply(apply),
+                        }),
+                }) = &mut command
+            {
+                apply.dry_run = true;
+            }
             return command.run().await;
         }
         if self.save_env {
@@ -2381,6 +2451,15 @@ impl Bootstrap {
             debug!("bootstrap: accounts skipped");
             false
         };
+
+        // before plugins and packages: brew taps clone with git, and formulae
+        // that build from source need clang
+        if skip.contains(&BootstrapPart::Packages) {
+            debug!("bootstrap: command line tools skipped with packages");
+        } else if cfg!(target_os = "macos") && system::command_line_tools_from_config(&config) {
+            info!("bootstrap: xcode command line tools");
+            system::command_line_tools::apply(self.dry_run)?;
+        }
 
         if skip.contains(&BootstrapPart::Plugins) {
             debug!("bootstrap: package plugins skipped");
@@ -3902,6 +3981,7 @@ impl Commands {
             Self::ApplySystemPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
@@ -4245,6 +4325,12 @@ impl BootstrapApplyFirewallPlan {
 impl BootstrapInspectFirewallPlan {
     fn run(self) -> Result<()> {
         system::firewall::inspect_privileged_plan_from_stdin()
+    }
+}
+
+impl BootstrapInstallCommandLineTools {
+    fn run(self) -> Result<()> {
+        system::command_line_tools::install_privileged()
     }
 }
 
@@ -4985,6 +5071,7 @@ impl BootstrapStatus {
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
+        self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
         self.collect_files(files, directories, unavailable_files, &mut report)?;
@@ -5020,6 +5107,31 @@ impl BootstrapStatus {
             );
         }
         report.json.insert("secrets".to_string(), json!(statuses));
+    }
+
+    /// Report the Xcode Command Line Tools only on macOS and only when the
+    /// config asks for them, so an unset or false key adds no row.
+    fn collect_command_line_tools(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) {
+        if !cfg!(target_os = "macos") || !system::command_line_tools_from_config(config) {
+            return;
+        }
+        let installed = system::command_line_tools::is_installed();
+        let state = if installed { "installed" } else { "missing" };
+        report.row(
+            "command-line-tools",
+            "Xcode Command Line Tools",
+            system::command_line_tools::INSTALL_DIR,
+            state,
+            !installed,
+        );
+        report.json.insert(
+            "command_line_tools".to_string(),
+            json!({
+                "installed": installed,
+                "path": system::command_line_tools::INSTALL_DIR,
+                "state": state,
+            }),
+        );
     }
 
     fn collect_accounts(
@@ -6605,10 +6717,61 @@ impl BootstrapReposStatus {
 impl BootstrapMacos {
     async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapMacosCommands::CommandLineTools(cmd) => cmd.run().await,
             BootstrapMacosCommands::Defaults(cmd) => cmd.run().await,
             BootstrapMacosCommands::LaunchdAgents(cmd) => cmd.run().await,
             BootstrapMacosCommands::LaunchdDaemons(cmd) => cmd.run().await,
         }
+    }
+}
+
+impl BootstrapCommandLineTools {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapCommandLineToolsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapCommandLineToolsCommands::Status(cmd) => cmd.run(),
+        }
+    }
+}
+
+impl BootstrapCommandLineToolsApply {
+    async fn run(self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            bail!("the Xcode Command Line Tools can only be installed on macOS");
+        }
+        let dry_run = self.dry_run;
+        OperationScope::wrap(
+            "bootstrap macos command-line-tools apply",
+            dry_run,
+            async move { system::command_line_tools::apply(dry_run) },
+        )
+        .await
+    }
+}
+
+impl BootstrapCommandLineToolsStatus {
+    fn run(self) -> Result<()> {
+        let installed = system::command_line_tools::is_installed();
+        if self.json {
+            miseprintln!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "installed": installed,
+                    "path": system::command_line_tools::INSTALL_DIR,
+                }))?
+            );
+        } else if installed {
+            miseprintln!(
+                "Xcode Command Line Tools: installed ({})",
+                system::command_line_tools::INSTALL_DIR
+            );
+        } else {
+            miseprintln!("Xcode Command Line Tools: not installed");
+        }
+        if self.missing && !installed {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
     }
 }
 
