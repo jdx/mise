@@ -60,7 +60,8 @@ static class Tool {
     }
 
     It 'launches ssh.exe and tar.exe found on PATH' {
-        $out = mise bootstrap remote --host 'e2e@example.invalid' --source $script:Source --dry-run 2>&1 | Out-String
+        # -v prints each internal ssh command line, which names the resolved ssh.exe
+        $out = mise -v bootstrap remote --host 'e2e@example.invalid' --source $script:Source --dry-run 2>&1 | Out-String
 
         $out | Should -Not -BeLike "*required command 'ssh' not found*"
         $out | Should -Not -BeLike "*required command 'tar' not found*"

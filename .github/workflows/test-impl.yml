@@ -622,7 +622,7 @@ jobs:
         with:
           tool: cross
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cross check --target x86_64-unknown-freebsd --ignore-rust-version --no-default-features --features rustls-native-roots,self_update,vfox/vendored-lua,openssl/vendored
+      - run: cross check --target x86_64-unknown-freebsd --ignore-rust-version --no-default-features --features rustls-native-roots,self_update,vfox/vendored-lua
 
   bootstrap-linux-host:
     permissions:

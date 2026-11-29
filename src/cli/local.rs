@@ -149,11 +149,13 @@ pub(super) async fn local(
         "mise local/global are deprecated. Use `mise use` instead."
     );
     let settings = Settings::try_get()?;
-    let cf = config_file::parse_or_init(path).await?;
+    // Printing the path reads nothing, so it does not wait on the checks a write makes, such as
+    // whether a dangling link at the path may be followed.
     if show_path {
         miseprintln!("{}", path.display());
         return Ok(());
     }
+    let cf = config_file::parse_or_init(path).await?;
 
     if let Some(plugins) = &remove {
         for plugin in plugins {

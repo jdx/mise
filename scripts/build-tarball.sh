@@ -73,7 +73,7 @@ linux-arm*)
 	;;
 esac
 
-features="rustls-native-roots,self_update,vfox/vendored-lua,openssl/vendored"
+features="rustls-native-roots,self_update,vfox/vendored-lua"
 if [[ $os == "linux" ]] && [[ $arch == "armv7" ]]; then
 	features="$features,aws-lc-rs"
 fi

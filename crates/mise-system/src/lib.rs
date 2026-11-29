@@ -88,6 +88,7 @@ pub mod launchd;
 pub mod launchd_daemons;
 pub mod login_items;
 pub mod login_shell;
+pub mod macos_firewall;
 pub mod managed_files;
 mod package_config;
 pub use mise_system_packages as packages;
@@ -332,6 +333,15 @@ impl BootstrapMerge for BootstrapTomlConfig {
         }
 
         or(&mut self.linux.firewall, lower.linux.firewall);
+        // the firewall merges key by key, as it does across config files
+        self.macos.firewall = match (self.macos.firewall.take(), macos.firewall) {
+            (Some(own), Some(lower)) => Some(macos_firewall::merge_toml_config(
+                lower,
+                own,
+                Some(&mise_util::dirs::HOME),
+            )),
+            (own, lower) => own.or(lower),
+        };
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);
         or(&mut self.user.login_shell, lower.user.login_shell);
         or(&mut self.brew.adopt, lower.brew.adopt);
