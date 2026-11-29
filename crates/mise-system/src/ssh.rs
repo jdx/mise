@@ -516,13 +516,19 @@ pub fn configured(config: &Config) -> Result<bool> {
 /// The users `[bootstrap.users]` declares present, which a dry run may not
 /// have created yet.
 fn pending_users(config: &Config) -> HashSet<String> {
-    config
-        .bootstrap_config_maps()
-        .iter()
-        .flat_map(|config_files| config_files.values().cloned().collect::<Vec<_>>())
-        .filter_map(|cf| cf.bootstrap_config())
-        .flat_map(|bootstrap| bootstrap.users)
-        .filter(|(_, user)| user.state == mise_bootstrap::AccountState::Present)
+    // Merged as `accounts::requests_from_config` merges them, the most local
+    // declaration winning, so a local `absent` overrides a parent `present`.
+    let mut users = IndexMap::new();
+    for cf in config.config_files().values() {
+        if let Some(bootstrap) = cf.bootstrap_config() {
+            for (name, user) in bootstrap.users {
+                users.entry(name).or_insert(user.state);
+            }
+        }
+    }
+    users
+        .into_iter()
+        .filter(|(_, state)| *state == mise_bootstrap::AccountState::Present)
         .map(|(name, _)| name)
         .collect()
 }
