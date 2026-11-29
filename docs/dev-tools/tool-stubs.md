@@ -292,6 +292,14 @@ To debug a stub, run it through [`mise tool-stub`](/cli/tool-stub.html):
 mise tool-stub ./bin/rg --version
 ```
 
+A relative stub path is resolved from the directory you started in, because a
+shebang passes the stub's path relative to where you ran it. `MISE_CD` does not
+change that directory. A `-C`/`--cd` on the command line does:
+
+```sh
+mise -C ../other tool-stub ./bin/rg --version  # runs ../other/bin/rg
+```
+
 ### On Windows {#on-windows}
 
 Windows cannot run a shebang script, so `mise generate tool-stub` also writes a
