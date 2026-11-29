@@ -53,8 +53,7 @@ For the maintainer's PRs, and agents that open them:
 - clang and libclang. `mise run build` builds with `--all-features`, which
   generates `aws-lc-sys` bindings with bindgen.
 - On Linux and macOS, OpenSSL and its headers, plus `pkg-config` on Linux.
-  `--all-features` also turns on the optional `openssl` dependency, which links
-  the system OpenSSL.
+  The default `native-tls` feature links the system OpenSSL.
 - For E2E tests: Bash, plus zsh, fish, python3, and jq for the tests
   that use them.
 

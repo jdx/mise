@@ -10,7 +10,8 @@ homepage = "https://mise.jdx.dev"
 repository = "https://github.com/jdx/mise"
 readme = "README.md"
 
-[dependencies]
+# The crate is `#![cfg(unix)]`, so its dependencies are unused on other targets.
+[target.'cfg(unix)'.dependencies]
 eyre = "0.6"
 log = "0.4"
 walkdir = "2"

@@ -10,10 +10,11 @@ use crate::backend::Backend;
 use crate::backend::VersionInfo;
 use crate::backend::default_operation_weights;
 use crate::backend::platform_target::PlatformTarget;
+#[cfg(any(linux, macos, windows))]
 use crate::backend::static_helpers::lock_checksum;
 use crate::cmd::CmdLineRunner;
 use crate::config::{CompilePurpose, Config, Settings, SettingsExt};
-#[cfg(unix)]
+#[cfg(any(linux, macos))]
 use crate::file::ExtractOptions;
 use crate::file::display_path;
 use crate::github::ReleaseVersion;
@@ -155,6 +156,7 @@ impl ErlangPlugin {
         format!("OTP-{version}")
     }
 
+    #[cfg(any(linux, macos, windows))]
     fn lockfile_url(&self, locked: bool, tv: &ToolVersion) -> Option<String> {
         locked_platform_url(locked, &tv.lock_platforms, &self.get_platform_key())
     }
@@ -939,6 +941,7 @@ fn source_build_kerl_env(
     env
 }
 
+#[cfg(any(linux, macos, windows, test))]
 fn locked_platform_url(
     locked: bool,
     lock_platforms: &BTreeMap<String, PlatformInfo>,

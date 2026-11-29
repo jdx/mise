@@ -52,7 +52,6 @@ itertools = "0.15"
 jdx-tar = "1"
 jiff = "1"
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
-junction = "2"
 log = "0.4"
 md-5 = "0.11"
 mise-agent-env = { path = "../mise-agent-env", version = "0.1" }
@@ -137,6 +136,7 @@ seccompiler = "0.5"
 signal-hook-registry = "1"
 
 [target.'cfg(windows)'.dependencies]
+junction = "2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Globalization",
