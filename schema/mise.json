@@ -10789,7 +10789,7 @@
           "description": "Linux groups that bootstrap creates or removes, keyed by group name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux group that bootstrap creates, updates, or removes",
+            "description": "local Linux or macOS group that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the group should exist",
@@ -10798,7 +10798,7 @@
               },
               "gid": {
                 "type": "integer",
-                "description": "numeric group ID",
+                "description": "numeric group ID; required to create a group on macOS",
                 "maximum": 4294967295,
                 "minimum": 0
               },
@@ -10839,7 +10839,7 @@
           "description": "Linux users that bootstrap creates or removes, keyed by user name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux user that bootstrap creates, updates, or removes",
+            "description": "local Linux or macOS user that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the user should exist",
@@ -10848,7 +10848,7 @@
               },
               "uid": {
                 "type": "integer",
-                "description": "numeric user ID",
+                "description": "numeric user ID; required to create a user on macOS",
                 "maximum": 4294967295,
                 "minimum": 0
               },
@@ -10856,7 +10856,7 @@
                 "type": "string",
                 "description": "primary group; required for a present user",
                 "maxLength": 32,
-                "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
               },
               "groups": {
                 "type": "array",
@@ -10864,7 +10864,7 @@
                 "items": {
                   "type": "string",
                   "maxLength": 32,
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
                 }
               },
               "exclusive_groups": {
@@ -10874,17 +10874,17 @@
               },
               "home": {
                 "type": "string",
-                "description": "home directory; an absolute path without ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "description": "home directory; an absolute path without '..', ':', CR or LF",
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "shell": {
                 "type": "string",
-                "description": "login shell; an absolute path without ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "description": "login shell; an absolute path without '..', ':', CR or LF",
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "comment": {
                 "type": "string",
-                "description": "comment (GECOS) field, without ':', CR or LF",
+                "description": "comment (GECOS) field, or RealName on macOS, without ':', CR or LF",
                 "pattern": "^[^:\\r\\n]*$"
               },
               "system": {
@@ -10905,6 +10905,10 @@
                 "type": "boolean",
                 "description": "remove the home directory when removing the user",
                 "default": false
+              },
+              "hidden": {
+                "type": "boolean",
+                "description": "hide the user from the macOS login window and user lists (IsHidden); macOS only"
               }
             },
             "allOf": [
@@ -10927,6 +10931,7 @@
                     "shell": false,
                     "comment": false,
                     "create_home": false,
+                    "hidden": false,
                     "exclusive_groups": {
                       "const": false
                     },

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::collections::HashSet;
 
 use eyre::{Result, WrapErr, bail, eyre};
@@ -270,7 +270,7 @@ pub fn status_requests_from_config(
             Err(error) => return Err(error),
         }
     }
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     inspect_paths(&mut files, &mut directories)?;
     Ok((files, directories, unavailable))
@@ -282,21 +282,21 @@ pub fn prepare_requests_from_config(
 ) -> Result<(Vec<ManagedFileRequest>, Vec<ManagedDirectoryRequest>)> {
     let mut files = files_from_config(config, secrets)?;
     let mut directories = directories_from_config(config)?;
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     Ok((files, directories))
 }
 
-#[cfg(target_os = "linux")]
-fn ignore_non_linux_account_principals(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ignore_unsupported_account_principals(
     _config: &Config,
     _files: &mut [ManagedFileRequest],
     _directories: &mut [ManagedDirectoryRequest],
 ) {
 }
 
-#[cfg(not(target_os = "linux"))]
-fn ignore_non_linux_account_principals(
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ignore_unsupported_account_principals(
     config: &Config,
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -312,7 +312,7 @@ fn ignore_non_linux_account_principals(
     clear_ignored_principals(files, directories, &users, &groups);
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 fn clear_ignored_principals(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -340,7 +340,7 @@ fn clear_ignored_principals(
     {
         if owner.as_ref().is_some_and(|owner| users.contains(owner)) {
             warn!(
-                "ignoring owner '{}' for managed {kind} '{}' because [bootstrap.users] is Linux-only",
+                "ignoring owner '{}' for managed {kind} '{}' because this platform does not support [bootstrap.users]",
                 owner.as_deref().expect("matching owner is present"),
                 path.display()
             );
@@ -348,7 +348,7 @@ fn clear_ignored_principals(
         }
         if group.as_ref().is_some_and(|group| groups.contains(group)) {
             warn!(
-                "ignoring group '{}' for managed {kind} '{}' because [bootstrap.groups] is Linux-only",
+                "ignoring group '{}' for managed {kind} '{}' because this platform does not support [bootstrap.groups]",
                 group.as_deref().expect("matching group is present"),
                 path.display()
             );

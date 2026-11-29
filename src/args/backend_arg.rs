@@ -1116,7 +1116,7 @@ impl BackendArg {
         // the entry's layers are effective options, which repeat the alias's.
         if let Some(beneath) = beneath
             && opts.effective().opts != beneath
-            && config::is_safe_mode_project_tool(self)
+            && config::safe_mode_withholds_credentials(self)
         {
             opts.withhold_credentials_from(&beneath);
         }
@@ -1179,7 +1179,7 @@ impl BackendArg {
     /// When false and the tool is not plugin-based, it may resolve to the current
     /// registry backend on next operation, allowing automatic backend migration
     /// when registry/ is updated.
-    pub(crate) fn has_explicit_backend(&self) -> bool {
+    pub fn has_explicit_backend(&self) -> bool {
         self.resolution.explicit
     }
 

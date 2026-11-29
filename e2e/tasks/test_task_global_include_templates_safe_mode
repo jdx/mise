@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+# In safe mode, a task file that the global config's task includes name from outside the
+# global task folders is the user's own, as trust already counts it: its templates render
+# with `env`, and its tools are not treated as a project's.
+
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p "$HOME/my-tasks"
+cat <<'EOF' >"$HOME/my-tasks/build.toml"
+[included-build]
+description = "builds {{ env.GEN_DIR }}"
+run = "true"
+EOF
+cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
+[task_config]
+includes = ["$HOME/my-tasks/build.toml"]
+
+[tasks.global-build]
+description = "builds {{ env.GEN_DIR }}"
+run = "true"
+EOF
+
+mkdir project
+cd project || exit 1
+
+export MISE_SAFE=1 GEN_DIR=generated
+for task in global-build included-build; do
+  assert_contains "mise tasks info $task --json" "builds generated"
+done
+
+# A project's task file still renders without `env` in safe mode.
+unset MISE_SAFE
+cat <<'EOF2' >project-tasks.toml
+[project-build]
+description = "builds {{ env.GEN_DIR }}"
+run = "true"
+EOF2
+cat <<'EOF2' >mise.toml
+[task_config]
+includes = ["project-tasks.toml"]
+EOF2
+mise trust
+export MISE_SAFE=1
+assert_not_contains "mise tasks info project-build --json" "builds generated"

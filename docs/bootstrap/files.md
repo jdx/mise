@@ -292,10 +292,11 @@ A name that still does not exist then fails the step, so a typo writes nothing.
 `mise bootstrap --dry-run` installs no package and runs no hook, so when system
 packages or such hooks would run first, it warns about a missing owner or
 group and shows the rest of the plan instead of failing.
-`mise bootstrap files apply` and `files status` check against the accounts
-that exist now. `mise bootstrap plan` does too, except that on Linux it also
-accepts an owner or group that names a `[bootstrap.users]` or
-`[bootstrap.groups]` entry the accounts step would create.
+`mise bootstrap files apply` checks against the accounts that exist now.
+`mise bootstrap status`, `mise bootstrap files status`, and
+`mise bootstrap plan` also accept an owner or group that names a
+`[bootstrap.users]` or `[bootstrap.groups]` entry the accounts step would
+create, and show the file as a change to make.
 
 An all-digit `owner` or `group` that is not a usable ID (above `4294967294`)
 fails before any step runs, dry run included.
