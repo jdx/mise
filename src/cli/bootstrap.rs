@@ -49,7 +49,8 @@ mod pull;
 /// 2. `files` with `phase = "pre-packages"`, then built-in `packages`
 /// 3. The remaining `files`, then `services`, `firewall`, and `compose`
 /// 4. `repos`, then `dotfiles`
-/// 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+/// 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+///    `macos-launchd-daemons`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
 /// 7. `tools`
 /// 8. Plugin `packages`, then user `services` with `requires_tools = true`
@@ -286,6 +287,8 @@ enum BootstrapPart {
     Settings,
     #[usage(name = "macos-launchd-agents", alias = "launchd")]
     Launchd,
+    #[usage(name = "macos-launchd-daemons")]
+    LaunchdDaemons,
     #[usage(name = "linux-systemd-units", alias = "systemd")]
     Systemd,
     User,
@@ -297,7 +300,7 @@ enum BootstrapPart {
 impl BootstrapPart {
     // Keep this in sync with every enum variant. `--only` computes a
     // complement from ALL, so an omitted variant would always run.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Plugins,
         Self::Packages,
         Self::Accounts,
@@ -311,6 +314,7 @@ impl BootstrapPart {
         Self::Defaults,
         Self::Settings,
         Self::Launchd,
+        Self::LaunchdDaemons,
         Self::Systemd,
         Self::User,
         Self::Tools,
@@ -678,6 +682,8 @@ enum Commands {
     InspectSystemFiles(BootstrapInspectSystemFiles),
     #[usage(name = "__inspect-firewall-plan", hide = true)]
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
+    #[usage(name = "__install-command-line-tools", hide = true)]
+    InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
     Accounts(BootstrapAccounts),
@@ -717,8 +723,9 @@ enum Commands {
 ///
 /// Lists secret inputs, packages, accounts, files and directories, services,
 /// the firewall, Compose projects, repositories, dotfiles, shell activation,
-/// macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-/// and the system dependencies of those tools, without changing anything.
+/// macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+/// login shell, `[tools]`, and the system dependencies of those tools, without
+/// changing anything.
 /// Checking dotfiles can render trusted templates, which may run `exec()`.
 /// `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 ///
@@ -755,12 +762,12 @@ struct BootstrapStatus {
 /// Show what applying bootstrap resources would change
 ///
 /// Covers accounts, packages, files and directories, system and user services,
-/// the firewall, Compose projects, and Git repositories, in dependency order.
-/// Hooks are listed with the action `run`, since a command cannot be diffed;
+/// the firewall, Compose projects, Git repositories, and macOS Spotlight
+/// indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 /// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-/// activation, macOS defaults, LaunchAgents, systemd user units, the login
-/// shell, tools, and the `bootstrap` task are not planned; preview the whole
-/// run with `mise bootstrap --dry-run`.
+/// activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+/// units, the login shell, tools, and the `bootstrap` task are not planned;
+/// preview the whole run with `mise bootstrap --dry-run`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -916,6 +923,9 @@ struct BootstrapApplyFirewallPlan {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectFirewallPlan {}
+
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapInstallCommandLineTools {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectSystemFiles {}
@@ -1272,6 +1282,10 @@ struct BootstrapComposeStatus {
         help = "Bootstrap every inventory host and stop at the first failure"
     ),
     example(
+        "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2",
+        help = "Ask each host's sudo password up front, then run four hosts at a time"
+    ),
+    example(
         "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise",
         help = "Leave mise installed on the host after the run"
     ),
@@ -1292,6 +1306,16 @@ struct BootstrapRemote {
     /// Select every inventory host
     #[usage(long)]
     all: bool,
+
+    /// Ask for each target's sudo password once, before anything changes there
+    ///
+    /// mise checks each target's sudo first. For a target whose sudo needs a
+    /// password, it asks here, one target at a time, checks the password on
+    /// the target, and then answers every sudo of that target's run with it:
+    /// hooks, steps, and task commands. Targets whose sudo needs no password
+    /// are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+    #[usage(long, conflicts = "sudo_askpass")]
+    ask_sudo_password: bool,
 
     /// Shell command, run on each target, that installs mise and puts it on PATH
     #[usage(
@@ -1317,8 +1341,8 @@ struct BootstrapRemote {
     #[usage(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 
-    /// Stop after the first failed target
-    #[usage(long)]
+    /// Stop after the first failed target (the same as `--max-failures 1`)
+    #[usage(long, conflicts = "max_failures")]
     fail_fast: bool,
 
     /// Overwrite files on each target that conflict with whole-file dotfile entries
@@ -1358,6 +1382,16 @@ struct BootstrapRemote {
     #[usage(long)]
     keep_staging: bool,
 
+    /// Start no more targets once this many have failed
+    ///
+    /// Targets already running finish. Without it, every selected target runs
+    /// whatever happens to the others. A failed sudo check before the run
+    /// (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach
+    /// the limit, the targets that passed their check before then still run,
+    /// and no more start after the first of them fails.
+    #[usage(long, value_name = "N")]
+    max_failures: Option<usize>,
+
     /// Upload this local mise executable, for platforms without an official release binary
     #[usage(
         long,
@@ -1383,6 +1417,13 @@ struct BootstrapRemote {
         conflicts = "skip"
     )]
     only: Vec<BootstrapPartArg>,
+
+    /// Run up to this many targets at the same time
+    ///
+    /// Targets start in inventory order. With more than one target, each output
+    /// line starts with the target's name.
+    #[usage(long, value_name = "N", default_value_t = 1, default = "1")]
+    parallel: usize,
 
     /// SSH port, overriding the inventory and SSH config
     #[usage(long)]
@@ -1418,6 +1459,15 @@ struct BootstrapRemote {
     /// OpenSSH `-o` option; repeat for multiple options
     #[usage(long, value_name = "OPTION")]
     ssh_option: Vec<String>,
+
+    /// Shell command, run here, that prints a target's sudo password
+    ///
+    /// Like `--ask-sudo-password`, but for runs without a terminal: the command
+    /// runs once for each target whose sudo needs a password, with
+    /// `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION`
+    /// to its `[user@]host`, and the first line it prints is the password.
+    #[usage(long, value_name = "COMMAND")]
+    sudo_askpass: Option<String>,
 
     /// Select configured hosts with this tag; repeat to match any tag
     #[usage(long, value_name = "TAG")]
@@ -1735,7 +1785,11 @@ struct BootstrapReposStatus {
     missing: bool,
 }
 
-/// Manage macOS preferences and LaunchAgents from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
+/// Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+///
+/// Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+/// LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+/// from `[bootstrap.macos] command_line_tools`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 struct BootstrapMacos {
@@ -1745,9 +1799,12 @@ struct BootstrapMacos {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapMacosCommands {
+    CommandLineTools(BootstrapCommandLineTools),
     Defaults(BootstrapMacosDefaults),
     #[usage(name = "launchd-agents", alias = "launchd")]
     LaunchdAgents(BootstrapLaunchd),
+    #[usage(name = "launchd-daemons")]
+    LaunchdDaemons(BootstrapLaunchdDaemons),
 }
 
 /// Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -1774,7 +1831,10 @@ enum BootstrapLinuxCommands {
 /// `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 /// Preferences are written the way `defaults write` writes them. mise does not
 /// restart apps: Dock, Finder, and some others show a change only after they
-/// relaunch. Other `[bootstrap.settings.<plugin>]` sections are applied by
+/// relaunch. It also turns Spotlight indexing on or off, as
+/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
+/// the volumes mounted when it runs that Spotlight can index.
+/// Other `[bootstrap.settings.<plugin>]` sections are applied by
 /// bootstrap settings plugins through `mise bootstrap settings`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -1828,6 +1888,56 @@ struct BootstrapMacosDefaultsStatus {
     json: bool,
 
     /// Exit with status 1 if any preference differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Install the Xcode Command Line Tools without the GUI dialog
+///
+/// With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+/// installs the tools before system packages when they are missing. These
+/// commands check or install them on their own, whatever the config says.
+///
+/// The tools count as installed when `xcode-select -p` succeeds and
+/// /Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+/// with `softwareupdate`, as root, so it works over SSH where
+/// `xcode-select --install` would open a dialog nobody can click.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapCommandLineTools {
+    #[usage(subcommand)]
+    command: BootstrapCommandLineToolsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapCommandLineToolsCommands {
+    Apply(BootstrapCommandLineToolsApply),
+    Status(BootstrapCommandLineToolsStatus),
+}
+
+/// Install the Xcode Command Line Tools if they are missing
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos command-line-tools apply --dry-run",
+        help = "Say whether the tools would be installed"
+    ),
+    example("mise bootstrap macos command-line-tools apply")
+)]
+struct BootstrapCommandLineToolsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show whether the Xcode Command Line Tools are installed
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapCommandLineToolsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if the tools are not installed
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -1891,6 +2001,50 @@ struct BootstrapLaunchdStatus {
     json: bool,
 
     /// Exit with status 1 if any LaunchAgent differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+///
+/// Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+/// by root:wheel with mode 0644, and loads it into the system domain, so it
+/// runs at boot without anyone logged in. Writing the plist and running
+/// `launchctl` need root, so mise asks for sudo, but only when a daemon has to
+/// change. A loaded daemon whose plist matches is left alone.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapLaunchdDaemons {
+    #[usage(subcommand)]
+    command: BootstrapLaunchdDaemonsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapLaunchdDaemonsCommands {
+    Apply(BootstrapLaunchdDaemonsApply),
+    Status(BootstrapLaunchdDaemonsStatus),
+}
+
+/// Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of the configured LaunchDaemons
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -2134,10 +2288,39 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
-            // `mise bootstrap --dry-run settings apply` must not write settings.
+            // `mise bootstrap --dry-run settings apply` must not write settings,
+            // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
+            // files, nor `mise bootstrap --dry-run macos defaults apply`
+            // preferences or Spotlight indexing.
+            if self.dry_run {
+                match &mut command {
+                    Commands::Settings(BootstrapSettings {
+                        command: BootstrapSettingsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
+                    Commands::MacosDefaults(BootstrapMacosDefaultsCompat {
+                        command: BootstrapMacosDefaultsCompatCommands::Apply(apply),
+                    })
+                    | Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::Defaults(BootstrapMacosDefaults {
+                                command: BootstrapMacosDefaultsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::LaunchdDaemons(BootstrapLaunchdDaemons {
+                                command: BootstrapLaunchdDaemonsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    _ => {}
+                }
+            }
             if self.dry_run
-                && let Commands::Settings(BootstrapSettings {
-                    command: BootstrapSettingsCommands::Apply(apply),
+                && let Commands::Macos(BootstrapMacos {
+                    command:
+                        BootstrapMacosCommands::CommandLineTools(BootstrapCommandLineTools {
+                            command: BootstrapCommandLineToolsCommands::Apply(apply),
+                        }),
                 }) = &mut command
             {
                 apply.dry_run = true;
@@ -2324,6 +2507,15 @@ impl Bootstrap {
             debug!("bootstrap: accounts skipped");
             false
         };
+
+        // before plugins and packages: brew taps clone with git, and formulae
+        // that build from source need clang
+        if skip.contains(&BootstrapPart::Packages) {
+            debug!("bootstrap: command line tools skipped with packages");
+        } else if cfg!(target_os = "macos") && system::command_line_tools_from_config(&config) {
+            info!("bootstrap: xcode command line tools");
+            system::command_line_tools::apply(self.dry_run)?;
+        }
 
         if skip.contains(&BootstrapPart::Plugins) {
             debug!("bootstrap: package plugins skipped");
@@ -2691,6 +2883,9 @@ impl Bootstrap {
                     follow_up.add_skipped(format!("macOS login items: skipped ({reason})"));
                 }
             }
+            if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+                follow_up.add_skipped(skipped);
+            }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
         }
@@ -2709,6 +2904,32 @@ impl Bootstrap {
                 if let Some(reason) = report.skipped_reason {
                     follow_up
                         .add_skipped(format!("launchd: {requested} agent(s) skipped ({reason})"));
+                }
+            }
+        }
+
+        if skip.contains(&BootstrapPart::LaunchdDaemons) {
+            debug!("bootstrap: launchd daemons skipped");
+        } else {
+            let daemons = system::launchd_daemons_from_config(&config);
+            if daemons.is_empty() {
+                debug!("bootstrap: no [bootstrap.macos.launchd.daemons] configured, skipping");
+            } else {
+                info!("bootstrap: launchd daemons");
+                let requested = daemons.len();
+                // A daemon's user may come from [bootstrap.users], which
+                // step 1 created, or will create when this is a dry run.
+                let report = install::apply_launchd_daemons_with_report(
+                    daemons,
+                    configured_accounts.as_ref(),
+                    allow_pending_accounts,
+                    self.dry_run,
+                    self.yes,
+                )
+                .await?;
+                if let Some(reason) = report.skipped_reason {
+                    follow_up
+                        .add_skipped(format!("launchd: {requested} daemon(s) skipped ({reason})"));
                 }
             }
         }
@@ -3819,6 +4040,7 @@ impl Commands {
             Self::ApplySystemPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
@@ -4163,6 +4385,12 @@ impl BootstrapApplyFirewallPlan {
 impl BootstrapInspectFirewallPlan {
     fn run(self) -> Result<()> {
         system::firewall::inspect_privileged_plan_from_stdin()
+    }
+}
+
+impl BootstrapInstallCommandLineTools {
+    fn run(self) -> Result<()> {
+        system::command_line_tools::install_privileged()
     }
 }
 
@@ -4617,6 +4845,18 @@ impl BootstrapRemote {
         if self.connect_timeout == 0 {
             bail!("--connect-timeout must be greater than zero");
         }
+        let fleet = remote_schedule(self.parallel, self.max_failures, self.fail_fast)?;
+        let attended = console::user_attended_stderr();
+        let sudo_source = if self.ask_sudo_password {
+            Some(system::remote_sudo::PasswordSource::Prompt)
+        } else {
+            self.sudo_askpass
+                .clone()
+                .map(system::remote_sudo::PasswordSource::Command)
+        };
+        if sudo_source.is_some() && !cfg!(unix) {
+            bail!("answering sudo on remote hosts requires Linux or macOS");
+        }
         let config = Config::get().await?;
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
@@ -4638,6 +4878,15 @@ impl BootstrapRemote {
             bail!(
                 "select a remote target by name, --tag, or --all (configured: {})",
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        // the same rule as the output prefixes below: these hosts get no terminal
+        if self.prompt_secrets
+            && selected.len() > 1
+            && (fleet.parallel > 1 || sudo_source.is_some() || !attended)
+        {
+            bail!(
+                "--prompt-secrets needs the terminal on each target; with several targets, it needs an attended run without --parallel, --ask-sudo-password, or --sudo-askpass"
             );
         }
 
@@ -4699,7 +4948,6 @@ impl BootstrapRemote {
                 configuration_errors.join("\n  ")
             );
         }
-        let mut failures = vec![];
         let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
@@ -4716,27 +4964,141 @@ impl BootstrapRemote {
         } else {
             None
         };
-        let mut artifacts = system::remote::RemoteArtifactResolver::default();
-        for host in selected.values() {
-            if let Err(error) =
-                system::remote::run(host, &options, &mut artifacts, repository.as_ref()).await
+        let hosts = selected.values().collect::<Vec<_>>();
+        let several = hosts.len() > 1;
+        // other hosts may write to the screen at the same time, a password
+        // answers sudo, or nobody is there: the hosts do not get the terminal
+        let prefixed = several && (fleet.parallel > 1 || !attended || sudo_source.is_some());
+        // Sudo is checked on every host, one at a time, before any host starts.
+        // A host that fails the check counts towards --max-failures at once.
+        // Once the limit is reached no later host is asked or started; hosts
+        // checked before then still run (see `remaining_schedule`).
+        let mut prepared = Vec::with_capacity(hosts.len());
+        let mut prepare_failures = 0;
+        for host in &hosts {
+            if fleet
+                .max_failures
+                .is_some_and(|max| prepare_failures >= max)
             {
-                if matches!(
-                    crate::exit::requested_exit_code(&error),
-                    Some(129 | 130 | 143)
-                ) {
-                    return Err(error);
+                prepared.push(None);
+                continue;
+            }
+            let access = match &sudo_source {
+                // a dry run changes nothing, so it needs no sudo
+                Some(source) if !self.dry_run => {
+                    match system::remote::prepare_sudo(host, self.connect_timeout, source).await {
+                        Ok(system::remote_sudo::Access::Password(password)) => Ok(Some(password)),
+                        Ok(system::remote_sudo::Access::NoPassword) => Ok(None),
+                        Err(error) if is_interrupt(&error) => return Err(error),
+                        Err(error) => {
+                            error!("remote bootstrap failed on {}: {error:#}", host.name);
+                            prepare_failures += 1;
+                            Err(format!("{error:#}"))
+                        }
+                    }
                 }
-                error!("remote bootstrap failed on {}: {error:#}", host.name);
-                failures.push(format!("{}: {error:#}", host.name));
-                if self.fail_fast {
-                    break;
-                }
+                _ => Ok(None),
+            };
+            prepared.push(Some(access));
+        }
+        let remaining = system::remote_fleet::remaining_schedule(fleet, prepare_failures);
+        // the hosts that run, and the checked password of each
+        let mut run_hosts = vec![];
+        let mut passwords = vec![];
+        for (host, access) in hosts.iter().zip(&mut prepared) {
+            if let Some(Ok(password)) = access {
+                run_hosts.push(*host);
+                passwords.push(std::sync::Mutex::new(password.take()));
             }
         }
+        let names = hosts
+            .iter()
+            .map(|host| host.name.clone())
+            .collect::<Vec<_>>();
+        let run_names = run_hosts
+            .iter()
+            .map(|host| host.name.clone())
+            .collect::<Vec<_>>();
+        let width = system::remote_fleet::prefix_width(names.iter().map(String::as_str));
+        let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
+        // with several hosts at once, an SSH prompt (a key passphrase, an
+        // unknown host key) would mix with the others' on this terminal
+        let batch_mode = several && fleet.parallel > 1;
+        let mut ran =
+            system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+                let host = run_hosts[index];
+                let sudo_password = passwords[index].lock().unwrap().take();
+                let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
+                async move {
+                    let run = system::remote::HostRun {
+                        prefix: prefixed
+                            .then(|| system::remote_fleet::host_prefix(&host.name, width)),
+                        sudo_password,
+                        batch_mode,
+                    };
+                    let result =
+                        system::remote::run(host, options, artifacts, repository, run).await;
+                    if let Err(error) = &result
+                        && !is_interrupt(error)
+                    {
+                        error!("remote bootstrap failed on {}: {error:#}", host.name);
+                    }
+                    result
+                }
+            })
+            .await?
+            .into_iter();
+        // every host in order: those that ran, those that failed the sudo
+        // check, and those that never started
+        let outcomes = hosts
+            .iter()
+            .zip(prepared)
+            .map(|(host, access)| match access {
+                Some(Ok(_)) => ran.next().expect("one outcome per run host"),
+                Some(Err(error)) => system::remote_fleet::HostOutcome {
+                    name: host.name.clone(),
+                    result: system::remote_fleet::HostResult::Failed(error),
+                    duration: std::time::Duration::ZERO,
+                    report: None,
+                },
+                _ => system::remote_fleet::HostOutcome {
+                    name: host.name.clone(),
+                    result: system::remote_fleet::HostResult::Skipped,
+                    duration: std::time::Duration::ZERO,
+                    report: None,
+                },
+            })
+            .collect::<Vec<_>>();
+        if several {
+            let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
+            for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
+                changes.map(|changes| changes.to_string())
+            }) {
+                table.add_row(row.to_vec());
+            }
+            table.print()?;
+        }
+        let failures = outcomes
+            .iter()
+            .filter_map(|outcome| match &outcome.result {
+                system::remote_fleet::HostResult::Failed(error) => {
+                    Some(format!("{}: {error}", outcome.name))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let skipped = outcomes
+            .iter()
+            .filter(|outcome| outcome.result == system::remote_fleet::HostResult::Skipped)
+            .count();
         if !failures.is_empty() {
+            let skipped = if skipped > 0 {
+                format!(" ({skipped} target(s) not started)")
+            } else {
+                String::new()
+            };
             bail!(
-                "remote bootstrap failed on {} target(s):\n  {}",
+                "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
             );
@@ -4744,6 +5106,35 @@ impl BootstrapRemote {
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }
+}
+
+/// An exit the user asked for (Ctrl-C, TERM, HUP): it ends the whole run
+/// instead of counting as one host's failure.
+fn is_interrupt(error: &eyre::Report) -> bool {
+    matches!(
+        crate::exit::requested_exit_code(error),
+        Some(129 | 130 | 143)
+    )
+}
+
+/// The schedule `--parallel`, `--max-failures`, and `--fail-fast` ask for.
+fn remote_schedule(
+    parallel: usize,
+    max_failures: Option<usize>,
+    fail_fast: bool,
+) -> Result<system::remote_fleet::Schedule> {
+    if parallel == 0 {
+        bail!("--parallel must be at least 1");
+    }
+    if max_failures == Some(0) {
+        bail!(
+            "--max-failures must be at least 1; use --max-failures 1 to stop at the first failure"
+        );
+    }
+    Ok(system::remote_fleet::Schedule {
+        parallel,
+        max_failures: if fail_fast { Some(1) } else { max_failures },
+    })
 }
 
 fn select_remote_inventory(
@@ -4784,6 +5175,7 @@ fn bootstrap_part_name(part: &BootstrapPart) -> String {
         BootstrapPart::Shell => "mise-shell-activate".to_string(),
         BootstrapPart::Defaults => "macos-defaults".to_string(),
         BootstrapPart::Launchd => "macos-launchd-agents".to_string(),
+        BootstrapPart::LaunchdDaemons => "macos-launchd-daemons".to_string(),
         BootstrapPart::Systemd => "linux-systemd-units".to_string(),
         part => format!("{part:?}").to_kebab_case(),
     }
@@ -4902,6 +5294,7 @@ impl BootstrapStatus {
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
+        self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
         self.collect_files(files, directories, unavailable_files, &mut report)?;
@@ -4914,6 +5307,7 @@ impl BootstrapStatus {
         self.collect_shell(config, &mut report)?;
         self.collect_defaults(config, &mut report).await?;
         self.collect_launchd(config, &mut report).await?;
+        self.collect_launchd_daemons(config, &mut report).await?;
         self.collect_systemd(config, &mut report).await?;
         self.collect_user(config, &mut report)?;
         self.collect_tools(config, &mut report).await?;
@@ -4936,6 +5330,31 @@ impl BootstrapStatus {
             );
         }
         report.json.insert("secrets".to_string(), json!(statuses));
+    }
+
+    /// Report the Xcode Command Line Tools only on macOS and only when the
+    /// config asks for them, so an unset or false key adds no row.
+    fn collect_command_line_tools(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) {
+        if !cfg!(target_os = "macos") || !system::command_line_tools_from_config(config) {
+            return;
+        }
+        let installed = system::command_line_tools::is_installed();
+        let state = if installed { "installed" } else { "missing" };
+        report.row(
+            "command-line-tools",
+            "Xcode Command Line Tools",
+            system::command_line_tools::INSTALL_DIR,
+            state,
+            !installed,
+        );
+        report.json.insert(
+            "command_line_tools".to_string(),
+            json!({
+                "installed": installed,
+                "path": system::command_line_tools::INSTALL_DIR,
+                "state": state,
+            }),
+        );
     }
 
     fn collect_accounts(
@@ -5452,6 +5871,18 @@ impl BootstrapStatus {
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
         self.collect_login_items(config, report).await?;
+        let (spotlight_row, spotlight_json) = spotlight_status(config)?;
+        if let Some(row) = spotlight_row {
+            let current = if row.missing {
+                format!("{} (want {})", row.current, row.desired)
+            } else {
+                row.current
+            };
+            report.row("spotlight", "indexing", current, row.state, row.missing);
+        }
+        report
+            .json
+            .insert("macos_spotlight".to_string(), spotlight_json);
         let defaults = system::defaults_from_config(config);
         if defaults.is_empty() {
             report
@@ -5623,6 +6054,63 @@ impl BootstrapStatus {
         report.json.insert(
             "launchd".to_string(),
             json!({ "available": true, "agents": json_entries }),
+        );
+        Ok(())
+    }
+
+    async fn collect_launchd_daemons(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let daemons = system::launchd_daemons_from_config(config);
+        if daemons.is_empty() {
+            report
+                .json
+                .insert("launchd_daemons".to_string(), json!({ "daemons": [] }));
+            return Ok(());
+        }
+        if !system::launchd::is_available() {
+            let reason = system::launchd::unavailable_reason();
+            for req in &daemons {
+                report.row(
+                    "launchd-daemon",
+                    req.name().to_string(),
+                    req.label().to_string(),
+                    format!("skipped ({reason})"),
+                    false,
+                );
+            }
+            report.json.insert(
+                "launchd_daemons".to_string(),
+                json!({
+                    "available": false,
+                    "reason": reason,
+                    "daemons": daemons.iter().map(|req| {
+                        json!({
+                            "name": req.name(),
+                            "label": req.label(),
+                            "state": "skipped",
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+            );
+            return Ok(());
+        }
+        let mut json_entries = vec![];
+        for s in system::launchd_daemons::status(&daemons).await? {
+            report.row(
+                "launchd-daemon",
+                s.request.name().to_string(),
+                s.path.display().to_string(),
+                s.state.to_string(),
+                s.state.is_pending(),
+            );
+            json_entries.push(launchd_daemon_json(&s));
+        }
+        report.json.insert(
+            "launchd_daemons".to_string(),
+            json!({ "available": true, "daemons": json_entries }),
         );
         Ok(())
     }
@@ -6464,9 +6952,61 @@ impl BootstrapReposStatus {
 impl BootstrapMacos {
     async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapMacosCommands::CommandLineTools(cmd) => cmd.run().await,
             BootstrapMacosCommands::Defaults(cmd) => cmd.run().await,
             BootstrapMacosCommands::LaunchdAgents(cmd) => cmd.run().await,
+            BootstrapMacosCommands::LaunchdDaemons(cmd) => cmd.run().await,
         }
+    }
+}
+
+impl BootstrapCommandLineTools {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapCommandLineToolsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapCommandLineToolsCommands::Status(cmd) => cmd.run(),
+        }
+    }
+}
+
+impl BootstrapCommandLineToolsApply {
+    async fn run(self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            bail!("the Xcode Command Line Tools can only be installed on macOS");
+        }
+        let dry_run = self.dry_run;
+        OperationScope::wrap(
+            "bootstrap macos command-line-tools apply",
+            dry_run,
+            async move { system::command_line_tools::apply(dry_run) },
+        )
+        .await
+    }
+}
+
+impl BootstrapCommandLineToolsStatus {
+    fn run(self) -> Result<()> {
+        let installed = system::command_line_tools::is_installed();
+        if self.json {
+            miseprintln!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "installed": installed,
+                    "path": system::command_line_tools::INSTALL_DIR,
+                }))?
+            );
+        } else if installed {
+            miseprintln!(
+                "Xcode Command Line Tools: installed ({})",
+                system::command_line_tools::INSTALL_DIR
+            );
+        } else {
+            miseprintln!("Xcode Command Line Tools: not installed");
+        }
+        if self.missing && !installed {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
     }
 }
 
@@ -6617,6 +7157,123 @@ impl BootstrapLaunchdStatus {
     }
 }
 
+impl BootstrapLaunchdDaemons {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapLaunchdDaemonsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapLaunchdDaemonsCommands::Status(cmd) => cmd.run().await,
+        }
+    }
+}
+
+impl BootstrapLaunchdDaemonsApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap(
+            "bootstrap macos launchd-daemons apply",
+            self.dry_run,
+            self.run_inner(),
+        )
+        .await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        // This command does not create accounts, so a daemon's user must exist.
+        let accounts = system::accounts::prepare_requests_from_config(&config)?;
+        install::apply_launchd_daemons_with_report(
+            daemons,
+            Some(&accounts),
+            false,
+            self.dry_run,
+            self.yes,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+impl BootstrapLaunchdDaemonsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        let mut any_missing = false;
+        let mut rows: Vec<Vec<String>> = vec![];
+        let mut json_out = serde_json::Map::new();
+        if !daemons.is_empty() {
+            if !system::launchd::is_available() {
+                let reason = system::launchd::unavailable_reason();
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": false, "reason": reason }),
+                    );
+                } else {
+                    for req in &daemons {
+                        rows.push(vec![
+                            req.name().to_string(),
+                            req.label().to_string(),
+                            "".to_string(),
+                            format!("skipped ({reason})"),
+                        ]);
+                    }
+                }
+            } else {
+                let mut json_entries = vec![];
+                for s in system::launchd_daemons::status(&daemons).await? {
+                    any_missing |= s.state.is_pending();
+                    if self.json {
+                        json_entries.push(launchd_daemon_json(&s));
+                    } else {
+                        rows.push(vec![
+                            s.request.name().to_string(),
+                            s.request.label().to_string(),
+                            s.path.display().to_string(),
+                            s.state.to_string(),
+                        ]);
+                    }
+                }
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": true, "daemons": json_entries }),
+                    );
+                }
+            }
+        }
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
+        } else if rows.is_empty() {
+            info!("nothing configured in [bootstrap.macos.launchd.daemons]");
+        } else {
+            let mut table = MiseTable::new(false, &["Name", "Label", "Path", "State"]);
+            for row in rows {
+                table.add_row(row);
+            }
+            table.print()?;
+        }
+        if self.missing && any_missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+fn launchd_daemon_json(status: &system::launchd_daemons::LaunchdDaemonStatus) -> serde_json::Value {
+    let waiting_for = match &status.state {
+        system::launchd_daemons::LaunchdDaemonState::Waiting(path) => Some(path),
+        _ => None,
+    };
+    json!({
+        "name": status.request.name(),
+        "label": status.request.label(),
+        "path": status.path,
+        "loaded": status.loaded,
+        "state": status.state.as_str(),
+        "waiting_for": waiting_for,
+    })
+}
+
 impl BootstrapSystemd {
     async fn run(self) -> Result<()> {
         match self.command {
@@ -6754,8 +7411,71 @@ impl BootstrapMacosDefaultsApply {
             self.yes,
         )
         .await?;
+        if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+            debug!("{skipped}");
+        }
         Ok(())
     }
+}
+
+/// The `[bootstrap.settings.macos.spotlight]` row of a status table.
+struct SpotlightRow {
+    desired: String,
+    current: String,
+    state: String,
+    missing: bool,
+}
+
+/// The state of `[bootstrap.settings.macos.spotlight]`: a table row when it
+/// is declared, and the `macos_spotlight` JSON object.
+fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde_json::Value)> {
+    use crate::system::spotlight;
+    if !spotlight::is_declared(config) {
+        return Ok((None, json!({})));
+    }
+    if !spotlight::is_available() {
+        // skipped here, so roots that disagree are not an error; show the
+        // value only when they agree
+        let indexing = spotlight::indexing_from_config(config).ok().flatten();
+        let reason = spotlight::unavailable_reason();
+        let row = SpotlightRow {
+            desired: indexing
+                .map(spotlight::on_off)
+                .unwrap_or_default()
+                .to_string(),
+            current: String::new(),
+            state: format!("skipped ({reason})"),
+            missing: false,
+        };
+        let json = json!({
+            "available": false,
+            "reason": reason,
+            "indexing": indexing,
+            "state": "skipped",
+        });
+        return Ok((Some(row), json));
+    }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok((None, json!({})));
+    };
+    let status = spotlight::status(indexing)?;
+    let row = SpotlightRow {
+        desired: status.desired(),
+        current: status.current(),
+        state: status.state_str().to_string(),
+        missing: !status.is_set(),
+    };
+    let json = json!({
+        "available": true,
+        "indexing": indexing,
+        "current": status.current(),
+        "state": status.state_str(),
+        "volumes": status.volumes.iter().map(|volume| json!({
+            "volume": volume.volume,
+            "indexing": volume.indexing.describe(),
+        })).collect::<Vec<_>>(),
+    });
+    Ok((Some(row), json))
 }
 
 fn unavailable_defaults_json(
@@ -6846,6 +7566,18 @@ impl BootstrapMacosDefaultsStatus {
                     );
                 }
             }
+        }
+        let (spotlight_row, spotlight_json) = spotlight_status(&config)?;
+        if let Some(row) = spotlight_row {
+            any_missing |= row.missing;
+            rows.push(vec![
+                "spotlight".to_string(),
+                "indexing".to_string(),
+                row.desired,
+                row.current,
+                row.state,
+            ]);
+            json_out.insert("macos_spotlight".to_string(), spotlight_json);
         }
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
@@ -7089,11 +7821,26 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        bootstrap_from_child_args, parse_adopt_source, select_remote_inventory, unapply_child_args,
-        validate_config_dir_arg,
+        bootstrap_from_child_args, parse_adopt_source, remote_schedule, select_remote_inventory,
+        unapply_child_args, validate_config_dir_arg,
     };
     use crate::cli::{Cli, Commands};
     use crate::system::remote;
+
+    #[test]
+    fn remote_schedule_reads_parallel_and_failure_limits() {
+        let schedule = remote_schedule(1, None, false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (1, None));
+        let schedule = remote_schedule(4, Some(2), false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (4, Some(2)));
+        // --fail-fast is --max-failures 1
+        assert_eq!(
+            remote_schedule(1, None, true).unwrap().max_failures,
+            Some(1)
+        );
+        assert!(remote_schedule(0, None, false).is_err());
+        assert!(remote_schedule(1, Some(0), false).is_err());
+    }
 
     #[test]
     fn unavailable_defaults_json_retains_configured_entries() {

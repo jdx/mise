@@ -177,6 +177,26 @@ pub(crate) async fn apply_defaults_with_report(
     })
 }
 
+/// Apply `[bootstrap.settings.macos.spotlight]`. Off macOS it does nothing
+/// and returns why, for the follow-up summary.
+pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<Option<String>> {
+    use crate::system::spotlight;
+    if !spotlight::is_declared(config) {
+        return Ok(None);
+    }
+    // off macOS the section is skipped, so roots that disagree do not matter
+    if !spotlight::is_available() {
+        let reason = spotlight::unavailable_reason();
+        debug!("spotlight: skipping, {reason}");
+        return Ok(Some(format!("macOS Spotlight: skipped ({reason})")));
+    }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok(None);
+    };
+    spotlight::apply(indexing, dry_run, yes)?;
+    Ok(None)
+}
+
 /// Apply `[bootstrap.macos.login_items]`: add the declared apps that are not
 /// login items and, with `exclusive`, remove the undeclared ones. Inert
 /// off-macOS.
@@ -501,6 +521,69 @@ pub(crate) async fn apply_launchd_with_report(
         needs_follow_up: false,
         skipped_reason: None,
     })
+}
+
+/// Apply `[bootstrap.macos.launchd.daemons]` entries that are missing,
+/// changed, or not loaded, leaving those that wait for a `requires_paths`
+/// entry. Inert off-macOS. `accounts` and `allow_pending_accounts` decide
+/// whether a daemon's `user` and `group` may be ones this run creates.
+pub(crate) async fn apply_launchd_daemons_with_report(
+    daemons: Vec<system::launchd_daemons::LaunchdDaemonRequest>,
+    accounts: Option<&system::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<BootstrapApplyReport> {
+    use crate::system::launchd;
+    use crate::system::launchd_daemons::{self, LaunchdDaemonState};
+    if daemons.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    if !launchd::is_available() {
+        let reason = launchd::unavailable_reason();
+        debug!("launchd: skipping daemons, {reason}");
+        return Ok(BootstrapApplyReport {
+            needs_follow_up: false,
+            skipped_reason: Some(reason),
+        });
+    }
+    launchd_daemons::validate_principals(&daemons, accounts, allow_pending_accounts)?;
+    let statuses = launchd_daemons::status(&daemons).await?;
+    let mut loaded = 0;
+    let mut targets = vec![];
+    for status in statuses {
+        match &status.state {
+            LaunchdDaemonState::Loaded => loaded += 1,
+            LaunchdDaemonState::Waiting(path) => info!(
+                "launchd: daemon {} waits for {}",
+                status.request,
+                path.display()
+            ),
+            _ => targets.push(status),
+        }
+    }
+    if loaded > 0 {
+        info!("launchd: {loaded} daemon(s) already loaded");
+    }
+    if targets.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    let list = targets
+        .iter()
+        .map(|s| s.request.to_string())
+        .collect::<Vec<_>>();
+    if !dry_run && !yes && console::user_attended_stderr() {
+        let msg = format!("launchd: install/load daemons {}?", list.join(", "));
+        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+            info!("launchd: skipped");
+            return Ok(BootstrapApplyReport::default());
+        }
+    }
+    launchd_daemons::apply(targets, dry_run).await?;
+    if !dry_run {
+        info!("launchd: installed/loaded daemons {}", list.join(", "));
+    }
+    Ok(BootstrapApplyReport::default())
 }
 
 /// Apply `[bootstrap.linux.systemd.units]` entries that are missing, changed,

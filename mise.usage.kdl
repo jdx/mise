@@ -579,7 +579,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
 3. The remaining `files`, then `services`, `firewall`, and `compose`
 4. `repos`, then `dotfiles`
-5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+   `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
 7. `tools`
 8. Plugin `packages`, then user `services` with `requires_tools = true`
@@ -683,6 +684,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -735,6 +737,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -783,6 +786,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __inspect-firewall-plan hide=#true effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __install-command-line-tools hide=#true effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __service-exec hide=#true help="Run a user service that carries an environment (Windows, internal)" {
@@ -1622,8 +1628,41 @@ on macOS and Windows, use `[bootstrap.services]`.
             }
         }
     }
-    cmd macos subcommand_required=#true help="Manage macOS preferences and LaunchAgents from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`" effect=read {
+    cmd macos subcommand_required=#true help="Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools" effect=read {
+        long_help #"""
+Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+
+Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+from `[bootstrap.macos] command_line_tools`.
+"""#
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd command-line-tools subcommand_required=#true help="Install the Xcode Command Line Tools without the GUI dialog" effect=read {
+            long_help #"""
+Install the Xcode Command Line Tools without the GUI dialog
+
+With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+installs the tools before system packages when they are missing. These
+commands check or install them on their own, whatever the config says.
+
+The tools count as installed when `xcode-select -p` succeeds and
+/Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+with `softwareupdate`, as root, so it works over SSH where
+`xcode-select --install` would open a dialog nobody can click.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install the Xcode Command Line Tools if they are missing" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos command-line-tools apply --dry-run" help="Say whether the tools would be installed"
+                example "mise bootstrap macos command-line-tools apply"
+            }
+            cmd status help="Show whether the Xcode Command Line Tools are installed" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if the tools are not installed"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
         cmd defaults subcommand_required=#true help="Manage macOS preferences such as Dock, Finder, and keyboard settings" effect=read {
             long_help #"""
 Manage macOS preferences such as Dock, Finder, and keyboard settings
@@ -1633,7 +1672,10 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
-relaunch. Other `[bootstrap.settings.<plugin>]` sections are applied by
+relaunch. It also turns Spotlight indexing on or off, as
+`[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
+the volumes mounted when it runs that Spotlight can index.
+Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 """#
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1668,6 +1710,28 @@ with `scope = "user"`.
             cmd status help="Show the state of the configured LaunchAgents" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any LaunchAgent differs from the config (all are still listed)"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
+        cmd launchd-daemons subcommand_required=#true help="Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=read {
+            long_help #"""
+Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+
+Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+by root:wheel with mode 0644, and loads it into the system domain, so it
+runs at boot without anyone logged in. Writing the plist and running
+`launchctl` need root, so mise asks for sudo, but only when a daemon has to
+change. A loaded daemon whose plist matches is left alone.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-y --yes" help="Skip the confirmation prompt"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+            cmd status help="Show the state of the configured LaunchDaemons" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
         }
@@ -1997,12 +2061,12 @@ fi
 Show what applying bootstrap resources would change
 
 Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, and Git repositories, in dependency order.
-Hooks are listed with the action `run`, since a command cannot be diffed;
+the firewall, Compose projects, Git repositories, and macOS Spotlight
+indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-activation, macOS defaults, LaunchAgents, systemd user units, the login
-shell, tools, and the `bootstrap` task are not planned; preview the whole
-run with `mise bootstrap --dry-run`.
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 """#
         flag "-J --json" help="Output a stable machine-readable plan in JSON format"
         flag --detailed-exitcode help="Exit 0 if nothing would change, 2 if something would, 1 on errors or unknown state" {
@@ -2196,6 +2260,13 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
             arg "<GIT_URL|OWNER/REPO>"
         }
         flag --all help="Select every inventory host"
+        flag --ask-sudo-password help="Ask for each target's sudo password once, before anything changes there" conflicts=--sudo-askpass {
+            long_help #"""
+Ask for each target's sudo password once, before anything changes there
+
+mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+"""#
+        }
         flag --bootstrap-command help="Shell command, run on each target, that installs mise and puts it on PATH" {
             conflicts "--mise-bin" "--remote-mise" "--install-mise"
             arg <COMMAND>
@@ -2210,7 +2281,7 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
         flag --exclude help="Another pattern to leave out of the archive; repeat for more" var=#true {
             arg <PATTERN>
         }
-        flag --fail-fast help="Stop after the first failed target"
+        flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
         flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
@@ -2235,6 +2306,14 @@ Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
             arg "[PATH]" required=#false var_min=0 var_max=1
         }
         flag --keep-staging help="Keep the remote staging directory for debugging"
+        flag --max-failures help="Start no more targets once this many have failed" {
+            long_help #"""
+Start no more targets once this many have failed
+
+Targets already running finish. Without it, every selected target runs whatever happens to the others. A failed sudo check before the run (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach the limit, the targets that passed their check before then still run, and no more start after the first of them fails.
+"""#
+            arg <N>
+        }
         flag --mise-bin help="Upload this local mise executable, for platforms without an official release binary" {
             conflicts "--remote-mise" "--bootstrap-command"
             arg <PATH>
@@ -2267,6 +2346,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2276,6 +2356,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice final-hook
                 }
             }
+        }
+        flag --parallel help="Run up to this many targets at the same time" default="1" {
+            long_help #"""
+Run up to this many targets at the same time
+
+Targets start in inventory order. With more than one target, each output line starts with the target's name.
+"""#
+            arg <N>
         }
         flag --port help="SSH port, overriding the inventory and SSH config" {
             arg <PORT>
@@ -2315,6 +2403,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2330,6 +2419,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
         }
         flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
             arg <OPTION>
+        }
+        flag --sudo-askpass help="Shell command, run here, that prints a target's sudo password" {
+            long_help #"""
+Shell command, run here, that prints a target's sudo password
+
+Like `--ask-sudo-password`, but for runs without a terminal: the command runs once for each target whose sudo needs a password, with `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION` to its `[user@]host`, and the first line it prints is the password.
+"""#
+            arg <COMMAND>
         }
         flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
             arg <TAG>
@@ -2361,6 +2458,7 @@ Needs exactly one of `--github-relay-repo` or `--github-relay-all-repos`.
         example "mise bootstrap remote cache" help="Bootstrap one inventory host"
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"
         example "mise bootstrap remote --all --fail-fast" help="Bootstrap every inventory host and stop at the first failure"
+        example "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2" help="Ask each host's sudo password up front, then run four hosts at a time"
         example "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise" help="Leave mise installed on the host after the run"
         example "mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo example/setup" help="Let the host read one private GitHub repository during the run"
         complete path type=path
@@ -2520,8 +2618,9 @@ Show the state of every configured bootstrap part
 
 Lists secret inputs, packages, accounts, files and directories, services,
 the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-and the system dependencies of those tools, without changing anything.
+macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+login shell, `[tools]`, and the system dependencies of those tools, without
+changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
 `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 
@@ -6999,6 +7098,9 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
         arg <REPOSITORY_PREVIEW_DIRECTORY>
     }
     flag --global-config-directory hide=#true
+    flag --sudo-askpass help="Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket" hide=#true {
+        arg <SOCKET>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[DESTINATION]" help="OpenSSH destination or SSH config alias (required)" required=#false
     arg "[COMMAND]…" help="Command to execute after --; omit for an interactive shell" required=#false double_dash=automatic var=#true {
