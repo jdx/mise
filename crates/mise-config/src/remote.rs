@@ -32,7 +32,8 @@ pub struct RemoteTomlConfig {
     /// default values for `{{ bootstrap.host.vars }}` on the hosts declared in this file; a host's
     /// own `vars` replace them key by key
     #[serde(default)]
-    pub vars: IndexMap<String, serde_json::Value>,
+    #[schemars(with = "IndexMap<String, serde_json::Value>")]
+    pub vars: IndexMap<String, toml::Value>,
     /// remote bootstrap inventory keyed by target name
     #[serde(default)]
     pub hosts: IndexMap<String, RemoteHostTomlConfig>,
@@ -71,7 +72,8 @@ pub struct RemoteHostTomlConfig {
     /// values the host's bootstrap templates read as `{{ bootstrap.host.vars.<name> }}`; they are
     /// sent to the host, so do not put secrets here
     #[serde(default)]
-    pub vars: IndexMap<String, serde_json::Value>,
+    #[schemars(with = "IndexMap<String, serde_json::Value>")]
+    pub vars: IndexMap<String, toml::Value>,
     /// install the provisioned mise on this host instead of only staging it
     // `default` keeps the field optional: schemars cannot see the `Option` through `schema_with`.
     #[serde(default)]

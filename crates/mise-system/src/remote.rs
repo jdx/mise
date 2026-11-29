@@ -131,6 +131,10 @@ pub fn hosts_from_config(
             copy_link.extend(host.copy_link);
             let mut vars = default_vars.clone();
             vars.extend(host.vars);
+            let vars = vars
+                .into_iter()
+                .map(|(name, value)| (name, toml_to_json(value)))
+                .collect();
             let host = RemoteHost {
                 name: name.clone(),
                 host: host.host,
@@ -157,6 +161,24 @@ pub fn hosts_from_config(
         }
     }
     Ok(hosts)
+}
+
+/// A TOML value as templates see it. Going through serde would turn a
+/// datetime into toml's private wrapper table, so it becomes its text instead.
+fn toml_to_json(value: toml::Value) -> serde_json::Value {
+    match value {
+        toml::Value::String(s) => s.into(),
+        toml::Value::Integer(i) => i.into(),
+        toml::Value::Float(f) => f.into(),
+        toml::Value::Boolean(b) => b.into(),
+        toml::Value::Datetime(d) => d.to_string().into(),
+        toml::Value::Array(values) => values.into_iter().map(toml_to_json).collect(),
+        toml::Value::Table(table) => table
+            .into_iter()
+            .map(|(key, value)| (key, toml_to_json(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+    }
 }
 
 pub fn excludes_from_config(config: &Config) -> Vec<String> {
@@ -2995,6 +3017,17 @@ mod tests {
                 PathBuf::from("./shared/link")
             ]),
             vec![PathBuf::from("shared/link")]
+        );
+    }
+
+    #[test]
+    fn vars_keep_toml_datetimes_as_text() {
+        let table: toml::Table =
+            toml::from_str("day = 2026-11-28\nlist = [1, { at = 07:30:00 }]").unwrap();
+        let json = toml_to_json(toml::Value::Table(table));
+        assert_eq!(
+            json,
+            serde_json::json!({ "day": "2026-11-28", "list": [1, { "at": "07:30:00" }] })
         );
     }
 

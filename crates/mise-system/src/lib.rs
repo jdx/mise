@@ -258,6 +258,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         or(&mut self.remote.copy_links, remote.copy_links);
         below(&mut self.remote.copy_link, remote.copy_link);
         below(&mut self.remote.exclude, remote.exclude);
+        fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
 
         let macos = lower.macos;
@@ -2961,6 +2962,18 @@ mod tests {
         let merged = own.macos.login_items.unwrap();
         assert_eq!(merged.apps, ["/Applications/A.app", "/Applications/B.app"]);
         assert_eq!(merged.exclusive, Some(true));
+    }
+
+    #[test]
+    fn merge_below_fills_remote_vars_key_by_key() {
+        let mut own = BootstrapTomlConfig::default();
+        own.remote.vars.insert("user".into(), "own".into());
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.vars.insert("user".into(), "shared".into());
+        lower.remote.vars.insert("group".into(), "ci".into());
+        own.merge_below(lower);
+        assert_eq!(own.remote.vars["user"].as_str(), Some("own"));
+        assert_eq!(own.remote.vars["group"].as_str(), Some("ci"));
     }
 
     #[test]
