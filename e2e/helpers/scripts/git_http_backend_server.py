@@ -176,6 +176,13 @@ def create_test_repo(repo_path):
         'standalone_task = "echo standalone_task executed"\n'
     )
 
+    # Runs its arguments, so a test can run a command through a remote task
+    # with the tools of the config that includes it.
+    run_args = Path(repo_path) / 'xtasks' / 'exec' / 'run-args'
+    run_args.parent.mkdir(parents=True)
+    run_args.write_text('#!/usr/bin/env bash\nexec "$@"\n')
+    run_args.chmod(0o755)
+
     # Commit files
     subprocess.run(['git', 'add', '.'], cwd=repo_path, check=True)
     subprocess.run(['git', 'commit', '-m', 'Add test files'], cwd=repo_path, check=True)
