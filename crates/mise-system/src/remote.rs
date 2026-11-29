@@ -691,11 +691,12 @@ async fn run_staged(
 }
 
 /// Reads the forwarded secrets file named by `$1` into the environment and
-/// runs the rest of its arguments. The file is opened and removed before it
-/// is read, so no value it sets (a `file` or `PATH`, say) can change which
-/// file is removed or how.
-const FORWARDED_SECRETS_SCRIPT: &str =
-    r#"set -eu; exec 3<"$1"; rm -f -- "$1"; shift; . /dev/fd/3; exec 3<&-; exec "$@""#;
+/// runs the rest of its arguments. The file is read and removed before any
+/// value in it is set, so no value (a `file` or `PATH`, say) can change which
+/// file is removed or how, and it needs nothing beyond a POSIX shell, `cat`
+/// and `rm`. The variable that holds the text is reserved: no secret can be
+/// forwarded in it.
+const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
 
 /// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
 /// `export NAME='value'` line per secret.

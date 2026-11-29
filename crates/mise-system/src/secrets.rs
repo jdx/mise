@@ -677,6 +677,8 @@ const RESERVED_FORWARDED_ENV: &[&str] = &[
     "PS4",
     "HOME",
     "SHELL",
+    // the wrapper's own variable, see remote::FORWARDED_SECRETS_SCRIPT
+    "__mise_forwarded_secrets",
 ];
 
 fn reserved_forwarded_env(name: &str) -> bool {
@@ -913,11 +915,14 @@ async fn run_secret_command(
         })?;
     let stdout = child.stdout.take().expect("piped stdout");
     let mut output = Vec::new();
+    // room for a trailing line ending, which is trimmed before the value's
+    // own length is checked
+    let read_limit = FORWARDED_VALUE_LIMIT + 2;
     stdout
-        .take(FORWARDED_VALUE_LIMIT as u64 + 1)
+        .take(read_limit as u64 + 1)
         .read_to_end(&mut output)
         .await?;
-    if output.len() > FORWARDED_VALUE_LIMIT {
+    if output.len() > read_limit {
         bail!(
             "bootstrap secret '{name}': its command wrote more than {FORWARDED_VALUE_LIMIT} bytes"
         );
@@ -935,12 +940,41 @@ async fn run_secret_command(
     if value.is_empty() && !declaration.allow_empty {
         bail!("bootstrap secret '{name}': its command printed nothing: {command}");
     }
+    if value.len() > FORWARDED_VALUE_LIMIT {
+        bail!(
+            "bootstrap secret '{name}': its command wrote more than {FORWARDED_VALUE_LIMIT} bytes"
+        );
+    }
     Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_values_are_limited_after_trimming_the_line_ending() -> Result<()> {
+        let declaration = SecretDeclaration {
+            name: "token".to_string(),
+            env: "MISE_TEST_UNSET_TOKEN".to_string(),
+            description: None,
+            allow_empty: false,
+        };
+        let at_limit = format!("head -c {FORWARDED_VALUE_LIMIT} /dev/zero | tr '\\0' a; echo");
+        let value = run_secret_command(&declaration, &at_limit, "host").await?;
+        assert_eq!(value.len(), FORWARDED_VALUE_LIMIT);
+        let over = format!(
+            "head -c {} /dev/zero | tr '\\0' a",
+            FORWARDED_VALUE_LIMIT + 1
+        );
+        assert!(
+            run_secret_command(&declaration, &over, "host")
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn validates_names() {
