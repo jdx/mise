@@ -211,6 +211,15 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     prompt_secrets: bool,
 
+    /// Environment variables `mise bootstrap remote` forwarded to this run
+    ///
+    /// Their values are redacted from mise's own output, such as hook command
+    /// lines, from the start; what a hook or task prints itself is not. A mise
+    /// too old to know the flag refuses it before running anything, so a
+    /// forwarded secret never reaches a mise that would print it.
+    #[usage(long, hide = true, value_name = "NAME")]
+    forwarded_env: Vec<String>,
+
     /// Ask for `[vars]` entries that declare a `prompt` and have no saved answer
     ///
     /// mise saves each answer under `$MISE_STATE_DIR`, not in any config file,
@@ -2014,10 +2023,12 @@ enum BootstrapLinuxCommands {
 /// `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 /// Preferences are written the way `defaults write` writes them. mise does not
 /// restart apps: Dock, Finder, and some others show a change only after they
-/// relaunch. It also turns Spotlight indexing on or off, as
-/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
-/// the volumes mounted when it runs that Spotlight can index.
-/// Other `[bootstrap.settings.<plugin>]` sections are applied by
+/// relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+/// `scope = "system"` preferences in /Library/Preferences, both with sudo,
+/// turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+/// declares, with `sudo mdutil -a`, for the volumes mounted when it runs that
+/// Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+/// check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
 /// bootstrap settings plugins through `mise bootstrap settings`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
@@ -2565,6 +2576,7 @@ impl Bootstrap {
                 .as_ref()
                 .expect("enabled accounts were prepared")
         });
+        system::secrets::redact_forwarded(&config, &self.forwarded_env);
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
             let files = system::files::files_from_config(&config)?;
@@ -2678,6 +2690,9 @@ impl Bootstrap {
             HashMap::new()
         };
         let mut follow_up = BootstrapFollowUp::new(self.dry_run);
+        // `[bootstrap.settings.macos.expect]` checks that failed: reported once
+        // everything else has run, since mise cannot fix them itself
+        let mut host_check_error = None;
         let mut notified_services = system::services::ServiceNotifications::default();
         let mut dry_run_config_files = None;
         let mut post_packages_ran = false;
@@ -2999,6 +3014,7 @@ impl Bootstrap {
                     let apply_config = &apply_config;
                     // the new config may declare secrets and templates that the
                     // first one did not
+                    system::secrets::redact_forwarded(apply_config, &self.forwarded_env);
                     let secrets = system::secrets::resolve(apply_config, self.prompt_secrets)?;
                     if !self.dry_run {
                         system::files::preflight_templates(apply_config, &files, &secrets)?;
@@ -3080,8 +3096,8 @@ impl Bootstrap {
                 let report =
                     install::apply_defaults_with_report(defaults, self.dry_run, self.yes, false)
                         .await?;
-                if report.needs_follow_up {
-                    follow_up.add_macos_defaults();
+                if let Some(hint) = report.follow_up {
+                    follow_up.add_macos_defaults(hint);
                 }
                 if let Some(reason) = report.skipped_reason {
                     follow_up.add_skipped(format!(
@@ -3101,6 +3117,11 @@ impl Bootstrap {
             if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
                 follow_up.add_skipped(skipped);
             }
+            let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
+            for skipped in host.skipped {
+                follow_up.add_skipped(skipped);
+            }
+            host_check_error = host.check_error;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
         }
@@ -3338,6 +3359,9 @@ impl Bootstrap {
                 .await?;
         }
         follow_up.print()?;
+        if let Some(err) = host_check_error {
+            return Err(err);
+        }
         Ok(summary)
     }
 
@@ -3982,12 +4006,8 @@ impl BootstrapFollowUp {
         }
     }
 
-    fn add_macos_defaults(&mut self) {
-        self.items.push(
-            "relaunch apps that read changed macOS defaults (for example: `killall Dock`, \
-             `killall Finder`, `killall SystemUIServer`)"
-                .to_string(),
-        );
+    fn add_macos_defaults(&mut self, hint: String) {
+        self.items.push(hint);
     }
 
     fn add_login_shell(&mut self, shell: &str) {
@@ -5248,7 +5268,16 @@ impl BootstrapRemote {
                 .collect(),
             keep_staging: self.keep_staging,
             connect_timeout,
+            forwarded_secrets: system::secrets::ForwardedSecrets::from_config(
+                config.clone() as Arc<dyn system::host::BootstrapConfig>,
+                self.prompt_secrets,
+            )?,
         };
+        if !self.dry_run {
+            // before the first connection, so a missing value cannot leave
+            // other hosts half bootstrapped
+            options.forwarded_secrets.check_available()?;
+        }
         let mut configuration_errors = vec![];
         for host in selected.values_mut() {
             let checked = host.apply_overrides(&overrides).and_then(|()| {
@@ -6406,6 +6435,21 @@ impl BootstrapStatus {
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
         self.collect_login_items(config, report).await?;
+        let (host_rows, power_json, expect_json) = macos_host_status(config)?;
+        for row in host_rows {
+            let part = match row.section {
+                "power" => "power",
+                _ => "host check",
+            };
+            let current = if row.current.is_empty() || row.state == "set" || row.state == "ok" {
+                row.current
+            } else {
+                format!("{} (want {})", row.current, row.desired)
+            };
+            report.row(part, row.key, current, row.state, row.missing);
+        }
+        report.json.insert("macos_power".to_string(), power_json);
+        report.json.insert("macos_expect".to_string(), expect_json);
         let (spotlight_row, spotlight_json) = spotlight_status(config)?;
         if let Some(row) = spotlight_row {
             let current = if row.missing {
@@ -6460,6 +6504,7 @@ impl BootstrapStatus {
             json_entries.push(json!({
                 "domain": s.request.domain,
                 "host": s.request.host,
+                "scope": s.request.scope,
                 "path": s.request.path,
                 "key": s.request.key,
                 "value": s.request.value.to_json(),
@@ -7978,7 +8023,14 @@ impl BootstrapMacosDefaultsApply {
         if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
             debug!("{skipped}");
         }
-        Ok(())
+        let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
+        for skipped in host.skipped {
+            debug!("{skipped}");
+        }
+        match host.check_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -8053,6 +8105,7 @@ fn unavailable_defaults_json(
             json!({
                 "domain": req.domain,
                 "host": req.host,
+                "scope": req.scope,
                 "path": req.path,
                 "key": req.key,
                 "value": req.value.to_json(),
@@ -8060,6 +8113,149 @@ fn unavailable_defaults_json(
             })
         }).collect::<Vec<_>>(),
     })
+}
+
+/// One row of `[bootstrap.settings.macos.power]` or `.expect` status.
+struct MacosHostRow {
+    /// "power" or "expect"
+    section: &'static str,
+    key: String,
+    desired: String,
+    current: String,
+    state: String,
+    missing: bool,
+}
+
+/// The state of `[bootstrap.settings.macos.power]` and
+/// `[bootstrap.settings.macos.expect]`: table rows, and the `macos_power` and
+/// `macos_expect` JSON objects.
+fn macos_host_status(
+    config: &Arc<Config>,
+) -> Result<(Vec<MacosHostRow>, serde_json::Value, serde_json::Value)> {
+    use crate::system::{expect, power};
+    let mut rows = vec![];
+    let settings = power::requests_from_config(config)?;
+    let power_json = if settings.is_empty() {
+        json!({ "entries": [] })
+    } else if !power::is_available() {
+        let reason = power::unavailable_reason();
+        for setting in &settings {
+            rows.push(MacosHostRow {
+                section: "power",
+                key: setting.name.clone(),
+                desired: setting.value.to_string(),
+                current: String::new(),
+                state: format!("skipped ({reason})"),
+                missing: false,
+            });
+        }
+        json!({
+            "available": false,
+            "reason": reason,
+            "entries": settings.iter().map(|setting| json!({
+                "name": setting.name,
+                "value": setting.value,
+                "state": "skipped",
+            })).collect::<Vec<_>>(),
+        })
+    } else {
+        match power::status(&settings) {
+            Ok(statuses) => {
+                let mut entries = vec![];
+                for status in statuses {
+                    let current = status.current();
+                    rows.push(MacosHostRow {
+                        section: "power",
+                        key: status.setting.name.clone(),
+                        desired: status.setting.value.to_string(),
+                        current: current.clone(),
+                        state: status.state_str().to_string(),
+                        missing: status.state != power::PowerState::Set,
+                    });
+                    entries.push(json!({
+                        "name": status.setting.name,
+                        "value": status.setting.value,
+                        "current": current,
+                        "state": status.state_str(),
+                    }));
+                }
+                json!({ "available": true, "entries": entries })
+            }
+            // a failed `pmset` read leaves each setting unknown; the host
+            // checks below still report
+            Err(err) => {
+                let current = format!("unknown ({err})");
+                for setting in &settings {
+                    rows.push(MacosHostRow {
+                        section: "power",
+                        key: setting.name.clone(),
+                        desired: setting.value.to_string(),
+                        current: current.clone(),
+                        state: "unknown".to_string(),
+                        missing: true,
+                    });
+                }
+                json!({
+                    "available": true,
+                    "error": err.to_string(),
+                    "entries": settings.iter().map(|setting| json!({
+                        "name": setting.name,
+                        "value": setting.value,
+                        "current": current,
+                        "state": "unknown",
+                    })).collect::<Vec<_>>(),
+                })
+            }
+        }
+    };
+    let checks = expect::from_config(config)?;
+    let expect_json = if checks.is_empty() {
+        json!({ "entries": [] })
+    } else if !expect::is_available() {
+        let reason = expect::unavailable_reason();
+        for name in expect::names(&checks) {
+            rows.push(MacosHostRow {
+                section: "expect",
+                key: name.to_string(),
+                desired: String::new(),
+                current: String::new(),
+                state: format!("skipped ({reason})"),
+                missing: false,
+            });
+        }
+        json!({
+            "available": false,
+            "reason": reason,
+            "entries": expect::names(&checks).iter().map(|name| json!({
+                "name": name,
+                "state": "skipped",
+            })).collect::<Vec<_>>(),
+        })
+    } else {
+        let mut entries = vec![];
+        for status in expect::status(&checks)? {
+            rows.push(MacosHostRow {
+                section: "expect",
+                key: status.name.to_string(),
+                desired: status.expected.clone(),
+                current: status.current.clone(),
+                state: status.state_str().to_string(),
+                missing: !status.ok,
+            });
+            let mut entry = json!({
+                "name": status.name,
+                "expected": status.expected,
+                "current": status.current,
+                "state": status.state_str(),
+            });
+            if !status.ok {
+                entry["fix"] = json!(status.fix);
+            }
+            entries.push(entry);
+        }
+        json!({ "available": true, "entries": entries })
+    };
+    Ok((rows, power_json, expect_json))
 }
 
 impl BootstrapMacosDefaultsStatus {
@@ -8105,14 +8301,15 @@ impl BootstrapMacosDefaultsStatus {
                     };
                     if self.json {
                         json_entries.push(json!({
-                            "domain": s.request.domain,
-                            "host": s.request.host,
-                            "path": s.request.path,
-                            "key": s.request.key,
-                            "value": s.request.value.to_json(),
-                            "current": current,
-                            "state": state,
-                        }));
+                                    "domain": s.request.domain,
+                                    "host": s.request.host,
+                        "scope": s.request.scope,
+                                    "path": s.request.path,
+                                    "key": s.request.key,
+                                    "value": s.request.value.to_json(),
+                                    "current": current,
+                                    "state": state,
+                                }));
                     } else {
                         rows.push(vec![
                             s.request.display_domain(),
@@ -8131,6 +8328,17 @@ impl BootstrapMacosDefaultsStatus {
                 }
             }
         }
+        let (host_rows, power_json, expect_json) = macos_host_status(&config)?;
+        for row in host_rows {
+            any_missing |= row.missing;
+            rows.push(vec![
+                row.section.to_string(),
+                row.key,
+                row.desired,
+                row.current,
+                row.state,
+            ]);
+        }
         let (spotlight_row, spotlight_json) = spotlight_status(&config)?;
         if let Some(row) = spotlight_row {
             any_missing |= row.missing;
@@ -8144,6 +8352,8 @@ impl BootstrapMacosDefaultsStatus {
             json_out.insert("macos_spotlight".to_string(), spotlight_json);
         }
         if self.json {
+            json_out.insert("macos_power".to_string(), power_json);
+            json_out.insert("macos_expect".to_string(), expect_json);
             miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
         } else if rows.is_empty() {
             info!(
@@ -8408,12 +8618,13 @@ mod tests {
 
     #[test]
     fn unavailable_defaults_json_retains_configured_entries() {
-        use crate::system::defaults::{DefaultsRequest, DefaultsValue, HostScope};
+        use crate::system::defaults::{DefaultsRequest, DefaultsScope, DefaultsValue, HostScope};
         let request = DefaultsRequest {
             dock_apps: false,
             domain: "com.mise.test".into(),
             key: "Settings".into(),
             host: HostScope::Current,
+            scope: DefaultsScope::User,
             path: Some(vec!["nested".into(), "enabled".into()]),
             value: DefaultsValue::Bool(false),
         };
@@ -8427,6 +8638,7 @@ mod tests {
                     "domain": "com.mise.test",
                     "key": "Settings",
                     "host": "current",
+                    "scope": "user",
                     "path": ["nested", "enabled"],
                     "value": false,
                     "state": "skipped",

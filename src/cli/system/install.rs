@@ -11,6 +11,84 @@ pub(crate) struct BootstrapApplyReport {
     /// for this phase after a successful apply or dry-run.
     pub needs_follow_up: bool,
     pub skipped_reason: Option<String>,
+    /// The follow-up item to print, when it depends on what was applied.
+    pub follow_up: Option<String>,
+}
+
+/// What [`apply_macos_host`] did.
+#[derive(Debug, Default)]
+pub(crate) struct MacosHostReport {
+    /// Why parts were skipped, for the follow-up summary.
+    pub skipped: Vec<String>,
+    /// The `[bootstrap.settings.macos.expect]` checks that failed, and a
+    /// power setting that could not be read or set. The caller
+    /// reports it after the rest of the run, so a host that needs a hand fix
+    /// still converges everything else.
+    pub check_error: Option<eyre::Report>,
+}
+
+/// Apply `[bootstrap.settings.macos.power]` and run the
+/// `[bootstrap.settings.macos.expect]` checks. Inert off-macOS.
+pub(crate) fn apply_macos_host(
+    config: &Config,
+    dry_run: bool,
+    yes: bool,
+) -> Result<MacosHostReport> {
+    use crate::system::{expect, power};
+    let mut report = MacosHostReport::default();
+    let settings = power::requests_from_config(config)?;
+    if !settings.is_empty() {
+        if power::is_available() {
+            // a power setting mise cannot read or write is reported with the
+            // host checks, after the rest of bootstrap has converged
+            if let Err(err) = power::apply(&settings, dry_run, yes) {
+                if dry_run {
+                    warn!("power: {err}");
+                } else {
+                    report.check_error = Some(err.wrap_err("macOS power settings"));
+                }
+            }
+        } else {
+            let reason = power::unavailable_reason();
+            debug!("power: skipping, {reason}");
+            report.skipped.push(format!(
+                "macOS power: {} setting(s) skipped ({reason})",
+                settings.len()
+            ));
+        }
+    }
+    let checks = expect::from_config(config)?;
+    if !checks.is_empty() {
+        if expect::is_available() {
+            // a check that cannot run is reported like a failed one, after
+            // the rest of bootstrap has converged
+            let result = expect::status(&checks).and_then(|statuses| {
+                let ok = statuses.iter().filter(|status| status.ok).count();
+                if ok > 0 {
+                    info!("host checks: {ok} passed");
+                }
+                expect::ensure(&statuses)
+            });
+            if let Err(err) = result {
+                if dry_run {
+                    warn!("{err}");
+                } else {
+                    report.check_error = Some(match report.check_error.take() {
+                        Some(power) => eyre::eyre!("{power:#}\n{err:#}"),
+                        None => err,
+                    });
+                }
+            }
+        } else {
+            let reason = expect::unavailable_reason();
+            debug!("host checks: skipping, {reason}");
+            report.skipped.push(format!(
+                "macOS host checks: {} check(s) skipped ({reason})",
+                expect::names(&checks).len()
+            ));
+        }
+    }
+    Ok(report)
 }
 
 /// Install or remove packages to match `[bootstrap.packages]`
@@ -136,6 +214,7 @@ pub(crate) async fn apply_defaults_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let statuses = defaults::status(&defaults).await?;
@@ -160,20 +239,17 @@ pub(crate) async fn apply_defaults_with_report(
         }
     }
     defaults::apply(&targets, dry_run).await?;
+    let hint = defaults::relaunch_hint(&targets);
     if !dry_run {
-        if print_follow_up {
-            info!(
-                "defaults: wrote {} — some apps only pick up changes after a relaunch \
-                 (e.g. `killall Dock`)",
-                list.join(", ")
-            );
-        } else {
-            info!("defaults: wrote {}", list.join(", "));
+        match hint.as_deref().filter(|_| print_follow_up) {
+            Some(hint) => info!("defaults: wrote {}; {hint}", list.join(", ")),
+            None => info!("defaults: wrote {}", list.join(", ")),
         }
     }
     Ok(BootstrapApplyReport {
-        needs_follow_up: true,
+        needs_follow_up: hint.is_some(),
         skipped_reason: None,
+        follow_up: hint,
     })
 }
 
@@ -215,6 +291,7 @@ pub(crate) async fn apply_login_items(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let targets: Vec<_> = login_items::status(&request)
@@ -290,6 +367,7 @@ pub(crate) fn apply_login_shell_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let status = login_shell::status(&request)?;
@@ -323,6 +401,7 @@ pub(crate) fn apply_login_shell_with_report(
     Ok(BootstrapApplyReport {
         needs_follow_up,
         skipped_reason: None,
+        follow_up: None,
     })
 }
 
@@ -490,6 +569,7 @@ pub(crate) async fn apply_launchd_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let statuses = launchd::status(&agents).await?;
@@ -520,6 +600,7 @@ pub(crate) async fn apply_launchd_with_report(
     Ok(BootstrapApplyReport {
         needs_follow_up: false,
         skipped_reason: None,
+        follow_up: None,
     })
 }
 
@@ -544,6 +625,7 @@ pub(crate) async fn apply_launchd_daemons_with_report(
         debug!("launchd: skipping daemons, {reason}");
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
+            follow_up: None,
             skipped_reason: Some(reason),
         });
     }
@@ -613,6 +695,7 @@ pub(crate) async fn apply_systemd_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let statuses = systemd::status(&units).await?;
@@ -643,5 +726,6 @@ pub(crate) async fn apply_systemd_with_report(
     Ok(BootstrapApplyReport {
         needs_follow_up: false,
         skipped_reason: None,
+        follow_up: None,
     })
 }
