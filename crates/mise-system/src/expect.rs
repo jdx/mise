@@ -66,21 +66,27 @@ pub fn from_config(config: &Config) -> Result<MacosExpectTomlConfig> {
                 root.fill(sys.macos.expect);
             }
         }
-        merge_root(&mut merged, root)?;
+        merge_root(&mut merged, root, is_available())?;
     }
     Ok(merged)
 }
 
 /// Adds one independent bootstrap root's checks. Roots that expect different
-/// states of one check cannot both pass, so that is an error.
-fn merge_root(merged: &mut MacosExpectTomlConfig, root: MacosExpectTomlConfig) -> Result<()> {
+/// states of one check cannot both pass, so that is an error on macOS.
+/// Elsewhere the checks are skipped, so the first root's value is kept.
+fn merge_root(
+    merged: &mut MacosExpectTomlConfig,
+    root: MacosExpectTomlConfig,
+    strict: bool,
+) -> Result<()> {
     fn one<T: PartialEq + fmt::Debug>(
         name: &str,
         merged: &mut Option<T>,
         root: Option<T>,
+        strict: bool,
     ) -> Result<()> {
         match (merged.as_ref(), root) {
-            (Some(existing), Some(value)) if *existing != value => bail!(
+            (Some(existing), Some(value)) if strict && *existing != value => bail!(
                 "[bootstrap.settings.macos.expect]: bootstrap config roots expect different values for {name}: {existing:?} and {value:?}"
             ),
             (None, Some(value)) => *merged = Some(value),
@@ -88,9 +94,19 @@ fn merge_root(merged: &mut MacosExpectTomlConfig, root: MacosExpectTomlConfig) -
         }
         Ok(())
     }
-    one("filevault", &mut merged.filevault, root.filevault)?;
-    one("auto_login", &mut merged.auto_login, root.auto_login)?;
-    one("screen_lock", &mut merged.screen_lock, root.screen_lock)?;
+    one("filevault", &mut merged.filevault, root.filevault, strict)?;
+    one(
+        "auto_login",
+        &mut merged.auto_login,
+        root.auto_login,
+        strict,
+    )?;
+    one(
+        "screen_lock",
+        &mut merged.screen_lock,
+        root.screen_lock,
+        strict,
+    )?;
     Ok(())
 }
 
@@ -534,6 +550,7 @@ mod tests {
                 filevault: Some(false),
                 ..Default::default()
             },
+            true,
         )
         .unwrap();
         merge_root(
@@ -543,6 +560,7 @@ mod tests {
                 screen_lock: Some(false),
                 ..Default::default()
             },
+            true,
         )
         .unwrap();
         assert_eq!(merged.filevault, Some(false));
@@ -553,9 +571,21 @@ mod tests {
                 screen_lock: Some(true),
                 ..Default::default()
             },
+            true,
         )
         .unwrap_err();
         assert!(err.to_string().contains("screen_lock"), "{err}");
+        // off macOS the checks are skipped, so a conflict is not an error
+        merge_root(
+            &mut merged,
+            MacosExpectTomlConfig {
+                screen_lock: Some(true),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(merged.screen_lock, Some(false));
     }
 
     #[test]

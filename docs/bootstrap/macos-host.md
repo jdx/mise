@@ -62,7 +62,8 @@ Run `man pmset` for the settings your Mac has. Across config files, a more
 local config sets a name's value, and names from every file apply. Roots that
 `[bootstrap].config_roots` selects all apply too; two roots that give one name
 different values are an error, and so are two roots that expect different
-states for one host check.
+states for one host check. Off macOS these sections are skipped, so a
+conflict there is not an error.
 
 ## System-wide preferences {#system-preferences}
 

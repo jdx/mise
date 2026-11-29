@@ -83,7 +83,8 @@ pub fn unavailable_reason() -> String {
 /// The merged `[bootstrap.settings.macos.power]`: names union across the config
 /// hierarchy, and a more local config sets a name's value. Independent
 /// bootstrap roots (`[bootstrap].config_roots`) each merge on their own, and
-/// two roots that set one name to different values are an error.
+/// two roots that set one name to different values are an error on macOS.
+/// Elsewhere the settings are skipped, so the first root's value is kept.
 pub fn requests_from_config(config: &Config) -> Result<Vec<PowerSetting>> {
     let mut merged: IndexMap<String, i64> = IndexMap::new();
     for config_files in config.bootstrap_config_maps() {
@@ -96,7 +97,7 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<PowerSetting>> {
                 }
             }
         }
-        merge_root(&mut merged, root)?;
+        merge_root(&mut merged, root, is_available())?;
     }
     merged
         .into_iter()
@@ -107,10 +108,14 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<PowerSetting>> {
         .collect()
 }
 
-fn merge_root(merged: &mut IndexMap<String, i64>, root: IndexMap<String, i64>) -> Result<()> {
+fn merge_root(
+    merged: &mut IndexMap<String, i64>,
+    root: IndexMap<String, i64>,
+    strict: bool,
+) -> Result<()> {
     for (name, value) in root {
         match merged.get(&name) {
-            Some(existing) if *existing != value => bail!(
+            Some(existing) if strict && *existing != value => bail!(
                 "[bootstrap.settings.macos.power]: bootstrap config roots set {name} to both {existing} and {value}"
             ),
             Some(_) => {}
@@ -374,15 +379,19 @@ AC Power:
     #[test]
     fn config_roots_agree_or_conflict() {
         let mut merged = IndexMap::new();
-        merge_root(&mut merged, IndexMap::from([("sleep".into(), 0)])).unwrap();
+        merge_root(&mut merged, IndexMap::from([("sleep".into(), 0)]), true).unwrap();
         merge_root(
             &mut merged,
             IndexMap::from([("sleep".into(), 0), ("womp".into(), 1)]),
+            true,
         )
         .unwrap();
         assert_eq!(merged.len(), 2);
-        let err = merge_root(&mut merged, IndexMap::from([("sleep".into(), 1)])).unwrap_err();
+        let err = merge_root(&mut merged, IndexMap::from([("sleep".into(), 1)]), true).unwrap_err();
         assert!(err.to_string().contains("sleep to both 0 and 1"), "{err}");
+        // off macOS the settings are skipped, so a conflict is not an error
+        merge_root(&mut merged, IndexMap::from([("sleep".into(), 1)]), false).unwrap();
+        assert_eq!(merged["sleep"], 0);
     }
 
     #[test]
