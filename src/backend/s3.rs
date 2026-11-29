@@ -107,6 +107,11 @@ pub(crate) struct S3Backend {
     client: OnceCell<S3Client>,
 }
 
+/// The options a download is checked against: only a pinned `checksum`, read at the top level and
+/// per platform (`S3Options::checksum`, `S3Options::checksum_for_target`). Unlike the http
+/// backend, this one reads no `checksum_url`. See [`crate::backend::options::checksum_sources`].
+pub(crate) const CHECKSUM_SOURCES: [&str; 1] = ["checksum"];
+
 /// The options of an S3 tool. `url` and `bin_path` are rendered for each version, so they are
 /// read as stored, with what config load substituted escaped. Every other option is used as
 /// written, so it is read from [`ToolVersionOptions::literal`].

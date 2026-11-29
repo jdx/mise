@@ -26,6 +26,23 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list) | test(backend::version_list::tests::test_expressions_bound_json_nested_in_the_body)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
+# This test writes and runs twelve wrapper scripts, one per combination of
+# hostile install directory and executable name. Most of its time is the first
+# launch of each newly written executable, which macOS checks before it runs, so
+# it takes ~0.9s on the macOS runner, against the ordinary 1s ceiling.
+[[profile.default.overrides]]
+filter = 'test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)'
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
+# These tests send JSON with more values than `mise_util::http::MAX_JSON_VALUES`
+# allows. That limit is lower only under `cfg(test)` in mise-util itself, which
+# does not reach mise-util when it is built as a dependency of mise, so here
+# they build and scan the full 4,000,000-value document. The version_list test
+# that does the same three times is in the override above, which comes first.
+[[profile.default.overrides]]
+filter = 'test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
 [profile.ci]
 inherits = "default"
 # Once every few runs the macOS runner stalls a single test process for 1-3s.
