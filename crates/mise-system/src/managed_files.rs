@@ -1161,6 +1161,16 @@ pub enum MissingPrincipals {
     MayBeCreatedEarlier,
 }
 
+/// Whether a plan requires every owner and group to exist now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedPrincipals {
+    /// `mise bootstrap plan`: the plan is of the system as it is.
+    MustExist,
+    /// A preview inside `mise bootstrap`, whose files step checks them after
+    /// the steps before it.
+    CheckedByFilesStep,
+}
+
 #[cfg(unix)]
 pub fn validate_principals(
     files: &[ManagedFileRequest],
@@ -2230,13 +2240,15 @@ fn resolve_group(name: &str) -> Result<u32> {
 }
 
 /// An owner or group written only in digits is a numeric ID, used as given
-/// whether or not the account database names it, like `chown 450`.
+/// whether or not the account database names it, like `chown 450`. The
+/// reserved 4294967295 is not one; it is looked up as a name.
 #[cfg(unix)]
 fn numeric_id(name: &str) -> Option<u32> {
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    name.parse().ok()
+    // (uid_t)-1 tells chown to leave the owner unchanged, so it names no one.
+    name.parse().ok().filter(|id| *id != u32::MAX)
 }
 
 #[cfg(unix)]
@@ -4994,6 +5006,7 @@ mod tests {
         assert_eq!(numeric_id("-1"), None);
         assert_eq!(numeric_id("mise-ci"), None);
         assert_eq!(numeric_id("99999999999"), None);
+        assert_eq!(numeric_id("4294967295"), None);
         // An unused ID needs no account to name it.
         assert_eq!(lookup_user("4294967000").unwrap(), Some(4294967000));
         assert_eq!(lookup_group("4294967000").unwrap(), Some(4294967000));

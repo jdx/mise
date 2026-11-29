@@ -2277,6 +2277,7 @@ impl Bootstrap {
                 &config,
                 &secrets,
                 !skip.contains(&BootstrapPart::Firewall),
+                system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;
             let output = plan.output()?;
@@ -2379,7 +2380,7 @@ impl Bootstrap {
                 .into_iter()
                 .filter(|mp| !mp.manager.is_plugin())
                 .collect::<Vec<_>>();
-            let has_system_packages = !mgrs.is_empty();
+            let has_system_packages = mgrs.iter().any(|mp| !mp.disabled);
             if mgrs.is_empty() {
                 debug!("bootstrap: no [bootstrap.packages] configured, skipping");
             } else {
@@ -2393,10 +2394,11 @@ impl Bootstrap {
                 post_packages_ran = true;
             }
             packages_may_create_accounts = has_system_packages
-                || hooks.iter().any(|hook| {
-                    hook.phase == BootstrapHookPhase::PrePackages
-                        || (post_packages_ran && hook.phase == BootstrapHookPhase::PostPackages)
-                });
+                || bootstrap_hooks_enabled()
+                    && hooks.iter().any(|hook| {
+                        hook.phase == BootstrapHookPhase::PrePackages
+                            || (post_packages_ran && hook.phase == BootstrapHookPhase::PostPackages)
+                    });
         }
 
         if skip.contains(&BootstrapPart::Files) {
@@ -3889,7 +3891,13 @@ impl BootstrapPlan {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let mut plan = system::resources::plan(&config, &secrets, true).await?;
+        let mut plan = system::resources::plan(
+            &config,
+            &secrets,
+            true,
+            system::managed_files::PlannedPrincipals::MustExist,
+        )
+        .await?;
         system::resources::add_repos_and_hooks(&mut plan, &config, bootstrap_hooks_enabled())
             .await?;
         let output = plan.output()?;

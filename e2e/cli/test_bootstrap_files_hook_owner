@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# e2e:writable-rootfs — the hook creates an account in /etc
+
 if [[ "$(uname -s)" != "Linux" ]] || ! sudo -n true 2>/dev/null; then
   echo "skipping: managed system files require Linux and passwordless sudo"
   exit 0

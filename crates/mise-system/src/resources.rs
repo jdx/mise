@@ -20,6 +20,7 @@ pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
+    principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
     let accounts = super::accounts::prepare_requests_from_config(config)?;
@@ -125,7 +126,15 @@ pub async fn plan(
     }
     let (files, directories, unavailable_files) =
         super::managed_files::status_requests_from_config(config, secrets)?;
-    super::managed_files::validate_principals(
+    let validate = match principals {
+        super::managed_files::PlannedPrincipals::MustExist => {
+            super::managed_files::validate_principals
+        }
+        super::managed_files::PlannedPrincipals::CheckedByFilesStep => {
+            super::managed_files::validate_account_principals
+        }
+    };
+    validate(
         &files,
         &directories,
         cfg!(target_os = "linux").then_some(&accounts),
