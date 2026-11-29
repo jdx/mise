@@ -1849,24 +1849,49 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
 /// A compare-and-swap on the record: it is read and its hash replaced with the record lock
 /// held, and only the hash of a record that is there is replaced. A record is never created
 /// here, so a `mise trust --untrust` that ran since the caller checked the file stays in force.
+///
+/// The record is looked at once before the lock is taken, and a file with no such approval
+/// returns there: taking the lock writes to the state directory, and a file trusted some other
+/// way (`trusted_config_paths` with a read-only state directory, say) has nothing to renew and
+/// must not fail after the caller has already replaced it.
 pub fn renew_content_trust(path: &Path, old: &str, new: &str) -> Result<()> {
+    renew_content_trust_locking(path, old, new, lock_trust_records)
+}
+
+fn renew_content_trust_locking(
+    path: &Path,
+    old: &str,
+    new: &str,
+    lock: impl FnOnce() -> Result<fslock::LockFile>,
+) -> Result<()> {
     let canonical = path.canonicalize()?;
-    let _lock = lock_trust_records()?;
-    let record = TrustRecord::find(&canonical);
-    if !record.has_hash() || record.is_env_file_approval() {
+    let old = hash::hash_sha256_to_str(old);
+    if approval_of(&canonical, &old)?.is_none() {
         return Ok(());
     }
-    let approved = match std::fs::read_to_string(record.sidecar("hash")) {
-        Ok(hash) => hash,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => Err(err)?,
+    let _lock = lock()?;
+    // Again under the lock: the record may have been removed or replaced since.
+    let Some(record) = approval_of(&canonical, &old)? else {
+        return Ok(());
     };
-    if approved != hash::hash_sha256_to_str(old) {
-        return Ok(());
-    }
     IS_TRUSTED.lock().unwrap().remove(&canonical);
     file::write(record.sidecar("hash"), hash::hash_sha256_to_str(new))?;
     Ok(())
+}
+
+/// The trust record of `canonical` when it approves it as config for the content whose sha256
+/// is `hash`.
+fn approval_of(canonical: &Path, hash: &str) -> Result<Option<TrustRecord>> {
+    let record = TrustRecord::find(canonical);
+    if !record.has_hash() || record.is_env_file_approval() {
+        return Ok(None);
+    }
+    match std::fs::read_to_string(record.sidecar("hash")) {
+        Ok(approved) if approved == hash => Ok(Some(record)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err)?,
+    }
 }
 
 /// Holds the lock every change to a trust record takes: writing one, renewing its hash, and
@@ -4271,6 +4296,45 @@ mod env_file_trust_tests {
         assert!(!has_trust_record(&path));
         assert!(!has_trust_hash(&path));
         assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+        Settings::reset(None);
+    }
+
+    /// A stub with no content-bound approval has nothing to renew, so the renewal does not
+    /// take the lock, which writes to the state directory: one that is read-only does not fail
+    /// a `--lock` that has already rewritten the stub.
+    #[cfg(unix)]
+    #[test]
+    fn a_renewal_with_nothing_to_renew_does_not_need_a_writable_state_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root writes to a read-only directory anyway
+        }
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let lock = || crate::lock_file::LockFile::at(&state.join("trusted-configs.lock")).lock();
+        let path = tmp.path().join("stub");
+        std::fs::write(&path, "version = \"1\"\n").unwrap();
+
+        // no record at all, as for a stub `trusted_config_paths` trusts
+        renew_content_trust_locking(&path, "version = \"1\"\n", "version = \"2\"\n", lock).unwrap();
+        assert!(!has_trust_record(&path));
+
+        // a record bound to other text
+        trust(&path).unwrap();
+        renew_content_trust_locking(&path, "version = \"0\"\n", "version = \"2\"\n", lock).unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"1\"\n"));
+
+        // control: an approval to renew takes the lock, which this directory refuses
+        assert!(
+            renew_content_trust_locking(&path, "version = \"1\"\n", "version = \"2\"\n", lock)
+                .is_err()
+        );
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        untrust(&path).unwrap();
         Settings::reset(None);
     }
 
