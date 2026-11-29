@@ -133,9 +133,11 @@ struct SpoolState {
     len: u64,
     /// Hosts being fed now, whose commands are running.
     active: usize,
-    /// Of those, the hosts that have sent all of the input read so far and
-    /// want more.
-    waiting: usize,
+    /// Of those, the hosts waiting for more, counted by how much of the input
+    /// they had taken when they started to wait. Only the hosts that have
+    /// taken all of it, `waiting[len]`, ask for more: a host still counted
+    /// at an earlier length has yet to take what was read since.
+    waiting: std::collections::HashMap<u64, usize>,
     /// Why the input could not be kept or replayed. Hosts then got only part
     /// of it, so the run fails even when their commands succeed.
     error: Option<String>,
@@ -146,7 +148,7 @@ impl SpoolState {
     /// it, so a host whose command stops reading holds the input back rather
     /// than letting the others spool it without limit.
     fn wants_more(&self) -> bool {
-        self.active > 0 && self.waiting == self.active
+        self.active > 0 && self.waiting.get(&self.len) == Some(&self.active)
     }
 }
 
@@ -168,21 +170,31 @@ impl Drop for Active<'_> {
     }
 }
 
-/// A host waiting for more input, counted for as long as it waits, including
-/// when its command exits and the wait is dropped.
-struct Waiting<'a>(&'a Spool);
+/// A host that has taken the first `at` bytes and waits for more, counted
+/// for as long as it waits, including when its command exits and the wait
+/// is dropped.
+struct Waiting<'a> {
+    spool: &'a Spool,
+    at: u64,
+}
 
 impl<'a> Waiting<'a> {
-    fn new(spool: &'a Spool) -> Self {
-        spool.state.lock().unwrap().waiting += 1;
+    fn new(spool: &'a Spool, at: u64) -> Self {
+        *spool.state.lock().unwrap().waiting.entry(at).or_default() += 1;
         spool.demand.notify_all();
-        Self(spool)
+        Self { spool, at }
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().waiting -= 1;
+        let mut state = self.spool.state.lock().unwrap();
+        if let Some(count) = state.waiting.get_mut(&self.at) {
+            *count -= 1;
+            if *count == 0 {
+                state.waiting.remove(&self.at);
+            }
+        }
     }
 }
 
@@ -319,7 +331,7 @@ impl SharedStdin {
                 // dropping `stdin` closes the pipe, which ends the input
                 return;
             } else {
-                let _waiting = Waiting::new(&self.spool);
+                let _waiting = Waiting::new(&self.spool, sent);
                 if progress.changed().await.is_err() {
                     return;
                 }
@@ -703,15 +715,28 @@ mod tests {
     }
 
     #[test]
-    fn input_waits_for_every_host_being_fed() {
-        let state = |active, waiting| SpoolState {
-            active,
-            waiting,
-            ..Default::default()
-        };
-        assert!(!state(0, 0).wants_more());
-        assert!(!state(2, 1).wants_more());
-        assert!(state(2, 2).wants_more());
+    fn input_waits_for_every_host_being_fed() -> Result<()> {
+        let shared = SharedStdin::new()?;
+        let spool = &shared.spool;
+        let wants_more = || spool.state.lock().unwrap().wants_more();
+        assert!(!wants_more());
+        let _a = Active::new(spool);
+        let _b = Active::new(spool);
+        let first = Waiting::new(spool, 0);
+        assert!(!wants_more(), "one of two hosts is still behind");
+        let second = Waiting::new(spool, 0);
+        assert!(wants_more());
+        // a chunk is published while both hosts are still counted as waiting
+        // for the length before it: neither has taken it, so no more is read
+        shared.push(b"chunk")?;
+        assert!(!wants_more());
+        drop(first);
+        let _first = Waiting::new(spool, 5);
+        assert!(!wants_more(), "the second host has not taken the chunk");
+        drop(second);
+        let _second = Waiting::new(spool, 5);
+        assert!(wants_more());
+        Ok(())
     }
 
     /// A host mise cannot start `ssh` for is reported, and the rest still run.
