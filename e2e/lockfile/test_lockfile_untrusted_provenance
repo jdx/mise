@@ -83,7 +83,7 @@ EOF
 
 write_lock() {
   cat <<EOF >mise.lock
-lockfile_version = 4
+lockfile_version = 5
 
 [[tools.zls]]
 version = "0.15.0"

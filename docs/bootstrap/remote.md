@@ -295,13 +295,35 @@ later changes. Without `install_mise`, mise stages into a private `mktemp -d`
 directory instead.
 :::
 
-Installing mise does not put its directory on the host's `PATH`, and mise warns
-when the login `PATH` lacks it. `~/.local/bin` is on `PATH` by default on many
-Linux distributions, but not on macOS. Add the directory in the host's shell
-startup files, for example with a
-[`[dotfiles]` line entry](/bootstrap/shell.html#put-mise-on-path-first), before
-you rely on [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html): its
-blocks call `mise` by name.
+Installing mise does not put its directory on the host's `PATH`. The run
+itself does not need it, because mise calls the installed executable by its
+full path, but `mise` by name in a new terminal or over `ssh host mise` does,
+and so do the [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)
+blocks. `~/.local/bin` is on `PATH` by default on many Linux distributions,
+but not on macOS.
+
+mise does not edit the host's shell startup files for this. After the
+bootstrap, it reads `PATH` from the SSH user's login shell. When the run
+installed or replaced mise and that `PATH` lacks the install directory, mise
+warns with a [`[dotfiles]` line entry](/dotfiles/edits.html#lines) for the
+startup file that shell reads first. On a Mac with the default zsh:
+
+```text
+WARN  /Users/admin/.local/bin/mise is not on mac-mini's login PATH, so `mise` by name does not find it there; add /Users/admin/.local/bin to PATH in the login shell's startup file, for example with this entry in the bootstrap config:
+[dotfiles]
+"~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }
+```
+
+Add the entry to the config the host bootstraps from. The next run applies it
+before the check, so the warning goes away. A run that finds the same
+executable already installed reports the missing directory only in debug
+output, so the warning appears once per install, not on every run. For bash,
+the entry names `~/.bash_profile`, `~/.bash_login`, or `~/.profile`,
+whichever the login shell reads; for fish, `~/.config/fish/config.fish`. When
+`ZDOTDIR` or `XDG_CONFIG_HOME` moves those files, or the path holds characters
+the entry cannot quote, the warning says only which directory to add. See
+[Put mise on PATH first](/bootstrap/shell.html#put-mise-on-path-first) for the
+same entries written by hand.
 
 ## Options and secrets {#bootstrap-controls-and-secrets}
 
@@ -421,6 +443,10 @@ For each host, mise:
 5. Runs `mise bootstrap` from the staged project or the adopted configuration.
    From the staged project, config search stops at the staging directory, so
    a `mise.toml` that another user left in the target's `/tmp` is not loaded.
+   Hooks and tasks start in the staged project, which only the SSH user can
+   read; see [Run commands as another account](#run-commands-as-another-account).
+   With `--adopt`, a real run starts them in the host's global configuration
+   directory instead.
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
@@ -429,3 +455,45 @@ nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails
 instead of hanging. In an attended terminal, the bootstrap gets a TTY, so SSH,
 sudo, confirmation, and `--prompt-secrets` prompts work. mise never relaxes
 OpenSSH's host-key checks.
+
+### Run commands as another account
+
+The staging directory is private to the SSH user (mode `0700`). Without
+`--adopt`, hooks and the `bootstrap` task start in the staged project inside
+it. With `--adopt`, a real run starts them in the host's global configuration
+directory, which is usually private to the SSH user as well. A command that a
+hook or task runs as another account, such as `sudo -u mise-ci ...`, starts in
+a directory that account cannot read. Many programs fail there. On macOS,
+`rustup-init` stops with:
+
+```text
+error: Unable to proceed. Could not locate working directory.: Permission denied (os error 13)
+```
+
+Change to a directory the other account can read before switching. In a hook,
+`cd` first:
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "cd / && sudo -u mise-ci -H rustup-init -y"
+```
+
+A task can set [`dir`](/tasks/task-configuration.html#dir) instead:
+
+```toml
+[tasks.bootstrap]
+dir = "/"
+run = "sudo -u mise-ci -H rustup-init -y"
+```
+
+A command that needs files from the project, such as a script the task runs,
+cannot read them as the other account either. Copy what it needs to a place
+that account can read, or run it as the SSH user.
+
+mise keeps the staging directory private on purpose. It sits in the host's
+shared `/tmp` and holds the staged configuration, the files it uses, a setup
+preview that can hold decrypted configuration, and whatever hooks and tasks
+write into the project while they run. Opening it to other accounts would
+open all of that to every account on the host, not only the one a command
+switches to. `--exclude` keeps files out of the archive, but it cannot cover
+what the bootstrap writes there.
