@@ -686,6 +686,35 @@ fn test_bounded_task_include_does_not_enter_a_link_outside() -> Result<()> {
     Ok(())
 }
 
+/// A glob that starts with a wildcard has no fixed folder: it starts in the folder of the
+/// config that names it, which a linked `conf.d` can resolve outside the project. Safe mode
+/// does not list that folder either.
+#[test]
+fn test_bounded_task_include_with_no_fixed_folder_checks_where_it_starts() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let project = base.join("project");
+    let outside = base.join("outside");
+    fs::create_dir_all(project.join("own"))?;
+    fs::write(project.join("own/build.toml"), "")?;
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("build.toml"), "")?;
+    std::os::unix::fs::symlink(&outside, project.join("conf.d"))?;
+    let bounds = vec![project.clone()];
+
+    let linked = project.join("conf.d");
+    assert_eq!(
+        expand_task_include(&linked, "*.toml"),
+        vec![linked.join("build.toml")]
+    );
+    assert!(expand_bounded_task_include(&linked, "*.toml", &[], Some(&bounds)).is_empty());
+    assert_eq!(
+        expand_bounded_task_include(&project.join("own"), "*.toml", &[], Some(&bounds)),
+        vec![project.join("own/build.toml")]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_collect_task_files_preserves_unresolvable_symlink_errors() -> Result<()> {
     // Renamed from `..._preserves_symlink_loop_errors`: what it pins is a link that cannot be

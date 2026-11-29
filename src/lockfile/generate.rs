@@ -1584,14 +1584,19 @@ pub async fn populate_aube_locks(
         return Ok(());
     }
     if !crate::backend::npm::NPMBackend::uses_embedded_aube() {
-        // Only the versions this run resolved drop their graphs: another version's entry,
-        // such as one a task file safe mode skipped still pins, may be installed with aube.
+        // Only the entries this run resolved drop their graphs: another version's entry,
+        // or one with other options, such as one a task file safe mode skipped still pins,
+        // may be installed with aube.
         for (ba, tv) in tools {
             if ba.backend_type() == BackendType::Npm {
+                let options = tv
+                    .backend()?
+                    .lockfile_options(&tv.request, &PlatformTarget::from_current())?;
                 lockfile.clear_aube_locks(
                     &crate::toolset::install_state::state_short(&ba.short),
                     &tv.version,
                     &ba.stored_full(),
+                    &options,
                 );
             }
         }

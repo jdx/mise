@@ -3910,17 +3910,26 @@ impl Lockfile {
         }
     }
 
-    /// Drops the embedded-aube dependency graph of `short@version` for `backend`, and of a
-    /// legacy entry of that version with no backend, whatever their options. Other
-    /// versions keep theirs.
-    pub(crate) fn clear_aube_locks(&mut self, short: &str, version: &str, backend: &str) {
+    /// Drops the embedded-aube dependency graph of `short@version` with `options` for
+    /// `backend`, and of a legacy entry of that version and options with no backend.
+    /// Other versions keep theirs, and so do variants with other options, such as one a
+    /// task file safe mode skipped still pins.
+    pub(crate) fn clear_aube_locks(
+        &mut self,
+        short: &str,
+        version: &str,
+        backend: &str,
+        options: &BTreeMap<String, String>,
+    ) {
         let Some(entries) = self.tools_for_mut(short) else {
             return;
         };
         entries
             .iter_mut()
             .filter(|entry| {
-                entry.version == version && entry.backend.as_deref().is_none_or(|b| b == backend)
+                entry.version == version
+                    && &entry.options == options
+                    && entry.backend.as_deref().is_none_or(|b| b == backend)
             })
             .for_each(|entry| entry.aube = None);
     }

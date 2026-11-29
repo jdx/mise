@@ -8468,15 +8468,19 @@ fn expand_bounded_task_include(
         let replaced = file::replace_path(pattern);
         let replaced = replaced.to_string_lossy();
         if is_glob_pattern(&replaced) {
+            // With no fixed folder, the glob starts in `dir` itself, which can be a linked
+            // `conf.d` folder that resolves outside the project.
             let literal = glob_literal_parent(&replaced);
-            if !literal.as_os_str().is_empty() {
-                let parent = dir.join(literal);
-                if parent.is_dir()
-                    && (is_task_path_excluded_as_written(&parent, excludes)
-                        || skip_task_file_outside(&parent, Some(bounds)))
-                {
-                    return vec![];
-                }
+            let parent = if literal.as_os_str().is_empty() {
+                dir.to_path_buf()
+            } else {
+                dir.join(literal)
+            };
+            if parent.is_dir()
+                && (is_task_path_excluded_as_written(&parent, excludes)
+                    || skip_task_file_outside(&parent, Some(bounds)))
+            {
+                return vec![];
             }
             if let Some(paths) = glob_task_include_within(dir, &replaced, excludes, bounds) {
                 return paths;

@@ -4289,6 +4289,9 @@ fn clear_aube_locks_keeps_other_versions() {
     };
     let mut legacy = with_graph("2.0.0", "npm:cli");
     legacy.backend = None;
+    // A variant with other options, such as one only a skipped task file requests.
+    let mut variant = with_graph("2.0.0", "npm:cli");
+    variant.options = BTreeMap::from([("registry".to_string(), "other".to_string())]);
     let mut lockfile = Lockfile::default();
     lockfile.tools.insert(
         "cli".to_string(),
@@ -4297,10 +4300,11 @@ fn clear_aube_locks_keeps_other_versions() {
             with_graph("2.0.0", "npm:cli"),
             legacy,
             with_graph("2.0.0", "npm:@scope/cli"),
+            variant,
         ],
     );
 
-    lockfile.clear_aube_locks("cli", "2.0.0", "npm:cli");
+    lockfile.clear_aube_locks("cli", "2.0.0", "npm:cli", &BTreeMap::new());
 
     let entries = &lockfile.tools["cli"];
     assert!(
@@ -4313,6 +4317,10 @@ fn clear_aube_locks_keeps_other_versions() {
         "a legacy entry of the version is cleared"
     );
     assert!(entries[3].aube.is_some(), "another backend keeps its graph");
+    assert!(
+        entries[4].aube.is_some(),
+        "a variant with other options keeps its graph"
+    );
 }
 
 #[test]
