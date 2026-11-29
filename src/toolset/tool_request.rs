@@ -569,6 +569,7 @@ impl ToolRequest {
         };
         let project = !crate::config::is_global_config(path);
         record_safe_mode_credential_hosts(&self.options().opts, project);
+        crate::config::record_safe_mode_tool(self.ba(), project);
         // A tool key can be the URL itself (an `npm:` tarball, a `pipx:` git source).
         if project
             && let Some(url) = crate::backend::url_logins::tool_key_login_url(&self.ba().full())
@@ -1188,7 +1189,7 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
     }
     // Set either way: a project tool reached from a global tool's work (a dependency, say)
     // must not run in that tool's trusted scope.
-    let trusted = !crate::config::is_safe_mode_project_tool(ba);
+    let trusted = !crate::config::safe_mode_withholds_credentials(ba);
     mise_util::untrusted_hosts::with_tool_scope(trusted, future).await
 }
 

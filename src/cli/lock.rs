@@ -524,7 +524,131 @@ struct LockTaskResult {
     short: String,
     version: String,
     platform: String,
+    /// The backend and download options that pick out the entry a locked install of the
+    /// request reads; see [`locked_backend`]. Options mise cannot work out are `None`, and
+    /// match any entry, as in generate mode ([`is_request_variant`]).
+    backend: Option<String>,
+    options: Option<BTreeMap<String, String>>,
     status: LockTaskStatus,
+}
+
+impl LockTaskResult {
+    /// Whether `tool` is the entry a locked install of this request reads. Another
+    /// variant of the version, such as one a skipped task keeps, does not stand in for it.
+    fn locks(&self, tool: &lockfile::LockfileTool) -> bool {
+        tool.version == self.version && self.is_variant(tool)
+    }
+
+    /// Whether `tool` is an entry of this request's download variant, of any version: the
+    /// old pins it replaces. Another request's pins are not this request's to lose.
+    fn is_variant(&self, tool: &lockfile::LockfileTool) -> bool {
+        is_request_variant(tool, self.backend.as_deref(), self.options.as_ref())
+    }
+
+    /// Whether this request, missing its platform, loses it from `tool`, an old pin it
+    /// replaces. Its own variant does. An orphan, which no current request's variant
+    /// matches (its download options changed, or a legacy entry recorded none), belongs to
+    /// the tool rather than to one request: it loses the platform only when no request of
+    /// its backend still locks it, or, when the tool's selected backend changed so that no
+    /// request has its backend, when no request of the tool does. `locked` is the lockfile
+    /// after the refresh.
+    fn loses(
+        &self,
+        tool: &lockfile::LockfileTool,
+        results: &[LockTaskResult],
+        locked: &[lockfile::LockfileTool],
+    ) -> bool {
+        if self.is_variant(tool) {
+            return true;
+        }
+        let tool_requests = || results.iter().filter(|result| result.short == self.short);
+        if tool_requests().any(|result| result.is_variant(tool)) {
+            return false;
+        }
+        let compatible =
+            |result: &LockTaskResult| is_request_variant(tool, result.backend.as_deref(), None);
+        let backend_changed = !tool_requests().any(compatible);
+        let replaces = |result: &LockTaskResult| backend_changed || compatible(result);
+        replaces(self)
+            && !tool_requests().any(|result| {
+                result.platform == self.platform
+                    && replaces(result)
+                    && locked.iter().any(|entry| {
+                        result.locks(entry) && entry.platforms.contains_key(&self.platform)
+                    })
+            })
+    }
+}
+
+/// The backend a locked install of `ba` requires its entry to have. A request that does
+/// not name its backend follows the registry and reads an entry of any backend.
+fn locked_backend(ba: &crate::args::BackendArg) -> Option<String> {
+    ba.has_explicit_backend().then(|| ba.stored_full())
+}
+
+/// Whether `tool` is an entry, of any version, of the variant a request with download
+/// `options` locks, as a locked install looks it up. `backend` is the request's
+/// [`locked_backend`]; options mise cannot work out match any entry.
+fn is_request_variant(
+    tool: &lockfile::LockfileTool,
+    backend: Option<&str>,
+    options: Option<&BTreeMap<String, String>>,
+) -> bool {
+    backend.is_none_or(|backend| tool.backend.as_deref().is_none_or(|b| b == backend))
+        && options.is_none_or(|options| *options == tool.options)
+}
+
+/// A locked version a run replaces, by tool. Pruning a stale version removes every entry
+/// of it; when safe mode skipped a task file, only the entries the visible requests held
+/// are replaced, so their backend and download options pick them out from the variants
+/// the skipped tasks keep.
+type ReplacedVersions = BTreeMap<String, Vec<Replaced>>;
+
+/// A request's [`locked_backend`], the selector it binds, and the download options it binds
+/// it with (`None` when mise cannot work them out).
+type RequestBinding = (Option<String>, String, Option<BTreeMap<String, String>>);
+
+/// A lock task's request, its [`locked_backend`], the download options its request locks
+/// (`None` when mise cannot work them out), and its resolution.
+type LockTaskOutcome = (
+    crate::toolset::ToolRequest,
+    Option<String>,
+    Option<BTreeMap<String, String>>,
+    LockResolutionResult,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Replaced {
+    version: String,
+    /// The backend and options of the replaced entry, or `None` for every entry of
+    /// `version`.
+    entry: Option<(Option<String>, BTreeMap<String, String>)>,
+}
+
+impl Replaced {
+    fn is(&self, tool: &lockfile::LockfileTool) -> bool {
+        self.version == tool.version
+            && self.entry.as_ref().is_none_or(|(backend, options)| {
+                *backend == tool.backend && *options == tool.options
+            })
+    }
+}
+
+/// Every entry of each stale version, which pruning removes.
+fn pruned(stale_versions: &BTreeMap<String, Vec<String>>) -> ReplacedVersions {
+    stale_versions
+        .iter()
+        .map(|(short, versions)| {
+            let replaced = versions
+                .iter()
+                .map(|version| Replaced {
+                    version: version.clone(),
+                    entry: None,
+                })
+                .collect();
+            (short.clone(), replaced)
+        })
+        .collect()
 }
 
 struct StagedUpgradeWrite {
@@ -1449,9 +1573,17 @@ impl Lock {
         }
         outcome.resolution_errors.extend(resolution_errors);
         let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
+        let replaced = self.replaced_versions(
+            &lockfile,
+            &resolved,
+            &resolvable,
+            target_platforms,
+            &stale_versions,
+            crate::config::safe_mode_skipped_task_file(),
+        );
         outcome
             .platform_regressions
-            .extend(self.platform_regression_errors(&resolved, &stale_versions, &results));
+            .extend(self.platform_regression_errors(&resolved, &replaced, &results));
         if run.setup.generate {
             outcome
                 .platform_regressions
@@ -1460,7 +1592,7 @@ impl Lock {
                     &resolved,
                     &resolvable,
                     target_platforms,
-                    &stale_versions,
+                    &replaced,
                 ));
         }
         if !self.json {
@@ -1514,6 +1646,7 @@ impl Lock {
         let retained = lockfile::generate::Retained {
             unselected: !self.tool.is_empty() || !run.setup.auto_prune,
             withheld,
+            task_file_skipped: crate::config::safe_mode_skipped_task_file(),
             // Generate mode reports no resolution errors, so `--upgrade`
             // raises the revision of what this writes.
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
@@ -1640,15 +1773,23 @@ impl Lock {
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
 
+        let replaced = self.replaced_versions(
+            &previous,
+            &lockfile,
+            tools,
+            target_platforms,
+            &stale_versions,
+            crate::config::safe_mode_skipped_task_file(),
+        );
         let mut platform_regressions =
-            self.platform_regression_errors(&lockfile, &stale_versions, &results);
+            self.platform_regression_errors(&lockfile, &replaced, &results);
         if generate {
             platform_regressions.extend(self.generated_platform_regression_errors(
                 &previous,
                 &lockfile,
                 tools,
                 target_platforms,
-                &stale_versions,
+                &replaced,
             ));
         }
         if !platform_regressions.is_empty() {
@@ -2388,6 +2529,11 @@ impl Lock {
     /// Note: This must be called AFTER process_tools() so that provenance checks
     /// can compare against the old version entries before they are removed.
     fn prune_stale_versions(&self, lockfile: &mut Lockfile, tools: &[LockTool]) -> Result<()> {
+        // The versions, and the options, that a task file safe mode did not read pins are
+        // unknown, so every locked entry stays, dependency graphs included.
+        if crate::config::safe_mode_skipped_task_file() {
+            return Ok(());
+        }
         let current_versions = self.current_tool_versions(tools);
         // Entries that pin a package to more than one repository are what refuses
         // an install of a version they do not cover, so no cleanup below drops
@@ -2504,14 +2650,122 @@ impl Lock {
         lockfile: &Lockfile,
         tools: &[LockTool],
     ) -> BTreeMap<String, Vec<String>> {
+        if crate::config::safe_mode_skipped_task_file() {
+            return BTreeMap::new();
+        }
         let current_versions = self.current_tool_versions(tools);
         self.stale_versions_for_current(lockfile, &current_versions)
+    }
+
+    /// The locked versions this run replaces, which the platform regression checks guard.
+    /// Usually those are `stale_versions`, the ones pruning removes. When safe mode skipped
+    /// a task file nothing is pruned, so they are the entries of `tools` that `previous`
+    /// locked and either `result` no longer has the version of, or a request this run makes
+    /// was bound to and now resolves past: an exact pin in the skipped file can keep the old
+    /// version locked, but the request this run moved no longer gets it. Those entries are
+    /// told apart by backend and download options, so another variant of the version that
+    /// a skipped task keeps does not count as one the visible request lost. A request whose
+    /// options changed held no entry with its new options, so an entry of its backend that
+    /// was bound to the same selector is its old pin, whatever options that entry has. An
+    /// entry another backend locked is not counted: the lockfile does not record which config
+    /// bound a selector, so a request that moved there from that backend cannot be told from a
+    /// new one beside a skipped task that still uses it, and that task's builds are not ones
+    /// the visible request lost.
+    fn replaced_versions(
+        &self,
+        previous: &Lockfile,
+        result: &Lockfile,
+        tools: &[LockTool],
+        platforms: &[Platform],
+        stale_versions: &BTreeMap<String, Vec<String>>,
+        task_file_skipped: bool,
+    ) -> ReplacedVersions {
+        if !task_file_skipped {
+            return pruned(stale_versions);
+        }
+        self.current_tool_versions(tools)
+            .into_iter()
+            .filter_map(|(short, current)| {
+                let kept: BTreeSet<&str> = result
+                    .tools_for(&short)
+                    .into_iter()
+                    .flatten()
+                    .map(|tool| tool.version.as_str())
+                    .collect();
+                // A skipped task can make the same request with other download options, and
+                // its binding is not one a visible request replaced.
+                let requests: Vec<RequestBinding> = tools
+                    .iter()
+                    .filter(|(ba, _)| {
+                        crate::toolset::install_state::state_short(&ba.short) == short.as_str()
+                    })
+                    .flat_map(|(ba, tv)| {
+                        let backend = locked_backend(ba);
+                        Self::request_bindings(tv, platforms)
+                            .into_iter()
+                            .map(move |(specifier, options)| (backend.clone(), specifier, options))
+                    })
+                    .collect();
+                let previous_tools = previous.tools_for(&short)?;
+                let bound =
+                    |tool: &lockfile::LockfileTool,
+                     backend: &Option<String>,
+                     specifier: &String,
+                     options: Option<&BTreeMap<String, String>>| {
+                        tool.specifiers.contains(specifier)
+                            && is_request_variant(tool, backend.as_deref(), options)
+                    };
+                let replaces = |tool: &lockfile::LockfileTool| {
+                    requests.iter().any(|(backend, specifier, options)| {
+                        bound(tool, backend, specifier, options.as_ref())
+                            || (bound(tool, backend, specifier, None)
+                                && !previous_tools
+                                    .iter()
+                                    .any(|old| bound(old, backend, specifier, options.as_ref())))
+                    })
+                };
+                let dropped: BTreeSet<Replaced> = previous_tools
+                    .iter()
+                    .filter(|tool| {
+                        !kept.contains(tool.version.as_str())
+                            || (!current.contains(&tool.version) && replaces(tool))
+                    })
+                    .map(|tool| Replaced {
+                        version: tool.version.clone(),
+                        entry: Some((tool.backend.clone(), tool.options.clone())),
+                    })
+                    .collect();
+                (!dropped.is_empty()).then(|| (short, dropped.into_iter().collect()))
+            })
+            .collect()
+    }
+
+    /// The selector and lockfile options of each binding `tv` makes on `platforms`, as
+    /// [`Self::bind_requests`] binds them. Options mise cannot work out match any entry.
+    fn request_bindings(
+        tv: &crate::toolset::ToolVersion,
+        platforms: &[Platform],
+    ) -> Vec<(String, Option<BTreeMap<String, String>>)> {
+        let specifier = tv.request.version();
+        let Ok(backend) = tv.request.backend() else {
+            return vec![(specifier, None)];
+        };
+        platforms
+            .iter()
+            .filter(|platform| tv.request.is_os_supported_on(platform))
+            .flat_map(|platform| backend.platform_variants_for(tv, platform))
+            .map(|variant| {
+                let target = crate::backend::platform_target::PlatformTarget::new(variant);
+                let options = backend.lockfile_options(&tv.request, &target).ok();
+                (specifier.clone(), options)
+            })
+            .collect()
     }
 
     fn platform_regression_errors(
         &self,
         lockfile: &Lockfile,
-        stale_versions: &BTreeMap<String, Vec<String>>,
+        stale_versions: &ReplacedVersions,
         results: &[LockTaskResult],
     ) -> Vec<String> {
         // Cross-platform locking is best-effort because many tools intentionally
@@ -2539,17 +2793,18 @@ impl Lock {
                 }
                 let stale_versions = stale_versions.get(&result.short)?;
                 let locked_tools = lockfile.tools_for(&result.short)?;
-                if locked_tools.iter().any(|tool| {
-                    tool.version == result.version
-                        && tool.platforms.contains_key(&result.platform)
-                }) {
+                if locked_tools
+                    .iter()
+                    .any(|tool| result.locks(tool) && tool.platforms.contains_key(&result.platform))
+                {
                     return None;
                 }
                 let lost_versions = locked_tools
                     .iter()
                     .filter(|tool| {
-                        stale_versions.contains(&tool.version)
+                        stale_versions.iter().any(|replaced| replaced.is(tool))
                             && tool.platforms.contains_key(&result.platform)
+                            && result.loses(tool, results, locked_tools)
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<Vec<_>>();
@@ -2564,6 +2819,8 @@ impl Lock {
                     lost_versions.join(", ")
                 ))
             })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -2579,7 +2836,7 @@ impl Lock {
         generated: &Lockfile,
         tools: &[LockTool],
         platforms: &[Platform],
-        stale_versions: &BTreeMap<String, Vec<String>>,
+        stale_versions: &ReplacedVersions,
     ) -> Vec<String> {
         let current_versions = self.current_tool_versions(tools);
         let mut errors = Vec::new();
@@ -2594,28 +2851,72 @@ impl Lock {
                 continue;
             };
             // The platforms and backend variants (`linux-x64-musl`, ...) this run
-            // locks; an `os` option that excludes a platform locks nothing there.
-            let keys: BTreeSet<String> = platform_tasks(tools, platforms)
-                .into_iter()
-                .filter(|(ba, _, _)| {
-                    crate::toolset::install_state::state_short(&ba.short) == short.as_str()
-                })
-                .map(|(_, _, platform)| platform.to_key())
-                .collect();
-            for key in keys {
-                if generated.tools_for(short).is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|tool| tool.version == *version && tool.platforms.contains_key(&key))
-                }) {
+            // locks; an `os` option that excludes a platform locks nothing there. A
+            // platform is missing when a request's own entry, the one with the backend
+            // and download options it locks there, does not have it: an entry a skipped
+            // task file restored can hold other options.
+            // Each platform's requests whose own entry lacks it, by backend and options.
+            type Variant = (Option<String>, Option<BTreeMap<String, String>>);
+            let mut missing: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
+            // Each platform's requests whose own entry has it.
+            let mut kept: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
+            // Every request's variant on any platform: an old pin none of them matches
+            // is an orphan, which any request of its backend could have produced.
+            let mut variants: Vec<Variant> = Vec::new();
+            for (ba, tv, variant) in platform_tasks(tools, platforms) {
+                if crate::toolset::install_state::state_short(&ba.short) != short.as_str() {
                     continue;
                 }
+                let key = variant.to_key();
+                let target = crate::backend::platform_target::PlatformTarget::new(variant);
+                let options = crate::backend::get(&ba)
+                    .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+                let backend = locked_backend(&ba);
+                let locked = generated.tools_for(short).is_some_and(|entries| {
+                    entries.iter().any(|tool| {
+                        tool.version == *version
+                            && is_request_variant(tool, backend.as_deref(), options.as_ref())
+                            && tool.platforms.contains_key(&key)
+                    })
+                });
+                if locked { &mut kept } else { &mut missing }
+                    .entry(key)
+                    .or_default()
+                    .push((backend.clone(), options.clone()));
+                variants.push((backend, options));
+            }
+            let is_variant = |tool: &lockfile::LockfileTool, (backend, options): &Variant| {
+                is_request_variant(tool, backend.as_deref(), options.as_ref())
+            };
+            let compatible = |tool: &lockfile::LockfileTool, (backend, _): &Variant| {
+                is_request_variant(tool, backend.as_deref(), None)
+            };
+            // A platform is lost only from an old pin of the same request: another
+            // request's variant can have a build this one never had. An orphan pin
+            // belongs to the tool, and loses the platform only when no request of its
+            // backend still locks it, or, when the selected backend changed so that no
+            // request has its backend, when no request of the tool does.
+            for (key, lacking) in missing {
+                let kept = kept.get(&key).map(Vec::as_slice).unwrap_or_default();
                 let lost_versions = previous_entries
                     .iter()
                     .filter(|tool| {
-                        stale.contains(&tool.version) && tool.platforms.contains_key(&key)
+                        let orphan = !variants.iter().any(|variant| is_variant(tool, variant));
+                        let backend_changed =
+                            !variants.iter().any(|variant| compatible(tool, variant));
+                        let replaces =
+                            |variant: &Variant| backend_changed || compatible(tool, variant);
+                        stale.iter().any(|replaced| replaced.is(tool))
+                            && tool.platforms.contains_key(&key)
+                            && if orphan {
+                                lacking.iter().any(replaces) && !kept.iter().any(replaces)
+                            } else {
+                                lacking.iter().any(|variant| is_variant(tool, variant))
+                            }
                     })
                     .map(|tool| tool.version.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect::<Vec<_>>();
                 if !lost_versions.is_empty() {
                     errors.push(format!(
@@ -2693,6 +2994,14 @@ impl Lock {
         config_paths: &[PathBuf],
         effective_config_files: &ConfigMap,
     ) -> Option<ToolSelectors> {
+        // The tools of a task file safe mode did not read are unknown, so no entry is stale.
+        if let Some(skipped) = crate::config::safe_mode_skipped_task_source() {
+            debug!(
+                "skipping stale-tool pruning for {}: safe mode skipped {skipped}",
+                display_path(target_lockfile_path)
+            );
+            return None;
+        }
         let (mut configured_tools, mut configured_backends) = self.configured_tool_selectors(tools);
         let config_path_set: BTreeSet<&PathBuf> = config_paths.iter().collect();
 
@@ -3663,7 +3972,7 @@ impl Lock {
     )> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
+        let mut jset: JoinSet<LockTaskOutcome> = JoinSet::new();
         let mut results = Vec::new();
 
         let mpr = MultiProgressReport::get();
@@ -3679,13 +3988,17 @@ impl Lock {
             let semaphore = semaphore.clone();
             let backend = crate::backend::get(&ba);
 
+            let locked_backend = locked_backend(&ba);
+            // The resolution reports options it cannot work out as empty; keep them unknown.
+            let target = crate::backend::platform_target::PlatformTarget::new(platform.clone());
+            let options = backend
+                .as_ref()
+                .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
                 let request = tv.request.clone();
-                (
-                    request,
-                    lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await,
-                )
+                let resolution = lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await;
+                (request, locked_backend, options, resolution)
             });
         }
 
@@ -3704,7 +4017,7 @@ impl Lock {
         while let Some(result) = jset.join_next().await {
             completed += 1;
             match result {
-                Ok((request, resolution)) => {
+                Ok((request, backend, options, resolution)) => {
                     // Named the way the lockfile keys the tool.
                     let short =
                         crate::toolset::install_state::state_short(&resolution.0).into_owned();
@@ -3734,6 +4047,8 @@ impl Lock {
                                 short,
                                 version,
                                 platform: platform_key,
+                                backend,
+                                options,
                                 status: LockTaskStatus::ProvenanceFailed,
                             });
                         }
@@ -3757,6 +4072,8 @@ impl Lock {
                                 short,
                                 version,
                                 platform: platform_key,
+                                backend,
+                                options,
                                 status,
                             });
                         }
@@ -4363,11 +4680,16 @@ mod tests {
     fn test_platform_regression_rejects_unresolved_version_bump() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
+            backend: None,
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -4378,13 +4700,23 @@ mod tests {
         assert!(errors[0].contains("locked version(s) 1.0.0"));
     }
 
+    fn replaced_versions_of<'a>(replaced: &'a ReplacedVersions, short: &str) -> Vec<&'a str> {
+        replaced
+            .get(short)
+            .into_iter()
+            .flatten()
+            .map(|replaced| replaced.version.as_str())
+            .collect()
+    }
+
+    /// Entries of `dummy@version` with the backend `configured_tool("dummy", ..)` locks.
     fn lockfile_with_dummy_version(version: &str, platforms: &[&str]) -> Lockfile {
         let mut lockfile = Lockfile::default();
         for platform in platforms {
             lockfile.set_platform_info(
                 "dummy",
                 version,
-                Some("asdf:dummy"),
+                Some("dummy"),
                 &BTreeMap::new(),
                 platform,
                 PlatformInfo {
@@ -4406,7 +4738,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         let errors = cmd.generated_platform_regression_errors(
             &previous,
@@ -4422,6 +4757,1265 @@ mod tests {
     }
 
     #[test]
+    fn test_generated_platform_regression_with_a_skipped_task_file_checks_dropped_pins() {
+        // Safe mode skipped a task file, so nothing counts as stale, but generation moved
+        // dummy's only request from 1.0.0 to 2.0.0 and dropped 1.0.0, which windows had.
+        let cmd = lock_cmd(&[]);
+        let previous = lockfile_with_dummy_version("1.0.0", &["linux-x64", "windows-x64"]);
+        let generated = lockfile_with_dummy_version("2.0.0", &["linux-x64"]);
+        let tools = vec![configured_tool("dummy", "2.0.0")];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
+
+        // A pin the skipped task still holds stays in the lockfile and is not replaced.
+        let mut kept = generated.clone();
+        kept.restore_missing_versions(&previous, "dummy", &Default::default());
+        assert!(
+            cmd.replaced_versions(&previous, &kept, &tools, &platforms, &BTreeMap::new(), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_checks_a_moved_request() {
+        // The visible request `latest` moved from 1.0.0 to 2.0.0, which has no windows build.
+        // 1.0.0 stays locked for the exact pin of a task in the skipped file, but the visible
+        // request still lost windows.
+        let cmd = lock_cmd(&[]);
+        let mut previous = lockfile_with_dummy_version("1.0.0", &["linux-x64", "windows-x64"]);
+        assert!(previous.bind_request("dummy", "latest", "1.0.0", &BTreeMap::new()));
+        assert!(previous.bind_request("dummy", "1.0.0", "1.0.0", &BTreeMap::new()));
+        let mut generated = lockfile_with_dummy_version("2.0.0", &["linux-x64"]);
+        assert!(generated.bind_request("dummy", "latest", "2.0.0", &BTreeMap::new()));
+        generated.restore_missing_versions(&previous, "dummy", &Default::default());
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0")
+        );
+        let ba = crate::args::BackendArg::new("dummy".to_string(), Some("dummy".to_string()));
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+        let tools = vec![(ba, ToolVersion::new(request, "2.0.0".to_string()))];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced_versions_of(&replaced, "dummy"),
+            ["1.0.0"],
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"));
+
+        // Nothing is replaced when the visible request already held 2.0.0 and only the
+        // skipped pin held 1.0.0.
+        let mut previous = previous.clone();
+        previous.set_platform_info(
+            "dummy",
+            "2.0.0",
+            Some("asdf:dummy"),
+            &BTreeMap::new(),
+            "linux-x64",
+            PlatformInfo::default(),
+        );
+        assert!(previous.bind_request("dummy", "latest", "2.0.0", &BTreeMap::new()));
+        assert!(
+            cmd.replaced_versions(
+                &previous,
+                &generated,
+                &tools,
+                &platforms,
+                &BTreeMap::new(),
+                true
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_ignores_another_variants_pin() {
+        // A visible task and a skipped one both request `latest`, with other download
+        // options. The visible variant moves to 2.0.0, which has no windows build; only the
+        // skipped variant's 1.0.0 had one, and it stays bound to the skipped request.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, skipped) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(
+                    &tv.request,
+                    &crate::backend::platform_target::PlatformTarget::new(
+                        Platform::parse("linux-x64").unwrap(),
+                    ),
+                )
+                .unwrap()
+        };
+        let (visible_options, skipped_options) = (options(&visible), options(&skipped));
+        assert_ne!(visible_options, skipped_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "2.0.0", &visible_options, &["linux-x64"]);
+        entry(
+            &mut previous,
+            "1.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &visible_options, &["linux-x64"]);
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0" && tool.specifiers.contains("latest")),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert!(replaced.is_empty(), "{replaced:?}");
+        assert!(
+            cmd.generated_platform_regression_errors(
+                &previous, &generated, &tools, &platforms, &replaced,
+            )
+            .is_empty()
+        );
+
+        // The visible variant's own move away from 1.0.0 is still checked.
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &visible_options,
+            &["linux-x64", "windows-x64"],
+        );
+        entry(
+            &mut previous,
+            "1.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced_versions_of(&replaced, "dummy"),
+            ["1.0.0"],
+            "{replaced:?}"
+        );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_checks_a_request_whose_options_changed() {
+        // The visible request `latest` changed its asset pattern from `b-*` to `a-*` and
+        // moved from 1.0.0 to 2.0.0, which has no windows build. Its old pin keeps the old
+        // options, so safe mode keeps it, but it was the only pin of `latest`: the visible
+        // request lost windows.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, old) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (visible_options, old_options) = (options(&visible), options(&old));
+        assert_ne!(visible_options, old_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &visible_options, &["linux-x64"]);
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0" && tool.options == old_options),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(backend.to_string()), old_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        // Merge mode keeps the old pin in place and checks it the same way.
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &visible_options, &["linux-x64"]);
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_allows_a_request_beside_another_backends_pin()
+     {
+        // A skipped task binds `latest` to `github:jdx/old-dummy` 1.0.0, which has a windows
+        // build. A new visible request binds `latest` to `github:jdx/dummy`, whose 2.0.0 has
+        // none. The lockfile cannot tell that from a request that moved off the old backend,
+        // so the old pin, which safe mode keeps, is not counted as one the request lost.
+        let cmd = lock_cmd(&[]);
+        let (old_backend, backend) = ("github:jdx/old-dummy", "github:jdx/dummy");
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, old) = lock_tool_with_options(
+            "dummy",
+            old_backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (visible_options, old_options) = (options(&visible), options(&old));
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     backend: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            old_backend,
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(
+            &mut generated,
+            "2.0.0",
+            backend,
+            &visible_options,
+            &["linux-x64"],
+        );
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0"
+                    && tool.backend.as_deref() == Some(old_backend)),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(replaced.get("dummy"), None, "{replaced:?}");
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        // Merge mode keeps the old pin in place and accepts the request the same way.
+        let mut merged = previous.clone();
+        entry(
+            &mut merged,
+            "2.0.0",
+            backend,
+            &visible_options,
+            &["linux-x64"],
+        );
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_allows_an_upgrade_another_variant_had_windows_for()
+     {
+        // A visible task and a skipped one both request `latest`, with other download
+        // options, and both were bound to 1.0.0. The visible variant moves to 2.0.0 and
+        // never had a windows build; only the skipped variant's 1.0.0, which stays locked,
+        // has one. The visible request lost nothing, so the upgrade goes ahead.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, skipped) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let linux = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("linux-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &linux)
+                .unwrap()
+        };
+        let (visible_options, skipped_options) = (options(&visible), options(&skipped));
+        assert_ne!(visible_options, skipped_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "1.0.0", &visible_options, &["linux-x64"]);
+        entry(
+            &mut previous,
+            "1.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &visible_options, &["linux-x64"]);
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated.tools_for("dummy").unwrap().iter().any(|tool| {
+                tool.version == "1.0.0"
+                    && tool.options == skipped_options
+                    && tool.platforms.contains_key("windows-x64")
+            }),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        // The visible variant's 1.0.0 is replaced, and only that one.
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(backend.to_string()), visible_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&generated, &replaced, &results);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_rejects_an_upgrade_only_a_restored_variant_has_windows_for()
+     {
+        // A visible task and a skipped one request the same tool with other download
+        // options. The visible variant's 1.0.0 had a windows build and its 2.0.0 does not;
+        // the skipped task's 2.0.0, which the run restores, has one. A locked install of
+        // the visible request reads its own variant, so it lost windows.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, skipped) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "2.0.0",
+            "2.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (visible_options, skipped_options) = (options(&visible), options(&skipped));
+        assert_ne!(visible_options, skipped_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     specifier: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", specifier, version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            "latest",
+            &visible_options,
+            &["linux-x64", "windows-x64"],
+        );
+        entry(
+            &mut previous,
+            "2.0.0",
+            "2.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        // The visible request's own 2.0.0 has no windows build; the skipped task's 2.0.0
+        // is kept as it was.
+        let mut generated = Lockfile::default();
+        entry(
+            &mut generated,
+            "2.0.0",
+            "latest",
+            &visible_options,
+            &["linux-x64"],
+        );
+        entry(
+            &mut generated,
+            "2.0.0",
+            "2.0.0",
+            &skipped_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(backend.to_string()), visible_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        // Merge mode updates the lockfile in place and keeps every entry it had.
+        let mut merged = previous.clone();
+        entry(
+            &mut merged,
+            "2.0.0",
+            "latest",
+            &visible_options,
+            &["linux-x64"],
+        );
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+    }
+
+    #[test]
+    fn test_platform_regression_compares_each_request_with_its_own_old_pin() {
+        // Two requests lock the tool with other download options and both move from
+        // 1.0.0 to 2.0.0. Only the `b-*` variant ever had a windows build, and it keeps
+        // it; the `a-*` variant never had one, so neither request lost windows.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba_a, a) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "2.0.0",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (ba_b, b) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "2.0.0",
+            "2.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (a_options, b_options) = (options(&a), options(&b));
+        assert_ne!(a_options, b_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "1.0.0", &a_options, &["linux-x64"]);
+        entry(
+            &mut previous,
+            "1.0.0",
+            &b_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &a_options, &["linux-x64"]);
+        entry(
+            &mut generated,
+            "2.0.0",
+            &b_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let tools = vec![(ba_a, a), (ba_b, b)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+
+        let errors = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &stale_versions,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // Merge mode keeps the old pins in the lockfile until pruning.
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &a_options, &["linux-x64"]);
+        entry(
+            &mut merged,
+            "2.0.0",
+            &b_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let result = |options: &BTreeMap<String, String>, platform: &str, status| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(options.clone()),
+            status,
+        };
+        let results = vec![
+            result(&a_options, "linux-x64", LockTaskStatus::Updated),
+            result(&a_options, "windows-x64", LockTaskStatus::Unresolved),
+            result(&b_options, "linux-x64", LockTaskStatus::Updated),
+            result(&b_options, "windows-x64", LockTaskStatus::Updated),
+        ];
+        let errors = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // The variant that had windows is still checked against its own old pin.
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &a_options, &["linux-x64"]);
+        entry(&mut generated, "2.0.0", &b_options, &["linux-x64"]);
+        let errors = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &stale_versions,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        let results = vec![result(
+            &b_options,
+            "windows-x64",
+            LockTaskStatus::Unresolved,
+        )];
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &b_options, &["linux-x64"]);
+        let errors = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    /// Bump a request with download options `b-*` from 1.0.0 to 2.0.0 when its old pin
+    /// was recorded with `old_options` (another pattern, or none at all) and had windows,
+    /// and 2.0.0 resolves only linux. Returns the generate- and merge-mode errors.
+    fn orphaned_old_pin_errors(old_options: Option<(&str, &str)>) -> (Vec<String>, Vec<String>) {
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, tv) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "2.0.0",
+            "2.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = tv
+            .backend()
+            .unwrap()
+            .lockfile_options(&tv.request, &windows)
+            .unwrap();
+        let old_options = match old_options {
+            Some(option) => {
+                let (_, old) =
+                    lock_tool_with_options("dummy", backend, "1.0.0", "1.0.0", Some(option));
+                old.backend()
+                    .unwrap()
+                    .lockfile_options(&old.request, &windows)
+                    .unwrap()
+            }
+            None => BTreeMap::new(),
+        };
+        assert_ne!(options, old_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &options, &["linux-x64"]);
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let generate = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &[(ba, tv)],
+            &platforms,
+            &stale_versions,
+        );
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &options, &["linux-x64"]);
+        let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(options.clone()),
+            status: if platform == "linux-x64" {
+                LockTaskStatus::Updated
+            } else {
+                LockTaskStatus::Unresolved
+            },
+        });
+        let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        (generate, merge)
+    }
+
+    /// A bump that also switches the tool's selected backend leaves an old pin no request
+    /// has the backend of: it loses a platform when no request of the tool still locks it.
+    #[test]
+    fn test_platform_regression_judges_a_pin_of_a_replaced_backend() {
+        let cmd = lock_cmd(&[]);
+        let old_backend = "aqua:jdx/dummy";
+        let backend = "github:jdx/dummy";
+        let (ba, tv) = lock_tool_with_options("dummy", backend, "2.0.0", "2.0.0", None);
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = tv
+            .backend()
+            .unwrap()
+            .lockfile_options(&tv.request, &windows)
+            .unwrap();
+        let entry = |lockfile: &mut Lockfile, version: &str, backend: &str, platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    &options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            old_backend,
+            &["linux-x64", "windows-x64"],
+        );
+        let tools = vec![(ba, tv)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let check = |new_platforms: &[&str]| {
+            let mut generated = Lockfile::default();
+            entry(&mut generated, "2.0.0", backend, new_platforms);
+            let generate = cmd.generated_platform_regression_errors(
+                &previous,
+                &generated,
+                &tools,
+                &platforms,
+                &stale_versions,
+            );
+            let mut merged = previous.clone();
+            entry(&mut merged, "2.0.0", backend, new_platforms);
+            let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+                short: "dummy".to_string(),
+                version: "2.0.0".to_string(),
+                platform: platform.to_string(),
+                backend: Some(backend.to_string()),
+                options: Some(options.clone()),
+                status: if new_platforms.contains(&platform) {
+                    LockTaskStatus::Updated
+                } else {
+                    LockTaskStatus::Unresolved
+                },
+            });
+            let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+            [generate, merge]
+        };
+        for errors in check(&["linux-x64"]) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+        for errors in check(&["linux-x64", "windows-x64"]) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// Download options mise cannot work out for a request match any entry in both modes:
+    /// the 2.0.0 entry that already has windows is the request's, so nothing was lost.
+    #[test]
+    fn test_platform_regression_treats_unreadable_options_alike_in_both_modes() {
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, tv) =
+            lock_tool_with_options("dummy", backend, "2.0.0", "2.0.0", Some(("libc", "glibc2")));
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        assert!(
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .is_err()
+        );
+        let options = BTreeMap::from([("asset_pattern".to_string(), "a-*".to_string())]);
+        let entry = |lockfile: &mut Lockfile, version: &str| {
+            for platform in ["linux-x64", "windows-x64"] {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    &options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "1.0.0");
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0");
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let generate = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &[(ba, tv)],
+            &platforms,
+            &stale_versions,
+        );
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0");
+        let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: None,
+            status: LockTaskStatus::Unresolved,
+        });
+        let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        for errors in [generate, merge] {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn test_platform_regression_judges_an_orphaned_pin_for_the_whole_tool() {
+        // Two requests move from 1.0.0 to 2.0.0. `a` changes its asset pattern from `a-*`
+        // to `c-*` and keeps windows; `b-*` never had windows. The old `a-*` pin matches
+        // no current request, and a request of its backend still locks windows, so
+        // nothing was lost.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let request = |version: &str, pattern: &str| {
+            let (ba, tv) = lock_tool_with_options(
+                "dummy",
+                backend,
+                version,
+                version,
+                Some(("asset_pattern", pattern)),
+            );
+            let options = tv
+                .backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap();
+            (ba, tv, options)
+        };
+        let (_, _, old_a) = request("1.0.0", "a-*");
+        let (ba_a, a, a_options) = request("2.0.0", "c-*");
+        let (ba_b, b, b_options) = request("2.0.0", "b-*");
+        assert_ne!(old_a, a_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_a,
+            &["linux-x64", "windows-x64"],
+        );
+        entry(&mut previous, "1.0.0", &b_options, &["linux-x64"]);
+        let tools = vec![(ba_a, a), (ba_b, b)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let result = |options: &BTreeMap<String, String>, platform: &str, status| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(options.clone()),
+            status,
+        };
+        let check = |a_platforms: &[&str]| {
+            let mut generated = Lockfile::default();
+            entry(&mut generated, "2.0.0", &a_options, a_platforms);
+            entry(&mut generated, "2.0.0", &b_options, &["linux-x64"]);
+            let generate = cmd.generated_platform_regression_errors(
+                &previous,
+                &generated,
+                &tools,
+                &platforms,
+                &stale_versions,
+            );
+            let mut merged = previous.clone();
+            entry(&mut merged, "2.0.0", &a_options, a_platforms);
+            entry(&mut merged, "2.0.0", &b_options, &["linux-x64"]);
+            let status = |platform| {
+                if a_platforms.contains(&platform) {
+                    LockTaskStatus::Updated
+                } else {
+                    LockTaskStatus::Unresolved
+                }
+            };
+            let results = vec![
+                result(&a_options, "linux-x64", LockTaskStatus::Updated),
+                result(&a_options, "windows-x64", status("windows-x64")),
+                result(&b_options, "linux-x64", LockTaskStatus::Updated),
+                result(&b_options, "windows-x64", LockTaskStatus::Unresolved),
+            ];
+            let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+            [generate, merge]
+        };
+        for errors in check(&["linux-x64", "windows-x64"]) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        // No request keeps windows, so the orphan lost it, and the tool reports it once.
+        for errors in check(&["linux-x64"]) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn test_platform_regression_rejects_a_bump_that_changes_download_options() {
+        for errors in <[_; 2]>::from(orphaned_old_pin_errors(Some(("asset_pattern", "a-*")))) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn test_platform_regression_rejects_a_bump_from_a_legacy_entry_without_options() {
+        for errors in <[_; 2]>::from(orphaned_old_pin_errors(None)) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+    }
+
+    #[test]
     fn test_generated_platform_regression_allows_complete_upgrade() {
         let cmd = lock_cmd(&[]);
         let previous = lockfile_with_dummy_version("1.0.0", &["linux-x64", "windows-x64"]);
@@ -4431,7 +6025,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         assert!(
             cmd.generated_platform_regression_errors(
@@ -4455,7 +6052,10 @@ mod tests {
             Platform::parse("linux-x64").unwrap(),
             Platform::parse("windows-x64").unwrap(),
         ];
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
 
         assert!(
             cmd.generated_platform_regression_errors(
@@ -4501,11 +6101,16 @@ mod tests {
         assert_eq!(status, LockTaskStatus::Unresolved);
         assert!(error.is_none());
 
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
+            backend: None,
+            options: Some(BTreeMap::new()),
             status,
         }];
 
@@ -4520,11 +6125,16 @@ mod tests {
     fn test_platform_regression_allows_new_unsupported_platform() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
             platform: "macos-arm64".to_string(),
+            backend: None,
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -4548,11 +6158,16 @@ mod tests {
                 ..Default::default()
             },
         );
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
+            backend: None,
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -4565,11 +6180,16 @@ mod tests {
     fn test_platform_regression_rejects_provenance_failure() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
+            backend: None,
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::ProvenanceFailed,
         }];
 
@@ -4584,18 +6204,25 @@ mod tests {
     fn test_platform_regression_allows_ambiguous_multi_version_bump() {
         let cmd = lock_cmd(&[]);
         let lockfile = lockfile_with_dummy();
-        let stale_versions = BTreeMap::from([("dummy".to_string(), vec!["1.0.0".to_string()])]);
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
         let results = vec![
             LockTaskResult {
                 short: "dummy".to_string(),
                 version: "2.0.0".to_string(),
                 platform: "linux-x64".to_string(),
+                backend: None,
+                options: Some(BTreeMap::new()),
                 status: LockTaskStatus::Unresolved,
             },
             LockTaskResult {
                 short: "dummy".to_string(),
                 version: "3.0.0".to_string(),
                 platform: "linux-x64".to_string(),
+                backend: None,
+                options: Some(BTreeMap::new()),
                 status: LockTaskStatus::Updated,
             },
         ];

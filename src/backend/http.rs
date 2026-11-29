@@ -1239,10 +1239,11 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Refuses, in safe mode, to evaluate the expression option `key` of a tool that
-    /// project config declares. Nothing limits the memory or time an expression takes
+    /// project config requests. Nothing limits the memory or time an expression takes
     /// (`0..40000000` alone is an array of that many values), and safe mode loads project
     /// config nobody reviewed. The registry's own expression for the tool still runs, and
-    /// so does every expression of a tool that only global or system config declares.
+    /// so does every expression of a tool that only global or system config declares, or
+    /// that the user named only on the command line or in their environment.
     fn ensure_safe_expr(&self, key: &str, expr: &str) -> Result<()> {
         if Settings::safe_mode()
             && crate::config::is_safe_mode_project_tool(&self.ba)

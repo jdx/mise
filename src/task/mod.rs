@@ -1291,23 +1291,31 @@ impl Task {
             .collect()
     }
 
+    /// Whether `path`, one of this task's config sources, is the user's own rather than a
+    /// project's: global or system config, a file in a global task directory, or the file
+    /// this task was loaded from when global or system config's task includes reached it.
+    /// Only loading sets `global` (a task definition that declares it is ignored), so it
+    /// says which config named the file wherever that file is.
+    fn config_source_is_global(&self, path: &Path) -> bool {
+        config::is_global_config(path)
+            || config::is_global_task_include_path(path)
+            || (self.global && path == self.config_source)
+    }
+
     /// Whether the user vouches for every file this task is defined in, so commands its
     /// definition names may run before `mise run`, as shell completion runs a usage spec's
     /// `complete run=` and `mount`. A `[tasks]`-only config and a template-free task file load
     /// without trust because they are inert until run; this is what tells the two apart.
     ///
-    /// Global and system config and the global task directories are the user's own. A
-    /// project's files count once the project is trusted: the file itself, its config root, or
-    /// one of the root's own config files, which is what lets the root's task includes load
-    /// without a check of their own. Safe mode keeps project config inert, trusted or not.
-    /// The `global` field is not consulted because a task definition can set it.
+    /// The user's own files count (see [`Self::config_source_is_global`]). A project's files
+    /// count once the project is trusted: the file itself, its config root, or one of the
+    /// root's own config files, which is what lets the root's task includes load without a
+    /// check of their own. Safe mode keeps project config inert, trusted or not.
     pub fn is_trusted(&self, config: &Config) -> bool {
         use crate::config::config_file::{is_path_trusted, is_trusted};
         let safe_mode = config::Settings::safe_mode();
         let trusted = |path: &Path| {
-            config::is_global_config(path)
-                || config::is_global_task_include_path(path)
-                || (!safe_mode && is_path_trusted(path))
+            self.config_source_is_global(path) || (!safe_mode && is_path_trusted(path))
         };
         let root_trusted = || {
             !safe_mode
@@ -1324,35 +1332,44 @@ impl Task {
             && self.additional_config_sources.iter().all(|p| trusted(p))
     }
 
-    /// Whether only the operator wrote this task: every file it is defined in is global or
-    /// system config or lies under their task include directories, and it extends no template.
+    /// Whether only the operator wrote this task: every file it is defined in is their own
+    /// (see [`Self::config_source_is_global`], as trust judges it), including a task file
+    /// their config's task includes name from elsewhere, and it extends no template.
     /// Applying a template records the template's file as a config source, but some tasks are
     /// built before templates are applied, and a template can come from a project.
     fn is_operators(&self) -> bool {
-        let global = |path: &Path| {
-            config::is_global_config(path) || config::is_global_task_include_path(path)
-        };
         self.extends.is_none()
-            && global(&self.config_source)
-            && self.additional_config_sources.iter().all(|p| global(p))
+            && self
+                .config_sources()
+                .into_iter()
+                .all(|path| self.config_source_is_global(path))
     }
 
     pub fn tool_args(&self) -> Result<Vec<ToolArg>> {
-        let args = self
+        let tools = self
             .tools
             .iter()
             .map(|(tool, value)| value.to_tool_arg(tool))
             .collect::<Result<Vec<_>>>()?;
-        // In safe mode the tools of a project's task are the project's, like its `[tools]`, so
-        // their options are kept inert in the same way (see `is_safe_mode_project_tool`).
-        if config::Settings::safe_mode() && !self.is_operators() {
-            config::record_safe_mode_project_tools(
-                args.iter()
-                    .flat_map(|arg| [arg.ba.short.clone(), arg.ba.full()])
-                    .collect(),
-            );
+        // These are requests the task's config makes, though they are built as arguments, so
+        // in safe mode they are recorded as that config's `[tools]` are
+        // (`ToolRequest::record_safe_mode_credential_hosts`), whichever command resolves them:
+        // a project task's tools get neither netrc credentials on the hosts they name nor
+        // `env` in their templates. A task is the user's own as its templates are
+        // (`Self::is_operators`).
+        if crate::config::Settings::safe_mode() {
+            let project = !self.is_operators();
+            for tool in &tools {
+                crate::config::record_safe_mode_tool(&tool.ba, project);
+                if let Some(request) = &tool.tvr {
+                    crate::toolset::record_safe_mode_credential_hosts(
+                        &request.options().opts,
+                        project,
+                    );
+                }
+            }
         }
-        Ok(args)
+        Ok(tools)
     }
 
     pub fn new(path: &Path, prefix: &Path, config_root: &Path) -> Result<Task> {
