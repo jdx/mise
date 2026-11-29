@@ -204,7 +204,8 @@ owns. The account differs from one that macOS creates for a person:
   accounts.
 - A user or group that macOS finds only through a directory service, such as
   LDAP, and not in the local node shows as `unknown`: mise edits only local
-  accounts. So does a new user whose primary group is such a group.
+  accounts. So does a user that would be created or changed with such a group
+  as its primary group or in `groups`.
 
 Some fields work differently on macOS:
 

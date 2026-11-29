@@ -72,6 +72,9 @@ pub struct UserRequest {
     /// GID of `group`: its declared or current GID when bootstrap manages it,
     /// otherwise the existing group's. macOS stores the number on the user.
     primary_gid: Option<u32>,
+    /// macOS: groups in `groups` that only a directory service such as LDAP
+    /// provides, which mise cannot add the user to.
+    nonlocal_groups: Vec<String>,
     platform: Platform,
     inspection: UserInspection,
 }
@@ -302,6 +305,21 @@ fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> R
             None if user.platform == Platform::Macos && !is_local_group(group)? => None,
             None => nix::unistd::Group::from_name(group)?.map(|group| group.gid.as_raw()),
         };
+        if user.platform == Platform::Macos
+            && let Some(wanted) = &user.groups
+        {
+            let mut nonlocal = vec![];
+            for group in wanted {
+                let local = match groups.iter().find(|request| &request.name == group) {
+                    Some(request) => !matches!(request.inspection, GroupInspection::NotLocal),
+                    None => is_local_group(group)?,
+                };
+                if !local {
+                    nonlocal.push(group.clone());
+                }
+            }
+            user.nonlocal_groups = nonlocal;
+        }
     }
     Ok(())
 }
@@ -507,6 +525,7 @@ impl UserRequest {
             remove_home: false,
             hidden: None,
             primary_gid: None,
+            nonlocal_groups: vec![],
             platform: Platform::current(),
             inspection: UserInspection::Missing,
         }
@@ -603,12 +622,39 @@ impl UserRequest {
             remove_home: config.remove_home,
             hidden: config.hidden,
             primary_gid: None,
+            nonlocal_groups: vec![],
             platform,
             inspection,
         })
     }
 
     pub(crate) fn plan(&self) -> ResourcePlan {
+        let mut plan = self.plan_fields();
+        // The helper adds users only to groups in the local node, so a create
+        // or update that names another group would fail there; say so now.
+        if !self.nonlocal_groups.is_empty()
+            && matches!(plan.action, ResourceAction::Create | ResourceAction::Update)
+        {
+            plan.current = format!(
+                "{}; {} not in the local directory node",
+                plan.current,
+                self.nonlocal_groups
+                    .iter()
+                    .map(|group| format!("group '{group}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    + if self.nonlocal_groups.len() == 1 {
+                        " is"
+                    } else {
+                        " are"
+                    }
+            );
+            plan.action = ResourceAction::Unknown;
+        }
+        plan
+    }
+
+    fn plan_fields(&self) -> ResourcePlan {
         let id = ResourceId::new("user", &self.name);
         let desired = self.desired();
         match (&self.inspection, self.state) {
@@ -1993,6 +2039,7 @@ mod tests {
             remove_home: false,
             hidden: None,
             primary_gid: None,
+            nonlocal_groups: vec![],
             platform,
             inspection,
         }
@@ -2711,6 +2758,23 @@ mod tests {
         assert_eq!(plan.action, ResourceAction::Unknown);
         assert!(
             plan.current.contains("not in the local directory node"),
+            "{}",
+            plan.current
+        );
+    }
+
+    #[test]
+    fn a_new_user_in_a_group_outside_the_local_node_is_unknown() {
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        request.primary_gid = Some(450);
+        assert_eq!(request.plan().action, ResourceAction::Create);
+        request.nonlocal_groups = vec!["ldap-only".to_string()];
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown);
+        assert!(
+            plan.current
+                .ends_with("group 'ldap-only' is not in the local directory node"),
             "{}",
             plan.current
         );
