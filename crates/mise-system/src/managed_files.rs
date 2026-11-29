@@ -1404,7 +1404,8 @@ fn check_principals(
 
 /// Check that the account `name` exists, or, with `allow_pending_accounts`,
 /// that `[bootstrap.users]` declares it and this run can create it. `needs`
-/// begins the error, such as "managed system files require owner".
+/// begins the error, such as "LaunchDaemon 'x' runs as user". The name must
+/// be an account name: an all-digit value is refused.
 #[cfg(unix)]
 pub(crate) fn validate_user(
     needs: &str,
@@ -1412,6 +1413,11 @@ pub(crate) fn validate_user(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
     if user_must_exist(needs, name, accounts, allow_pending_accounts)? {
         resolve_user(name)
             .map(|_| ())
@@ -1453,6 +1459,11 @@ pub(crate) fn validate_group(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
     if group_must_exist(needs, name, accounts, allow_pending_accounts)? {
         resolve_group(name)
             .map(|_| ())
@@ -5262,5 +5273,13 @@ mod tests {
                 }
             }
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn launchd_accounts_need_names_not_numeric_ids() {
+        let error = validate_user("LaunchDaemon 'x' runs as user", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
+        let error = validate_group("LaunchDaemon 'x' runs as group", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
     }
 }
