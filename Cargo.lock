@@ -7276,6 +7276,7 @@ dependencies = [
  "indexmap 2.14.2",
  "ipnet",
  "itertools 0.15.0",
+ "jdx-tar",
  "junction",
  "log",
  "minisign-verify",

@@ -65,6 +65,7 @@ pub mod accounts;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "accounts_unsupported.rs"]
 pub mod accounts;
+pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
 mod created_dirs;

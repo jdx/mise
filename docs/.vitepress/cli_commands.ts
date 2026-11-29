@@ -55,6 +55,9 @@ export const commands: { [key: string]: Command } = {
       "__apply-system-plan": {
         hide: true,
       },
+      "__as-user": {
+        hide: true,
+      },
       "__inspect-firewall-plan": {
         hide: true,
       },

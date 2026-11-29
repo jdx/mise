@@ -61,6 +61,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap __apply-firewall-plan", Destructive),
     ("bootstrap __apply-service-plan", Destructive),
     ("bootstrap __apply-system-plan", Destructive),
+    // Applies one bootstrap part as the account a root bootstrap acts for.
+    ("bootstrap __as-user", Destructive),
     ("bootstrap __inspect-firewall-plan", Read),
     ("bootstrap __inspect-system-files", Read),
     ("bootstrap __install-command-line-tools", Write),
