@@ -80,6 +80,16 @@ $TPM jdx@bamboo-tpm->jdx-win-ci 2026-11-28"
 assert "mode_of $HOME/.ssh/authorized_keys.mise-backup-*" "600"
 assert_contains "mise bootstrap ssh apply --yes 2>&1" "ssh: already converged"
 
+# a dry run that only adds a key still shows the diff
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$A jdx@secretive", "$B jdx@added"]
+key_files = ["keys/bamboo-tpm.pub"]
+EOF
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "+$B jdx@added"
+assert_not_contains "mise bootstrap ssh apply --dry-run 2>&1" "removes"
+
 # --- the lockout guard ----------------------------------------------------
 
 cat <<EOF >mise.toml

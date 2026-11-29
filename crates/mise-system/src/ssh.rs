@@ -1540,12 +1540,12 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
     }
     warn_about_current(requests);
     for request in &requests.authorized_keys {
-        let (_, removed) = request.changes();
-        if request.mode != AuthorizedKeysMode::Exact
-            || (removed.is_empty() && request.unreadable_lines == 0)
-        {
+        // The removals are warned about; any change to the file, an added
+        // key included, shows its diff and where the old file is saved.
+        if request.mode != AuthorizedKeysMode::Exact {
             continue;
         }
+        let (_, removed) = request.changes();
         if !removed.is_empty() {
             warn!(
                 "ssh: exact authorized_keys for {} removes {} key(s) the config does not declare:",
