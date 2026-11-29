@@ -312,6 +312,93 @@ fn test_collect_task_files_stops_at_the_entry_limit() -> Result<()> {
     Ok(())
 }
 
+/// Inside the project, the safe-mode walk of a task include glob finds what `glob` finds, in
+/// the same order.
+#[test]
+fn test_glob_task_include_within_matches_glob() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    for file in [
+        "tasks/a.toml",
+        "tasks/b.sh",
+        "tasks/.hidden.toml",
+        "tasks/x/build.toml",
+        "tasks/x/y/deep.toml",
+        "tasks/z/build.toml",
+        "tasks/.dot/build.toml",
+        "tasks/z.toml/build.toml",
+        "other/build.toml",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, "")?;
+    }
+    std::os::unix::fs::symlink(root.join("tasks/x"), root.join("tasks/inside"))?;
+    let bounds = vec![root.clone()];
+    for pattern in [
+        "tasks/*.toml",
+        "tasks/*",
+        "tasks/*/",
+        "tasks/*/build.toml",
+        "tasks/*/*.toml",
+        "tasks/**/*.toml",
+        "tasks/**/build.toml",
+        "*/build.toml",
+        "**/*.toml",
+        "./tasks/*/build.toml",
+        "tasks/[xz]/build.toml",
+        "missing/*.toml",
+    ] {
+        assert_eq!(
+            glob_task_include_within(&root, pattern, &[], &bounds),
+            Some(glob(&root, pattern)?),
+            "{pattern}"
+        );
+    }
+    for pattern in ["tasks/*/../a.toml", "tasks/.*", "tasks/**"] {
+        assert_eq!(
+            glob_task_include_within(&root, pattern, &[], &bounds),
+            None,
+            "{pattern}"
+        );
+    }
+    Ok(())
+}
+
+/// In safe mode a task include glob does not walk into a link to a folder outside the
+/// project: nothing below it is listed. A link that is itself a match is still returned, for
+/// the caller to skip.
+#[test]
+fn test_bounded_task_include_does_not_enter_a_link_outside() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let project = base.join("project");
+    let outside = base.join("outside");
+    fs::create_dir_all(project.join("tasks/own"))?;
+    fs::write(project.join("tasks/own/build.toml"), "")?;
+    fs::create_dir_all(outside.join("nested"))?;
+    fs::write(outside.join("build.toml"), "")?;
+    fs::write(outside.join("nested/build.toml"), "")?;
+    std::os::unix::fs::symlink(&outside, project.join("tasks/out"))?;
+    let bounds = vec![project.clone()];
+
+    let unbounded = expand_task_include(&project, "tasks/**/build.toml");
+    assert!(unbounded.contains(&project.join("tasks/out/nested/build.toml")));
+    assert_eq!(
+        expand_bounded_task_include(&project, "tasks/**/build.toml", &[], Some(&bounds)),
+        vec![project.join("tasks/own/build.toml")]
+    );
+    assert_eq!(
+        expand_bounded_task_include(&project, "tasks/*/build.toml", &[], Some(&bounds)),
+        vec![project.join("tasks/own/build.toml")]
+    );
+    assert_eq!(
+        expand_bounded_task_include(&project, "tasks/*", &[], Some(&bounds)),
+        vec![project.join("tasks/out"), project.join("tasks/own")]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_collect_task_files_preserves_unresolvable_symlink_errors() -> Result<()> {
     // Renamed from `..._preserves_symlink_loop_errors`: what it pins is a link that cannot be
