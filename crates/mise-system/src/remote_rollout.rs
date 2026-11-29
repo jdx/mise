@@ -21,6 +21,8 @@ use crate::remote_fleet::{HostOutcome, HostResult, Schedule, format_duration, ru
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+/// The longest timeout or interval a health check accepts.
+const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Lines of a failing check's output kept for the error message.
 const OUTPUT_LINES: usize = 20;
 
@@ -100,6 +102,10 @@ impl HealthCheck {
                 .map_err(|error| eyre!("invalid health check {name} {value:?}: {error}"))?;
             if duration.is_zero() {
                 bail!("the health check {name} must be greater than zero");
+            }
+            // keeps the deadline arithmetic representable
+            if duration > MAX_DURATION {
+                bail!("the health check {name} must be at most 7 days");
             }
             Ok(duration)
         };
@@ -616,6 +622,11 @@ mod tests {
             ..check(Some("true"), None)
         };
         assert!(HealthCheck::resolve(&none, Some(&bad), None).is_err());
+        let huge = RemoteHealthCheckTomlConfig {
+            timeout: Some("18446744073709551615".into()),
+            ..check(Some("true"), None)
+        };
+        assert!(HealthCheck::resolve(&none, Some(&huge), None).is_err());
     }
 
     #[test]

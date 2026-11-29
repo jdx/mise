@@ -69,11 +69,13 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--rolling`** — Apply in batches and stop at the first batch with a failure or an unhealthy target
 
   The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See <https://mise.jdx.dev/bootstrap/remote.html#rolling-apply>.
-- **`--no-rolling`** — Apply to every target at once, as without `[bootstrap.remote.rollout]`
+- **`--no-rolling`** — Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
+
+  Targets then run as without the table: one at a time, or as `--parallel` and `--max-failures` say.
 - **`--batch-size <N>`** — Targets applied at the same time in each batch of a rolling apply (default: 1)
 - **`--health-check-local <COMMAND>`** — Health check command run here after each target's apply, in a rolling apply
 
-  It runs with `sh -c` and `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
+  It runs with `sh -c` (`cmd /C` on Windows, which reads the variables as `%MISE_REMOTE_HOST%`), with `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
 - **`--health-check-host <COMMAND>`** — Health check command run on each target over SSH after its apply, in a rolling apply
 - **`--health-check-timeout <DURATION>`** — How long to retry a failing health check, such as `10m` (default: `5m`)
 - **`--health-check-interval <DURATION>`** — Time between health check attempts, such as `15s` (default: `10s`)

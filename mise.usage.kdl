@@ -2400,7 +2400,13 @@ The default when `[bootstrap.remote.rollout]` is configured. Each target's healt
 """#
             conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
         }
-        flag --no-rolling help="Apply to every target at once, as without `[bootstrap.remote.rollout]`"
+        flag --no-rolling help="Turn off the rolling apply that `[bootstrap.remote.rollout]` configures" {
+            long_help #"""
+Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
+
+Targets then run as without the table: one at a time, or as `--parallel` and `--max-failures` say.
+"""#
+        }
         flag --batch-size help="Targets applied at the same time in each batch of a rolling apply (default: 1)" {
             conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
             arg <N>
@@ -2409,7 +2415,7 @@ The default when `[bootstrap.remote.rollout]` is configured. Each target's healt
             long_help #"""
 Health check command run here after each target's apply, in a rolling apply
 
-It runs with `sh -c` and `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
+It runs with `sh -c` (`cmd /C` on Windows, which reads the variables as `%MISE_REMOTE_HOST%`), with `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
 """#
             conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast" "--health-check-host"
             arg <COMMAND>

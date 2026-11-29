@@ -9238,7 +9238,7 @@
                     "properties": {
                       "local": {
                         "type": "string",
-                        "description": "shell command run on this machine, with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
+                        "description": "shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
                       },
                       "host": {
                         "type": "string",
@@ -9246,7 +9246,7 @@
                       },
                       "timeout": {
                         "type": "string",
-                        "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`)"
+                        "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)"
                       },
                       "interval": {
                         "type": "string",
@@ -9298,7 +9298,7 @@
                   "properties": {
                     "local": {
                       "type": "string",
-                      "description": "shell command run on this machine, with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
+                      "description": "shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
                     },
                     "host": {
                       "type": "string",
@@ -9306,7 +9306,7 @@
                     },
                     "timeout": {
                       "type": "string",
-                      "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`)"
+                      "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)"
                     },
                     "interval": {
                       "type": "string",

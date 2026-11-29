@@ -60,11 +60,11 @@ pub struct RemoteRolloutTomlConfig {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteHealthCheckTomlConfig {
-    /// shell command run on this machine, with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy
+    /// shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy
     pub local: Option<String>,
     /// shell command run on the host over SSH, with `MISE_REMOTE_HOST` set to its inventory name; exit status 0 means healthy
     pub host: Option<String>,
-    /// how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`)
+    /// how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)
     pub timeout: Option<String>,
     /// how long to wait between attempts, such as `15s` (default: `10s`)
     pub interval: Option<String>,

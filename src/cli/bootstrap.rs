@@ -1679,7 +1679,10 @@ struct BootstrapRemote {
     #[usage(long, conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
     rolling: bool,
 
-    /// Apply to every target at once, as without `[bootstrap.remote.rollout]`
+    /// Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
+    ///
+    /// Targets then run as without the table: one at a time, or as
+    /// `--parallel` and `--max-failures` say.
     #[usage(long)]
     no_rolling: bool,
 
@@ -1689,7 +1692,8 @@ struct BootstrapRemote {
 
     /// Health check command run here after each target's apply, in a rolling apply
     ///
-    /// It runs with `sh -c` and `MISE_REMOTE_HOST` (the target's name) and
+    /// It runs with `sh -c` (`cmd /C` on Windows, which reads the variables as
+    /// `%MISE_REMOTE_HOST%`), with `MISE_REMOTE_HOST` (the target's name) and
     /// `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every
     /// configured health check.
     #[usage(long, value_name = "COMMAND", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast", "health_check_host"])]

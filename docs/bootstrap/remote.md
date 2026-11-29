@@ -392,7 +392,8 @@ rolling apply stopped after batch 1 of 2
 A health check is a shell command, and exit status 0 means healthy. It runs
 in one of two places:
 
-- `local`: on this machine, with `sh -c` in the current directory, for a check
+- `local`: on this machine, with `sh -c` in the current directory (`cmd /C` on
+  Windows, where the variables read as `%MISE_REMOTE_HOST%`), for a check
   that asks another service about the host, such as the GitHub API.
   `MISE_REMOTE_HOST` is the host's inventory name and `MISE_REMOTE_DESTINATION`
   its `[user@]host`.
@@ -401,7 +402,7 @@ in one of two places:
   time in an attended run; otherwise SSH runs with `BatchMode=yes`.
 
 mise retries a failing check every `interval` (default `10s`) until it passes
-or `timeout` (default `5m`) has passed (the last wait is cut short so one more
+or `timeout` (default `5m`, at most 7 days) has passed (the last wait is cut short so one more
 attempt runs at the deadline), and then counts the host as `unhealthy`, with
 the end of the check's output in the error. An attempt still running at the
 timeout is stopped, together with every process a `local` check started. A host's own
@@ -420,7 +421,7 @@ the file. These options change one run:
 | `--health-check-host <CMD>`          | Run this check on every host, replacing configured checks                  |
 | `--health-check-timeout <DURATION>`  | Retry each host's check this long                                          |
 | `--health-check-interval <DURATION>` | Wait this long between attempts                                            |
-| `--no-rolling`                       | Apply as without the table, with `--parallel` and `--max-failures`         |
+| `--no-rolling`                       | Turn the rollout off; `--parallel` and `--max-failures` apply again        |
 
 ```sh
 # try one host first, then the rest two at a time
