@@ -309,7 +309,7 @@ impl MacosFirewallRequest {
         (enabled != live.enabled).then(|| args(&["--setglobalstate", on_off(enabled)]))
     }
 
-    fn app_commands(&self, live: &MacosFirewallLive) -> Vec<Vec<String>> {
+    pub fn app_commands(&self, live: &MacosFirewallLive) -> Vec<Vec<String>> {
         let mut commands = vec![];
         for (path, app) in &self.apps {
             // A rule the firewall lists under another path for the same file, such as the target

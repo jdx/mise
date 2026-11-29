@@ -316,6 +316,10 @@ allow_signed = false
 "/usr/libexec/sshd-keygen-wrapper" = "allow"
 ```
 
+`apply` changes the application rules first and reads them back. If one did not
+take, it stops before it changes `allow_signed` or `block_all`, so a refused
+sshd allow cannot be followed by turning off the setting that let SSH in.
+
 The read-only commands report the firewall as `unknown` with the reason, and a
 dry run warns, as on [Linux](#ssh-lockout-protection). Set
 `allow_lockout = true` for `block_all` only on a Mac you can also reach from

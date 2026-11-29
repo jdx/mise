@@ -229,6 +229,30 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     if macos.state == macos_firewall::MacosFirewallState::Disabled {
         return apply_disabled(&macos, &live);
     }
+    // Application rules run first and are read back before any option changes: an sshd allow
+    // that did not take must not be followed by `--setallowsigned off` or `--setblockall on`.
+    let apps = macos.app_commands(&live);
+    let live = if apps.is_empty() {
+        live
+    } else {
+        for args in &apps {
+            socketfilterfw(args)?;
+        }
+        let live = inspect_live()?;
+        let remaining = macos.app_commands(&live);
+        if !remaining.is_empty() {
+            bail!(
+                "the Application Firewall did not take these application changes, so no option was changed; a configuration profile may manage it: {}",
+                remaining
+                    .iter()
+                    .map(shell_words::join)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        macos.validate_safety(Some(&live))?;
+        live
+    };
     let turn_on = macos_firewall::turn_on_command();
     let commands = macos.commands(&live);
     let enabling = commands.last() == Some(&turn_on);
