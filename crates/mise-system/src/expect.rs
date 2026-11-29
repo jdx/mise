@@ -113,7 +113,7 @@ pub fn ensure(statuses: &[ExpectStatus]) -> Result<()> {
 
 /// What the checks read from the host, so tests can supply it.
 trait Probe {
-    /// `fdesetup status`, trimmed.
+    /// `fdesetup status`, its lines joined with spaces.
     fn filevault(&self) -> Result<String>;
     /// `autoLoginUser` in /Library/Preferences/com.apple.loginwindow.
     fn auto_login_user(&self) -> Result<Option<String>>;
@@ -231,8 +231,15 @@ struct SystemProbe;
 
 impl Probe for SystemProbe {
     fn filevault(&self) -> Result<String> {
+        // keep every line: a deferred enablement is reported on the line
+        // after "FileVault is Off."
         let output = command("/usr/bin/fdesetup", &["status"])?;
-        Ok(output.lines().next().unwrap_or_default().trim().to_string())
+        Ok(output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "))
     }
 
     fn auto_login_user(&self) -> Result<Option<String>> {
