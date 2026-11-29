@@ -582,12 +582,12 @@ pub fn check_root_owned(_paths: &Paths) -> Result<()> {
 }
 
 /// Whether only root can change what `meta` describes: owned by root, and
-/// writable by nobody else, except by the group when it is root's own.
+/// writable by neither its group, whatever group that is, nor others. Group 0
+/// can have members besides root.
 #[cfg(unix)]
 fn root_only(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let group_write = meta.mode() & 0o020 != 0 && meta.gid() != 0;
-    meta.uid() == 0 && !group_write && meta.mode() & 0o002 == 0
+    meta.uid() == 0 && meta.mode() & 0o022 == 0
 }
 
 #[cfg(unix)]

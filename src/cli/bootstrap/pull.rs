@@ -279,7 +279,7 @@ impl BootstrapPullInstall {
         }
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
-        let _lock = wait_for_runs(&paths)?;
+        let lock = wait_for_runs(&paths)?;
         if new_repository {
             info!(
                 "bootstrap pull: {} replaces {}; discarding the checkout and run state",
@@ -304,6 +304,9 @@ impl BootstrapPullInstall {
             pin.git_ref,
             paths.dir.display()
         );
+        // the service's first run must find the lock free, or it would
+        // skip its apply until the next interval
+        drop(lock);
         if self.no_service {
             miseprintln!(
                 "Apply it with `mise bootstrap pull run --dir {}`",
@@ -395,12 +398,25 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the pull daemon is loaded in launchd's system domain.
+fn launchd_loaded() -> bool {
+    Command::new("launchctl")
+        .args(["print", &format!("system/{}", pull::LAUNCHD_LABEL)])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
     if cfg!(target_os = "macos") {
         let plist = pull::launchd_plist_path();
         let target = format!("system/{}", pull::LAUNCHD_LABEL);
         // a loaded daemon keeps its old definition until it is booted out
-        let _ = run_command("launchctl", &["bootout", &target]);
+        if launchd_loaded() {
+            run_command("launchctl", &["bootout", &target])?;
+        }
         pull::write_file(&plist, pull::launchd_plist(pin, paths)?, 0o644)?;
         run_command(
             "launchctl",
@@ -451,7 +467,9 @@ impl BootstrapPullUninstall {
         };
         let (service_path, timer_path) = pull::systemd_unit_paths();
         let systemd = service_path.exists() || timer_path.exists();
-        if cfg!(target_os = "macos") && pull::launchd_plist_path().exists() {
+        // `bootout` fails for a daemon that is not loaded, which leaves
+        // nothing to stop
+        if cfg!(target_os = "macos") && launchd_loaded() {
             stop(
                 "launchctl",
                 &["bootout", &format!("system/{}", pull::LAUNCHD_LABEL)],
