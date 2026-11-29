@@ -1,0 +1,554 @@
+//! `[bootstrap.remote.hooks]`: commands `mise bootstrap remote` runs on this
+//! machine, the one the command runs on, around the whole run and around each
+//! host's apply. `[bootstrap.hooks]` are a different thing: they run on the
+//! hosts, as part of each host's `mise bootstrap`.
+//!
+//! The `post-*` hooks run however the part they follow ended, so a hook that
+//! takes a fleet out of service (such as turning off a CI runner variable) is
+//! put back by its `post-*` partner, which reads the outcome from
+//! `MISE_BOOTSTRAP_REMOTE_OUTCOME`.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use eyre::{Result, bail, eyre};
+use mise_config::remote::RemoteHooksTomlConfig;
+
+use crate::host::Config;
+use crate::remote::RemoteHost;
+
+/// Every variable a hook may get, removed first so a value inherited from
+/// this process's environment never stands in for one the phase does not set.
+const ENV_NAMES: &[&str] = &[
+    "MISE_BOOTSTRAP_REMOTE_PHASE",
+    "MISE_BOOTSTRAP_REMOTE_HOSTS",
+    "MISE_BOOTSTRAP_REMOTE_HOST",
+    "MISE_BOOTSTRAP_REMOTE_DESTINATION",
+    "MISE_BOOTSTRAP_REMOTE_TAGS",
+    "MISE_BOOTSTRAP_REMOTE_OUTCOME",
+    "MISE_BOOTSTRAP_REMOTE_ERROR",
+    "MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS",
+    "MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    PreRun,
+    PostRun,
+    PreHost,
+    PostHost,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PreRun => "pre-run",
+            Self::PostRun => "post-run",
+            Self::PreHost => "pre-host",
+            Self::PostHost => "post-host",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Hook {
+    commands: Vec<String>,
+    description: Option<String>,
+}
+
+/// How the run ended, for the `post-run` hook.
+#[derive(Clone, Debug, Default)]
+pub struct RunOutcome {
+    pub success: bool,
+    /// Hosts that failed, in inventory order
+    pub failed: Vec<String>,
+    /// Hosts that never started
+    pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ControllerHooks {
+    pre_run: Vec<Hook>,
+    post_run: Vec<Hook>,
+    pre_host: Vec<Hook>,
+    post_host: Vec<Hook>,
+    dry_run: bool,
+    /// The selected hosts' names, for `MISE_BOOTSTRAP_REMOTE_HOSTS`
+    hosts: Vec<String>,
+}
+
+impl ControllerHooks {
+    /// The hooks of every config file, global config first, so a global
+    /// config's hooks run before a project's.
+    pub fn from_config(config: &Config) -> Result<Self> {
+        let files = config.config_files();
+        Self::from_tables(files.iter().rev().filter_map(|(path, cf)| {
+            cf.bootstrap_config()
+                .map(|bootstrap| (path.clone(), bootstrap.remote.hooks))
+        }))
+    }
+
+    /// The hooks of these tables, in the order given.
+    pub fn from_tables(
+        tables: impl IntoIterator<Item = (PathBuf, RemoteHooksTomlConfig)>,
+    ) -> Result<Self> {
+        let mut hooks = Self::default();
+        for (path, table) in tables {
+            for phase in table.unknown.keys() {
+                warn!(
+                    "[bootstrap.remote.hooks] in {} has an unknown phase '{phase}'; the phases are pre-run, post-run, pre-host, and post-host",
+                    path.display()
+                );
+            }
+            for (phase, hook, list) in [
+                (Phase::PreRun, table.pre_run, &mut hooks.pre_run),
+                (Phase::PostRun, table.post_run, &mut hooks.post_run),
+                (Phase::PreHost, table.pre_host, &mut hooks.pre_host),
+                (Phase::PostHost, table.post_host, &mut hooks.post_host),
+            ] {
+                let Some(hook) = hook else { continue };
+                let (commands, description) = hook.into_parts();
+                if commands.is_empty() || commands.iter().any(|c| c.trim().is_empty()) {
+                    bail!(
+                        "[bootstrap.remote.hooks] {} in {} has an empty command",
+                        phase.name(),
+                        path.display()
+                    );
+                }
+                list.push(Hook {
+                    commands,
+                    description,
+                });
+            }
+        }
+        Ok(hooks)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pre_run.is_empty()
+            && self.post_run.is_empty()
+            && self.pre_host.is_empty()
+            && self.post_host.is_empty()
+    }
+
+    /// Set up for one run: a dry run prints each command instead of running
+    /// it, and every hook gets the selected hosts' names.
+    pub fn for_run(mut self, dry_run: bool, hosts: Vec<String>) -> Self {
+        self.dry_run = dry_run;
+        self.hosts = hosts;
+        self
+    }
+
+    fn hooks(&self, phase: Phase) -> &[Hook] {
+        match phase {
+            Phase::PreRun => &self.pre_run,
+            Phase::PostRun => &self.post_run,
+            Phase::PreHost => &self.pre_host,
+            Phase::PostHost => &self.post_host,
+        }
+    }
+
+    pub async fn pre_run(&self) -> Result<()> {
+        self.run_phase(Phase::PreRun, None, vec![], None).await
+    }
+
+    pub async fn post_run(&self, outcome: &RunOutcome) -> Result<()> {
+        let env = vec![
+            (
+                "MISE_BOOTSTRAP_REMOTE_OUTCOME",
+                outcome_name(outcome.success),
+            ),
+            (
+                "MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS",
+                outcome.failed.join(" "),
+            ),
+            (
+                "MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS",
+                outcome.skipped.join(" "),
+            ),
+        ];
+        self.run_phase(Phase::PostRun, None, env, None).await
+    }
+
+    /// Run `apply` for `host` between its `pre-host` and `post-host` hooks.
+    ///
+    /// A failing `pre-host` hook fails the host without applying it. The
+    /// `post-host` hook runs either way, with the outcome, and fails a host
+    /// whose apply succeeded; for a host that already failed, its failure is
+    /// only reported, so the apply's error (an interrupt, say) is the one
+    /// returned.
+    pub async fn around_host<T>(
+        &self,
+        host: &RemoteHost,
+        prefix: Option<&str>,
+        apply: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let result = match self
+            .run_phase(Phase::PreHost, Some(host), vec![], prefix)
+            .await
+        {
+            Ok(()) => apply.await,
+            Err(error) => Err(error),
+        };
+        if self.post_host.is_empty() {
+            return result;
+        }
+        let mut env = vec![(
+            "MISE_BOOTSTRAP_REMOTE_OUTCOME",
+            outcome_name(result.is_ok()),
+        )];
+        if let Err(error) = &result {
+            env.push(("MISE_BOOTSTRAP_REMOTE_ERROR", format!("{error:#}")));
+        }
+        let post = self
+            .run_phase(Phase::PostHost, Some(host), env, prefix)
+            .await;
+        match (result, post) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(post)) => {
+                warn!("{}: {post:#}", host.name);
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_phase(
+        &self,
+        phase: Phase,
+        host: Option<&RemoteHost>,
+        extra: Vec<(&'static str, String)>,
+        prefix: Option<&str>,
+    ) -> Result<()> {
+        let hooks = self.hooks(phase);
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let mut env = vec![
+            ("MISE_BOOTSTRAP_REMOTE_PHASE", phase.name().to_string()),
+            ("MISE_BOOTSTRAP_REMOTE_HOSTS", self.hosts.join(" ")),
+        ];
+        if let Some(host) = host {
+            env.push(("MISE_BOOTSTRAP_REMOTE_HOST", host.name.clone()));
+            env.push(("MISE_BOOTSTRAP_REMOTE_DESTINATION", host.destination()));
+            env.push((
+                "MISE_BOOTSTRAP_REMOTE_TAGS",
+                host.tags.iter().cloned().collect::<Vec<_>>().join(" "),
+            ));
+        }
+        env.extend(extra);
+        // without a prefix, name the host in the line; with one, it is the prefix
+        let label = match host {
+            Some(host) if prefix.is_none() => format!("{} hook for {}", phase.name(), host.name),
+            _ => format!("{} hook", phase.name()),
+        };
+        for hook in hooks {
+            if self.dry_run {
+                for command in &hook.commands {
+                    write_line(
+                        Out::Stdout,
+                        prefix,
+                        &format!("would run {label} on this machine: {command}"),
+                    );
+                }
+                continue;
+            }
+            if let Some(description) = &hook.description {
+                write_line(Out::Stderr, prefix, &format!("{label}: {description}"));
+            }
+            for command in &hook.commands {
+                if hook.description.is_none() {
+                    let first = command.lines().next().unwrap_or_default();
+                    write_line(Out::Stderr, prefix, &format!("{label}: $ {first}"));
+                }
+                run_command(command, &env, prefix)
+                    .await
+                    .map_err(|error| eyre!("{label} failed: {error:#}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn outcome_name(success: bool) -> String {
+    if success { "success" } else { "failure" }.to_string()
+}
+
+#[derive(Clone, Copy)]
+enum Out {
+    Stdout,
+    Stderr,
+}
+
+fn write_line(out: Out, prefix: Option<&str>, line: &str) {
+    let line = crate::remote_fleet::prefixed_line(prefix.unwrap_or_default(), line.as_bytes());
+    // like calm_io: a closed pipe is no reason to fail the run
+    let _ = match out {
+        Out::Stdout => std::io::stdout().lock().write_all(&line),
+        Out::Stderr => std::io::stderr().lock().write_all(&line),
+    };
+}
+
+/// Run one hook command with the default inline shell, in the current
+/// directory. Without a prefix it has the terminal; with one, other hosts may
+/// be writing too, so it gets no input and its lines are prefixed.
+async fn run_command(
+    command: &str,
+    env: &[(&'static str, String)],
+    prefix: Option<&str>,
+) -> Result<()> {
+    use std::process::Stdio;
+    let shell = mise_util::shells::default_inline_shell(&mise_settings::Settings::get())?;
+    let Some((program, shell_args)) = shell.split_first() else {
+        bail!("default inline shell args must not be empty");
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(shell_args).arg(command);
+    for name in ENV_NAMES {
+        cmd.env_remove(name);
+    }
+    cmd.envs(env.iter().map(|(name, value)| (name, value)));
+    if prefix.is_some() {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let mut child = cmd
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| eyre!("failed to run it with {program}: {err}"))?;
+    let status = match prefix {
+        Some(prefix) => {
+            use crate::remote_fleet::{Stream, copy_prefixed};
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let (status, out, err) = tokio::join!(
+                child.wait(),
+                copy_prefixed(stdout, prefix, Stream::Stdout),
+                copy_prefixed(stderr, prefix, Stream::Stderr),
+            );
+            out?;
+            err?;
+            status?
+        }
+        None => child.wait().await?,
+    };
+    if !status.success() {
+        let first = command.lines().next().unwrap_or_default();
+        bail!("`{first}` exited with {status}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hooks(toml: &str) -> ControllerHooks {
+        let table: RemoteHooksTomlConfig = toml::from_str(toml).unwrap();
+        ControllerHooks::from_tables([(PathBuf::from("mise.toml"), table)]).unwrap()
+    }
+
+    fn host(name: &str) -> RemoteHost {
+        RemoteHost {
+            name: name.to_string(),
+            host: format!("{name}.local"),
+            user: Some("admin".to_string()),
+            port: None,
+            identity_file: None,
+            source: PathBuf::from("."),
+            mise_env: None,
+            copy_links: false,
+            copy_link: vec![],
+            exclude: vec![],
+            ssh_options: vec![],
+            tags: ["mac", "ci"].into_iter().map(String::from).collect(),
+            vars: Default::default(),
+            install_mise: None,
+            mise_bin: None,
+            remote_mise: None,
+            bootstrap_command: None,
+        }
+    }
+
+    #[test]
+    fn accepts_every_shape_and_keeps_file_order() {
+        let global: RemoteHooksTomlConfig = toml::from_str(
+            r#"
+            pre-run = "echo global"
+            "#,
+        )
+        .unwrap();
+        let project: RemoteHooksTomlConfig = toml::from_str(
+            r#"
+            pre-run = ["echo one", "echo two"]
+            [post-run]
+            run = "echo after"
+            description = "turn the runners back on"
+            "#,
+        )
+        .unwrap();
+        let hooks = ControllerHooks::from_tables([
+            (PathBuf::from("global.toml"), global),
+            (PathBuf::from("mise.toml"), project),
+        ])
+        .unwrap();
+        let commands = |phase| {
+            hooks
+                .hooks(phase)
+                .iter()
+                .flat_map(|hook| hook.commands.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            commands(Phase::PreRun),
+            ["echo global", "echo one", "echo two"]
+        );
+        assert_eq!(commands(Phase::PostRun), ["echo after"]);
+        assert_eq!(
+            hooks.post_run[0].description.as_deref(),
+            Some("turn the runners back on")
+        );
+        assert!(hooks.pre_host.is_empty() && hooks.post_host.is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_commands_and_unknown_table_keys() {
+        let table: RemoteHooksTomlConfig = toml::from_str(r#"pre-host = " ""#).unwrap();
+        let error = ControllerHooks::from_tables([(PathBuf::from("mise.toml"), table)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pre-host"), "{error}");
+        assert!(
+            toml::from_str::<RemoteHooksTomlConfig>("[post-run]\ncommand = \"echo\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_phases_are_kept_apart() {
+        let table: RemoteHooksTomlConfig = toml::from_str(r#"pre_run = "echo""#).unwrap();
+        assert!(table.pre_run.is_none());
+        assert!(table.unknown.contains_key("pre_run"));
+    }
+
+    #[test]
+    fn included_hooks_run_first() {
+        let mut own: RemoteHooksTomlConfig =
+            toml::from_str("[post-run]\nrun = \"echo own\"\ndescription = \"own\"\n").unwrap();
+        let shared: RemoteHooksTomlConfig =
+            toml::from_str("post-run = \"echo shared\"\npre-run = \"echo pre\"\n").unwrap();
+        own.merge_below(shared);
+        let (commands, description) = own.post_run.unwrap().into_parts();
+        assert_eq!(commands, ["echo shared", "echo own"]);
+        assert_eq!(description, None);
+        assert_eq!(own.pre_run.unwrap().into_parts().0, ["echo pre"]);
+    }
+
+    #[cfg(unix)]
+    mod run {
+        use super::*;
+
+        fn log_hooks(dir: &std::path::Path) -> ControllerHooks {
+            let log = dir.join("log");
+            let log = log.display();
+            hooks(&format!(
+                r#"
+                pre-host = 'echo "pre $MISE_BOOTSTRAP_REMOTE_HOST $MISE_BOOTSTRAP_REMOTE_DESTINATION $MISE_BOOTSTRAP_REMOTE_TAGS" >> {log}; test "$MISE_BOOTSTRAP_REMOTE_HOST" != bad'
+                post-host = 'echo "post $MISE_BOOTSTRAP_REMOTE_HOST $MISE_BOOTSTRAP_REMOTE_OUTCOME $MISE_BOOTSTRAP_REMOTE_ERROR" >> {log}'
+                post-run = 'echo "run $MISE_BOOTSTRAP_REMOTE_OUTCOME $MISE_BOOTSTRAP_REMOTE_HOSTS failed=$MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS" >> {log}'
+                "#
+            ))
+            .for_run(false, vec!["good".into(), "bad".into()])
+        }
+
+        fn read_log(dir: &std::path::Path) -> String {
+            std::fs::read_to_string(dir.join("log")).unwrap_or_default()
+        }
+
+        #[tokio::test]
+        async fn post_host_sees_success_and_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let hooks = log_hooks(dir.path());
+            let ok = hooks
+                .around_host(&host("good"), None, async { Ok(1) })
+                .await
+                .unwrap();
+            assert_eq!(ok, 1);
+            let failed = hooks
+                .around_host(&host("good"), Some("good | "), async {
+                    Err::<(), _>(eyre!("apply broke"))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(failed.to_string(), "apply broke");
+            assert_eq!(
+                read_log(dir.path()),
+                "pre good admin@good.local mac ci\npost good success \npre good admin@good.local mac ci\npost good failure apply broke\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn failing_pre_host_skips_the_apply_but_not_post_host() {
+            let dir = tempfile::tempdir().unwrap();
+            let hooks = log_hooks(dir.path());
+            let applied = std::sync::atomic::AtomicBool::new(false);
+            let error = hooks
+                .around_host(&host("bad"), None, async {
+                    applied.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(!applied.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                error.to_string().contains("pre-host hook for bad failed"),
+                "{error}"
+            );
+            let log = read_log(dir.path());
+            assert!(
+                log.contains("post bad failure pre-host hook for bad failed"),
+                "{log}"
+            );
+        }
+
+        #[tokio::test]
+        async fn failing_post_host_fails_a_good_host() {
+            let hooks = hooks("post-host = \"exit 3\"").for_run(false, vec!["good".into()]);
+            let error = hooks
+                .around_host(&host("good"), None, async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("post-host hook for good failed"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn post_run_gets_the_outcome() {
+            let dir = tempfile::tempdir().unwrap();
+            let hooks = log_hooks(dir.path());
+            hooks
+                .post_run(&RunOutcome {
+                    success: false,
+                    failed: vec!["bad".into()],
+                    skipped: vec![],
+                })
+                .await
+                .unwrap();
+            assert_eq!(read_log(dir.path()), "run failure good bad failed=bad\n");
+        }
+
+        #[tokio::test]
+        async fn dry_run_runs_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let hooks = log_hooks(dir.path()).for_run(true, vec!["bad".into()]);
+            hooks
+                .around_host(&host("bad"), None, async { Ok(()) })
+                .await
+                .unwrap();
+            hooks.post_run(&RunOutcome::default()).await.unwrap();
+            assert_eq!(read_log(dir.path()), "");
+        }
+    }
+}

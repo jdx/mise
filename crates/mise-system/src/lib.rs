@@ -105,6 +105,7 @@ pub mod pull;
 pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
+pub mod remote_hooks;
 pub mod remote_repository;
 pub mod remote_status;
 pub mod remote_sudo;
@@ -278,6 +279,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
         fill(&mut self.remote.forward, remote.forward);
+        self.remote.hooks.merge_below(remote.hooks);
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in

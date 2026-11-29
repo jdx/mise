@@ -40,6 +40,107 @@ pub struct RemoteTomlConfig {
     /// [bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name
     #[serde(default)]
     pub forward: IndexMap<String, RemoteForwardTomlConfig>,
+    /// commands `mise bootstrap remote` runs on this machine, not on the hosts: before and after
+    /// the run, and before and after each host
+    #[serde(default)]
+    pub hooks: RemoteHooksTomlConfig,
+}
+
+// Typed so that a malformed hook fails the config instead of being skipped: a
+// `post-run` that silently never runs could leave the fleet switched off. A
+// phase this mise does not know lands in `unknown`, and the run warns about it.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct RemoteHooksTomlConfig {
+    /// runs once, before the first host starts; when it fails, no host starts
+    #[serde(rename = "pre-run")]
+    pub pre_run: Option<RemoteHookTomlConfig>,
+    /// runs once, after every host has finished, also when the run failed or was interrupted;
+    /// `MISE_BOOTSTRAP_REMOTE_OUTCOME` is `success` or `failure`
+    #[serde(rename = "post-run")]
+    pub post_run: Option<RemoteHookTomlConfig>,
+    /// runs before each host's apply; when it fails, that host fails and is not applied
+    #[serde(rename = "pre-host")]
+    pub pre_host: Option<RemoteHookTomlConfig>,
+    /// runs after each host's apply, also when the apply failed; `MISE_BOOTSTRAP_REMOTE_OUTCOME`
+    /// is `success` or `failure`
+    #[serde(rename = "post-host")]
+    pub post_host: Option<RemoteHookTomlConfig>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: IndexMap<String, toml::Value>,
+}
+
+// `"cmd"`, `["cmd", ...]` or `{ run = ..., description = "..." }`, like `[bootstrap.hooks]`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum RemoteHookTomlConfig {
+    /// shell command run on this machine
+    Command(String),
+    /// shell commands run on this machine in order; the first that fails stops the hook
+    Commands(Vec<String>),
+    Table(RemoteHookTableTomlConfig),
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHookTableTomlConfig {
+    /// shell command, or commands run in order, on this machine
+    pub run: RemoteHookCommandsTomlConfig,
+    /// printed in place of the command
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum RemoteHookCommandsTomlConfig {
+    /// shell command
+    Command(String),
+    /// shell commands run in order; the first that fails stops the hook
+    Commands(Vec<String>),
+}
+
+impl RemoteHooksTomlConfig {
+    /// Add `lower`'s hooks, from a file this one includes: its commands run first, and the merged
+    /// hook prints its commands instead of either description, like `[bootstrap.hooks]`.
+    pub fn merge_below(&mut self, lower: Self) {
+        fn merge(own: &mut Option<RemoteHookTomlConfig>, lower: Option<RemoteHookTomlConfig>) {
+            *own = match (lower, own.take()) {
+                (Some(lower), Some(own)) => {
+                    let (mut commands, _) = lower.into_parts();
+                    commands.extend(own.into_parts().0);
+                    Some(RemoteHookTomlConfig::Commands(commands))
+                }
+                (lower, own) => own.or(lower),
+            };
+        }
+        merge(&mut self.pre_run, lower.pre_run);
+        merge(&mut self.post_run, lower.post_run);
+        merge(&mut self.pre_host, lower.pre_host);
+        merge(&mut self.post_host, lower.post_host);
+        for (phase, value) in lower.unknown {
+            self.unknown.entry(phase).or_insert(value);
+        }
+    }
+}
+
+impl RemoteHookTomlConfig {
+    /// The hook's commands, in order, and its description.
+    pub fn into_parts(self) -> (Vec<String>, Option<String>) {
+        match self {
+            Self::Command(command) => (vec![command], None),
+            Self::Commands(commands) => (commands, None),
+            Self::Table(table) => {
+                let commands = match table.run {
+                    RemoteHookCommandsTomlConfig::Command(command) => vec![command],
+                    RemoteHookCommandsTomlConfig::Commands(commands) => commands,
+                };
+                (commands, table.description)
+            }
+        }
+    }
 }
 
 // `token = true`, `token = false` or `token = { command = "..." }`. The value
