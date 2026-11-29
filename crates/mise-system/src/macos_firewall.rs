@@ -110,9 +110,16 @@ pub fn merge_toml_config(
         .keys()
         .map(|path| key(path))
         .collect::<HashSet<_>>();
-    inherited
-        .apps
-        .retain(|inherited_path, _| !local_keys.contains(&key(inherited_path)));
+    // Keep an inherited path that its own table also lists under another spelling, so that
+    // duplicate is still reported rather than hidden by the local override.
+    let mut inherited_counts = std::collections::HashMap::new();
+    for path in inherited.apps.keys() {
+        *inherited_counts.entry(key(path)).or_insert(0) += 1;
+    }
+    inherited.apps.retain(|inherited_path, _| {
+        let inherited_key = key(inherited_path);
+        !local_keys.contains(&inherited_key) || inherited_counts[&inherited_key] > 1
+    });
     inherited.apps.extend(local.apps);
     inherited
 }
@@ -1031,6 +1038,16 @@ Automatically allow downloaded signed software DISABLED.\n";
             "apps = { \"/Applications/A.app\" = \"allow\", \"/Applications/A.app/\" = \"block\" }",
         )
         .unwrap();
+        let merged = merge_toml_config(included, own, None);
+        assert!(MacosFirewallRequest::from_toml(merged, None, Some(false)).is_err());
+
+        // A duplicate in the included table is not hidden by a local rule for that app.
+        let included: MacosFirewallTomlConfig = toml::from_str(
+            "apps = { \"/Applications/A.app\" = \"allow\", \"/Applications/A.app/\" = \"block\" }",
+        )
+        .unwrap();
+        let own: MacosFirewallTomlConfig =
+            toml::from_str("apps = { \"/Applications/A.app\" = \"block\" }").unwrap();
         let merged = merge_toml_config(included, own, None);
         assert!(MacosFirewallRequest::from_toml(merged, None, Some(false)).is_err());
     }
