@@ -8483,6 +8483,9 @@ struct TaskGlobWalk {
     /// A folder the glob reaches could not be listed, or the walk listed its entry limit, so
     /// `paths` can miss a match.
     incomplete: bool,
+    /// The walk did not enter a link to a folder outside the bounds that could hold a match,
+    /// and recorded that as skipped by safe mode.
+    skipped_outside: bool,
 }
 
 /// The paths below `dir` that the task include glob `pattern` matches, as `glob` finds them,
@@ -8558,13 +8561,16 @@ fn walk_task_include_glob(
         vec![]
     };
     for (n, segment) in segments.iter().enumerate() {
+        // Each path once: with several `**`, each reaches the same folders again.
         let mut next = vec![];
+        let mut seen = HashSet::new();
         for base in &current {
             match segment {
                 TaskGlobSegment::Literal(name) => {
                     let path = base.join(name);
                     match path.symlink_metadata() {
-                        Ok(_) => next.push(path),
+                        Ok(_) if seen.insert(path.clone()) => next.push(path),
+                        Ok(_) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => walker.incomplete = true,
                     }
@@ -8576,7 +8582,10 @@ fn walk_task_include_glob(
                             .to_str()
                             .is_some_and(|n| matcher.matches_with(n, TASK_GLOB_OPTIONS))
                         {
-                            next.push(base.join(name));
+                            let path = base.join(name);
+                            if seen.insert(path.clone()) {
+                                next.push(path);
+                            }
                         }
                     }
                 }
@@ -8584,7 +8593,7 @@ fn walk_task_include_glob(
                     let Ok(canonical) = std::fs::canonicalize(base) else {
                         continue;
                     };
-                    walker.any_folders(base, &mut vec![canonical], &mut next);
+                    walker.any_folders(base, &mut vec![canonical], &mut seen, &mut next);
                 }
             }
         }
@@ -8603,6 +8612,7 @@ fn walk_task_include_glob(
     Some(TaskGlobWalk {
         paths: current,
         incomplete: walker.incomplete,
+        skipped_outside: walker.skipped_outside,
     })
 }
 
@@ -8620,12 +8630,15 @@ struct TaskGlobWalker<'a> {
     segments: &'a [TaskGlobSegment],
     excludes: &'a [PathBuf],
     bounds: &'a [PathBuf],
-    /// Entries the walk may still list.
+    /// Entries the walk may still read from disk.
     budget: usize,
+    /// Names the walk may still go through, listings it reuses included: a cap on its work.
+    work: usize,
     /// The folders listed so far: a `**` lists each folder it enters, and the component after
     /// it lists them again.
     listed: HashMap<PathBuf, Vec<std::ffi::OsString>>,
     incomplete: bool,
+    skipped_outside: bool,
 }
 
 impl<'a> TaskGlobWalker<'a> {
@@ -8642,20 +8655,32 @@ impl<'a> TaskGlobWalker<'a> {
             excludes,
             bounds,
             budget: limit,
+            // Each component goes through each folder once (see `walk_task_include_glob`).
+            work: limit.saturating_mul(segments.len().max(1)),
             listed: HashMap::new(),
             incomplete: false,
+            skipped_outside: false,
         }
     }
 
-    /// The names in the folder `dir`, sorted, each folder counted against the entry limit
-    /// once. Nothing, with the walk marked incomplete, when it cannot be listed or would take
-    /// the walk past its entry limit, where it stops reading.
+    /// The names in the folder `dir`, sorted, each folder read against the entry limit once.
+    /// Nothing, with the walk marked incomplete, when it cannot be listed, would take the walk
+    /// past its entry limit (where it stops reading), or past its cap on work.
     fn list(&mut self, dir: &Path) -> Vec<std::ffi::OsString> {
-        if let Some(names) = self.listed.get(dir) {
-            return names.clone();
-        }
-        let names = self.read(dir);
-        self.listed.insert(dir.to_path_buf(), names.clone());
+        let names = match self.listed.get(dir) {
+            Some(names) => names.clone(),
+            None => {
+                let names = self.read(dir);
+                self.listed.insert(dir.to_path_buf(), names.clone());
+                names
+            }
+        };
+        let Some(work) = self.work.checked_sub(names.len()) else {
+            self.work = 0;
+            self.incomplete = true;
+            return vec![];
+        };
+        self.work = work;
         names
     }
 
@@ -8687,10 +8712,11 @@ impl<'a> TaskGlobWalker<'a> {
 
     /// Whether the walk looks inside `path`: a folder that no exclude covers as written (every
     /// match below it would be excluded as written too), and not through a link to one outside
-    /// the bounds. Safe mode records such a link as skipped, unless it is itself a match of the
-    /// glob, which the caller judges like any other (it may exclude it by where it resolves).
-    /// Only a link leaves the folder it is in, and the walk is inside the bounds.
-    fn enters(&self, path: &Path) -> bool {
+    /// the bounds. Safe mode records such a link as skipped, unless it is a match of the glob
+    /// that nothing below could also match: the caller then judges it like any other match (it
+    /// may exclude it by where it resolves). Only a link leaves the folder it is in, and the
+    /// walk is inside the bounds.
+    fn enters(&mut self, path: &Path) -> bool {
         if is_task_path_excluded_as_written(path, self.excludes) || !path.is_dir() {
             return false;
         }
@@ -8704,26 +8730,39 @@ impl<'a> TaskGlobWalker<'a> {
         if self.bounds.iter().any(|bound| resolved.starts_with(bound)) {
             return true;
         }
-        if !self.matches(path) {
+        let names = self.names(path);
+        if !task_glob_matches(&names, self.segments)
+            || task_glob_matches_below(&names, self.segments)
+        {
             skip_task_file_outside(path, Some(self.bounds));
+            self.skipped_outside = true;
         }
         false
     }
 
-    /// Whether the glob matches `path`, a path below its fixed folder.
-    fn matches(&self, path: &Path) -> bool {
-        let names = path
-            .strip_prefix(self.root)
+    /// The names of `path` below the glob's fixed folder.
+    fn names(&self, path: &Path) -> Vec<String> {
+        path.strip_prefix(self.root)
             .unwrap_or(path)
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect_vec();
-        task_glob_matches(&names, self.segments)
+            .collect_vec()
     }
 
     /// Pushes `dir` and every folder below it the walk enters onto `out`, before the folders
-    /// below each. `chain` holds the resolved folders from where `**` started down to `dir`.
-    fn any_folders(&mut self, dir: &Path, chain: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+    /// below each, skipping those already `seen` by this component. `chain` holds the resolved
+    /// folders from where `**` started down to `dir`.
+    fn any_folders(
+        &mut self,
+        dir: &Path,
+        chain: &mut Vec<PathBuf>,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        // Another `**` start already went through this folder and everything below it.
+        if !seen.insert(dir.to_path_buf()) {
+            return;
+        }
         out.push(dir.to_path_buf());
         for name in self.list(dir) {
             let child = dir.join(name);
@@ -8737,7 +8776,7 @@ impl<'a> TaskGlobWalker<'a> {
                 continue;
             }
             chain.push(canonical);
-            self.any_folders(&child, chain, out);
+            self.any_folders(&child, chain, seen, out);
             chain.pop();
         }
     }
@@ -8759,6 +8798,24 @@ fn task_glob_matches(names: &[String], segments: &[TaskGlobSegment]) -> bool {
             pattern.matches_with(name, TASK_GLOB_OPTIONS) && task_glob_matches(rest, after)
         }
         _ => false,
+    }
+}
+
+/// Whether `segments` can match a path below the one named by `names`, a path below a task
+/// include glob's fixed folder.
+fn task_glob_matches_below(names: &[String], segments: &[TaskGlobSegment]) -> bool {
+    match (names.split_first(), segments.split_first()) {
+        (None, _) => !segments.is_empty(),
+        (Some(_), None) => false,
+        (Some((_, rest)), Some((TaskGlobSegment::AnyFolders, after))) => {
+            task_glob_matches_below(names, after) || task_glob_matches_below(rest, segments)
+        }
+        (Some((name, rest)), Some((TaskGlobSegment::Literal(literal), after))) => {
+            name == literal && task_glob_matches_below(rest, after)
+        }
+        (Some((name, rest)), Some((TaskGlobSegment::Name(pattern), after))) => {
+            pattern.matches_with(name, TASK_GLOB_OPTIONS) && task_glob_matches_below(rest, after)
+        }
     }
 }
 
