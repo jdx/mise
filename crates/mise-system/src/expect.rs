@@ -66,9 +66,29 @@ pub fn from_config(config: &Config) -> Result<MacosExpectTomlConfig> {
                 root.fill(sys.macos.expect);
             }
         }
-        merge_root(&mut merged, root, is_available())?;
+        let strict = is_available();
+        if strict {
+            // `true` means the user running bootstrap, so a root that names
+            // that user expects the same thing
+            root.auto_login = resolve_auto_login(root.auto_login, current_user().ok().as_deref());
+        }
+        merge_root(&mut merged, root, strict)?;
     }
     Ok(merged)
+}
+
+/// `auto_login = true` as the name of `user`, the user running bootstrap,
+/// when it is known.
+fn resolve_auto_login(
+    auto_login: Option<MacosAutoLogin>,
+    user: Option<&str>,
+) -> Option<MacosAutoLogin> {
+    match (auto_login, user) {
+        (Some(MacosAutoLogin::Enabled(true)), Some(user)) => {
+            Some(MacosAutoLogin::User(user.to_string()))
+        }
+        (auto_login, _) => auto_login,
+    }
 }
 
 /// Adds one independent bootstrap root's checks. Roots that expect different
@@ -539,6 +559,29 @@ mod tests {
         let statuses = status_with(&expect, &probe).unwrap();
         assert!(!statuses[0].ok);
         assert_eq!(statuses[0].current, "runner (no /etc/kcpassword)");
+    }
+
+    #[test]
+    fn auto_login_true_matches_the_user_running_bootstrap() {
+        let mut merged = MacosExpectTomlConfig::default();
+        for auto_login in [
+            MacosAutoLogin::Enabled(true),
+            MacosAutoLogin::User("runner".into()),
+        ] {
+            let root = MacosExpectTomlConfig {
+                auto_login: resolve_auto_login(Some(auto_login), Some("runner")),
+                ..Default::default()
+            };
+            merge_root(&mut merged, root, true).unwrap();
+        }
+        assert_eq!(
+            merged.auto_login,
+            Some(MacosAutoLogin::User("runner".into()))
+        );
+        assert_eq!(
+            resolve_auto_login(Some(MacosAutoLogin::Enabled(true)), None),
+            Some(MacosAutoLogin::Enabled(true))
+        );
     }
 
     #[test]
