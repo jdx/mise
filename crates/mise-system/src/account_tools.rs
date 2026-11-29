@@ -267,26 +267,42 @@ pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
         }
     };
     for request in requests {
-        let installed = before
+        let mut installed = vec![];
+        let mut unchecked = vec![];
+        for status in before
             .iter()
             .filter(|status| status.account == request.account)
-            .filter(|status| {
-                let now = after
-                    .iter()
-                    .find(|after| after.account == status.account && after.tool == status.tool);
-                match now {
-                    Some(now) => {
-                        status.state != AccountToolState::Installed || now.path != status.path
+        {
+            let now = after
+                .iter()
+                .find(|after| after.account == status.account && after.tool == status.tool);
+            match now {
+                // Paths are compared only when both checks found the tool.
+                Some(now) if now.state == AccountToolState::Installed => {
+                    if status.state != AccountToolState::Installed || now.path != status.path {
+                        installed.push(status.tool.clone());
                     }
-                    None => status.state != AccountToolState::Installed,
                 }
-            })
-            .map(|status| status.tool.clone())
-            .collect::<Vec<_>>();
-        if installed.is_empty() {
-            info!("tools for {}: already installed", request.account);
-        } else {
+                now => {
+                    let reason = now
+                        .and_then(|now| now.reason.clone())
+                        .unwrap_or_else(|| "mise where did not find it".to_string());
+                    unchecked.push(format!("{} ({reason})", status.tool));
+                }
+            }
+        }
+        if !installed.is_empty() {
             info!("installed {} for {}", installed.join(", "), request.account);
+        }
+        if !unchecked.is_empty() {
+            info!(
+                "installed or kept {} for {}, but could not check which",
+                unchecked.join(", "),
+                request.account
+            );
+        }
+        if installed.is_empty() && unchecked.is_empty() {
+            info!("tools for {}: already installed", request.account);
         }
     }
     Ok(())
