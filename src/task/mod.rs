@@ -4001,10 +4001,14 @@ fn name_from_path(prefix: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<St
     Ok(name)
 }
 
-/// Whether `path`, as written, is the script a task of `config` runs: the path its `file` names,
-/// rendered as the run renders it. A task's script is judged as a script whatever its name, so
-/// `mise trust` approves a dot-named one, such as `.deploy`, as the run and completion judge it,
-/// not as the config its name would make it.
+/// Whether `path`, as written, is the script a task of `config` runs: the path its `file` names.
+/// A task's script is judged as a script whatever its name, so `mise trust` approves a dot-named
+/// one, such as `.deploy`, as the run and completion judge it, not as the config its name would
+/// make it.
+///
+/// A `file` that is a template is left out rather than rendered: a template can run a command
+/// (`exec()`), and approving one file must not run what a task's `file` says. Such a script is
+/// judged by its name, as before.
 pub async fn is_script_of_a_task(config: &Arc<Config>, path: &Path) -> bool {
     use path_absolutize::Absolutize;
     let Ok(path) = path.absolutize().map(Cow::into_owned) else {
@@ -4013,7 +4017,7 @@ pub async fn is_script_of_a_task(config: &Arc<Config>, path: &Path) -> bool {
     let Ok(tasks) = config.tasks().await else {
         return false;
     };
-    for task in tasks.values() {
+    for task in tasks.values().filter(|task| !task.file_is_template()) {
         if let Ok(Some(file)) = task.file_path(config).await
             && file.absolutize().is_ok_and(|file| file == path)
         {

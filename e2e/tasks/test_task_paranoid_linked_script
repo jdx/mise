@@ -288,3 +288,23 @@ mkdir -p "$MISE_CONFIG_DIR/tasks"
 ln -s "$outside/global" "$MISE_CONFIG_DIR/tasks/gltask"
 assert_not_contains "mise trust $MISE_CONFIG_DIR/tasks/gltask 2>&1" "reached through a symlink"
 assert_contains "mise run gltask x" "ran x"
+
+# Finding the task that runs a named script reads each `file` as written: approving
+# one file does not render another task's templated `file`, whose `exec()` would
+# run a command the user never asked for.
+mkdir -p "$HOME/workdir/templated/scripts"
+cd "$HOME/workdir/templated" || exit 1
+write_script scripts/plain.sh plain
+ln -s scripts/plain.sh .deploy
+cat <<TOML >mise.toml
+[tasks.deploy]
+file = ".deploy"
+
+[tasks.rendered]
+file = "{{ exec(command='touch $HOME/exec-ran') }}scripts/plain.sh"
+TOML
+mise trust mise.toml
+write_script notes.sh notes
+assert_contains "mise trust notes.sh 2>&1" "mise trusted"
+assert_contains "mise trust .deploy 2>&1" "mise trusted"
+assert_fail "test -e $HOME/exec-ran"

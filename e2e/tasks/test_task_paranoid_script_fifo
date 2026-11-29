@@ -29,4 +29,14 @@ rm scripts/build.sh
 mkfifo scripts/build.sh
 assert_succeed "timeout 20 mise tasks --usage >/dev/null 2>&1"
 assert_succeed "timeout 20 mise __complete_word__ --shell fish --line 'mise run build ' >/dev/null 2>&1"
-assert_fail "timeout 20 mise run build"
+# The run fails on the pipe instead of waiting on it: a timeout is a hang, not the
+# failure expected.
+status=0
+output="$(run_with_timeout 20 mise run build 2>&1)" || status=$?
+if [[ $status == 124 ]]; then
+  fail "mise run build blocked on the pipe in the script's place"
+fi
+if [[ $status == 0 ]]; then
+  fail "expected mise run build to fail on the pipe, got: $output"
+fi
+assert_contains_text "$output" "is not executable. Run: chmod +x scripts/build.sh"
