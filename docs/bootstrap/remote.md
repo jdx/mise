@@ -33,6 +33,20 @@ directory, or to an inventory host's `source`. A remote dry run still connects,
 sends the project, stages mise, and inspects the host. It skips only the
 bootstrap's changes, so it is not an offline plan.
 
+mise prints one line per step it takes on the host, then everything the host's
+`mise bootstrap` prints, including its prompts:
+
+```text
+mise bootstrap remote devbox (you@devbox)
+mise devbox: uploading /home/you/project/.
+mise devbox: staging mise
+mise devbox: using mise 2026.11.0 linux-x64 (2026-11-20)
+mise devbox: running mise bootstrap
+```
+
+Add `-v` (or set `MISE_VERBOSE=1`) to also see each internal `ssh` command mise
+runs. When one of them fails, the error names the command and what it printed.
+
 ::: warning The host does not keep mise
 By default, mise runs from a temporary staging directory and removes it
 afterwards. The host keeps the tools it installed under `~/.local/share/mise`,
@@ -459,7 +473,8 @@ package manager.
 mise installs the executable it would otherwise have staged, then runs the
 bootstrap with it, so the host ends on the version you ran. Replacing a mise
 that is running is safe, and an identical executable is not uploaded again. A
-dry run reports the install path but uses a temporary copy.
+dry run reports whether mise is already installed at the install path; if it
+would install it, the dry run uses a temporary copy.
 
 ::: warning Protect the install directory
 mise does not use sudo to install itself, so the SSH user must be able to write
@@ -606,6 +621,68 @@ ongoing synchronization, for example by running `gh auth login` and
 [`mise ssh`](/cli/ssh.html), which let Git and mise on the host read private
 GitHub repositories with this machine's credentials for the length of the run.
 See [GitHub relay](/bootstrap/github-relay.html).
+
+## Run a command on hosts {#remote-exec}
+
+`mise bootstrap remote exec` runs one command on inventory hosts without
+bootstrapping them. It selects hosts and connects the same way as
+`mise bootstrap remote`: by name, `--tag`, `--all`, or `--host`, with each host's
+`user`, `port`, `identity_file`, and `ssh_options`, and the `--port`, `-i`,
+`--ssh-option`, and `--connect-timeout` overrides. Nothing is uploaded, and the
+host does not need mise.
+
+```sh
+# one host
+mise bootstrap remote exec mac1 -- uptime
+
+# every host tagged mac-ci, through sudo
+mise bootstrap remote exec --tag mac-ci --sudo -- \
+  launchctl print system/dev.mise.ci.actions-runner
+
+# a terminal on the host, so sudo can ask for a password
+mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all
+
+# a secret on stdin, never in the command line
+gh auth token | mise bootstrap remote exec mac1 -- \
+  sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'
+```
+
+The command goes after `--`. mise quotes each word for the remote POSIX shell,
+so an argument with spaces, quotes, or `$` arrives exactly as given; for pipes,
+redirection, or variables expanded on the host, run `sh -c '...'` yourself.
+`--sudo` runs the command as `sudo -- <command>`.
+
+Without `-t`, sudo cannot prompt for a password, and in an unattended run mise
+sets `BatchMode=yes` as it does for a bootstrap, so a prompt fails instead of
+waiting. `--parallel` with several hosts sets it too, so their SSH passphrase
+and host-key prompts cannot fight over one terminal. `-t` asks OpenSSH for a terminal (`-tt`) when stderr is a terminal.
+
+Hosts run one after another, in the order described in
+[Select hosts](#selecting-hosts). `--parallel` runs them all at once; it cannot be
+combined with `-t`. With one host, stdin, stdout, and stderr go straight to it,
+and mise exits with the command's exit status. With more than one:
+
+- each line of output starts with the host's name, unless `-t` is given;
+- piped stdin is read once and sent to every host. With `--parallel`, it is
+  read only as fast as the slowest running host takes it. mise keeps it in a
+  temporary file for hosts that start later, up to 1 GiB; a larger input fails
+  the run, so send it to one host at a time. Stdin from a terminal
+  goes to each host in turn when they run one after another, and to none of
+  them with `--parallel`;
+- every host runs even after one fails, then mise lists each host's exit status
+  and exits with status 1 if any failed. Status 255 usually means SSH itself
+  failed, for example because the host was unreachable.
+- if the input could not be kept or replayed, the hosts may have received only
+  part of it, so mise reports that and fails, after listing each host's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never bootstraps
+an inventory host named `exec`.
+
+```text
+$ mise bootstrap remote exec --tag mac-ci -- sw_vers -productVersion
+mac1 | 15.1
+mac2 | 15.1
+```
 
 ## How a remote run works {#transport-and-staging}
 

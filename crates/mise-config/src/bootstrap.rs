@@ -10,8 +10,9 @@ use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
 use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
-    accounts, compose, firewall, login_items, managed_files, packages::PackageTomlConfig, remote,
-    repos, secrets, services_common as services, templating::Templated,
+    account_tools, accounts, compose, firewall, login_items, managed_files,
+    packages::PackageTomlConfig, remote, repos, secrets, services_common as services,
+    templating::Templated,
 };
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -108,6 +109,13 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// tools that mise bootstrap installs as another account, keyed by account name
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$",
+        "description": "the name of an account on this machine"
+    }))]
+    pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
     /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.
@@ -444,6 +452,9 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::MacosFirewallTomlConfig>,
     /// macOS launchd bootstrap config
     #[serde(default)]
     pub launchd: BootstrapMacosLaunchdTomlConfig,

@@ -69,11 +69,13 @@ fn target_file(
     global: bool,
     system: bool,
     override_file: bool,
+    read_only: bool,
 ) -> Result<Option<PathBuf>> {
     Ok(match file {
         Some(path) => Some(resolve_target_config_path(ConfigPathOptions {
             path: Some(path),
             prefer_toml: true,
+            read_only,
             ..Default::default()
         })?),
         None if override_file => Some(override_config_path(None)?),

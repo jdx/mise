@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+# e2e:writable-rootfs — the hook creates an account in /etc
+
+if [[ "$(uname -s)" != "Linux" ]] || ! sudo -n true 2>/dev/null; then
+  echo "skipping: managed system files require Linux and passwordless sudo"
+  exit 0
+fi
+if ! command -v useradd >/dev/null && [[ ! -x /usr/sbin/useradd ]] && [[ ! -x /sbin/useradd ]]; then
+  echo "skipping: requires shadow-utils"
+  exit 0
+fi
+
+hook_user="misehk$$"
+managed_file="$PWD/hook-owned"
+numeric_file="$PWD/numeric-owned"
+cleanup_accounts() {
+  sudo userdel "$hook_user" >/dev/null 2>&1 || true
+}
+trap cleanup_accounts EXIT
+
+# A pre-packages hook creates the account that owns a file: owners are
+# checked when the files step runs, not before the hook.
+cat <<EOF >mise.toml
+[bootstrap.hooks]
+pre-packages = "getent passwd $hook_user >/dev/null || sudo useradd --system --no-create-home $hook_user"
+
+[bootstrap.files."$managed_file"]
+content = "managed"
+owner = "$hook_user"
+mode = "0644"
+EOF
+
+# A dry run runs no hook, so it warns instead of failing.
+assert_contains "mise bootstrap --only packages,files --dry-run --yes 2>&1" "user '$hook_user' does not exist"
+assert_contains "mise bootstrap --only packages,files --dry-run --yes 2>&1" "would write file $managed_file"
+assert_fail "getent passwd $hook_user"
+assert_fail "test -e $managed_file"
+# Without the hook, the missing owner still fails before the file is written.
+assert_fail "mise bootstrap --only files --yes" "user '$hook_user' does not exist"
+assert_fail "test -e $managed_file"
+
+assert_succeed "mise bootstrap --only packages,files --yes"
+assert "sudo stat -c %U $managed_file" "$hook_user"
+
+# All-digit owners and groups are numeric IDs, even ones no account names.
+cat <<EOF >mise.toml
+[bootstrap.files."$numeric_file"]
+content = "numeric"
+owner = "54321"
+group = "54321"
+mode = "0644"
+EOF
+assert_succeed "mise bootstrap files apply --yes"
+assert "sudo stat -c %u:%g $numeric_file" "54321:54321"
+assert_succeed "mise bootstrap files status --missing"

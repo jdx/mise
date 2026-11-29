@@ -1466,6 +1466,33 @@ group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
 `,
+  "bootstrap.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>": toml`
+[bootstrap.tools.mise-ci]
+tools = { node = ["22", "24"] }
+env = { MISE_DATA_DIR = "/opt/mise-ci/mise" }
+`,
+  "bootstrap.tools.<account>.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1", "rust[profile=minimal]" = "stable" }
+`,
+  "bootstrap.tools.<account>.tools.<tool>": toml`
+[bootstrap.tools.mise-ci.tools]
+node = ["22", "24"]
+`,
+  "bootstrap.tools.<account>.env": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>.env.<NAME>": toml`
+[bootstrap.tools.mise-ci.env]
+CARGO_HOME = "/opt/mise-ci/cargo"
+`,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
 uris = "https://download.docker.com/linux/ubuntu"
@@ -1690,6 +1717,21 @@ requires_paths = ["/opt/runner/.runner"]
 [bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
+`,
+  "bootstrap.macos.firewall": toml`
+[bootstrap.macos.firewall]
+stealth_mode = true
+allow_signed_downloaded = false
+
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+`,
+  "bootstrap.macos.firewall.apps": toml`
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"~/bin/dev-server" = "block"
+"/Applications/Old.app" = "absent"
 `,
   "bootstrap.linux": toml`
 [bootstrap.linux.firewall]

@@ -1,14 +1,18 @@
 ---
-description: "Manage a Linux host firewall with nftables, firewalld, or UFW from mise.toml, alongside rules that other tools add."
-socialDescription: "Manage a Linux host firewall with nftables, firewalld, or UFW from mise.toml."
+description: "Manage a Linux host firewall with nftables, firewalld, or UFW, or the macOS Application Firewall, from mise.toml."
+socialDescription: "Manage a Linux host firewall or the macOS Application Firewall from mise.toml."
 ---
 
-# Linux firewall
+# Host firewall
 
 Declare a Linux host firewall in `[bootstrap.linux.firewall]` and mise applies
 it with nftables, firewalld, or UFW. mise keeps its rules apart from rules that
 other tools or people added, so you can adopt it on a host that already has a
 firewall.
+
+On macOS, declare the built-in Application Firewall in
+[`[bootstrap.macos.firewall]`](#macos) instead. It filters by application, not
+by port or address, so it has its own, smaller set of keys.
 
 ## Example
 
@@ -209,7 +213,7 @@ service.
 
 ### Privileges
 
-Firewall management needs root, even to read the current state. When you are
+On Linux, firewall management needs root, even to read the current state. When you are
 not root, mise runs its firewall helper through `sudo` for `status`, `plan`,
 and `apply`, and passes the plan to it on standard input rather than through a
 shell. Set
@@ -217,33 +221,160 @@ shell. Set
 to forbid elevation. mise records what it applied in
 `/var/lib/mise/bootstrap/firewall.json`.
 
-## On macOS and Windows
+## macOS Application Firewall {#macos}
 
-Firewall management is Linux-only. On macOS and Windows, `mise bootstrap` and
-`mise bootstrap plan` skip the section with the warning
-`ignoring [bootstrap.linux.firewall] on non-Linux host`.
-`mise bootstrap firewall apply` fails there, and
-`mise bootstrap firewall status` reports an unsupported platform.
+`[bootstrap.macos.firewall]` turns the macOS Application Firewall on or off,
+sets its options, and allows or blocks incoming connections for individual
+applications. mise applies it with
+`/usr/libexec/ApplicationFirewall/socketfilterfw`.
 
-mise still parses the section on every platform. An invalid value, such as
+```toml
+[bootstrap.macos.firewall]
+state = "enabled"
+stealth_mode = true
+allow_signed_downloaded = false
+
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+"/Applications/Old.app" = "absent"
+```
+
+The same `mise bootstrap firewall status` and `mise bootstrap firewall apply`
+commands manage it, and the full `mise bootstrap` applies it at the same step
+as the Linux firewall.
+
+| Key                       | Values                                  | Default       | `socketfilterfw` option                           |
+| ------------------------- | --------------------------------------- | ------------- | ------------------------------------------------- |
+| `state`                   | `"enabled"`, `"disabled"`               | `"enabled"`   | `--setglobalstate`                                |
+| `block_all`               | `true`, `false`                         | Left as it is | `--setblockall`                                   |
+| `stealth_mode`            | `true`, `false`                         | Left as it is | `--setstealthmode`                                |
+| `allow_signed`            | `true`, `false`                         | Left as it is | `--setallowsigned`                                |
+| `allow_signed_downloaded` | `true`, `false`                         | Left as it is | `--setallowsignedapp`                             |
+| `allow_lockout`           | `true` skips the SSH check              | `false`       |                                                   |
+| `apps`                    | Path → `"allow"`, `"block"`, `"absent"` | `{}`          | `--add`, `--unblockapp`, `--blockapp`, `--remove` |
+
+- `allow_signed` lets built-in signed software, such as macOS's own services,
+  receive incoming connections. `allow_signed_downloaded` does the same for
+  downloaded software with a valid signature.
+  Older macOS versions report only one signed-software setting; there mise
+  leaves `allow_signed_downloaded` alone, because it cannot read it back.
+- `stealth_mode` stops the Mac from answering pings and connection attempts to
+  closed ports.
+- Each key of `apps` is an absolute path to an application bundle or an
+  executable; `~/` is your home directory. `"allow"` and `"block"` add the
+  application to the firewall's list if it is not there yet; `"absent"`
+  removes it.
+
+mise reads everything back from `socketfilterfw`, so it keeps no record of what
+it applied. Declaring the section turns the firewall on unless you set
+`state = "disabled"`, as on Linux. Every other option that the merged config
+leaves out, and an application it does not list, stay as they are. `state` is
+the exception: it defaults to `"enabled"` when the merged config omits it, so
+deleting the only `state = "disabled"` turns the firewall on at the next apply. Deleting a local line can also expose
+a value that an inherited config sets. When
+several config files declare `[bootstrap.macos.firewall]`, the most local value
+of each key wins, and `apps` merge by path.
+
+The order of changes keeps the firewall from blocking anything you allow:
+mise adds and unblocks applications and sets the options first, and turns the
+firewall on last. Turning it off comes first.
+
+### Remote Login (SSH) {#macos-ssh}
+
+With the firewall on, Remote Login keeps working while built-in signed
+software is allowed, which is the macOS default; macOS also lists
+`/usr/libexec/sshd-keygen-wrapper` as allowed when Remote Login is turned on.
+Three settings can still cut off SSH:
+
+- `block_all = true` blocks every incoming connection except basic internet
+  services such as DHCP and Bonjour. That includes Remote Login, whatever
+  `apps` allows.
+- `allow_signed = false` stops allowing sshd automatically.
+- Blocking or removing `/usr/sbin/sshd`, `/usr/libexec/sshd-keygen-wrapper`, or
+  `/usr/libexec/sshd-session` in `apps`.
+
+When mise runs over SSH, or cannot tell whether it does, it refuses each of
+these unless `state = "disabled"` or `allow_lockout = true`. With
+`state = "disabled"`, `block_all = true` is still refused when apply would have
+to turn block all on, because setting it turns the firewall back on in older
+macOS versions; a Mac that already has block all set passes. Older macOS
+versions keep block all as a firewall state that turning the firewall off
+clears, so there `block_all = true` and `state = "disabled"` cannot both hold,
+and apply reports that. With `state = "disabled"`, apply
+turns the firewall off and confirms it is off before it makes any other change,
+and turns it off again if a change turned it back on. When the firewall
+is off, mise also checks the settings that turning it on keeps from the Mac, so
+a config with only `state = "enabled"` is refused on a Mac that already has
+block all set. An sshd path counts however it is spelled, such as
+`/usr/libexec/./sshd-keygen-wrapper` or a symlink to it. An app the firewall
+lists under the file a symlink points to, such as a Homebrew executable in the
+Cellar, matches the symlink's path in `apps`. App paths may not
+contain `..`. mise knows it runs
+over SSH from `SSH_CONNECTION`, or from an `sshd` process among its parents.
+`allow_signed = false` is accepted when `apps` also allows
+`/usr/libexec/sshd-keygen-wrapper`:
+
+```toml
+[bootstrap.macos.firewall]
+allow_signed = false
+
+[bootstrap.macos.firewall.apps]
+"/usr/libexec/sshd-keygen-wrapper" = "allow"
+```
+
+`apply` changes the application rules first and reads them back. If one did not
+take, it stops before it changes `allow_signed` or `block_all`, so a refused
+sshd allow cannot be followed by turning off the setting that let SSH in.
+
+The read-only commands report the firewall as `unknown` with the reason, and a
+dry run warns, as on [Linux](#ssh-lockout-protection). Set
+`allow_lockout = true` for `block_all` only on a Mac you can also reach from
+its own keyboard or through a management tool that does not go over the
+network.
+
+### Privileges on macOS
+
+`status` and `apply --dry-run` read the firewall without `sudo`, because
+`socketfilterfw` reports its settings to any user. `apply` runs the changes as
+root through `sudo`, then reads the firewall again and fails if a setting did
+not change, for example because a configuration profile manages the firewall.
+An application marked `"allow"` or `"block"` must exist when `apply` runs, so
+install it earlier in the same `mise bootstrap`. An `"absent"` rule does not
+need the application, so you can remove the rule of one already uninstalled.
+
+## Other platforms
+
+The Linux firewall runs only on Linux, and the Application Firewall only on
+macOS. Elsewhere, `mise bootstrap` and `mise bootstrap plan` skip the section
+with the warning `ignoring [bootstrap.linux.firewall] on non-Linux host` or
+`ignoring [bootstrap.macos.firewall] on non-macOS host`.
+`mise bootstrap firewall apply` fails on a Mac whose config has only
+`[bootstrap.linux.firewall]`, and on Windows when the config declares either
+section. With no firewall section, it reports that no bootstrap firewall is
+configured and succeeds.
+
+mise still parses both sections on every platform. An invalid value, such as
 `backend = "iptables"`, is an error on a Mac that loads the config, not only on
 the Linux machines that apply it.
 
-To avoid the warning, keep the section in a config that only Linux machines
-load, such as a [machine module](/bootstrap/modules.html) that only Linux
-machines select, or a `mise.linux.toml` file with
+To avoid the warning, keep each section in a config that only its platform
+loads, such as a [machine module](/bootstrap/modules.html) that only those
+machines select, or a `mise.linux.toml` or `mise.macos.toml` file with
 [platform environments](/configuration/environments.html#platform-environments)
 turned on.
 
 ## Troubleshooting
 
-| Problem                                                     | What to do                                                                                                                                   |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| "refusing firewall default incoming deny over SSH"          | Add an incoming TCP rule that covers your address and SSH port, or see [lockout](#ssh-lockout-protection)                                    |
-| "firewall backend 'ufw' requires command 'ufw'"             | Install that backend, or use `backend = "auto"`                                                                                              |
-| A rule fails with "select backend"                          | The rule uses `limit`, `interface`, or a protocol the backend lacks; change the rule or backend                                              |
-| A container port is reachable although the policy denies it | Docker forwards published ports past these rules; publish the port on `127.0.0.1` in the Compose file, or restrict it in Docker              |
-| "only supported on Linux" on a Mac                          | `mise bootstrap firewall apply` runs only on Linux; `mise bootstrap` skips the section there. See [macOS and Windows](#on-macos-and-windows) |
+| Problem                                                     | What to do                                                                                                                                    |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| "refusing firewall default incoming deny over SSH"          | Add an incoming TCP rule that covers your address and SSH port, or see [lockout](#ssh-lockout-protection)                                     |
+| "firewall backend 'ufw' requires command 'ufw'"             | Install that backend, or use `backend = "auto"`                                                                                               |
+| A rule fails with "select backend"                          | The rule uses `limit`, `interface`, or a protocol the backend lacks; change the rule or backend                                               |
+| A container port is reachable although the policy denies it | Docker forwards published ports past these rules; publish the port on `127.0.0.1` in the Compose file, or restrict it in Docker               |
+| "only supported on Linux" on a Mac                          | `[bootstrap.linux.firewall]` runs only on Linux; use [`[bootstrap.macos.firewall]`](#macos) on a Mac. See [other platforms](#other-platforms) |
+| "refusing [bootstrap.macos.firewall] over SSH"              | The settings would block Remote Login; see [Remote Login](#macos-ssh)                                                                         |
+| "the Application Firewall did not take these changes"       | A configuration profile may manage the firewall; change it there                                                                              |
 
 ## See also
 
