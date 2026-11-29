@@ -75,7 +75,9 @@ pub fn status_request_from_config(config: &Config) -> Result<Option<FirewallRequ
 
 pub fn validate_request(request: &FirewallRequest) -> Result<()> {
     match &request.macos {
-        Some(macos) => macos.validate_safety(None),
+        // Reading the firewall needs no elevation, and lets an sshd entry it already allows
+        // count; when it cannot be read, only the config is checked.
+        Some(macos) => macos.validate_safety(inspect_live().ok().as_ref()),
         None => Ok(()),
     }
 }
@@ -86,10 +88,10 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
     if let Some(macos) = &mut request.macos {
         // A lockout-prone declaration is reported as unknown so read-only commands still work,
         // and apply refuses it.
+        // Read first, so the lockout check weighs what the firewall already allows. A firewall
+        // that cannot be read is reported as unknown, and apply refuses it.
         macos.inspection = Some(
-            macos
-                .validate_safety(None)
-                .and_then(|()| inspect_live())
+            inspect_live()
                 .and_then(|live| macos.validate_safety(Some(&live)).map(|()| live))
                 .map_err(|error| error.to_string()),
         );
@@ -214,7 +216,6 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     let Some(macos) = request.macos else {
         bail!("[bootstrap.linux.firewall] is only supported on Linux");
     };
-    macos.validate_safety(None)?;
     for (path, app) in &macos.apps {
         if *app != macos_firewall::MacosFirewallApp::Absent && !Path::new(path).exists() {
             bail!("[bootstrap.macos.firewall] app '{path}' does not exist");
