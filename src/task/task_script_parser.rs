@@ -2,7 +2,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::request_exit;
 use crate::shell::ShellType;
-use crate::task::{Task, parse_task_usage_field};
+use crate::task::{Task, TaskTemplateExtras, parse_task_usage_field};
 use crate::tera::{TeraEngine, contains_template_syntax, get_tera, render_str};
 use eyre::{Context, Result};
 use heck::ToSnakeCase;
@@ -49,8 +49,8 @@ fn is_changed_since(path: &Path, baseline: SystemTime) -> bool {
 
 pub(super) struct TaskScriptParser {
     dir: Option<PathBuf>,
-    /// Extra vars to inject into the tera context (for monorepo task vars resolution)
-    extra_vars: Option<IndexMap<String, String>>,
+    /// Vars and tools the run adds to the tera context
+    extras: TaskTemplateExtras,
     /// Marker left by the task's last successful run, used by
     /// `task_source_files(only_changed=true)`. Stored as a path rather than a
     /// timestamp so a template that never asks for filtering costs no syscall.
@@ -59,16 +59,25 @@ pub(super) struct TaskScriptParser {
     /// The template functions quote their values for the shell that reads the script, which
     /// [`rendered_script_shell`] picks.
     run_shell: Option<String>,
+    /// Only the spec is wanted, so a `run` script that fails to render is skipped rather
+    /// than reported: the run renders it again, with the task's tools installed.
+    spec_only: bool,
 }
 
 impl TaskScriptParser {
     pub(super) fn new(dir: Option<PathBuf>) -> Self {
         TaskScriptParser {
             dir,
-            extra_vars: None,
+            extras: TaskTemplateExtras::default(),
             baseline: None,
             run_shell: None,
+            spec_only: false,
         }
+    }
+
+    pub(super) fn with_spec_only(mut self, spec_only: bool) -> Self {
+        self.spec_only = spec_only;
+        self
     }
 
     pub(super) fn with_run_shell(mut self, shell: Option<String>) -> Self {
@@ -76,8 +85,8 @@ impl TaskScriptParser {
         self
     }
 
-    pub(super) fn with_extra_vars(mut self, vars: IndexMap<String, String>) -> Self {
-        self.extra_vars = Some(vars);
+    pub(super) fn with_extras(mut self, extras: TaskTemplateExtras) -> Self {
+        self.extras = extras;
         self
     }
 
@@ -90,9 +99,19 @@ impl TaskScriptParser {
         get_tera(self.dir.as_deref())
     }
 
-    /// Inject extra vars (from monorepo task config hierarchy) into the tera context
-    fn inject_extra_vars(&self, tera_ctx: &mut tera::Context) {
-        if let Some(extra_vars) = &self.extra_vars {
+    /// Inject the `tools` of the toolset the task runs with, its own `tools` included
+    /// (#16234). Only the `run` scripts get them: the `usage` field renders without them,
+    /// because its defaults also pick the task's dependencies, `sources` and `outputs`
+    /// before those tools are installed, and every reader must get the same values.
+    fn inject_tools(&self, tera_ctx: &mut tera::Context) {
+        if let Some(tools) = &self.extras.tools {
+            tera_ctx.insert("tools", tools);
+        }
+    }
+
+    /// Inject vars from a monorepo task's config hierarchy into the tera context
+    fn inject_vars(&self, tera_ctx: &mut tera::Context) {
+        if let Some(extra_vars) = &self.extras.vars {
             // Merge extra_vars (base config-level vars from the config hierarchy) with any
             // vars already set in the context by task.tera_ctx() (which includes per-task
             // vars). Per-task vars take precedence over config-level vars.
@@ -822,7 +841,7 @@ impl TaskScriptParser {
 
         let (mut tera, arg_order, input_args, input_flags) = self.setup_tera_for_spec_parsing(task);
         let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-        self.inject_extra_vars(&mut tera_ctx);
+        self.inject_vars(&mut tera_ctx);
         tera_ctx.insert("env", &env);
         // First render the usage field to collect the spec and build a default
         // usage map, so that `{{ usage.* }}` references in run scripts do not
@@ -836,17 +855,89 @@ impl TaskScriptParser {
         let usage_ctx = Self::make_usage_ctx_from_spec_defaults(&spec_from_field);
         tera_ctx.insert("usage", &usage_ctx);
 
-        let scripts = if scripts_have_template {
+        // `arg()`, `option()` and `flag()` defaults are read with the project's tools only,
+        // like the `usage` field: they are also read before the task's tools are installed,
+        // to pick its dependencies, `sources` and `outputs`, and every reader must get the
+        // same values. When the task's tools differ from the project's, the scripts render
+        // once with each: the declarations come from the render with the task's tools (the
+        // branches the task runs), and the defaults from the one with the project's tools.
+        let task_tools = self.extras.tools.as_ref().filter(|tools| {
+            let mut with_task_tools = tera::Context::new();
+            with_task_tools.insert("tools", tools);
+            with_task_tools.get("tools") != tera_ctx.get("tools")
+        });
+        let render_all = |tera: &mut TeraEngine, tera_ctx: &tera::Context| {
             scripts
                 .iter()
                 .map(|s| {
                     if contains_template_syntax(s) {
-                        Self::render_script_with_context(&mut tera, s, &tera_ctx)
+                        Self::render_script_with_context(tera, s, tera_ctx)
                     } else {
                         Ok(s.trim().to_string())
                     }
                 })
-                .collect::<Result<Vec<String>>>()?
+                .collect::<Result<Vec<String>>>()
+        };
+
+        // A spec-only render keeps no scripts, and a script that fails to render is left
+        // for the run to report.
+        let render_for_spec = |tera: &mut TeraEngine, tera_ctx: &tera::Context| {
+            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
+                if let Err(err) = Self::render_script_with_context(tera, s, tera_ctx) {
+                    trace!(
+                        "task {}: script not rendered for its spec: {err}",
+                        task.name
+                    );
+                }
+            }
+        };
+
+        let scripts = if let Some(task_tools) = task_tools {
+            // Defaults with the project's tools; a script that cannot render without the
+            // task's tools keeps the defaults of the render below.
+            for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
+                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                    trace!(
+                        "task {}: script not rendered with the project's tools: {err}",
+                        task.name
+                    );
+                }
+            }
+            let project_args = std::mem::take(&mut *input_args.lock().unwrap());
+            let project_flags = std::mem::take(&mut *input_flags.lock().unwrap());
+            arg_order.lock().unwrap().clear();
+
+            tera_ctx.insert("tools", task_tools);
+            let (mut task_tera, task_arg_order, task_input_args, task_input_flags) =
+                self.setup_tera_for_spec_parsing(task);
+            let rendered = if self.spec_only {
+                render_for_spec(&mut task_tera, &tera_ctx);
+                vec![]
+            } else {
+                render_all(&mut task_tera, &tera_ctx)?
+            };
+            *arg_order.lock().unwrap() = std::mem::take(&mut *task_arg_order.lock().unwrap());
+            let mut args = std::mem::take(&mut *task_input_args.lock().unwrap());
+            for arg in &mut args {
+                if let Some(p) = project_args.iter().find(|p| p.name == arg.name) {
+                    arg.default = p.default.clone();
+                }
+            }
+            let mut flags = std::mem::take(&mut *task_input_flags.lock().unwrap());
+            for flag in &mut flags {
+                if let Some(p) = project_flags.iter().find(|p| p.name == flag.name) {
+                    flag.default = p.default.clone();
+                }
+            }
+            *input_args.lock().unwrap() = args;
+            *input_flags.lock().unwrap() = flags;
+            rendered
+        } else if self.spec_only {
+            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
+            render_for_spec(&mut tera, &tera_ctx);
+            vec![]
+        } else if scripts_have_template {
+            render_all(&mut tera, &tera_ctx)?
         } else {
             scripts.iter().map(|s| s.trim().to_string()).collect()
         };
@@ -969,7 +1060,8 @@ impl TaskScriptParser {
             Self::register_template_function(&mut tera, "option", flag_func("".to_string()));
             Self::register_template_function(&mut tera, "flag", flag_func(false.to_string()));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-            self.inject_extra_vars(&mut tera_ctx);
+            self.inject_vars(&mut tera_ctx);
+            self.inject_tools(&mut tera_ctx);
             tera_ctx.insert("env", &env);
             let usage_map = Self::make_usage_ctx(spec, &m);
             tera_ctx.insert("usage", &usage_map);

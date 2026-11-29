@@ -28,7 +28,7 @@ use crate::task::task_sources::TaskOutputsExt;
 use crate::task::{
     Deps, FailedTasks, GetMatchingExt, Task, TaskCacheAudit, TaskCacheMode, TaskCacheOutput,
 };
-use crate::task::{TaskCompletionState, TaskDependencyState};
+use crate::task::{TaskCompletionState, TaskDependencyState, TaskTemplateExtras};
 use crate::tera::{contains_template_syntax, render_str};
 use crate::toolset::Toolset;
 use crate::toolset::env_cache::CachedEnv;
@@ -121,6 +121,8 @@ struct TaskRunEntriesContext<'a> {
     /// The task holds task locks, so it keeps its permit and terminal while tasks its run
     /// entries start run under them.
     holds_locks: bool,
+    /// The `tools` map of the toolset the task runs with, for its templated run entries.
+    template_extras: &'a TaskTemplateExtras,
 }
 
 struct PreparedTaskContext {
@@ -128,7 +130,9 @@ struct PreparedTaskContext {
     env: BTreeMap<String, String>,
     env_remove: BTreeSet<String>,
     task_env: Vec<(String, String)>,
-    extra_vars: Option<IndexMap<String, String>>,
+    /// Vars from the task's config hierarchy and the task toolset's `tools`, for rendering
+    /// its usage spec and `run` scripts.
+    template_extras: TaskTemplateExtras,
     /// Inherited secret keys that mise's own config set for this task. M2's strip removes
     /// them from `env`, so G11 needs them recorded first.
     mise_set_inherited: BTreeSet<String>,
@@ -913,7 +917,7 @@ impl TaskExecutor {
             mut env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -928,7 +932,7 @@ impl TaskExecutor {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let task_file = self
-            .parse_task_usage(config, task, &mut env, extra_vars.clone())
+            .parse_task_usage(config, task, &mut env, template_extras.clone())
             .await?;
 
         // Checked before confirmation so nobody is asked about a task that then does nothing,
@@ -1389,7 +1393,7 @@ impl TaskExecutor {
                         self.cd.clone(),
                         &task.args,
                         &env,
-                        extra_vars.clone(),
+                        template_extras.clone(),
                         self.shell.clone(),
                     )
                     .await?;
@@ -1409,6 +1413,7 @@ impl TaskExecutor {
                         semaphore,
                         permit,
                         holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
+                        template_extras: &template_extras,
                     },
                 )
                 .await?;
@@ -1558,6 +1563,7 @@ impl TaskExecutor {
             semaphore,
             permit,
             holds_locks,
+            template_extras,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -1577,16 +1583,20 @@ impl TaskExecutor {
 
         let needs_tera = task.run().iter().any(RunEntry::has_tera_template);
         let mut tera_state = if needs_tera {
-            let usage_values = if task.should_bypass_usage_parser() {
-                // A bypassed task never uses its usage values, so a broken spec must not
-                // stop its templated entries from running.
-                crate::task::parse_usage_values_from_bypassed_task(config, task).await?
-            } else {
-                crate::task::parse_usage_values_from_task(config, task).await?
-            };
+            // The same extras as the scripts, so a usage default that reads `tools` gives
+            // the entries the value the scripts got.
+            let usage_values = crate::task::parse_usage_values_for_run_entries(
+                config,
+                task,
+                template_extras.clone(),
+            )
+            .await?;
             let config_root = task.config_root.clone().unwrap_or_default();
             let tera = crate::tera::get_tera(Some(&config_root));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
+            if let Some(tools) = &template_extras.tools {
+                tera_ctx.insert("tools", tools);
+            }
             if !usage_values.is_empty() {
                 tera_ctx.insert("usage", &usage_values);
             }
@@ -3512,12 +3522,19 @@ impl TaskExecutor {
             .collect();
         mise_util::env::strip_inherited_secrets_for_child(&mut env, &mut env_remove);
 
+        // The task's `run` scripts see the tools it runs with, its own `tools` included, as
+        // its env templates do.
+        let template_extras = TaskTemplateExtras {
+            vars: extra_vars,
+            tools: Some(Arc::new(toolset.build_tools_tera_map(config))),
+        };
+
         Ok(PreparedTaskContext {
             toolset,
             env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -3529,7 +3546,7 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         env: &mut BTreeMap<String, String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<Option<PathBuf>> {
         let task_file = task.file_path(config).await?;
         let usage_args = || {
@@ -3543,7 +3560,7 @@ impl TaskExecutor {
                     .collect()
             }
         };
-        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extra_vars)
+        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extras)
             .await?;
         Ok(task_file)
     }
@@ -3554,7 +3571,7 @@ impl TaskExecutor {
         task: &Task,
         env: &mut BTreeMap<String, String>,
         get_args: impl Fn() -> Vec<String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<()> {
         let bypass_usage_parser = task.should_bypass_usage_parser();
         if !task.raw_args {
@@ -3563,7 +3580,7 @@ impl TaskExecutor {
             crate::task::clear_usage_env(env);
         }
         let parsed = task
-            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extra_vars)
+            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extras)
             .await;
         if bypass_usage_parser {
             // The spec is not used, so a broken one must not stop the task. Parsing still
