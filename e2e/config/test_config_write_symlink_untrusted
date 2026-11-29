@@ -374,6 +374,13 @@ mkdir deeper
 ln -s ../../outside/plain deeper/sub
 assert_fail_contains "MISE_SAFE=1 mise set --file deeper/sub/new.toml FOO=bar 2>&1" "refusing to write"
 assert_fail "test -e ../outside/plain/new.toml"
+# a config root that is a plain directory below the link is checked from the project too
+mkdir -p ../outside/plain/inner
+echo "[env]" >../outside/plain/inner/mise.toml
+assert_fail_contains "MISE_SAFE=1 mise set --file sub/inner/mise.toml FOO=bar 2>&1" "refusing to write"
+assert_not_contains "cat ../outside/plain/inner/mise.toml" "FOO"
+assert_fail_contains "MISE_SAFE=1 mise set --file sub/inner/new.toml FOO=bar 2>&1" "refusing to write"
+assert_fail "test -e ../outside/plain/inner/new.toml"
 # trust in the project the link leads to is not trust in the one that holds the link
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$(cd ../outside/plain && pwd) mise set --file sub/mise.toml BORROWED=1 2>&1" "trusted before this command"
 assert_not_contains "cat ../outside/plain/mise.toml" "BORROWED"
@@ -443,12 +450,33 @@ assert "cat ../outside/deep/mise.toml" "[env]"
 # a command that only reads the file is not refused, while mise config set still is
 assert_succeed "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file linked/../mise.toml env"
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config set --file linked/../mise.toml env.CS x 2>&1" "goes up from"
-# nor is a dry run of mise use, while the real run still is
-assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --dry-run --path linked/../mise.toml tiny@1.0.0" "would update"
-assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --dry-run-code --path linked/../mise.toml tiny@1.0.0 2>&1" "would update"
+# nor is a dry run of mise use, while the real run still is. The dry run reads the file the
+# system opens, beside where the link leads, so that file's own trust is what it needs
+deep_trust="$PWD:$(cd ../outside/deep && pwd)"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --dry-run --path linked/../mise.toml tiny@1.0.0 2>&1" "mise trust"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$deep_trust mise use --dry-run --path linked/../mise.toml tiny@1.0.0 2>&1" "would update"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$deep_trust mise use --dry-run --path linked/../mise.toml tiny@1.0.0 2>&1" "outside/deep/mise.toml"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$deep_trust mise use --dry-run-code --path linked/../mise.toml tiny@1.0.0 2>&1" "would update"
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise use --path linked/../mise.toml tiny@1.0.0 2>&1" "goes up from"
 assert "cat mise.toml" "[env]"
 assert "cat ../outside/deep/mise.toml" "[env]"
+# the same holds for the dry runs of the task and package commands, which write nothing either
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks add --dry-run --path linked/../mise.toml nn -- echo hi 2>&1" "would be added"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks add --path linked/../mise.toml nn -- echo hi 2>&1" "goes up from"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise bootstrap packages brew tap --dry-run --path linked/../mise.toml acme/tools 2>&1" "acme/homebrew-tools"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise bootstrap packages brew tap --path linked/../mise.toml acme/tools 2>&1" "goes up from"
+assert "cat mise.toml" "[env]"
+assert "cat ../outside/deep/mise.toml" "[env]"
+# a read or a dry run reads the file the system opens, beside where the link leads, not the
+# project's own mise.toml that the path spells with its .. dropped
+printf '[env]\n[tasks.outer]\nrun = "echo outer"\n' >../outside/deep/mise.toml
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file linked/../mise.toml tasks.outer.run" "echo outer"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks set --dry-run --path linked/../mise.toml outer --description x 2>&1" "outside/deep/mise.toml"
+assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks rm --dry-run --path linked/../mise.toml outer 2>&1" "outside/deep/mise.toml"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks set --path linked/../mise.toml outer --description x 2>&1" "goes up from"
+assert "cat mise.toml" "[env]"
+assert_not_contains "cat ../outside/deep/mise.toml" "description"
+printf '[env]\n' >../outside/deep/mise.toml
 # a .. out of a regular directory names the file it appears to
 mkdir sub
 assert "mise edit --force sub/../mise.toml"

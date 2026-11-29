@@ -46,12 +46,14 @@ impl TargetArgs {
 
     /// The config file the flags choose, or the default write target when none was given:
     /// https://mise.jdx.dev/configuration.html#target-file-for-write-operations
-    pub(super) fn config_path(&self) -> Result<PathBuf> {
+    /// `dry_run` is set when the command only previews a change and writes nothing.
+    pub(super) fn config_path(&self, dry_run: bool) -> Result<PathBuf> {
         resolve_target_config_path(ConfigPathOptions {
             global: self.global,
             path: self.path.clone(),
             env: self.env.clone(),
             prefer_toml: true,
+            read_only: dry_run,
             ..Default::default()
         })
     }
@@ -575,9 +577,14 @@ fn scripts_in_root(config: &Arc<Config>, root: &Path, name: &str) -> Result<Vec<
 
 /// The one definition of `name` that `mise tasks set` or `mise tasks rm` should change: the
 /// task in the file the target flags choose, or else the only file that defines it.
-pub(super) async fn choose_definition(name: &str, target: &TargetArgs) -> Result<Definition> {
+/// `dry_run` is set when the command only previews a change and writes nothing.
+pub(super) async fn choose_definition(
+    name: &str,
+    target: &TargetArgs,
+    dry_run: bool,
+) -> Result<Definition> {
     if target.is_set() {
-        let path = target.config_path()?;
+        let path = target.config_path(dry_run)?;
         if !is_toml(&path) {
             // `--path` may name a file task's script, but only the one that defines this task:
             // anything else would let these commands delete or edit an arbitrary file.
