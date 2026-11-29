@@ -228,6 +228,7 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
                 ])
             );
             miseprintln!("write {}", shell_words::join([path.display().to_string()]));
+            print_stale_bootouts(&req.label).await?;
             miseprintln!(
                 "{}",
                 shell_words::join([
@@ -324,6 +325,7 @@ pub(crate) async fn unload(label: &str, dry_run: bool) -> Result<()> {
     let domain = launchctl_domain();
     let path = launch_agents_dir().join(format!("{label}.plist"));
     if dry_run {
+        print_stale_bootouts(label).await?;
         miseprintln!(
             "{}",
             shell_words::join([
@@ -751,20 +753,42 @@ async fn bootout(domain: &str, path: &Path) -> Result<()> {
     }
 }
 
-/// Boot the service `label` out of `domain` by name, if it is loaded there.
-async fn bootout_label(domain: &str, label: &str) -> Result<()> {
-    let target = format!("{domain}/{label}");
-    let loaded = tokio::process::Command::new("launchctl")
-        .args(["print", &target])
+/// Whether the service `label` is loaded in `domain`.
+async fn loaded_in(domain: &str, label: &str) -> Result<bool> {
+    Ok(tokio::process::Command::new("launchctl")
+        .args(["print", &format!("{domain}/{label}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .await?
-        .success();
-    if !loaded {
+        .success())
+}
+
+/// Print, for a dry run, the bootout of each copy of `label` that a real run
+/// would stop in a stale domain.
+async fn print_stale_bootouts(label: &str) -> Result<()> {
+    for stale in stale_domains(session(), current_uid()) {
+        if loaded_in(&stale, label).await? {
+            miseprintln!(
+                "{}",
+                shell_words::join([
+                    "launchctl".to_string(),
+                    "bootout".to_string(),
+                    format!("{stale}/{label}"),
+                ])
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Boot the service `label` out of `domain` by name, if it is loaded there.
+async fn bootout_label(domain: &str, label: &str) -> Result<()> {
+    if !loaded_in(domain, label).await? {
         return Ok(());
     }
+    let target = format!("{domain}/{label}");
     match launchctl(&["bootout".to_string(), target]).await {
         Ok(()) => Ok(()),
         Err(err) if bootout_missing_error(&err.to_string()) => Ok(()),

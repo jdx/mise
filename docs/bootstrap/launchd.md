@@ -53,8 +53,10 @@ mise bootstrap macos launchd-agents apply
 
 mise writes `~/Library/LaunchAgents/dev.mise.my-sync.plist` and loads it with
 `launchctl bootstrap gui/<uid>` (or `user/<uid>` with no desktop login). The
-agent starts now and at each login, and
-launchd restarts it after it fails.
+agent starts now, and launchd restarts it after it fails. An agent in
+`gui/<uid>` also starts at each desktop login; one installed without a desktop
+login does so only after an apply has moved it to `gui/<uid>`, as described
+above.
 
 The agent gets launchd's environment, not your shell's, so mise activation and
 tools from `[tools]` are not on its `PATH`. Use absolute paths and declare the
