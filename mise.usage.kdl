@@ -696,6 +696,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
         }
     }
     flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
+    flag --forwarded-env help="Environment variables `mise bootstrap remote` forwarded to this run" var=#true hide=#true {
+        long_help #"""
+Environment variables `mise bootstrap remote` forwarded to this run
+
+Their values are redacted from mise's own output, such as hook command lines, from the start; what a hook or task prints itself is not. A mise too old to know the flag refuses it before running anything, so a forwarded secret never reaches a mise that would print it.
+"""#
+        arg <NAME>
+    }
     flag --prompt-vars help="Ask for `[vars]` entries that declare a `prompt` and have no saved answer" {
         long_help #"""
 Ask for `[vars]` entries that declare a `prompt` and have no saved answer
