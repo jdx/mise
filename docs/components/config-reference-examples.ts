@@ -1472,6 +1472,7 @@ mode = "exact"
 key_files = ["keys/jdx-secretive.pub", "keys/bamboo-tpm.pub"]
 
 [bootstrap.ssh.config."*"]
+os = ["macos"]
 identity_agent = "secretive"
 `,
   "bootstrap.ssh.authorized_keys": toml`
@@ -1526,6 +1527,7 @@ user = "jdx"
 `,
   "bootstrap.ssh.config.<key>.identity_agent": toml`
 [bootstrap.ssh.config."*"]
+os = ["macos"]
 identity_agent = "secretive" # or "1password", "none", or a socket path
 `,
   "bootstrap.ssh.config.<key>.identity_file": toml`

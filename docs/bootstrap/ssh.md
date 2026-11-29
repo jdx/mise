@@ -43,10 +43,10 @@ key_files = [
 
 The `.pub` files live in the config repository next to this file. Preview the
 change before you apply it; in exact mode the dry run lists every key it would
-remove and the diff of the file:
+remove and the diff of the file. `-E mac-ci` loads `mise.mac-ci.toml`:
 
 ```sh
-mise bootstrap ssh apply --dry-run
+mise -E mac-ci bootstrap ssh apply --dry-run
 ```
 
 ```text
@@ -104,9 +104,10 @@ key_files = ["keys/alice.pub"]
 | `os`        | OS or OS/arch selectors, as for [system files](/bootstrap/files.html#choose-platforms); the entry is skipped elsewhere                           |
 
 mise checks every declared line before it writes anything: a line that is not a
-public key, a key whose base64 does not decode to its stated type, or a line
-that holds two keys run together is an error, which names the entry and the
-file the line came from.
+public key, a key whose base64 does not decode to its stated type, an option
+sshd does not know (such as `no-ptty`, which makes sshd ignore the whole line),
+or a line that holds two keys run together is an error, which names the entry
+and the file the line came from.
 
 ### Ensure and exact
 
@@ -132,13 +133,19 @@ entry for the user you log in as is refused when:
 
 - sshd exposes the keys this session authenticated with
   ([`ExposeAuthInfo yes`](https://man.openbsd.org/sshd_config#ExposeAuthInfo),
-  read from `SSH_USER_AUTH`), and none of them is declared, or
+  read from `SSH_USER_AUTH`), and any one of them would be dropped. A login
+  that needed two keys (`AuthenticationMethods publickey,publickey`) needs
+  both kept. Or
 - sshd does not expose them, the file authorizes at least one key now, and
-  none of the declared keys is among them.
+  none of those keys stays.
+
+A key stays only when it is declared with the options it has now. Adding
+`from=` or `restrict` to the key you log in with may refuse your next login,
+and mise cannot tell whether it would, so that also needs `--force`.
 
 ```text
 mise ERROR refusing to apply [bootstrap.ssh.authorized_keys] in exact mode, which could lock you out of this SSH session:
-  /Users/jdx/.ssh/authorized_keys: none of the declared keys is authorized now
+  /Users/jdx/.ssh/authorized_keys: no key authorized now stays authorized with the same options
 Add a key you log in with to the config, or run `mise bootstrap ssh apply --force` if you have another way in.
 ```
 

@@ -162,6 +162,81 @@ fn split_field(line: &str) -> (&str, &str) {
     (line, "")
 }
 
+/// The options sshd accepts before a key, as `auth-options.c` reads them;
+/// the second field says whether the option takes a quoted value.
+const KEY_OPTIONS: &[(&str, bool)] = &[
+    ("agent-forwarding", false),
+    ("cert-authority", false),
+    ("command", true),
+    ("environment", true),
+    ("expiry-time", true),
+    ("from", true),
+    ("no-agent-forwarding", false),
+    ("no-port-forwarding", false),
+    ("no-pty", false),
+    ("no-touch-required", false),
+    ("no-user-rc", false),
+    ("no-x11-forwarding", false),
+    ("permitlisten", true),
+    ("permitopen", true),
+    ("port-forwarding", false),
+    ("principals", true),
+    ("pty", false),
+    ("restrict", false),
+    ("touch-required", false),
+    ("tunnel", true),
+    ("user-rc", false),
+    ("verify-required", false),
+    ("x11-forwarding", false),
+];
+
+/// Check the options of a key line, so a misspelt one, which sshd answers by
+/// ignoring the whole line, is not written.
+fn validate_options(options: &str, line: &str) -> Result<()> {
+    let mut rest = options;
+    while !rest.is_empty() {
+        let name_end = rest.find(['=', ',']).unwrap_or(rest.len());
+        let name = rest[..name_end].to_ascii_lowercase();
+        let Some(&(_, takes_value)) = KEY_OPTIONS.iter().find(|(known, _)| *known == name) else {
+            bail!(
+                "unknown authorized_keys option '{}' in: {}",
+                &rest[..name_end],
+                abbreviate(line)
+            );
+        };
+        rest = &rest[name_end..];
+        if takes_value {
+            let Some(value) = rest.strip_prefix("=\"") else {
+                bail!(
+                    "authorized_keys option '{name}' needs a quoted value in: {}",
+                    abbreviate(line)
+                );
+            };
+            let mut escaped = false;
+            let Some(close) = value.char_indices().find_map(|(index, c)| {
+                let found = !escaped && c == '"';
+                escaped = !escaped && c == '\\';
+                found.then_some(index)
+            }) else {
+                bail!("unterminated quoted value in: {}", abbreviate(line));
+            };
+            rest = &value[close + 1..];
+        } else if rest.starts_with('=') {
+            bail!(
+                "authorized_keys option '{name}' takes no value in: {}",
+                abbreviate(line)
+            );
+        }
+        match rest.strip_prefix(',') {
+            Some(next) if !next.is_empty() => rest = next,
+            Some(_) => bail!("trailing comma in the options of: {}", abbreviate(line)),
+            None if rest.is_empty() => {}
+            None => bail!("malformed options in: {}", abbreviate(line)),
+        }
+    }
+    Ok(())
+}
+
 /// Parse one authorized_keys line. Blank lines and comments are `Ok(None)`.
 pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
     let line = line.trim();
@@ -176,6 +251,7 @@ pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
         if !is_key_type(kind) {
             bail!("not an SSH public key line: {}", abbreviate(line));
         }
+        validate_options(first, line)?;
         (Some(first.to_string()), kind, rest)
     };
     let (blob, comment) = split_field(rest);
@@ -314,30 +390,43 @@ pub(crate) fn lockout_reason(
     current: &[AuthorizedKey],
     session: Option<&[AuthorizedKey]>,
 ) -> Option<String> {
-    if let Some(session) = session.filter(|session| !session.is_empty()) {
-        if session
+    // A key keeps working when it is declared with the options it has now:
+    // a changed `from=` or `restrict` may refuse the next login, and mise
+    // cannot tell whether it would.
+    let kept = |key: &AuthorizedKey| {
+        current
             .iter()
-            .any(|key| declared.iter().any(|declared| declared.same_key(key)))
-        {
+            .filter(|now| now.same_key(key))
+            .any(|now| declared.iter().any(|declared| declared.same_grant(now)))
+    };
+    if let Some(session) = session.filter(|session| !session.is_empty()) {
+        // Every key the login needed must stay, since sshd can require more
+        // than one (`AuthenticationMethods publickey,publickey`). A key that
+        // this file does not authorize now came from elsewhere, so it only
+        // has to be declared.
+        let lost = session
+            .iter()
+            .filter(|key| {
+                if current.iter().any(|now| now.same_key(key)) {
+                    !kept(key)
+                } else {
+                    !declared.iter().any(|declared| declared.same_key(key))
+                }
+            })
+            .map(AuthorizedKey::describe)
+            .collect::<Vec<_>>();
+        if lost.is_empty() {
             return None;
         }
         return Some(format!(
-            "this session logged in with {}, which is not among the declared keys",
-            session
-                .iter()
-                .map(AuthorizedKey::describe)
-                .collect::<Vec<_>>()
-                .join(", ")
+            "this session logged in with {}, which the declared keys drop or authorize with other options",
+            lost.join(", ")
         ));
     }
-    if current.is_empty()
-        || current
-            .iter()
-            .any(|key| declared.iter().any(|declared| declared.same_key(key)))
-    {
+    if current.is_empty() || current.iter().any(kept) {
         return None;
     }
-    Some("none of the declared keys is authorized now".to_string())
+    Some("no key authorized now stays authorized with the same options".to_string())
 }
 
 // --- requests -------------------------------------------------------------
@@ -469,7 +558,12 @@ fn same_keys(
             .map(|file| resolve_key_file(base, file))
             .collect::<Vec<_>>()
     };
-    first == second && resolve(first, first_base) == resolve(second, second_base)
+    let without_files = |entry: &AuthorizedKeysTomlConfig| AuthorizedKeysTomlConfig {
+        key_files: vec![],
+        ..entry.clone()
+    };
+    without_files(first) == without_files(second)
+        && resolve(first, first_base) == resolve(second, second_base)
 }
 
 /// One bootstrap root's declarations, the most local first.
@@ -1016,18 +1110,23 @@ pub fn read_privileged_authorized_keys_from_stdin() -> Result<()> {
 
 // --- ~/.ssh/config --------------------------------------------------------
 
-/// A value as ssh_config reads it: quoted when it holds a space.
+/// A value as ssh_config reads it back as one argument: quoted when it holds
+/// a space or would start a comment, with each backslash doubled, since
+/// ssh's argument splitter takes `\\` as an escape.
 fn config_value(field: &str, pattern: &str, value: &str) -> Result<String> {
     if value.is_empty() || value.contains('"') || value.chars().any(char::is_control) {
         bail!(
             "[bootstrap.ssh.config.\"{pattern}\"]: {field} must be non-empty, on one line, and without double quotes"
         );
     }
-    Ok(if value.chars().any(char::is_whitespace) {
-        format!("\"{value}\"")
-    } else {
-        value.to_string()
-    })
+    let escaped = value.replace('\\', "\\\\");
+    Ok(
+        if value.starts_with('#') || value.chars().any(char::is_whitespace) {
+            format!("\"{escaped}\"")
+        } else {
+            escaped
+        },
+    )
 }
 
 /// The body of the managed region: one `Host` entry per pattern, in the
@@ -1064,6 +1163,9 @@ pub(crate) fn render_hosts(
         };
         option("HostName", "hostname", entry.hostname.clone())?;
         option("User", "user", entry.user.clone())?;
+        if entry.port == Some(0) {
+            bail!("[bootstrap.ssh.config.\"{pattern}\"]: port must be between 1 and 65535");
+        }
         option("Port", "port", entry.port.map(|port| port.to_string()))?;
         let agent = match entry.identity_agent.as_deref() {
             Some(name @ ("secretive" | "1password")) => {
@@ -1135,10 +1237,9 @@ impl SshConfigRequest {
         let (body, agents) = render_hosts(&entries)?;
         let directory = current_home().join(".ssh");
         let path = directory.join("config");
-        let current_hosts = match std::fs::read_to_string(&path) {
-            Ok(text) => managed_host_count(&text),
-            Err(_) => None,
-        };
+        // a regular file only: reading a FIFO there would block
+        let current_hosts = crate::managed_files::read_regular_file(&path)?
+            .and_then(|text| managed_host_count(&text));
         Ok(Self {
             hosts: entries.keys().cloned().collect(),
             current_hosts,
@@ -1459,6 +1560,39 @@ mod tests {
         // the session's own key decides when sshd exposes it
         assert!(lockout_reason(&declared, &[key(ED25519)], Some(&[key(ECDSA)])).is_some());
         assert!(lockout_reason(&declared, &[key(ECDSA)], Some(&[key(ED25519)])).is_none());
+        // every key a multi-key login used must stay
+        let both = [key(ED25519), key(ECDSA)];
+        assert!(lockout_reason(&declared, &both, Some(&both)).is_some());
+        assert!(lockout_reason(&both, &both, Some(&both)).is_none());
+        // the same key with new restrictions may refuse the next login
+        let restricted = vec![key(&format!("from=\"10.0.0.0/8\" {ED25519}"))];
+        assert!(lockout_reason(&restricted, &[key(ED25519)], Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&restricted, &[key(ED25519)], None).is_some());
+        assert!(lockout_reason(&restricted, &restricted, Some(&[key(ED25519)])).is_none());
+    }
+
+    #[test]
+    fn validates_key_options() {
+        assert!(parse_key_line(&format!("no-pty,restrict {ED25519}")).is_ok());
+        assert!(parse_key_line(&format!("NO-PTY {ED25519}")).is_ok());
+        assert!(
+            parse_key_line(&format!(
+                "command=\"echo \\\"hi\\\"\",from=\"10.0.0.0/8, 192.168.0.1\" {ED25519}"
+            ))
+            .is_ok()
+        );
+        for bad in [
+            "no-ptty",
+            "from=10.0.0.0/8",
+            "no-pty=\"x\"",
+            "no-pty,",
+            "from=\"10.0.0.0/8",
+        ] {
+            assert!(
+                parse_key_line(&format!("{bad} {ED25519}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1488,17 +1622,42 @@ mod tests {
             "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n"
         );
         assert!(agents.is_empty());
-        let mut bad = IndexMap::new();
-        bad.insert("x".to_string(), SshHostTomlConfig::default());
-        assert!(render_hosts(&bad).is_err());
-        bad.insert(
+        let mut empty = IndexMap::new();
+        empty.insert("x".to_string(), SshHostTomlConfig::default());
+        let error = render_hosts(&empty).unwrap_err().to_string();
+        assert!(error.contains("declare at least one option"), "{error}");
+        let mut quoted = IndexMap::new();
+        quoted.insert(
             "y".to_string(),
             SshHostTomlConfig {
                 user: Some("a\"b".into()),
                 ..Default::default()
             },
         );
-        assert!(render_hosts(&bad).is_err());
+        let error = render_hosts(&quoted).unwrap_err().to_string();
+        assert!(error.contains("without double quotes"), "{error}");
+        let mut zero = IndexMap::new();
+        zero.insert(
+            "z".to_string(),
+            SshHostTomlConfig {
+                port: Some(0),
+                ..Default::default()
+            },
+        );
+        assert!(render_hosts(&zero).is_err());
+        // a value that would read as a comment, and backslashes, round-trip
+        let mut odd = IndexMap::new();
+        odd.insert(
+            "w".to_string(),
+            SshHostTomlConfig {
+                identity_file: Some("#ci-key".into()),
+                identity_agent: Some(r"C:\agent".into()),
+                ..Default::default()
+            },
+        );
+        let (body, _) = render_hosts(&odd).unwrap();
+        assert!(body.contains("  IdentityFile \"#ci-key\"\n"), "{body}");
+        assert!(body.contains(r"  IdentityAgent C:\\agent"), "{body}");
     }
 
     #[test]

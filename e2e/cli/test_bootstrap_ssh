@@ -64,6 +64,8 @@ assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "removes 1 key(s) the 
 assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "old-disk-key"
 assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "-$B old-disk-key"
 assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "would write file $HOME/.ssh/authorized_keys.mise-backup-"
+# the parent's --dry-run reaches the subcommand too
+assert_contains "mise bootstrap --dry-run ssh apply --yes 2>&1" "would write file $keys"
 assert_contains "cat '$keys'" "old-disk-key"
 
 # over SSH, a declared key that is authorized now keeps the session safe

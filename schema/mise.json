@@ -10787,7 +10787,7 @@
                   "port": {
                     "type": "integer",
                     "description": "Port: the port to connect to",
-                    "minimum": 0,
+                    "minimum": 1,
                     "maximum": 65535
                   },
                   "identity_agent": {
@@ -10807,6 +10807,26 @@
                     "$ref": "#/$defs/os_filter"
                   }
                 },
+                "anyOf": [
+                  {
+                    "required": ["hostname"]
+                  },
+                  {
+                    "required": ["user"]
+                  },
+                  {
+                    "required": ["port"]
+                  },
+                  {
+                    "required": ["identity_agent"]
+                  },
+                  {
+                    "required": ["identity_file"]
+                  },
+                  {
+                    "required": ["identities_only"]
+                  }
+                ],
                 "additionalProperties": false
               },
               "propertyNames": {

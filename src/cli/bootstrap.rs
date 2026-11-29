@@ -2213,6 +2213,14 @@ impl Bootstrap {
             {
                 apply.dry_run = true;
             }
+            // nor `mise bootstrap --dry-run ssh apply` the keys
+            if self.dry_run
+                && let Commands::Ssh(BootstrapSsh {
+                    command: BootstrapSshCommands::Apply(apply),
+                }) = &mut command
+            {
+                apply.dry_run = true;
+            }
             return command.run().await;
         }
         if self.save_env {

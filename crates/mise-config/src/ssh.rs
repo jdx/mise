@@ -57,12 +57,22 @@ pub enum AuthorizedKeysMode {
 
 /// one Host entry in ~/.ssh/config
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, JsonSchema)]
+// an entry must write at least one option; `os` alone writes nothing
+#[schemars(extend("anyOf" = [
+    {"required": ["hostname"]},
+    {"required": ["user"]},
+    {"required": ["port"]},
+    {"required": ["identity_agent"]},
+    {"required": ["identity_file"]},
+    {"required": ["identities_only"]}
+]))]
 pub struct SshHostTomlConfig {
     /// HostName: the real host name or address to connect to
     pub hostname: Option<String>,
     /// User: the user to log in as
     pub user: Option<String>,
     /// Port: the port to connect to
+    #[schemars(range(min = 1))]
     pub port: Option<u16>,
     /// IdentityAgent: the agent socket to use, such as ~/.ssh/tpm-agent.sock; "secretive" and "1password" name those apps' macOS sockets, and "none" turns the agent off
     pub identity_agent: Option<String>,
