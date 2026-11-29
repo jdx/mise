@@ -173,6 +173,7 @@ impl MacosFirewallRequest {
     /// now, when it has been read: turning the firewall on keeps the settings
     /// this config does not declare, so those count too.
     pub fn validate_safety(&self, live: Option<&MacosFirewallLive>) -> Result<()> {
+        self.check_app_conflicts(live)?;
         if self.allow_lockout || self.over_ssh == Some(false) {
             return Ok(());
         }
@@ -187,6 +188,31 @@ impl MacosFirewallRequest {
                 "refusing [bootstrap.macos.firewall]: {risk}, and mise could not tell whether it runs over SSH; set allow_lockout = true to acknowledge the lockout risk"
             ),
         }
+    }
+
+    /// Refuse two rules that disagree about one application: two paths to the same file, or two
+    /// paths the firewall lists as one entry. Each apply would undo the other's change.
+    fn check_app_conflicts(&self, live: Option<&MacosFirewallLive>) -> Result<()> {
+        let apps = self.apps.iter().collect::<Vec<_>>();
+        for (i, (a, rule_a)) in apps.iter().enumerate() {
+            for (b, rule_b) in &apps[i + 1..] {
+                if rule_a == rule_b {
+                    continue;
+                }
+                let same_entry = live.is_some_and(|live| {
+                    matches!(
+                        (live_rule(live, a), live_rule(live, b)),
+                        (Some((x, _)), Some((y, _))) if x == y
+                    )
+                });
+                if same_entry || same_file(a, b) {
+                    bail!(
+                        "[bootstrap.macos.firewall] lists '{a}' and '{b}', which are the same application, with different rules"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lockout_risk(&self, live: Option<&MacosFirewallLive>) -> Option<String> {
@@ -266,7 +292,9 @@ impl MacosFirewallRequest {
         None
     }
 
-    fn desired_description(&self) -> String {
+    /// `downloaded_unreported` is set when this macOS reports no downloaded-signed setting, which
+    /// apply then leaves alone; both sides of the plan say so rather than show a lasting change.
+    fn desired_description(&self, downloaded_unreported: bool) -> String {
         let mut parts = vec![
             match self.state {
                 MacosFirewallState::Enabled => "enabled",
@@ -282,7 +310,11 @@ impl MacosFirewallRequest {
         flag("block all", self.block_all);
         flag("stealth", self.stealth_mode);
         flag("allow signed", self.allow_signed);
-        flag("allow downloaded signed", self.allow_signed_downloaded);
+        if downloaded_unreported && self.allow_signed_downloaded.is_some() {
+            parts.push(DOWNLOADED_UNREPORTED.to_string());
+        } else {
+            flag("allow downloaded signed", self.allow_signed_downloaded);
+        }
         parts.join("; ")
     }
 
@@ -370,7 +402,11 @@ impl MacosFirewallRequest {
     }
 
     pub fn plans(&self) -> Vec<ResourcePlan> {
-        let desired = self.desired_description();
+        let downloaded_unreported = matches!(
+            &self.inspection,
+            Some(Ok(live)) if live.allow_signed_downloaded.is_none()
+        );
+        let desired = self.desired_description(downloaded_unreported);
         let live = match &self.inspection {
             None => Err("not inspected".to_string()),
             Some(Err(reason)) => Err(format!("unavailable: {reason}")),
@@ -414,6 +450,9 @@ impl MacosFirewallRequest {
             self.allow_signed_downloaded,
             live.allow_signed_downloaded,
         );
+        if downloaded_unreported && self.allow_signed_downloaded.is_some() {
+            current.push(DOWNLOADED_UNREPORTED.to_string());
+        }
         let mut plans = vec![ResourcePlan::new(
             policy_id(),
             current.join("; "),
@@ -444,6 +483,8 @@ impl MacosFirewallRequest {
         plans
     }
 }
+
+const DOWNLOADED_UNREPORTED: &str = "allow downloaded signed not reported by this macOS";
 
 /// The command that turns the firewall on, which apply runs last and only after reading back
 /// that every other change took.
@@ -918,6 +959,28 @@ Automatically allow downloaded signed software DISABLED.\n";
 
     #[cfg(unix)]
     #[test]
+    fn refuses_conflicting_rules_for_one_application() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("node");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (target, link) = (target.to_str().unwrap(), link.to_str().unwrap());
+        let conflict = request(
+            &format!("apps = {{ \"{target}\" = \"allow\", \"{link}\" = \"block\" }}"),
+            Some(false),
+        );
+        let err = conflict.validate_safety(None).unwrap_err().to_string();
+        assert!(err.contains("same application"), "{err}");
+        let agree = request(
+            &format!("apps = {{ \"{target}\" = \"allow\", \"{link}\" = \"allow\" }}"),
+            Some(false),
+        );
+        assert!(agree.validate_safety(None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn matches_a_live_rule_listed_under_the_symlink_target() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Cellar-node");
@@ -1116,13 +1179,22 @@ Automatically allow downloaded signed software DISABLED.\n";
 
     #[test]
     fn leaves_a_setting_this_macos_does_not_report() {
-        let request = request("allow_signed_downloaded = false", Some(false));
+        let mut request = request("allow_signed_downloaded = false", Some(false));
         let old = MacosFirewallLive {
             enabled: true,
             allow_signed_downloaded: None,
             ..live()
         };
         assert!(request.commands(&old).is_empty());
+        request.inspection = Some(Ok(old));
+        let plan = &request.plans()[0];
+        assert_eq!(plan.action, ResourceAction::Noop);
+        assert_eq!(plan.current, plan.desired);
+        assert!(
+            plan.desired.contains(DOWNLOADED_UNREPORTED),
+            "{}",
+            plan.desired
+        );
     }
 
     #[test]

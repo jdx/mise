@@ -268,8 +268,11 @@ as the Linux firewall.
 
 mise reads everything back from `socketfilterfw`, so it keeps no record of what
 it applied. Declaring the section turns the firewall on unless you set
-`state = "disabled"`, as on Linux. Every other option you leave out, and an
-application you do not list, stay as they are; deleting a line from the config changes nothing on the Mac. When
+`state = "disabled"`, as on Linux. Every other option that the merged config
+leaves out, and an application it does not list, stay as they are. `state` is
+the exception: it defaults to `"enabled"`, so deleting `state = "disabled"`
+turns the firewall on at the next apply. Deleting a local line can also expose
+a value that an inherited config sets. When
 several config files declare `[bootstrap.macos.firewall]`, the most local value
 of each key wins, and `apps` merge by path.
 
@@ -292,9 +295,13 @@ Three settings can still cut off SSH:
   `/usr/libexec/sshd-session` in `apps`.
 
 When mise runs over SSH, or cannot tell whether it does, it refuses each of
-these unless `state = "disabled"` or `allow_lockout = true`. `block_all = true`
-is refused even with `state = "disabled"`, because setting block all turns the
-firewall back on in older macOS versions. With `state = "disabled"`, apply
+these unless `state = "disabled"` or `allow_lockout = true`. With
+`state = "disabled"`, `block_all = true` is still refused when apply would have
+to turn block all on, because setting it turns the firewall back on in older
+macOS versions; a Mac that already has block all set passes. Older macOS
+versions keep block all as a firewall state that turning the firewall off
+clears, so there `block_all = true` and `state = "disabled"` cannot both hold,
+and apply reports that. With `state = "disabled"`, apply
 turns the firewall off and confirms it is off before it makes any other change,
 and turns it off again if a change turned it back on. When the firewall
 is off, mise also checks the settings that turning it on keeps from the Mac, so
@@ -332,8 +339,9 @@ network.
 `socketfilterfw` reports its settings to any user. `apply` runs the changes as
 root through `sudo`, then reads the firewall again and fails if a setting did
 not change, for example because a configuration profile manages the firewall.
-An application in `apps` must exist when `apply` runs, so install it earlier in
-the same `mise bootstrap`.
+An application marked `"allow"` or `"block"` must exist when `apply` runs, so
+install it earlier in the same `mise bootstrap`. An `"absent"` rule does not
+need the application, so you can remove the rule of one already uninstalled.
 
 ## Other platforms
 
@@ -342,7 +350,9 @@ macOS. Elsewhere, `mise bootstrap` and `mise bootstrap plan` skip the section
 with the warning `ignoring [bootstrap.linux.firewall] on non-Linux host` or
 `ignoring [bootstrap.macos.firewall] on non-macOS host`.
 `mise bootstrap firewall apply` fails on a Mac whose config has only
-`[bootstrap.linux.firewall]`, and on Windows.
+`[bootstrap.linux.firewall]`, and on Windows when the config declares either
+section. With no firewall section, it reports that no bootstrap firewall is
+configured and succeeds.
 
 mise still parses both sections on every platform. An invalid value, such as
 `backend = "iptables"`, is an error on a Mac that loads the config, not only on

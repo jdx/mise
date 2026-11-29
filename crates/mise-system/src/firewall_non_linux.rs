@@ -320,13 +320,39 @@ fn apply_disabled(
         // global state. Setting it again would turn the firewall back on, so check again.
         macos.validate_safety(Some(&live))?;
     }
+    let mut result = Ok(());
     for args in macos.commands(&live) {
-        socketfilterfw(&args)?;
+        if let Err(err) = socketfilterfw(&args) {
+            result = Err(err);
+            break;
+        }
     }
-    if inspect_live()?.enabled {
-        socketfilterfw(&turn_off)?;
+    // Read only the global state to decide whether to turn the firewall off again, and turn it
+    // off when even that cannot be read: an extra `--setglobalstate off` is harmless.
+    let turned_back_on = socketfilterfw(&["--getglobalstate"])
+        .and_then(|output| macos_firewall::parse_global_state(&output))
+        .unwrap_or(true);
+    if turned_back_on && let Err(off_err) = socketfilterfw(&turn_off) {
+        return Err(match result {
+            Ok(()) => off_err,
+            Err(err) => eyre::eyre!(
+                "{err}; turning the Application Firewall off again also failed: {off_err}"
+            ),
+        });
     }
-    let remaining = macos.commands(&inspect_live()?);
+    result?;
+    let after = inspect_live()?;
+    if after.enabled {
+        bail!(
+            "the Application Firewall stayed on after --setglobalstate off; a configuration profile may manage it"
+        );
+    }
+    let remaining = macos.commands(&after);
+    if turned_back_on && remaining == [vec!["--setblockall".to_string(), "on".to_string()]] {
+        bail!(
+            "this macOS keeps block all as a firewall state, which turning the firewall off clears: block_all = true cannot hold while state = \"disabled\"; remove block_all or enable the firewall"
+        );
+    }
     if !remaining.is_empty() {
         bail!(
             "the Application Firewall did not take these changes; a configuration profile may manage it: {}",
