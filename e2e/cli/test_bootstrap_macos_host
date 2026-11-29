@@ -27,7 +27,7 @@ if [[ $(uname) != Darwin ]]; then
   assert 'mise bootstrap macos defaults status --json | jq -r ".macos_power.available"' false
   assert 'mise bootstrap macos defaults status --json | jq -r ".macos_power.entries[1].value"' 1
   assert 'mise bootstrap macos defaults status --json | jq -r ".macos_expect.entries[0].name"' auto_login
-  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_defaults.entries[0].scope"' system
+  assert 'mise bootstrap macos defaults status --json | jq -r "[.macos_defaults.entries[] | select(.domain == \"com.mise.e2e-system-scope\") | .scope] | join(\",\")"' system
   assert_succeed 'mise bootstrap macos defaults apply --yes'
   exit 0
 fi

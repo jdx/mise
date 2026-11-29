@@ -179,13 +179,18 @@ fn status_with(expect: &MacosExpectTomlConfig, probe: &impl Probe) -> Result<Vec
         });
     }
     if let Some(expected) = expect.screen_lock {
-        let current = probe.screen_lock()?;
-        let on = screen_lock_is_on(&current);
+        let reported = probe.screen_lock()?;
+        let on = screen_lock_is_on(&reported);
+        let current = match on {
+            Some(_) => reported,
+            None if reported.is_empty() => "unknown (no output from sysadminctl)".to_string(),
+            None => format!("unknown ({reported})"),
+        };
         out.push(ExpectStatus {
             name: "screen_lock",
             expected: on_off(expected).into(),
             current,
-            ok: on == expected,
+            ok: on == Some(expected),
             fix: if expected {
                 "run `sysadminctl -screenLock immediate -password -` as this user, or turn on \"Require password after screen saver begins or display is turned off\" in System Settings > Lock Screen".into()
             } else {
@@ -201,15 +206,25 @@ fn on_off(value: bool) -> &'static str {
 }
 
 /// FileVault counts as on unless `fdesetup` says it is off and will stay off.
-/// Encryption or decryption in progress counts as on.
+/// Encryption or decryption in progress, and enablement deferred to the next
+/// login or restart, count as on.
 fn filevault_is_on(status: &str) -> bool {
-    !status.starts_with("FileVault is Off") || status.contains("will be enabled")
+    !status.starts_with("FileVault is Off")
+        || status.contains("will be enabled")
+        || status.contains("Deferred enablement")
 }
 
 /// `sysadminctl` says "screenLock is off" when no password is required, and
-/// names the delay otherwise.
-fn screen_lock_is_on(status: &str) -> bool {
-    !status.contains("screenLock is off")
+/// "screenLock delay is ..." when one is. Anything else is unknown, which
+/// passes neither expectation.
+fn screen_lock_is_on(status: &str) -> Option<bool> {
+    if status.contains("screenLock is off") {
+        Some(false)
+    } else if status.contains("screenLock delay is") {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 struct SystemProbe;
@@ -381,6 +396,34 @@ mod tests {
         assert!(filevault_is_on(
             "Decryption in progress: Percent completed = 40"
         ));
+        assert!(filevault_is_on(
+            "FileVault is Off. Deferred enablement appears to be active for user 'unknown'"
+        ));
         assert!(!filevault_is_on("FileVault is Off."));
+    }
+
+    #[test]
+    fn unrecognized_screen_lock_output_passes_nothing() {
+        assert_eq!(screen_lock_is_on("screenLock is off"), Some(false));
+        assert_eq!(
+            screen_lock_is_on("screenLock delay is immediate"),
+            Some(true)
+        );
+        assert_eq!(screen_lock_is_on(""), None);
+        for expected in [true, false] {
+            let probe = FakeProbe {
+                filevault: "FileVault is Off.",
+                auto_login_user: None,
+                kcpassword: false,
+                screen_lock: "",
+            };
+            let expect = MacosExpectTomlConfig {
+                screen_lock: Some(expected),
+                ..Default::default()
+            };
+            let statuses = status_with(&expect, &probe).unwrap();
+            assert!(!statuses[0].ok);
+            assert_eq!(statuses[0].current, "unknown (no output from sysadminctl)");
+        }
     }
 }

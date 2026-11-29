@@ -51,12 +51,16 @@ pub(crate) fn apply_macos_host(
     let checks = expect::from_config(config);
     if !checks.is_empty() {
         if expect::is_available() {
-            let statuses = expect::status(&checks)?;
-            let ok = statuses.iter().filter(|status| status.ok).count();
-            if ok > 0 {
-                info!("host checks: {ok} passed");
-            }
-            if let Err(err) = expect::ensure(&statuses) {
+            // a check that cannot run is reported like a failed one, after
+            // the rest of bootstrap has converged
+            let result = expect::status(&checks).and_then(|statuses| {
+                let ok = statuses.iter().filter(|status| status.ok).count();
+                if ok > 0 {
+                    info!("host checks: {ok} passed");
+                }
+                expect::ensure(&statuses)
+            });
+            if let Err(err) = result {
                 if dry_run {
                     warn!("{err}");
                 } else {
