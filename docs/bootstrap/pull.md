@@ -134,7 +134,9 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   the repository link into that copy. The first such part of each run
   replaces it, and each later part refreshes the files root's checkout has,
   so a relative [repository](/bootstrap/repos.html) cloned into it stays for
-  the rest of the run and is cloned again on the next. The account never
+  the rest of the run and is cloned again on the next. A dry run previews
+  from a separate copy, so it leaves the links alone but lists every linked
+  dotfile as changed. The account never
   reads root's checkout, and root never writes into
   a directory the account owns, so root never works in a Homebrew prefix or
   home directory that the account could redirect. The account's own global
