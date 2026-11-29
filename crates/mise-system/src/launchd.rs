@@ -42,6 +42,8 @@ pub struct LaunchdRequest {
     pub soft_resource_limits: Option<LaunchdResourceLimits>,
     pub hard_resource_limits: Option<LaunchdResourceLimits>,
     pub kickstart: bool,
+    /// Holds the reload of a loaded job until this check passes.
+    pub restart_when: Option<crate::restart_gate::RestartWhen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,7 @@ impl LaunchdRequest {
             }
             launch_events.insert(stream, Value::Dictionary(event_dict));
         }
+        let restart_when = crate::restart_gate::RestartWhen::from_toml(&job, config.restart_when)?;
         Ok(Self {
             label: format!("dev.mise.{name}"),
             name,
@@ -173,6 +176,7 @@ impl LaunchdRequest {
             soft_resource_limits: config.soft_resource_limits,
             hard_resource_limits: config.hard_resource_limits,
             kickstart: config.kickstart,
+            restart_when,
         })
     }
 }
@@ -222,8 +226,34 @@ pub async fn status(requests: &[LaunchdRequest]) -> Result<Vec<LaunchdStatus>> {
     Ok(out)
 }
 
-pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
+/// Install and load each agent. An agent with `restart_when` whose process
+/// is running is reloaded only once its check passes; the result names the
+/// agents a timed-out check left as they were.
+pub async fn apply(
+    requests: &[LaunchdRequest],
+    dry_run: bool,
+) -> Result<crate::restart_gate::Outcome> {
+    let mut gated = vec![];
     for req in requests {
+        match &req.restart_when {
+            Some(check) if is_running(&req.label).await? => {
+                gated.push(crate::restart_gate::Gated {
+                    name: req.to_string(),
+                    check: check.clone(),
+                    item: req.clone(),
+                })
+            }
+            _ => apply_one(req, dry_run).await?,
+        }
+    }
+    crate::restart_gate::apply_when_ready("launchd", gated, dry_run, |req| async move {
+        apply_one(&req, dry_run).await
+    })
+    .await
+}
+
+async fn apply_one(req: &LaunchdRequest, dry_run: bool) -> Result<()> {
+    {
         let path = plist_path(req);
         let domain = launchctl_domain();
         let target = format!("{domain}/{}", req.label);
@@ -271,7 +301,7 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
                     shell_words::join(["launchctl".to_string(), "kickstart".to_string(), target,])
                 );
             }
-            continue;
+            return Ok(());
         }
         std::fs::create_dir_all(launch_agents_dir())?;
         std::fs::write(&path, plist)?;
@@ -306,9 +336,14 @@ pub async fn apply(requests: &[LaunchdRequest], dry_run: bool) -> Result<()> {
 
 /// Whether the agent's process is currently running (not merely loaded).
 pub(crate) async fn is_running(label: &str) -> Result<bool> {
-    let target = format!("{}/{}", launchctl_domain(), label);
+    target_is_running(&format!("{}/{}", launchctl_domain(), label)).await
+}
+
+/// Whether the job `target`, such as `system/dev.mise.x`, has a running
+/// process. Like [`target_is_loaded`], this needs no privilege.
+pub(crate) async fn target_is_running(target: &str) -> Result<bool> {
     let output = tokio::process::Command::new("launchctl")
-        .args(["print", &target])
+        .args(["print", target])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1154,6 +1189,7 @@ mod tests {
             soft_resource_limits: None,
             hard_resource_limits: None,
             kickstart: false,
+            restart_when: None,
         };
         let plist = render_plist(&request).unwrap();
         let dict = match Value::from_reader_xml(Cursor::new(plist.as_slice())).unwrap() {
@@ -1275,6 +1311,7 @@ mod tests {
             soft_resource_limits: None,
             hard_resource_limits: None,
             kickstart: false,
+            restart_when: None,
         };
         let plist = render_plist(&request).unwrap();
         let dict = match Value::from_reader_xml(Cursor::new(plist.as_slice())).unwrap() {

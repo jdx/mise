@@ -70,6 +70,7 @@ pub struct RemoteRunOptions {
     pub update: bool,
     pub prompt_secrets: bool,
     pub force_dotfiles: bool,
+    pub force_restart: bool,
     pub skip: Vec<String>,
     pub only: Vec<String>,
     pub keep_staging: bool,
@@ -928,6 +929,9 @@ async fn run_staged(
     }
     if options.force_dotfiles {
         argv.push("--force-dotfiles".to_string());
+    }
+    if options.force_restart {
+        argv.push("--force-restart".to_string());
     }
     for part in &options.skip {
         argv.extend(["--skip".to_string(), part.clone()]);

@@ -118,6 +118,9 @@ pub struct ServiceTomlConfig {
     /// start the service only after `mise bootstrap` installs [tools] and plugin packages; user scope only
     #[serde(default)]
     pub requires_tools: bool,
+    /// hold a restart or stop of the running service until a check passes
+    #[serde(default)]
+    pub restart_when: Option<crate::restart_when::RestartWhenTomlConfig>,
 }
 
 impl Default for ServiceTomlConfig {
@@ -135,6 +138,7 @@ impl Default for ServiceTomlConfig {
             environment: IndexMap::new(),
             working_directory: None,
             requires_tools: false,
+            restart_when: None,
         }
     }
 }

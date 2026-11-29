@@ -44,6 +44,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--exclude <PATTERN>`** — Another pattern to leave out of the archive; repeat for more
 - **`--fail-fast`** — Stop after the first failed target (the same as `--max-failures 1`)
 - **`--force-dotfiles`** — Overwrite files on each target that conflict with whole-file dotfile entries
+- **`--force-restart`** — Restart services on each target without waiting for their `restart_when` check
 - **`--host <[USER@]HOST>`** — SSH destination that is not in the inventory (`[user@]host`); repeat for more
 - **`-i --identity-file <PATH>`** — SSH identity file, overriding the inventory and SSH config
 - **`-n --dry-run`** — Show what would change on each target without changing it

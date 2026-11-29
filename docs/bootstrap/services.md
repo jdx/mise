@@ -138,18 +138,19 @@ again; for [remote bootstrap](/bootstrap/remote.html), pass `--install-mise`.
 
 ### User service options
 
-| Key                 | Values                                                                                  | Default                                       |
-| ------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------- |
-| `scope`             | `"user"` or `"system"`                                                                  | `"user"` with `builtin`, otherwise `"system"` |
-| `command`           | Command line to run                                                                     | Required unless `builtin` is set              |
-| `builtin`           | `"history-watch"` or `"tool-update"`                                                    |                                               |
-| `description`       | Text the service manager shows                                                          |                                               |
-| `restart`           | `"on-failure"`, `"always"`, or `"never"`                                                | `"on-failure"`                                |
-| `environment`       | Table of environment variables, such as `{ LOG_LEVEL = "info" }`                        |                                               |
-| `working_directory` | Directory to run in; `~` is expanded                                                    |                                               |
-| `state`             | `"running"`, `"stopped"` (installed but not running), or `"absent"`                     | `"running"`                                   |
-| `enabled`           | `true` starts the service at login                                                      | `true`                                        |
-| `requires_tools`    | `true` starts the service after `mise bootstrap` installs `[tools]` and plugin packages | `false`                                       |
+| Key                 | Values                                                                                                             | Default                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
+| `scope`             | `"user"` or `"system"`                                                                                             | `"user"` with `builtin`, otherwise `"system"` |
+| `command`           | Command line to run                                                                                                | Required unless `builtin` is set              |
+| `builtin`           | `"history-watch"` or `"tool-update"`                                                                               |                                               |
+| `description`       | Text the service manager shows                                                                                     |                                               |
+| `restart`           | `"on-failure"`, `"always"`, or `"never"`                                                                           | `"on-failure"`                                |
+| `environment`       | Table of environment variables, such as `{ LOG_LEVEL = "info" }`                                                   |                                               |
+| `working_directory` | Directory to run in; `~` is expanded                                                                               |                                               |
+| `state`             | `"running"`, `"stopped"` (installed but not running), or `"absent"`                                                | `"running"`                                   |
+| `enabled`           | `true` starts the service at login                                                                                 | `true`                                        |
+| `requires_tools`    | `true` starts the service after `mise bootstrap` installs `[tools]` and plugin packages                            | `false`                                       |
+| `restart_when`      | A check that must pass before mise restarts the running service; see [Restart only when it is safe](#restart-when) |                                               |
 
 `command`, `builtin`, `description`, `restart`, `environment`,
 `working_directory`, `requires_tools`, and `state = "absent"` apply only to user
@@ -268,12 +269,13 @@ install the package or write the file first.
 
 ### System service options
 
-| Key         | Values                                                      | Default               |
-| ----------- | ----------------------------------------------------------- | --------------------- |
-| `state`     | `"running"`, `"stopped"`, or `"unchanged"`                  | `"running"`           |
-| `enabled`   | `true` starts the unit at boot                              | `true`                |
-| `masked`    | `true` prevents the unit from starting at all               | `false`               |
-| `on_change` | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"` | `"reload_or_restart"` |
+| Key            | Values                                                                                                                            | Default               |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `state`        | `"running"`, `"stopped"`, or `"unchanged"`                                                                                        | `"running"`           |
+| `enabled`      | `true` starts the unit at boot                                                                                                    | `true`                |
+| `masked`       | `true` prevents the unit from starting at all                                                                                     | `false`               |
+| `on_change`    | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"`                                                                       | `"reload_or_restart"` |
+| `restart_when` | A check that must pass before mise reloads, restarts, or stops the active unit; see [Restart only when it is safe](#restart-when) |                       |
 
 ### Reload a service when its files change
 
@@ -337,6 +339,72 @@ mise does not guess when a unit is missing, systemd is unavailable, or a unit
 cannot be enabled, such as a static unit. Status and plans report the service
 as `unknown`, and apply fails instead of running a command that might not be
 safe.
+
+## Restart only when it is safe {#restart-when}
+
+Applying a changed service restarts its running process, which interrupts
+whatever it is doing: a CI runner loses its job, a queue worker its message.
+`restart_when` names a command that must exit 0 before mise restarts, reloads,
+or stops a running service. mise runs it until it passes, then applies the
+service:
+
+```toml
+[bootstrap.macos.launchd.daemons."ci.actions-runner"]
+user = "mise-ci"
+program = "/opt/mise-ci/actions-runner/run.sh"
+run_at_load = true
+keep_alive = true
+# the runner runs Runner.Worker only while it has a job
+restart_when = { run = "! pgrep -f '^/opt/mise-ci/actions-runner/bin/Runner.Worker'", timeout = "15m", on_timeout = "skip" }
+```
+
+| Key          | Values                                                                   | Default  |
+| ------------ | ------------------------------------------------------------------------ | -------- |
+| `run`        | Shell command that exits 0 when the service may be restarted             | Required |
+| `timeout`    | How long to keep checking, such as `"15m"` or `"1h"`                     | `"15m"`  |
+| `interval`   | How long to wait between checks                                          | `"10s"`  |
+| `on_timeout` | `"fail"` or `"skip"`: what happens when the check has not passed in time | `"fail"` |
+
+The check runs only when applying the entry would interrupt a running
+process. A service that is not running, or that is installed for the first
+time, is applied at once. Every other entry in the same section is applied
+first; the waiting ones are then checked together, and each one restarts as
+soon as its own check passes, so several waiting services do not wait for one
+another.
+
+When the timeout passes, mise leaves the service as it is, still running its
+old definition. With `on_timeout = "fail"`, the apply fails after the other
+entries are applied. With `"skip"`, mise warns, lists the service in the
+summary at the end of `mise bootstrap`, and succeeds. Either way, status still
+reports the service as changed, so the next apply checks again.
+
+To restart without waiting, interrupting the work, pass `--force-restart` to
+`mise bootstrap`, `mise bootstrap remote`, or the section's `apply` command:
+
+```sh
+mise bootstrap --force-restart
+mise bootstrap macos launchd-daemons apply --force-restart
+```
+
+`--dry-run` runs no check. It prints the wait before the service's commands,
+such as ``wait until `true` exits 0 (every 10s, up to 15m, then fail) before
+restarting docker.service``, and [`mise bootstrap plan`](/cli/bootstrap/plan.html)
+adds `a restart waits until ...` to the service's desired state.
+
+The command runs with `sh -c` (`cmd /C` on Windows) as the user who runs mise,
+not as root or the service's account, so a LaunchDaemon's check sees what that
+user can see; `pgrep` and most health endpoints need no privileges. Its output
+goes to the debug log; run with `MISE_DEBUG=1` to see it.
+
+`restart_when` works in `[bootstrap.services]` (user services, system
+services, and existing user units), in
+[`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html) services (not
+timers), and in [`[bootstrap.macos.launchd.agents]` and
+`.daemons`](/bootstrap/launchd.html). A system service that a managed file
+[notifies](/bootstrap/files.html#restart-a-service-after-a-change) is reloaded
+only in the run that changed the file: if its check times out with
+`on_timeout = "skip"`, a later run does not reload it, so reload it yourself
+with `systemctl reload-or-restart`.
 
 ## How configs combine
 

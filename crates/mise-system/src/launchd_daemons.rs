@@ -398,9 +398,38 @@ pub(crate) fn describe(step: Step, request: &LaunchdDaemonRequest) -> String {
     }
 }
 
-/// Apply each daemon's [`steps`]; with `dry_run`, print them instead.
-pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<()> {
-    for mut status in statuses {
+/// Apply each daemon's [`steps`]; with `dry_run`, print them instead. A
+/// daemon with `restart_when` whose running process the steps would stop is
+/// changed only once its check passes; the result names the daemons a
+/// timed-out check left as they were.
+pub async fn apply(
+    statuses: Vec<LaunchdDaemonStatus>,
+    dry_run: bool,
+) -> Result<crate::restart_gate::Outcome> {
+    let mut gated = vec![];
+    for status in statuses {
+        match &status.request.job.restart_when {
+            Some(check)
+                if steps(&status.state, status.loaded, false).contains(&Step::Bootout)
+                    && launchd::target_is_running(&status.request.target()).await? =>
+            {
+                gated.push(crate::restart_gate::Gated {
+                    name: status.request.to_string(),
+                    check: check.clone(),
+                    item: status,
+                })
+            }
+            _ => apply_one(status, dry_run).await?,
+        }
+    }
+    crate::restart_gate::apply_when_ready("launchd", gated, dry_run, |status| {
+        apply_one(status, dry_run)
+    })
+    .await
+}
+
+async fn apply_one(mut status: LaunchdDaemonStatus, dry_run: bool) -> Result<()> {
+    {
         if !dry_run {
             refresh(&mut status).await?;
         }

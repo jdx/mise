@@ -44,7 +44,7 @@ mise bootstrap services remove mise-history
 
 ## Subcommands
 
-- [`mise bootstrap services apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/services/apply.html)
+- [`mise bootstrap services apply [FLAGS]`](/cli/bootstrap/services/apply.html)
 - [`mise bootstrap services remove [-n --dry-run] <NAME>`](/cli/bootstrap/services/remove.html)
 - [`mise bootstrap services status [-J --json] [--missing]`](/cli/bootstrap/services/status.html)
 

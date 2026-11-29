@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::host::Config;
 use crate::launchd::{self, LaunchdRequest, LaunchdState, LaunchdTomlConfig};
 use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
+use crate::restart_gate::{self, Gated};
 use crate::scheduled_tasks::{self, ScheduledTaskRequest, ScheduledTaskState};
 use crate::services_common::{
     ServiceRestart, ServiceState, ServiceTomlConfig, compose_user_declarations,
@@ -69,6 +70,8 @@ pub struct UserServiceRequest {
     pub state: ServiceState,
     pub enabled: bool,
     pub origin: Option<ResourceOrigin>,
+    /// Holds a restart or removal of the running service until this check passes.
+    pub restart_when: Option<crate::restart_gate::RestartWhen>,
 }
 
 impl UserServiceRequest {
@@ -153,6 +156,10 @@ impl UserServiceRequest {
         // per service, the way the builtin case is: a staged binary is a
         // whole-host condition, and failing the render would take every
         // other bootstrap resource down with this one.
+        let restart_when = crate::restart_gate::RestartWhen::from_toml(
+            &format!("user service '{name}'"),
+            config.restart_when,
+        )?;
         let launcher = executable.map(|exe| exe.to_string_lossy().to_string());
         if cfg!(windows)
             && !config.environment.is_empty()
@@ -179,6 +186,7 @@ impl UserServiceRequest {
             state: config.state,
             enabled: config.enabled,
             origin,
+            restart_when,
         })
     }
 
@@ -481,10 +489,16 @@ impl UserServiceStatus {
     }
 
     pub fn plan(&self) -> ResourcePlan {
+        let mut desired = self.desired.clone();
+        if let Some(check) = &self.request.restart_when
+            && self.action == ResourceAction::Update
+        {
+            desired.push_str(&format!("; a restart waits {}", check.describe()));
+        }
         let plan = ResourcePlan::new(
             ResourceId::new("user-service", &self.name),
             self.current.clone(),
-            self.desired.clone(),
+            desired,
             self.action,
         );
         match &self.request.origin {
@@ -789,13 +803,48 @@ pub async fn apply(
             return Ok(None);
         }
     }
-    for (request, restart) in &targets {
-        apply_one(request, *restart, dry_run).await?;
+    // A service whose restart waits for its `restart_when` check is applied
+    // after the others, as soon as its check passes.
+    let mut gated = vec![];
+    for (request, restart) in targets {
+        match &request.restart_when {
+            Some(check) if is_running(&request).await? => gated.push(Gated {
+                name: request.name.clone(),
+                check: check.clone(),
+                item: (request, restart),
+            }),
+            _ => apply_one(&request, restart, dry_run).await?,
+        }
     }
+    let outcome = restart_gate::apply_when_ready(
+        "user services",
+        gated,
+        dry_run,
+        |(request, restart)| async move { apply_one(&request, restart, dry_run).await },
+    )
+    .await?;
     if !dry_run {
-        info!("user services: applied {}", list.join(", "));
+        let applied = list
+            .into_iter()
+            .filter(|name| !outcome.held.contains(name))
+            .collect::<Vec<_>>();
+        if !applied.is_empty() {
+            info!("user services: applied {}", applied.join(", "));
+        }
     }
     Ok(None)
+}
+
+/// Whether the service's process is running now, so that applying it would
+/// restart or stop it.
+async fn is_running(request: &UserServiceRequest) -> Result<bool> {
+    if cfg!(target_os = "linux") {
+        systemd::is_active(&format!("dev.mise.{}.service", request.name)).await
+    } else if cfg!(target_os = "macos") {
+        launchd::is_running(&format!("dev.mise.{}", request.name)).await
+    } else {
+        scheduled_tasks::is_running(&request.scheduled_task_request().task).await
+    }
 }
 
 /// Whether applying a service must restart its process even when nothing
@@ -815,10 +864,14 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
     }
     if cfg!(target_os = "linux") {
         // `systemctl restart` restarts a running unit whatever changed
-        systemd::apply(&[request.systemd_request()?], dry_run).await
+        systemd::apply(&[request.systemd_request()?], dry_run)
+            .await
+            .map(|_| ())
     } else if cfg!(target_os = "macos") {
         // an apply boots the agent out and back in, which restarts it
-        launchd::apply(&[request.launchd_request()?], dry_run).await
+        launchd::apply(&[request.launchd_request()?], dry_run)
+            .await
+            .map(|_| ())
     } else {
         // Task Scheduler keeps a running instance across an unchanged
         // registration, so a forced restart has to end and run it

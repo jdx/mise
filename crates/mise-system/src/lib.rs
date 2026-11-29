@@ -110,6 +110,7 @@ pub mod remote_status;
 pub mod remote_sudo;
 pub mod repos;
 pub mod resources;
+pub mod restart_gate;
 pub(crate) mod scheduled_tasks;
 pub mod secrets;
 pub mod service_exec;

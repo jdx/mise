@@ -68,6 +68,7 @@ use serde::{Deserialize, Serialize};
                 {"required": ["working_directory"]},
                 {"required": ["restart"]},
                 {"required": ["restart_sec"]},
+                {"required": ["restart_when"]},
                 {"required": ["standard_output"]},
                 {"required": ["standard_error"]}
             ]
@@ -200,6 +201,9 @@ pub struct SystemdTomlConfig {
     /// restart the unit after writing it; when false, stop the unit after writing it
     #[serde(default = "default_start")]
     pub start: bool,
+    /// hold a restart or stop of the active unit until a check passes; services only
+    #[serde(default)]
+    pub restart_when: Option<crate::restart_when::RestartWhenTomlConfig>,
     /// write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement
     #[serde(default)]
     pub wanted_by: Option<Vec<String>>,

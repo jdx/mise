@@ -9331,6 +9331,34 @@
                 "type": "boolean",
                 "description": "start the service only after `mise bootstrap` installs [tools] and plugin packages; user scope only",
                 "default": false
+              },
+              "restart_when": {
+                "type": "object",
+                "description": "hold a restart or stop of the running service until a check passes",
+                "additionalProperties": false,
+                "properties": {
+                  "run": {
+                    "type": "string",
+                    "description": "shell command that exits 0 when the service may be restarted; run with `sh -c` (`cmd /C` on Windows) as the user who runs mise",
+                    "minLength": 1
+                  },
+                  "timeout": {
+                    "type": "string",
+                    "description": "how long to keep running the check before giving up, such as \"15m\"",
+                    "default": "15m"
+                  },
+                  "interval": {
+                    "type": "string",
+                    "description": "how long to wait between checks, such as \"10s\"",
+                    "default": "10s"
+                  },
+                  "on_timeout": {
+                    "type": "string",
+                    "description": "what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending",
+                    "enum": ["fail", "skip"]
+                  }
+                },
+                "required": ["run"]
               }
             },
             "not": {
@@ -9948,6 +9976,34 @@
                         "type": "boolean",
                         "description": "run `launchctl kickstart` after loading the job",
                         "default": false
+                      },
+                      "restart_when": {
+                        "type": "object",
+                        "description": "hold a reload of the loaded job until a check passes",
+                        "additionalProperties": false,
+                        "properties": {
+                          "run": {
+                            "type": "string",
+                            "description": "shell command that exits 0 when the service may be restarted; run with `sh -c` (`cmd /C` on Windows) as the user who runs mise",
+                            "minLength": 1
+                          },
+                          "timeout": {
+                            "type": "string",
+                            "description": "how long to keep running the check before giving up, such as \"15m\"",
+                            "default": "15m"
+                          },
+                          "interval": {
+                            "type": "string",
+                            "description": "how long to wait between checks, such as \"10s\"",
+                            "default": "10s"
+                          },
+                          "on_timeout": {
+                            "type": "string",
+                            "description": "what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending",
+                            "enum": ["fail", "skip"]
+                          }
+                        },
+                        "required": ["run"]
                       }
                     },
                     "required": ["program"],
@@ -10117,6 +10173,34 @@
                         "type": "boolean",
                         "description": "run `launchctl kickstart` after loading the job",
                         "default": false
+                      },
+                      "restart_when": {
+                        "type": "object",
+                        "description": "hold a reload of the loaded job until a check passes",
+                        "additionalProperties": false,
+                        "properties": {
+                          "run": {
+                            "type": "string",
+                            "description": "shell command that exits 0 when the service may be restarted; run with `sh -c` (`cmd /C` on Windows) as the user who runs mise",
+                            "minLength": 1
+                          },
+                          "timeout": {
+                            "type": "string",
+                            "description": "how long to keep running the check before giving up, such as \"15m\"",
+                            "default": "15m"
+                          },
+                          "interval": {
+                            "type": "string",
+                            "description": "how long to wait between checks, such as \"10s\"",
+                            "default": "10s"
+                          },
+                          "on_timeout": {
+                            "type": "string",
+                            "description": "what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending",
+                            "enum": ["fail", "skip"]
+                          }
+                        },
+                        "required": ["run"]
                       }
                     },
                     "required": ["program"],
@@ -10495,6 +10579,34 @@
                         "description": "restart the unit after writing it; when false, stop the unit after writing it",
                         "default": true
                       },
+                      "restart_when": {
+                        "type": "object",
+                        "description": "hold a restart or stop of the active unit until a check passes; services only",
+                        "additionalProperties": false,
+                        "properties": {
+                          "run": {
+                            "type": "string",
+                            "description": "shell command that exits 0 when the service may be restarted; run with `sh -c` (`cmd /C` on Windows) as the user who runs mise",
+                            "minLength": 1
+                          },
+                          "timeout": {
+                            "type": "string",
+                            "description": "how long to keep running the check before giving up, such as \"15m\"",
+                            "default": "15m"
+                          },
+                          "interval": {
+                            "type": "string",
+                            "description": "how long to wait between checks, such as \"10s\"",
+                            "default": "10s"
+                          },
+                          "on_timeout": {
+                            "type": "string",
+                            "description": "what happens when the check has not passed within timeout: fail stops with an error, skip leaves the service as it is, running its old definition, and reports it as pending",
+                            "enum": ["fail", "skip"]
+                          }
+                        },
+                        "required": ["run"]
+                      },
                       "wanted_by": {
                         "type": "array",
                         "description": "write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement",
@@ -10648,6 +10760,9 @@
                             },
                             {
                               "required": ["restart_sec"]
+                            },
+                            {
+                              "required": ["restart_when"]
                             },
                             {
                               "required": ["standard_output"]

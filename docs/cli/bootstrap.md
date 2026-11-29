@@ -62,6 +62,9 @@ resource-level changes.
 - **`-y --yes`** — Skip confirmation prompts
 - **`--skip-dirty`** — Skip configured repositories with local changes instead of failing
 - **`--force-dotfiles`** — Overwrite existing files that conflict with whole-file dotfile entries
+- **`--force-restart`** — Restart services now instead of waiting for their `restart_when` check
+
+  A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. This flag restarts it right away, interrupting whatever the check waits for. See <https://mise.jdx.dev/bootstrap/services.html#restart-when>.
 - **`--prune-dotfiles`** — Remove files that dotfile groups deployed but no active entry deploys now
 
   The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.

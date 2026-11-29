@@ -184,6 +184,15 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     force_dotfiles: bool,
 
+    /// Restart services now instead of waiting for their `restart_when` check
+    ///
+    /// A service entry with `restart_when` is restarted or stopped only once
+    /// its check exits 0, such as one that says it has no work in progress.
+    /// This flag restarts it right away, interrupting whatever the check
+    /// waits for. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
+    #[usage(long)]
+    force_restart: bool,
+
     /// Remove files that dotfile groups deployed but no active entry deploys
     /// now
     ///
@@ -1346,6 +1355,10 @@ struct BootstrapServicesApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Restart services now instead of waiting for their `restart_when` check
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Uninstall a user-scope service
@@ -1594,6 +1607,10 @@ struct BootstrapRemote {
     /// Overwrite files on each target that conflict with whole-file dotfile entries
     #[usage(long)]
     force_dotfiles: bool,
+
+    /// Restart services on each target without waiting for their `restart_when` check
+    #[usage(long)]
+    force_restart: bool,
 
     /// SSH destination that is not in the inventory (`[user@]host`); repeat for more
     #[usage(long, value_name = "[USER@]HOST")]
@@ -2416,6 +2433,10 @@ struct BootstrapLaunchdApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Restart services now instead of waiting for their `restart_when` check
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured LaunchAgents
@@ -2460,6 +2481,10 @@ struct BootstrapLaunchdDaemonsApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Restart services now instead of waiting for their `restart_when` check
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured LaunchDaemons
@@ -2523,6 +2548,10 @@ struct BootstrapSystemdApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Restart services now instead of waiting for their `restart_when` check
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured systemd user units
@@ -2646,6 +2675,7 @@ impl Bootstrap {
     }
 
     pub(crate) async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         // Dotfiles subcommands handle their own notices; in particular,
         // a background watcher must leave them for a foreground command.
         let deliver_notices = self.command.is_none();
@@ -3616,6 +3646,9 @@ impl Bootstrap {
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
+        }
+        for held in system::restart_gate::take_held() {
+            follow_up.add_skipped(held);
         }
         follow_up.print()?;
         if let Some(err) = host_check_error {
@@ -5219,6 +5252,7 @@ impl BootstrapServicesRemove {
 
 impl BootstrapServicesApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap("bootstrap services apply", self.dry_run, self.run_inner()).await
     }
 
@@ -5526,6 +5560,7 @@ impl BootstrapRemote {
             update: self.update,
             prompt_secrets: self.prompt_secrets,
             force_dotfiles: self.force_dotfiles,
+            force_restart: self.force_restart,
             skip: self
                 .skip
                 .iter()
@@ -5748,6 +5783,7 @@ impl BootstrapRemote {
             exclude,
             fail_fast,
             force_dotfiles,
+            force_restart,
             host,
             identity_file,
             dry_run,
@@ -5789,6 +5825,7 @@ impl BootstrapRemote {
             ("--exclude", !exclude.is_empty()),
             ("--fail-fast", *fail_fast),
             ("--force-dotfiles", *force_dotfiles),
+            ("--force-restart", *force_restart),
             ("--host", !host.is_empty()),
             ("--identity-file", identity_file.is_some()),
             ("--dry-run", *dry_run),
@@ -8033,6 +8070,7 @@ impl BootstrapLaunchdCompat {
 
 impl BootstrapLaunchdApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap macos launchd-agents apply",
             self.dry_run,
@@ -8145,6 +8183,7 @@ impl BootstrapLaunchdDaemons {
 
 impl BootstrapLaunchdDaemonsApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap macos launchd-daemons apply",
             self.dry_run,
@@ -8271,6 +8310,7 @@ impl BootstrapSystemdCompat {
 
 impl BootstrapSystemdApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap linux systemd-units apply",
             self.dry_run,

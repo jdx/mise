@@ -66,6 +66,8 @@ pub struct SystemdRequest {
     pub start: bool,
     pub wanted_by: Vec<String>,
     pub state: SystemdUnitState,
+    /// Holds a restart or stop of the active unit until this check passes.
+    pub restart_when: Option<crate::restart_gate::RestartWhen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +179,7 @@ impl SystemdRequest {
                 (config.working_directory.is_some(), "working_directory"),
                 (config.restart.is_some(), "restart"),
                 (config.restart_sec.is_some(), "restart_sec"),
+                (config.restart_when.is_some(), "restart_when"),
                 (config.standard_output.is_some(), "standard_output"),
                 (config.standard_error.is_some(), "standard_error"),
             ]
@@ -212,6 +215,10 @@ impl SystemdRequest {
                 "service unit '{name}' has invalid `umask` value '{umask}'; expected an octal access mask from 0000 through 0777"
             );
         }
+        let restart_when = crate::restart_gate::RestartWhen::from_toml(
+            &format!("unit '{name}'"),
+            config.restart_when,
+        )?;
         let wanted_by = config.wanted_by.unwrap_or_else(|| match kind {
             SystemdUnitKind::Service => vec!["default.target".to_string()],
             SystemdUnitKind::Timer => vec!["timers.target".to_string()],
@@ -266,6 +273,7 @@ impl SystemdRequest {
             start: config.start,
             wanted_by,
             state: config.state,
+            restart_when,
         })
     }
 }
@@ -407,7 +415,35 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
     Ok(out)
 }
 
-pub async fn apply(requests: &[SystemdRequest], dry_run: bool) -> Result<()> {
+/// Write, enable, and restart or stop each unit. A unit with `restart_when`
+/// that is active is changed only once its check passes; the result names
+/// the units a timed-out check left as they were.
+pub async fn apply(
+    requests: &[SystemdRequest],
+    dry_run: bool,
+) -> Result<crate::restart_gate::Outcome> {
+    let mut now = vec![];
+    let mut gated = vec![];
+    for req in requests {
+        match &req.restart_when {
+            Some(check) if !req.is_absent() && is_active(&req.unit).await? => {
+                gated.push(crate::restart_gate::Gated {
+                    name: req.to_string(),
+                    check: check.clone(),
+                    item: req.clone(),
+                })
+            }
+            _ => now.push(req.clone()),
+        }
+    }
+    apply_now(&now, dry_run).await?;
+    crate::restart_gate::apply_when_ready("systemd", gated, dry_run, |req| async move {
+        apply_now(&[req], dry_run).await
+    })
+    .await
+}
+
+async fn apply_now(requests: &[SystemdRequest], dry_run: bool) -> Result<()> {
     let (absent, present): (Vec<_>, Vec<_>) = requests
         .iter()
         .cloned()
@@ -906,7 +942,7 @@ fn sudo_invoking_user() -> Option<String> {
     }
 }
 
-async fn is_active(unit: &str) -> Result<bool> {
+pub(crate) async fn is_active(unit: &str) -> Result<bool> {
     systemctl_status(&[
         "is-active".to_string(),
         "--quiet".to_string(),

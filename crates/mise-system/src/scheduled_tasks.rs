@@ -634,6 +634,11 @@ pub(crate) async fn remove_task(name: &str, dry_run: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether the task `task` (such as `mise\agent`) has a running instance.
+pub(crate) async fn is_running(task: &str) -> Result<bool> {
+    Ok(query(task).await?.is_some_and(|query| query.running))
+}
+
 struct Query {
     running: bool,
     disabled: bool,
