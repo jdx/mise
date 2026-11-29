@@ -156,6 +156,30 @@ mod tests {
         assert_eq!(rendered.environment["ROOT"], "/home/u/proj");
     }
 
+    /// A daemon's unknown keys reach `Templated` only once recorded, as
+    /// `launchd_daemons_from_config` does; then rendering drops them rather
+    /// than failing on a template in a key nothing reads.
+    #[test]
+    fn test_drops_a_daemons_unknown_keys_before_rendering() {
+        use crate::launchd_daemons::LaunchdDaemonTomlConfig;
+        let mut daemon: Templated<LaunchdDaemonTomlConfig> = toml::from_str(
+            r#"
+            program = "{{ config_root }}/bin/serve"
+            bogus = "{{ undefined_variable }}"
+            "#,
+        )
+        .unwrap();
+        daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+        assert_eq!(daemon.ignored_fields(), ["bogus"]);
+        let rendered = daemon
+            .render_with(&ctx(), Path::new("/home/u/proj/mise.toml"))
+            .unwrap();
+        assert_eq!(
+            rendered.job.program.as_deref(),
+            Some("/home/u/proj/bin/serve")
+        );
+    }
+
     #[test]
     fn test_leaves_non_template_values_alone() {
         let unit = templated(

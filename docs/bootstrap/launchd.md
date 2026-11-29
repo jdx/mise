@@ -309,7 +309,7 @@ plist is written through the same privileged helper as
 ```sh
 mise bootstrap macos launchd-daemons status            # state of each daemon
 mise bootstrap macos launchd-daemons status --json     # the same, as JSON
-mise bootstrap macos launchd-daemons status --missing  # exit 1 if any daemon is not loaded
+mise bootstrap macos launchd-daemons status --missing  # exit 1 if any daemon differs from the config
 mise bootstrap macos launchd-daemons apply --dry-run   # print the commands
 mise bootstrap macos launchd-daemons apply             # apply after a confirmation prompt
 ```
@@ -334,10 +334,10 @@ stop with an error that names the daemon when it does not.
 accounts only on Linux, so on macOS create a service account beforehand, for
 example in a [hook](/bootstrap.html#hooks) that runs before packages.
 
-A daemon gets neither your environment nor your home directory. Paths must be
-absolute: mise does not expand `~` in a daemon's `program`, `working_directory`,
-`stdout_path`, `stderr_path`, or `queue_directories`, and rejects a value that
-starts with it.
+A daemon gets neither your environment nor your home directory. Its
+`program`, `working_directory`, `stdout_path`, `stderr_path`, and
+`queue_directories` must be absolute paths: mise does not expand `~` for a
+daemon, and rejects a value that starts with `~` or is relative.
 
 ### Wait for a file before loading {#requires-paths}
 
@@ -347,7 +347,8 @@ exist before mise writes and loads the daemon. Until then, status reports it as
 `waiting for <path>`, apply leaves it alone, and it does not count as missing
 for `--missing`. Run apply again once the path exists, for example at the end
 of the script that installs the program. A path the current user cannot see is
-checked with `sudo`.
+checked with `sudo`, but only for a daemon that has to change: one that is
+already loaded with a matching plist is reported as `loaded` without checking.
 
 `requires_paths` is checked only by mise. It is not written to the plist, so
 once the daemon is loaded, launchd keeps running it even if a path goes away.

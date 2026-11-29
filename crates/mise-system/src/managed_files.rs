@@ -1194,6 +1194,15 @@ impl SystemFile {
         Ok(self.request.plan()?.action)
     }
 
+    /// Fail with the reason if the write would be refused, such as a
+    /// directory at the path, without changing anything.
+    pub(crate) fn check_writable(&mut self) -> Result<()> {
+        if self.request.inspection.is_none() {
+            self.inspect()?;
+        }
+        self.request.operation().map(|_| ())
+    }
+
     /// Write the file if [`Self::inspect`] found it different. Returns whether
     /// anything changed.
     pub(crate) fn write(&mut self) -> Result<bool> {

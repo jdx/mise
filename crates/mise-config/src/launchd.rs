@@ -99,7 +99,9 @@ pub struct LaunchdDaemonTomlConfig {
     pub group: Option<String>,
     /// absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop
     #[serde(default)]
-    #[schemars(inner(length(min = 1), regex(pattern = r"^/")))]
+    // A template is allowed here, as in `queue_directories`; mise checks the
+    // rendered path is absolute.
+    #[schemars(inner(length(min = 1), regex(pattern = r"^(?:/|\{[{%])")))]
     pub requires_paths: Vec<String>,
     #[serde(flatten)]
     pub job: LaunchdTomlConfig,

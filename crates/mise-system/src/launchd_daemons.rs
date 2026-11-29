@@ -11,7 +11,7 @@
 //! job is loaded, so before a loaded daemon's plist changes, the job is
 //! booted out and waited for; the new plist is then bootstrapped.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eyre::{Result, bail};
@@ -121,6 +121,11 @@ impl LaunchdDaemonRequest {
                      as you, so mise does not expand it; write the absolute path"
                 );
             }
+            // launchd resolves a relative path against `/`, not the config's
+            // directory, so it would not mean what it says
+            if !value.starts_with('/') {
+                bail!("{job} `{field}` '{value}' must be an absolute path");
+            }
         }
         let mut requires_paths = vec![];
         for path in config.requires_paths {
@@ -186,7 +191,9 @@ fn principal(job: &str, field: &str, value: Option<String>) -> Result<Option<Str
 
 /// The plist path mise uses for the daemon labeled `label`.
 pub fn plist_path(label: &str) -> PathBuf {
-    Path::new(LAUNCH_DAEMONS_DIR).join(format!("{label}.plist"))
+    // joined as a string: this is a path on the Mac launchd runs on, which
+    // `Path::join` would spell with `\` on Windows
+    PathBuf::from(format!("{LAUNCH_DAEMONS_DIR}/{label}.plist"))
 }
 
 pub(crate) fn render_plist(request: &LaunchdDaemonRequest) -> Result<Vec<u8>> {
@@ -257,9 +264,15 @@ pub async fn status(requests: &[LaunchdDaemonRequest]) -> Result<Vec<LaunchdDaem
     for request in requests {
         let loaded = launchd::target_is_loaded(&request.target()).await?;
         let mut file = request.system_file()?;
-        let state = match missing_required_path(request)? {
-            Some(path) => LaunchdDaemonState::Waiting(path),
-            None => file_state(file.inspect()?, loaded),
+        let state = match file_state(file.inspect()?, loaded) {
+            // A daemon that already matches is current whatever its
+            // `requires_paths` hold, which only gates loading it; checking
+            // them first could ask for sudo when nothing has to change.
+            LaunchdDaemonState::Loaded => LaunchdDaemonState::Loaded,
+            state => match missing_required_path(request)? {
+                Some(path) => LaunchdDaemonState::Waiting(path),
+                None => state,
+            },
         };
         out.push(LaunchdDaemonStatus {
             path: request.plist_path(),
@@ -380,7 +393,14 @@ pub(crate) fn describe(step: Step, request: &LaunchdDaemonRequest) -> String {
 pub async fn apply(statuses: Vec<LaunchdDaemonStatus>, dry_run: bool) -> Result<()> {
     for mut status in statuses {
         let request = &status.request;
-        for step in steps(&status.state, status.loaded, request.job.kickstart) {
+        let steps = steps(&status.state, status.loaded, request.job.kickstart);
+        // Refuse before unloading: something other than a file at the plist
+        // path would stop the write after the running daemon was stopped, and
+        // every retry would stop there too.
+        if steps.contains(&Step::WritePlist) {
+            status.file.check_writable()?;
+        }
+        for step in steps {
             if dry_run {
                 miseprintln!("{}", describe(step, request));
                 continue;
@@ -521,6 +541,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_relative_paths() {
+        for toml in [
+            r#"program = "bin/x""#,
+            r#"program = "/bin/x"
+               working_directory = "opt""#,
+            r#"program = "/bin/x"
+               stdout_path = "log/out""#,
+            r#"program = "/bin/x"
+               stderr_path = "err.log""#,
+        ] {
+            let err = daemon(toml).unwrap_err().to_string();
+            assert!(err.contains("must be an absolute path"), "{toml}: {err}");
+        }
+    }
+
+    #[test]
     fn validates_like_an_agent_but_names_a_daemon() {
         let err = daemon(r#"args = ["x"]"#).unwrap_err().to_string();
         assert_eq!(err, "daemon 'ci.runner' must set `program`");
@@ -629,6 +665,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.ends_with("but that bootstrap user is absent"), "{err}");
+    }
+
+    /// The check apply runs before unloading a daemon whose plist it must
+    /// rewrite: a directory where the plist goes is refused up front.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_at_the_plist_path_is_refused_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dev.mise.x.plist");
+        std::fs::create_dir(&path).unwrap();
+        let me = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap();
+        let group = nix::unistd::Group::from_gid(me.gid).unwrap().unwrap();
+        let mut file = SystemFile::new(path.clone(), "x".into(), &me.name, &group.name, 0o644);
+        assert_eq!(file.inspect().unwrap(), ResourceAction::Unknown);
+        let err = file.check_writable().unwrap_err().to_string();
+        assert!(err.contains("refusing to replace non-file path"), "{err}");
+        assert!(path.is_dir());
     }
 
     #[test]

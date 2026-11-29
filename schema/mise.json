@@ -9889,7 +9889,7 @@
                         "items": {
                           "type": "string",
                           "minLength": 1,
-                          "pattern": "^/"
+                          "pattern": "^(?:/|\\{[{%])"
                         }
                       },
                       "program": {

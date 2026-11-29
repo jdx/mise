@@ -1370,8 +1370,12 @@ pub fn launchd_daemons_from_config(config: &Config) -> Vec<LaunchdDaemonRequest>
     // config_files is ordered local -> global; reverse for global -> local
     for (path, cf) in config.config_files().iter().rev() {
         if let Some(sys) = cf.bootstrap_config() {
-            for (name, daemon) in sys.macos.launchd.daemons {
-                for field in LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw) {
+            for (name, mut daemon) in sys.macos.launchd.daemons {
+                // `flatten` hides unknown keys from `Templated`; record them so
+                // rendering drops them, as it does an agent's, instead of failing
+                // on template syntax in a key nothing reads.
+                daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+                for field in daemon.ignored_fields() {
                     warn!(
                         "unknown field in {}: bootstrap.macos.launchd.daemons.{name}.{field}",
                         mise_util::file::display_path(path)

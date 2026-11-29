@@ -2182,13 +2182,22 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
-            // `mise bootstrap --dry-run settings apply` must not write settings.
-            if self.dry_run
-                && let Commands::Settings(BootstrapSettings {
-                    command: BootstrapSettingsCommands::Apply(apply),
-                }) = &mut command
-            {
-                apply.dry_run = true;
+            // `mise bootstrap --dry-run settings apply` must not write settings,
+            // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
+            // files.
+            if self.dry_run {
+                match &mut command {
+                    Commands::Settings(BootstrapSettings {
+                        command: BootstrapSettingsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
+                    Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::LaunchdDaemons(BootstrapLaunchdDaemons {
+                                command: BootstrapLaunchdDaemonsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    _ => {}
+                }
             }
             return command.run().await;
         }
