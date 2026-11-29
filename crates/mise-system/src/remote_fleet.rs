@@ -124,16 +124,17 @@ where
         .collect())
 }
 
-/// The schedule for the hosts still to run when `failed` hosts have already
-/// failed in a check before the run (such as sudo's): they count towards
-/// `max_failures`. `None` when they already reached it, so no host starts.
-pub fn remaining_schedule(schedule: Schedule, failed: usize) -> Option<Schedule> {
-    match schedule.max_failures {
-        Some(max) if failed >= max => None,
-        max_failures => Some(Schedule {
-            parallel: schedule.parallel,
-            max_failures: max_failures.map(|max| max - failed),
-        }),
+/// The schedule for the hosts that passed a check before the run (such as
+/// sudo's) when `failed` hosts failed it: those failures count towards
+/// `max_failures`. Once they reach it, the checks stop, and the hosts checked
+/// before then still run, as they would have started first, but the run stops
+/// at their first failure.
+pub fn remaining_schedule(schedule: Schedule, failed: usize) -> Schedule {
+    Schedule {
+        parallel: schedule.parallel,
+        max_failures: schedule
+            .max_failures
+            .map(|max| max.saturating_sub(failed).max(1)),
     }
 }
 
@@ -462,17 +463,12 @@ mod tests {
             parallel: 3,
             max_failures,
         };
-        assert_eq!(remaining_schedule(schedule(None), 2), Some(schedule(None)));
-        assert_eq!(
-            remaining_schedule(schedule(Some(3)), 1),
-            Some(schedule(Some(2)))
-        );
-        assert_eq!(
-            remaining_schedule(schedule(Some(2)), 0),
-            Some(schedule(Some(2)))
-        );
-        assert_eq!(remaining_schedule(schedule(Some(2)), 2), None);
-        assert_eq!(remaining_schedule(schedule(Some(1)), 3), None);
+        assert_eq!(remaining_schedule(schedule(None), 2), schedule(None));
+        assert_eq!(remaining_schedule(schedule(Some(3)), 1), schedule(Some(2)));
+        assert_eq!(remaining_schedule(schedule(Some(2)), 0), schedule(Some(2)));
+        // the limit is reached: hosts checked earlier run until one fails
+        assert_eq!(remaining_schedule(schedule(Some(2)), 2), schedule(Some(1)));
+        assert_eq!(remaining_schedule(schedule(Some(1)), 1), schedule(Some(1)));
     }
 
     #[test]

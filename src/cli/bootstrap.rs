@@ -4775,8 +4775,9 @@ impl BootstrapRemote {
         // answers sudo, or nobody is there: the hosts do not get the terminal
         let prefixed = several && (fleet.parallel > 1 || !attended || sudo_source.is_some());
         // Sudo is checked on every host, one at a time, before any host starts.
-        // A host that fails the check counts towards --max-failures at once,
-        // and once the limit is reached no other host is asked.
+        // A host that fails the check counts towards --max-failures at once.
+        // Once the limit is reached no later host is asked or started; hosts
+        // checked before then still run (see `remaining_schedule`).
         let mut prepared = Vec::with_capacity(hosts.len());
         let mut prepare_failures = 0;
         for host in &hosts {
@@ -4809,12 +4810,10 @@ impl BootstrapRemote {
         // the hosts that run, and the checked password of each
         let mut run_hosts = vec![];
         let mut passwords = vec![];
-        if remaining.is_some() {
-            for (host, access) in hosts.iter().zip(&mut prepared) {
-                if let Some(Ok(password)) = access {
-                    run_hosts.push(*host);
-                    passwords.push(std::sync::Mutex::new(password.take()));
-                }
+        for (host, access) in hosts.iter().zip(&mut prepared) {
+            if let Some(Ok(password)) = access {
+                run_hosts.push(*host);
+                passwords.push(std::sync::Mutex::new(password.take()));
             }
         }
         let names = hosts
@@ -4830,11 +4829,8 @@ impl BootstrapRemote {
         // with several hosts at once, an SSH prompt (a key passphrase, an
         // unknown host key) would mix with the others' on this terminal
         let batch_mode = several && fleet.parallel > 1;
-        let mut ran = system::remote_fleet::run_hosts(
-            &run_names,
-            remaining.unwrap_or_default(),
-            is_interrupt,
-            |index| {
+        let mut ran =
+            system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
                 let host = run_hosts[index];
                 let sudo_password = passwords[index].lock().unwrap().take();
                 let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
@@ -4854,17 +4850,16 @@ impl BootstrapRemote {
                     }
                     result
                 }
-            },
-        )
-        .await?
-        .into_iter();
+            })
+            .await?
+            .into_iter();
         // every host in order: those that ran, those that failed the sudo
         // check, and those that never started
         let outcomes = hosts
             .iter()
             .zip(prepared)
             .map(|(host, access)| match access {
-                Some(Ok(_)) if remaining.is_some() => ran.next().expect("one outcome per run host"),
+                Some(Ok(_)) => ran.next().expect("one outcome per run host"),
                 Some(Err(error)) => system::remote_fleet::HostOutcome {
                     name: host.name.clone(),
                     result: system::remote_fleet::HostResult::Failed(error),

@@ -224,7 +224,9 @@ host still gets the terminal for it.
 
 A host that cannot be checked, or rejects every answer, fails before anything
 changes on it. It counts towards `--max-failures` at once: when the check
-failures reach the limit, mise asks no further host and starts none. `--dry-run` changes nothing,
+failures reach the limit, mise asks no further host. The hosts checked before
+then still run, as they come first, and mise starts no more of them after the
+first one fails. `--dry-run` changes nothing,
 so it does not ask. Each host is asked separately; mise never tries one host's
 password on another.
 
