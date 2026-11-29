@@ -302,6 +302,7 @@
 - [mise bootstrap pull uninstall](https://mise.jdx.dev/cli/bootstrap/pull/uninstall.html): Stop and remove the pull service
 - [mise bootstrap remote](https://mise.jdx.dev/cli/bootstrap/remote.html): Bootstrap one or more machines over SSH
 - [mise bootstrap remote exec](https://mise.jdx.dev/cli/bootstrap/remote/exec.html): Run one command on inventory hosts over SSH
+- [mise bootstrap remote status](https://mise.jdx.dev/cli/bootstrap/remote/status.html): Check inventory hosts without changing them
 - [mise bootstrap repos](https://mise.jdx.dev/cli/bootstrap/repos.html): Manage Git repositories from [bootstrap.repos]
 - [mise bootstrap repos apply](https://mise.jdx.dev/cli/bootstrap/repos/apply.html): Clone missing Git repositories and check out configured refs
 - [mise bootstrap repos exec](https://mise.jdx.dev/cli/bootstrap/repos/exec.html): Run a command in each configured Git repository

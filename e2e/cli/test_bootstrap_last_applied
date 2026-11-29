@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+
+mkdir managed
+managed="$PWD/managed/example.conf"
+export MISE_SYSTEM_PACKAGES_SUDO=0
+# never read or write the machine's real record, even as root
+export __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR="$PWD/system-record"
+
+cat <<EOF >mise.toml
+[bootstrap.files."$managed"]
+content = "first"
+mode = "0640"
+EOF
+
+# nothing has been applied yet
+assert "mise bootstrap status --last-applied --json" "null"
+assert_contains "mise bootstrap status" "Last applied: never"
+
+# a dry run records nothing
+assert_succeed "mise bootstrap --dry-run --yes --only files"
+assert "mise bootstrap status --last-applied --json" "null"
+
+assert_succeed "__MISE_BOOTSTRAP_SOURCE_COMMIT=0123456789abcdef __MISE_BOOTSTRAP_SOURCE_DIRTY=1 __MISE_BOOTSTRAP_SOURCE_CONTROLLER=me@laptop mise bootstrap --yes --only files"
+assert "cat '$managed'" "first"
+record="mise bootstrap status --last-applied --json"
+assert_succeed "$record | jq -e '.schema == 1 and .steps.file.changed == 1 and .steps.file.unchanged == 0'"
+assert_succeed "$record | jq -e '.only == [\"files\"] and (.config_hash | length) == 64'"
+assert_succeed "$record | jq -e '.source == {commit: \"0123456789abcdef\", dirty: true, controller: \"me@laptop\"}'"
+assert_succeed "$record | jq -e '.mise_version | test(\"^[0-9]\")'"
+# the record never carries file contents
+assert_not_contains "$record" "first"
+assert_contains "mise bootstrap status --last-applied" "by me@laptop with mise"
+assert_contains "mise bootstrap status --last-applied" "commit 0123456*, only files: 1 changed, 0 unchanged"
+assert_succeed "mise bootstrap status --json | jq -e '.last_applied.steps.file.changed == 1'"
+
+# a second run finds everything in place
+assert_succeed "mise bootstrap --yes --only files"
+assert_succeed "$record | jq -e '.steps.file.changed == 0 and .steps.file.unchanged == 1 and .source == null'"
+
+# `bootstrap remote status` through a fake ssh that runs commands locally
+mkdir -p fakebin
+remote_stage="/tmp/mise-bootstrap.e2e-status-$$"
+export REMOTE_STAGE="$remote_stage"
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    destination=$1
+    shift
+    if test "$destination" = down.test; then
+      echo "ssh: connect to host down.test port 22: Connection refused" >&2
+      exit 255
+    fi
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin command mktemp "$@"
+  exit $?
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+chmod +x fakebin/mktemp
+export PATH="$PWD/fakebin:$PATH"
+
+mise_bin=$(command -v mise)
+cat <<EOF >>mise.toml
+
+[bootstrap.remote]
+source = "."
+exclude = ["fakebin"]
+
+[bootstrap.remote.hosts.box]
+host = "box.test"
+tags = ["ci"]
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hosts.down]
+host = "down.test"
+remote_mise = "$mise_bin"
+EOF
+
+status="mise bootstrap remote status box --json"
+assert_succeed "$status | jq -e '.[0].reachable and .[0].drift.state == \"clean\"'"
+assert_succeed "$status | jq -e '.[0].mise_version == .[0].local_mise_version'"
+assert_succeed "$status | jq -e '.[0].last_applied.steps.file.unchanged == 1'"
+assert_contains "mise bootstrap remote status --tag ci" "clean"
+assert_fail "test -d $remote_stage"
+
+# drift: the file no longer matches the config
+echo changed >"$managed"
+assert_fail "mise bootstrap remote status box"
+assert_succeed "mise bootstrap remote status box --no-fail"
+assert_contains "mise bootstrap remote status box --no-fail" "1 pending (file 1)"
+assert_succeed "mise bootstrap remote status box --no-fail --json | jq -e '.[0].drift.steps.file.pending == 1'"
+
+# an unreachable host fails, and the others are still checked
+assert_fail "mise bootstrap remote status --all"
+assert_succeed "mise bootstrap remote status --all --no-fail --json | jq -e 'map(.reachable) == [true, false]'"
+assert_contains "mise bootstrap remote status --no-fail" "unreachable"
+
+# a run that skips files takes no plan, so it records no counts
+assert_succeed "mise bootstrap --yes --only packages"
+assert_succeed "mise bootstrap status --last-applied --json | jq -e '.only == [\"packages\"] and (.steps | length) == 0'"
+assert_contains "mise bootstrap status --last-applied" "only packages: no resource counts"
+
+# a record that cannot be read is an error, never `null`
+mkdir -p "$__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"
+echo "not json" >"$__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR/last-applied.json"
+assert_fail "mise bootstrap status --last-applied --json"

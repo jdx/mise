@@ -388,6 +388,9 @@ export const commands: { [key: string]: Command } = {
           exec: {
             hide: false,
           },
+          status: {
+            hide: false,
+          },
         },
       },
       repos: {

@@ -545,6 +545,48 @@ command such as `gh api ...`, and passes them to the host's bootstrap without
 putting them on a command line. Otherwise use `--prompt-secrets` for an
 attended run, or make the values available on the host.
 
+## Check hosts {#remote-status}
+
+`mise bootstrap remote status` checks inventory hosts without changing them.
+For each host it shows whether SSH connects, the host's mise version next to
+yours, the host's [last-applied record](/bootstrap.html#last-applied), and
+whether the host has drifted from the config:
+
+```sh
+mise bootstrap remote status                 # every inventory host
+mise bootstrap remote status --tag mac-ci
+mise bootstrap remote status mac2 --json
+```
+
+<!-- cli: skip -->
+
+```text
+Host  SSH  mise                         Last applied                Drift
+mac1  ok   2026.11.4 (local 2026.11.5)  bfb7b1f 2h ago by me@laptop  2 pending (package 1, service 1)
+mac2  ok   2026.11.5                    bfb7b1f 2h ago by me@laptop  clean; unknown: file 1 (needs sudo)
+```
+
+The drift column comes from `mise bootstrap plan` run on the host against the
+source you would send, so it covers what [the plan](/bootstrap.html#plan-declarative-resources)
+covers: accounts, packages, files and directories, services, the firewall,
+Compose projects, and repositories. Dotfiles, tools, and the other parts the plan
+does not cover are not checked. Like a run, `status` uploads the source and
+stages mise in a temporary directory on each host, then removes it. It checks
+each source first, as a run without `--yes` does, and refuses a source such as
+your home directory or one over the size limit.
+
+`status` never asks for a password. SSH runs with `BatchMode=yes`, and the plan
+runs with `--unprivileged`: a file, directory, or firewall that only root can
+inspect shows `unknown (needs sudo)`, unless `sudo -n` works on the host. Hosts
+are checked four at a time; change that with `--jobs`.
+
+It exits with status 1 when a host is unreachable, cannot be checked, or has
+pending changes, so a scheduled job can alert on it. A host whose only
+problem is `unknown` resources does not fail. Pass `--no-fail` to exit 0
+whatever the hosts report; an error before any host is checked, such as `ssh`
+or `tar` missing on this machine, still fails. A host that takes longer than
+`--timeout` seconds (default 600) is reported as failed.
+
 ## Adopt a configuration repository on a host {#private-configuration-repositories}
 
 `--adopt` installs a configuration repository on each host instead of sending a
@@ -726,6 +768,13 @@ For each host, mise:
    directory instead.
 7. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
+
+The remote `mise bootstrap` also receives the source's Git commit and your
+`user@host`, which it keeps in its
+[last-applied record](/bootstrap.html#last-applied). For a local source it also
+receives whether the checkout had uncommitted changes; with `--adopt` it gets
+the adopted revision, without a dirty flag. Nothing else about this machine is
+sent.
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails

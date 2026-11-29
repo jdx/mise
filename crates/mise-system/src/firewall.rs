@@ -221,9 +221,21 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
         });
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        request.inspection = Some(FirewallInspection {
+            backend: None,
+            managed: false,
+            exact: false,
+            active: false,
+            reason: Some("needs sudo".to_string()),
+            current_rules: None,
+            preview: None,
+        });
+        return Ok(());
+    }
     let input = serde_json::to_vec(request)?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    let output = crate::sudo::run_with_input_output(
+    let output = match crate::sudo::run_with_input_output(
         &executable,
         &[
             "--no-config".to_string(),
@@ -233,7 +245,23 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
             "__inspect-firewall-plan".to_string(),
         ],
         &input,
-    )?;
+    ) {
+        Ok(output) => output,
+        // `sudo -n` refused the helper even though `sudo -n true` worked
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
+            request.inspection = Some(FirewallInspection {
+                backend: None,
+                managed: false,
+                exact: false,
+                active: false,
+                reason: Some("needs sudo".to_string()),
+                current_rules: None,
+                preview: None,
+            });
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     request.inspection = Some(serde_json::from_slice(&output)?);
     Ok(())
 }
