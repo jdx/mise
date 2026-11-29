@@ -1015,19 +1015,15 @@ impl Trust {
     }
 
     /// Whether `file`, a file the user named, is the script a task of the configs that load
-    /// runs. Untrusted configs are skipped, not loaded, so only a task that could run counts.
+    /// runs. Untrusted configs are skipped, so only a task that could run counts, and nothing is
+    /// rendered (see [`config::is_declared_task_script`]).
     async fn is_task_script(file: &Path) -> bool {
         if !file.is_file() {
             return false;
         }
-        config::skip_untrusted_configs();
-        match config::Config::get().await {
-            Ok(config) => crate::task::is_script_of_a_task(&config, file).await,
-            Err(err) => {
-                debug!("loading config to find the task that runs a script: {err:#}");
-                false
-            }
-        }
+        let is_script = config::is_declared_task_script(file).await;
+        debug!("{} is a task's script: {is_script}", display_path(file));
+        is_script
     }
 
     /// Trusts the nearest untrusted config. Returns whether there was one.

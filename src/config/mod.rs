@@ -8433,6 +8433,143 @@ fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is the script a task of the trusted configs runs, judged from what the configs
+/// declare as written, with neither the config nor its tasks loaded. A task's script is judged as
+/// a script whatever its name, so `mise trust` approves a dot-named one, such as `.deploy`, as the
+/// run and completion judge it, not as the config its name would make it.
+///
+/// Loading the config renders its `[vars]` and `[env]`, and loading its tasks renders their
+/// descriptions, sources and directories. A template can run a command (`exec()`), and approving
+/// one file must not run what a trusted config says. So the config files are only parsed, and
+/// this compares only what needs no rendering: a task's literal `file` in a config or in a TOML
+/// file of `task_config.includes`, and the executables in the task directories those includes, or
+/// the default ones, name. Anything templated is left out, and a script it names is judged by its
+/// name, as before; so is one that only a task template's `file` names.
+pub async fn is_declared_task_script(path: &Path) -> bool {
+    let Ok(path) = path.absolutize().map(|path| path.into_owned()) else {
+        return false;
+    };
+    let names = |file: &Path, root: &Path| {
+        let file_str = file.to_string_lossy();
+        if contains_template_syntax(&file_str) {
+            return false;
+        }
+        let file = file::replace_path(file_str.as_ref());
+        let file = if file.is_absolute() {
+            file
+        } else {
+            root.join(file)
+        };
+        file.absolutize().is_ok_and(|file| file == path)
+    };
+    let names_in_toml = |toml_file: &Path, root: &Path| {
+        let Ok(raw) = file::read_to_string(toml_file) else {
+            return false;
+        };
+        toml::from_str::<config_file::mise_toml::Tasks>(&raw).is_ok_and(|tasks| {
+            tasks
+                .0
+                .values()
+                .filter_map(|task| task.file.as_deref())
+                .any(|file| names(file, root))
+        })
+    };
+    let mut config_files = vec![];
+    for cf_path in load_config_paths(&DEFAULT_CONFIG_FILENAMES, false) {
+        if !config_file::is_trusted(&cf_path) {
+            continue;
+        }
+        match config_file::parse(&cf_path).await {
+            Ok(cf) => config_files.push(cf),
+            Err(err) => debug!("reading {} for its tasks: {err:#}", display_path(&cf_path)),
+        }
+    }
+    let mut roots_with_includes = HashSet::new();
+    for cf in &config_files {
+        let root = cf.config_root();
+        if cf
+            .tasks()
+            .iter()
+            .filter_map(|task| task.file.as_deref())
+            .any(|file| names(file, &root))
+        {
+            return true;
+        }
+        let includes = match &cf.task_config().includes {
+            Some(includes) => {
+                roots_with_includes.insert(root.clone());
+                includes.clone()
+            }
+            None if is_global_config(cf.get_path()) => user_global_task_includes(true),
+            None => default_task_includes(),
+        };
+        for include in includes {
+            if contains_template_syntax(&include)
+                || is_remote_task_include(&include)
+                || is_glob_pattern(&include)
+            {
+                continue;
+            }
+            let include = file::replace_path(&include);
+            let include = if include.is_absolute() {
+                include
+            } else {
+                root.join(include)
+            };
+            if include.is_file() {
+                if include.extension().is_some_and(|ext| ext == "toml")
+                    && names_in_toml(&include, &root)
+                {
+                    return true;
+                }
+            } else if is_discovered_task_script(&include, &path) {
+                return true;
+            }
+        }
+    }
+    // A directory with no config still has its default task directories, and the user's
+    // global one is read with no global config.
+    let default_dirs = all_dirs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| !roots_with_includes.contains(dir))
+        .flat_map(|dir| {
+            default_task_includes()
+                .into_iter()
+                .map(move |i| dir.join(i))
+        })
+        .chain([dirs::CONFIG.join("tasks")]);
+    for dir in default_dirs {
+        if is_discovered_task_script(&dir, &path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether listing the task directory `dir` finds `path` as a file task, by the rules of
+/// [`collect_task_files_within`] and `load_tasks_includes`: an executable below it, under no
+/// hidden directory and not excluded, that is not a TOML task file. A file with a config's name
+/// is never taken for a script here.
+fn is_discovered_task_script(dir: &Path, path: &Path) -> bool {
+    let Ok(dir) = dir.absolutize().map(|dir| dir.into_owned()) else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(&dir) else {
+        return false;
+    };
+    !relative.as_os_str().is_empty()
+        && dir.is_dir()
+        && path.is_file()
+        && !relative
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        && path.extension().is_none_or(|ext| ext != "toml")
+        && !is_task_path_excluded(path, &[])
+        && !has_own_config_filename(path)
+        && file::is_executable(path)
+}
+
 static SKIP_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
 
 /// Makes task loading skip, from now on in this process, the includes it would fetch from a

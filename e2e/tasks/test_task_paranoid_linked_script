@@ -289,25 +289,40 @@ ln -s "$outside/global" "$MISE_CONFIG_DIR/tasks/gltask"
 assert_not_contains "mise trust $MISE_CONFIG_DIR/tasks/gltask 2>&1" "reached through a symlink"
 assert_contains "mise run gltask x" "ran x"
 
-# Finding the task that runs a named script reads each `file` as written: approving
-# one file does not render another task's templated `file`, whose `exec()` would
-# run a command the user never asked for.
+# Finding the task that runs a named script reads each `file` as written and renders
+# nothing: approving one file does not render another task's templated `file`, a
+# trusted task's description, sources or dir, or the config's [vars] and [env], whose
+# `exec()` would run a command the user never asked for.
 mkdir -p "$HOME/workdir/templated/scripts"
 cd "$HOME/workdir/templated" || exit 1
 write_script scripts/plain.sh plain
+write_script mise-tasks/listed listed
 ln -s scripts/plain.sh .deploy
 cat <<TOML >mise.toml
+[vars]
+v = "{{ exec(command='touch $HOME/exec-ran-vars') }}"
+
+[env]
+E = "{{ exec(command='touch $HOME/exec-ran-env') }}"
+
 [tasks.deploy]
 file = ".deploy"
+description = "{{ exec(command='touch $HOME/exec-ran-description') }}"
+sources = ["{{ exec(command='touch $HOME/exec-ran-sources') }}"]
+dir = "{{ exec(command='touch $HOME/exec-ran-dir') }}"
 
 [tasks.rendered]
 file = "{{ exec(command='touch $HOME/exec-ran') }}scripts/plain.sh"
 TOML
 mise trust mise.toml
+rm -f "$HOME"/exec-ran*
 write_script notes.sh notes
 assert_contains "mise trust notes.sh 2>&1" "mise trusted"
+assert_empty "find $HOME -maxdepth 1 -name 'exec-ran*'"
 assert_contains "mise trust .deploy 2>&1" "mise trusted"
-assert_fail "test -e $HOME/exec-ran"
+# A script found in a task directory is still matched as a task's script.
+assert_contains "MISE_DEBUG=1 mise trust mise-tasks/listed 2>&1" "is a task's script: true"
+assert_empty "find $HOME -maxdepth 1 -name 'exec-ran*'"
 
 # A templated `file` is not matched, so a dot-named link it renders to is judged as
 # config by its name and refused. The link leads to a file in the project, so the
