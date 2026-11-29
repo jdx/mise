@@ -927,6 +927,13 @@ impl BrewCaskManager {
             } else {
                 adopt_requested && require_unowned
             };
+            let suggest_adopt = adopt_would_keep_app(
+                cask.manager,
+                adopt_requested,
+                installed_version.is_some(),
+                locked_ownership.as_ref(),
+                &cask_app_target_path(&cask, app.target_name()?)?,
+            );
             // Nothing durable has happened yet if the journal is still empty,
             // which is what makes the cleanup below safe.
             let journal_empty = journal.completed.is_empty();
@@ -942,6 +949,7 @@ impl BrewCaskManager {
                     adopt,
                     verify_adopt: !cask.auto_updates,
                     defer_if_running: defer_running,
+                    suggest_adopt,
                 },
             )
             .inspect_err(|_| {
@@ -1824,6 +1832,9 @@ struct AppInstallOptions {
     /// shared — Homebrew, another declaration, or a person can create it while
     /// the archive is in flight.
     require_unowned: bool,
+    /// End the replacement warning with the `adopt` hint, because setting it
+    /// would have kept the existing bundle.
+    suggest_adopt: bool,
 }
 
 #[cfg(test)]
@@ -1860,6 +1871,7 @@ fn install_app_in(
         adopt,
         verify_adopt,
         defer_if_running,
+        suggest_adopt,
     } = opts;
     let source = find_app(stage, &app.source).ok_or_else(|| {
         eyre!(
@@ -1977,7 +1989,11 @@ fn install_app_in(
         &old_name,
         &caskroom_app,
         &logical_target,
-        !require_unowned,
+        if require_unowned {
+            Replacement::Refuse
+        } else {
+            Replacement::Allow { suggest_adopt }
+        },
     );
     if let Err(err) = activated {
         if err.downcast_ref::<AppTargetCollision>().is_none() {
@@ -2012,6 +2028,26 @@ fn install_app_in(
     Ok(AppInstall::Installed {
         metadata_only: !keep_caskroom_copy,
     })
+}
+
+/// Whether setting `adopt` would have kept an existing app at `target` instead
+/// of replacing it, so the replacement warning should suggest it.
+///
+/// That is only a first `brew-cask` install over an app mise does not own,
+/// with `adopt` off. An upgrade has to replace the bundle, an owned target is
+/// replaced by right, and an opt-in that is already on needs no suggestion.
+/// Other managers refuse an unowned target before reaching the swap.
+fn adopt_would_keep_app(
+    manager: CaskManager,
+    adopt_requested: bool,
+    installed: bool,
+    previous: Option<&CaskReceipt>,
+    target: &Path,
+) -> bool {
+    manager.uses_homebrew_caskroom()
+        && !adopt_requested
+        && !installed
+        && !app_target_is_owned(previous, target)
 }
 
 /// Whether the previous receipt records `target` as an app this entry owns.
@@ -2233,6 +2269,17 @@ fn replace_bundle_extension(name: &std::ffi::OsStr, extension: &str) -> std::ffi
     Path::new(name).with_extension(extension).into_os_string()
 }
 
+/// Whether activation may replace an app already at the target.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Replacement {
+    /// The entry does not own the target: refuse anything found there.
+    Refuse,
+    /// The entry may replace what is there. `suggest_adopt` ends the
+    /// replacement warning with the `adopt` hint.
+    Allow { suggest_adopt: bool },
+}
+
 /// Activate the staged app before replacing its Caskroom copy with a symlink.
 /// A failed app swap therefore leaves the durable staged copy available for
 /// recovery instead of exposing a symlink to the previous app installation.
@@ -2244,22 +2291,35 @@ fn activate_app_at(
     old_name: &std::ffi::OsStr,
     caskroom_app: &Path,
     logical_target: &Path,
-    allow_replace: bool,
+    replacement: Replacement,
 ) -> Result<()> {
-    if exists_at(&parent.fd, name)? {
+    let allow_replace = matches!(replacement, Replacement::Allow { .. });
+    let replaced = swap_app_at(parent, name, stage, old_name, allow_replace)?;
+    if let (true, Replacement::Allow { suggest_adopt }) = (replaced, replacement) {
         // Same class of pain as `brew reinstall --cask`: TCC is keyed to the
         // app identity at this path, so an atomic bundle swap clears grants.
-        warn!(
-            "brew-cask: replacing {} — macOS may revoke Privacy & Security \
-             permissions for this app (Accessibility, Screen Recording, Full \
-             Disk Access, etc.); re-grant them in System Settings if prompted. \
-             To take over an existing app without replacing it, set adopt = true \
+        // Warned from what the swap actually did, and before the Caskroom
+        // link, so neither a race nor a later failure hides it.
+        warn!("{}", replacing_app_warning(logical_target, suggest_adopt));
+    }
+    replace_caskroom_app_with_symlink(caskroom_app, logical_target)
+}
+
+#[cfg(unix)]
+fn replacing_app_warning(target: &Path, suggest_adopt: bool) -> String {
+    let mut message = format!(
+        "brew-cask: replacing {} — macOS may revoke Privacy & Security \
+         permissions for this app (Accessibility, Screen Recording, Full \
+         Disk Access, etc.); re-grant them in System Settings if prompted.",
+        target.display()
+    );
+    if suggest_adopt {
+        message.push_str(
+            " To take over an existing app without replacing it, set adopt = true \
              or [bootstrap.brew] adopt = true",
-            logical_target.display()
         );
     }
-    swap_app_at(parent, name, stage, old_name, allow_replace)?;
-    replace_caskroom_app_with_symlink(caskroom_app, logical_target)
+    message
 }
 
 #[cfg(unix)]
@@ -2311,7 +2371,7 @@ fn swap_app_at(
     stage: impl std::os::fd::AsFd,
     old_name: &std::ffi::OsStr,
     allow_replace: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !allow_replace {
         // This entry does not own the target, so the checks above concluded
         // nothing was there. Copying the bundle takes long enough for Homebrew
@@ -2344,12 +2404,13 @@ fn swap_app_at(
                 )
             });
         }
-        return Ok(());
+        return Ok(false);
     }
     // Atomic swap: rename the existing target aside before putting the new one
     // in place so a failure leaves the old app intact rather than nothing.
     remove_app_at(parent, old_name)?;
-    if exists_at(&parent.fd, name)? {
+    let replaced = exists_at(&parent.fd, name)?;
+    if replaced {
         nix::fcntl::renameat(&parent.fd, name, &parent.fd, old_name)?;
     }
     if let Err(e) = nix::fcntl::renameat(&stage, name, &parent.fd, name) {
@@ -2372,7 +2433,7 @@ fn swap_app_at(
             Path::new(old_name).display()
         );
     }
-    Ok(())
+    Ok(replaced)
 }
 
 /// Whether `name` exists in `dir`, without following a final symlink.

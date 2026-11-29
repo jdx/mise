@@ -1074,6 +1074,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -1094,6 +1095,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: true,
@@ -1132,6 +1134,7 @@ fn self_updating_cask_adopts_a_different_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -8679,6 +8682,7 @@ fn nested_app_source_installs_under_bundle_basename() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -9437,7 +9441,9 @@ fn failed_app_activation_preserves_caskroom_copy() -> Result<()> {
         std::ffi::OsStr::new("Example.mise-old-test"),
         &caskroom_app,
         &target,
-        true,
+        Replacement::Allow {
+            suggest_adopt: false,
+        },
     );
 
     assert!(result.is_err());
@@ -10437,7 +10443,8 @@ fn app_target_path_equivalence_follows_the_fixture_filesystem() -> Result<()> {
     Ok(())
 }
 
-/// Nested helpers match the bundle; sibling bundles sharing a prefix do not.
+/// Nested helpers match the bundle; app extensions and sibling bundles sharing
+/// a prefix do not.
 #[test]
 fn running_app_matches_bundle_processes_by_path_component() {
     let app = Path::new("/Applications/Google Chrome.app");
@@ -10466,6 +10473,18 @@ fn running_app_matches_bundle_processes_by_path_component() {
         (
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome\n",
             false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/ServiceExtension.appex/Contents/MacOS/ServiceExtension\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.APPEX/Contents/MacOS/Widgets\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.appex/Contents/MacOS/Widgets\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n",
+            true,
         ),
         ("Google Chrome\n-/bin/zsh\n<defunct>\n", false),
         ("", false),
@@ -10510,6 +10529,40 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     Ok(())
 }
 
+/// An app extension that macOS keeps alive while the app is closed does not
+/// count as the app running; the app's own executable still does.
+#[cfg(target_os = "macos")]
+#[test]
+fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let app = tmp.path().join("Sleeper.app");
+    let extension = app.join("Contents/PlugIns/Service.appex/Contents/MacOS/Service");
+    let executable = app.join("Contents/MacOS/Sleeper");
+    file::create_dir_all(extension.parent().unwrap())?;
+    file::create_dir_all(executable.parent().unwrap())?;
+    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
+    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
+    let spawn = |path: &std::path::Path| {
+        std::process::Command::new(path)
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut service = spawn(&extension)?;
+    let extension_only = app_is_running(&app);
+    let mut main = spawn(&executable)?;
+    let with_main = app_is_running(&app);
+    for child in [&mut service, &mut main] {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert!(!extension_only);
+    assert!(with_main);
+    Ok(())
+}
+
 /// A running app defers the swap without leaving the staged copy behind, and
 /// the swap proceeds once the app has exited.
 #[cfg(target_os = "macos")]
@@ -10545,6 +10598,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: false,
@@ -10572,6 +10626,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -10957,6 +11012,7 @@ fn rejects_a_target_that_appears_after_the_early_ownership_check() -> Result<()>
         target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
     };
     let opts = AppInstallOptions {
+        suggest_adopt: false,
         manager: CaskManager::MacosApp,
         require_unowned: true,
         keep_caskroom_copy: true,
@@ -11010,6 +11066,7 @@ fn macos_app_refuses_a_target_whose_content_is_not_ours() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -11056,6 +11113,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -11077,6 +11135,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: true,
                 keep_caskroom_copy: true,
@@ -11130,6 +11189,7 @@ fn macos_app_keeps_an_identical_owned_bundle_in_place() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -11193,6 +11253,7 @@ fn macos_app_replaces_an_owned_bundle_that_differs() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -11705,16 +11766,17 @@ fn activation_refuses_an_app_that_appeared_during_staging() -> Result<()> {
         "an empty placeholder was left at the target"
     );
 
-    // With ownership, replacement is still what happens.
+    // With ownership, replacement is still what happens, and the swap reports
+    // it so the caller warns about the lost Privacy & Security grants.
     file::create_dir_all(target.join("Contents"))?;
     mise_util::file::write(target.join("Contents/marker"), "theirs")?;
-    swap_app_at(
+    assert!(swap_app_at(
         &parent,
         std::ffi::OsStr::new("Example.app"),
         &stage,
         std::ffi::OsStr::new("Example.mise-old-test"),
         true,
-    )?;
+    )?);
     assert_eq!(
         mise_util::file::read_to_string(target.join("Contents/marker"))?,
         "ours"
@@ -11866,5 +11928,95 @@ fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
         unreadable_app_version_reason(&app),
         "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
     );
+    Ok(())
+}
+
+/// The replacement warning only suggests `adopt` when it would have kept the
+/// existing bundle: never for an upgrade, an owned app, or an opt-in already on.
+#[cfg(unix)]
+#[test]
+fn replacing_app_warning_suggests_adopt_only_when_it_helps() {
+    let target = Path::new("/Applications/WhatsApp.app");
+    let plain = replacing_app_warning(target, false);
+    assert!(plain.starts_with("brew-cask: replacing /Applications/WhatsApp.app"));
+    assert!(plain.ends_with("re-grant them in System Settings if prompted."));
+    assert!(!plain.contains("adopt"));
+    let hinted = replacing_app_warning(target, true);
+    assert!(hinted.starts_with(&plain));
+    assert!(hinted.ends_with("set adopt = true or [bootstrap.brew] adopt = true"));
+}
+
+/// The decision behind the hint: only a first brew-cask install over an app
+/// mise does not own, with `adopt` off, would have kept the app with `adopt`.
+#[test]
+fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<()> {
+    // Ownership is checked against the filesystem, so use a real bundle in a
+    // temporary directory rather than whatever the host has installed.
+    let tmp = trusted_tempdir()?;
+    let target_buf = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(&target_buf)?;
+    let target = target_buf.as_path();
+    let receipt = |apps: Vec<PathBuf>| CaskReceipt {
+        schema_version: 3,
+        version: "26.43.27".to_string(),
+        auto_updates: true,
+        metadata_only_apps: Vec::new(),
+        apps,
+        binaries: Vec::new(),
+        fonts: Vec::new(),
+        completions: Vec::new(),
+        flight_directories: Vec::new(),
+        generic: Vec::new(),
+        pkg_ids: Vec::new(),
+        targets: Vec::new(),
+        prune_safe: false,
+        prune_blocker: None,
+    };
+    let owned = receipt(vec![target.to_path_buf()]);
+    let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
+    let brew = CaskManager::BrewCask;
+
+    // First install over an app mise does not own, adopt off: the hint helps.
+    assert!(adopt_would_keep_app(brew, false, false, None, target));
+    assert!(adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&elsewhere),
+        target
+    ));
+    // Upgrade of an installed cask (#16206), with adopt off or on.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        true,
+        Some(&owned),
+        target
+    ));
+    assert!(!adopt_would_keep_app(
+        brew,
+        true,
+        true,
+        Some(&owned),
+        target
+    ));
+    // A target mise already owns, even with no installed version recorded.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&owned),
+        target
+    ));
+    // adopt already on.
+    assert!(!adopt_would_keep_app(brew, true, false, None, target));
+    // macos-app refuses an unowned target before the swap.
+    assert!(!adopt_would_keep_app(
+        CaskManager::MacosApp,
+        false,
+        false,
+        None,
+        target
+    ));
     Ok(())
 }
