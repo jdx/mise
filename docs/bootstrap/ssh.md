@@ -105,7 +105,8 @@ key_files = ["keys/alice.pub"]
 
 mise checks every declared line before it writes anything: a line that is not a
 public key, a key whose base64 does not decode to its stated type, an option
-sshd does not know (such as `no-ptty`, which makes sshd ignore the whole line),
+sshd does not know (such as `no-ptty`, which makes sshd ignore the whole line)
+or a value it rejects (such as `permitopen="host"` without a port),
 or a line that holds two keys run together is an error, which names the entry
 and the file the line came from.
 
@@ -139,7 +140,7 @@ entry for the user you log in as is refused when:
 - sshd does not expose them, the file authorizes at least one key now, and
   none of those keys stays.
 
-A key stays only when it is declared with the options it has now. Adding
+A key stays only when every line that authorizes it now is declared with the same options. Adding
 `from=` or `restrict` to the key you log in with may refuse your next login,
 and mise cannot tell whether it would, so that also needs `--force`.
 

@@ -220,6 +220,7 @@ fn validate_options(options: &str, line: &str) -> Result<()> {
             }) else {
                 bail!("unterminated quoted value in: {}", abbreviate(line));
             };
+            validate_option_value(&name, &value[..close], line)?;
             rest = &value[close + 1..];
         } else if rest.starts_with('=') {
             bail!(
@@ -233,6 +234,46 @@ fn validate_options(options: &str, line: &str) -> Result<()> {
             None if rest.is_empty() => {}
             None => bail!("malformed options in: {}", abbreviate(line)),
         }
+    }
+    Ok(())
+}
+
+/// Check the value of an option whose form sshd checks, so a value it
+/// rejects, which makes it ignore the line, is not written.
+fn validate_option_value(name: &str, value: &str, line: &str) -> Result<()> {
+    let port = |port: &str| port == "*" || port.parse::<u16>().is_ok_and(|port| port > 0);
+    let valid = match name {
+        "permitopen" => value.split(',').all(|entry| {
+            entry
+                .trim()
+                .rsplit_once(':')
+                .is_some_and(|(host, p)| !host.is_empty() && port(p))
+        }),
+        "permitlisten" => value.split(',').all(|entry| {
+            let entry = entry.trim();
+            match entry.rsplit_once(':') {
+                Some((host, p)) => !host.is_empty() && port(p),
+                None => port(entry),
+            }
+        }),
+        "expiry-time" => {
+            let digits = value.strip_suffix('Z').unwrap_or(value);
+            matches!(digits.len(), 8 | 12 | 14) && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        "tunnel" => value == "any" || value.parse::<u32>().is_ok(),
+        "environment" => value.split_once('=').is_some_and(|(variable, _)| {
+            !variable.is_empty()
+                && variable
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }),
+        _ => !value.trim().is_empty() || name == "command",
+    };
+    if !valid {
+        bail!(
+            "invalid value for authorized_keys option '{name}' in: {}",
+            abbreviate(line)
+        );
     }
     Ok(())
 }
@@ -390,14 +431,14 @@ pub(crate) fn lockout_reason(
     current: &[AuthorizedKey],
     session: Option<&[AuthorizedKey]>,
 ) -> Option<String> {
-    // A key keeps working when it is declared with the options it has now:
-    // a changed `from=` or `restrict` may refuse the next login, and mise
-    // cannot tell whether it would.
+    // A key keeps working when every grant of it in the file now is declared
+    // with the same options: a changed or dropped `from=` or `restrict` may
+    // refuse the next login, and mise cannot tell which grant the client uses.
     let kept = |key: &AuthorizedKey| {
         current
             .iter()
             .filter(|now| now.same_key(key))
-            .any(|now| declared.iter().any(|declared| declared.same_grant(now)))
+            .all(|now| declared.iter().any(|declared| declared.same_grant(now)))
     };
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         // Every key the login needed must stay, since sshd can require more
@@ -1569,6 +1610,12 @@ mod tests {
         assert!(lockout_reason(&restricted, &[key(ED25519)], Some(&[key(ED25519)])).is_some());
         assert!(lockout_reason(&restricted, &[key(ED25519)], None).is_some());
         assert!(lockout_reason(&restricted, &restricted, Some(&[key(ED25519)])).is_none());
+        // with an open and a restricted grant of one key, keeping only the
+        // restricted one may refuse the client
+        let two_grants = [key(ED25519), restricted[0].clone()];
+        assert!(lockout_reason(&restricted, &two_grants, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&restricted, &two_grants, None).is_some());
+        assert!(lockout_reason(&two_grants, &two_grants, Some(&[key(ED25519)])).is_none());
     }
 
     #[test]
@@ -1581,7 +1628,19 @@ mod tests {
             ))
             .is_ok()
         );
+        assert!(
+            parse_key_line(&format!(
+                "permitopen=\"host:22\",permitlisten=\"8080\",expiry-time=\"20270101\",environment=\"A_B=c\",tunnel=\"0\" {ED25519}"
+            ))
+            .is_ok()
+        );
         for bad in [
+            "permitopen=\"invalid\"",
+            "permitlisten=\"host:0\"",
+            "expiry-time=\"2027\"",
+            "environment=\"no-equals\"",
+            "tunnel=\"x\"",
+            "from=\"\"",
             "no-ptty",
             "from=10.0.0.0/8",
             "no-pty=\"x\"",
