@@ -409,14 +409,31 @@ fn launchd_loaded() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Unloads the pull daemon if it is loaded. `bootout` can exit non-zero,
+/// for example with 36 (operation now in progress), for a job it did
+/// unload, and the unload can finish just after it returns, so success is
+/// the daemon no longer being loaded.
+fn launchd_bootout() -> Result<()> {
+    if !launchd_loaded() {
+        return Ok(());
+    }
+    let target = format!("system/{}", pull::LAUNCHD_LABEL);
+    let result = run_command("launchctl", &["bootout", &target]);
+    for _ in 0..50 {
+        if !launchd_loaded() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    result?;
+    bail!("{target} is still loaded after launchctl bootout")
+}
+
 fn install_service(pin: &Pin, paths: &Paths) -> Result<()> {
     if cfg!(target_os = "macos") {
         let plist = pull::launchd_plist_path();
-        let target = format!("system/{}", pull::LAUNCHD_LABEL);
         // a loaded daemon keeps its old definition until it is booted out
-        if launchd_loaded() {
-            run_command("launchctl", &["bootout", &target])?;
-        }
+        launchd_bootout()?;
         pull::write_file(&plist, pull::launchd_plist(pin, paths)?, 0o644)?;
         run_command(
             "launchctl",
@@ -459,6 +476,12 @@ impl BootstrapPullUninstall {
             None
         };
         let mut problems = vec![];
+        if cfg!(target_os = "macos")
+            && let Err(err) = launchd_bootout()
+        {
+            warn!("bootstrap pull: {err:#}");
+            problems.push(format!("launchctl bootout system/{}", pull::LAUNCHD_LABEL));
+        }
         let mut stop = |program: &str, args: &[&str]| {
             if let Err(err) = run_command(program, args) {
                 warn!("bootstrap pull: {err:#}");
@@ -467,14 +490,6 @@ impl BootstrapPullUninstall {
         };
         let (service_path, timer_path) = pull::systemd_unit_paths();
         let systemd = service_path.exists() || timer_path.exists();
-        // `bootout` fails for a daemon that is not loaded, which leaves
-        // nothing to stop
-        if cfg!(target_os = "macos") && launchd_loaded() {
-            stop(
-                "launchctl",
-                &["bootout", &format!("system/{}", pull::LAUNCHD_LABEL)],
-            );
-        }
         if systemd {
             let timer_unit = format!("{}.timer", pull::SYSTEMD_UNIT);
             let service_unit = format!("{}.service", pull::SYSTEMD_UNIT);
