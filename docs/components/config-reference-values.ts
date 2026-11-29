@@ -261,6 +261,11 @@ export const values: Record<string, string> = {
   "deps.npm.description": '"Install the web dependencies"',
   "deps.npm.depends": '["uv"]',
   "deps.npm.timeout": '"5m"',
+  "bootstrap.remote.rollout.health_check.local":
+    '"./scripts/runners-online.sh"',
+  "bootstrap.remote.rollout.health_check.host":
+    '"launchctl print system/dev.mise.ci.actions-runner"',
+  "bootstrap.remote.rollout.health_check.interval": '"15s"',
   "oci.tag": '"ghcr.io/my-org/devenv:v1"',
   "oci.workdir": '"/workspace"',
   "oci.entrypoint": '["/bin/bash", "-lc"]',
