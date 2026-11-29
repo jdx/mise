@@ -904,16 +904,23 @@ fn remote_session() -> bool {
 }
 
 /// The keys this SSH session authenticated with, from the file sshd names
-/// in `SSH_USER_AUTH` when `ExposeAuthInfo yes` is set. `None` when there is
-/// no such file or mise cannot read one of its keys, so the guard does not
-/// decide from part of the login.
-fn session_keys() -> Option<Vec<AuthorizedKey>> {
+/// in `SSH_USER_AUTH` when `ExposeAuthInfo yes` is set, and whether mise
+/// read every one of them.
+fn session_keys() -> Option<(Vec<AuthorizedKey>, bool)> {
     let path = std::env::var_os("SSH_USER_AUTH")?;
     let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
+    let mut keys = vec![];
+    let mut complete = true;
+    for line in text
+        .lines()
         .filter_map(|line| line.strip_prefix("publickey "))
-        .map(|key| parse_existing_line(key).ok().flatten())
-        .collect()
+    {
+        match parse_existing_line(line) {
+            Ok(Some(key)) => keys.push(key),
+            _ => complete = false,
+        }
+    }
+    Some((keys, complete))
 }
 
 impl AuthorizedKeysRequest {
@@ -1060,13 +1067,21 @@ impl AuthorizedKeysRequest {
         if self.mode != AuthorizedKeysMode::Exact || !self.login_user || !remote_session() {
             return None;
         }
-        let session = session_keys();
-        lockout_reason(
-            &self.declared,
-            &self.current_keys,
-            self.unreadable_lines,
-            session.as_deref(),
-        )
+        let reason = |session| {
+            lockout_reason(
+                &self.declared,
+                &self.current_keys,
+                self.unreadable_lines,
+                session,
+            )
+        };
+        match session_keys() {
+            Some((keys, true)) => reason(Some(&keys)),
+            // Every key the session used that mise can read must still stay;
+            // the one it cannot read leaves the decision to the file.
+            Some((keys, false)) => reason(Some(&keys)).or_else(|| reason(None)),
+            None => reason(None),
+        }
     }
 
     pub fn plan(&self) -> Result<ResourcePlan> {

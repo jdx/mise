@@ -119,6 +119,17 @@ printf 'publickey %s\n' "$A" >"$HOME/session-auth"
 assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes"
 assert_not_contains "cat '$keys'" "jdx@future"
 
+# a two-key login where mise reads only one key still keeps that one
+echo "$B jdx@other" >>"$keys"
+printf 'publickey %s\npublickey sk-unknown-key-type AAAA\n' "$A" >"$HOME/session-auth"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$B jdx@other"]
+EOF
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes" "this session logged in with ssh-ed25519"
+assert_contains "cat '$keys'" "jdx@secretive"
+
 # --- bad declarations -----------------------------------------------------
 
 cat <<EOF >mise.toml
