@@ -228,6 +228,9 @@ Host mac-ci-*
 
 Host *
   IdentityAgent "~/.ssh/agent dir/agent.sock"
+
+# what follows applies to every host again
+Match all
 # <<< mise:ssh <<<'
 assert_contains "mise bootstrap ssh status" "2 managed host(s)"
 assert_succeed "mise bootstrap ssh status --missing"
@@ -246,6 +249,9 @@ assert_contains "cat '$config'" "Host extra
 assert_contains "cat '$config'" "Host mac-ci-*
   HostName 10.0.0.5
   Port 22
+
+# what follows applies to every host again
+Match all
 # <<< mise:ssh <<<"
 assert_not_contains "cat '$config'" "IdentitiesOnly"
 assert "grep -c 'mise:ssh' '$config'" "2"

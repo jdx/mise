@@ -224,6 +224,9 @@ Host build-*.internal
 Host bastion
   HostName 203.0.113.10
   IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
+# what follows applies to every host again
+Match all
 # <<< mise:ssh <<<
 ```
 
@@ -237,7 +240,9 @@ ssh uses the first value it finds for each option, reading the file from the
 top. Entries are written in the order declared, except that a `Host *` entry
 goes last, so a specific entry can override it. Your own lines above the region
 come first, so a `Host *` of yours with an `IdentityAgent` wins over the
-region's; move it below the region or into the config.
+region's; move it below the region or into the config. The region ends with
+`Match all`, so your lines below it apply to every host, as they would without
+the region, and not only to its last entry.
 
 A value with a space or an apostrophe, or one that starts with `#`, is written
 in double quotes. A value that holds a double quote or a newline is rejected,

@@ -1358,6 +1358,12 @@ pub(crate) fn render_hosts(
             bail!("[bootstrap.ssh.config.\"{pattern}\"]: declare at least one option");
         }
     }
+    // The end marker is only a comment: without this, your settings after
+    // the region would belong to its last Host entry, and changing the
+    // region would change which hosts they apply to.
+    if !body.is_empty() {
+        body.push_str(&format!("\n{REGION_RESET}\n"));
+    }
     Ok((body, agents))
 }
 
@@ -1367,6 +1373,10 @@ fn expand_home(path: &str) -> PathBuf {
         None => PathBuf::from(path),
     }
 }
+
+/// The last lines of the managed region: they match every host, so what
+/// follows the region applies to every host, as it would without the region.
+const REGION_RESET: &str = "# what follows applies to every host again\nMatch all";
 
 /// How many `Host` lines the managed region of `text` holds, or `None`
 /// when it has none.
@@ -1936,7 +1946,7 @@ mod tests {
         let (body, agents) = render_hosts(&hosts).unwrap();
         assert_eq!(
             body,
-            "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n"
+            "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n\n# what follows applies to every host again\nMatch all\n"
         );
         assert!(agents.is_empty());
         let mut empty = IndexMap::new();
