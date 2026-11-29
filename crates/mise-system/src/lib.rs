@@ -258,6 +258,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         below(&mut self.remote.copy_link, remote.copy_link);
         below(&mut self.remote.exclude, remote.exclude);
         fill(&mut self.remote.hosts, remote.hosts);
+        fill(&mut self.remote.secrets, remote.secrets);
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in

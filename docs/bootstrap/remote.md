@@ -79,6 +79,7 @@ mise_env = ["linux", "cache"]
 | `mise_bin`          | A host                         | Local mise executable to upload                                             |
 | `remote_mise`       | A host                         | A mise already installed on the host                                        |
 | `bootstrap_command` | A host                         | Shell command that installs mise on the host                                |
+| `secrets`           | `[bootstrap.remote]`           | Secret inputs to resolve on this machine and forward                        |
 
 These rules decide each host's final settings:
 
@@ -309,7 +310,11 @@ mise does not copy your local environment to the host. A local `-E` only
 changes which local config files mise reads; the host loads the environments in
 `mise_env` or `--remote-env`, or the host's own miserc `env` when neither is
 set. [Secret inputs](/bootstrap/secrets.html) set on
-this machine are not available there either. Use `--prompt-secrets` for an
+this machine are not available there either, unless
+[`[bootstrap.remote.secrets]`](/bootstrap/secrets.html#forward-to-remote-hosts)
+forwards them: mise then resolves them here, from the environment or a local
+command such as `gh api ...`, and passes them to the host's bootstrap without
+putting them on a command line. Otherwise use `--prompt-secrets` for an
 attended run, or make the values available on the host.
 
 ## Adopt a configuration repository on a host {#private-configuration-repositories}
@@ -403,10 +408,13 @@ For each host, mise:
 3. Archives the source directory locally and extracts it into the staging
    directory, or sends the repository bundle for `--adopt`.
 4. Provides mise, staged or installed as described above.
-5. Runs `mise bootstrap` from the staged project or the adopted configuration.
+5. Sends any [forwarded secrets](/bootstrap/secrets.html#forward-to-remote-hosts)
+   into a private file in the staging directory, which is read and removed
+   before mise starts (not in a dry run).
+6. Runs `mise bootstrap` from the staged project or the adopted configuration.
    From the staged project, config search stops at the staging directory, so
    a `mise.toml` that another user left in the target's `/tmp` is not loaded.
-6. Removes the staging directory, even after a failed bootstrap, unless you
+7. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
 On Unix, every command for one host shares one OpenSSH control connection. When

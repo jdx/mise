@@ -9225,6 +9225,28 @@
                 "required": ["host"],
                 "additionalProperties": false
               }
+            },
+            "secrets": {
+              "type": "object",
+              "description": "[bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "boolean",
+                    "description": "forward the value this machine has for the secret (its environment variable, or a --prompt-secrets prompt); false stops a less local config from forwarding it"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "command": {
+                        "type": "string",
+                        "description": "shell command run on this machine before each host's bootstrap, when the secret's environment variable is unset; its standard output, without trailing line endings, is the value"
+                      }
+                    }
+                  }
+                ]
+              }
             }
           },
           "additionalProperties": false

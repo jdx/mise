@@ -132,9 +132,70 @@ wins. `mise bootstrap status` includes the same secrets list as
 ## Remote hosts
 
 [`mise bootstrap remote`](/bootstrap/remote.html) does not copy your local
-environment to the host, so values set on this machine are not available there.
-Make the values available on the host, or use `--prompt-secrets` for an
-attended run.
+environment to the host, so values set on this machine are not available there
+unless you forward them. Without forwarding, make the values available on the
+host, or use `--prompt-secrets` for an attended run on the host.
+
+### Forward a secret from this machine {#forward-to-remote-hosts}
+
+`[bootstrap.remote.secrets]` lists inputs that `mise bootstrap remote` resolves
+on the machine you run it from and hands to each host's bootstrap. This suits a
+value only your machine can produce, such as a short-lived GitHub Actions runner
+registration token from your logged-in `gh`:
+
+```toml
+[bootstrap.secrets]
+runner_token = "ACTIONS_RUNNER_INPUT_TOKEN"
+
+[bootstrap.remote.secrets]
+# forward the value this machine's environment has (or --prompt-secrets asks for)
+cache_token = true
+
+[bootstrap.remote.secrets.runner_token]
+command = "gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token"
+
+[tasks.bootstrap]
+run = "./register-runner.sh"
+```
+
+Each entry names a `[bootstrap.secrets]` input and takes one of:
+
+| Value                 | Meaning                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------- |
+| `true`                | Forward the value of the input's variable on this machine, or prompt with `--prompt-secrets` |
+| `{ command = "..." }` | Same, but when the variable is unset, run the command here and use its standard output       |
+| `false`               | Do not forward, overriding a less local config file                                          |
+
+On the host, the value is in the input's environment variable for the whole
+`mise bootstrap` run, so hooks, the `bootstrap` task, and `secret()` templates
+can all use it. In the example, `register-runner.sh` can run the runner's `config.sh`,
+which reads `ACTIONS_RUNNER_INPUT_TOKEN` itself, so the token never needs a
+`--token` argument.
+
+The command runs with mise's default inline shell (`sh -c` on Unix) once per
+host, just before that host's bootstrap, with `MISE_BOOTSTRAP_REMOTE_HOST` set
+to the host's name. Its standard error and input stay attached to your terminal,
+so a command can ask you to log in; trailing newlines are removed from its
+output. A value from the environment or a prompt is read once and reused for
+every host. When a command exits non-zero or prints nothing, mise stops that
+host's bootstrap and names the secret. A forwarded input with no command, unset
+on this machine, stops the run before mise connects to any host.
+
+How the value travels:
+
+- It goes over the host's existing SSH connection on standard input into a
+  file only the SSH user can read in the private staging directory. A wrapper
+  reads that file into the environment and deletes it before mise starts.
+- It is never on a command line, here or on the host, and never in the archive
+  of the project mise sends.
+- mise redacts it from its own output on this machine, and the host's mise
+  redacts it as a declared `[bootstrap.secrets]` input. Output that a hook or
+  task prints is its own, so do not echo the value.
+- `--dry-run` neither runs the command nor sends a value. The host's plan shows
+  templates that need the secret as not inspected.
+
+As with any environment variable, other processes running as the SSH user, and
+root, can read the value while the bootstrap runs.
 
 ## What mise never prints
 

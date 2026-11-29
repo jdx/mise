@@ -4672,7 +4672,16 @@ impl BootstrapRemote {
                 .collect(),
             keep_staging: self.keep_staging,
             connect_timeout: self.connect_timeout,
+            forwarded_secrets: system::secrets::ForwardedSecrets::from_config(
+                config.clone() as Arc<dyn system::host::BootstrapConfig>,
+                self.prompt_secrets,
+            )?,
         };
+        if !self.dry_run {
+            // before the first connection, so a missing value cannot leave
+            // other hosts half bootstrapped
+            options.forwarded_secrets.check_available()?;
+        }
         let mut configuration_errors = vec![];
         for host in selected.values_mut() {
             let checked = host.apply_overrides(&overrides).and_then(|()| {

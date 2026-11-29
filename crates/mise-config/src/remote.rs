@@ -32,6 +32,27 @@ pub struct RemoteTomlConfig {
     /// remote bootstrap inventory keyed by target name
     #[serde(default)]
     pub hosts: IndexMap<String, RemoteHostTomlConfig>,
+    /// [bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name
+    #[serde(default)]
+    pub secrets: IndexMap<String, RemoteSecretTomlConfig>,
+}
+
+// `token = true`, `token = false` or `token = { command = "..." }`. The value
+// itself never lives here: `[bootstrap.secrets]` names the variable it goes in.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum RemoteSecretTomlConfig {
+    /// forward the value this machine has for the secret (its environment variable, or a --prompt-secrets prompt); false stops a less local config from forwarding it
+    Forward(bool),
+    Options(RemoteSecretOptionsTomlConfig),
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSecretOptionsTomlConfig {
+    /// shell command run on this machine before each host's bootstrap, when the secret's environment variable is unset; its standard output, without trailing line endings, is the value
+    pub command: Option<String>,
 }
 
 /// SSH target that `mise bootstrap remote` can bootstrap, selected by name or tag
