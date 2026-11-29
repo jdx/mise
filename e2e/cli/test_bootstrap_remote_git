@@ -18,7 +18,7 @@ printf '%s\n' "$*" >>"$SSH_LOG"
 while test "$#" -gt 0; do
   case "$1" in
     -o|-p|-i|-S) shift 2 ;;
-    -tt) shift ;;
+    -tt|-T) shift ;;
     -O)
       if test "$2" = forward; then exit 1; fi
       if test "${BLOCK_CLEANUP:-}" = 1; then exec sleep 60; fi

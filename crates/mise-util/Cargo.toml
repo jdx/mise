@@ -8,6 +8,7 @@ repository = "https://github.com/jdx/mise"
 
 [dependencies]
 age = { version = "0.12", features = ["ssh", "plugin"] }
+age-core = { version = "0.12", features = ["plugin"] }
 aho-corasick = "1"
 axum = { version = "0.8", default-features = false, features = [
   "http1",
