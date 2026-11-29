@@ -35,7 +35,7 @@ use crate::toolset::env_cache::CachedEnv;
 use crate::ui::prompt::Confirmation;
 use crate::ui::{style, time};
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, ensure, eyre};
+use eyre::{Context, Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
@@ -444,6 +444,21 @@ fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
         task.name,
         shell.join(" "),
     )
+}
+
+/// Refuse an argument whose `"` or `%` cmd might read as syntax because it lands on a side of a
+/// pipe. See [`crate::path::cmd_arg_unsafe_in_pipe`].
+fn check_cmd_pipe_args(task: &Task, script: &str, args: &[String]) -> Result<()> {
+    if crate::path::cmd_arg_unsafe_in_pipe(script, args).is_some() {
+        bail!(
+            "task {}: an argument contains `\"` or `%` and would land on a side of a pipe in \
+             cmd.exe, which cmd may parse a second time, so mise cannot escape it safely. Move \
+             the pipe into a script file, or use another shell, for example \
+             `shell = \"pwsh -c\"`.",
+            task.name,
+        );
+    }
+    Ok(())
 }
 
 /// Push a failure onto `failed`, returning whether an earlier one was already
@@ -2023,6 +2038,9 @@ impl TaskExecutor {
         // Whether the arguments can go in at all is decided on what the task receives.
         append_inline_args(script, args, style)
             .ok_or_else(|| unknown_inline_shell_error(task, &shell))?;
+        if style == InlineArgsStyle::CmdCommandText {
+            check_cmd_pipe_args(task, script, args)?;
+        }
         // Each argument is redacted before it is quoted for the shell: quoting can change a
         // secret's text (cmd escapes `%` as `^%`), and the redactor matches the text as given.
         // A redacted argument may itself need quoting the style refuses; it is only shown.
@@ -2094,6 +2112,7 @@ impl TaskExecutor {
             // See discussion #9355.
             match style {
                 InlineArgsStyle::CmdCommandText => {
+                    check_cmd_pipe_args(task, script, args)?;
                     let cmd_args = crate::path::cmd_verbatim_args(shell_args, script, args);
                     return Ok((program.to_string(), cmd_args, true));
                 }

@@ -47,13 +47,23 @@ foreach ($a in $args) { "<$a>" }
         $output | Should -Be "<$payload>"
     }
 
-    It 'escapes an argument that lands on the right side of a pipe' {
-        # cmd parses each side of a pipe a second time, which undoes one level of escaping.
+    It 'refuses a double quote or percent sign in an argument on a side of a pipe' {
+        # cmd parses a pipe side again when it is an internal command but not when it is an
+        # external program, so no one escaping fits both.
         $payload = 'x" & type nul > injected.txt & rem "'
-        $output = mise run piped_argv $payload '%USERNAME%'
-        $LASTEXITCODE | Should -Be 0
+        $output = mise run piped_argv $payload 2>&1 | Out-String
+        $LASTEXITCODE | Should -Not -Be 0
         Test-Path "injected.txt" | Should -Be $false
-        $output | Should -Be @("<$payload>", '<%USERNAME%>')
+        $output | Should -Match "side of a pipe"
+        $output = mise run piped_argv '%USERNAME%' 2>&1 | Out-String
+        $LASTEXITCODE | Should -Not -Be 0
+        $output | Should -Match "side of a pipe"
+    }
+
+    It 'quotes other arguments on a side of a pipe' {
+        $output = mise run piped_argv 'a & b' 'c^d'
+        $LASTEXITCODE | Should -Be 0
+        $output | Should -Be @('<a & b>', '<c^d>')
     }
 
     It 'passes a percent sign through without expanding it' {

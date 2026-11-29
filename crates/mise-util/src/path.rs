@@ -259,12 +259,9 @@ pub fn inject_powershell_no_profile(shell: &mut Vec<String>) {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) -> Vec<String> {
     let mut body = join_cmd_script_lines(script);
-    // cmd parses each side of a pipe twice, once here and again in the cmd it starts for that
-    // side, so arguments that land in a pipe need a `^` for each parse.
-    let caret = if ends_in_pipe(&body) { "^^^" } else { "^" };
     for arg in args {
         body.push(' ');
-        body.push_str(&escape_arg_for_cmd(arg, caret));
+        body.push_str(&escape_arg_for_cmd_line(arg));
     }
     let mut out: Vec<String> = Vec::with_capacity(shell_flags.len() + 2);
     if !shell_flags.iter().any(|f| f.eq_ignore_ascii_case("/s")) {
@@ -273,6 +270,22 @@ pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) 
     out.extend(shell_flags.iter().cloned());
     out.push(format!("\"{body}\""));
     out
+}
+
+/// The first of `args` that cmd cannot be trusted to pass through when they are appended to
+/// `script`: one with a `"` or `%`, when the args land on a side of a pipe.
+///
+/// cmd parses a pipe side once more in a child cmd when it is an internal command or a
+/// parenthesized block, but starts an external program directly, so the `^` escapes those two
+/// characters need depend on what the task runs. Quoting alone protects every other value either
+/// way.
+pub fn cmd_arg_unsafe_in_pipe<'a>(script: &str, args: &'a [String]) -> Option<&'a str> {
+    if !ends_in_pipe(&join_cmd_script_lines(script)) {
+        return None;
+    }
+    args.iter()
+        .map(String::as_str)
+        .find(|arg| arg.contains(['"', '%']))
 }
 
 /// Collapse a multi-line script into the one line `cmd /c` can run.
@@ -378,7 +391,6 @@ fn last_cmd_segment(line: &str) -> &str {
 /// is neither inside double quotes nor escaped with `^` is a single `|`. The `&` of a handle
 /// redirect (`2>&1`, `<&3`) is not a separator. A parenthesized block
 /// counts as one command, so a separator inside it does not decide this.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn ends_in_pipe(line: &str) -> bool {
     let mut piped = false;
     let mut outer = Vec::new();
@@ -455,16 +467,10 @@ pub fn quote_arg_for_cmd_body(arg: &str) -> String {
 /// with a `"` is escaped with `^` throughout instead: cmd ignores `\"`, so the
 /// escaped quote would end its quoting and expose what follows.
 pub fn escape_arg_for_cmd_line(arg: &str) -> String {
-    escape_arg_for_cmd(arg, "^")
-}
-
-/// [`escape_arg_for_cmd_line`] with `caret` written for each escape, so a line cmd parses twice
-/// (a side of a pipe) can take `^^^`. Carets inside real quotes are text, not escapes, and stay.
-fn escape_arg_for_cmd(arg: &str, caret: &str) -> String {
     let quoted = quote_arg_for_cmd_body(arg);
     if !arg.contains('"') {
         if !quoted.starts_with('"') {
-            return quoted.replace('%', &format!("{caret}%"));
+            return quoted.replace('%', "^%");
         }
         // Backslashes before a quote added here are doubled, as the closing
         // quote needs, so the child does not read `\"` as a literal quote.
@@ -475,12 +481,12 @@ fn escape_arg_for_cmd(arg: &str, caret: &str) -> String {
                 format!("{segment}{}", "\\".repeat(trailing))
             })
             .collect();
-        return format!("\"{}\"", segments.join(&format!("\"{caret}%\"")));
+        return format!("\"{}\"", segments.join("\"^%\""));
     }
     let mut escaped = String::with_capacity(quoted.len() * 2);
     for c in quoted.chars() {
         if matches!(c, '(' | ')' | '%' | '!' | '^' | '"' | '<' | '>' | '&' | '|') {
-            escaped.push_str(caret);
+            escaped.push('^');
         }
         escaped.push(c);
     }

@@ -309,20 +309,7 @@ fn test_cmd_verbatim_args() {
         sv(&["/s", "/c", r#""echo ^%PATH^% "a "^%"b"""#])
     );
 
-    // cmd parses a pipe's side again in the cmd it starts for it, which would undo a single `^`.
-    assert_eq!(
-        cmd_verbatim_args(
-            &[c()],
-            "echo said | sort",
-            &[r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()]
-        ),
-        sv(&[
-            "/s",
-            "/c",
-            r#""echo said | sort ^^^"x\^^^" ^^^& echo INJECTED^^^" ^^^%PATH^^^%""#
-        ])
-    );
-    // A quoted value keeps its literal `^`: carets inside real quotes are text in both parses.
+    // On a pipe side, a quoted value keeps its literal `^` however often cmd parses it.
     assert_eq!(
         cmd_verbatim_args(&[c()], "a | b", &["x^y z".to_string()]),
         sv(&["/s", "/c", r#""a | b "x^y z"""#])
@@ -597,6 +584,32 @@ fn test_cmd_verbatim_args_separator_inside_quotes_or_escaped() {
         cmd_verbatim_args(&[c()], "echo a^& if (\nexit /b 1", &[]),
         sv(&["/s", "/c", r#""echo a^& if (&exit /b 1""#])
     );
+}
+
+#[test]
+fn test_cmd_arg_unsafe_in_pipe() {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // A pipe side may be parsed once or twice, so `"` and `%` cannot be escaped for it.
+    let quote = args(&["ok", r#"x" & echo INJECTED"#]);
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo said | sort", &quote),
+        Some(r#"x" & echo INJECTED"#)
+    );
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("a | b", &args(&["%PATH%"])),
+        Some("%PATH%")
+    );
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo a\nb | c", &args(&["%PATH%"])),
+        Some("%PATH%")
+    );
+    // Quoting alone protects anything else, and an arg outside a pipe is escaped as usual.
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("a | b", &args(&["x & y", "z^"])),
+        None
+    );
+    assert_eq!(cmd_arg_unsafe_in_pipe("echo said", &quote), None);
+    assert_eq!(cmd_arg_unsafe_in_pipe("a | b & c", &quote), None);
 }
 
 #[test]
