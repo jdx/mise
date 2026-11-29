@@ -396,12 +396,15 @@ in one of two places:
   that asks another service about the host, such as the GitHub API.
   `MISE_REMOTE_HOST` is the host's inventory name and `MISE_REMOTE_DESTINATION`
   its `[user@]host`.
-- `host`: on the host, over SSH with `BatchMode=yes`, with `MISE_REMOTE_HOST`
-  set.
+- `host`: on the host, over SSH, with `MISE_REMOTE_HOST` set. Like the apply,
+  it may prompt for a key passphrase or host key only when one host runs at a
+  time in an attended run; otherwise SSH runs with `BatchMode=yes`.
 
 mise retries a failing check every `interval` (default `10s`) until it passes
-or `timeout` (default `5m`) has passed, and then counts the host as
-`unhealthy`, with the end of the check's output in the error. A host's own
+or `timeout` (default `5m`) has passed (the last wait is cut short so one more
+attempt runs at the deadline), and then counts the host as `unhealthy`, with
+the end of the check's output in the error. An attempt still running at the
+timeout is stopped, together with every process a `local` check started. A host's own
 `health_check` replaces the rollout's; a host with neither only has to apply.
 In a more local config file, each key of `[bootstrap.remote.rollout]` replaces
 the same key of a less local one.

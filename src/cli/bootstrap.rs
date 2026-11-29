@@ -5794,6 +5794,7 @@ impl BootstrapRemote {
                                         host,
                                         check,
                                         connect_timeout,
+                                        batch_mode,
                                     )
                                     .await?
                                 }

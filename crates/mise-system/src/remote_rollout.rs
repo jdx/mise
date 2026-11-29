@@ -290,14 +290,16 @@ pub fn stopped_message<T>(rolled: &Rolled<T>) -> Option<String> {
 }
 
 /// Run `check` for `host` until it passes or its timeout has passed. `Ok(Err)`
-/// is an unhealthy host, with why; `Err` is an interrupt.
+/// is an unhealthy host, with why; `Err` is an interrupt. `batch_mode` keeps
+/// SSH from prompting, as for the apply: hosts of a batch check at once.
 pub async fn wait_healthy(
     host: &RemoteHost,
     check: &HealthCheck,
     connect_timeout: u16,
+    batch_mode: bool,
 ) -> Result<std::result::Result<(), String>> {
     crate::remote::interruptible(async {
-        Ok(wait_healthy_inner(host, check, connect_timeout).await)
+        Ok(wait_healthy_inner(host, check, connect_timeout, batch_mode).await)
     })
     .await
 }
@@ -306,6 +308,7 @@ async fn wait_healthy_inner(
     host: &RemoteHost,
     check: &HealthCheck,
     connect_timeout: u16,
+    batch_mode: bool,
 ) -> std::result::Result<(), String> {
     info!("{}: running the health check", host.name);
     let started = Instant::now();
@@ -313,46 +316,63 @@ async fn wait_healthy_inner(
     let mut attempt = 0;
     loop {
         attempt += 1;
+        // the attempt after the last wait starts at the deadline: it still
+        // gets a moment to run, so a check is never given up on unattempted
+        let limit = deadline
+            .saturating_duration_since(Instant::now())
+            .max(MIN_ATTEMPT.min(check.timeout));
+        let failure = match tokio::time::timeout(
+            limit,
+            attempt_once(host, check, connect_timeout, batch_mode),
+        )
+        .await
+        {
+            Ok(Ok(None)) => {
+                info!(
+                    "{}: health check passed (attempt {attempt}, {})",
+                    host.name,
+                    format_duration(started.elapsed())
+                );
+                return Ok(());
+            }
+            Ok(Ok(Some(why))) => why,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "the attempt did not finish in time".to_string(),
+        };
+        // the last wait is cut short at the deadline, where one more attempt runs
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let failure =
-            match tokio::time::timeout(remaining, attempt_once(host, check, connect_timeout)).await
-            {
-                Ok(Ok((true, _))) => {
-                    info!(
-                        "{}: health check passed (attempt {attempt}, {})",
-                        host.name,
-                        format_duration(started.elapsed())
-                    );
-                    return Ok(());
-                }
-                Ok(Ok((false, why))) => why,
-                Ok(Err(error)) => format!("{error:#}"),
-                Err(_) => "the attempt did not finish in time".to_string(),
-            };
-        if Instant::now() + check.interval >= deadline {
+        if remaining.is_zero() {
             return Err(format!(
                 "health check `{}` did not pass within {} ({attempt} attempt(s)): {failure}",
                 check.command,
                 format_duration(check.timeout)
             ));
         }
+        let wait = check.interval.min(remaining);
         info!(
             "{}: health check not passing yet (attempt {attempt}); retrying in {}",
             host.name,
-            format_duration(check.interval)
+            format_duration(wait)
         );
         debug!("{}: health check attempt {attempt}: {failure}", host.name);
-        tokio::time::sleep(check.interval).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
-/// One attempt: whether it passed, and if not, its status and the end of its
+/// The least time an attempt gets, even one that starts at the deadline.
+const MIN_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// Most bytes kept of each output stream of one attempt: the end of it.
+const OUTPUT_BYTES: usize = 16 * 1024;
+
+/// One attempt: `None` when it passed, or its status and the end of its
 /// output.
 async fn attempt_once(
     host: &RemoteHost,
     check: &HealthCheck,
     connect_timeout: u16,
-) -> Result<(bool, String)> {
+    batch_mode: bool,
+) -> Result<Option<String>> {
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -366,8 +386,7 @@ async fn attempt_once(
                 control_path: None,
                 quiet: false,
                 prefix: None,
-                // a rollout runs unattended between hosts: never prompt
-                batch_mode: true,
+                batch_mode,
             };
             let variable = format!("MISE_REMOTE_HOST={}", host.name);
             let args = session.args(false, &["env", &variable, "sh", "-c", &check.command]);
@@ -376,22 +395,81 @@ async fn attempt_once(
             command
         }
     };
-    let output = command
+    command
         .env("MISE_REMOTE_HOST", &host.name)
         .env("MISE_REMOTE_DESTINATION", host.destination())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| eyre!("could not run the health check: {error}"))?;
-    if output.status.success() {
-        return Ok((true, String::new()));
+        .kill_on_drop(true);
+    // A local check gets a process group of its own, so a timeout or an
+    // interrupt stops everything it started, not only its shell. `ssh` stays
+    // in this one: it may need the terminal for a passphrase, and ending it
+    // ends the command on the host.
+    #[cfg(unix)]
+    if check.location == CheckLocation::Local {
+        command.process_group(0);
     }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok((false, failure_text(&output.status.to_string(), &text)))
+    let mut child = command
+        .spawn()
+        .map_err(|error| eyre!("could not run the health check: {error}"))?;
+    #[cfg(unix)]
+    let mut group = (check.location == CheckLocation::Local)
+        .then(|| child.id())
+        .flatten()
+        .map(GroupKill);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (stdout, stderr, status) =
+        tokio::try_join!(output_tail(stdout), output_tail(stderr), child.wait())?;
+    // the shell was reaped: its id may be reused, so it is not signaled now
+    #[cfg(unix)]
+    if let Some(group) = group.as_mut() {
+        group.0 = 0;
+    }
+    if status.success() {
+        return Ok(None);
+    }
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&stderr));
+    Ok(Some(failure_text(&status.to_string(), &text)))
+}
+
+/// Kills a local check's process group when an attempt is dropped before its
+/// shell exits (a timeout, an interrupt). 0 means there is nothing to kill.
+#[cfg(unix)]
+struct GroupKill(u32);
+
+#[cfg(unix)]
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Ok(pid) = i32::try_from(self.0)
+            && pid > 0
+        {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+/// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`].
+async fn output_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut tail = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&buffer[..read]);
+        if tail.len() > OUTPUT_BYTES {
+            tail.drain(..tail.len() - OUTPUT_BYTES);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -681,7 +759,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             interval: Duration::from_millis(10),
         };
-        assert_eq!(wait_healthy(&host, &check, 10).await.unwrap(), Ok(()));
+        assert_eq!(wait_healthy(&host, &check, 10, true).await.unwrap(), Ok(()));
 
         let check = HealthCheck {
             location: CheckLocation::Local,
@@ -689,8 +767,66 @@ mod tests {
             timeout: Duration::from_millis(300),
             interval: Duration::from_millis(50),
         };
-        let why = wait_healthy(&host, &check, 10).await.unwrap().unwrap_err();
+        let why = wait_healthy(&host, &check, 10, true)
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(why.contains("did not pass within 300ms"), "{why}");
         assert!(why.contains("not yet"), "{why}");
+    }
+
+    /// An interval longer than the timeout still retries before the deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_last_wait_ends_at_the_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let counter = temp.path().join("count");
+        let command = format!(
+            "echo x >> {0}; test $(wc -l < {0}) -ge 2",
+            shell_words::quote(&counter.to_string_lossy())
+        );
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command,
+            timeout: Duration::from_millis(500),
+            interval: Duration::from_secs(60),
+        };
+        let started = Instant::now();
+        assert_eq!(wait_healthy(&host, &check, 10, true).await.unwrap(), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A timed-out local check takes what it started with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_check_stops_its_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let marker = temp.path().join("child-ran");
+        let command = format!(
+            "(sleep 2; touch {}) & sleep 30",
+            shell_words::quote(&marker.to_string_lossy())
+        );
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command,
+            timeout: Duration::from_millis(200),
+            interval: Duration::from_millis(100),
+        };
+        let why = wait_healthy(&host, &check, 10, true)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(why.contains("did not finish in time"), "{why}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "the check's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_the_output_is_kept() {
+        let output = vec![b'x'; OUTPUT_BYTES * 3];
+        let tail = output_tail(&output[..]).await.unwrap();
+        assert_eq!(tail.len(), OUTPUT_BYTES);
     }
 }
