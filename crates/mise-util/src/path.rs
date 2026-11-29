@@ -272,15 +272,34 @@ pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) 
     out
 }
 
+/// `verbatim`, the arguments [`cmd_verbatim_args`] built for `script` and the real forwarded
+/// args, with its command rebuilt from `redacted` instead: what to show for that command line.
+/// Escaping changes a value's text (`%` becomes `^%`), so redacting the escaped line would miss
+/// a secret that the redactor finds in the value itself.
+pub fn cmd_verbatim_display_args(
+    verbatim: &[String],
+    script: &str,
+    redacted: &[String],
+) -> Vec<String> {
+    let mut display = verbatim.to_vec();
+    if let (Some(last), Some(body)) = (
+        display.last_mut(),
+        cmd_verbatim_args(&[], script, redacted).pop(),
+    ) {
+        *last = body;
+    }
+    display
+}
+
 /// The first of `args` that cmd cannot be trusted to pass through when they are appended to
-/// `script`: one with a `"` or `%`, when the args land on a side of a pipe.
+/// `script`: one with a `"` or `%`, when `script` has a pipe.
 ///
 /// cmd parses a pipe side once more in a child cmd when it is an internal command or a
 /// parenthesized block, but starts an external program directly, so the `^` escapes those two
 /// characters need depend on what the task runs. Quoting alone protects every other value either
 /// way.
 pub fn cmd_arg_unsafe_in_pipe<'a>(script: &str, args: &'a [String]) -> Option<&'a str> {
-    if !ends_in_pipe(&join_cmd_script_lines(script)) {
+    if !has_pipe(&join_cmd_script_lines(script)) {
         return None;
     }
     args.iter()
@@ -387,15 +406,14 @@ fn last_cmd_segment(line: &str) -> &str {
     line[start..].trim()
 }
 
-/// Whether text appended to `line` would be part of a pipe: the last `&`, `&&`, `||` or `|` that
-/// is neither inside double quotes nor escaped with `^` is a single `|`. The `&` of a handle
-/// redirect (`2>&1`, `<&3`) is not a separator. A parenthesized block
-/// counts as one command, so a separator inside it does not decide this.
-fn ends_in_pipe(line: &str) -> bool {
-    let mut piped = false;
-    let mut outer = Vec::new();
+/// Whether `line` has a pipe: a single `|` that is neither inside double quotes nor escaped with
+/// `^`. Where the pipe is does not matter. Telling whether appended text lands on a side of it
+/// would mean knowing which `(` opens a block (cmd opens one only where a command starts, so
+/// `echo(` and `findstr x)` are text), and guessing wrong would let an argument through, so any
+/// pipe counts.
+fn has_pipe(line: &str) -> bool {
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = line.chars();
     while let Some(c) = chars.next() {
         match c {
             '"' => in_quotes = !in_quotes,
@@ -403,21 +421,15 @@ fn ends_in_pipe(line: &str) -> bool {
             '^' => {
                 chars.next();
             }
-            '(' => outer.push(std::mem::take(&mut piped)),
-            ')' => piped = outer.pop().unwrap_or(false),
-            '|' => piped = chars.next_if_eq(&'|').is_none(),
-            // `2>&1` and `<&3` duplicate a handle: that `&` separates nothing.
-            '>' | '<' => {
-                chars.next_if_eq(&'&');
-            }
-            '&' => {
-                chars.next_if_eq(&'&');
-                piped = false;
+            '|' => {
+                if chars.next() != Some('|') {
+                    return true;
+                }
             }
             _ => {}
         }
     }
-    piped
+    false
 }
 
 /// MSVCRT/`CommandLineToArgvW`-style quoting for a single argument, matching the

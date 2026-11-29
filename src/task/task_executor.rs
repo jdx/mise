@@ -2486,7 +2486,18 @@ impl TaskExecutor {
         // See `get_cmd_program_and_args` and discussion #9355.
         #[cfg(windows)]
         let runner = if cmd_verbatim {
-            args.iter().fold(runner, |r, a| r.raw_arg(a))
+            let runner = args.iter().fold(runner, |r, a| r.raw_arg(a));
+            // The command line holds each forwarded arg escaped for cmd, which the redactor
+            // cannot match, so it is shown as built from the redacted args.
+            match inline {
+                Some((script, forwarded)) if audit.is_none() && !forwarded.is_empty() => {
+                    let redacted = forwarded.iter().map(|a| config.redact(a)).collect_vec();
+                    runner.display_args(crate::path::cmd_verbatim_display_args(
+                        &args, script, &redacted,
+                    ))
+                }
+                _ => runner,
+            }
         } else {
             runner.args(&args)
         };

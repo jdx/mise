@@ -587,6 +587,17 @@ fn test_cmd_verbatim_args_separator_inside_quotes_or_escaped() {
 }
 
 #[test]
+fn test_cmd_verbatim_display_args() {
+    let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let real = cmd_verbatim_args(&sv(&["/d", "/c"]), "echo", &sv(&["abc%def"]));
+    assert_eq!(real, sv(&["/s", "/d", "/c", r#""echo abc^%def""#]));
+    assert_eq!(
+        cmd_verbatim_display_args(&real, "echo", &sv(&["[redacted]"])),
+        sv(&["/s", "/d", "/c", r#""echo [redacted]""#])
+    );
+}
+
+#[test]
 fn test_cmd_arg_unsafe_in_pipe() {
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // A pipe side may be parsed once or twice, so `"` and `%` cannot be escaped for it.
@@ -603,32 +614,33 @@ fn test_cmd_arg_unsafe_in_pipe() {
         cmd_arg_unsafe_in_pipe("echo a\nb | c", &args(&["%PATH%"])),
         Some("%PATH%")
     );
-    // Quoting alone protects anything else, and an arg outside a pipe is escaped as usual.
+    // Quoting alone protects anything else, and an arg on a line with no pipe is escaped as usual.
     assert_eq!(
         cmd_arg_unsafe_in_pipe("a | b", &args(&["x & y", "z^"])),
         None
     );
     assert_eq!(cmd_arg_unsafe_in_pipe("echo said", &quote), None);
-    assert_eq!(cmd_arg_unsafe_in_pipe("a | b & c", &quote), None);
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo start | echo(", &quote),
+        Some(r#"x" & echo INJECTED"#)
+    );
 }
 
 #[test]
-fn test_ends_in_pipe() {
-    assert!(ends_in_pipe("a | b"));
-    assert!(ends_in_pipe("(a & b) | c"));
-    // The block is the right side of the pipe, so what follows it is piped too.
-    assert!(ends_in_pipe("a | (b & c)"));
-    // The `&` of a handle redirect separates nothing.
-    assert!(ends_in_pipe("a | b 2>&1"));
-    assert!(ends_in_pipe("a | b 2>>&1"));
-    assert!(ends_in_pipe("a | b 0<&3"));
-    assert!(!ends_in_pipe("a | b 2>&1 & c"));
-    assert!(!ends_in_pipe("a"));
-    assert!(!ends_in_pipe("a || b"));
-    assert!(!ends_in_pipe("a | b & c"));
-    assert!(!ends_in_pipe("a | b && c"));
-    assert!(!ends_in_pipe("(a | b) & c"));
-    assert!(!ends_in_pipe("if 1==1 (a | b)"));
-    assert!(!ends_in_pipe(r#"echo "a | b""#));
-    assert!(!ends_in_pipe("echo a ^| b"));
+fn test_has_pipe() {
+    assert!(has_pipe("a | b"));
+    assert!(has_pipe("(a & b) | c"));
+    assert!(has_pipe("a | b 2>&1 & c"));
+    // Wherever it is: a `(` may be text rather than a block, so no separator after a pipe
+    // is trusted to end it.
+    assert!(has_pipe("a | b & c"));
+    assert!(has_pipe("(a | b) & c"));
+    assert!(has_pipe("echo start | echo("));
+    assert!(has_pipe("a | findstr x) & b"));
+    assert!(has_pipe("a | findstr ( & b"));
+    assert!(!has_pipe("a"));
+    assert!(!has_pipe("a || b"));
+    assert!(!has_pipe("a & b && c"));
+    assert!(!has_pipe(r#"echo "a | b""#));
+    assert!(!has_pipe("echo a ^| b"));
 }
