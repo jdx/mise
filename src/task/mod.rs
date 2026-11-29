@@ -2139,23 +2139,18 @@ impl Task {
         in_task_template_scope(self.is_operators(), parse).await
     }
 
-    /// The task's usage spec, for reading its argument values before it runs (to render
-    /// `sources`, `outputs` or dependencies). Its `run` scripts render only so that `arg()`,
-    /// `option()` and `flag()` declare their args, and one that fails to render is left for
-    /// the run to report: the task's own `tools` are not installed yet, so a script that
-    /// reads `{{ tools.<name> }}` cannot render here (#16234).
+    /// The task's usage spec, for reading its argument values. Its `run` scripts render only
+    /// so that `arg()`, `option()` and `flag()` declare their args, and one that fails to
+    /// render is left for the run to report: before the task runs (to render `sources`,
+    /// `outputs` or dependencies) its own `tools` are not installed yet, so a script that
+    /// reads `{{ tools.<name> }}` cannot render (#16234).
     pub(crate) async fn parse_usage_spec_for_values(
         &self,
         config: &Arc<Config>,
         env: &EnvMap,
+        extras: TaskTemplateExtras,
     ) -> Result<usage::Spec> {
-        let parse = self.parse_usage_spec_with_vars_unscoped(
-            config,
-            None,
-            env,
-            TaskTemplateExtras::default(),
-            true,
-        );
+        let parse = self.parse_usage_spec_with_vars_unscoped(config, None, env, extras, true);
         Ok(in_task_template_scope(self.is_operators(), parse).await?.0)
     }
 
@@ -4503,26 +4498,30 @@ pub async fn parse_usage_values_from_task(
     config: &Arc<Config>,
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, false).await
+    parse_usage_values(config, task, TaskTemplateExtras::default(), false).await
 }
 
-/// Like [`parse_usage_values_from_task`] for a task that bypasses the usage parser: a spec
-/// that fails to load yields no values, while toolset and environment errors still propagate.
-pub(crate) async fn parse_usage_values_from_bypassed_task(
+/// Like [`parse_usage_values_from_task`] for the templated `run` entries of a running task,
+/// whose usage spec renders with the same `extras` as its scripts. A task that bypasses the
+/// usage parser never uses its values, so a spec that fails to load yields none, while
+/// toolset and environment errors still propagate.
+pub(crate) async fn parse_usage_values_for_run_entries(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, true).await
+    parse_usage_values(config, task, extras, task.should_bypass_usage_parser()).await
 }
 
 async fn parse_usage_values(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
     tolerate_spec_error: bool,
 ) -> Result<IndexMap<String, tera::Value>> {
     let ts = config.get_toolset().await?;
     let env = ts.full_env(config).await?;
-    let spec = match task.parse_usage_spec_for_values(config, &env).await {
+    let spec = match task.parse_usage_spec_for_values(config, &env, extras).await {
         Ok(parsed) => parsed,
         Err(err) if tolerate_spec_error => {
             trace!("Usage parser bypassed, spec failed to load: {err}");

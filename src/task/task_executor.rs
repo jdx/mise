@@ -1568,13 +1568,14 @@ impl TaskExecutor {
 
         let needs_tera = task.run().iter().any(RunEntry::has_tera_template);
         let mut tera_state = if needs_tera {
-            let usage_values = if task.should_bypass_usage_parser() {
-                // A bypassed task never uses its usage values, so a broken spec must not
-                // stop its templated entries from running.
-                crate::task::parse_usage_values_from_bypassed_task(config, task).await?
-            } else {
-                crate::task::parse_usage_values_from_task(config, task).await?
-            };
+            // The same extras as the scripts, so a usage default that reads `tools` gives
+            // the entries the value the scripts got.
+            let usage_values = crate::task::parse_usage_values_for_run_entries(
+                config,
+                task,
+                template_extras.clone(),
+            )
+            .await?;
             let config_root = task.config_root.clone().unwrap_or_default();
             let tera = crate::tera::get_tera(Some(&config_root));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
