@@ -84,8 +84,9 @@ assert_contains "mise bootstrap plan --json" '"kind": "user"'
 assert_contains "mise bootstrap plan --json" '"kind": "group"'
 assert_contains "mise bootstrap plan --json" '"depends_on"'
 assert_fail "mise bootstrap --only files --dry-run --yes" "user '$managed_user' does not exist"
-assert_fail "mise bootstrap files status" "user '$managed_user' does not exist"
-assert_fail "mise bootstrap status" "user '$managed_user' does not exist"
+# Status reports files owned by an account bootstrap will create as pending.
+assert_contains "mise bootstrap files status" "file:$managed_file"
+assert_contains "mise bootstrap status" "$managed_file"
 assert_succeed "mise bootstrap --only accounts,files --yes"
 assert_succeed "getent passwd $managed_user"
 assert_succeed "getent group $primary_group"

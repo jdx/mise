@@ -2400,9 +2400,13 @@ impl Bootstrap {
             // `mise bootstrap --dry-run settings apply` must not write settings,
             // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
             // files, nor `mise bootstrap --dry-run macos defaults apply`
-            // preferences or Spotlight indexing.
+            // preferences or Spotlight indexing, nor
+            // `mise bootstrap --dry-run accounts apply` users and groups.
             if self.dry_run {
                 match &mut command {
+                    Commands::Accounts(BootstrapAccounts {
+                        command: BootstrapAccountsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
                     Commands::Settings(BootstrapSettings {
                         command: BootstrapSettingsCommands::Apply(apply),
                     }) => apply.dry_run = true,
@@ -4674,7 +4678,9 @@ impl BootstrapFilesStatus {
             &files,
             &directories,
             system::accounts::SUPPORTED.then_some(&accounts),
-            false,
+            // Report a file owned by an account bootstrap declares but has
+            // not created yet as pending, as a dry run does.
+            true,
         )?;
         let mut resources = directories
             .into_iter()
@@ -5633,7 +5639,9 @@ impl BootstrapStatus {
             &files,
             &directories,
             system::accounts::SUPPORTED.then_some(&accounts),
-            false,
+            // Report a file owned by an account bootstrap declares but has
+            // not created yet as pending, as a dry run does.
+            true,
         )?;
         let service_requests = system::services::status_requests_from_config(config)?;
         let firewall_request = system::firewall::status_request_from_config(config)?;

@@ -94,6 +94,8 @@ assert_contains "mise bootstrap accounts apply --dry-run --yes" "would create us
 assert_contains "mise bootstrap plan --json" '"kind": "user"'
 assert_contains "mise bootstrap --only accounts,files --dry-run --yes" "would write file $managed_file"
 assert_fail "mise bootstrap --only files --dry-run --yes" "user '$name' does not exist"
+assert_contains "mise bootstrap files status" "file:$managed_file"
+assert_contains "mise bootstrap status" "$managed_file"
 
 if [[ -z ${EXCLUDE_FROM_CI:-} ]] || ! sudo -n true 2>/dev/null; then
   echo "skipping account changes: they run only in CI with passwordless sudo"

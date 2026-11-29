@@ -95,6 +95,9 @@ enum GroupInspection {
         gid: u32,
         name: String,
     },
+    /// macOS: the group resolves through the directory search policy, such
+    /// as LDAP, but the local node, the only one mise edits, has no record.
+    NotLocal,
 }
 
 #[derive(Clone, Debug)]
@@ -296,10 +299,22 @@ fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> R
         };
         user.primary_gid = match groups.iter().find(|request| &request.name == group) {
             Some(request) => request.gid.or(request.current_gid()),
+            // macOS stores the GID on the user, and mise writes only to the
+            // local node, so a group found only through LDAP does not count.
+            None if user.platform == Platform::Macos && !is_local_group(group)? => None,
             None => nix::unistd::Group::from_name(group)?.map(|group| group.gid.as_raw()),
         };
     }
     Ok(())
+}
+
+/// Whether the local node has the group. Only macOS reads this; elsewhere
+/// every group counts as local.
+fn is_local_group(name: &str) -> Result<bool> {
+    if !cfg!(target_os = "macos") {
+        return Ok(true);
+    }
+    DsclDirectory.record_exists(&format!("/Groups/{name}"))
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<AccountRequests> {
@@ -318,6 +333,9 @@ impl GroupRequest {
             );
         }
         let inspection = match nix::unistd::Group::from_name(&name)? {
+            Some(_) if platform == Platform::Macos && !is_local_group(&name)? => {
+                GroupInspection::NotLocal
+            }
             Some(group) => {
                 let gid = group.gid.as_raw();
                 let desired_gid_owner = match config.gid.filter(|desired| *desired != gid) {
@@ -365,7 +383,9 @@ impl GroupRequest {
     fn current_gid(&self) -> Option<u32> {
         match &self.inspection {
             GroupInspection::Present { gid, .. } => Some(*gid),
-            GroupInspection::Missing | GroupInspection::IdCollision { .. } => None,
+            GroupInspection::Missing
+            | GroupInspection::IdCollision { .. }
+            | GroupInspection::NotLocal => None,
         }
     }
 
@@ -377,6 +397,12 @@ impl GroupRequest {
             (AccountState::Present, None) => "present".to_string(),
         };
         match (&self.inspection, self.state) {
+            (GroupInspection::NotLocal, _) => ResourcePlan::new(
+                id,
+                "present outside the local directory node, which mise does not edit",
+                desired,
+                ResourceAction::Unknown,
+            ),
             (GroupInspection::Missing, AccountState::Absent) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
             }
@@ -590,6 +616,19 @@ impl UserRequest {
         match (&self.inspection, self.state) {
             (UserInspection::Missing, AccountState::Absent) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
+            }
+            (UserInspection::Missing, AccountState::Present)
+                if self.platform == Platform::Macos && self.primary_gid.is_none() =>
+            {
+                ResourcePlan::new(
+                    id,
+                    format!(
+                        "absent; group '{}' is not in the local directory node",
+                        self.group.as_deref().unwrap_or_default()
+                    ),
+                    desired,
+                    ResourceAction::Unknown,
+                )
             }
             (UserInspection::Missing, AccountState::Present) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Create)
@@ -1755,11 +1794,23 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
     // Set the mode and owner through a handle, never the path again: a
     // directory swapped for a symlink after `create_dir` fails to open, so the
     // change cannot land on whatever the link points to.
-    let directory = std::fs::OpenOptions::new()
+    let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-        .open(path)?;
-    let metadata = directory.metadata()?;
+        .open(path)
+        .and_then(|directory| directory.metadata().map(|metadata| (directory, metadata)));
+    let (directory, metadata) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            // Do not leave a root-owned directory that the next run would
+            // accept as an existing home. `remove_dir` removes only an empty
+            // directory, and a symlink swapped in is not one.
+            if let Err(cleanup) = std::fs::remove_dir(path) {
+                warn!("could not remove {}: {cleanup}", path.display());
+            }
+            return Err(eyre!("could not open new home {}: {error}", path.display()));
+        }
+    };
     let created = CreatedHome {
         path: path.to_path_buf(),
         dev: metadata.dev(),
@@ -2622,6 +2673,25 @@ mod tests {
         assert!(
             error.contains("PrimaryGroupID 450 for /Groups/example now belongs to other"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_group_outside_the_local_node_is_unknown() {
+        let plan = group(Platform::Macos, Some(450), GroupInspection::NotLocal).plan();
+        assert_eq!(plan.action, ResourceAction::Unknown);
+        assert!(plan.current.contains("outside the local directory node"));
+
+        // A new macOS user whose primary group has no local GID cannot be
+        // created, so it is unknown rather than a create apply would refuse.
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown);
+        assert!(
+            plan.current.contains("not in the local directory node"),
+            "{}",
+            plan.current
         );
     }
 

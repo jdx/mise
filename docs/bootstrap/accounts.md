@@ -65,10 +65,11 @@ config.
 
 - `uid` and `gid` pin numeric IDs. If the requested ID belongs to another
   account, mise reports the resource as `unknown` and does not apply it.
-- Changing an existing user's `uid` or primary `group` runs `usermod`, which
-  also re-owns that user's files inside the home directory and mail spool.
-  Files elsewhere keep the old IDs, and mise does not rewrite them.
-- Changing a group's `gid` updates the group database only.
+- On Linux, changing an existing user's `uid` or primary `group` runs
+  `usermod`, which also re-owns that user's files inside the home directory and
+  mail spool. Files elsewhere keep the old IDs, and mise does not rewrite them.
+  macOS never renumbers an existing account; see [On macOS](#on-macos).
+- On Linux, changing a group's `gid` updates the group database only.
 - `system = true` picks the system ID range when mise creates an account. It
   does not reclassify an account that already exists.
 - `groups` adds missing supplementary groups and keeps memberships that are not
@@ -104,7 +105,8 @@ state = "absent"
 ```
 
 mise keeps a user's home directory unless you set `remove_home = true`, which
-also deletes the mail spool. mise refuses to remove UID 0, GID 0, or the user
+also deletes the mail spool. `remove_home` works only on Linux: on macOS, leave
+it out and delete the home directory yourself after the user is removed. mise refuses to remove UID 0, GID 0, or the user
 running mise, and the operating system's own checks still apply; for example,
 `groupdel` rejects a group that is still another user's primary group.
 
@@ -200,8 +202,9 @@ owns. The account differs from one that macOS creates for a person:
   that already exists is used as it is: mise does not change its owner or mode.
   Without `home`, the home directory is `/var/empty`, as for Apple's own service
   accounts.
-- A user that macOS finds only through a directory service, such as LDAP, and
-  not in the local node shows as `unknown`: mise edits only local accounts.
+- A user or group that macOS finds only through a directory service, such as
+  LDAP, and not in the local node shows as `unknown`: mise edits only local
+  accounts. So does a new user whose primary group is such a group.
 
 Some fields work differently on macOS:
 
