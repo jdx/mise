@@ -124,6 +124,19 @@ where
         .collect())
 }
 
+/// The schedule for the hosts still to run when `failed` hosts have already
+/// failed in a check before the run (such as sudo's): they count towards
+/// `max_failures`. `None` when they already reached it, so no host starts.
+pub fn remaining_schedule(schedule: Schedule, failed: usize) -> Option<Schedule> {
+    match schedule.max_failures {
+        Some(max) if failed >= max => None,
+        max_failures => Some(Schedule {
+            parallel: schedule.parallel,
+            max_failures: max_failures.map(|max| max - failed),
+        }),
+    }
+}
+
 /// The prefix for one host's lines, padded so the lines of every host line up.
 pub fn host_prefix(name: &str, width: usize) -> String {
     format!("{name:<width$} | ")
@@ -441,6 +454,25 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn failures_before_the_run_count_towards_the_limit() {
+        let schedule = |max_failures| Schedule {
+            parallel: 3,
+            max_failures,
+        };
+        assert_eq!(remaining_schedule(schedule(None), 2), Some(schedule(None)));
+        assert_eq!(
+            remaining_schedule(schedule(Some(3)), 1),
+            Some(schedule(Some(2)))
+        );
+        assert_eq!(
+            remaining_schedule(schedule(Some(2)), 0),
+            Some(schedule(Some(2)))
+        );
+        assert_eq!(remaining_schedule(schedule(Some(2)), 2), None);
+        assert_eq!(remaining_schedule(schedule(Some(1)), 3), None);
     }
 
     #[test]

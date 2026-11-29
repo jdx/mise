@@ -361,6 +361,9 @@ pub struct HostRun {
     pub prefix: Option<String>,
     /// The checked sudo password, to answer the host's sudo with
     pub sudo_password: Option<super::remote_sudo::Password>,
+    /// Never let SSH prompt (OpenSSH `BatchMode`), even with someone at the
+    /// terminal: other hosts' connections may be prompting at the same time
+    pub batch_mode: bool,
 }
 
 /// Run `mise bootstrap` on `host`. Returns how many resources the run set out
@@ -422,6 +425,7 @@ async fn run_inner(
             .as_ref()
             .map(|directory| directory.path().join("control")),
         prefix: fleet.prefix,
+        batch_mode: fleet.batch_mode,
     };
     info!("bootstrap remote {} ({})", host.name, host.destination());
     let mut staging = None;
@@ -840,6 +844,7 @@ pub async fn prepare_sudo(
         connect_timeout,
         control_path: None,
         prefix: None,
+        batch_mode: false,
     };
     let probe = SshSudoProbe(&session);
     interruptible(super::remote_sudo::prepare(
@@ -918,6 +923,7 @@ pub async fn ssh(
         connect_timeout: 10,
         control_path: Some(directory.path().join("control")),
         prefix: None,
+        batch_mode: false,
     };
     let mut staging = None;
     let result = interruptible(async {
@@ -2638,6 +2644,8 @@ struct SshSession<'a> {
     /// Prefix every line of a command's output with this, and never give the
     /// host the terminal: other hosts may be writing to it too
     prefix: Option<String>,
+    /// OpenSSH `BatchMode` even with someone at the terminal
+    batch_mode: bool,
 }
 
 impl SshSession<'_> {
@@ -2713,7 +2721,7 @@ impl SshSession<'_> {
                 format!("ControlPath={}", control_path.display()),
             ]);
         }
-        if !console::user_attended_stderr() {
+        if self.batch_mode || !console::user_attended_stderr() {
             args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
         }
         if tty && console::user_attended_stderr() {
@@ -3108,6 +3116,7 @@ mod tests {
             connect_timeout: 5,
             control_path: None,
             prefix: None,
+            batch_mode: false,
         };
         for (script, limit_hit) in [
             ("head -c 3000000 /dev/zero", true),

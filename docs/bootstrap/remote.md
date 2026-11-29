@@ -175,10 +175,15 @@ table when they are done with each host's result (`ok`, `failed`, or
 `skipped`), how long it took, and a `Changes` column. `skipped` hosts were
 never started because `--max-failures` was reached. `Changes` is how many
 resources the run set out to create, update, or remove, as the host's
-last-applied record counts them (`mise bootstrap status --last-applied`). It
+last-applied record counts them, which `mise bootstrap status` reads. It
 counts the resources in the bootstrap plan, not dotfiles, tools, or the
 `bootstrap` task. It shows `-` for a failed host, a dry run, or a host whose
 mise keeps no such record.
+
+With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
+connections never ask for a key passphrase or a new host key on your terminal
+at once: use `ssh-agent`, and connect to each host once beforehand (a run
+without `--parallel` will do) so its host key is known.
 
 Prefixed output means the hosts do not get your terminal. That is the case
 whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
@@ -218,7 +223,8 @@ needs sudo must be allowed without a password (`NOPASSWD`); a single attended
 host still gets the terminal for it.
 
 A host that cannot be checked, or rejects every answer, fails before anything
-changes on it; it counts towards `--max-failures`. `--dry-run` changes nothing,
+changes on it. It counts towards `--max-failures` at once: when the check
+failures reach the limit, mise asks no further host and starts none. `--dry-run` changes nothing,
 so it does not ask. Each host is asked separately; mise never tries one host's
 password on another.
 
