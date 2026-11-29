@@ -677,6 +677,7 @@ pub async fn execute(
             &unapply.directories,
             accounts.as_ref(),
             false,
+            managed_files::MissingPrincipals::Fail,
             opts.dry_run,
             true,
         )?;

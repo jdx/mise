@@ -1466,6 +1466,33 @@ group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
 `,
+  "bootstrap.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>": toml`
+[bootstrap.tools.mise-ci]
+tools = { node = ["22", "24"] }
+env = { MISE_DATA_DIR = "/opt/mise-ci/mise" }
+`,
+  "bootstrap.tools.<account>.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1", "rust[profile=minimal]" = "stable" }
+`,
+  "bootstrap.tools.<account>.tools.<tool>": toml`
+[bootstrap.tools.mise-ci.tools]
+node = ["22", "24"]
+`,
+  "bootstrap.tools.<account>.env": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>.env.<NAME>": toml`
+[bootstrap.tools.mise-ci.env]
+CARGO_HOME = "/opt/mise-ci/cargo"
+`,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
 uris = "https://download.docker.com/linux/ubuntu"
