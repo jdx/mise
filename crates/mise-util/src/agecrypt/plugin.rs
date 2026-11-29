@@ -660,7 +660,14 @@ pub fn prefetch(plugins: &[PluginIdentity], ciphertexts: &[Vec<u8>]) {
         let mut session = match plugin.run_session(&files) {
             Ok(session) => session,
             Err(e) => {
-                debug!("age: {} failed: {e}", binary_name(&plugin.name));
+                // The plugin died or broke the protocol mid-session, most
+                // likely with the prompt still open: remember it, or the
+                // decryption that follows starts it again for every value.
+                let error = format!("{} failed: {e}", binary_name(&plugin.name));
+                debug!("age: {error}");
+                for (header, _) in &batch {
+                    record_outcome(&plugin.name, header.clone(), Outcome::Failed(error.clone()));
+                }
                 continue;
             }
         };

@@ -52,6 +52,9 @@ while True:
 mode = os.environ.get("MISE_TEST_PLUGIN_MODE", "ok")
 if mode == "malformed":
     print("invalid protocol", flush=True)
+elif mode == "crash":
+    # dies with the session open, as a plugin killed mid-prompt does
+    sys.exit(1)
 elif mode == "cancel":
     send("request-secret", b"Test PIN")
     send("error identity 0", b"authorization cancelled")

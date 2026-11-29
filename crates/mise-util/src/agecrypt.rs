@@ -954,6 +954,26 @@ mod plugin_session_tests {
     }
 
     #[tokio::test]
+    async fn a_plugin_that_dies_in_a_batch_is_not_started_again_for_each_value() {
+        let mut fake = FakePlugin::install();
+        fake.vars.set("MISE_AGE_KEY", FakePlugin::identity_line());
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertexts: Vec<Vec<u8>> = (0..3)
+            .map(|i| encrypt_bytes(format!("crash {i}").as_bytes(), &recipients).unwrap())
+            .collect();
+        fake.vars.set("MISE_TEST_PLUGIN_MODE", "crash");
+        load_all_identities().await.prefetch(&ciphertexts);
+        for ciphertext in &ciphertexts {
+            let err = decrypt_bytes_mode(ciphertext, true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("age-plugin-se failed"), "{err}");
+        }
+        assert_eq!(fake.identity_runs(), 1);
+    }
+
+    #[tokio::test]
     async fn a_plugin_that_may_read_native_stanzas_is_offered_them() {
         let mut fake = FakePlugin::install();
         // the same fixture, as a plugin mise does not know to be hardware-only
