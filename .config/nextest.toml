@@ -15,14 +15,15 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'package(mise-cache-core) & test(tests::retries_wait_for_retry_after)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
-# The first of these reads every Rust source file in the repository and the
-# second parses three lists of a few megabytes under a counting allocator, so
-# their cost grows with the source tree and with the size of those lists. Both
-# take about 0.9s on the dedicated CI runner with nothing else running, which
-# leaves no margin under the ordinary ceiling once other tests share the CPUs.
+# The first of these reads every Rust source file in the repository, the
+# second parses three lists of a few megabytes under a counting allocator, and
+# the third parses a body of `MAX_JSON_VALUES` numbers three times, so their
+# cost grows with the source tree, the size of those lists and that limit. They
+# take 0.8-0.9s on the dedicated CI runner, which leaves no margin under the
+# ordinary ceiling once other tests share the CPUs.
 # That holds for every profile, since they all run tests at the same time.
 [[profile.default.overrides]]
-filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
+filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list) | test(backend::version_list::tests::test_expressions_bound_json_nested_in_the_body)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
 [profile.ci]
