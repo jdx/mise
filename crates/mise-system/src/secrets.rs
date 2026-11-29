@@ -662,8 +662,8 @@ pub struct ForwardedSecrets {
     /// Values read from the environment or a prompt, so each host does not ask
     /// again. A command's value is never kept: it runs again for every host.
     cache: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Held while a secret's command runs: commands share this terminal, so
-    /// hosts bootstrapped in parallel run theirs one at a time.
+    /// Held while a secret's command runs or its prompt waits: they share
+    /// this terminal, so hosts bootstrapped in parallel take turns.
     terminal: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -866,7 +866,21 @@ impl ForwardedSecrets {
                             run_secret_command(declaration, command, host).await?
                         }
                         None if self.prompt => {
-                            self.keep(declaration, prompt_value(declaration)?)?
+                            // one prompt at a time, and a host that waited
+                            // takes the answer the one before it got
+                            let _terminal = self.terminal.lock().await;
+                            let answered = self
+                                .cache
+                                .lock()
+                                .map_err(|_| {
+                                    eyre::eyre!("bootstrap secret resolver is unavailable")
+                                })?
+                                .get(&declaration.name)
+                                .cloned();
+                            match answered {
+                                Some(value) => value,
+                                None => self.keep(declaration, prompt_value(declaration)?)?,
+                            }
                         }
                         None => bail!(
                             "bootstrap secret '{}' is forwarded to {host}, but {} is not set on this machine",

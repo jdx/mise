@@ -868,7 +868,10 @@ const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(ca
 fn forwarded_secrets_file(values: &[(String, String)]) -> String {
     let mut contents = String::new();
     for (name, value) in values {
-        contents.push_str(&format!("export {name}={}\n", shell_quote(value)));
+        // always single-quoted: an unquoted `{a,b}` would be brace-expanded
+        // by a bash `sh`
+        let quoted = value.replace('\'', r#"'\''"#);
+        contents.push_str(&format!("export {name}='{quoted}'\n"));
     }
     contents
 }
@@ -3372,6 +3375,8 @@ mod tests {
             forwarded_secrets_file(&[
                 ("MISE_TEST_FORWARDED".to_string(), value.to_string()),
                 ("MISE_TEST_EMPTY".to_string(), String::new()),
+                // a bash `sh` would brace-expand this one unquoted
+                ("MISE_TEST_BRACES".to_string(), "abc{1,2}".to_string()),
                 // a value named like the wrapper's own state removes nothing else
                 ("file".to_string(), decoy.to_string_lossy().to_string()),
             ]),
@@ -3383,11 +3388,14 @@ mod tests {
             .args([
                 "sh",
                 "-c",
-                r#"printf '%s|%s' "$MISE_TEST_FORWARDED" "${MISE_TEST_EMPTY-unset}""#,
+                r#"printf '%s|%s|%s' "$MISE_TEST_FORWARDED" "${MISE_TEST_EMPTY-unset}" "$MISE_TEST_BRACES""#,
             ])
             .output()?;
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(String::from_utf8(output.stdout)?, format!("{value}|"));
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!("{value}||abc{{1,2}}")
+        );
         assert!(!file.exists());
         assert!(decoy.exists());
         assert!(!directory.path().join("pwned").exists());
