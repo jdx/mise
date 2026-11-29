@@ -8713,38 +8713,50 @@ impl<'a> TaskGlobWalker<'a> {
 /// Whether `segments` matches the path below a task include glob's fixed folder named by
 /// `names`.
 fn task_glob_matches(names: &[String], segments: &[TaskGlobSegment]) -> bool {
-    match (names.split_first(), segments.split_first()) {
-        (None, None) => true,
-        (_, Some((TaskGlobSegment::AnyFolders, after))) if task_glob_matches(names, after) => true,
-        (Some((_, rest)), Some((TaskGlobSegment::AnyFolders, _))) => {
-            task_glob_matches(rest, segments)
-        }
-        (Some((name, rest)), Some((TaskGlobSegment::Literal(literal), after))) => {
-            name == literal && task_glob_matches(rest, after)
-        }
-        (Some((name, rest)), Some((TaskGlobSegment::Name(pattern), after))) => {
-            pattern.matches_with(name, TASK_GLOB_OPTIONS) && task_glob_matches(rest, after)
-        }
-        _ => false,
-    }
+    task_glob_positions(names, segments)[segments.len()]
 }
 
 /// Whether `segments` can match a path below the one named by `names`, a path below a task
 /// include glob's fixed folder.
 fn task_glob_matches_below(names: &[String], segments: &[TaskGlobSegment]) -> bool {
-    match (names.split_first(), segments.split_first()) {
-        (None, _) => !segments.is_empty(),
-        (Some(_), None) => false,
-        (Some((_, rest)), Some((TaskGlobSegment::AnyFolders, after))) => {
-            task_glob_matches_below(names, after) || task_glob_matches_below(rest, segments)
+    task_glob_positions(names, segments)[..segments.len()]
+        .iter()
+        .any(|&at| at)
+}
+
+/// The positions in `segments` the glob can be at once it has gone through `names`, as one
+/// flag for each position (the last is the end of the pattern). Each name moves every position
+/// on at once, so the work is the names times the segments, however many `**` there are.
+fn task_glob_positions(names: &[String], segments: &[TaskGlobSegment]) -> Vec<bool> {
+    // A `**` also matches no folder: it lets the position after it be reached too.
+    let close = |at: &mut Vec<bool>| {
+        for (n, segment) in segments.iter().enumerate() {
+            if at[n] && matches!(segment, TaskGlobSegment::AnyFolders) {
+                at[n + 1] = true;
+            }
         }
-        (Some((name, rest)), Some((TaskGlobSegment::Literal(literal), after))) => {
-            name == literal && task_glob_matches_below(rest, after)
+    };
+    let mut at = vec![false; segments.len() + 1];
+    at[0] = true;
+    close(&mut at);
+    for name in names {
+        let mut next = vec![false; segments.len() + 1];
+        for (n, segment) in segments.iter().enumerate() {
+            if !at[n] {
+                continue;
+            }
+            match segment {
+                TaskGlobSegment::AnyFolders => next[n] = true,
+                TaskGlobSegment::Literal(literal) => next[n + 1] |= name == literal,
+                TaskGlobSegment::Name(pattern) => {
+                    next[n + 1] |= pattern.matches_with(name, TASK_GLOB_OPTIONS)
+                }
+            }
         }
-        (Some((name, rest)), Some((TaskGlobSegment::Name(pattern), after))) => {
-            pattern.matches_with(name, TASK_GLOB_OPTIONS) && task_glob_matches_below(rest, after)
-        }
+        close(&mut next);
+        at = next;
     }
+    at
 }
 
 /// Expand a task include pattern (which may be a glob) to a list of paths
