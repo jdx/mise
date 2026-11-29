@@ -950,19 +950,17 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         render_source(config, req, &raw)?
     } else if *template {
         let mut tera = mise_util::tera::get_tera(Some(&req.base));
-        crate::host::render_config_str(
-            &mut tera,
-            &raw,
-            config.bootstrap_tera_ctx(&req.origin.config),
-            &req.origin.config,
-        )
-        .map_err(|err| {
-            eyre::eyre!(
-                "[dotfiles].\"{}/{}\": failed to render template: {err}",
-                req.path_raw,
-                req.id
-            )
-        })?
+        let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
+        crate::host_context::insert(&mut context);
+        crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config).map_err(
+            |err| {
+                eyre::eyre!(
+                    "[dotfiles].\"{}/{}\": failed to render template: {err}",
+                    req.path_raw,
+                    req.id
+                )
+            },
+        )?
     } else {
         raw
     };
