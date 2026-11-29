@@ -193,18 +193,25 @@ const KEY_OPTIONS: &[(&str, bool)] = &[
 
 /// Check the options of a key line, so a misspelt one, which sshd answers by
 /// ignoring the whole line, is not written.
-fn validate_options(options: &str, line: &str) -> Result<()> {
+///
+/// With `allow_unknown`, as for a line already in a file, an option this
+/// mise does not know is skipped, value and all, since a newer sshd may
+/// accept it; the known ones are still checked.
+fn validate_options(options: &str, line: &str, allow_unknown: bool) -> Result<()> {
     let mut rest = options;
     while !rest.is_empty() {
         let name_end = rest.find(['=', ',']).unwrap_or(rest.len());
         let name = rest[..name_end].to_ascii_lowercase();
-        let Some(&(_, takes_value)) = KEY_OPTIONS.iter().find(|(known, _)| *known == name) else {
+        let known = KEY_OPTIONS.iter().find(|(known, _)| *known == name);
+        if known.is_none() && !allow_unknown {
             bail!(
                 "unknown authorized_keys option '{}' in: {}",
                 &rest[..name_end],
                 abbreviate(line)
             );
-        };
+        }
+        // an unknown option takes a value when one follows it
+        let takes_value = known.map_or(rest[name_end..].starts_with('='), |(_, takes)| *takes);
         rest = &rest[name_end..];
         if takes_value {
             let Some(value) = rest.strip_prefix("=\"") else {
@@ -221,7 +228,9 @@ fn validate_options(options: &str, line: &str) -> Result<()> {
             }) else {
                 bail!("unterminated quoted value in: {}", abbreviate(line));
             };
-            validate_option_value(&name, &value[..close], line)?;
+            if known.is_some() {
+                validate_option_value(&name, &value[..close], line)?;
+            }
             rest = &value[close + 1..];
         } else if rest.starts_with('=') {
             bail!(
@@ -295,14 +304,16 @@ pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
     parse_line(line, true)
 }
 
-/// Parse one line of a file as it is. Its options are not checked: one this
-/// mise does not know may come from a newer sshd, and a grant that is not
-/// recognised as such would look missing and be added again unrestricted.
+/// Parse one line of a file as it is. An option this mise does not know is
+/// allowed, since it may come from a newer sshd, and a grant not recognised
+/// as one would look missing and be added again unrestricted. A known option
+/// sshd rejects makes the line unreadable: sshd ignores it, so the key it
+/// holds is not authorized by it.
 fn parse_existing_line(line: &str) -> Result<Option<AuthorizedKey>> {
     parse_line(line, false)
 }
 
-fn parse_line(line: &str, check_options: bool) -> Result<Option<AuthorizedKey>> {
+fn parse_line(line: &str, strict: bool) -> Result<Option<AuthorizedKey>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
@@ -315,9 +326,7 @@ fn parse_line(line: &str, check_options: bool) -> Result<Option<AuthorizedKey>> 
         if !is_key_type(kind) {
             bail!("not an SSH public key line: {}", abbreviate(line));
         }
-        if check_options {
-            validate_options(first, line)?;
-        }
+        validate_options(first, line, !strict)?;
         (Some(first.to_string()), kind, rest)
     };
     let (blob, comment) = split_field(rest);
@@ -1606,6 +1615,15 @@ mod tests {
         );
         assert_eq!(ensure_content(Some(&restricted), &declared), restricted);
         assert!(parse_key_line(&format!("no-verify-required {ED25519}")).is_ok());
+        // a known option with a value sshd rejects: the line does not
+        // authorize its key, so ensure adds a working one
+        let broken = format!("permitopen=\"host\" {ED25519}\n{ECDSA} bamboo\n");
+        assert_eq!(parse_existing(&broken).1, 1);
+        assert_eq!(
+            ensure_content(Some(&broken), &declared),
+            format!("{broken}{ED25519}\n")
+        );
+        assert!(parse_existing_line(&format!("future=\"x, y\",no-pty {ED25519}")).is_ok());
         assert!(parse_key_line(&format!("future-option {ED25519}")).is_err());
         // nothing missing: the file is left exactly as it is
         let same = format!("{ED25519} renamed comment\n{ECDSA}");
