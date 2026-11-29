@@ -65,6 +65,7 @@ pub mod accounts;
 #[cfg(not(target_os = "linux"))]
 #[path = "accounts_non_linux.rs"]
 pub mod accounts;
+pub mod command_line_tools;
 pub mod compose;
 mod created_dirs;
 pub mod defaults;
@@ -312,6 +313,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
                 )))
         });
         below(&mut self.macos.defaults_entries, shared_entries);
+        or(&mut self.macos.command_line_tools, macos.command_line_tools);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
         fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
         match (&mut self.macos.login_items, macos.login_items) {
@@ -2025,6 +2027,20 @@ pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
         }
     }
     out
+}
+
+/// `[bootstrap.macos] command_line_tools` from the most local config that sets it.
+pub fn command_line_tools_from_config(config: &Config) -> bool {
+    let mut wanted = false;
+    // config_files is ordered local -> global; reverse for global -> local
+    for cf in config.config_files().values().rev() {
+        if let Some(sys) = cf.bootstrap_config()
+            && let Some(value) = sys.macos.command_line_tools
+        {
+            wanted = value;
+        }
+    }
+    wanted
 }
 
 /// Desired login shell from the most local config that declares it.
