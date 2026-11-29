@@ -224,8 +224,20 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
-        // blocks of the same name both expand, the included one filling in keys below
-        for (name, shared) in lower.repeat {
+        // blocks of the same name both expand, the included one filling in keys below; every
+        // block of `lower` ranks below every block already here
+        fn ranks(block: &mise_config::repeat::RepeatTomlConfig) -> impl Iterator<Item = u32> + '_ {
+            std::iter::once(block.rank).chain(block.included.iter().map(|b| b.rank))
+        }
+        fn lower_rank(block: &mut mise_config::repeat::RepeatTomlConfig, by: u32) {
+            block.rank += by;
+            for included in &mut block.included {
+                included.rank += by;
+            }
+        }
+        let rank_below = 1 + self.repeat.values().flat_map(ranks).max().unwrap_or(0);
+        for (name, mut shared) in lower.repeat {
+            lower_rank(&mut shared, rank_below);
             match self.repeat.entry(name) {
                 indexmap::map::Entry::Occupied(mut own) => own.get_mut().included.push(shared),
                 indexmap::map::Entry::Vacant(slot) => {

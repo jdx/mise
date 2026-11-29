@@ -69,16 +69,18 @@ fn expand_with(
 ) -> (BootstrapTomlConfig, Vec<String>) {
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
-    // every block of this file expands before any included one, so the file's own copies win
-    let mut own = vec![];
-    let mut below = vec![];
+    // blocks expand in the order of the files that declared them, the file's own first, so a
+    // higher-priority file's copies win
+    let mut blocks = vec![];
     for (name, mut block) in std::mem::take(&mut bootstrap.repeat) {
         for included in std::mem::take(&mut block.included) {
-            below.push((name.clone(), included, true));
+            blocks.push((name.clone(), included));
         }
-        own.push((name, block, false));
+        blocks.push((name, block));
     }
-    for (name, block, included) in own.into_iter().chain(below) {
+    blocks.sort_by_key(|(_, block)| block.rank);
+    for (name, block) in blocks {
+        let included = block.rank > 0;
         let mut unknown = vec![];
         match expand_block(&name, &block, ctx, config_path, &mut unknown) {
             Ok(generated) => {
@@ -711,6 +713,37 @@ mod tests {
             [repeat.a]
             for_each = 1
             [repeat.a.directories."/srv/shared"]
+            mode = "0755"
+            "#,
+        ));
+        let (out, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        assert_eq!(out.directories["/srv/shared"].mode.as_deref(), Some("0700"));
+    }
+
+    #[test]
+    fn a_higher_priority_include_beats_a_lower_one() {
+        use crate::BootstrapMerge;
+        let mut own = bootstrap(
+            r#"
+            [repeat.a]
+            for_each = 1
+            [repeat.a.directories."/srv/own-{{ repeat.item }}"]
+            "#,
+        );
+        // includes merge below one at a time, the higher-priority one first
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.a]
+            for_each = 1
+            [repeat.a.directories."/srv/shared"]
+            mode = "0700"
+            "#,
+        ));
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.b]
+            for_each = 1
+            [repeat.b.directories."/srv/shared"]
             mode = "0755"
             "#,
         ));

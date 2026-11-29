@@ -63,6 +63,12 @@ pub struct RepeatTomlConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub included: Vec<RepeatTomlConfig>,
+    // How far below the declaring file this block's include is: 0 for the file's own, and each
+    // include merged below adds one. Blocks expand in this order, so a higher-priority file's
+    // copies win.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub rank: u32,
 }
 
 /// macOS entries of a repeat block
