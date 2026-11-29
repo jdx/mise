@@ -79,9 +79,55 @@ pub struct LaunchdTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "refs::launchd_resource_limits")]
     pub hard_resource_limits: Option<LaunchdResourceLimits>,
-    /// run `launchctl kickstart` after loading the agent
+    /// run `launchctl kickstart` after loading the job
     #[serde(default)]
     pub kickstart: bool,
+}
+
+/// macOS LaunchDaemon written to /Library/LaunchDaemons/dev.mise.<name>.plist (root:wheel, 0644) and loaded into the system domain; it runs at boot without a login
+// The job keys are the agent's, flattened in. `Templated` cannot see unknown keys through
+// `flatten`, so mise-system reports them itself; see `daemon_ignored_fields`.
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct LaunchdDaemonTomlConfig {
+    /// write UserName, the account the daemon runs as; root when unset
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub user: Option<String>,
+    /// write GroupName, the group the daemon runs as; the user's primary group when unset
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub group: Option<String>,
+    /// absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop
+    #[serde(default)]
+    // A template is allowed here, as in `queue_directories`; mise checks the
+    // rendered path is absolute.
+    #[schemars(inner(length(min = 1), regex(pattern = r"^(?:/|\{[{%])")))]
+    pub requires_paths: Vec<String>,
+    #[serde(flatten)]
+    pub job: LaunchdTomlConfig,
+}
+
+impl LaunchdDaemonTomlConfig {
+    /// The keys this type adds to the agent's, which [`LaunchdTomlConfig`] does not know.
+    const DAEMON_KEYS: [&'static str; 3] = ["user", "group", "requires_paths"];
+
+    /// Field paths in the raw entry that no field claimed, like
+    /// [`crate::templating::Templated::ignored_fields`], which reports none
+    /// for this type because `flatten` hides them from it.
+    pub fn ignored_fields(raw: &toml::Value) -> Vec<String> {
+        let mut job = raw.clone();
+        if let toml::Value::Table(table) = &mut job {
+            for key in Self::DAEMON_KEYS {
+                table.remove(key);
+            }
+        }
+        let mut ignored = vec![];
+        // An entry that does not parse was reported when the config loaded.
+        let _ = serde_ignored::deserialize::<_, _, LaunchdTomlConfig>(job, |path| {
+            ignored.push(path.to_string())
+        });
+        ignored
+    }
 }
 
 /// resource limits for launchd SoftResourceLimits and HardResourceLimits
@@ -139,9 +185,9 @@ impl LaunchdResourceLimits {
         .collect()
     }
 
-    pub fn validate(&self, agent_name: &str, field: &str) -> Result<()> {
+    pub fn validate(&self, job: &str, field: &str) -> Result<()> {
         if self.entries().is_empty() {
-            bail!("agent '{agent_name}' `{field}` must set at least one limit");
+            bail!("{job} `{field}` must set at least one limit");
         }
         Ok(())
     }
@@ -204,34 +250,34 @@ fn calendar_intervals(generator: &mut schemars::SchemaGenerator) -> schemars::Sc
 }
 
 impl LaunchdCalendarInterval {
-    fn validate(&self, agent_name: &str) -> Result<()> {
+    fn validate(&self, job: &str) -> Result<()> {
         if self.minute.is_none()
             && self.hour.is_none()
             && self.day.is_none()
             && self.weekday.is_none()
             && self.month.is_none()
         {
-            bail!("agent '{agent_name}' `start_calendar_interval` must set at least one field");
+            bail!("{job} `start_calendar_interval` must set at least one field");
         }
-        validate_range(agent_name, "minute", self.minute, 0, 59)?;
-        validate_range(agent_name, "hour", self.hour, 0, 23)?;
-        validate_range(agent_name, "day", self.day, 1, 31)?;
-        validate_range(agent_name, "weekday", self.weekday, 0, 7)?;
-        validate_range(agent_name, "month", self.month, 1, 12)?;
+        validate_range(job, "minute", self.minute, 0, 59)?;
+        validate_range(job, "hour", self.hour, 0, 23)?;
+        validate_range(job, "day", self.day, 1, 31)?;
+        validate_range(job, "weekday", self.weekday, 0, 7)?;
+        validate_range(job, "month", self.month, 1, 12)?;
         Ok(())
     }
 }
 
 impl LaunchdCalendarIntervals {
-    pub fn validate(&self, agent_name: &str) -> Result<()> {
+    pub fn validate(&self, job: &str) -> Result<()> {
         match self {
-            Self::Single(interval) => interval.validate(agent_name),
+            Self::Single(interval) => interval.validate(job),
             Self::Multiple(intervals) => {
                 if intervals.is_empty() {
-                    bail!("agent '{agent_name}' `start_calendar_interval` must not be empty");
+                    bail!("{job} `start_calendar_interval` must not be empty");
                 }
                 for interval in intervals {
-                    interval.validate(agent_name)?;
+                    interval.validate(job)?;
                 }
                 Ok(())
             }
@@ -239,19 +285,40 @@ impl LaunchdCalendarIntervals {
     }
 }
 
-fn validate_range(
-    agent_name: &str,
-    field: &str,
-    value: Option<u8>,
-    min: u8,
-    max: u8,
-) -> Result<()> {
+fn validate_range(job: &str, field: &str, value: Option<u8>, min: u8, max: u8) -> Result<()> {
     if let Some(value) = value
         && !(min..=max).contains(&value)
     {
-        bail!(
-            "agent '{agent_name}' `start_calendar_interval.{field}` must be between {min} and {max}"
-        );
+        bail!("{job} `start_calendar_interval.{field}` must be between {min} and {max}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templating::Templated;
+
+    /// `flatten` hides unknown keys from `Templated`, so the daemon reports
+    /// them itself, including those inside a nested table, in the same form
+    /// `Templated` reports an agent's (`?` is the `Option`).
+    #[test]
+    fn daemon_reports_its_unknown_fields() {
+        let entry: Templated<LaunchdDaemonTomlConfig> = toml::from_str(
+            r#"
+            user = "mise-ci"
+            requires_paths = ["/x"]
+            program = "/bin/x"
+            usr = "typo"
+            soft_resource_limits = { number_of_filez = 1 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(entry.parsed.user.as_deref(), Some("mise-ci"));
+        assert_eq!(entry.parsed.job.program.as_deref(), Some("/bin/x"));
+        assert_eq!(
+            LaunchdDaemonTomlConfig::ignored_fields(&entry.raw),
+            ["usr", "soft_resource_limits.?.number_of_filez"]
+        );
+    }
 }

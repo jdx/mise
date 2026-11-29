@@ -10,16 +10,17 @@ user on Linux, macOS, and Windows, or to start, stop, and enable the Linux
 systemd units that a package installed. Several bootstrap sections can run
 something in the background; pick the one that fits:
 
-| You want to                                                           | Use                                                           |
-| --------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)           |
-| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                      |
-| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                          |
-| Start, stop, or enable a systemd user unit that a package provides    | An [existing user unit](#existing-user-units)                 |
-| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)  |
-| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html) |
-| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)              |
-| Run a project's database or development server while you work on it   | [`[daemons]`](/daemons.html)                                  |
+| You want to                                                           | Use                                                                          |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)                          |
+| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                                     |
+| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                                         |
+| Start, stop, or enable a systemd user unit that a package provides    | An [existing user unit](#existing-user-units)                                |
+| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 |
+| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                |
+| Run a program at boot on macOS, as root or a service account          | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) |
+| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)                             |
+| Run a project's database or development server while you work on it   | [`[daemons]`](/daemons.html)                                                 |
 
 ## User services
 
@@ -369,7 +370,9 @@ User services work on all three platforms. System services are Linux-only: on
 macOS and Windows, `mise bootstrap`, `mise bootstrap status`, and
 `mise bootstrap plan` ignore them, while `mise bootstrap services status` and
 `apply` fail when one is declared. Keep system services in a config that only
-Linux machines load, such as a [machine module](/bootstrap/modules.html).
+Linux machines load, such as a [machine module](/bootstrap/modules.html). To run
+a program at boot on macOS, declare a
+[LaunchDaemon](/bootstrap/launchd.html#launchdaemons).
 
 ## See also
 
