@@ -5140,8 +5140,10 @@ impl BootstrapStatusReport {
 
 impl BootstrapStatus {
     async fn run(self) -> Result<()> {
-        let last_applied = system::last_applied::read_latest();
         if self.last_applied {
+            // an unreadable record is an error, so `null` always means none;
+            // `bootstrap remote status` relies on that
+            let last_applied = system::last_applied::try_read_latest()?;
             if self.json {
                 miseprintln!("{}", serde_json::to_string_pretty(&last_applied)?);
             } else if let Some(record) = &last_applied {
@@ -5151,6 +5153,7 @@ impl BootstrapStatus {
             }
             return Ok(());
         }
+        let last_applied = system::last_applied::read_latest();
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut report = self.collect(&config, &secrets).await?;

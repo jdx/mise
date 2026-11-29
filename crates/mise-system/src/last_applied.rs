@@ -335,6 +335,16 @@ pub fn read_latest() -> Option<LastApplied> {
     )
 }
 
+/// Like [`read_latest`], but a record that exists and cannot be read is an
+/// error rather than skipped, so a reader can tell it from no record at all.
+pub fn try_read_latest() -> Result<Option<LastApplied>> {
+    let mut records = vec![];
+    for path in system_path().into_iter().chain([user_path()]) {
+        records.extend(read(&path)?);
+    }
+    Ok(latest(records))
+}
+
 fn latest(records: impl IntoIterator<Item = LastApplied>) -> Option<LastApplied> {
     records.into_iter().max_by_key(LastApplied::applied_at)
 }

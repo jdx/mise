@@ -2862,6 +2862,9 @@ impl SshSession<'_> {
         command
             .args(self.args(false, &["rm", "-rf", "--", path]))
             .kill_on_drop(true);
+        if self.quiet {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), command.status())
             .await
             .map_err(|_| eyre!("remote cleanup timed out"))??;
