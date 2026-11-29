@@ -1428,6 +1428,27 @@ identity_file = "~/.ssh/id_ed25519"
 ssh_options = ["StrictHostKeyChecking=accept-new"]
 tags = ["ci"]
 `,
+  "bootstrap.remote.hooks": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+post-run = { run = "gh variable set MACOS_SELF_HOSTED --body true", description = "Send jobs back to the self-hosted runners" }
+`,
+  "bootstrap.remote.hooks.pre-run": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+`,
+  "bootstrap.remote.hooks.post-run": toml`
+[bootstrap.remote.hooks]
+post-run = 'test "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success && gh variable set MACOS_SELF_HOSTED --body true'
+`,
+  "bootstrap.remote.hooks.pre-host": toml`
+[bootstrap.remote.hooks]
+pre-host = 'echo "starting $MISE_BOOTSTRAP_REMOTE_HOST"'
+`,
+  "bootstrap.remote.hooks.post-host": toml`
+[bootstrap.remote.hooks]
+post-host = 'echo "$MISE_BOOTSTRAP_REMOTE_HOST: $MISE_BOOTSTRAP_REMOTE_OUTCOME"'
+`,
   "bootstrap.hooks": toml`
 [bootstrap.hooks]
 pre-packages = "echo starting"
