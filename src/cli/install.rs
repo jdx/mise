@@ -550,7 +550,9 @@ impl Install {
             .into_iter()
             .filter(|t| installed_shorts.contains(t))
             .collect();
-        if !inactive_tools.is_empty() {
+        // With --no-config there is no config file to add them to, as when bootstrap installs
+        // tools as another account.
+        if !inactive_tools.is_empty() && !Settings::no_config() {
             let tool_list = inactive_tools.join(", ");
             let use_cmds: Vec<String> = inactive_tools
                 .iter()

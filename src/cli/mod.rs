@@ -1175,6 +1175,14 @@ impl Cli {
             Settings::init_git_credential()?;
             return token::git_credential::run(&args[4]);
         }
+        // sudo runs the remote bootstrap's askpass helper in this exact form,
+        // from whatever directory a hook is in: a broken project config there
+        // must not keep the password from reaching sudo.
+        if args.len() == 4 && args[1..3] == ["ssh", "--sudo-askpass"] {
+            crate::env::ARGS.write().unwrap().clone_from(args);
+            Settings::init_git_credential()?;
+            return crate::system::remote_sudo::askpass(std::path::Path::new(&args[3])).await;
+        }
         // usage-rs's generated `parse()` intercepts this, but mise never calls
         // `parse()` — it uses `parse_from_argv` after shim/naked-run rewriting.
         // Handle the hidden completion protocol here, before config or tools load.

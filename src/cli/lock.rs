@@ -2666,7 +2666,9 @@ impl Lock {
     /// told apart by backend and download options, so another variant of the version that
     /// a skipped task keeps does not count as one the visible request lost. A request whose
     /// options changed held no entry with its new options, so an entry of its backend that
-    /// was bound to the same selector is its old pin, whatever options that entry has.
+    /// was bound to the same selector is its old pin, whatever options that entry has. One
+    /// that moved to another backend held no entry of that backend at all, so an entry of the
+    /// same tool bound to the same selector is its old pin, whatever backend locked it.
     fn replaced_versions(
         &self,
         previous: &Lockfile,
@@ -2713,11 +2715,14 @@ impl Lock {
                     };
                 let replaces = |tool: &lockfile::LockfileTool| {
                     requests.iter().any(|(backend, specifier, options)| {
+                        let held = |options: Option<&BTreeMap<String, String>>| {
+                            previous_tools
+                                .iter()
+                                .any(|old| bound(old, backend, specifier, options))
+                        };
                         bound(tool, backend, specifier, options.as_ref())
-                            || (bound(tool, backend, specifier, None)
-                                && !previous_tools
-                                    .iter()
-                                    .any(|old| bound(old, backend, specifier, options.as_ref())))
+                            || (bound(tool, backend, specifier, None) && !held(options.as_ref()))
+                            || (tool.specifiers.contains(specifier) && !held(None))
                     })
                 };
                 let dropped: BTreeSet<Replaced> = previous_tools
@@ -5093,6 +5098,140 @@ mod tests {
         // Merge mode keeps the old pin in place and checks it the same way.
         let mut merged = previous.clone();
         entry(&mut merged, "2.0.0", &visible_options, &["linux-x64"]);
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_checks_a_request_that_moved_backend() {
+        // The visible request `latest` moved from `github:jdx/old-dummy` with asset pattern
+        // `b-*` to `github:jdx/dummy` with `a-*`, and from 1.0.0 to 2.0.0, which has no
+        // windows build. Its old pin keeps the old backend and options, so safe mode keeps
+        // it, but no entry of the new backend was bound to `latest`: that pin was the
+        // request's, and the request lost windows.
+        let cmd = lock_cmd(&[]);
+        let (old_backend, backend) = ("github:jdx/old-dummy", "github:jdx/dummy");
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, old) = lock_tool_with_options(
+            "dummy",
+            old_backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (visible_options, old_options) = (options(&visible), options(&old));
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     backend: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            old_backend,
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(
+            &mut generated,
+            "2.0.0",
+            backend,
+            &visible_options,
+            &["linux-x64"],
+        );
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0"
+                    && tool.backend.as_deref() == Some(old_backend)),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(old_backend.to_string()), old_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        // Merge mode keeps the old pin in place and checks it the same way.
+        let mut merged = previous.clone();
+        entry(
+            &mut merged,
+            "2.0.0",
+            backend,
+            &visible_options,
+            &["linux-x64"],
+        );
         let results = vec![LockTaskResult {
             short: "dummy".to_string(),
             version: "2.0.0".to_string(),

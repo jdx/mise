@@ -302,13 +302,22 @@ pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
         .is_some()
 }
 
-async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
+/// A Ruby 3 or newer that is already on this machine: the one on `PATH`
+/// (never a mise shim), else mise's own.
+pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
     if let Some(ruby) = usable_system_ruby().await {
-        return Ok(ruby);
+        return Ok(Some(ruby));
     }
     if let Some(ruby) = crate::host::installed_ruby().await?
         && ruby_is_compatible(&ruby).await
     {
+        return Ok(Some(ruby));
+    }
+    Ok(None)
+}
+
+async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
+    if let Some(ruby) = available_metadata_ruby().await? {
         return Ok(ruby);
     }
     if provision_ruby {
@@ -317,9 +326,36 @@ async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> 
             return Ok(ruby);
         }
     }
-    bail!(
-        "evaluating the tap definition for {name} requires Ruby 3 or newer; install a compatible Ruby or run the apply command"
-    )
+    Err(RubyRequired {
+        name: name.to_string(),
+    }
+    .into())
+}
+
+/// A tap definition could not be evaluated because no Ruby 3 or newer was
+/// available and this lookup was not allowed to provision one.
+#[derive(Debug)]
+pub(super) struct RubyRequired {
+    name: String,
+}
+
+impl std::fmt::Display for RubyRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "evaluating the tap definition for {} requires Ruby 3 or newer; mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for RubyRequired {}
+
+impl RubyRequired {
+    /// Whether `err` failed only for want of a Ruby to evaluate a tap definition.
+    pub(super) fn caused(err: &eyre::Report) -> bool {
+        err.chain().any(|cause| cause.is::<Self>())
+    }
 }
 
 fn github_repository<'a>(
@@ -643,6 +679,18 @@ pub(super) async fn test_ruby() -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The status query wraps the error in the cask's context; a missing Ruby
+    /// must still be recognised so a real apply provisions one first.
+    #[test]
+    fn ruby_required_is_found_through_wrapped_errors() {
+        let err = eyre::Report::from(RubyRequired {
+            name: "otel-desktop-viewer".to_string(),
+        })
+        .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
+        assert!(RubyRequired::caused(&err));
+        assert!(!RubyRequired::caused(&eyre::eyre!("tap is down")));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

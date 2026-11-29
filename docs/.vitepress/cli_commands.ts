@@ -40,6 +40,9 @@ export const commands: { [key: string]: Command } = {
   bootstrap: {
     hide: false,
     subcommands: {
+      "__account-tools-plan": {
+        hide: true,
+      },
       "__apply-account-plan": {
         hide: true,
       },
@@ -56,6 +59,9 @@ export const commands: { [key: string]: Command } = {
         hide: true,
       },
       "__inspect-system-files": {
+        hide: true,
+      },
+      "__install-command-line-tools": {
         hide: true,
       },
       "__service-exec": {
@@ -237,6 +243,17 @@ export const commands: { [key: string]: Command } = {
       macos: {
         hide: false,
         subcommands: {
+          "command-line-tools": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
           defaults: {
             hide: false,
             subcommands: {
@@ -249,6 +266,17 @@ export const commands: { [key: string]: Command } = {
             },
           },
           "launchd-agents": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
+          "launchd-daemons": {
             hide: false,
             subcommands: {
               apply: {
@@ -339,6 +367,11 @@ export const commands: { [key: string]: Command } = {
       },
       remote: {
         hide: false,
+        subcommands: {
+          exec: {
+            hide: false,
+          },
+        },
       },
       repos: {
         hide: false,

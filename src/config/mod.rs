@@ -8584,7 +8584,8 @@ enum TaskGlobSegment {
 #[derive(Debug, PartialEq)]
 struct TaskGlobWalk {
     paths: Vec<PathBuf>,
-    /// A folder the glob reaches could not be listed, or the walk listed its entry limit, so
+    /// A folder the glob reaches could not be listed, the walk listed its entry limit, or `**`
+    /// cut off a link back to a folder whose excluded folders the longer path would enter, so
     /// `paths` can miss a match.
     incomplete: bool,
     /// The walk did not enter a link to a folder outside the bounds that could hold a match,
@@ -8623,7 +8624,9 @@ fn glob_task_include_within(
 /// for the caller to judge, and a folder `excludes` covers as written is skipped without
 /// counting as skipped by safe mode, as in [`expand_bounded_task_include`]. `**` does not
 /// enter a link back to a folder it is already in, whose folders it has listed; `glob` goes
-/// round such a loop, finding the same files again by longer paths. `limit` bounds the
+/// round such a loop, finding the same files again by longer paths. Those paths escape an
+/// exclude written for the shorter one, so the walk counts as incomplete when it skipped a
+/// folder below the loop for such an exclude. `limit` bounds the
 /// entries listed. `None` when the glob climbs with `..` or `glob` matches it differently.
 fn walk_task_include_glob(
     dir: &Path,
@@ -8713,9 +8716,18 @@ fn walk_task_include_glob(
     }
     // `glob` returns the matches in this order.
     current.sort();
+    // An exclude as written does not cover the longer path round a loop `**` cut off, so below
+    // a folder the walk skipped for one, `glob` can find matches by that path (a link in it to
+    // a file no exclude covers) that the walk never looked for.
+    let loop_hides_excluded = walker.loops.iter().any(|target| {
+        walker
+            .excluded
+            .iter()
+            .any(|excluded| excluded.starts_with(target))
+    });
     Some(TaskGlobWalk {
         paths: current,
-        incomplete: walker.incomplete,
+        incomplete: walker.incomplete || loop_hides_excluded,
         skipped_outside: walker.skipped_outside,
     })
 }
@@ -8741,6 +8753,11 @@ struct TaskGlobWalker<'a> {
     /// The folders listed so far: a `**` lists each folder it enters, and the component after
     /// it lists them again.
     listed: HashMap<PathBuf, Vec<std::ffi::OsString>>,
+    /// Where the links back to a folder `**` was already in lead, for those below which the
+    /// glob could still match.
+    loops: Vec<PathBuf>,
+    /// Where the folders the walk did not enter for an exclude as written lead.
+    excluded: Vec<PathBuf>,
     incomplete: bool,
     skipped_outside: bool,
 }
@@ -8762,6 +8779,8 @@ impl<'a> TaskGlobWalker<'a> {
             // Each component goes through each folder once (see `walk_task_include_glob`).
             work: limit.saturating_mul(segments.len().max(1)),
             listed: HashMap::new(),
+            loops: vec![],
+            excluded: vec![],
             incomplete: false,
             skipped_outside: false,
         }
@@ -8821,7 +8840,13 @@ impl<'a> TaskGlobWalker<'a> {
     /// may exclude it by where it resolves). Only a link leaves the folder it is in, and the
     /// walk is inside the bounds.
     fn enters(&mut self, path: &Path) -> bool {
-        if is_task_path_excluded_as_written(path, self.excludes) || !path.is_dir() {
+        if !path.is_dir() {
+            return false;
+        }
+        if is_task_path_excluded_as_written(path, self.excludes) {
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                self.excluded.push(canonical);
+            }
             return false;
         }
         if !path
@@ -8877,6 +8902,9 @@ impl<'a> TaskGlobWalker<'a> {
                 continue;
             };
             if chain.contains(&canonical) {
+                if task_glob_matches_below(&self.names(&child), self.segments) {
+                    self.loops.push(canonical);
+                }
                 continue;
             }
             chain.push(canonical);
