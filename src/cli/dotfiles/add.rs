@@ -229,6 +229,7 @@ impl DotfilesAdd {
             prevent_home_local: true,
             global_write_section: (self.global || !self.local)
                 .then_some(GlobalWriteSection::Dotfiles),
+            read_only: self.dry_run,
             ..Default::default()
         })?;
 

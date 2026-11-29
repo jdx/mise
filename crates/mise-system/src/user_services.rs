@@ -340,7 +340,22 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
 /// by where the binary really is, but the path kept is the one found: a
 /// Homebrew or package-manager symlink survives an upgrade, the versioned
 /// file behind it does not.
+/// Set by `mise bootstrap remote` on a dry run or `remote status` that runs a
+/// staged mise: the host's `install_mise` executable, which a real run would
+/// install and name in service definitions.
+pub const DURABLE_MISE_ENV: &str = "__MISE_BOOTSTRAP_DURABLE_MISE";
+
 pub(crate) fn durable_mise_executable() -> Option<PathBuf> {
+    configured_durable_mise(std::env::var_os(DURABLE_MISE_ENV).map(PathBuf::from))
+        .or_else(running_or_path_durable_mise)
+}
+
+/// The `install_mise` path `mise bootstrap remote` named, if it is durable.
+fn configured_durable_mise(configured: Option<PathBuf>) -> Option<PathBuf> {
+    configured.filter(|path| durable_behind(path))
+}
+
+fn running_or_path_durable_mise() -> Option<PathBuf> {
     let current = mise_util::env::MISE_BIN.clone();
     if durable_behind(&current) {
         return Some(current);
@@ -1025,6 +1040,21 @@ mod tests {
             request.launchd_request().unwrap().throttle_interval,
             Some(300)
         );
+    }
+
+    #[test]
+    fn configured_durable_mise_must_exist_outside_staging() {
+        // outside the temp directory, which is never durable
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let installed = home.path().join("mise");
+        assert_eq!(configured_durable_mise(Some(installed.clone())), None);
+        std::fs::write(&installed, "").unwrap();
+        assert_eq!(
+            configured_durable_mise(Some(installed.clone())),
+            Some(installed)
+        );
+        assert_eq!(configured_durable_mise(Some("relative/mise".into())), None);
+        assert_eq!(configured_durable_mise(None), None);
     }
 
     #[test]

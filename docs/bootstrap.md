@@ -79,6 +79,7 @@ subcommands.
 | [`[bootstrap.secrets]`](/bootstrap/secrets.html)                             | Secret values that `[bootstrap.files]` and `[dotfiles]` templates read from the environment                                           |
 | [`[bootstrap.services]`](/bootstrap/services.html)                           | User services on Linux, macOS, and Windows, and existing Linux system services                                                        |
 | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                     | Linux host firewall policy and rules                                                                                                  |
+| [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos)               | macOS Application Firewall settings and per-application rules                                                                         |
 | [`[bootstrap.compose]`](/bootstrap/compose.html)                             | Docker Compose projects                                                                                                               |
 | [`[bootstrap.repos]`](/bootstrap/repos.html)                                 | Git repositories, cloned before dotfiles are applied                                                                                  |
 | [`[dotfiles]`](/dotfiles.html)                                               | Dotfiles: tracking files in place, creating files from sources, and editing blocks or lines                                           |
@@ -299,10 +300,13 @@ mise bootstrap status --last-applied --json
 ```
 
 The record holds the mise version, the time, the user who applied it, the
-selected config environments, a hash of the loaded config files, the parts
+selected config environments, a hash of the config files as they are at the
+end of the run (including any the dotfiles step wrote), the parts
 named by `--only` or `--skip`, and resource counts per kind (changed,
-unchanged, and unknown) from the plan taken just before the run. A run that
-skips `files` has no counts, because taking that plan renders file templates.
+unchanged, and unknown) from the plan taken just before the run. Taking that
+plan renders templates, so a run has no counts when it skips `files`, when a
+config file calls `exec()`, or when a `[bootstrap.files]` entry is a template:
+a command a template runs must not run a second time.
 A remote run adds the source's Git commit, whether a local checkout was dirty,
 and the `user@host` that started it. It never holds secrets or file contents. A dry
 run or a failed run writes nothing.

@@ -66,7 +66,7 @@ fn project_of_root(path: &Path, root: PathBuf) -> PathBuf {
     if is_conf_d_folder_file(path)
         && let Some(conf_d) = root.parent()
     {
-        return root_by_name(&conf_d.join("mise.toml"));
+        return spelled_config_root(&conf_d.join("mise.toml"));
     }
     root
 }
@@ -133,7 +133,7 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
         path.parent()
             .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
     } else {
-        root_by_name(path)
+        spelled_config_root(path)
     }
 }
 
@@ -143,9 +143,16 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
 /// Such a link is content of the project, so it decides nothing about trust: a config reached
 /// through it is trusted only when the project is, whatever the link leads to. Global and system
 /// config are exempt, since the user placed them and any link in them.
+///
+/// A `..` that goes up from a link in `path` as written counts too, attributed to the project
+/// above that link (see [`link_left_through_parent_dir`]): making the path absolute drops the
+/// `..` by name, so the components left would name a file other than the one the system opens.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) {
         return None;
+    }
+    if let Some((_, project)) = link_left_through_parent_dir(path) {
+        return Some(project);
     }
     let path = path.absolutize().ok()?.to_path_buf();
     let project = outer_project(&path);
@@ -153,6 +160,29 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
         .take_while(|p| *p != project && p.starts_with(&project))
         .any(is_link)
         .then_some(project)
+}
+
+/// The link that a `..` in `path`, as written, goes up from, with the nearest project above
+/// that link. `None` for global and system config, as for [`linked_project`], and when no `..`
+/// follows a link.
+///
+/// The system resolves `link/..` to the directory above where the link leads, so such a path
+/// names a file the project above the link chose through that link, whatever its components
+/// spell. Neither trust mode approves it: the user is asked to replace the link or name the file
+/// by its own path.
+pub fn link_left_through_parent_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if is_global_config(path) {
+        return None;
+    }
+    let link = super::link_left_through_parent_dir(path).ok().flatten()?;
+    let named = project_by_name(&link.with_file_name("mise.toml"));
+    let project = named
+        .ancestors()
+        .take_while(|dir| !crate::dirs::HOME.starts_with(dir))
+        .map(|dir| project_by_name(&dir.join("mise.toml")))
+        .find(|dir| is_project_dir(dir))
+        .unwrap_or(named);
+    Some((link, project))
 }
 
 /// Whether `path` is a link: a symlink, or on Windows a directory junction too. A junction needs
@@ -198,6 +228,52 @@ pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
         .min_by_key(|project| project.components().count())
 }
 
+/// The project around the config at `path` when the project its name gives is a link or lies
+/// below one, such as `sub/mise.toml` or `sub/inner/mise.toml` below a `sub` that links out of
+/// the checkout: [`linked_project`] looks only below that directory, so the link above it is no
+/// one's content. The project is the nearest directory above the link that is a project of its
+/// own (see [`is_project_dir`]), and again the one above that while it is or lies below a link
+/// too.
+///
+/// A link that no project holds, such as `~/src/proj` linked to `/data/proj`, is where the user
+/// put the project, so the linked directory stays the project and `None` is returned. The home
+/// directory and the directories above it are never such a project: global config makes the home
+/// directory look like one. Global and system config are exempt, as for [`linked_project`].
+pub(crate) fn project_around_linked_root(path: &Path) -> Option<PathBuf> {
+    if is_global_config(path) {
+        return None;
+    }
+    let path = path.absolutize().ok()?.to_path_buf();
+    let below_home = |dir: &&Path| !crate::dirs::HOME.starts_with(dir);
+    let mut project = outer_project(&path);
+    let mut around = None;
+    while let Some(link) = project
+        .ancestors()
+        .take_while(below_home)
+        .find(|dir| is_link(dir))
+    {
+        let Some(enclosing) = link
+            .ancestors()
+            .skip(1)
+            .take_while(below_home)
+            .map(|dir| project_by_name(&dir.join("mise.toml")))
+            .find(|dir| is_project_dir(dir))
+        else {
+            break;
+        };
+        project = enclosing.clone();
+        around = Some(enclosing);
+    }
+    around
+}
+
+/// Whether `dir` is a project: it holds config mise would load there, for any `MISE_ENV`, or it
+/// was trusted itself. A directory that only holds other projects is neither.
+fn is_project_dir(dir: &Path) -> bool {
+    !crate::config::config_files_in_dir_for_any_env(dir).is_empty()
+        || super::has_own_trust_record(dir)
+}
+
 pub fn config_root(path: &Path) -> PathBuf {
     let path = path
         .absolutize()
@@ -223,14 +299,36 @@ pub fn config_root(path: &Path) -> PathBuf {
         CONFIG_ROOT_CACHE.lock().unwrap().insert(path, root.clone());
         return root;
     }
-    let out = root_by_name(&path);
+    let out = spelled_config_root(&path);
     CONFIG_ROOT_CACHE.lock().unwrap().insert(path, out.clone());
     out
 }
 
+/// The project directory a config at `path` would belong to by how `path` is spelled, as if it
+/// were not global config: the directory that holds its `.config`, `.mise` or `mise` directory,
+/// or for a `conf.d` entry, the one that holds that `conf.d`'s config directory.
+pub(crate) fn spelled_project(path: &Path) -> PathBuf {
+    let conf_d_owner = path
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .find(|dir| dir.file_name().is_some_and(|name| name == "conf.d"))
+        .and_then(Path::parent);
+    let root = match conf_d_owner {
+        Some(owner) => spelled_config_root(&owner.join("config.toml")),
+        None => spelled_config_root(path),
+    };
+    if root.ends_with(".config/mise")
+        && let Some(outer) = root.parent().and_then(Path::parent)
+    {
+        return outer.to_path_buf();
+    }
+    root
+}
+
 /// The root of the config at the absolute `path` from its name and the directories it is in,
 /// whatever file is there: [`config_root`] without its global config lookup.
-fn root_by_name(path: &Path) -> PathBuf {
+fn spelled_config_root(path: &Path) -> PathBuf {
     let path = path.to_path_buf();
     let parts = path
         .components()
@@ -421,6 +519,19 @@ mod tests {
             linked_project(&plain.join(".mise/conf.d/x/mise.toml")),
             None
         );
+        // `..` with no link before it names what the system opens
+        std::fs::create_dir_all(plain.join("sub")).unwrap();
+        assert_eq!(linked_project(&plain.join("sub/../mise.toml")), None);
+        // `..` after a link opens `other/mise.toml`: the project above the link is asked
+        symlink(other.join("x"), plain.join("linked")).unwrap();
+        assert_eq!(
+            linked_project(&plain.join("linked/../mise.toml")),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            link_left_through_parent_dir(&plain.join("linked/../mise.toml")),
+            Some((plain.join("linked"), plain.clone()))
+        );
 
         // a conf.d folder that is a link out of the project
         let folder = root.join("folder");
@@ -526,6 +637,49 @@ mod tests {
         assert_eq!(
             linked_lockfile_project(&nested.join(".mise/mise.lock")),
             Some(nested.clone())
+        );
+    }
+
+    /// A config whose root is a link out of the project, or a plain directory anywhere below one,
+    /// belongs to the project that holds the link. A link no project holds leaves the config
+    /// where it is.
+    #[test]
+    fn a_root_at_or_below_a_link_out_of_the_project_belongs_to_the_project_around_it() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("inner/deeper")).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // the name the unit tests load as `mise.toml`
+        std::fs::write(project.join(".test.mise.toml"), "").unwrap();
+        symlink(&outside, project.join("sub")).unwrap();
+
+        for config in [
+            "sub/mise.toml",
+            "sub/inner/mise.toml",
+            "sub/inner/deeper/mise.toml",
+        ] {
+            assert_eq!(
+                project_around_linked_root(&project.join(config)),
+                Some(project.clone()),
+                "{config}"
+            );
+        }
+        // a plain directory of the project with no link above it
+        std::fs::create_dir_all(project.join("plain")).unwrap();
+        assert_eq!(
+            project_around_linked_root(&project.join("plain/mise.toml")),
+            None
+        );
+        // a link that no project holds is where the user put the project
+        let loose = root.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        symlink(&outside, loose.join("sub")).unwrap();
+        assert_eq!(
+            project_around_linked_root(&loose.join("sub/inner/mise.toml")),
+            None
         );
     }
 

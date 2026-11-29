@@ -633,9 +633,11 @@ mod last_applied_record {
     ) {
         let config_hash =
             system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path));
-        if skip.contains(&BootstrapPart::Files) {
-            // the plan renders [bootstrap.files] templates, which may run
-            // commands with exec(); a run that skips files never renders them
+        // the plan renders templates ([bootstrap.files] templates, Compose
+        // fields), which the run then renders again: a command a template runs
+        // with exec() must not run twice, and a run that skips files must not
+        // run it at all
+        if skip.contains(&BootstrapPart::Files) || templates_may_run_commands(config) {
             *CAPTURED.lock().unwrap() = Some(Captured {
                 steps: Default::default(),
                 config_hash,
@@ -682,11 +684,19 @@ mod last_applied_record {
         let Some(captured) = CAPTURED.lock().unwrap().take() else {
             return;
         };
+        // the dotfiles step can write config files and reload them; hash the
+        // config the later steps applied, as it is now
+        let config_hash = match Config::get().await {
+            Ok(config) => {
+                system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path))
+            }
+            Err(_) => captured.config_hash,
+        };
         let mut record = LastApplied::new(
             env!("CARGO_PKG_VERSION"),
             chrono::Utc::now(),
             crate::env::MISE_ENV.clone(),
-            captured.config_hash,
+            config_hash,
         );
         record.only = only;
         record.skip = skip;
@@ -699,6 +709,17 @@ mod last_applied_record {
     }
 }
 
+/// Whether rendering the config's templates could run a command: a config
+/// file that calls `exec()`, or a `[bootstrap.files]` template, whose source
+/// file is not part of the config.
+fn templates_may_run_commands(config: &Config) -> bool {
+    config
+        .config_files
+        .keys()
+        .any(|path| std::fs::read_to_string(path).map_or(true, |text| text.contains("exec(")))
+        || system::managed_files::has_template_files(config).unwrap_or(true)
+}
+
 fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<BootstrapPart>) -> bool {
     let part = match resource.kind.as_str() {
         "package" => BootstrapPart::Packages,
@@ -708,6 +729,7 @@ fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<Bootstrap
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,
         "user" | "group" => BootstrapPart::Accounts,
         "repo" => BootstrapPart::Repos,
+        "spotlight" => BootstrapPart::Defaults,
         _ => return false,
     };
     skip.contains(&part)
@@ -1266,13 +1288,13 @@ struct BootstrapServicesStatus {
     missing: bool,
 }
 
-/// Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+/// Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 ///
-/// Works with nftables, firewalld, or UFW, and keeps mise's rules separate from
-/// other host rules. Over SSH, mise refuses a default incoming policy of deny
-/// or reject unless a rule allows the current connection or the config sets
-/// `allow_lockout = true`. Check `apply --dry-run` before applying a policy to
-/// a remote machine.
+/// On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+/// separate from other host rules. On macOS it drives the Application Firewall
+/// with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+/// current connection unless the config sets `allow_lockout = true`. Check
+/// `apply --dry-run` before applying a policy to a remote machine.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1293,7 +1315,7 @@ enum BootstrapFirewallCommands {
     Status(BootstrapFirewallStatus),
 }
 
-/// Apply the firewall from `[bootstrap.linux.firewall]`
+/// Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapFirewallApply {
     /// Show what would change without changing anything
@@ -1305,7 +1327,7 @@ struct BootstrapFirewallApply {
     yes: bool,
 }
 
-/// Show the state of the firewall from `[bootstrap.linux.firewall]`
+/// Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapFirewallStatus {
     /// Output in JSON format
@@ -8545,6 +8567,12 @@ mod tests {
             &ResourceId::new("file", "/x"),
             &skip
         ));
+        let spotlight = ResourceId::new("spotlight", "indexing");
+        assert!(bootstrap_resource_is_skipped(
+            &spotlight,
+            &std::collections::HashSet::from([BootstrapPart::Defaults])
+        ));
+        assert!(!bootstrap_resource_is_skipped(&spotlight, &skip));
     }
 
     #[test]

@@ -374,6 +374,13 @@ fn files_from_config(
         .collect()
 }
 
+/// Whether a `[bootstrap.files]` entry is rendered as a template.
+pub fn has_template_files(config: &Config) -> Result<bool> {
+    Ok(merged_files_from_config(config)?
+        .values()
+        .any(|(file, _, _)| file.template))
+}
+
 fn merged_files_from_config(
     config: &Config,
 ) -> Result<IndexMap<PathBuf, (ManagedFileTomlConfig, PathBuf, ResourceOrigin)>> {

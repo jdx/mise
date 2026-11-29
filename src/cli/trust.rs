@@ -609,6 +609,10 @@ pub(super) fn resolve_config_file(config_file: Option<&PathBuf>) -> Result<Optio
             display_path_escaped(config_file)
         );
     }
+    // Resolving to a trust root drops a `..` by name, while the system resolves one that goes up
+    // from a link beside where the link leads: the root would be another directory than the one
+    // the path names. Refused in either mode, before a record is written or removed.
+    config_file::refuse_config_through_parent_dir_out_of_link(config_file)?;
     Ok(Some(if config_file.is_dir() {
         config_files_in_dir(config_file)
             .last()
@@ -771,6 +775,9 @@ impl Trust {
                 }
             },
         };
+        // The config found is checked as written, as loading checks it: its trust root has lost
+        // a `..` that goes up from a link.
+        config_file::refuse_config_through_parent_dir_out_of_link(&found)?;
         config_file::ensure_trust_can_approve(&path)?;
         // Trusting a project lifts its ignore, which `--ignore` records on the project's root
         // even when the file picked here lives in a root nested in it.
@@ -809,6 +816,7 @@ impl Trust {
     /// When `config` is in a root nested in an ignored project, this lifts the project's ignore,
     /// which `--ignore` records on the project alone, as naming the project's directory does.
     fn trust_root(root: &Path, config: &Path) -> Result<()> {
+        config_file::refuse_config_through_parent_dir_out_of_link(config)?;
         config_file::ensure_trust_can_approve(root)?;
         if let Some(project) = ignored_project(config) {
             config_file::rm_ignored(project)?;

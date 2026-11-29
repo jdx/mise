@@ -535,6 +535,8 @@ fn is_password_refusal(stderr: &str) -> bool {
             || (line.starts_with("sudo:") && line.contains("is not allowed to"))
             || (line.starts_with("sorry, user ") && line.contains("is not allowed to execute"))
             || line == "doas: operation not permitted"
+            // `Defaults requiretty`, with no terminal to prompt on anyway
+            || line.ends_with("you must have a tty to run sudo")
     })
 }
 
@@ -698,6 +700,9 @@ mod tests {
         assert!(is_password_refusal("me is not in the sudoers file.\n"));
         assert!(is_password_refusal(
             "sudo: me is not allowed to run sudo on box.\n"
+        ));
+        assert!(is_password_refusal(
+            "sudo: sorry, you must have a tty to run sudo\n"
         ));
         assert!(!is_password_refusal(
             "mise ERROR failed to inspect /etc/x\n"

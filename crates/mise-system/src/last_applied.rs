@@ -95,7 +95,7 @@ impl LastApplied {
         Self {
             schema: SCHEMA,
             mise_version: mise_version.to_string(),
-            applied_at: applied_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            applied_at: applied_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             user: current_user(),
             mise_env,
             config_hash,
@@ -143,7 +143,11 @@ impl LastApplied {
     /// One line for `mise bootstrap status`.
     pub fn describe(&self, now: DateTime<Utc>) -> String {
         let mut line = match self.applied_at() {
-            Some(time) => format!("{} ago ({})", age(time, now), self.applied_at),
+            Some(time) => format!(
+                "{} ago ({})",
+                age(time, now),
+                time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
             None => self.applied_at.clone(),
         };
         line.push_str(&format!(
@@ -489,7 +493,7 @@ mod tests {
         assert!(json.get("source").is_none());
         assert!(json.get("only").is_none());
         assert!(json.get("path").is_none());
-        assert_eq!(json["applied_at"], "2026-11-28T10:00:00Z");
+        assert_eq!(json["applied_at"], "2026-11-28T10:00:00.000Z");
         record.source = Some(Source {
             commit: Some("0123456789abcdef".to_string()),
             dirty: Some(true),
@@ -544,6 +548,21 @@ mod tests {
         assert_eq!(latest([older.clone(), newer.clone()]), Some(newer.clone()));
         assert_eq!(latest([newer.clone(), older]), Some(newer));
         assert_eq!(latest([]), None);
+
+        // two runs in the same second: the stored milliseconds still order
+        // them, whichever location is read first
+        let first = LastApplied::new("2026.11.5", at_millis(100), vec![], "h".into());
+        let mut second = LastApplied::new("2026.11.5", at_millis(900), vec![], "h".into());
+        second.user = "root".to_string();
+        assert_eq!(
+            latest([first.clone(), second.clone()]),
+            Some(second.clone())
+        );
+        assert_eq!(latest([second.clone(), first]), Some(second));
+    }
+
+    fn at_millis(millis: u32) -> DateTime<Utc> {
+        at("2026-11-28T10:00:00Z") + chrono::Duration::milliseconds(millis.into())
     }
 
     #[test]
