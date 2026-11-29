@@ -174,7 +174,7 @@ async fn verify_subject(
     // could forge the 404 too.
     let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
         Ok(response) => response,
-        Err(err) if is_not_json(&err) => {
+        Err(_) if is_not_json(body.as_bytes()) => {
             if pinned.is_none() {
                 warn!(
                     "npm:{name}@{version} advertises attestations, but the registry served no readable attestations; installing without verifying its provenance"
@@ -227,11 +227,13 @@ async fn verify_subject(
     }
 }
 
-/// Whether `err`, from parsing an attestations answer, says the body is not
-/// JSON at all rather than JSON of the wrong shape or too large to read.
-fn is_not_json(err: &eyre::Report) -> bool {
-    err.downcast_ref::<serde_json::Error>()
-        .is_some_and(|e| e.is_syntax() || e.is_eof())
+/// Whether an attestations answer that did not parse is not JSON at all,
+/// rather than JSON of the wrong shape or too large to read. The whole body is
+/// checked, since a body such as `200 OK` or `"OK"` starts with a valid token
+/// and only fails the typed parse with a data error.
+fn is_not_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body)
+        .is_err_and(|e| e.is_syntax() || e.is_eof())
 }
 
 fn is_not_found(err: &eyre::Report) -> bool {
@@ -326,18 +328,15 @@ mod tests {
 
     #[test]
     fn only_a_body_that_is_not_json_counts_as_no_attestations() {
-        let parse = |body: &str| {
-            mise_util::http::parse_json::<AttestationsResponse>(body.as_bytes()).map(|_| ())
-        };
         // `oxlint@1.95.0`: npm answered 200 with a plain-text `OK`.
-        assert!(is_not_json(&parse("OK").unwrap_err()));
-        assert!(is_not_json(&parse("").unwrap_err()));
+        for body in ["OK", "", "200 OK", "null OK", "{\"attestations\":"] {
+            assert!(is_not_json(body.as_bytes()), "{body:?}");
+        }
         // JSON of the wrong shape is still refused.
-        assert!(!is_not_json(
-            &parse(r#"{"attestations":"OK"}"#).unwrap_err()
-        ));
-        assert!(!is_not_json(&parse("{}").unwrap_err()));
-        assert!(parse(r#"{"attestations":[]}"#).is_ok());
+        for body in [r#"{"attestations":"OK"}"#, "{}", "true", "null", r#""OK""#] {
+            assert!(!is_not_json(body.as_bytes()), "{body:?}");
+            assert!(mise_util::http::parse_json::<AttestationsResponse>(body.as_bytes()).is_err());
+        }
     }
 
     #[test]
