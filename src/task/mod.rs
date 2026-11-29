@@ -146,6 +146,17 @@ pub(crate) trait TaskToolValueExt {
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()>;
 }
 
+/// What a run adds to a task's template context beyond [`Task::tera_ctx`], which only knows the
+/// config's own toolset and vars.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskTemplateExtras {
+    /// Vars resolved from the task's own config hierarchy (monorepo tasks).
+    pub(crate) vars: Option<IndexMap<String, String>>,
+    /// The `tools` map of the toolset the task runs with, which includes the task's own
+    /// `tools`.
+    pub(crate) tools: Option<Arc<HashMap<String, crate::toolset::ToolInfos>>>,
+}
+
 /// `future`, a render of a task's templates, in that task's scope: a task only the operator wrote
 /// ([`Task::is_operators`]) keeps `env` and `vars` for its templates in safe mode, in its
 /// metadata, its `run` scripts and its usage spec alike. Any other task's templates lose them,
@@ -1291,23 +1302,31 @@ impl Task {
             .collect()
     }
 
+    /// Whether `path`, one of this task's config sources, is the user's own rather than a
+    /// project's: global or system config, a file in a global task directory, or the file
+    /// this task was loaded from when global or system config's task includes reached it.
+    /// Only loading sets `global` (a task definition that declares it is ignored), so it
+    /// says which config named the file wherever that file is.
+    fn config_source_is_global(&self, path: &Path) -> bool {
+        config::is_global_config(path)
+            || config::is_global_task_include_path(path)
+            || (self.global && path == self.config_source)
+    }
+
     /// Whether the user vouches for every file this task is defined in, so commands its
     /// definition names may run before `mise run`, as shell completion runs a usage spec's
     /// `complete run=` and `mount`. A `[tasks]`-only config and a template-free task file load
     /// without trust because they are inert until run; this is what tells the two apart.
     ///
-    /// Global and system config and the global task directories are the user's own. A
-    /// project's files count once the project is trusted: the file itself, its config root, or
-    /// one of the root's own config files, which is what lets the root's task includes load
-    /// without a check of their own. Safe mode keeps project config inert, trusted or not.
-    /// The `global` field is not consulted because a task definition can set it.
+    /// The user's own files count (see [`Self::config_source_is_global`]). A project's files
+    /// count once the project is trusted: the file itself, its config root, or one of the
+    /// root's own config files, which is what lets the root's task includes load without a
+    /// check of their own. Safe mode keeps project config inert, trusted or not.
     pub fn is_trusted(&self, config: &Config) -> bool {
         use crate::config::config_file::{is_path_trusted, is_trusted};
         let safe_mode = config::Settings::safe_mode();
         let trusted = |path: &Path| {
-            config::is_global_config(path)
-                || config::is_global_task_include_path(path)
-                || (!safe_mode && is_path_trusted(path))
+            self.config_source_is_global(path) || (!safe_mode && is_path_trusted(path))
         };
         let root_trusted = || {
             !safe_mode
@@ -1324,35 +1343,44 @@ impl Task {
             && self.additional_config_sources.iter().all(|p| trusted(p))
     }
 
-    /// Whether only the operator wrote this task: every file it is defined in is global or
-    /// system config or lies under their task include directories, and it extends no template.
+    /// Whether only the operator wrote this task: every file it is defined in is their own
+    /// (see [`Self::config_source_is_global`], as trust judges it), including a task file
+    /// their config's task includes name from elsewhere, and it extends no template.
     /// Applying a template records the template's file as a config source, but some tasks are
     /// built before templates are applied, and a template can come from a project.
     fn is_operators(&self) -> bool {
-        let global = |path: &Path| {
-            config::is_global_config(path) || config::is_global_task_include_path(path)
-        };
         self.extends.is_none()
-            && global(&self.config_source)
-            && self.additional_config_sources.iter().all(|p| global(p))
+            && self
+                .config_sources()
+                .into_iter()
+                .all(|path| self.config_source_is_global(path))
     }
 
     pub fn tool_args(&self) -> Result<Vec<ToolArg>> {
-        let args = self
+        let tools = self
             .tools
             .iter()
             .map(|(tool, value)| value.to_tool_arg(tool))
             .collect::<Result<Vec<_>>>()?;
-        // In safe mode the tools of a project's task are the project's, like its `[tools]`, so
-        // their options are kept inert in the same way (see `is_safe_mode_project_tool`).
-        if config::Settings::safe_mode() && !self.is_operators() {
-            config::record_safe_mode_project_tools(
-                args.iter()
-                    .flat_map(|arg| [arg.ba.short.clone(), arg.ba.full()])
-                    .collect(),
-            );
+        // These are requests the task's config makes, though they are built as arguments, so
+        // in safe mode they are recorded as that config's `[tools]` are
+        // (`ToolRequest::record_safe_mode_credential_hosts`), whichever command resolves them:
+        // a project task's tools get neither netrc credentials on the hosts they name nor
+        // `env` in their templates. A task is the user's own as its templates are
+        // (`Self::is_operators`).
+        if crate::config::Settings::safe_mode() {
+            let project = !self.is_operators();
+            for tool in &tools {
+                crate::config::record_safe_mode_tool(&tool.ba, project);
+                if let Some(request) = &tool.tvr {
+                    crate::toolset::record_safe_mode_credential_hosts(
+                        &request.options().opts,
+                        project,
+                    );
+                }
+            }
         }
-        Ok(args)
+        Ok(tools)
     }
 
     pub fn new(path: &Path, prefix: &Path, config_root: &Path) -> Result<Task> {
@@ -2122,10 +2150,25 @@ impl Task {
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<(usage::Spec, Vec<String>)> {
-        let parse = self.parse_usage_spec_with_vars_unscoped(config, cwd, env, extra_vars);
+        let parse = self.parse_usage_spec_with_vars_unscoped(config, cwd, env, extras, false);
         in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    /// The task's usage spec, for reading its argument values. Its `run` scripts render only
+    /// so that `arg()`, `option()` and `flag()` declare their args, and one that fails to
+    /// render is left for the run to report: before the task runs (to render `sources`,
+    /// `outputs` or dependencies) its own `tools` are not installed yet, so a script that
+    /// reads `{{ tools.<name> }}` cannot render (#16234).
+    pub(crate) async fn parse_usage_spec_for_values(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+    ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_with_vars_unscoped(config, None, env, extras, true);
+        Ok(in_task_template_scope(self.is_operators(), parse).await?.0)
     }
 
     async fn parse_usage_spec_with_vars_unscoped(
@@ -2133,7 +2176,8 @@ impl Task {
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
+        spec_only: bool,
     ) -> Result<(usage::Spec, Vec<String>)> {
         let mut env = env.clone();
         if !self.raw_args {
@@ -2158,8 +2202,9 @@ impl Task {
                 None => self.dir(config).await?,
             };
             let (scripts, spec) = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
+                .with_spec_only(spec_only)
                 .parse_run_scripts(config, self, &scripts_only, &env)
                 .await?;
             (spec, scripts)
@@ -2179,7 +2224,7 @@ impl Task {
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> TaskScriptParser {
         let parser = TaskScriptParser::new(cwd);
         // Skipped for a task with no sources: `task_source_files()` returns an
@@ -2202,10 +2247,7 @@ impl Task {
                 }
             }
         };
-        match extra_vars {
-            Some(vars) => parser.with_extra_vars(vars),
-            None => parser,
-        }
+        parser.with_extras(extras)
     }
 
     /// Parse usage spec for display purposes without expensive environment rendering
@@ -2337,11 +2379,11 @@ impl Task {
         cwd: Option<PathBuf>,
         args: &[String],
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        let render = self
-            .render_run_scripts_with_args_unscoped(config, cwd, args, env, extra_vars, run_shell);
+        let render =
+            self.render_run_scripts_with_args_unscoped(config, cwd, args, env, extras, run_shell);
         in_task_template_scope(self.is_operators(), render).await
     }
 
@@ -2351,11 +2393,11 @@ impl Task {
         cwd: Option<PathBuf>,
         args: &[String],
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
         run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
         let parsed = self
-            .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
+            .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
             .await;
         let (spec, scripts) = match parsed {
             Ok(parsed) => parsed,
@@ -2365,7 +2407,7 @@ impl Task {
                 let mut without_usage = self.clone();
                 without_usage.usage = String::new();
                 let fallback = without_usage
-                    .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
+                    .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
                     .await
                     .map_err(|retry_err| {
                         eyre!("{retry_err}\n\nthe task's usage spec also failed to load:\n{err}")
@@ -2391,7 +2433,7 @@ impl Task {
             };
             let scripts_only = self.run_script_strings();
             let scripts = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
                 .with_run_shell(run_shell)
                 .parse_run_scripts_with_args(config, self, &scripts_only, &env, &args, &spec)
@@ -2741,6 +2783,26 @@ impl Task {
             &results.redaction_exclusions,
         );
         Ok(vars)
+    }
+
+    /// Merge this task's own `vars` into the `vars` already in `tera_ctx`, so the task's
+    /// `env` can read them with `{{ vars.X }}` the same way its `run` script does.
+    pub(crate) async fn insert_task_vars(
+        &self,
+        config: &Arc<Config>,
+        tera_ctx: &mut tera::Context,
+    ) -> Result<()> {
+        let task_vars = self.resolve_task_vars(config, tera_ctx).await?;
+        if task_vars.is_empty() {
+            return Ok(());
+        }
+        let mut vars: IndexMap<String, String> = tera_ctx
+            .get("vars")
+            .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
+            .unwrap_or_default();
+        vars.extend(task_vars);
+        tera_ctx.insert("vars", &vars);
+        Ok(())
     }
 
     pub fn cf<'a>(&'a self, config: &'a Config) -> Option<&'a Arc<dyn ConfigFile>> {
@@ -3307,6 +3369,7 @@ impl Task {
         if let Some(root) = &config.project_root {
             tera_ctx.insert("config_root", &root.to_string_lossy());
         }
+        self.insert_task_vars(config, &mut tera_ctx).await?;
 
         // Convert task env directives to (EnvDirective, PathBuf) pairs
         // Use the config file path as source for proper path resolution
@@ -4473,29 +4536,30 @@ pub async fn parse_usage_values_from_task(
     config: &Arc<Config>,
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, false).await
+    parse_usage_values(config, task, TaskTemplateExtras::default(), false).await
 }
 
-/// Like [`parse_usage_values_from_task`] for a task that bypasses the usage parser: a spec
-/// that fails to load yields no values, while toolset and environment errors still propagate.
-pub(crate) async fn parse_usage_values_from_bypassed_task(
+/// Like [`parse_usage_values_from_task`] for the templated `run` entries of a running task,
+/// whose usage spec renders with the same `extras` as its scripts. A task that bypasses the
+/// usage parser never uses its values, so a spec that fails to load yields none, while
+/// toolset and environment errors still propagate.
+pub(crate) async fn parse_usage_values_for_run_entries(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
 ) -> Result<IndexMap<String, tera::Value>> {
-    parse_usage_values(config, task, true).await
+    parse_usage_values(config, task, extras, task.should_bypass_usage_parser()).await
 }
 
 async fn parse_usage_values(
     config: &Arc<Config>,
     task: &Task,
+    extras: TaskTemplateExtras,
     tolerate_spec_error: bool,
 ) -> Result<IndexMap<String, tera::Value>> {
     let ts = config.get_toolset().await?;
     let env = ts.full_env(config).await?;
-    let (spec, _) = match task
-        .parse_usage_spec_with_vars(config, None, &env, None)
-        .await
-    {
+    let spec = match task.parse_usage_spec_for_values(config, &env, extras).await {
         Ok(parsed) => parsed,
         Err(err) if tolerate_spec_error => {
             trace!("Usage parser bypassed, spec failed to load: {err}");

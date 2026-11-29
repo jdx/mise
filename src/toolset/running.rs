@@ -391,21 +391,54 @@ mod tests {
         panic!("{cmd:?} stayed busy");
     }
 
-    fn system_sleep() -> PathBuf {
-        ["/usr/bin/sleep", "/bin/sleep"]
+    /// Puts a `sleep` program at `dest`. The file keeps the name `sleep`
+    /// because multi-call coreutils and busybox pick the program to run from it.
+    #[cfg(target_os = "linux")]
+    fn put_sleep(dest: &Path) {
+        let system = ["/usr/bin/sleep", "/bin/sleep"]
             .into_iter()
-            .map(PathBuf::from)
+            .map(Path::new)
             .find(|p| p.exists())
-            .expect("sleep binary")
+            .expect("sleep binary");
+        std::fs::copy(system, dest).unwrap();
     }
 
-    /// Copies sleep into `install`. The copy keeps its name because multi-call
-    /// coreutils and busybox pick the program to run from it.
+    /// Compiles a `sleep` program to `dest`.
+    ///
+    /// A copy of `/bin/sleep` will not do on macOS. It is a platform binary
+    /// with launch constraints, so the copy is killed when it starts, and
+    /// syspolicyd then examines the copy in the background. Once the test has
+    /// removed its temporary directory, that examination crashes syspolicyd,
+    /// and while launchd holds off restarting it, every newly written
+    /// executable on the machine waits. The CI Macs ended up with syspolicyd
+    /// in a crash loop and new scripts stalling for 30 seconds or more. A
+    /// program compiled here is an ordinary ad-hoc signed binary, which runs.
+    #[cfg(target_os = "macos")]
+    fn put_sleep(dest: &Path) {
+        use std::io::Write;
+        const SOURCE: &str = "#include <stdlib.h>\n#include <unistd.h>\n\
+            int main(int argc, char **argv) { sleep(argc > 1 ? atoi(argv[1]) : 30); return 0; }\n";
+        let mut cc = Command::new("cc")
+            .args(["-x", "c", "-o"])
+            .arg(dest)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("cc, from the Xcode Command Line Tools");
+        cc.stdin
+            .take()
+            .unwrap()
+            .write_all(SOURCE.as_bytes())
+            .unwrap();
+        assert!(cc.wait().unwrap().success(), "cc failed to build sleep");
+    }
+
+    /// Puts sleep into `install`'s `bin` directory.
     fn install_with_sleep(install: &Path) -> PathBuf {
         let bin = install.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let sleep = bin.join("sleep");
-        std::fs::copy(system_sleep(), &sleep).unwrap();
+        put_sleep(&sleep);
         sleep
     }
 
@@ -618,7 +651,7 @@ mod tests {
         for version in [&old, &new] {
             let libexec = version.join("libexec");
             std::fs::create_dir_all(&libexec).unwrap();
-            std::fs::copy(system_sleep(), libexec.join("sleep")).unwrap();
+            put_sleep(&libexec.join("sleep"));
             std::fs::create_dir_all(version.join("bin")).unwrap();
             std::os::unix::fs::symlink("../libexec/sleep", version.join("bin/sleep")).unwrap();
         }

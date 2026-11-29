@@ -249,8 +249,9 @@ pub trait SystemPackageManager: Send + Sync {
     ///
     /// This hook is never called for status or dry-run operations. Managers may
     /// use it for mutation prerequisites that their read-only query cannot
-    /// perform, such as accepting repository agreements.
-    async fn prepare_mutation(&self, _pkgs: &[PackageRequest]) -> Result<()> {
+    /// perform, such as accepting repository agreements. With `opts.ask`, a
+    /// manager asks before a change the package prompt does not cover.
+    async fn prepare_mutation(&self, _pkgs: &[PackageRequest], _opts: &InstallOpts) -> Result<()> {
         Ok(())
     }
 

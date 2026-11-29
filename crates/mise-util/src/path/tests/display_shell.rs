@@ -295,6 +295,26 @@ fn test_cmd_verbatim_args() {
         sv(&["/s", "/c", r#""type ".\test dir\file.txt"""#])
     );
 
+    // cmd ignores the `\"` MSVCRT quoting writes for an inner quote, so that quote would end
+    // cmd's quoting and run what follows. Every metacharacter is escaped with `^` instead, and
+    // the child still reads `\"` as a literal quote.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "echo said", &[r#"x" & echo INJECTED"#.to_string()]),
+        sv(&["/s", "/c", r#""echo said ^"x\^" ^& echo INJECTED^"""#])
+    );
+
+    // cmd expands `%VAR%` even inside quotes, so a `%` is escaped outside them.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "echo", &["%PATH%".to_string(), "a %b".to_string()]),
+        sv(&["/s", "/c", r#""echo ^%PATH^% "a "^%"b"""#])
+    );
+
+    // On a pipe side, a quoted value keeps its literal `^` however often cmd parses it.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "a | b", &["x^y z".to_string()]),
+        sv(&["/s", "/c", r#""a | b "x^y z"""#])
+    );
+
     // An explicit `/s` in the shell flags is not duplicated.
     assert_eq!(
         cmd_verbatim_args(&["/s".to_string(), c()], "echo hi", &[]),
@@ -564,4 +584,63 @@ fn test_cmd_verbatim_args_separator_inside_quotes_or_escaped() {
         cmd_verbatim_args(&[c()], "echo a^& if (\nexit /b 1", &[]),
         sv(&["/s", "/c", r#""echo a^& if (&exit /b 1""#])
     );
+}
+
+#[test]
+fn test_cmd_verbatim_display_args() {
+    let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let real = cmd_verbatim_args(&sv(&["/d", "/c"]), "echo", &sv(&["abc%def"]));
+    assert_eq!(real, sv(&["/s", "/d", "/c", r#""echo abc^%def""#]));
+    assert_eq!(
+        cmd_verbatim_display_args(&real, "echo", &sv(&["[redacted]"])),
+        sv(&["/s", "/d", "/c", r#""echo [redacted]""#])
+    );
+}
+
+#[test]
+fn test_cmd_arg_unsafe_in_pipe() {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // A pipe side may be parsed once or twice, so `"` and `%` cannot be escaped for it.
+    let quote = args(&["ok", r#"x" & echo INJECTED"#]);
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo said | sort", &quote),
+        Some(r#"x" & echo INJECTED"#)
+    );
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("a | b", &args(&["%PATH%"])),
+        Some("%PATH%")
+    );
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo a\nb | c", &args(&["%PATH%"])),
+        Some("%PATH%")
+    );
+    // Quoting alone protects anything else, and an arg on a line with no pipe is escaped as usual.
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("a | b", &args(&["x & y", "z^"])),
+        None
+    );
+    assert_eq!(cmd_arg_unsafe_in_pipe("echo said", &quote), None);
+    assert_eq!(
+        cmd_arg_unsafe_in_pipe("echo start | echo(", &quote),
+        Some(r#"x" & echo INJECTED"#)
+    );
+}
+
+#[test]
+fn test_has_pipe() {
+    assert!(has_pipe("a | b"));
+    assert!(has_pipe("(a & b) | c"));
+    assert!(has_pipe("a | b 2>&1 & c"));
+    // Wherever it is: a `(` may be text rather than a block, so no separator after a pipe
+    // is trusted to end it.
+    assert!(has_pipe("a | b & c"));
+    assert!(has_pipe("(a | b) & c"));
+    assert!(has_pipe("echo start | echo("));
+    assert!(has_pipe("a | findstr x) & b"));
+    assert!(has_pipe("a | findstr ( & b"));
+    assert!(!has_pipe("a"));
+    assert!(!has_pipe("a || b"));
+    assert!(!has_pipe("a & b && c"));
+    assert!(!has_pipe(r#"echo "a | b""#));
+    assert!(!has_pipe("echo a ^| b"));
 }

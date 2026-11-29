@@ -1,0 +1,1830 @@
+//! Pull mode: a host that keeps itself converged by fetching a configuration
+//! repository on a timer and applying it as root.
+//!
+//! `mise bootstrap pull install` pins the repository URL, the ref and a list
+//! of allowed SSH signers in a root-owned directory, and installs a
+//! LaunchDaemon or a systemd timer that runs `mise bootstrap pull run`.
+//! Each run fetches the ref from the pinned URL, and applies the commit only
+//! when its SSH signature verifies against the pinned signers and it
+//! fast-forwards the last commit that applied cleanly. Nothing in the
+//! repository can change the URL, the ref or the signers.
+//!
+//! This module holds the formats, the verification decision (pure, so it is
+//! unit tested without Git), the Git operations and the service units. The
+//! command line, which runs the bootstrap itself, lives in the mise binary.
+
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use eyre::{Result, WrapErr, bail, eyre};
+use serde::{Deserialize, Serialize};
+
+/// Overrides the directory pull mode keeps its pin, state and checkout in.
+pub const DIR_ENV: &str = "MISE_BOOTSTRAP_PULL_DIR";
+/// The launchd label and plist name of the pull daemon.
+pub const LAUNCHD_LABEL: &str = "dev.mise.bootstrap-pull";
+/// The systemd unit name of the pull service, without a suffix.
+pub const SYSTEMD_UNIT: &str = "mise-bootstrap-pull";
+/// The ref the fetched head is stored under, before it is verified.
+const CANDIDATE_REF: &str = "refs/mise-pull/candidate";
+/// The ref that keeps the last good commit reachable.
+const GOOD_REF: &str = "refs/mise-pull/good";
+/// The log is rotated to `pull.log.1` once it grows past this.
+const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+/// Backoff never waits longer than this between retries of a failing commit.
+const MAX_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
+/// Errors kept in the state file are cut to this many bytes.
+const MAX_ERROR_BYTES: usize = 4096;
+
+/// The directory pull mode uses when [`DIR_ENV`] is not set.
+pub fn default_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(DIR_ENV).filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/var/db/mise/bootstrap-pull")
+    } else {
+        PathBuf::from("/var/lib/mise/bootstrap-pull")
+    }
+}
+
+/// The files pull mode keeps in its directory.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub dir: PathBuf,
+}
+
+impl Paths {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+    /// What `install` pinned: the URL, ref, signers file and interval.
+    pub fn pin(&self) -> PathBuf {
+        self.dir.join("pull.toml")
+    }
+    /// The allowed signers that `pin` names, copied here at install time.
+    pub fn allowed_signers(&self, pin: &Pin) -> PathBuf {
+        self.dir
+            .join(format!("allowed_signers.{}", pin.allowed_signers_sha256))
+    }
+    pub fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+    /// The record of the commit that last applied cleanly.
+    pub fn last_applied(&self) -> PathBuf {
+        self.dir.join("last-applied.json")
+    }
+    pub fn checkout(&self) -> PathBuf {
+        self.dir.join("checkout")
+    }
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("pull.log")
+    }
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("pull.lock")
+    }
+}
+
+/// What `mise bootstrap pull install` pins. A run reads only this file, never
+/// the repository, to decide where to fetch from and whom to trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+    /// The repository URL, fetched by URL on every run.
+    pub repository: String,
+    /// A branch name, or a full ref such as `refs/tags/live`.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// Config environments for the bootstrap (`MISE_ENV`); unset keeps the
+    /// host's own miserc choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
+    /// Seconds between runs.
+    pub interval_secs: u64,
+    /// The mise executable the service runs.
+    pub mise_bin: PathBuf,
+    /// SHA-256 of the allowed signers, which live in
+    /// `allowed_signers.<digest>` beside the pin. Naming the file by its
+    /// content makes the pin and its signers one atomic change: replacing
+    /// `pull.toml` switches both.
+    pub allowed_signers_sha256: String,
+}
+
+impl Pin {
+    /// The full ref to fetch: `refs/heads/<ref>` unless the ref is already
+    /// a full one.
+    pub fn full_ref(&self) -> String {
+        if self.git_ref.starts_with("refs/") {
+            self.git_ref.clone()
+        } else {
+            format!("refs/heads/{}", self.git_ref)
+        }
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs.max(1))
+    }
+
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let path = paths.pin();
+        let content = std::fs::read_to_string(&path).wrap_err_with(|| {
+            format!(
+                "pull mode is not set up: {} is missing; run `mise bootstrap pull install`",
+                path.display()
+            )
+        })?;
+        toml::from_str(&content).wrap_err_with(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        crate::remote_repository::validate_origin(&self.repository)?;
+        local_repository_path(&self.repository)?;
+        validate_ref(&self.git_ref)?;
+        if self.allowed_signers_sha256.len() != 64
+            || !self
+                .allowed_signers_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            bail!("allowed_signers_sha256 must be a lowercase SHA-256 digest");
+        }
+        if self.interval_secs < 60 {
+            bail!("the interval must be at least one minute");
+        }
+        if !self.mise_bin.is_absolute() {
+            bail!("the mise executable must be an absolute path");
+        }
+        if let Some(env) = &self.env
+            && let Some(name) = env
+                .iter()
+                .find(|n| n.is_empty() || n.contains([',', '/', '\\']) || n.starts_with('-'))
+        {
+            bail!("{name:?} is not a config environment name");
+        }
+        Ok(())
+    }
+}
+
+/// A branch name or full ref, restricted to what `git check-ref-format`
+/// accepts and never a refspec, an option or a pattern.
+pub fn validate_ref(git_ref: &str) -> Result<()> {
+    let bad = git_ref.is_empty()
+        || git_ref.starts_with(['-', '+'])
+        || git_ref.starts_with('/')
+        || git_ref.ends_with('/')
+        || git_ref.ends_with(".lock")
+        || git_ref.ends_with('.')
+        || git_ref.contains("..")
+        || git_ref.contains("//")
+        || git_ref.contains("@{")
+        || git_ref
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c));
+    if bad {
+        bail!("{git_ref:?} is not a valid branch or ref name");
+    }
+    Ok(())
+}
+
+/// Checks an allowed signers file: at least one entry, each with a principal
+/// and an SSH public key. Returns the number of entries.
+pub fn validate_allowed_signers(content: &str) -> Result<usize> {
+    let mut entries = 0;
+    for (number, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // principals [options] keytype base64-key [comment]
+        let is_key_type = |word: &str| {
+            word.starts_with("ssh-")
+                || word.starts_with("ecdsa-sha2-")
+                || word.starts_with("sk-ssh-")
+                || word.starts_with("sk-ecdsa-sha2-")
+        };
+        let mut words = line.split_whitespace();
+        if words.next().is_some_and(is_key_type) {
+            bail!(
+                "line {} of the allowed signers file starts with a key instead of a principal; write `principal ssh-ed25519 AAAA...`, as Git's gpg.ssh.allowedSignersFile does",
+                number + 1
+            );
+        }
+        if !words.any(is_key_type) {
+            bail!(
+                "line {} of the allowed signers file has no SSH public key",
+                number + 1
+            );
+        }
+        entries += 1;
+    }
+    if entries == 0 {
+        bail!("the allowed signers file has no entries");
+    }
+    Ok(entries)
+}
+
+/// The SHA-256 digest that names an allowed signers file.
+pub fn signers_digest(content: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(content.as_bytes()))
+}
+
+/// Reads the allowed signers that `pin` names and checks they are the ones
+/// it pinned.
+pub fn load_allowed_signers(paths: &Paths, pin: &Pin) -> Result<()> {
+    let path = paths.allowed_signers(pin);
+    let content =
+        std::fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    if signers_digest(&content) != pin.allowed_signers_sha256 {
+        bail!(
+            "{} does not match the digest in {}; reinstall with `mise bootstrap pull install`",
+            path.display(),
+            paths.pin().display()
+        );
+    }
+    validate_allowed_signers(&content)?;
+    Ok(())
+}
+
+/// Removes signers files that the pin no longer names.
+pub fn remove_stale_signers(paths: &Paths, pin: &Pin) -> Result<()> {
+    let keep = paths.allowed_signers(pin);
+    for entry in std::fs::read_dir(&paths.dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if (name.starts_with("allowed_signers.") || name == "allowed_signers") && path != keep {
+            std::fs::remove_file(&path).wrap_err_with(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The result of one run, as `status` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    /// A new commit verified and applied.
+    Applied,
+    /// The ref still names the commit that last applied.
+    UpToDate,
+    /// The commit failed verification and was not applied.
+    Rejected,
+    /// The commit verified, but the bootstrap failed.
+    Failed,
+    /// The repository could not be fetched.
+    FetchFailed,
+    /// The commit failed before and its retry is not due yet.
+    BackingOff,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Applied => "applied",
+            Self::UpToDate => "up to date",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+            Self::FetchFailed => "fetch failed",
+            Self::BackingOff => "backing off",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub started_at: String,
+    pub finished_at: String,
+    pub outcome: Outcome,
+    /// The commit the ref named, when the fetch got that far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorRecord {
+    pub at: String,
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub message: String,
+}
+
+/// What pull mode remembers between runs, in `state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    /// The commit that last applied cleanly; the checkout is kept on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_at: Option<String>,
+    /// The record written when `good_commit` applied, kept so a missing
+    /// `last-applied.json` is rewritten with what actually ran rather
+    /// than the current pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_record: Option<LastApplied>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<RunRecord>,
+    /// The most recent error; cleared when a commit applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ErrorRecord>,
+    /// The commit whose bootstrap failed, and how many runs in a row it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_commit: Option<String>,
+    #[serde(default)]
+    pub failures: u32,
+    /// Unix seconds before which `failed_commit` is not tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+}
+
+impl State {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        match std::fs::read_to_string(paths.state()) {
+            Ok(content) => serde_json::from_str(&content)
+                .wrap_err_with(|| format!("parsing {}", paths.state().display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).wrap_err_with(|| format!("reading {}", paths.state().display())),
+        }
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        write_file(&paths.state(), serde_json::to_string_pretty(self)?, 0o644)
+    }
+}
+
+/// The record of the commit pull mode last applied cleanly, in
+/// `last-applied.json`. Other tools read it to report a fleet's state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastApplied {
+    /// Bumped on an incompatible change.
+    pub format: u32,
+    /// Always `pull` for a record that pull mode writes.
+    pub source: String,
+    pub repository: String,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub commit: String,
+    /// The principal from the allowed signers file that signed the commit.
+    pub signer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
+    pub applied_at: String,
+    pub mise_version: String,
+    pub hostname: String,
+}
+
+impl LastApplied {
+    pub fn load(paths: &Paths) -> Option<Self> {
+        let text = std::fs::read_to_string(paths.last_applied()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        write_file(
+            &paths.last_applied(),
+            serde_json::to_string_pretty(self)?,
+            0o644,
+        )
+    }
+}
+
+/// What the signature check found on a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signature {
+    /// Signed by a key the allowed signers file lists for this principal.
+    Good {
+        principal: String,
+    },
+    Unsigned,
+    /// A valid signature from a key that is not an allowed signer.
+    UnknownSigner {
+        fingerprint: String,
+    },
+    /// Anything else: a bad, expired or unverifiable signature.
+    Invalid {
+        status: String,
+    },
+}
+
+/// Where the fetched commit sits relative to the last good one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// Nothing has applied yet.
+    First,
+    Same,
+    /// A descendant of the last good commit.
+    FastForward,
+    /// An ancestor of the last good commit: the ref was moved back.
+    Rewind,
+    /// Neither: the history was rewritten.
+    Diverged,
+}
+
+/// The facts a run gathers before it decides what to do with a commit.
+#[derive(Debug, Clone)]
+pub struct Observed<'a> {
+    /// The URL that `install` pinned.
+    pub pinned_url: &'a str,
+    /// The checkout's `origin`, which must still be the pinned URL.
+    pub checkout_origin: Option<&'a str>,
+    pub commit: &'a str,
+    pub signature: &'a Signature,
+    pub relation: Relation,
+    pub state: &'a State,
+    /// Unix seconds.
+    pub now: u64,
+    /// Apply even when the commit already applied or is backing off.
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// The ref names the commit that last applied cleanly.
+    UpToDate,
+    /// The commit failed before; wait until the given Unix time.
+    BackOff {
+        until: u64,
+    },
+    Apply {
+        principal: String,
+    },
+    Reject(Rejection),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    UrlChanged { pinned: String, found: String },
+    Unsigned,
+    UnknownSigner { fingerprint: String },
+    InvalidSignature { status: String },
+    Rewind,
+    Diverged,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UrlChanged { pinned, found } => write!(
+                f,
+                "the checkout's origin is {found:?}, not the pinned {pinned:?}; pull mode never follows a changed URL. Reinstall with `mise bootstrap pull install` to change it"
+            ),
+            Self::Unsigned => f.write_str("the commit is not signed"),
+            Self::UnknownSigner { fingerprint } => write!(
+                f,
+                "the commit is signed by {fingerprint}, which is not in the allowed signers file"
+            ),
+            Self::InvalidSignature { status } => {
+                write!(f, "the commit's signature did not verify ({status})")
+            }
+            Self::Rewind => f.write_str(
+                "the ref moved back to an ancestor of the last good commit; pull mode only moves forward",
+            ),
+            Self::Diverged => f.write_str(
+                "the commit does not descend from the last good commit (was the history rewritten?); pull mode only fast-forwards",
+            ),
+        }
+    }
+}
+
+/// Decides what a run does with the commit it fetched. Every path that does
+/// not end in [`Decision::Apply`] leaves the host as it is.
+///
+/// The checks run in this order: the pinned URL, then whether the commit
+/// already applied or is backing off, then its signature, then its history.
+/// A commit that already applied was verified when it applied, and a forced
+/// run is verified like any other.
+pub fn decide(observed: &Observed<'_>) -> Decision {
+    if let Some(found) = observed.checkout_origin
+        && found != observed.pinned_url
+    {
+        return Decision::Reject(Rejection::UrlChanged {
+            pinned: observed.pinned_url.to_string(),
+            found: found.to_string(),
+        });
+    }
+    if !observed.force {
+        if observed.relation == Relation::Same {
+            return Decision::UpToDate;
+        }
+        if observed.state.failed_commit.as_deref() == Some(observed.commit)
+            && let Some(until) = observed.state.retry_after
+            && observed.now < until
+        {
+            return Decision::BackOff { until };
+        }
+    }
+    let principal = match observed.signature {
+        Signature::Good { principal } => principal.clone(),
+        Signature::Unsigned => return Decision::Reject(Rejection::Unsigned),
+        Signature::UnknownSigner { fingerprint } => {
+            return Decision::Reject(Rejection::UnknownSigner {
+                fingerprint: fingerprint.clone(),
+            });
+        }
+        Signature::Invalid { status } => {
+            return Decision::Reject(Rejection::InvalidSignature {
+                status: status.clone(),
+            });
+        }
+    };
+    match observed.relation {
+        Relation::First | Relation::Same | Relation::FastForward => Decision::Apply { principal },
+        Relation::Rewind => Decision::Reject(Rejection::Rewind),
+        Relation::Diverged => Decision::Reject(Rejection::Diverged),
+    }
+}
+
+/// How long to wait before retrying a commit that has failed `failures`
+/// runs in a row: the next run after the first failure, then doubling the
+/// wait, up to a day.
+pub fn backoff(failures: u32, interval: Duration) -> Duration {
+    if failures <= 1 {
+        return Duration::ZERO;
+    }
+    let factor = 1u64
+        .checked_shl(failures.saturating_sub(1).min(30))
+        .unwrap_or(u64::MAX);
+    let wait = interval
+        .as_secs()
+        .saturating_mul(factor.saturating_sub(1))
+        // a timer that fires a little early still retries on time
+        .saturating_sub(interval.as_secs() / 10);
+    Duration::from_secs(wait).min(MAX_BACKOFF)
+}
+
+/// Cuts an error message to what the state file keeps.
+pub fn truncate_error(message: &str) -> String {
+    if message.len() <= MAX_ERROR_BYTES {
+        return message.to_string();
+    }
+    let mut end = MAX_ERROR_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &message[..end])
+}
+
+/// Unix seconds now.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// RFC 3339 UTC time for a Unix second.
+pub fn rfc3339(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+// --- the directory and its files ---------------------------------------
+
+/// Writes `content` to `path` through a temporary file in the same
+/// directory, so a reader never sees a partial file and a link planted at
+/// `path` is replaced rather than followed.
+pub fn write_file(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| eyre!("{} has no parent directory", path.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .wrap_err_with(|| format!("creating a file in {}", dir.display()))?;
+    temp.write_all(content.as_ref())?;
+    temp.as_file().sync_all()?;
+    set_mode(temp.path(), mode)?;
+    temp.persist(path)
+        .map_err(|err| err.error)
+        .wrap_err_with(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .wrap_err_with(|| format!("setting the mode of {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
+
+/// Creates the pull directory, readable by everyone so `status` works
+/// without root. As root, the part of the path that already exists is
+/// checked first, so a refused directory is never created into or changed,
+/// and only directories this creates get their mode set.
+pub fn create_dir(paths: &Paths) -> Result<()> {
+    #[cfg(unix)]
+    if nix::unistd::geteuid().is_root()
+        && let Some(existing) = paths.dir.ancestors().find(|a| a.exists())
+    {
+        check_root_only_path(existing)?;
+    }
+    let missing = paths
+        .dir
+        .ancestors()
+        .take_while(|a| !a.exists())
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    std::fs::create_dir_all(&paths.dir)
+        .wrap_err_with(|| format!("creating {}", paths.dir.display()))?;
+    for dir in missing.iter().rev() {
+        set_mode(dir, 0o755)?;
+    }
+    #[cfg(unix)]
+    if nix::unistd::geteuid().is_root() {
+        check_root_only_path(&paths.dir)?;
+    }
+    Ok(())
+}
+
+/// When running as root, every file a run trusts must be root's alone: the
+/// directory, the pin and the allowed signers, and every directory above
+/// them. Another user who could edit any of them could choose what root runs.
+///
+/// Call it before reading the pin, and [`check_signers_root_owned`] once the
+/// pin names its signers file.
+#[cfg(unix)]
+pub fn check_root_owned(paths: &Paths) -> Result<()> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    check_root_only_path(&paths.dir)?;
+    check_root_only_file(&paths.pin())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn check_signers_root_owned(paths: &Paths, pin: &Pin) -> Result<()> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    check_root_only_file(&paths.allowed_signers(pin))
+}
+
+#[cfg(not(unix))]
+pub fn check_signers_root_owned(_paths: &Paths, _pin: &Pin) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_root_owned(_paths: &Paths) -> Result<()> {
+    Ok(())
+}
+
+/// Whether only root can change what `meta` describes: owned by root, and
+/// writable by neither its group, whatever group that is, nor others. Group 0
+/// can have members besides root.
+#[cfg(unix)]
+fn root_only(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == 0 && meta.mode() & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn refuse(path: &Path, meta: &std::fs::Metadata) -> eyre::Report {
+    use std::os::unix::fs::MetadataExt;
+    eyre!(
+        "refusing {}: it must be owned by root and writable only by root (owner {}, mode {:o})",
+        path.display(),
+        meta.uid(),
+        meta.mode() & 0o7777
+    )
+}
+
+/// Checks that only root can change `path` or what it resolves to. The path
+/// is resolved one component at a time, the way the kernel does, and every
+/// directory and file entered on the way must be root's alone, including the
+/// directories inside a link's target. A symbolic link, such as macOS's
+/// `/var`, is followed only when root owns it. A sticky directory such as
+/// `/tmp` is refused: another user could have created what sits in it.
+#[cfg(unix)]
+pub fn check_root_only_path(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    walk_path(path, |_, meta| {
+        if meta.file_type().is_symlink() {
+            // Linux reports every link as mode 0777, and a link's own mode
+            // means nothing: only a writer of its directory, which was
+            // checked before it, can replace it
+            meta.uid() == 0
+        } else {
+            root_only(meta)
+        }
+    })
+    .map(|_| ())
+}
+
+/// Resolves `path` component by component, asking `trusted` about each
+/// directory entered, each link followed, and the final file, root first.
+/// Returns the resolved path.
+#[cfg(unix)]
+fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -> Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    // the most links the kernel follows while resolving one path
+    const MAX_LINKS: usize = 40;
+    if !path.is_absolute() {
+        bail!("{} is not an absolute path", path.display());
+    }
+    let check = |path: &Path| -> Result<std::fs::Metadata> {
+        let meta = std::fs::symlink_metadata(path)
+            .wrap_err_with(|| format!("checking {}", path.display()))?;
+        if !trusted(path, &meta) {
+            return Err(refuse(path, &meta));
+        }
+        Ok(meta)
+    };
+    let mut resolved = PathBuf::from("/");
+    check(&resolved)?;
+    let mut pending: VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        match component.components().next() {
+            Some(Component::RootDir) => resolved = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                let meta = check(&next)?;
+                if meta.file_type().is_symlink() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        bail!("resolving {}: too many symbolic links", path.display());
+                    }
+                    let target = std::fs::read_link(&next)
+                        .wrap_err_with(|| format!("reading {}", next.display()))?;
+                    for c in target.components().rev() {
+                        pending.push_front(PathBuf::from(c.as_os_str()));
+                    }
+                } else {
+                    resolved = next;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+
+/// The directory a pinned local repository names, or `None` for a URL or an
+/// scp-style address. A `file://` URL is decoded the way Git decodes it, so
+/// `file:///srv/fleet%20config` and `file://localhost/srv/fleet` name the
+/// directories Git fetches from.
+pub fn local_repository_path(repository: &str) -> Result<Option<PathBuf>> {
+    if repository
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        // Git passes the decoded path on as it is, `..` and all, and follows
+        // links before it applies `..`, while URL parsing drops those
+        // segments: the path checked would not be the path fetched
+        let raw = &repository[7..];
+        let path = raw.find('/').map_or("", |slash| &raw[slash..]);
+        if raw.contains(['?', '#'])
+            || path
+                .split('/')
+                .map(|segment| segment.to_ascii_lowercase().replace("%2e", "."))
+                .any(|segment| segment == "." || segment == "..")
+        {
+            bail!(
+                "{repository}: pin a file URL without `.` or `..` segments, a query, or a fragment"
+            );
+        }
+        let url = url::Url::parse(repository)
+            .wrap_err_with(|| format!("{repository} is not a valid file URL"))?;
+        let path = url
+            .to_file_path()
+            .map_err(|()| eyre!("{repository} does not name a local path"))?;
+        return Ok(Some(path));
+    }
+    Ok(Path::new(repository)
+        .is_absolute()
+        .then(|| PathBuf::from(repository)))
+}
+
+/// As root, a local repository must be root's alone. Fetching from a path
+/// runs `git upload-pack` in that repository, before any signature is
+/// checked, and it reads the repository's own config: whoever could edit
+/// that could choose what root runs.
+#[cfg(unix)]
+pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let Some(repo) = local_repository_path(&pin.repository)? else {
+        return Ok(());
+    };
+    check_root_only_path(&repo)?;
+    let dot_git = repo.join(".git");
+    let git_dir = match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => dot_git,
+        Ok(_) => bail!(
+            "refusing {}: it points to a Git directory elsewhere; pin a plain or bare repository",
+            dot_git.display()
+        ),
+        Err(_) => repo,
+    };
+    check_root_only_path(&git_dir)?;
+    for name in ["config", "config.worktree", "commondir"] {
+        let path = git_dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            check_root_only_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_local_repository_root_owned(_pin: &Pin) -> Result<()> {
+    Ok(())
+}
+
+/// [`check_root_only_path`] for a file that must not itself be a link.
+#[cfg(unix)]
+pub fn check_root_only_file(path: &Path) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(path).wrap_err_with(|| format!("checking {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing {}: it is a symbolic link; pull mode reads only root-owned files",
+            path.display()
+        );
+    }
+    check_root_only_path(path)
+}
+
+/// Holds the run lock until dropped. Returns `None` when another run holds it.
+pub fn try_lock(paths: &Paths) -> Result<Option<fslock::LockFile>> {
+    let mut lock = open_lock(paths)?;
+    Ok(lock.try_lock()?.then_some(lock))
+}
+
+/// Waits for the run lock, so no run is fetching or applying while the
+/// caller changes the pull directory.
+pub fn lock(paths: &Paths) -> Result<fslock::LockFile> {
+    let mut lock = open_lock(paths)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Opens the lock file, which only its owner can open. `flock` needs no
+/// write access, so a lock file other users could read would let any of
+/// them hold the lock and stop every run.
+fn open_lock(paths: &Paths) -> Result<fslock::LockFile> {
+    let path = paths.lock();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)
+            .wrap_err_with(|| format!("opening {}", path.display()))?;
+        // a lock file an earlier version created may be readable by others
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .wrap_err_with(|| format!("restricting {}", path.display()))?;
+    }
+    fslock::LockFile::open(&path).wrap_err_with(|| format!("opening {}", path.display()))
+}
+
+/// Opens the log for appending, rotating it to `pull.log.1` first once it
+/// grows past a few MiB. Only root can read it: a bootstrap's output can
+/// name secrets.
+pub fn open_log(paths: &Paths) -> Result<std::fs::File> {
+    let log = paths.log();
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+        let _ = std::fs::rename(&log, paths.dir.join("pull.log.1"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    options
+        .open(&log)
+        .wrap_err_with(|| format!("opening {}", log.display()))
+}
+
+// --- Git ---------------------------------------------------------------
+
+/// The programs pull mode runs before a commit is verified, and the `PATH`
+/// it gives them.
+#[derive(Debug, Clone)]
+struct Tools {
+    git: PathBuf,
+    ssh_keygen: PathBuf,
+    /// Set as root: only the directories that root alone can change.
+    path: Option<std::ffi::OsString>,
+}
+
+/// As root, Git, `ssh-keygen` and the `ssh` that Git starts must come from
+/// directories that only root can change. On a Homebrew host
+/// `/opt/homebrew/bin` belongs to a user, who could otherwise plant a `git`
+/// that runs as root before any signature is checked. Other users get the
+/// programs on their `PATH`.
+fn tools() -> Result<&'static Tools> {
+    static TOOLS: std::sync::OnceLock<std::result::Result<Tools, String>> =
+        std::sync::OnceLock::new();
+    TOOLS
+        .get_or_init(|| find_tools().map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map_err(|err| eyre!("{err}"))
+}
+
+#[cfg(unix)]
+fn find_tools() -> Result<Tools> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(Tools {
+            git: "git".into(),
+            ssh_keygen: "ssh-keygen".into(),
+            path: None,
+        });
+    }
+    let search = std::env::var_os("PATH").unwrap_or_else(|| SERVICE_PATH.into());
+    let dirs = std::env::split_paths(&search)
+        .filter(|dir| check_root_only_path(dir).is_ok())
+        .collect::<Vec<_>>();
+    let find = |name: &str| -> Result<PathBuf> {
+        dirs.iter()
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file() && check_root_only_path(program).is_ok())
+            .ok_or_else(|| {
+                eyre!(
+                    "pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin"
+                )
+            })
+    };
+    Ok(Tools {
+        git: find("git")?,
+        ssh_keygen: find("ssh-keygen")?,
+        path: Some(std::env::join_paths(&dirs)?),
+    })
+}
+
+#[cfg(not(unix))]
+fn find_tools() -> Result<Tools> {
+    Ok(Tools {
+        git: "git".into(),
+        ssh_keygen: "ssh-keygen".into(),
+        path: None,
+    })
+}
+
+/// A Git command for the pull checkout. Git hooks, submodules, fsmonitor
+/// and redirects are off, only HTTPS, SSH and local repositories can be
+/// fetched, and Git never prompts.
+fn git(checkout: &Path) -> Result<Command> {
+    let tools = tools()?;
+    let mut command = Command::new(&tools.git);
+    mise_util::git::sanitize_git_command(&mut command);
+    if let Some(path) = &tools.path {
+        command.env("PATH", path);
+    }
+    command
+        .arg("-C")
+        .arg(checkout)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "fetch.recurseSubmodules=false"])
+        .args(["-c", "http.followRedirects=false"])
+        .args([
+            "-c",
+            &mise_util::git::github_credential_config("github.com"),
+        ])
+        .args([
+            "-c",
+            &mise_util::git::github_credential_config("github.com:443"),
+        ])
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
+fn git_output(mut command: Command) -> Result<String> {
+    let output = command.output().wrap_err("running git")?;
+    if !output.status.success() {
+        bail!(
+            "git failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_succeeds(mut command: Command) -> Result<bool> {
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(command.status().wrap_err("running git")?.success())
+}
+
+/// Creates the checkout as an empty repository whose `origin` is the pinned
+/// URL. Fetches always name the URL itself; `origin` is only there to catch
+/// a checkout that was pointed somewhere else.
+pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
+    let checkout = paths.checkout();
+    if checkout.join(".git").exists() {
+        // An older mise could stop between `git init` and `remote add`,
+        // leaving a checkout that never fetched; that one is made again. A
+        // checkout that has fetched keeps a missing origin, which `decide`
+        // refuses as a changed URL.
+        if checkout_origin(paths)?.is_some() {
+            return Ok(());
+        }
+        // a checkout that fetched holds the candidate ref, even when its
+        // first apply failed, and is kept for `decide` to refuse
+        for fetched in [GOOD_REF, CANDIDATE_REF] {
+            let mut has = git(&checkout)?;
+            has.args(["rev-parse", "--verify", "--quiet", fetched]);
+            if git_succeeds(has)? {
+                return Ok(());
+            }
+        }
+    }
+    // made beside it and renamed into place, so a run stopped halfway never
+    // leaves a checkout without its origin behind
+    let staging = tempfile::Builder::new()
+        .prefix(".checkout-")
+        .tempdir_in(&paths.dir)
+        .wrap_err_with(|| format!("creating a directory in {}", paths.dir.display()))?;
+    set_mode(staging.path(), 0o700)?;
+    let mut init = git(staging.path())?;
+    init.args(["init", "--quiet"]);
+    git_output(init)?;
+    let mut remote = git(staging.path())?;
+    remote.args(["remote", "add", "origin", "--", &pin.repository]);
+    git_output(remote)?;
+    // an empty or partial directory from an older mise is replaced
+    if checkout.exists() {
+        std::fs::remove_dir_all(&checkout)
+            .wrap_err_with(|| format!("removing {}", checkout.display()))?;
+    }
+    std::fs::rename(staging.keep(), &checkout)
+        .wrap_err_with(|| format!("creating {}", checkout.display()))?;
+    Ok(())
+}
+
+/// The checkout's `origin`, if it has one.
+pub fn checkout_origin(paths: &Paths) -> Result<Option<String>> {
+    let mut command = git(&paths.checkout())?;
+    command.args(["config", "--get", "remote.origin.url"]);
+    let output = command.output().wrap_err("running git")?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()))
+}
+
+/// Fetches the pinned ref from the pinned URL and returns the commit it names.
+pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
+    let mut command = git(&paths.checkout())?;
+    command.args([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--force",
+        "--",
+        &pin.repository,
+        &format!("+{}:{CANDIDATE_REF}", pin.full_ref()),
+    ]);
+    git_output(command)
+        .wrap_err_with(|| format!("could not fetch {} from {}", pin.full_ref(), pin.repository))?;
+    let mut rev = git(&paths.checkout())?;
+    rev.args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("{CANDIDATE_REF}^{{commit}}"));
+    let commit =
+        git_output(rev).wrap_err_with(|| format!("{} does not name a commit", pin.full_ref()))?;
+    if commit.len() < 40 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("unexpected commit id {commit:?}");
+    }
+    Ok(commit)
+}
+
+/// Checks the commit's SSH signature against the allowed signers file.
+///
+/// Git must both succeed in `verify-commit` and report a good signature
+/// (`%G?` = `G`) with full trust (`%GT`), which for SSH means the signing
+/// key is listed for the principal. Signing settings that the host's Git
+/// config may set are replaced here, so only SSH signatures and only the
+/// pinned signers count.
+pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
+    // Git picks the verifier from the signature, whatever gpg.format says,
+    // so a GPG or X.509 signature that root's keyring trusts would pass
+    let mut object = git(&paths.checkout())?;
+    object.args(["cat-file", "commit", commit]);
+    if let Some(format) = signature_format(&git_output(object)?)
+        && format != "SSH"
+    {
+        return Ok(Signature::Invalid {
+            status: format!("a {format} signature; pull mode accepts only a single SSH signature"),
+        });
+    }
+    let signers = paths.allowed_signers(pin);
+    let signers = signers
+        .to_str()
+        .ok_or_else(|| eyre!("the pull directory must be a UTF-8 path"))?;
+    let ssh_program = format!("gpg.ssh.program={}", tools()?.ssh_keygen.display());
+    let configure = |command: &mut Command| {
+        command
+            .args(["-c", "gpg.format=ssh"])
+            .args(["-c", &ssh_program])
+            .args(["-c", &format!("gpg.ssh.allowedSignersFile={signers}")])
+            .args(["-c", "gpg.ssh.revocationFile="])
+            .args(["-c", "gpg.minTrustLevel=fully"]);
+    };
+    let mut check = git(&paths.checkout())?;
+    configure(&mut check);
+    check.args(["verify-commit", "--", commit]);
+    let verified = git_succeeds(check)?;
+
+    let mut show = git(&paths.checkout())?;
+    configure(&mut show);
+    show.args([
+        "log",
+        "-1",
+        "--no-show-signature",
+        "--format=%G?%x00%GT%x00%GS%x00%GF",
+    ])
+    .arg(commit)
+    .arg("--");
+    let shown = git_output(show)?;
+    Ok(classify_signature(verified, &shown))
+}
+
+/// The armor name of a commit object's signature, such as `SSH` for
+/// `-----BEGIN SSH SIGNATURE-----` or `PGP` for a GPG signature, or `None`
+/// for an unsigned commit. A commit with more than one signature header is
+/// `ambiguous`: Git verifies only the one for the repository's hash, so the
+/// others could hide which kind it checks.
+pub fn signature_format(object: &str) -> Option<String> {
+    let headers = object.split("\n\n").next().unwrap_or_default();
+    let signatures = headers
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("gpgsig ")
+                .or_else(|| line.strip_prefix("gpgsig-sha256 "))
+        })
+        .collect::<Vec<_>>();
+    let [signature] = signatures.as_slice() else {
+        return (!signatures.is_empty()).then(|| "ambiguous".to_string());
+    };
+    Some(
+        signature
+            .trim()
+            .strip_prefix("-----BEGIN ")
+            .and_then(|rest| rest.strip_suffix(" SIGNATURE-----"))
+            .unwrap_or("unknown")
+            .to_string(),
+    )
+}
+
+/// Maps `verify-commit`'s result and `git log`'s `%G?`, `%GT`, `%GS` and
+/// `%GF` to a [`Signature`]. Only a successful verification with a good,
+/// fully trusted signature and a principal is [`Signature::Good`].
+pub fn classify_signature(verified: bool, shown: &str) -> Signature {
+    let mut fields = shown.split('\0');
+    let status = fields.next().unwrap_or_default().trim();
+    let trust = fields.next().unwrap_or_default().trim();
+    let principal = fields.next().unwrap_or_default().trim();
+    let fingerprint = fields.next().unwrap_or_default().trim();
+    match status {
+        "N" => Signature::Unsigned,
+        "G" if verified && matches!(trust, "fully" | "ultimate") && !principal.is_empty() => {
+            Signature::Good {
+                principal: principal.to_string(),
+            }
+        }
+        "U" | "G" if !fingerprint.is_empty() => Signature::UnknownSigner {
+            fingerprint: fingerprint.to_string(),
+        },
+        _ => Signature::Invalid {
+            status: format!(
+                "status {}, trust {}",
+                if status.is_empty() { "?" } else { status },
+                if trust.is_empty() { "?" } else { trust }
+            ),
+        },
+    }
+}
+
+/// Where `commit` sits relative to the last good commit.
+pub fn relation(paths: &Paths, good: Option<&str>, commit: &str) -> Result<Relation> {
+    let Some(good) = good else {
+        return Ok(Relation::First);
+    };
+    if good == commit {
+        return Ok(Relation::Same);
+    }
+    let is_ancestor = |a: &str, b: &str| {
+        let mut command = git(&paths.checkout())?;
+        command.args(["merge-base", "--is-ancestor", a, b]);
+        git_succeeds(command)
+    };
+    Ok(if is_ancestor(good, commit)? {
+        Relation::FastForward
+    } else if is_ancestor(commit, good)? {
+        Relation::Rewind
+    } else {
+        Relation::Diverged
+    })
+}
+
+/// Puts the checkout's files at `commit`, discarding anything else in the
+/// working tree except ignored files, such as a host's `mise.local.toml`.
+pub fn check_out(paths: &Paths, commit: &str) -> Result<()> {
+    let mut checkout = git(&paths.checkout())?;
+    checkout.args(["checkout", "--quiet", "--force", "--detach", commit, "--"]);
+    git_output(checkout)?;
+    let mut clean = git(&paths.checkout())?;
+    clean.args(["clean", "-ffdq"]);
+    git_output(clean)?;
+    Ok(())
+}
+
+/// Records `commit` as the last good one, so Git keeps it.
+pub fn mark_good(paths: &Paths, commit: &str) -> Result<()> {
+    let mut command = git(&paths.checkout())?;
+    command.args(["update-ref", GOOD_REF, commit]);
+    git_output(command)?;
+    Ok(())
+}
+
+/// The host name for the last-applied record.
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        nix::unistd::gethostname()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
+// --- the service -------------------------------------------------------
+
+/// The arguments the service runs mise with.
+pub fn service_args(paths: &Paths) -> Vec<String> {
+    vec![
+        "bootstrap".into(),
+        "pull".into(),
+        "run".into(),
+        "--dir".into(),
+        paths.dir.to_string_lossy().into_owned(),
+    ]
+}
+
+/// A `PATH` for the service: launchd and systemd start it with a minimal
+/// one, and a bootstrap needs the host's package managers.
+pub const SERVICE_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The LaunchDaemon plist for `/Library/LaunchDaemons`.
+pub fn launchd_plist(pin: &Pin, paths: &Paths) -> Result<Vec<u8>> {
+    let mut dict = plist::Dictionary::new();
+    dict.insert("Label".into(), LAUNCHD_LABEL.into());
+    let mut args = vec![plist::Value::from(
+        pin.mise_bin.to_string_lossy().into_owned(),
+    )];
+    args.extend(service_args(paths).into_iter().map(plist::Value::from));
+    dict.insert("ProgramArguments".into(), plist::Value::Array(args));
+    dict.insert("RunAtLoad".into(), true.into());
+    dict.insert(
+        "StartInterval".into(),
+        plist::Value::Integer(pin.interval_secs.into()),
+    );
+    dict.insert(
+        "WorkingDirectory".into(),
+        paths.dir.to_string_lossy().into_owned().into(),
+    );
+    let service_log = paths.dir.join("service.log");
+    let service_log = service_log.to_string_lossy().into_owned();
+    dict.insert("StandardOutPath".into(), service_log.clone().into());
+    dict.insert("StandardErrorPath".into(), service_log.into());
+    let mut env = plist::Dictionary::new();
+    env.insert("PATH".into(), SERVICE_PATH.into());
+    env.insert("HOME".into(), "/var/root".into());
+    dict.insert("EnvironmentVariables".into(), plist::Value::Dictionary(env));
+    dict.insert("ProcessType".into(), "Background".into());
+    let mut out = Vec::new();
+    plist::Value::Dictionary(dict).to_writer_xml(&mut out)?;
+    Ok(out)
+}
+
+/// Quotes a word for a systemd `ExecStart=` line.
+fn systemd_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:@".contains(c))
+    {
+        return word.to_string();
+    }
+    let escaped = word
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    format!("\"{escaped}\"")
+}
+
+/// The systemd service and timer for `/etc/systemd/system`.
+pub fn systemd_units(pin: &Pin, paths: &Paths) -> (String, String) {
+    let exec = std::iter::once(pin.mise_bin.to_string_lossy().into_owned())
+        .chain(service_args(paths))
+        .map(|w| systemd_quote(&w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let service = format!(
+        "# Written by `mise bootstrap pull install`.\n\
+         [Unit]\n\
+         Description=mise bootstrap pull: apply {repo} ({git_ref})\n\
+         Wants=network-online.target\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         # a run stops itself after 4h; this stops one that cannot, since\n\
+         # a hung run would hold the lock, and stall uninstall, forever\n\
+         TimeoutStartSec=4h10min\n\
+         TimeoutStopSec=90s\n\
+         ExecStart={exec}\n\
+         Environment=PATH={path}\n\
+         Environment=HOME=/root\n",
+        repo = pin.repository.replace('\n', " "),
+        git_ref = pin.git_ref,
+        path = SERVICE_PATH,
+    );
+    let timer = format!(
+        "# Written by `mise bootstrap pull install`.\n\
+         [Unit]\n\
+         Description=Run mise bootstrap pull every {secs}s\n\
+         \n\
+         [Timer]\n\
+         OnBootSec=1min\n\
+         OnUnitInactiveSec={secs}s\n\
+         RandomizedDelaySec={jitter}s\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n",
+        secs = pin.interval_secs,
+        jitter = (pin.interval_secs / 10).max(1),
+    );
+    (service, timer)
+}
+
+pub fn launchd_plist_path() -> PathBuf {
+    PathBuf::from(format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist"))
+}
+
+pub fn systemd_unit_paths() -> (PathBuf, PathBuf) {
+    let dir = Path::new("/etc/systemd/system");
+    (
+        dir.join(format!("{SYSTEMD_UNIT}.service")),
+        dir.join(format!("{SYSTEMD_UNIT}.timer")),
+    )
+}
+
+/// The unit files of the installed service, if any exists.
+pub fn installed_service_files() -> Vec<PathBuf> {
+    let (service, timer) = systemd_unit_paths();
+    [launchd_plist_path(), service, timer]
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unix paths: on Windows, `/srv/fleet` is not absolute.
+    #[cfg(unix)]
+    #[test]
+    fn finds_local_repository_paths() {
+        let path = |repo: &str| local_repository_path(repo).unwrap();
+        assert_eq!(path("/srv/fleet"), Some(PathBuf::from("/srv/fleet")));
+        assert_eq!(path("file:///srv/fleet"), Some(PathBuf::from("/srv/fleet")));
+        assert_eq!(
+            path("file:///srv/fleet%20config"),
+            Some(PathBuf::from("/srv/fleet config"))
+        );
+        assert_eq!(
+            path("file://localhost/srv/fleet"),
+            Some(PathBuf::from("/srv/fleet"))
+        );
+        assert!(local_repository_path("file://elsewhere/srv/fleet").is_err());
+        for dotted in [
+            "file:///srv/link/../fleet",
+            "file:///srv/./fleet",
+            "file:///srv/link/%2E%2e/fleet",
+            "file:///srv/fleet?x",
+        ] {
+            assert!(local_repository_path(dotted).is_err(), "{dotted}");
+        }
+        assert_eq!(path("git@github.com:example/fleet"), None);
+        assert_eq!(path(PINNED), None);
+    }
+
+    /// macOS's `/etc` is a root-owned link to `/private/etc`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_owned_system_links_are_followed() {
+        check_root_only_path(Path::new("/etc")).unwrap();
+        assert!(check_root_only_path(Path::new("/private/tmp")).is_err());
+    }
+
+    /// A link whose target passes through a directory others can write is
+    /// refused, even when the link and the final directory are both safe.
+    #[cfg(unix)]
+    #[test]
+    fn walk_checks_directories_inside_link_targets() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let safe = base.join("safe");
+        let open = base.join("open");
+        std::fs::create_dir(&safe).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&safe, open.join("bridge")).unwrap();
+        symlink(open.join("bridge"), base.join("pull")).unwrap();
+        symlink(&safe, base.join("direct")).unwrap();
+        // only what is inside the temporary directory is judged
+        let trusted = |path: &Path, meta: &std::fs::Metadata| {
+            !path.starts_with(&base) || meta.file_type().is_symlink() || meta.mode() & 0o022 == 0
+        };
+        let err = walk_path(&base.join("pull"), trusted).unwrap_err();
+        assert!(err.to_string().contains("open"), "{err}");
+        assert_eq!(walk_path(&base.join("direct"), trusted).unwrap(), safe);
+        assert_eq!(
+            walk_path(&base.join("direct/../safe"), trusted).unwrap(),
+            safe
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        std::fs::write(paths.lock(), "").unwrap();
+        std::fs::set_permissions(paths.lock(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let held = try_lock(&paths).unwrap();
+        assert!(held.is_some());
+        let mode = std::fs::metadata(paths.lock())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    const PINNED: &str = "https://github.com/example/fleet.git";
+    const COMMIT: &str = "1111111111111111111111111111111111111111";
+
+    fn good() -> Signature {
+        Signature::Good {
+            principal: "ops@example.com".into(),
+        }
+    }
+
+    fn observed<'a>(
+        signature: &'a Signature,
+        relation: Relation,
+        state: &'a State,
+    ) -> Observed<'a> {
+        Observed {
+            pinned_url: PINNED,
+            checkout_origin: Some(PINNED),
+            commit: COMMIT,
+            signature,
+            relation,
+            state,
+            now: 1_000,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn applies_a_signed_fast_forward() {
+        let state = State::default();
+        let sig = good();
+        for relation in [Relation::First, Relation::FastForward] {
+            assert_eq!(
+                decide(&observed(&sig, relation, &state)),
+                Decision::Apply {
+                    principal: "ops@example.com".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_unsigned_commit() {
+        let state = State::default();
+        let sig = Signature::Unsigned;
+        assert_eq!(
+            decide(&observed(&sig, Relation::FastForward, &state)),
+            Decision::Reject(Rejection::Unsigned)
+        );
+        // the first commit gets no exception
+        assert_eq!(
+            decide(&observed(&sig, Relation::First, &state)),
+            Decision::Reject(Rejection::Unsigned)
+        );
+    }
+
+    #[test]
+    fn rejects_a_signer_not_in_the_allowed_signers() {
+        let state = State::default();
+        let sig = Signature::UnknownSigner {
+            fingerprint: "SHA256:abc".into(),
+        };
+        assert_eq!(
+            decide(&observed(&sig, Relation::FastForward, &state)),
+            Decision::Reject(Rejection::UnknownSigner {
+                fingerprint: "SHA256:abc".into()
+            })
+        );
+        let sig = Signature::Invalid {
+            status: "status B".into(),
+        };
+        assert!(matches!(
+            decide(&observed(&sig, Relation::FastForward, &state)),
+            Decision::Reject(Rejection::InvalidSignature { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_a_changed_url_before_anything_else() {
+        let state = State::default();
+        let sig = good();
+        let mut obs = observed(&sig, Relation::Same, &state);
+        obs.checkout_origin = Some("https://evil.example/fleet.git");
+        obs.force = true;
+        assert_eq!(
+            decide(&obs),
+            Decision::Reject(Rejection::UrlChanged {
+                pinned: PINNED.into(),
+                found: "https://evil.example/fleet.git".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_rewinds_and_rewritten_history_even_when_signed() {
+        let state = State::default();
+        let sig = good();
+        assert_eq!(
+            decide(&observed(&sig, Relation::Rewind, &state)),
+            Decision::Reject(Rejection::Rewind)
+        );
+        assert_eq!(
+            decide(&observed(&sig, Relation::Diverged, &state)),
+            Decision::Reject(Rejection::Diverged)
+        );
+        let mut obs = observed(&sig, Relation::Rewind, &state);
+        obs.force = true;
+        assert_eq!(decide(&obs), Decision::Reject(Rejection::Rewind));
+    }
+
+    #[test]
+    fn the_applied_commit_is_up_to_date_unless_forced() {
+        let state = State::default();
+        let sig = Signature::Unsigned;
+        assert_eq!(
+            decide(&observed(&sig, Relation::Same, &state)),
+            Decision::UpToDate
+        );
+        // a forced run verifies again
+        let mut obs = observed(&sig, Relation::Same, &state);
+        obs.force = true;
+        assert_eq!(decide(&obs), Decision::Reject(Rejection::Unsigned));
+    }
+
+    #[test]
+    fn a_failed_commit_backs_off_until_its_retry() {
+        let state = State {
+            failed_commit: Some(COMMIT.into()),
+            failures: 3,
+            retry_after: Some(2_000),
+            ..Default::default()
+        };
+        let sig = good();
+        assert_eq!(
+            decide(&observed(&sig, Relation::FastForward, &state)),
+            Decision::BackOff { until: 2_000 }
+        );
+        let mut obs = observed(&sig, Relation::FastForward, &state);
+        obs.now = 2_000;
+        assert!(matches!(decide(&obs), Decision::Apply { .. }));
+        // a new commit is tried at once
+        let mut obs = observed(&sig, Relation::FastForward, &state);
+        obs.commit = "2222222222222222222222222222222222222222";
+        assert!(matches!(decide(&obs), Decision::Apply { .. }));
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_a_day() {
+        let interval = Duration::from_secs(1800);
+        assert_eq!(backoff(0, interval), Duration::ZERO);
+        assert_eq!(backoff(1, interval), Duration::ZERO);
+        assert_eq!(backoff(2, interval), Duration::from_secs(1800 - 180));
+        assert_eq!(backoff(3, interval), Duration::from_secs(3 * 1800 - 180));
+        assert_eq!(backoff(40, interval), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn classifies_git_signature_output() {
+        let good = "G\0fully\0ops@example.com\0SHA256:x";
+        assert_eq!(
+            classify_signature(true, good),
+            Signature::Good {
+                principal: "ops@example.com".into()
+            }
+        );
+        // a failed verify-commit is never good, whatever log says
+        assert!(matches!(
+            classify_signature(false, good),
+            Signature::UnknownSigner { .. }
+        ));
+        // valid signature, but no principal matched the key
+        assert_eq!(
+            classify_signature(false, "U\0undefined\0\0SHA256:y"),
+            Signature::UnknownSigner {
+                fingerprint: "SHA256:y".into()
+            }
+        );
+        assert_eq!(
+            classify_signature(true, "G\0undefined\0\0SHA256:y"),
+            Signature::UnknownSigner {
+                fingerprint: "SHA256:y".into()
+            }
+        );
+        assert_eq!(
+            classify_signature(false, "N\0undefined\0\0"),
+            Signature::Unsigned
+        );
+        assert!(matches!(
+            classify_signature(false, "B\0undefined\0\0SHA256:z"),
+            Signature::Invalid { .. }
+        ));
+        assert!(matches!(
+            classify_signature(true, ""),
+            Signature::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn only_ssh_signatures_are_accepted() {
+        let ssh = "tree 1\nauthor a\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\nmessage\n";
+        assert_eq!(signature_format(ssh).as_deref(), Some("SSH"));
+        let gpg = "tree 1\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n";
+        assert_eq!(signature_format(gpg).as_deref(), Some("PGP"));
+        let x509 = "tree 1\ngpgsig-sha256 -----BEGIN SIGNED MESSAGE-----\n x\n\nmsg\n";
+        assert_eq!(signature_format(x509).as_deref(), Some("unknown"));
+        // a signature quoted in the message is not one
+        // an SSH header beside a GPG one is refused, whichever comes first
+        let both = "tree 1\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n x\n -----END SSH SIGNATURE-----\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n";
+        assert_eq!(signature_format(both).as_deref(), Some("ambiguous"));
+        let unsigned = "tree 1\nauthor a\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n";
+        assert_eq!(signature_format(unsigned), None);
+    }
+
+    #[test]
+    fn validates_refs() {
+        for ok in ["main", "fleet/mac-ci", "refs/tags/live", "refs/heads/main"] {
+            validate_ref(ok).unwrap();
+        }
+        for bad in [
+            "",
+            "-main",
+            "main:evil",
+            "+main",
+            "a..b",
+            "a b",
+            "a*",
+            "@{1}",
+            "main/",
+            "x.lock",
+        ] {
+            assert!(validate_ref(bad).is_err(), "{bad:?}");
+        }
+        let pin = |r: &str| Pin {
+            repository: PINNED.into(),
+            git_ref: r.into(),
+            env: None,
+            interval_secs: 1800,
+            mise_bin: "/usr/local/bin/mise".into(),
+            allowed_signers_sha256: signers_digest("x"),
+        };
+        assert_eq!(pin("main").full_ref(), "refs/heads/main");
+        assert_eq!(pin("refs/tags/live").full_ref(), "refs/tags/live");
+    }
+
+    #[test]
+    fn validates_allowed_signers() {
+        assert_eq!(
+            validate_allowed_signers(
+                "# ops\nops@example.com namespaces=\"git\" ssh-ed25519 AAAA ops\n\n"
+            )
+            .unwrap(),
+            1
+        );
+        assert!(validate_allowed_signers("# nothing\n").is_err());
+        assert!(validate_allowed_signers("ops@example.com\n").is_err());
+        // a bare public key is not an allowed signers entry
+        assert!(validate_allowed_signers("ssh-ed25519 AAAA ops\n").is_err());
+    }
+
+    #[test]
+    fn the_pin_round_trips_and_rejects_unknown_keys() {
+        let pin = Pin {
+            repository: PINNED.into(),
+            git_ref: "main".into(),
+            env: Some(vec!["mac-ci".into()]),
+            interval_secs: 1800,
+            // absolute on every platform, which validate requires
+            mise_bin: std::env::current_exe().unwrap(),
+            allowed_signers_sha256: signers_digest("x"),
+        };
+        let text = toml::to_string(&pin).unwrap();
+        assert_eq!(toml::from_str::<Pin>(&text).unwrap(), pin);
+        pin.validate().unwrap();
+        assert!(toml::from_str::<Pin>(&format!("{text}\nsigners = \"x\"\n")).is_err());
+        let mut bad = pin.clone();
+        bad.allowed_signers_sha256 = "abc".into();
+        assert!(bad.validate().is_err());
+        let mut bad = pin.clone();
+        bad.repository = "ext::sh -c evil".into();
+        assert!(bad.validate().is_err());
+        let mut bad = pin;
+        bad.interval_secs = 5;
+        assert!(bad.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_only_paths_follow_root_owned_links() {
+        check_root_only_path(Path::new("/usr/bin")).unwrap();
+        // /var is a root-owned link to /private/var on macOS
+        if cfg!(target_os = "macos") {
+            check_root_only_path(Path::new("/var/db")).unwrap();
+        }
+        if !nix::unistd::geteuid().is_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let err = check_root_only_path(dir.path()).unwrap_err();
+            assert!(format!("{err:#}").contains("must be owned by root"));
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+            assert!(check_root_only_path(&link).is_err());
+        }
+        assert!(check_root_only_path(Path::new("relative")).is_err());
+        // a sticky, world-writable directory is not root's alone
+        assert!(check_root_only_path(Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn service_units_run_pull_run() {
+        let pin = Pin {
+            repository: PINNED.into(),
+            git_ref: "main".into(),
+            env: None,
+            interval_secs: 1800,
+            mise_bin: "/usr/local/bin/mise".into(),
+            allowed_signers_sha256: signers_digest("x"),
+        };
+        let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());
+        let (service, timer) = systemd_units(&pin, &paths);
+        assert!(service.contains(
+            "ExecStart=/usr/local/bin/mise bootstrap pull run --dir /var/lib/mise/bootstrap-pull\n"
+        ));
+        assert!(timer.contains("OnUnitInactiveSec=1800s\n"));
+        let plist = String::from_utf8(launchd_plist(&pin, &paths).unwrap()).unwrap();
+        assert!(plist.contains("<string>dev.mise.bootstrap-pull</string>"));
+        assert!(plist.contains("<integer>1800</integer>"));
+        assert_eq!(systemd_quote("a b%$"), "\"a b%%$$\"");
+    }
+}

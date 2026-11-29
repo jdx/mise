@@ -28,14 +28,14 @@ use crate::task::task_sources::TaskOutputsExt;
 use crate::task::{
     Deps, FailedTasks, GetMatchingExt, Task, TaskCacheAudit, TaskCacheMode, TaskCacheOutput,
 };
-use crate::task::{TaskCompletionState, TaskDependencyState};
+use crate::task::{TaskCompletionState, TaskDependencyState, TaskTemplateExtras};
 use crate::tera::{contains_template_syntax, render_str};
 use crate::toolset::Toolset;
 use crate::toolset::env_cache::CachedEnv;
 use crate::ui::prompt::Confirmation;
 use crate::ui::{style, time};
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, ensure, eyre};
+use eyre::{Context, Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
@@ -121,6 +121,8 @@ struct TaskRunEntriesContext<'a> {
     /// The task holds task locks, so it keeps its permit and terminal while tasks its run
     /// entries start run under them.
     holds_locks: bool,
+    /// The `tools` map of the toolset the task runs with, for its templated run entries.
+    template_extras: &'a TaskTemplateExtras,
 }
 
 struct PreparedTaskContext {
@@ -128,7 +130,9 @@ struct PreparedTaskContext {
     env: BTreeMap<String, String>,
     env_remove: BTreeSet<String>,
     task_env: Vec<(String, String)>,
-    extra_vars: Option<IndexMap<String, String>>,
+    /// Vars from the task's config hierarchy and the task toolset's `tools`, for rendering
+    /// its usage spec and `run` scripts.
+    template_extras: TaskTemplateExtras,
     /// Inherited secret keys that mise's own config set for this task. M2's strip removes
     /// them from `env`, so G11 needs them recorded first.
     mise_set_inherited: BTreeSet<String>,
@@ -414,7 +418,7 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
             .join(" "),
         InlineArgsStyle::CmdCommandText => args
             .iter()
-            .map(|arg| crate::path::quote_arg_for_cmd_body(arg))
+            .map(|arg| crate::path::escape_arg_for_cmd_line(arg))
             .join(" "),
         InlineArgsStyle::SeparateArgv => return Some(script.to_string()),
         InlineArgsStyle::Unknown => {
@@ -444,6 +448,21 @@ fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
         task.name,
         shell.join(" "),
     )
+}
+
+/// Refuse an argument whose `"` or `%` cmd might read as syntax because it lands on a side of a
+/// pipe. See [`crate::path::cmd_arg_unsafe_in_pipe`].
+fn check_cmd_pipe_args(task: &Task, script: &str, args: &[String]) -> Result<()> {
+    if crate::path::cmd_arg_unsafe_in_pipe(script, args).is_some() {
+        bail!(
+            "task {}: an argument contains `\"` or `%` and would land on a side of a pipe in \
+             cmd.exe, which cmd may parse a second time, so mise cannot escape it safely. Move \
+             the pipe into a script file, or use another shell, for example \
+             `shell = \"pwsh -c\"`.",
+            task.name,
+        );
+    }
+    Ok(())
 }
 
 /// Push a failure onto `failed`, returning whether an earlier one was already
@@ -898,7 +917,7 @@ impl TaskExecutor {
             mut env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -913,7 +932,7 @@ impl TaskExecutor {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let task_file = self
-            .parse_task_usage(config, task, &mut env, extra_vars.clone())
+            .parse_task_usage(config, task, &mut env, template_extras.clone())
             .await?;
 
         // Checked before confirmation so nobody is asked about a task that then does nothing,
@@ -1374,7 +1393,7 @@ impl TaskExecutor {
                         self.cd.clone(),
                         &task.args,
                         &env,
-                        extra_vars.clone(),
+                        template_extras.clone(),
                         self.shell.clone(),
                     )
                     .await?;
@@ -1394,6 +1413,7 @@ impl TaskExecutor {
                         semaphore,
                         permit,
                         holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
+                        template_extras: &template_extras,
                     },
                 )
                 .await?;
@@ -1543,6 +1563,7 @@ impl TaskExecutor {
             semaphore,
             permit,
             holds_locks,
+            template_extras,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -1562,16 +1583,20 @@ impl TaskExecutor {
 
         let needs_tera = task.run().iter().any(RunEntry::has_tera_template);
         let mut tera_state = if needs_tera {
-            let usage_values = if task.should_bypass_usage_parser() {
-                // A bypassed task never uses its usage values, so a broken spec must not
-                // stop its templated entries from running.
-                crate::task::parse_usage_values_from_bypassed_task(config, task).await?
-            } else {
-                crate::task::parse_usage_values_from_task(config, task).await?
-            };
+            // The same extras as the scripts, so a usage default that reads `tools` gives
+            // the entries the value the scripts got.
+            let usage_values = crate::task::parse_usage_values_for_run_entries(
+                config,
+                task,
+                template_extras.clone(),
+            )
+            .await?;
             let config_root = task.config_root.clone().unwrap_or_default();
             let tera = crate::tera::get_tera(Some(&config_root));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
+            if let Some(tools) = &template_extras.tools {
+                tera_ctx.insert("tools", tools);
+            }
             if !usage_values.is_empty() {
                 tera_ctx.insert("usage", &usage_values);
             }
@@ -1947,7 +1972,7 @@ impl TaskExecutor {
     ) -> Result<()> {
         let config = Config::get().await?;
         let script = script.trim_start();
-        let display_script = self.display_script_with_args(script, args, ctx.task)?;
+        let display_script = self.display_script_with_args(script, args, ctx.task, &config)?;
         // For display, skip leading shebang/blank/`set ...` boilerplate and join
         // backslash-continued lines so the header shows the first real command as a
         // single logical line (see display_first_command). When show_full_cmd is set,
@@ -2012,14 +2037,26 @@ impl TaskExecutor {
         script: &str,
         args: &[String],
         task: &Task,
+        config: &Config,
     ) -> Result<String> {
         if script.starts_with("#!") || args.is_empty() {
             return Ok(script.to_string());
         }
         let shell = task.shell()?.unwrap_or(self.clone_default_inline_shell()?);
         let (program, shell_args) = task_shell_parts(&shell, "inline shell")?;
-        append_inline_args(script, args, inline_args_style(program, shell_args))
-            .ok_or_else(|| unknown_inline_shell_error(task, &shell))
+        let style = inline_args_style(program, shell_args);
+        // Whether the arguments can go in at all is decided on what the task receives.
+        append_inline_args(script, args, style)
+            .ok_or_else(|| unknown_inline_shell_error(task, &shell))?;
+        if style == InlineArgsStyle::CmdCommandText {
+            check_cmd_pipe_args(task, script, args)?;
+        }
+        // Each argument is redacted before it is quoted for the shell: quoting can change a
+        // secret's text (cmd escapes `%` as `^%`), and the redactor matches the text as given.
+        // A redacted argument may itself need quoting the style refuses; it is only shown.
+        let redacted = args.iter().map(|arg| config.redact(arg)).collect_vec();
+        Ok(append_inline_args(script, &redacted, style)
+            .unwrap_or_else(|| format!("{script} {}", redacted.join(" "))))
     }
 
     /// Assemble `(program, args)` for running `file` under an already-resolved `shell`.
@@ -2085,6 +2122,7 @@ impl TaskExecutor {
             // See discussion #9355.
             match style {
                 InlineArgsStyle::CmdCommandText => {
+                    check_cmd_pipe_args(task, script, args)?;
                     let cmd_args = crate::path::cmd_verbatim_args(shell_args, script, args);
                     return Ok((program.to_string(), cmd_args, true));
                 }
@@ -2458,7 +2496,18 @@ impl TaskExecutor {
         // See `get_cmd_program_and_args` and discussion #9355.
         #[cfg(windows)]
         let runner = if cmd_verbatim {
-            args.iter().fold(runner, |r, a| r.raw_arg(a))
+            let runner = args.iter().fold(runner, |r, a| r.raw_arg(a));
+            // The command line holds each forwarded arg escaped for cmd, which the redactor
+            // cannot match, so it is shown as built from the redacted args.
+            match inline {
+                Some((script, forwarded)) if audit.is_none() && !forwarded.is_empty() => {
+                    let redacted = forwarded.iter().map(|a| config.redact(a)).collect_vec();
+                    runner.display_args(crate::path::cmd_verbatim_display_args(
+                        &args, script, &redacted,
+                    ))
+                }
+                _ => runner,
+            }
         } else {
             runner.args(&args)
         };
@@ -3473,12 +3522,19 @@ impl TaskExecutor {
             .collect();
         mise_util::env::strip_inherited_secrets_for_child(&mut env, &mut env_remove);
 
+        // The task's `run` scripts see the tools it runs with, its own `tools` included, as
+        // its env templates do.
+        let template_extras = TaskTemplateExtras {
+            vars: extra_vars,
+            tools: Some(Arc::new(toolset.build_tools_tera_map(config))),
+        };
+
         Ok(PreparedTaskContext {
             toolset,
             env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -3490,7 +3546,7 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         env: &mut BTreeMap<String, String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<Option<PathBuf>> {
         let task_file = task.file_path(config).await?;
         let usage_args = || {
@@ -3504,7 +3560,7 @@ impl TaskExecutor {
                     .collect()
             }
         };
-        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extra_vars)
+        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extras)
             .await?;
         Ok(task_file)
     }
@@ -3515,7 +3571,7 @@ impl TaskExecutor {
         task: &Task,
         env: &mut BTreeMap<String, String>,
         get_args: impl Fn() -> Vec<String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<()> {
         let bypass_usage_parser = task.should_bypass_usage_parser();
         if !task.raw_args {
@@ -3524,7 +3580,7 @@ impl TaskExecutor {
             crate::task::clear_usage_env(env);
         }
         let parsed = task
-            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extra_vars)
+            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extras)
             .await;
         if bypass_usage_parser {
             // The spec is not used, so a broken one must not stop the task. Parsing still
@@ -4245,6 +4301,12 @@ mod tests {
         assert_eq!(
             append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText).unwrap(),
             r#"echo "a with space" "a&b""#
+        );
+        // An inner quote must not end cmd's quoting and expose the `&` after it.
+        let args = [r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()];
+        assert_eq!(
+            append_inline_args("echo said", &args, InlineArgsStyle::CmdCommandText).unwrap(),
+            r#"echo said ^"x\^" ^& echo INJECTED^" ^%PATH^%"#
         );
     }
 

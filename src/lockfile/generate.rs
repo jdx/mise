@@ -809,6 +809,10 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
+    /// Safe mode skipped a task file, so `tools` lacks what its tasks request:
+    /// every tool keeps its entries at versions `tools` does not lock, as
+    /// `prune_stale_versions` does outside generate mode
+    pub task_file_skipped: bool,
     /// The revision the generated lockfile is written at, when it is not the
     /// one read (`mise lock --upgrade` raises it after generating). Below
     /// revision 5 a package whose pins disagree keeps its old entries, since
@@ -824,6 +828,7 @@ impl Retained<'static> {
         Self {
             unselected: true,
             withheld: &NONE_WITHHELD,
+            task_file_skipped: false,
             lockfile_version: None,
         }
     }
@@ -833,6 +838,7 @@ impl Retained<'static> {
         Self {
             unselected: false,
             withheld: &NONE_WITHHELD,
+            task_file_skipped: false,
             lockfile_version: None,
         }
     }
@@ -844,6 +850,23 @@ impl Retained<'_> {
             .iter()
             .any(|withheld| crate::toolset::install_state::state_short(withheld) == short)
     }
+
+    /// Whether `short`'s entries at versions `tools` does not lock are kept.
+    fn keeps_unlocked(&self, short: &str) -> bool {
+        self.task_file_skipped || self.withholds(short)
+    }
+}
+
+/// The tools whose entries [`generate`] restores once it has written the
+/// rest: those an install withholds, or every tool while a task file is
+/// skipped.
+fn unlocked_or_skipped(previous: &Lockfile, retained: &Retained<'_>) -> Vec<String> {
+    previous
+        .tools
+        .keys()
+        .filter(|short| retained.keeps_unlocked(short))
+        .cloned()
+        .collect()
 }
 
 impl PlatformSelection {
@@ -854,6 +877,52 @@ impl PlatformSelection {
             Self::Configured(named) | Self::Explicit(named) => Some(named.clone()),
         }
     }
+}
+
+/// The platform records [`generate`] leaves out of `tools` on purpose, with the same
+/// backend variants it skips: those a request's `os` option excludes. Each names the entry
+/// the request would have locked there, with its backend and options.
+///
+/// Generation reads no options on an excluded platform, so options mise cannot work out
+/// there (an invalid `libc`, say) do not fail the run here either: they name no entry,
+/// and an old row they would have matched is kept rather than dropped.
+pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::ExcludedPlatforms {
+    let mut excluded = super::ExcludedPlatforms::new();
+    for (ba, tv) in tools {
+        let Ok(backend) = tv.backend() else {
+            continue;
+        };
+        let short = crate::toolset::install_state::state_short(&ba.short).into_owned();
+        for platform in platforms {
+            if tv.request.is_os_supported_on(platform) {
+                continue;
+            }
+            for platform in backend.platform_variants_for(tv, platform) {
+                let options = match backend
+                    .lockfile_options(&tv.request, &PlatformTarget::new(platform.clone()))
+                {
+                    Ok(options) => options,
+                    Err(err) => {
+                        debug!(
+                            "keeping {short}@{} rows for {}: {err}",
+                            tv.version,
+                            platform.to_key()
+                        );
+                        continue;
+                    }
+                };
+                excluded.insert(super::ExcludedPlatform {
+                    tool: short.clone(),
+                    version: tv.version.clone(),
+                    backend: ba.stored_full(),
+                    options,
+                    platform: platform.to_key(),
+                    specifier: tv.request.version(),
+                });
+            }
+        }
+    }
+    excluded
 }
 
 pub async fn generate(
@@ -915,13 +984,39 @@ pub async fn generate(
             }
         }
     }
+    // An install does not author the entries of a tool it withholds, and the
+    // requests of a skipped task file were not seen. Their entries at versions
+    // `tools` does not lock go in before any entry is written, like every other
+    // kept entry; `restore_missing_versions` leaves out what an `os` option
+    // excludes.
+    let mut excluded = os_excluded_platforms(tools, platforms);
+    excluded.set_task_file_skipped(retained.task_file_skipped);
+    let unlocked = Lockfile {
+        tools: previous
+            .tools
+            .iter()
+            .filter(|(short, _)| retained.keeps_unlocked(short))
+            .map(|(short, entries)| {
+                let entries = entries
+                    .iter()
+                    .filter(|entry| !locked.contains(&(short.clone(), entry.version.clone())))
+                    .cloned()
+                    .collect_vec();
+                (short.clone(), entries)
+            })
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect(),
+        conda_packages: previous.conda_packages.clone(),
+        ..Default::default()
+    };
     for (short, entries) in &previous.tools {
         for entry in entries {
             let mut untouched = entry.clone();
-            if retained.withholds(short)
+            if unlocked.tools.contains_key(short)
                 && !locked.contains(&(short.clone(), entry.version.clone()))
             {
-                // Kept as recorded: an install does not author this entry.
+                // Restored below.
+                continue;
             } else if selected.contains(short) {
                 if !matches!(platform_selection, PlatformSelection::Explicit(_)) {
                     continue;
@@ -948,6 +1043,27 @@ pub async fn generate(
         }
     }
     candidate.conda_packages = previous.conda_packages.clone();
+    for short in unlocked.tools.keys() {
+        candidate.restore_missing_versions(&unlocked, short, &excluded);
+    }
+    // The bound entries restored above, to drop once every request they are
+    // bound to moved to another version.
+    let restored_bound: BTreeSet<(String, String, BTreeMap<String, String>)> = unlocked
+        .tools
+        .keys()
+        .flat_map(|short| {
+            candidate
+                .tools_for(short)
+                .into_iter()
+                .flatten()
+                .map(move |e| (short, e))
+        })
+        .filter(|(short, entry)| {
+            !entry.specifiers.is_empty()
+                && !locked.contains(&((*short).clone(), entry.version.clone()))
+        })
+        .map(|(short, entry)| (short.clone(), entry.version.clone(), entry.options.clone()))
+        .collect();
     let report: Box<dyn SingleReport> = if IN_BACKGROUND.try_with(|_| ()).is_ok() {
         Box::new(QuietReport::new())
     } else {
@@ -1197,6 +1313,26 @@ pub async fn generate(
             return Err(error);
         }
         candidate.bind_request(&short, &specifier, &version, &options);
+    }
+    for (short, entries) in &mut candidate.tools {
+        // Back with no specifiers it would read as a legacy entry, which lookups
+        // match by version prefix, so a version the run moved away from could be
+        // picked again.
+        entries.retain(|entry| {
+            !entry.specifiers.is_empty()
+                || !restored_bound.contains(&(
+                    short.clone(),
+                    entry.version.clone(),
+                    entry.options.clone(),
+                ))
+        });
+    }
+    candidate.tools.retain(|_, entries| !entries.is_empty());
+    // What the run did not see of a version it locked: a variant with other
+    // options, the platforms it did not lock, and the requests only a skipped
+    // task makes. These too are checked with every kept entry below.
+    for short in unlocked_or_skipped(previous, &retained) {
+        candidate.restore_missing_versions(previous, &short, &excluded);
     }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
@@ -1448,16 +1584,20 @@ pub async fn populate_aube_locks(
         return Ok(());
     }
     if !crate::backend::npm::NPMBackend::uses_embedded_aube() {
-        let selected_npm_tools: BTreeSet<String> = tools
-            .iter()
-            .filter(|(ba, _)| ba.backend_type() == BackendType::Npm)
-            .map(|(ba, _)| crate::toolset::install_state::state_short(&ba.short).into_owned())
-            .collect();
-        for (short, entries) in &mut lockfile.tools {
-            if selected_npm_tools.contains(short) {
-                for entry in entries {
-                    entry.aube = None;
-                }
+        // Only the entries this run resolved drop their graphs: another version's entry,
+        // or one with other options, such as one a task file safe mode skipped still pins,
+        // may be installed with aube.
+        for (ba, tv) in tools {
+            if ba.backend_type() == BackendType::Npm {
+                let options = tv
+                    .backend()?
+                    .lockfile_options(&tv.request, &PlatformTarget::from_current())?;
+                lockfile.clear_aube_locks(
+                    &crate::toolset::install_state::state_short(&ba.short),
+                    &tv.version,
+                    &ba.stored_full(),
+                    &options,
+                );
             }
         }
         return Ok(());
@@ -2668,6 +2808,7 @@ mod tests {
             Retained {
                 unselected: false,
                 withheld: &BTreeSet::from(["other".to_string()]),
+                task_file_skipped: false,
                 lockfile_version: None,
             },
             PlatformSelection::Default,
@@ -3955,6 +4096,224 @@ mod tests {
         assert!(!platforms.contains_key("macos-arm64"));
     }
 
+    fn fixture_with_os(os: &str) -> Vec<Tool> {
+        let ba = BackendArg::new("fixture".into(), Some("http:fixture".into()));
+        let mut options = ToolVersionOptions::default();
+        options.core.os = Some(vec![os.into()]);
+        let request =
+            ToolRequest::new_with_options(Arc::new(ba.clone()), "1", options, ToolSource::Argument)
+                .unwrap();
+        vec![(ba, ToolVersion::new(request, "1.0".into()))]
+    }
+
+    /// A request excluded from every target platform has no options to read there, so an
+    /// invalid `libc` on it neither fails `mise lock` nor names an entry to keep out: the
+    /// old rows it would have matched are restored rather than dropped.
+    #[tokio::test]
+    async fn os_exclusions_with_options_mise_cannot_read_keep_the_old_rows() {
+        crate::backend::load_tools().await.unwrap();
+        let platforms = [
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("macos-arm64").unwrap(),
+        ];
+        let ba = BackendArg::new("tool".into(), Some("github:jdx/tool".into()));
+        let mut options = ToolVersionOptions::default();
+        options.core.os = Some(vec!["windows".into()]);
+        options
+            .insert_option("libc".into(), toml::Value::String("glibc2".into()))
+            .unwrap();
+        let request =
+            ToolRequest::new_with_options(Arc::new(ba.clone()), "1", options, ToolSource::Argument)
+                .unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".into());
+        let target = PlatformTarget::new(platforms[0].clone());
+        assert!(
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &target)
+                .is_err()
+        );
+        let tools = vec![(ba, tv)];
+        let excluded = os_excluded_platforms(&tools, &platforms);
+        assert_eq!(excluded.iter().count(), 0);
+
+        let mut previous = Lockfile::default();
+        previous.set_platform_info(
+            "tool",
+            "1.0.0",
+            Some("github:jdx/tool"),
+            &BTreeMap::new(),
+            "linux-x64",
+            PlatformInfo {
+                checksum: Some("sha256:unchanged".into()),
+                ..Default::default()
+            },
+        );
+        let mut restored = Lockfile::default();
+        restored.restore_missing_versions(&previous, "tool", &excluded);
+        assert!(
+            restored.tools_for("tool").unwrap()[0]
+                .platforms
+                .contains_key("linux-x64")
+        );
+    }
+
+    /// Safe mode skipped a task file, so `mise lock` restores what generation dropped. A
+    /// platform the `os` option now excludes was dropped on purpose and stays dropped.
+    #[tokio::test]
+    async fn restoring_for_a_skipped_task_file_keeps_os_excluded_platforms_out() {
+        crate::backend::load_tools().await.unwrap();
+        let platforms = [
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("macos-arm64").unwrap(),
+        ];
+        let tools = fixture_with_os("linux");
+        let generated = generate(
+            &previous(),
+            &tools,
+            &platforms,
+            Retained::none(),
+            PlatformSelection::Default,
+            2,
+            &[],
+        )
+        .await
+        .unwrap();
+        let excluded = os_excluded_platforms(&tools, &platforms);
+        assert_eq!(
+            excluded
+                .iter()
+                .map(|record| (record.backend.as_str(), record.platform.as_str()))
+                .collect::<Vec<_>>(),
+            [("http:fixture", "macos-arm64")]
+        );
+        let mut restored = generated.clone();
+        restored.restore_missing_versions(&previous(), "fixture", &excluded);
+        let entries = restored.tools_for("fixture").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].platforms.contains_key("linux-x64"));
+        assert!(!entries[0].platforms.contains_key("macos-arm64"));
+        // A platform nothing excludes is still restored.
+        let mut restored = generated;
+        restored.restore_missing_versions(&previous(), "fixture", &ExcludedPlatforms::new());
+        assert!(
+            restored.tools_for("fixture").unwrap()[0]
+                .platforms
+                .contains_key("macos-arm64")
+        );
+
+        // The exclusion is the visible request's entry. A skipped task's pin of the same
+        // version with other options, or from another backend, keeps its row.
+        let mut with_variants = previous();
+        for (backend, options) in [
+            (
+                "http:fixture",
+                BTreeMap::from([("bin".to_string(), "other".to_string())]),
+            ),
+            (
+                "http:elsewhere",
+                BTreeMap::from([("bin".to_string(), "x".to_string())]),
+            ),
+        ] {
+            with_variants.set_platform_info(
+                "fixture",
+                "1.0",
+                Some(backend),
+                &options,
+                "macos-arm64",
+                PlatformInfo {
+                    checksum: Some("sha256:variant".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut restored = generate(
+            &with_variants,
+            &tools,
+            &platforms,
+            Retained::none(),
+            PlatformSelection::Default,
+            2,
+            &[],
+        )
+        .await
+        .unwrap();
+        restored.restore_missing_versions(&with_variants, "fixture", &excluded);
+        let entries = restored.tools_for("fixture").unwrap();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for entry in entries {
+            assert_eq!(
+                entry.platforms.contains_key("macos-arm64"),
+                !entry.options.is_empty(),
+                "{entry:?}"
+            );
+        }
+
+        // Excluded from every target, the tool has no entry, and gets none back.
+        let tools = fixture_with_os("windows");
+        let mut generated = generate(
+            &previous(),
+            &tools,
+            &platforms,
+            Retained::none(),
+            PlatformSelection::Default,
+            2,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(generated.tools_for("fixture").is_none());
+        let excluded = os_excluded_platforms(&tools, &platforms);
+        generated.restore_missing_versions(&previous(), "fixture", &excluded);
+        assert!(generated.tools_for("fixture").is_none());
+
+        // A legacy entry records no backend, so it is matched on tool, version and options:
+        // its excluded rows stay out too, but a legacy pin of the version with other options,
+        // which a skipped task may make, keeps them.
+        let mut legacy = Lockfile::default();
+        let other = BTreeMap::from([("bin".to_string(), "other".to_string())]);
+        for options in [BTreeMap::new(), other.clone()] {
+            for platform in ["linux-x64", "macos-arm64"] {
+                legacy.set_platform_info(
+                    "fixture",
+                    "1.0",
+                    None,
+                    &options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:legacy".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        assert!(
+            legacy
+                .tools_for("fixture")
+                .unwrap()
+                .iter()
+                .all(|entry| entry.backend.is_none())
+        );
+        let mut restored = generated.clone();
+        restored.restore_missing_versions(&legacy, "fixture", &excluded);
+        let entries = restored.tools_for("fixture").unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].options, other);
+        assert_eq!(entries[0].platforms.len(), 2, "{entries:?}");
+
+        // While a task file is skipped, a legacy entry with no options may be a skipped
+        // task's, so the exclusion keeps out none of its rows.
+        let mut excluded = excluded;
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&legacy, "fixture", &excluded);
+        let entries = generated.tools_for("fixture").unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(
+            entries.iter().all(|entry| entry.platforms.len() == 2),
+            "{entries:?}"
+        );
+    }
+
     /// A tool configured with URL credentials is selected under its
     /// credential-free lockfile key, so neither a partial run nor explicit
     /// platforms keep its old entry as untouched next to the new one.
@@ -4000,6 +4359,7 @@ mod tests {
                 Retained {
                     unselected: retain,
                     withheld: &BTreeSet::new(),
+                    task_file_skipped: false,
                     lockfile_version: None,
                 },
                 selection,

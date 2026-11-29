@@ -99,7 +99,9 @@ impl Toolset {
     }
 
     /// A lazy tool's dependencies are commonly lazy themselves, so nothing else
-    /// installs them and the provider alone fails its dependency preflight.
+    /// installs them and the provider alone fails its dependency preflight. A shim is a
+    /// typed command, so a dependency is installed as [`may_install_unasked`] allows one for
+    /// a shim: under a task hook, only one that a trusted config asks for.
     async fn lazy_install_requests(
         &self,
         config: &Arc<Config>,
@@ -114,7 +116,10 @@ impl Toolset {
             for candidate in &missing {
                 // Keyed on the request, not the backend: the preflight requires every
                 // configured version of a dependency, not just the first one.
-                if declarations.matches(candidate.ba()) && !requests.contains(&candidate.request) {
+                if declarations.matches(candidate.ba())
+                    && may_install_unasked(candidate, true)
+                    && !requests.contains(&candidate.request)
+                {
                     requests.push(candidate.request.clone());
                 }
             }
@@ -130,6 +135,10 @@ impl Toolset {
         let Some(tv) = self.missing_lazy_bin_provider(config, bin_name).await? else {
             return Ok(None);
         };
+        // The provider passes the same check as its dependencies.
+        if !may_install_unasked(&tv, true) {
+            return Ok(None);
+        }
         // The batch can span scopes, so each tool resolves its own destination rather
         // than inheriting the provider's. The provider's own directory is still needed
         // to explain a failure that is caused by writing outside the user's install dir.
@@ -291,6 +300,7 @@ impl Toolset {
                 .auto_install_disable_tools
                 .as_ref()
                 .is_none_or(|tools| !tools.contains(&tv.ba().short))
+            && may_install_unasked(tv, true)
     }
 
     /// sets the options on incoming requests to install to whatever is already in the toolset
@@ -1077,11 +1087,17 @@ impl Toolset {
         installed_version_ships_bin(config, &installed, tv, bin_name).await
     }
 
+    /// Installs the missing configured versions of the tools that provide `bin_name`. `typed`
+    /// says whether the user typed the command that wants the bin, as with a shim, rather than
+    /// the shell asking after a mistyped command: without a typed command, a tool an untrusted
+    /// file lists is not installed. See [`may_install_unasked`].
     pub async fn install_missing_bin(
         &mut self,
         config: &mut Arc<Config>,
         bin_name: &str,
+        typed: bool,
     ) -> Result<Option<Vec<ToolVersion>>> {
+        let may_install = |tv: &ToolVersion| may_install_unasked(tv, typed);
         // Registry bin metadata is the only provider signal available before a tool has ever
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
@@ -1099,6 +1115,7 @@ impl Toolset {
             .await
             .into_iter()
             .filter(provides_bin)
+            .filter(may_install)
             .filter(|tv| match &Settings::get().auto_install_disable_tools {
                 Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
                 None => true,
@@ -1146,6 +1163,7 @@ impl Toolset {
                 .await
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())
+                .filter(may_install)
                 .filter(|tv| match &Settings::get().auto_install_disable_tools {
                     Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
                     None => true,
@@ -1266,6 +1284,34 @@ fn scope_installs_dir(tr: &ToolRequest) -> Option<PathBuf> {
                 .then(|| Settings::get().system_installs_dir().to_path_buf())
         })
         .filter(|dir| dir != *crate::dirs::INSTALLS)
+}
+
+/// Whether a missing `tv` may be installed without asking. A plain tool list loads without
+/// trust because it is inert until the user installs it, so a command the user typed (`typed`)
+/// is the consent to install what an untrusted file lists. A process that requires explicit
+/// trust (the `mise run` of a task hook, an MCP request) has no typed command behind it, and
+/// neither has the shell's command-not-found handler: there only a trusted config's tools are
+/// installed.
+fn may_install_unasked(tv: &ToolVersion, typed: bool) -> bool {
+    (typed && !config::config_file::requires_explicit_trust()) || requested_by_trusted_config(tv)
+}
+
+/// Whether the config file that asked for `tv` is the user's own or one they trusted. A tool no
+/// config file asked for (an argument, an env var, a tool stub that was run) was named by
+/// whoever started the command.
+fn requested_by_trusted_config(tv: &ToolVersion) -> bool {
+    match tv.request.source() {
+        ToolSource::ToolVersions(path)
+        | ToolSource::MiseToml(path)
+        | ToolSource::MiseTomlDaemon(path)
+        | ToolSource::IdiomaticVersionFile(path) => {
+            config::is_global_config(path) || config::config_file::is_path_trusted(path)
+        }
+        ToolSource::ToolStub(_)
+        | ToolSource::Argument
+        | ToolSource::Environment(..)
+        | ToolSource::Unknown => true,
+    }
 }
 
 fn lazy_bin_names_eq(configured: &str, requested: &str) -> bool {

@@ -220,6 +220,7 @@ export const sidebar: SidebarItem[] = [
           { text: "GitHub relay (mise ssh)", link: "/bootstrap/github-relay" },
         ],
       },
+      { text: "Pull mode", link: "/bootstrap/pull" },
       {
         text: "Packages",
         link: "/bootstrap/packages/",
@@ -252,10 +253,14 @@ export const sidebar: SidebarItem[] = [
         text: "Host setup",
         items: [
           { text: "Linux users and groups", link: "/bootstrap/accounts" },
+          {
+            text: "Tools for other accounts",
+            link: "/bootstrap/account-tools",
+          },
           { text: "System files and directories", link: "/bootstrap/files" },
           { text: "Secret inputs", link: "/bootstrap/secrets" },
           { text: "Services", link: "/bootstrap/services" },
-          { text: "Linux firewall", link: "/bootstrap/firewall" },
+          { text: "Host firewall", link: "/bootstrap/firewall" },
           { text: "Docker Compose projects", link: "/bootstrap/compose" },
         ],
       },
@@ -278,6 +283,10 @@ export const sidebar: SidebarItem[] = [
             link: "/bootstrap/command-line-tools",
           },
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
+          {
+            text: "macOS power and host checks",
+            link: "/bootstrap/macos-host",
+          },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd user units", link: "/bootstrap/systemd" },
           {

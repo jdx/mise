@@ -252,6 +252,10 @@ impl HookEnv {
                         "is reached through a symlink inside {}, which paranoid mode cannot approve.",
                         style::display_path_escaped(project)
                     ),
+                    Untrusted::ParentDirOutOfLink { link, .. } => format!(
+                        "goes up with `..` from {}, a link, which no trust approves.",
+                        style::display_path_escaped(link)
+                    ),
                 };
                 safe_eprintln!(
                     "{} {} {} {problem} {}",

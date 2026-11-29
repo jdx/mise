@@ -35,7 +35,7 @@ use tokio::sync::OnceCell;
 pub use install_options::InstallOptions;
 pub use running::RunningProcess;
 pub use tool_deps::ensure_compatible_install_requests;
-pub use tool_request::ToolRequest;
+pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
 pub(crate) use tool_request_set::configured_options_for_runtime_request;
 pub use tool_request_set::{
@@ -1503,6 +1503,17 @@ pub async fn prunable_tools_with_sources(
                 .iter()
                 .any(|key| needed.contains_key(key))
     });
+
+    // Safe mode left out a task file, so the tools its tasks name are missing from
+    // `needed`, and any candidate may be one of them.
+    if let Some(skipped) = crate::config::safe_mode_skipped_task_source()
+        && !to_delete.is_empty()
+    {
+        warn!(
+            "not pruning: safe mode (MISE_SAFE=1) skipped {skipped}, so the tools its tasks need are unknown"
+        );
+        to_delete.clear();
+    }
 
     // A process started before its version stopped being needed may still be
     // running from it. Removing the version would delete files from under it.

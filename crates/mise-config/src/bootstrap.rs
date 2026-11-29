@@ -5,13 +5,14 @@ use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::defaults::HostScope;
+use crate::defaults::{DefaultsScope, HostScope};
 use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
 use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
-    accounts, compose, firewall, login_items, managed_files, packages::PackageTomlConfig, remote,
-    repos, secrets, services_common as services, templating::Templated,
+    account_tools, accounts, compose, firewall, login_items, managed_files,
+    packages::PackageTomlConfig, remote, repos, secrets, services_common as services,
+    templating::Templated,
 };
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -108,6 +109,13 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// tools that mise bootstrap installs as another account, keyed by account name
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$",
+        "description": "the name of an account on this machine"
+    }))]
+    pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
     /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.
@@ -215,6 +223,13 @@ pub struct MacosSettingsTomlConfig {
     #[serde(default)]
     #[schemars(with = "Option<login_items::LoginItemsTomlConfig>")]
     pub login_items: Option<MacosLoginItemsSettings>,
+    /// machine-wide power settings that `pmset -a` writes, keyed by pmset setting name, such as sleep = 0 or autorestart = true; mise writes only the values that differ, with sudo
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z][A-Za-z0-9]*$"}))]
+    pub power: IndexMap<String, MacosPowerValue>,
+    /// host state mise cannot set, because it needs a password or a person; status reports drift and apply fails with how to fix it by hand
+    #[serde(default)]
+    pub expect: MacosExpectTomlConfig,
     /// Spotlight, the machine-wide search index; set with sudo
     #[serde(default)]
     pub spotlight: MacosSpotlightTomlConfig,
@@ -225,6 +240,71 @@ pub struct MacosSettingsTomlConfig {
 pub struct MacosSpotlightTomlConfig {
     /// whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine
     pub indexing: Option<bool>,
+}
+
+/// a pmset value: minutes or a number for sleep timers, or a boolean for an on/off setting, which mise writes as 1 or 0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MacosPowerValue {
+    Bool(bool),
+    Int(i64),
+}
+
+impl MacosPowerValue {
+    /// The number pmset takes and prints for this value.
+    pub fn as_pmset(self) -> i64 {
+        match self {
+            Self::Bool(value) => i64::from(value),
+            Self::Int(value) => value,
+        }
+    }
+}
+
+/// host state that `mise bootstrap` checks but does not change
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct MacosExpectTomlConfig {
+    /// whether FileVault disk encryption is on, as `fdesetup status` reports it; false for a machine that must boot unattended
+    pub filevault: Option<bool>,
+    /// the user macOS logs in automatically at boot: a user name, true for the user running bootstrap, or false for none; a user also needs /etc/kcpassword, which macOS writes when the password is entered in System Settings
+    pub auto_login: Option<MacosAutoLogin>,
+    /// whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap
+    pub screen_lock: Option<bool>,
+}
+
+impl MacosExpectTomlConfig {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Takes each check `new` declares, keeping the rest.
+    pub fn apply(&mut self, new: Self) {
+        if new.filevault.is_some() {
+            self.filevault = new.filevault;
+        }
+        if new.auto_login.is_some() {
+            self.auto_login = new.auto_login;
+        }
+        if new.screen_lock.is_some() {
+            self.screen_lock = new.screen_lock;
+        }
+    }
+
+    /// Fills each check this config leaves unset from `lower`.
+    pub fn fill(&mut self, lower: Self) {
+        self.filevault = self.filevault.or(lower.filevault);
+        if self.auto_login.is_none() {
+            self.auto_login = lower.auto_login;
+        }
+        self.screen_lock = self.screen_lock.or(lower.screen_lock);
+    }
+}
+
+/// a user name, or true for the user running bootstrap, or false for no automatic login
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MacosAutoLogin {
+    Enabled(bool),
+    User(#[schemars(regex(pattern = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))] String),
 }
 
 /// `[bootstrap.settings.macos.login_items]` as written, so the move can tell an omitted `apps`
@@ -329,6 +409,8 @@ impl BootstrapMacosTomlConfig {
             }
         }
         self.defaults_entries.extend(new.defaults_entries);
+        self.power.extend(new.power);
+        self.expect.apply(new.expect);
         if new.spotlight.indexing.is_some() {
             self.spotlight.indexing = new.spotlight.indexing;
         }
@@ -444,6 +526,9 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::MacosFirewallTomlConfig>,
     /// macOS launchd bootstrap config
     #[serde(default)]
     pub launchd: BootstrapMacosLaunchdTomlConfig,
@@ -451,6 +536,14 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub login_items: Option<login_items::LoginItemsTomlConfig>,
+    // Only `[bootstrap.settings.macos.power]` and `.expect` set these: they are new, so they have
+    // no spelling under `[bootstrap.macos]`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub power: IndexMap<String, MacosPowerValue>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub expect: MacosExpectTomlConfig,
     // Only `[bootstrap.settings.macos.spotlight]` sets this: it is new, so it has no spelling
     // under `[bootstrap.macos]`.
     #[serde(skip)]
@@ -468,6 +561,9 @@ pub struct BootstrapMacosDefaultsEntry {
     /// any writes the preference for every host; current writes it for this machine only, like defaults -currentHost
     #[serde(default)]
     pub host: HostScope,
+    /// user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo
+    #[serde(default)]
+    pub scope: DefaultsScope,
     /// Dictionary keys below the preference key; omitted to replace the whole value
     #[serde(default)]
     #[schemars(length(min = 1))]

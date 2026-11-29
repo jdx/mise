@@ -569,6 +569,7 @@ impl ToolRequest {
         };
         let project = !crate::config::is_global_config(path);
         record_safe_mode_credential_hosts(&self.options().opts, project);
+        crate::config::record_safe_mode_tool(self.ba(), project);
         // A tool key can be the URL itself (an `npm:` tarball, a `pipx:` git source).
         if project
             && let Some(url) = crate::backend::url_logins::tool_key_login_url(&self.ba().full())
@@ -976,7 +977,7 @@ pub(crate) fn validate_resolved_version(s: &str) -> Result<()> {
 /// (`>=20 <21 || >=22`). A version that gets installed never holds them, nor URL syntax
 /// (`% # ?`), and plugin hooks put the install path into shell commands and the version into
 /// download URLs. A range that never resolved fails here instead of inside a plugin.
-pub(crate) fn validate_installable_version(s: &str) -> Result<()> {
+pub fn validate_installable_version(s: &str) -> Result<()> {
     validate_resolved_version(s)?;
     if let Some(c) = s.chars().find(|c| {
         c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '#' | '?')
@@ -1188,7 +1189,7 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
     }
     // Set either way: a project tool reached from a global tool's work (a dependency, say)
     // must not run in that tool's trusted scope.
-    let trusted = !crate::config::is_safe_mode_project_tool(ba);
+    let trusted = !crate::config::safe_mode_withholds_credentials(ba);
     mise_util::untrusted_hosts::with_tool_scope(trusted, future).await
 }
 

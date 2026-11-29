@@ -65,7 +65,7 @@ const guides: Record<string, [string, string]> = {
   "bootstrap accounts": ["Linux users and groups", "/bootstrap/accounts.html"],
   "bootstrap compose": ["Docker Compose projects", "/bootstrap/compose.html"],
   "bootstrap files": ["System files and directories", "/bootstrap/files.html"],
-  "bootstrap firewall": ["Linux firewall", "/bootstrap/firewall.html"],
+  "bootstrap firewall": ["Host firewall", "/bootstrap/firewall.html"],
   "bootstrap linux": ["systemd user units", "/bootstrap/systemd.html"],
   "bootstrap macos": ["macOS defaults", "/bootstrap/macos-defaults.html"],
   "bootstrap macos command-line-tools": [
@@ -122,6 +122,7 @@ const guides: Record<string, [string, string]> = {
     "Project-local task entrypoints",
     "/tips-and-tricks.html#bootstrap-script",
   ],
+  "bootstrap pull": ["Pull mode", "/bootstrap/pull.html"],
   "bootstrap remote": ["Remote hosts", "/bootstrap/remote.html"],
   "bootstrap repos": ["Git repositories", "/bootstrap/repos.html"],
   "bootstrap secrets": ["Secret inputs", "/bootstrap/secrets.html"],

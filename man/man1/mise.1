@@ -177,13 +177,13 @@ Set up this machine from your mise config
 .RE
 .TP
 \fBbootstrap accounts\fR
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 .TP
 \fBbootstrap accounts apply\fR
-Create, update, or remove the configured Linux users and groups
+Create, update, or remove the configured Linux and macOS users and groups
 .TP
 \fBbootstrap accounts status\fR
-Show the state of the configured Linux users and groups
+Show the state of the configured Linux and macOS users and groups
 .TP
 \fBbootstrap compose\fR
 Manage Docker Compose projects from `[bootstrap.compose]`
@@ -204,13 +204,13 @@ Create, update, or remove the configured system files and directories
 Show the state of the configured system files and directories
 .TP
 \fBbootstrap firewall\fR
-Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .TP
 \fBbootstrap firewall apply\fR
-Apply the firewall from `[bootstrap.linux.firewall]`
+Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .TP
 \fBbootstrap firewall status\fR
-Show the state of the firewall from `[bootstrap.linux.firewall]`
+Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .TP
 \fBbootstrap linux\fR
 Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -344,8 +344,29 @@ Install package manager plugins declared in `[bootstrap.plugins]`
 \fBbootstrap plugins status\fR
 Show whether declared package manager plugins are installed
 .TP
+\fBbootstrap pull\fR
+Keep this host converged with a configuration repository, as root
+.TP
+\fBbootstrap pull install\fR
+Pin a repository and its signers, and install the service that applies it
+.TP
+\fBbootstrap pull run\fR
+Fetch, verify and apply the pinned repository once
+.TP
+\fBbootstrap pull status\fR
+Show the pinned repository, the applied commit, the last run and the last error
+.TP
+\fBbootstrap pull uninstall\fR
+Stop and remove the pull service
+.TP
 \fBbootstrap remote\fR
 Bootstrap one or more machines over SSH
+.TP
+\fBbootstrap remote status\fR
+Check inventory hosts without changing them
+.TP
+\fBbootstrap remote exec\fR
+Run one command on inventory hosts over SSH
 .TP
 \fBbootstrap repos\fR
 Manage Git repositories from `[bootstrap.repos]`
@@ -1542,7 +1563,7 @@ parts as `\-\-only` and `\-\-skip` accept them, followed by any condition.
 5. `mise\-shell\-activate`, `macos\-defaults`, `macos\-launchd\-agents`, and
    `macos\-launchd\-daemons`
 6. `linux\-systemd\-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final\-hook`
 
@@ -1619,6 +1640,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `\-\-skip
 \fB\-\-prompt\-secrets\fR
 Prompt securely for missing bootstrap secret inputs
 .TP
+\fB\-\-forwarded\-env\fR \fI<NAME>\fR
+Environment variables `mise bootstrap remote` forwarded to this run
+
+Their values are redacted from mise's own output, such as hook command lines, from the start; what a hook or task prints itself is not. A mise too old to know the flag refuses it before running anything, so a forwarded secret never reaches a mise that would print it.
+.TP
 \fB\-\-prompt\-vars\fR
 Ask for `[vars]` entries that declare a `prompt` and have no saved answer
 
@@ -1642,12 +1668,12 @@ Also fast\-forwards a checkout that `\-\-from` or `\-\-adopt` reuses. Without ei
 \fB\-\-upgrade\fR
 Upgrade installed packages and tools as well as installing missing ones
 
-In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `\-\-bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `\-\-update` for repositories and `mise self\-update` for mise.
+In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `\-\-bump`) after installing. Package pins and tool version ranges are respected. Tools in `[bootstrap.tools]` for other accounts get no `mise upgrade` pass; they go through `mise install`, which installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or container images, and does not restart services; see `\-\-update` for repositories and `mise self\-update` for mise.
 .TP
 \fB\-\-self\-update\fR
 Update mise itself first, then run the bootstrap with the new version
 
-Runs `mise self\-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `\-\-upgrade` to update mise, then every package and tool. Skipped by `\-\-dry\-run`, and for a subcommand.
+Runs `mise self\-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `\-\-upgrade` to update mise, then every package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `\-\-dry\-run`, and for a subcommand.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -1719,10 +1745,10 @@ Refresh package metadata and fast\-forward repositories first
 mise bootstrap \-\-update
 .RE
 .SH "MISE BOOTSTRAP ACCOUNTS"
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 `apply \-\-dry\-run` before changing user IDs, group memberships, or account
 state.
 .PP
@@ -1734,7 +1760,7 @@ state.
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS APPLY"
-Create, update, or remove the configured Linux users and groups
+Create, update, or remove the configured Linux and macOS users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts apply [OPTIONS]
 .PP
@@ -1750,7 +1776,7 @@ Skip the confirmation prompt
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
-Show the state of the configured Linux users and groups
+Show the state of the configured Linux and macOS users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts status [OPTIONS]
 .PP
@@ -1896,13 +1922,13 @@ Prompt securely for missing bootstrap secret inputs
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP FIREWALL"
-Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 
-Works with nftables, firewalld, or UFW, and keeps mise's rules separate from
-other host rules. Over SSH, mise refuses a default incoming policy of deny
-or reject unless a rule allows the current connection or the config sets
-`allow_lockout = true`. Check `apply \-\-dry\-run` before applying a policy to
-a remote machine.
+On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+separate from other host rules. On macOS it drives the Application Firewall
+with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+current connection unless the config sets `allow_lockout = true`. Check
+`apply \-\-dry\-run` before applying a policy to a remote machine.
 .PP
 \fBUsage:\fR mise bootstrap firewall [OPTIONS] <COMMAND>
 .PP
@@ -1925,7 +1951,7 @@ Show the policy and rules that would change
 mise bootstrap firewall apply \-\-dry\-run
 .RE
 .SH "MISE BOOTSTRAP FIREWALL APPLY"
-Apply the firewall from `[bootstrap.linux.firewall]`
+Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .PP
 \fBUsage:\fR mise bootstrap firewall apply [OPTIONS]
 .PP
@@ -1941,7 +1967,7 @@ Skip the confirmation prompt
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP FIREWALL STATUS"
-Show the state of the firewall from `[bootstrap.linux.firewall]`
+Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 .PP
 \fBUsage:\fR mise bootstrap firewall status [OPTIONS]
 .PP
@@ -2099,10 +2125,12 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
-relaunch. It also turns Spotlight indexing on or off, as
-`[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil \-a`, for
-the volumes mounted when it runs that Spotlight can index.
-Other `[bootstrap.settings.<plugin>]` sections are applied by
+relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+`scope = "system"` preferences in /Library/Preferences, both with sudo,
+turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+declares, with `sudo mdutil \-a`, for the volumes mounted when it runs that
+Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 .PP
 \fBUsage:\fR mise bootstrap macos defaults [OPTIONS] <COMMAND>
@@ -2849,6 +2877,11 @@ A resource's state is unknown when mise cannot reach its declared state on its o
 \fB\-\-prompt\-secrets\fR
 Prompt securely for missing bootstrap secret inputs
 .TP
+\fB\-\-unprivileged\fR
+Never ask for a sudo password; report state only root can read as unknown
+
+Files, directories, and the firewall that only root can inspect show `unknown (needs sudo)` instead, unless mise runs as root or `sudo \-n` already works (a NOPASSWD rule or cached credentials). `mise bootstrap remote status` plans hosts this way.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -2914,6 +2947,182 @@ Exit with status 1 if a declared plugin is not installed
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE BOOTSTRAP PULL"
+Keep this host converged with a configuration repository, as root
+
+`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+its commits, then installs a LaunchDaemon (macOS) or a systemd timer
+(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+fetches the ref from the pinned URL and applies its commit with
+`mise bootstrap \-\-yes` only if the commit's SSH signature verifies against
+the pinned signers and it fast\-forwards the last commit that applied.
+Unsigned commits, other signers, rewound or rewritten history, and a
+checkout whose origin changed are refused and reported by `status`.
+
+See https://mise.jdx.dev/bootstrap/pull.html.
+.PP
+\fBUsage:\fR mise bootstrap pull [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP PULL INSTALL"
+Pin a repository and its signers, and install the service that applies it
+
+Run as root. Copies `\-\-allowed\-signers` into the pull directory and writes
+`pull.toml` there with the URL, ref, environments and interval; nothing in
+the repository can change them later. Then writes
+`/Library/LaunchDaemons/dev.mise.bootstrap\-pull.plist` and loads it, or
+writes `mise\-bootstrap\-pull.service` and `.timer` to `/etc/systemd/system`
+and enables the timer. The first run starts right away.
+
+The service runs the mise executable that runs `install`, or `\-\-mise\-bin`.
+It must be owned by root and writable only by root, as must every
+directory above it.
+
+Installing again replaces the pin. A different `\-\-repo` or `\-\-ref` also
+discards the checkout and the run state, so the new ref starts from its
+head. Different `\-\-env` values apply the current commit again.
+.PP
+\fBUsage:\fR mise bootstrap pull install [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-repo\fR \fI<GIT_URL>\fR
+The repository to apply: an HTTPS or SSH URL, or a local path
+.TP
+\fB\-\-ref\fR \fI<REF>\fR
+The branch to follow, or a full ref such as `refs/tags/live`
+.RS
+\fIDefault: \fRmain
+.RE
+.TP
+\fB\-\-allowed\-signers\fR \fI<FILE>\fR
+File of SSH keys allowed to sign applied commits
+
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line.
+.TP
+\fB\-E, \-\-env\fR \fI<ENV>\fR
+Config environments for the bootstrap, as `MISE_ENV`
+
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses.
+.TP
+\fB\-\-interval\fR \fI<DURATION>\fR
+How often to fetch, such as `30m` or `1h` (at least one minute)
+.RS
+\fIDefault: \fR30m
+.RE
+.TP
+\fB\-\-mise\-bin\fR \fI<PATH>\fR
+The mise executable the service runs (default: this one)
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory for the pin, state, log and checkout
+
+Defaults to /var/db/mise/bootstrap\-pull on macOS and /var/lib/mise/bootstrap\-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+.TP
+\fB\-\-no\-service\fR
+Write the pin, but no service; run `mise bootstrap pull run` yourself
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show what would be written without writing it
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Apply the main branch of a fleet repository every 30 minutes
+.PP
+.RS 4
+sudo mise bootstrap pull install \-\-repo https://github.com/example/fleet.git \-\-allowed\-signers ./allowed_signers \-\-env mac\-ci
+.RE
+.PP
+Follow a tag instead of a branch
+.PP
+.RS 4
+sudo mise bootstrap pull install \-\-repo git@github.com:example/fleet.git \-\-ref refs/tags/live \-\-allowed\-signers ./allowed_signers \-\-interval 10m
+.RE
+.SH "MISE BOOTSTRAP PULL RUN"
+Fetch, verify and apply the pinned repository once
+
+What the service runs. Fetches the pinned ref from the pinned URL and
+applies its commit only if it is signed by an allowed signer and
+fast\-forwards the last good commit. The bootstrap runs non\-interactively,
+from the checkout, with its output appended to `pull.log`.
+
+When the bootstrap fails, the checkout goes back to the last good commit
+and the failing commit is retried with a growing backoff: on the next run,
+then after waiting twice as long each time, up to a day. A new commit is
+tried at once. Exits with status 1 when the run fetched nothing, refused
+the commit, or failed to apply it.
+.PP
+\fBUsage:\fR mise bootstrap pull run [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-force\fR
+Apply even when the commit already applied or is backing off
+
+The commit is verified as usual.
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP PULL STATUS"
+Show the pinned repository, the applied commit, the last run and the last error
+.PP
+\fBUsage:\fR mise bootstrap pull status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Show the state of pull mode
+.PP
+.RS 4
+mise bootstrap pull status
+.RE
+.PP
+Print the pin, state and last\-applied record as JSON
+.PP
+.RS 4
+mise bootstrap pull status \-\-json
+.RE
+.SH "MISE BOOTSTRAP PULL UNINSTALL"
+Stop and remove the pull service
+
+Unloads and deletes the LaunchDaemon or the systemd units. The pull
+directory stays unless `\-\-purge` is given. What the bootstrap applied
+stays on the host either way.
+.PP
+\fBUsage:\fR mise bootstrap pull uninstall [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-purge\fR
+Also delete the pull directory: the pin, state, log and checkout
+.TP
+\fB\-h, \-\-help\fR
+Print help
 .SH "MISE BOOTSTRAP REMOTE"
 Bootstrap one or more machines over SSH
 
@@ -2934,7 +3143,7 @@ The `\-\-github\-relay\-*` flags let targets read private GitHub repositories
 through this machine's credentials for the length of the run, without
 copying a token to them. See https://mise.jdx.dev/bootstrap/github\-relay.html.
 .PP
-\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ...
+\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ... [COMMAND]
 .PP
 \fBOptions:\fR
 .PP
@@ -2954,10 +3163,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
 Shell command, run on each target, that installs mise and puts it on PATH
 .TP
 \fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
-SSH connection timeout in seconds
-.RS
-\fIDefault: \fR10
-.RE
+SSH connection timeout in seconds (default: 10)
 .TP
 \fB\-\-copy\-link\fR \fI<PATH>\fR
 Copy the target of this source\-relative symbolic link instead of the link; repeat for more
@@ -3010,12 +3216,9 @@ Run only these parts on each target
 Repeat the flag or separate parts with commas. Cannot be combined with `\-\-skip`.
 .TP
 \fB\-\-parallel\fR \fI<N>\fR
-Run up to this many targets at the same time
+Run up to this many targets at the same time (default: 1)
 
 Targets start in inventory order. With more than one target, each output line starts with the target's name.
-.RS
-\fIDefault: \fR1
-.RE
 .TP
 \fB\-\-port\fR \fI<PORT>\fR
 SSH port, overriding the inventory and SSH config
@@ -3126,6 +3329,193 @@ Let the host read one private GitHub repository during the run
 .PP
 .RS 4
 mise bootstrap remote \-\-host devbox \-\-github\-relay\-read\-only \-\-github\-relay\-repo example/setup
+.RE
+.SH "MISE BOOTSTRAP REMOTE STATUS"
+Check inventory hosts without changing them
+
+For each host in `[bootstrap.remote.hosts]`, shows whether it answers over
+SSH, its mise version next to this one, the record of its last successful
+bootstrap (source commit, age, and who applied it), and whether it has
+drifted from the config: a `mise bootstrap plan` taken on the host, with
+the number of pending changes per resource kind.
+
+Like `mise bootstrap remote`, it uploads the source and stages mise in a
+temporary directory on each host, then removes them. It never asks for a
+password: SSH runs in batch mode, and resources only root can inspect show
+`unknown (needs sudo)` unless `sudo \-n` works on the host. Hosts are
+checked in parallel, up to `\-\-jobs` at a time.
+
+Selects hosts by name, `\-\-tag`, or `\-\-all`; with none of them, every
+inventory host. Exits with status 1 when a host is unreachable, cannot be
+checked, or has pending changes, unless `\-\-no\-fail` is given. A host with
+only unknown resources does not fail.
+
+The plan covers what `mise bootstrap plan` covers; dotfiles, tools, and the
+other parts it does not plan are not checked for drift.
+.PP
+\fBUsage:\fR mise bootstrap remote status [OPTIONS] [<TARGET>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-all\fR
+Select every inventory host (the default when no host or tag is given)
+.TP
+\fB\-\-tag\fR \fI<TAG>\fR
+Select configured hosts with this tag; repeat to match any tag
+.TP
+\fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
+SSH connection timeout in seconds
+.RS
+\fIDefault: \fR10
+.RE
+.TP
+\fB\-j, \-\-jobs\fR \fI<N>\fR
+How many hosts to check at once
+.RS
+\fIDefault: \fR4
+.RE
+.TP
+\fB\-\-timeout\fR \fI<SECONDS>\fR
+Give up on a host after this many seconds, counted from connecting
+.RS
+\fIDefault: \fR600
+.RE
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-\-no\-fail\fR
+Exit 0 even when a host is unreachable or has drifted
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TARGET>\fR
+Inventory host names from `[bootstrap.remote.hosts]`
+\fBExamples:\fR
+.PP
+Check every inventory host
+.PP
+.RS 4
+mise bootstrap remote status
+.RE
+.PP
+Check the hosts tagged mac\-ci
+.PP
+.RS 4
+mise bootstrap remote status \-\-tag mac\-ci
+.RE
+.PP
+Print one host's status as JSON
+.PP
+.RS 4
+mise bootstrap remote status mac2 \-\-json
+.RE
+.SH "MISE BOOTSTRAP REMOTE EXEC"
+Run one command on inventory hosts over SSH
+
+Selects hosts from `[bootstrap.remote.hosts]` the same way
+`mise bootstrap remote` does (by name, `\-\-tag`, or `\-\-all`, plus any
+`\-\-host` destination) and connects with the same SSH settings: the host's
+user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+not needed on the host.
+
+Each word after `\-\-` reaches the remote shell quoted, so arguments arrive as
+given; pipes or redirection need an explicit `sh \-c '...'`. Stdin is
+forwarded, so a secret can be piped in without appearing in the command.
+
+Hosts run one after another unless `\-\-parallel` is given. With more than
+one host, each output line starts with the host's name (except with `\-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
+.PP
+\fBUsage:\fR mise bootstrap remote exec [OPTIONS] [<TARGET>] ... <COMMAND> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-all\fR
+Select every inventory host
+.TP
+\fB\-\-tag\fR \fI<TAG>\fR
+Select configured hosts with this tag; repeat to match any tag
+.TP
+\fB\-\-host\fR \fI<[USER@]HOST>\fR
+SSH destination that is not in the inventory (`[user@]host`); repeat for more
+.TP
+\fB\-\-sudo\fR
+Run the command with `sudo` on each host
+.TP
+\fB\-t, \-\-tty\fR
+Allocate a terminal on the host, for prompts such as sudo's password
+
+Output is not prefixed with host names, since a prompt needs the terminal as it is. Only takes effect when stderr is a terminal.
+.TP
+\fB\-\-parallel\fR
+Run on every selected host at once instead of one after another
+.TP
+\fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
+SSH connection timeout in seconds
+.RS
+\fIDefault: \fR10
+.RE
+.TP
+\fB\-i, \-\-identity\-file\fR \fI<PATH>\fR
+SSH identity file, overriding the inventory and SSH config
+.TP
+\fB\-\-port\fR \fI<PORT>\fR
+SSH port, overriding the inventory and SSH config
+.TP
+\fB\-\-ssh\-option\fR \fI<OPTION>\fR
+OpenSSH `\-o` option; repeat for multiple options
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TARGET>\fR
+Inventory host names from `[bootstrap.remote.hosts]`
+.TP
+\fB<COMMAND>\fR
+Command and arguments to run on each host, after `\-\-`
+\fBExamples:\fR
+.PP
+Run a command on one inventory host
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\- uptime
+.RE
+.PP
+Inspect a LaunchDaemon on every host tagged mac\-ci
+.PP
+.RS 4
+mise bootstrap remote exec \-\-tag mac\-ci \-\-sudo \-\- launchctl print system/dev.mise.ci.actions\-runner
+.RE
+.PP
+Allocate a terminal so sudo can ask for a password
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\-sudo \-t \-\- softwareupdate \-\-install \-\-all
+.RE
+.PP
+Pipe a secret to the host without putting it in the command
+.PP
+.RS 4
+gh auth token | mise bootstrap remote exec mac1 \-\- sh \-c 'umask 077; rm \-f ~/.runner\-token; cat > ~/.runner\-token'
+.RE
+.PP
+Run on every inventory host at once
+.PP
+.RS 4
+mise bootstrap remote exec \-\-all \-\-parallel \-\- sw_vers \-productVersion
 .RE
 .SH "MISE BOOTSTRAP REPOS"
 Manage Git repositories from `[bootstrap.repos]`
@@ -3479,6 +3869,19 @@ still lists every entry.
 \fB\-J, \-\-json\fR
 Output in JSON format
 .TP
+\fB\-\-last\-applied\fR
+Show only the record of the last successful `mise bootstrap` apply
+
+Every apply that finishes without an error records the mise version,
+time, user, config environments, a hash of the loaded config files, the
+source commit for a `mise bootstrap remote` run, and resource counts per
+kind. The record is kept in `/var/db/mise/bootstrap/last\-applied.json`
+(macOS) or `/var/lib/mise/bootstrap/last\-applied.json` (Linux) when mise
+can write there without a password prompt, and in
+`$MISE_STATE_DIR/bootstrap/last\-applied.json` otherwise; the newer is
+shown. With `\-\-json`, prints `null` when there is none. No bootstrap
+configuration is read or checked.
+.TP
 \fB\-\-missing\fR
 Exit with status 1 if anything differs from the config (all entries are still listed)
 .TP
@@ -3505,6 +3908,12 @@ Print the state as JSON
 .PP
 .RS 4
 mise bootstrap status \-\-json
+.RE
+.PP
+Show only when bootstrap last applied, by whom, and what it changed
+.PP
+.RS 4
+mise bootstrap status \-\-last\-applied
 .RE
 .SH "MISE BOOTSTRAP UNAPPLY"
 Remove what a config environment's bootstrap sections created

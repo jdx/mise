@@ -4,7 +4,7 @@
 # an array of that many values. Safe mode loads project config nobody reviewed,
 # so it refuses the expression options of a tool that project config declares.
 # The registry's own expressions still run, and so do those of a tool from
-# global config.
+# global config or one the user names on the command line.
 
 FIXTURE_DIR="$TMPDIR/safe-mode-http-expr"
 mkdir -p "$FIXTURE_DIR"
@@ -57,6 +57,10 @@ rm mise.toml
 http_tool global-expr latest "version_expr = 'split(body, \"\\n\")'" >"$MISE_CONFIG_DIR/config.toml"
 assert "MISE_SAFE=1 mise ls-remote http:global-expr" "1.0.0"
 rm "$MISE_CONFIG_DIR/config.toml"
+
+# A tool named on the command line is the user's own request, options and all.
+CLI_TOOL="http:cli-expr[url='$BASE/tool-{{ version }}',version_list_url='$BASE/versions',version_expr='split(body, \"\\n\")']"
+assert_contains_text "$(MISE_SAFE=1 mise ls-remote "$CLI_TOOL" 2>&1)" "1.0.0"
 
 # A project may declare a registry tool: the expression is the registry's.
 cat <<'TOML' >mise.toml

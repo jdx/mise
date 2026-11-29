@@ -87,6 +87,89 @@ fn is_sudo(elevator: &str) -> bool {
         .is_some_and(|name| name == "sudo")
 }
 
+static NO_PROMPT_INSPECTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// While on, read-only inspections that need root skip themselves instead of
+/// elevating, unless elevation works without asking for a password. Used by
+/// `mise bootstrap plan --unprivileged`, which `mise bootstrap remote status`
+/// runs on hosts with nobody at a terminal, and by the plan a bootstrap takes
+/// for its last-applied record. Changes are never made in this mode: turn it
+/// off before applying anything.
+pub fn set_inspection_without_prompt(on: bool) {
+    NO_PROMPT_INSPECTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether elevated commands must fail rather than ask for a password: set by
+/// [`set_inspection_without_prompt`] or inside [`without_prompt`]. The real
+/// command then runs as `sudo -n` (or doas/run0 with their no-prompt flag),
+/// because a rule may allow `sudo -n true` without allowing mise's helper.
+pub fn prompts_disabled() -> bool {
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
+        || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Open [`without_prompt`] scopes; prompts stay off until the last one ends.
+static NO_PROMPT_SCOPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run `f` with [`prompts_disabled`] on. Scopes nest, also across threads.
+pub fn without_prompt<T>(f: impl FnOnce() -> T) -> T {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            NO_PROMPT_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    NO_PROMPT_SCOPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _scope = Scope;
+    f()
+}
+
+/// Whether an inspection that needs root should be reported as unknown
+/// rather than run, under [`set_inspection_without_prompt`].
+pub fn inspection_needs_prompt() -> bool {
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed) && !can_try_without_prompt()
+}
+
+/// Whether an elevated command is worth trying under [`prompts_disabled`]:
+/// it runs as `sudo -n` (or with doas/run0's flag) and a refusal comes back
+/// as [`PasswordRequired`], so a rule that allows only mise's helper works.
+fn can_try_without_prompt() -> bool {
+    if is_root() {
+        return true;
+    }
+    if elevation_disabled() || !Settings::get().system_packages.sudo {
+        return false;
+    }
+    let elevator = elevator();
+    (is_sudo(&elevator) || noninteractive_flag(&elevator).is_some())
+        && mise_util::file::which(&elevator).is_some()
+}
+
+/// Whether this process can run a command as root without anyone typing a
+/// password: it is root, or sudo is allowed and `sudo -n true` succeeds (a
+/// NOPASSWD rule or cached credentials). doas and run0 cannot be probed this
+/// way, so they count as needing a prompt. Checked on every call: a run that
+/// asked for a password since then can elevate without one now.
+pub fn elevates_without_prompt() -> bool {
+    if is_root() {
+        return true;
+    }
+    if elevation_disabled() || !Settings::get().system_packages.sudo {
+        return false;
+    }
+    let elevator = elevator();
+    is_sudo(&elevator)
+        && mise_util::file::which(&elevator).is_some()
+        && Command::new(&elevator)
+            .args(["-n", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
 /// The argv that [`run`] would execute, including the `sudo` prefix when
 /// elevation would be used. For logging and `--dry-run`.
 pub fn argv(program: &str, args: &[String]) -> Vec<String> {
@@ -95,7 +178,12 @@ pub fn argv(program: &str, args: &[String]) -> Vec<String> {
 
 pub fn argv_with_env(program: &str, args: &[String], envs: &[(String, String)]) -> Vec<String> {
     if !runs_unelevated() && Settings::get().system_packages.sudo {
-        build_argv(program, args, envs, !console::user_attended_stderr())
+        build_argv(
+            program,
+            args,
+            envs,
+            !console::user_attended_stderr() || prompts_disabled(),
+        )
     } else {
         std::iter::once(program.to_string())
             .chain(args.iter().cloned())
@@ -141,7 +229,11 @@ fn build_argv(
     let elevator = elevator();
     let flag = noninteractive_flag(&elevator);
     let is_run0 = flag == Some("--no-ask-password");
-    let askpass = noninteractive && is_sudo(&elevator) && askpass_configured();
+    // sudo has been probed with `sudo -n true` when unattended; without
+    // prompts the real command must not ask either, not even through askpass
+    let flag = flag.or_else(|| (is_sudo(&elevator) && prompts_disabled()).then_some("-n"));
+    let askpass =
+        noninteractive && is_sudo(&elevator) && !prompts_disabled() && askpass_configured();
     let mut argv = vec![elevator];
     argv.extend(flag.filter(|_| noninteractive).map(str::to_string));
     if askpass {
@@ -299,7 +391,8 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     ensure_elevation_available(&manual_cmd)?;
     let interactive = !runs_unelevated()
         && Settings::get().system_packages.sudo
-        && console::user_attended_stderr();
+        && console::user_attended_stderr()
+        && !prompts_disabled();
     if interactive && is_sudo(&argv[0]) {
         let _progress_pause = pause_progress_for_child();
         CmdLineRunner::new(&argv[0]).arg("-v").raw(true).execute()?;
@@ -373,25 +466,78 @@ pub fn run_with_reader(
 /// Stderr remains attached to the terminal for sudo prompts and diagnostics.
 pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>> {
     let argv = argv(program, args);
-    ensure_stdin_elevation_available()?;
+    if !prompts_disabled() {
+        // without prompts the command itself says whether it needs a password
+        ensure_stdin_elevation_available()?;
+    }
     let _progress_pause = pause_progress_for_child();
     log::info!("$ {}", argv.join(" "));
-    let mut child = Command::new(&argv[0])
+    // without prompts, keep the elevator's stderr to tell its refusal apart
+    // from the helper failing; English messages make that refusal matchable
+    let refusal_possible = prompts_disabled() && !runs_unelevated();
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    child
+        .stdout(Stdio::piped());
+    if refusal_possible {
+        command.stderr(Stdio::piped()).env("LC_ALL", "C");
+    } else {
+        command.stderr(Stdio::inherit());
+    }
+    let mut child = command.spawn()?;
+    // an elevator that refuses exits without reading stdin, so the write can
+    // fail with a broken pipe; wait for it first and report its status
+    let written = child
         .stdin
         .take()
         .expect("piped stdin is available")
-        .write_all(input)?;
+        .write_all(input);
     let output = child.wait_with_output()?;
+    if refusal_possible {
+        std::io::stderr().write_all(&output.stderr)?;
+    }
     if !output.status.success() {
+        if refusal_possible && is_password_refusal(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(PasswordRequired.into());
+        }
         bail!("elevated bootstrap helper failed with {}", output.status);
     }
+    written?;
     Ok(output.stdout)
+}
+
+/// The elevator refused to run a command without a password, under
+/// [`prompts_disabled`]. Callers that only inspect report the state as
+/// unknown; any other failure is a real one.
+#[derive(Debug)]
+pub struct PasswordRequired;
+
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("elevation needs a password")
+    }
+}
+
+impl std::error::Error for PasswordRequired {}
+
+/// sudo says `a password is required`; doas `Authentication required`; run0
+/// `Interactive authentication required`.
+fn is_password_refusal(stderr: &str) -> bool {
+    // doas and sudo also refuse a command no rule allows; only the elevator's
+    // own line counts, so the helper failing with EPERM stays an error
+    stderr.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.contains("password is required")
+            || line.contains("authentication required")
+            // sudo before 1.9 prefixes these with `sudo:`, later ones do not
+            || line.contains("is not in the sudoers file")
+            || (line.starts_with("sudo:") && line.contains("is not allowed to"))
+            || (line.starts_with("sorry, user ") && line.contains("is not allowed to execute"))
+            || line == "doas: operation not permitted"
+            // `Defaults requiretty`, with no terminal to prompt on anyway
+            || line.ends_with("you must have a tty to run sudo")
+    })
 }
 
 fn attempt<T>(manual_cmd: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -535,6 +681,35 @@ mod tests {
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
         );
+    }
+
+    #[test]
+    fn recognizes_password_refusals() {
+        assert!(is_password_refusal("sudo: a password is required\n"));
+        assert!(is_password_refusal("doas: Authentication required\n"));
+        assert!(is_password_refusal(
+            "Interactive authentication required.\n"
+        ));
+        assert!(is_password_refusal("doas: Operation not permitted\n"));
+        assert!(is_password_refusal(
+            "Sorry, user me is not allowed to execute '/usr/bin/mise' as root on box.\n"
+        ));
+        assert!(is_password_refusal(
+            "sudo: me is not in the sudoers file.\n"
+        ));
+        assert!(is_password_refusal("me is not in the sudoers file.\n"));
+        assert!(is_password_refusal(
+            "sudo: me is not allowed to run sudo on box.\n"
+        ));
+        assert!(is_password_refusal(
+            "sudo: sorry, you must have a tty to run sudo\n"
+        ));
+        assert!(!is_password_refusal(
+            "mise ERROR failed to inspect /etc/x\n"
+        ));
+        assert!(!is_password_refusal(
+            "mise ERROR /etc/x: Operation not permitted (os error 1)\n"
+        ));
     }
 
     #[test]

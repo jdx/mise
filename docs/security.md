@@ -163,6 +163,15 @@ When a command needs a config that is not trusted:
 - Without a terminal, such as in a script or an editor extension, mise cannot
   ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
+- Shell completion never asks. When a config it reads needs trust, completion
+  fails as a command without a terminal does, so it completes no task names
+  until you trust the config. A config that loads without trust, such as one
+  that holds only `[tasks]`, still has its task names completed, but the
+  commands in those tasks' usage specs do not run.
+- The shell's command-not-found handler never asks and says nothing about it.
+  It leaves the untrusted config out, so only trusted config, such as global
+  config, decides what it
+  [auto-installs](/configuration/settings.html#not_found_auto_install).
 - Shell activation never asks. It skips the untrusted config, warns
   `<path> is not trusted, run mise trust to enable it`, and still applies the
   trusted ones.
@@ -192,7 +201,26 @@ mise also trusts a config file when it writes one, for example with
 the file's whole config root, so if another config file there is not trusted
 yet, such as a `mise.local.toml` or a `mise.staging.toml`, mise asks about it
 first, the way it does when that file loads. In safe mode a write records no
-trust.
+trust, and neither does a write to global or system config, which is trusted
+without a record: writing `~/.config/mise/config.toml` does not trust a
+`mise.toml` in your home directory, and does not undo `mise trust --ignore` for
+it.
+
+When a project config file is a symlink, or sits in a linked directory of the
+project such as a `.config` or `.mise` that leads out of it, mise writes through
+the link only if it stays in the config's directory, or the project was trusted before the command
+started and safe mode is off. Trust that the same command grants does not
+count, however it grants it: because you typed it in the project (see
+[Typed in a terminal](#typed-in-a-terminal)), because you answered yes to the
+prompt, or because `--yes` or `MISE_YES` is set. The prompt names the
+directory, not where its links lead. Otherwise the write fails and names the link and
+its target. Outside safe mode it tells you to run `mise trust` there and run the
+command again. In safe mode trust does not help, so it tells you to write the file
+the link leads to directly, or to replace the link. A link into mise's
+state directory, a dangling link that leads out of the directory, and a
+project's link to global config are never followed, trusted or not; write
+global config with `-g`. A global config file that links into a dotfiles
+checkout is written through.
 
 ### Typed in a terminal
 
@@ -246,8 +274,10 @@ trusted and records nothing. Configs on the ignore list or under
 do not load. `CI` also turns on [`yes`](/configuration/settings.html#yes).
 
 Outside CI, `--yes` or `MISE_YES=1` answers the trust prompt with yes, which
-records trust. Paranoid mode turns off both the CI exemption and `--yes` for
-trust.
+records trust. That applies to a command you entered: shell activation, shell
+completion and the shell's command-not-found handler run mise unasked, so they
+neither ask nor take `--yes` or `MISE_YES=1` for an answer. Paranoid mode turns off both the CI exemption and
+`--yes` for trust.
 
 ### Manage trust
 
@@ -474,9 +504,14 @@ These are skipped without an error, so resolution commands keep working:
   Forgejo). A tool that project config declares gets no `~/.netrc` credentials:
   not for the hosts its `url`, `checksum_url`, `version_list_url`,
   `version_date_url` or `api_url` names, and not for the hosts their answers
-  send it on to, such as the asset link of a release. Tools from global and
-  system config keep theirs. A project that points at a private forge or file
-  server therefore cannot list or download versions there. A request that one
+  send it on to, such as the asset link of a release. That includes a monorepo
+  subproject's tools and a task's `tools`. Only tools that global or system
+  config declares or aliases, and no project requests, keep theirs and keep
+  `env` in their templates, as do the `tools` of a global task, including one
+  from a task file that global config includes from anywhere; a tool named only
+  on the command line, in a tool stub or by `MISE_<TOOL>_VERSION` does not. A
+  project that points at a private forge or file server therefore cannot list
+  or download versions there. A request that one
   of your [URL replacements](/url-replacements.html) sends to another host is
   the exception: you chose that host, so a project tool keeps the `~/.netrc`
   login for your mirror, unless the project names the mirror's host itself.
@@ -502,6 +537,13 @@ These are skipped without an error, so resolution commands keep working:
 - Remote `include` entries in project config, which mise does not fetch.
 - Remote task files (`file = "https://…"` or `git::…`) in project config. Their
   tasks are listed from their TOML alone.
+- Remote `task_config.includes` entries (`git::…`, `oci::…` or `zip::…`) in
+  project config, which mise does not fetch. The tasks they hold are not listed.
+- Project task files that resolve outside the project, whether named by `~`,
+  an absolute path or `..`, or reached through a link. mise warns about each
+  one. Task files elsewhere in the same git checkout or monorepo still load.
+  After skipping either kind of task file, `mise lock` removes no tool or
+  version from `mise.lock`, since it cannot tell which ones those tasks use.
 - Project `[deps]`, so `mise deps` and `mise exec` do not run a repository's
   dependency providers. Providers in global and system config still run.
 - Project `[oci]`, so a repository cannot have
@@ -534,8 +576,10 @@ its directory.
 
 Safe mode loads untrusted config without a prompt or an error, in paranoid mode
 too. It does not mark the config trusted for later runs without safe mode, not
-even when a command such as `mise use` or `mise set` edits it. Syntax errors and
-refused operations still fail.
+even when a command such as `mise use` or `mise set` edits it. A tool option
+that `mise use` writes to another config file, such as global config with `-g`,
+is written as its value and not as the template a project declares for it.
+Syntax errors and refused operations still fail.
 
 Safe mode limits what project config can do. It is not an operating-system
 sandbox for mise, its network requests or the plugins the operator installed.

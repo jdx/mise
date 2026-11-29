@@ -69,32 +69,34 @@ from running; see [The bootstrap task](#the-bootstrap-task).
 Each section has its own page, and most have their own `status` and `apply`
 subcommands.
 
-| Config                                                                       | Use for                                                                                                                               |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| [`[bootstrap.packages]`](/bootstrap/packages/)                               | Host packages from apt, dnf, pacman, Homebrew, WinGet, and other package managers                                                     |
-| [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources)            | apt repositories and PPAs that `apt:` packages install from                                                                           |
-| [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                    | Package manager plugins that add more package sources                                                                                 |
-| [`[bootstrap.users]`, `[bootstrap.groups]`](/bootstrap/accounts.html)        | Linux users and groups                                                                                                                |
-| [`[bootstrap.files]`, `[bootstrap.directories]`](/bootstrap/files.html)      | System files and directories, with their content, owner, and permissions                                                              |
-| [`[bootstrap.secrets]`](/bootstrap/secrets.html)                             | Secret values that `[bootstrap.files]` and `[dotfiles]` templates read from the environment                                           |
-| [`[bootstrap.services]`](/bootstrap/services.html)                           | User services on Linux, macOS, and Windows, and existing Linux system services                                                        |
-| [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                     | Linux host firewall policy and rules                                                                                                  |
-| [`[bootstrap.compose]`](/bootstrap/compose.html)                             | Docker Compose projects                                                                                                               |
-| [`[bootstrap.repos]`](/bootstrap/repos.html)                                 | Git repositories, cloned before dotfiles are applied                                                                                  |
-| [`[dotfiles]`](/dotfiles.html)                                               | Dotfiles: tracking files in place, creating files from sources, and editing blocks or lines                                           |
-| [`[dotfile_groups]`, `[bootstrap] dotfile_groups`](/dotfiles/groups.html)    | Directory trees of dotfiles, and which of them a machine applies                                                                      |
-| [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                   | mise activation in shell startup files                                                                                                |
-| [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)             | Your login shell                                                                                                                      |
-| [`[bootstrap.settings.git]`](/bootstrap/git-config.html)                     | Keys in your global Git configuration, such as `user.email` and `safe.directory`                                                      |
-| [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html)               | macOS user preferences for the Dock, Finder, keyboard, trackpad, login items, and any `defaults write` domain, and Spotlight indexing |
-| [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)                   | Settings that bootstrap settings plugins apply, such as a Linux desktop's appearance                                                  |
-| [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                | macOS LaunchAgents, written and loaded with `launchctl`                                                                               |
-| [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) | macOS LaunchDaemons, which run at boot without a login, written and loaded with `launchctl`                                           |
-| [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 | systemd user units, managed with `systemctl --user`                                                                                   |
-| [`[tools]`](/dev-tools/)                                                     | Tools that mise installs and manages                                                                                                  |
-| [`[bootstrap.hooks]`](#hooks)                                                | Commands that run at named points in the run                                                                                          |
-| [`[tasks.bootstrap]`](#the-bootstrap-task)                                   | Setup that the sections above do not cover                                                                                            |
-| [`[bootstrap.remote]`](/bootstrap/remote.html)                               | SSH hosts for `mise bootstrap remote`                                                                                                 |
+| Config                                                                       | Use for                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`[bootstrap.packages]`](/bootstrap/packages/)                               | Host packages from apt, dnf, pacman, Homebrew, WinGet, and other package managers                                                                                                                                              |
+| [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources)            | apt repositories and PPAs that `apt:` packages install from                                                                                                                                                                    |
+| [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                    | Package manager plugins that add more package sources                                                                                                                                                                          |
+| [`[bootstrap.users]`, `[bootstrap.groups]`](/bootstrap/accounts.html)        | Linux and macOS users and groups                                                                                                                                                                                               |
+| [`[bootstrap.files]`, `[bootstrap.directories]`](/bootstrap/files.html)      | System files and directories, with their content, owner, and permissions                                                                                                                                                       |
+| [`[bootstrap.secrets]`](/bootstrap/secrets.html)                             | Secret values that `[bootstrap.files]` and `[dotfiles]` templates read from the environment                                                                                                                                    |
+| [`[bootstrap.services]`](/bootstrap/services.html)                           | User services on Linux, macOS, and Windows, and existing Linux system services                                                                                                                                                 |
+| [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                     | Linux host firewall policy and rules                                                                                                                                                                                           |
+| [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos)               | macOS Application Firewall settings and per-application rules                                                                                                                                                                  |
+| [`[bootstrap.compose]`](/bootstrap/compose.html)                             | Docker Compose projects                                                                                                                                                                                                        |
+| [`[bootstrap.repos]`](/bootstrap/repos.html)                                 | Git repositories, cloned before dotfiles are applied                                                                                                                                                                           |
+| [`[dotfiles]`](/dotfiles.html)                                               | Dotfiles: tracking files in place, creating files from sources, and editing blocks or lines                                                                                                                                    |
+| [`[dotfile_groups]`, `[bootstrap] dotfile_groups`](/dotfiles/groups.html)    | Directory trees of dotfiles, and which of them a machine applies                                                                                                                                                               |
+| [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                   | mise activation in shell startup files                                                                                                                                                                                         |
+| [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)             | Your login shell                                                                                                                                                                                                               |
+| [`[bootstrap.settings.git]`](/bootstrap/git-config.html)                     | Keys in your global Git configuration, such as `user.email` and `safe.directory`                                                                                                                                               |
+| [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html)               | macOS user preferences for the Dock, Finder, keyboard, trackpad, login items, and any `defaults write` domain, and Spotlight indexing; [power settings, machine-wide preferences, and host checks](/bootstrap/macos-host.html) |
+| [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)                   | Settings that bootstrap settings plugins apply, such as a Linux desktop's appearance                                                                                                                                           |
+| [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                | macOS LaunchAgents, written and loaded with `launchctl`                                                                                                                                                                        |
+| [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) | macOS LaunchDaemons, which run at boot without a login, written and loaded with `launchctl`                                                                                                                                    |
+| [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 | systemd user units, managed with `systemctl --user`                                                                                                                                                                            |
+| [`[tools]`](/dev-tools/)                                                     | Tools that mise installs and manages                                                                                                                                                                                           |
+| [`[bootstrap.tools]`](/bootstrap/account-tools.html)                         | Tools that mise installs as another account, such as a CI runner's service account                                                                                                                                             |
+| [`[bootstrap.hooks]`](#hooks)                                                | Commands that run at named points in the run                                                                                                                                                                                   |
+| [`[tasks.bootstrap]`](#the-bootstrap-task)                                   | Setup that the sections above do not cover                                                                                                                                                                                     |
+| [`[bootstrap.remote]`](/bootstrap/remote.html)                               | SSH hosts for `mise bootstrap remote`                                                                                                                                                                                          |
 
 ## Start from a repository {#starting-from-a-repository}
 
@@ -148,7 +150,7 @@ warning. They will be removed in mise 2027.10.4.
 | 14   | `macos-launchd-daemons`            | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons)                                                                                                                    |                                 |
 | 15   | `linux-systemd-units` (`systemd`)  | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                                                                                                                                    |                                 |
 | 16   | `user`                             | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)                                                                                                                                | `pre-user`, `post-user`         |
-| 17   | `tools`                            | `[tools]`, as `mise install` would                                                                                                                                                              | `pre-tools`, `post-tools`       |
+| 17   | `tools`                            | `[tools]`, as `mise install` would, then [`[bootstrap.tools]`](/bootstrap/account-tools.html) for other accounts                                                                                | `pre-tools`, `post-tools`       |
 | 18   | `packages`                         | Packages from [package manager plugins](/bootstrap/packages/plugins.html)                                                                                                                       |                                 |
 | 19   | `settings`                         | [`[bootstrap.settings]`](/bootstrap/settings-plugins.html) through [bootstrap settings plugins](/bootstrap/settings-plugins.html), and [`[bootstrap.settings.git]`](/bootstrap/git-config.html) |                                 |
 | 20   | `services`                         | User services with `requires_tools = true`                                                                                                                                                      |                                 |
@@ -245,6 +247,7 @@ tools, or the `bootstrap` task. Use `mise bootstrap --dry-run` for those.
 mise bootstrap plan
 mise bootstrap plan --json
 mise bootstrap plan --detailed-exitcode
+mise bootstrap plan --unprivileged   # never ask for sudo; root-only state is unknown
 ```
 
 With `--detailed-exitcode`, the exit code reports what the plan found:
@@ -267,6 +270,7 @@ mise reports it instead of skipping it, so you can resolve it by hand.
 mise bootstrap status
 mise bootstrap status --missing   # exit 1 if anything differs from the config
 mise bootstrap status --json
+mise bootstrap status --last-applied   # only the record of the last apply
 ```
 
 `status` lists every configured part, the tools in `[tools]`, and the system
@@ -276,6 +280,49 @@ subcommand, such as `mise bootstrap packages status`, and
 [`mise dot status`](/cli/dotfiles/status.html) covers dotfiles and their
 history. The exception is `[bootstrap.settings]` plugin sections, which only
 [`mise bootstrap settings status`](/bootstrap/settings-plugins.html) checks.
+
+### Last applied {#last-applied}
+
+Every `mise bootstrap` that applies changes and finishes without an error,
+including one started by [`mise bootstrap remote`](/bootstrap/remote.html),
+writes a small record of the run. `mise bootstrap status` ends with it, and
+`--last-applied` shows only the record:
+
+```sh
+mise bootstrap status --last-applied
+mise bootstrap status --last-applied --json
+```
+
+<!-- cli: skip -->
+
+```text
+2h ago (2026-11-28T21:03:00Z) by me@laptop with mise 2026.11.5, env mac-ci, commit bfb7b1f: 3 changed, 41 unchanged
+```
+
+The record holds the mise version, the time, the user who applied it, the
+selected config environments, a hash of the config files as they are at the
+end of the run (including any the dotfiles step wrote), the parts
+named by `--only` or `--skip`, and resource counts per kind (changed,
+unchanged, and unknown) from the plan taken just before the run. Taking that
+plan renders templates, so a run has no counts when it skips `files`, when a
+config file calls `exec()`, or when a `[bootstrap.files]` entry is a template:
+a command a template runs must not run a second time.
+A remote run adds the source's Git commit, whether a local checkout was dirty,
+and the `user@host` that started it. It never holds secrets or file contents. A dry
+run, a failed run, or a run where a confirmation was declined writes nothing.
+
+mise writes it to a root-owned file when it can do so without a password
+prompt, that is when it runs as root or `sudo -n` works (for example right
+after the run used sudo):
+
+| Platform | Location                                    |
+| -------- | ------------------------------------------- |
+| macOS    | `/var/db/mise/bootstrap/last-applied.json`  |
+| Linux    | `/var/lib/mise/bootstrap/last-applied.json` |
+
+Otherwise it goes to `$MISE_STATE_DIR/bootstrap/last-applied.json`, normally
+`~/.local/state/mise/bootstrap/last-applied.json`. Readers show whichever is
+newer.
 
 ### Follow-up items
 

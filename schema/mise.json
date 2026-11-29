@@ -9235,6 +9235,28 @@
                 "required": ["host"],
                 "additionalProperties": false
               }
+            },
+            "forward": {
+              "type": "object",
+              "description": "[bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "boolean",
+                    "description": "forward the value this machine has for the secret (its environment variable, or a --prompt-secrets prompt); false stops a less local config from forwarding it"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "command": {
+                        "type": "string",
+                        "description": "shell command run on this machine before each host's bootstrap, when the secret's environment variable is unset; its standard output, without trailing line endings, is the value"
+                      }
+                    }
+                  }
+                ]
+              }
             }
           },
           "additionalProperties": false
@@ -9692,6 +9714,12 @@
                     "enum": ["any", "current"],
                     "default": "any"
                   },
+                  "scope": {
+                    "type": "string",
+                    "description": "user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo",
+                    "enum": ["user", "system"],
+                    "default": "user"
+                  },
                   "path": {
                     "type": "array",
                     "description": "Dictionary keys below the preference key; omitted to replace the whole value",
@@ -9725,6 +9753,66 @@
                 "required": ["domain", "key", "value"]
               },
               "deprecated": true
+            },
+            "firewall": {
+              "type": "object",
+              "description": "macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`",
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "description": "turn the Application Firewall on or off",
+                  "enum": ["enabled", "disabled"],
+                  "default": "enabled"
+                },
+                "block_all": {
+                  "type": "boolean",
+                  "description": "block all incoming connections except basic internet services such as DHCP and Bonjour; this also blocks sharing services such as Remote Login (SSH); unset leaves it as it is"
+                },
+                "stealth_mode": {
+                  "type": "boolean",
+                  "description": "stealth mode: do not answer ping or connection attempts to closed ports; unset leaves it as it is"
+                },
+                "allow_signed": {
+                  "type": "boolean",
+                  "description": "automatically allow built-in signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_signed_downloaded": {
+                  "type": "boolean",
+                  "description": "automatically allow downloaded signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_lockout": {
+                  "type": "boolean",
+                  "description": "apply settings that block incoming SSH over an SSH session",
+                  "default": false
+                },
+                "apps": {
+                  "type": "object",
+                  "description": "applications keyed by absolute path (~/ is the user's home): allow, block, or absent to remove from the firewall's list; applications not listed are left alone",
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "description": "allow incoming connections to the application",
+                        "const": "allow"
+                      },
+                      {
+                        "type": "string",
+                        "description": "block incoming connections to the application",
+                        "const": "block"
+                      },
+                      {
+                        "type": "string",
+                        "description": "remove the application from the firewall's list",
+                        "const": "absent"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^(/|~/)"
+                  }
+                }
+              },
+              "additionalProperties": false
             },
             "launchd": {
               "type": "object",
@@ -10701,7 +10789,7 @@
           "description": "Linux groups that bootstrap creates or removes, keyed by group name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux group that bootstrap creates, updates, or removes",
+            "description": "local Linux or macOS group that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the group should exist",
@@ -10710,7 +10798,7 @@
               },
               "gid": {
                 "type": "integer",
-                "description": "numeric group ID",
+                "description": "numeric group ID; required to create a group on macOS",
                 "maximum": 4294967295,
                 "minimum": 0
               },
@@ -10751,7 +10839,7 @@
           "description": "Linux users that bootstrap creates or removes, keyed by user name",
           "additionalProperties": {
             "type": "object",
-            "description": "local Linux user that bootstrap creates, updates, or removes",
+            "description": "local Linux or macOS user that bootstrap creates, updates, or removes",
             "properties": {
               "state": {
                 "description": "whether the user should exist",
@@ -10760,7 +10848,7 @@
               },
               "uid": {
                 "type": "integer",
-                "description": "numeric user ID",
+                "description": "numeric user ID; required to create a user on macOS",
                 "maximum": 4294967295,
                 "minimum": 0
               },
@@ -10768,7 +10856,7 @@
                 "type": "string",
                 "description": "primary group; required for a present user",
                 "maxLength": 32,
-                "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
               },
               "groups": {
                 "type": "array",
@@ -10776,7 +10864,7 @@
                 "items": {
                   "type": "string",
                   "maxLength": 32,
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$"
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
                 }
               },
               "exclusive_groups": {
@@ -10786,17 +10874,17 @@
               },
               "home": {
                 "type": "string",
-                "description": "home directory; an absolute path without ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "description": "home directory; an absolute path without '..', ':', CR or LF",
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "shell": {
                 "type": "string",
-                "description": "login shell; an absolute path without ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "description": "login shell; an absolute path without '..', ':', CR or LF",
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "comment": {
                 "type": "string",
-                "description": "comment (GECOS) field, without ':', CR or LF",
+                "description": "comment (GECOS) field, or RealName on macOS, without ':', CR or LF",
                 "pattern": "^[^:\\r\\n]*$"
               },
               "system": {
@@ -10817,6 +10905,10 @@
                 "type": "boolean",
                 "description": "remove the home directory when removing the user",
                 "default": false
+              },
+              "hidden": {
+                "type": "boolean",
+                "description": "hide the user from the macOS login window and user lists (IsHidden); macOS only"
               }
             },
             "allOf": [
@@ -10839,6 +10931,7 @@
                     "shell": false,
                     "comment": false,
                     "create_home": false,
+                    "hidden": false,
                     "exclusive_groups": {
                       "const": false
                     },
@@ -10900,6 +10993,54 @@
             "maxLength": 32
           }
         },
+        "tools": {
+          "type": "object",
+          "description": "tools that mise bootstrap installs as another account, keyed by account name",
+          "additionalProperties": {
+            "type": "object",
+            "description": "tools that mise bootstrap installs as another account, with that account's home and environment",
+            "additionalProperties": false,
+            "properties": {
+              "tools": {
+                "type": "object",
+                "description": "tools to install for the account, keyed by tool name (options in brackets, as in \"rust[profile=minimal]\"); each value is a version or a list of versions",
+                "additionalProperties": {
+                  "description": "a version, or a list of versions",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "description": "a version, such as \"1.91.1\", \"stable\" or \"latest\""
+                    },
+                    {
+                      "type": "array",
+                      "description": "several versions to install side by side",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "minLength": 1
+                }
+              },
+              "env": {
+                "type": "object",
+                "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            }
+          },
+          "propertyNames": {
+            "description": "the name of an account on this machine",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+          }
+        },
         "settings": {
           "type": "object",
           "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
@@ -10951,6 +11092,12 @@
                         "enum": ["any", "current"],
                         "default": "any"
                       },
+                      "scope": {
+                        "type": "string",
+                        "description": "user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo",
+                        "enum": ["user", "system"],
+                        "default": "user"
+                      },
                       "path": {
                         "type": "array",
                         "description": "Dictionary keys below the preference key; omitted to replace the whole value",
@@ -10998,6 +11145,51 @@
                     "exclusive": {
                       "type": "boolean",
                       "description": "also remove login items that are not declared (default: false, so apps that register themselves are left alone)"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "power": {
+                  "type": "object",
+                  "description": "machine-wide power settings that `pmset -a` writes, keyed by pmset setting name, such as sleep = 0 or autorestart = true; mise writes only the values that differ, with sudo",
+                  "additionalProperties": {
+                    "description": "a pmset value: minutes or a number for sleep timers, or a boolean for an on/off setting, which mise writes as 1 or 0",
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+                  }
+                },
+                "expect": {
+                  "type": "object",
+                  "description": "host state mise cannot set, because it needs a password or a person; status reports drift and apply fails with how to fix it by hand",
+                  "properties": {
+                    "filevault": {
+                      "type": "boolean",
+                      "description": "whether FileVault disk encryption is on, as `fdesetup status` reports it; false for a machine that must boot unattended"
+                    },
+                    "auto_login": {
+                      "description": "the user macOS logs in automatically at boot: a user name, true for the user running bootstrap, or false for none; a user also needs /etc/kcpassword, which macOS writes when the password is entered in System Settings",
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+                        }
+                      ]
+                    },
+                    "screen_lock": {
+                      "type": "boolean",
+                      "description": "whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap"
                     }
                   },
                   "additionalProperties": false

@@ -122,6 +122,28 @@ fn secrets_from_config_files(
     Ok(merged)
 }
 
+/// Redacts the values of the environment variables `mise bootstrap remote`
+/// forwarded to this run (`--forwarded-env`), so no hook, task or log line
+/// prints them, whether or not this config still declares them.
+pub fn redact_forwarded(config: &Config, names: &[String]) {
+    let present: EnvMap = names
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| (name.clone(), value))
+        })
+        .collect();
+    if !present.is_empty() {
+        config.add_redactions_excluding(
+            present.keys().cloned().collect(),
+            &present,
+            &BTreeSet::new(),
+        );
+    }
+}
+
 pub fn statuses(config: &Config) -> Result<Vec<SecretStatus>> {
     Ok(declarations_from_config(config)?
         .into_iter()
@@ -135,10 +157,30 @@ pub fn statuses(config: &Config) -> Result<Vec<SecretStatus>> {
 }
 
 pub fn resolve(config: &Config, prompt: bool) -> Result<SecretValues> {
-    let declarations = declarations_from_config(config)?
+    let declarations: IndexMap<String, SecretDeclaration> = declarations_from_config(config)?
         .into_iter()
         .map(|declaration| (declaration.name.clone(), declaration))
         .collect();
+    // A declared input already in the environment (one `mise bootstrap
+    // remote` forwarded, say) is redacted from the start, so a hook or task
+    // that reads it without `secret()` cannot print it in a log line.
+    let present: EnvMap = declarations
+        .values()
+        .filter_map(|declaration| {
+            env_value(declaration)
+                .ok()
+                .flatten()
+                .filter(|value| !value.is_empty())
+                .map(|value| (declaration.env.clone(), value))
+        })
+        .collect();
+    if !present.is_empty() {
+        config.add_redactions_excluding(
+            present.keys().cloned().collect(),
+            &present,
+            &BTreeSet::new(),
+        );
+    }
     Ok(SecretValues {
         resolution: Arc::new(Mutex::new(SecretResolution {
             declarations,
@@ -609,9 +651,390 @@ fn prompt_value(declaration: &SecretDeclaration) -> Result<String> {
         .run()?)
 }
 
+/// The `[bootstrap.secrets]` inputs that `[bootstrap.remote.forward]` forwards:
+/// `mise bootstrap remote` resolves them on this machine and hands each host's
+/// bootstrap their values in the declared environment variables.
+#[derive(Clone, Default)]
+pub struct ForwardedSecrets {
+    secrets: Vec<ForwardedSecret>,
+    prompt: bool,
+    config: Option<Arc<dyn crate::host::BootstrapConfig>>,
+    /// Values read from the environment or a prompt, so each host does not ask
+    /// again. A command's value is never kept: it runs again for every host.
+    cache: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Held while a secret's command runs or its prompt waits: they share
+    /// this terminal, so hosts bootstrapped in parallel take turns.
+    terminal: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone, Debug)]
+struct ForwardedSecret {
+    declaration: SecretDeclaration,
+    command: Option<String>,
+}
+
+impl std::fmt::Debug for ForwardedSecrets {
+    // never the values
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardedSecrets")
+            .field("names", &self.names())
+            .field("prompt", &self.prompt)
+            .finish()
+    }
+}
+
+/// The longest forwarded value. The host passes each one to mise in its
+/// environment, and Linux refuses a single environment string over 128 KiB.
+const FORWARDED_VALUE_LIMIT: usize = 64 * 1024;
+
+/// Variables a forwarded value may not replace: they change how the host's
+/// shell finds and runs mise, not what the bootstrap does.
+const RESERVED_FORWARDED_ENV: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "HOME",
+    "SHELL",
+    // the host command clears or sets these to choose the host's environments
+    "MISE_ENV",
+    "MISE_PROFILE",
+    "MISE_ENVIRONMENT",
+    // the host command sets these to load the staged project
+    "MISE_TRUSTED_CONFIG_PATHS",
+    "MISE_CEILING_PATHS",
+    "MISE_CONFIG_DIR",
+    "MISE_GLOBAL_CONFIG_FILE",
+    crate::host_context::ENV_VAR,
+    // turns off the config the host's bootstrap applies
+    "MISE_NO_CONFIG",
+    // the wrapper's own variable, see remote::FORWARDED_SECRETS_SCRIPT
+    "__mise_forwarded_secrets",
+];
+
+fn reserved_forwarded_env(name: &str) -> bool {
+    RESERVED_FORWARDED_ENV.contains(&name) || name.starts_with("LD_") || name.starts_with("DYLD_")
+}
+
+impl ForwardedSecrets {
+    pub fn from_config(
+        config: Arc<dyn crate::host::BootstrapConfig>,
+        prompt: bool,
+    ) -> Result<Self> {
+        let mut chosen: IndexMap<
+            String,
+            (
+                mise_config::remote::RemoteForwardTomlConfig,
+                std::path::PathBuf,
+            ),
+        > = IndexMap::new();
+        // most local first, so the most local file's entry wins
+        for (path, cf) in config.config_files() {
+            if let Some(bootstrap) = cf.bootstrap_config() {
+                for (name, secret) in bootstrap.remote.forward {
+                    chosen.entry(name).or_insert((secret, path.clone()));
+                }
+            }
+        }
+        let mut declarations: IndexMap<String, SecretDeclaration> = IndexMap::new();
+        if !chosen.is_empty() {
+            for declaration in declarations_from_config(&config)? {
+                declarations.insert(declaration.name.clone(), declaration);
+            }
+        }
+        let mut secrets: Vec<ForwardedSecret> = vec![];
+        for (name, (secret, path)) in chosen {
+            use mise_config::remote::RemoteForwardTomlConfig;
+            let command = match secret {
+                RemoteForwardTomlConfig::Forward(false) => continue,
+                RemoteForwardTomlConfig::Forward(true) => None,
+                RemoteForwardTomlConfig::Options(options) => options.command,
+            };
+            if command
+                .as_deref()
+                .is_some_and(|command| command.trim().is_empty())
+            {
+                bail!(
+                    "[bootstrap.remote.forward.{name}] in {} has an empty command",
+                    path.display()
+                );
+            }
+            let declaration = declarations.get(&name).cloned().ok_or_else(|| {
+                eyre::eyre!(
+                    "[bootstrap.remote.forward] in {} forwards '{name}', which no [bootstrap.secrets] declares",
+                    path.display()
+                )
+            })?;
+            if reserved_forwarded_env(&declaration.env) {
+                bail!(
+                    "bootstrap secret '{name}' cannot be forwarded in {}: that variable changes how the host runs mise",
+                    declaration.env
+                );
+            }
+            if let Some(other) = secrets
+                .iter()
+                .find(|secret| secret.declaration.env == declaration.env)
+            {
+                bail!(
+                    "bootstrap secrets '{}' and '{name}' are both forwarded in {}",
+                    other.declaration.name,
+                    declaration.env
+                );
+            }
+            secrets.push(ForwardedSecret {
+                declaration,
+                command,
+            });
+        }
+        Ok(Self {
+            secrets,
+            prompt,
+            config: Some(config),
+            cache: Default::default(),
+            terminal: Default::default(),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.secrets
+            .iter()
+            .map(|secret| secret.declaration.name.clone())
+            .collect()
+    }
+
+    /// The environment variables the forwarded secrets are set in.
+    pub fn envs(&self) -> impl Iterator<Item = &str> {
+        self.secrets
+            .iter()
+            .map(|secret| secret.declaration.env.as_str())
+    }
+
+    /// Fail before any host is contacted when a secret has no way to get a
+    /// value: its variable is unset or empty here, it has no command, and
+    /// nothing will prompt for it.
+    pub fn check_available(&self) -> Result<()> {
+        let missing = self
+            .secrets
+            .iter()
+            .filter(|secret| secret.command.is_none() && !self.prompt)
+            .filter_map(|secret| match env_value(&secret.declaration) {
+                Ok(Some(_)) => None,
+                Ok(None) => Some(format!(
+                    "{} ({})",
+                    secret.declaration.name, secret.declaration.env
+                )),
+                Err(detail) => Some(detail),
+            })
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            bail!(
+                "bootstrap secrets forwarded to remote hosts are unavailable on this machine: {}. Set them in the environment (for example, `fnox exec -- mise bootstrap remote ...`), give them a command in [bootstrap.remote.forward], or pass --prompt-secrets",
+                missing.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Each forwarded secret's environment variable and value for the
+    /// bootstrap of `host`: the variable's value on this machine, else its
+    /// command's output, else a prompt.
+    pub async fn resolve(&self, host: &str) -> Result<Vec<(String, String)>> {
+        let mut values = vec![];
+        for secret in &self.secrets {
+            let declaration = &secret.declaration;
+            let cached = self
+                .cache
+                .lock()
+                .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?
+                .get(&declaration.name)
+                .cloned();
+            let value = match cached {
+                Some(value) => value,
+                None => match env_value(declaration).map_err(|detail| eyre::eyre!(detail))? {
+                    Some(value) => self.keep(declaration, value)?,
+                    None => match &secret.command {
+                        Some(command) => {
+                            let _terminal = self.terminal.lock().await;
+                            run_secret_command(declaration, command, host).await?
+                        }
+                        None if self.prompt => {
+                            // one prompt at a time, and a host that waited
+                            // takes the answer the one before it got
+                            let _terminal = self.terminal.lock().await;
+                            let answered = self
+                                .cache
+                                .lock()
+                                .map_err(|_| {
+                                    eyre::eyre!("bootstrap secret resolver is unavailable")
+                                })?
+                                .get(&declaration.name)
+                                .cloned();
+                            match answered {
+                                Some(value) => value,
+                                None => self.keep(declaration, prompt_value(declaration)?)?,
+                            }
+                        }
+                        None => bail!(
+                            "bootstrap secret '{}' is forwarded to {host}, but {} is not set on this machine",
+                            declaration.name,
+                            declaration.env
+                        ),
+                    },
+                },
+            };
+            if value.is_empty() && !declaration.allow_empty {
+                bail!(
+                    "bootstrap secret '{}' ({}) must not be empty",
+                    declaration.name,
+                    declaration.env
+                );
+            }
+            if value.len() > FORWARDED_VALUE_LIMIT {
+                bail!(
+                    "bootstrap secret '{}' ({}) is {} bytes; a forwarded value can be at most {FORWARDED_VALUE_LIMIT} bytes",
+                    declaration.name,
+                    declaration.env,
+                    value.len()
+                );
+            }
+            if let Some(config) = &self.config {
+                let env = EnvMap::from([(declaration.env.clone(), value.clone())]);
+                config.add_redactions_excluding(
+                    vec![declaration.env.clone()],
+                    &env,
+                    &BTreeSet::new(),
+                );
+            }
+            values.push((declaration.env.clone(), value));
+        }
+        Ok(values)
+    }
+
+    fn keep(&self, declaration: &SecretDeclaration, value: String) -> Result<String> {
+        self.cache
+            .lock()
+            .map_err(|_| eyre::eyre!("bootstrap secret resolver is unavailable"))?
+            .insert(declaration.name.clone(), value.clone());
+        Ok(value)
+    }
+}
+
+/// The declared variable's value on this machine, or `None` when it is unset,
+/// or empty and the declaration does not allow that.
+fn env_value(declaration: &SecretDeclaration) -> std::result::Result<Option<String>, String> {
+    match std::env::var_os(&declaration.env) {
+        None => Ok(None),
+        Some(value) => match value.into_string() {
+            Ok(value) if value.is_empty() && !declaration.allow_empty => Ok(None),
+            Ok(value) => Ok(Some(value)),
+            Err(_) => Err(format!(
+                "{} ({}) contains non-Unicode data",
+                declaration.name, declaration.env
+            )),
+        },
+    }
+}
+
+/// Run a forwarded secret's command on this machine with the default inline
+/// shell. Its standard output is the value, so it is captured and never
+/// shown; standard error and input stay the terminal's, so the command can
+/// report a failure or ask for a login.
+async fn run_secret_command(
+    declaration: &SecretDeclaration,
+    command: &str,
+    host: &str,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let name = &declaration.name;
+    let shell = mise_util::shells::default_inline_shell(&mise_settings::Settings::get())?;
+    let Some((program, shell_args)) = shell.split_first() else {
+        bail!("default inline shell args must not be empty");
+    };
+    debug!("bootstrap secret '{name}': running its command for {host}");
+    let mut child = tokio::process::Command::new(program)
+        .args(shell_args)
+        .arg(command)
+        .env("MISE_BOOTSTRAP_REMOTE_HOST", host)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| {
+            eyre::eyre!(
+                "bootstrap secret '{name}': failed to run its command with {program}: {err}"
+            )
+        })?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut output = Vec::new();
+    // room for a trailing line ending, which is trimmed before the value's
+    // own length is checked
+    let read_limit = FORWARDED_VALUE_LIMIT + 2;
+    stdout
+        .take(read_limit as u64 + 1)
+        .read_to_end(&mut output)
+        .await?;
+    if output.len() > read_limit {
+        bail!(
+            "bootstrap secret '{name}': its command wrote more than {FORWARDED_VALUE_LIMIT} bytes"
+        );
+    }
+    let status = child.wait().await?;
+    if !status.success() {
+        bail!("bootstrap secret '{name}': its command failed with {status}");
+    }
+    let mut value = String::from_utf8(output).map_err(|_| {
+        eyre::eyre!("bootstrap secret '{name}': its command printed non-Unicode data")
+    })?;
+    // like a shell's command substitution
+    let trimmed = value.trim_end_matches(['\n', '\r']).len();
+    value.truncate(trimmed);
+    if value.is_empty() && !declaration.allow_empty {
+        bail!("bootstrap secret '{name}': its command printed nothing");
+    }
+    if value.len() > FORWARDED_VALUE_LIMIT {
+        bail!(
+            "bootstrap secret '{name}': its command wrote more than {FORWARDED_VALUE_LIMIT} bytes"
+        );
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_values_are_limited_after_trimming_the_line_ending() -> Result<()> {
+        let declaration = SecretDeclaration {
+            name: "token".to_string(),
+            env: "MISE_TEST_UNSET_TOKEN".to_string(),
+            description: None,
+            allow_empty: false,
+        };
+        let at_limit = format!("head -c {FORWARDED_VALUE_LIMIT} /dev/zero | tr '\\0' a; echo");
+        let value = run_secret_command(&declaration, &at_limit, "host").await?;
+        assert_eq!(value.len(), FORWARDED_VALUE_LIMIT);
+        let over = format!(
+            "head -c {} /dev/zero | tr '\\0' a",
+            FORWARDED_VALUE_LIMIT + 1
+        );
+        assert!(
+            run_secret_command(&declaration, &over, "host")
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn validates_names() {

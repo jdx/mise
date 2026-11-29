@@ -165,6 +165,13 @@ struct HttpOptions<'a> {
     literal: ToolVersionOptions,
 }
 
+/// The options a download is checked against: a pinned `checksum`, or a `checksum_url` to read
+/// the publisher's checksum from. `checksum_expr` only picks a checksum out of the file at
+/// `checksum_url`, so it is no checksum on its own. Each one is read at the top level and per
+/// platform (`HttpOptions::checksum`, `HttpOptions::checksum_url_for_target`). See
+/// [`crate::backend::options::checksum_sources`].
+pub(crate) const CHECKSUM_SOURCES: [&str; 2] = ["checksum", "checksum_url"];
+
 impl<'a> HttpOptions<'a> {
     fn new(raw: &'a ToolVersionOptions) -> Self {
         Self {
@@ -1232,10 +1239,11 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Refuses, in safe mode, to evaluate the expression option `key` of a tool that
-    /// project config declares. Nothing limits the memory or time an expression takes
+    /// project config requests. Nothing limits the memory or time an expression takes
     /// (`0..40000000` alone is an array of that many values), and safe mode loads project
     /// config nobody reviewed. The registry's own expression for the tool still runs, and
-    /// so does every expression of a tool that only global or system config declares.
+    /// so does every expression of a tool that only global or system config declares, or
+    /// that the user named only on the command line or in their environment.
     fn ensure_safe_expr(&self, key: &str, expr: &str) -> Result<()> {
         if Settings::safe_mode()
             && crate::config::is_safe_mode_project_tool(&self.ba)

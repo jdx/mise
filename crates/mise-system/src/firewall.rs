@@ -128,6 +128,12 @@ struct FirewallStateFile {
 }
 
 pub fn prepare_request_from_config(config: &Config) -> Result<Option<FirewallRequest>> {
+    if config.config_files().values().any(|cf| {
+        cf.bootstrap_config()
+            .is_some_and(|bootstrap| bootstrap.macos.firewall.is_some())
+    }) {
+        warn_once!("ignoring [bootstrap.macos.firewall] on non-macOS host");
+    }
     let mut merged = None;
     // config_files is ordered local -> global; merge global -> local so a
     // more local scalar or same-named rule overrides its inherited value.
@@ -215,9 +221,21 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
         });
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        request.inspection = Some(FirewallInspection {
+            backend: None,
+            managed: false,
+            exact: false,
+            active: false,
+            reason: Some("needs sudo".to_string()),
+            current_rules: None,
+            preview: None,
+        });
+        return Ok(());
+    }
     let input = serde_json::to_vec(request)?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    let output = crate::sudo::run_with_input_output(
+    let output = match crate::sudo::run_with_input_output(
         &executable,
         &[
             "--no-config".to_string(),
@@ -227,12 +245,32 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
             "__inspect-firewall-plan".to_string(),
         ],
         &input,
-    )?;
+    ) {
+        Ok(output) => output,
+        // `sudo -n` refused the helper even though `sudo -n true` worked
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
+            request.inspection = Some(FirewallInspection {
+                backend: None,
+                managed: false,
+                exact: false,
+                active: false,
+                reason: Some("needs sudo".to_string()),
+                current_rules: None,
+                preview: None,
+            });
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     request.inspection = Some(serde_json::from_slice(&output)?);
     Ok(())
 }
 
 impl FirewallRequest {
+    pub fn policy_id(&self) -> ResourceId {
+        ResourceId::new("firewall", "linux")
+    }
+
     fn from_toml(config: FirewallTomlConfig) -> Result<Self> {
         let mut rules = vec![];
         let mut names = HashSet::new();

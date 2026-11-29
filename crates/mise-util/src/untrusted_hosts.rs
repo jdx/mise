@@ -545,6 +545,21 @@ mod tests {
         assert!(nested);
         assert!(!nested_templates);
         assert!(!back);
+
+        // a project tool gets no credentials on a host its options do not name, nor
+        // in the tasks its work spawns
+        let (unnamed, spawned) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap()
+            .block_on(with_tool_scope(false, async {
+                let target = url("https://mirror.example/x");
+                let t = target.clone();
+                let spawned = tokio::spawn(inherit_trusted_scope(async move { netrc_denied(&t) }));
+                (netrc_denied(&target), spawned.await.unwrap())
+            }));
+        assert!(unnamed);
+        assert!(spawned);
         deny_netrc_for_url("https://{{ os() }}.evil.example/tool");
         assert!(netrc_denied(&url("https://linux.evil.example/tool")));
         assert!(netrc_denied(&url("https://mirror.example/x")));

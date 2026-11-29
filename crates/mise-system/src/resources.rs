@@ -20,6 +20,7 @@ pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
+    principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
     let accounts = super::accounts::prepare_requests_from_config(config)?;
@@ -125,11 +126,19 @@ pub async fn plan(
     }
     let (files, directories, unavailable_files) =
         super::managed_files::status_requests_from_config(config, secrets)?;
-    super::managed_files::validate_principals(
+    let validate = match principals {
+        super::managed_files::PlannedPrincipals::MustExist => {
+            super::managed_files::validate_principals
+        }
+        super::managed_files::PlannedPrincipals::CheckedByFilesStep => {
+            super::managed_files::validate_account_principals
+        }
+    };
+    validate(
         &files,
         &directories,
-        cfg!(target_os = "linux").then_some(&accounts),
-        cfg!(target_os = "linux"),
+        super::accounts::SUPPORTED.then_some(&accounts),
+        super::accounts::SUPPORTED,
     )?;
     let services = super::services::status_requests_from_config(config)?;
     let user_services = super::services_common::user_service_names(config)?;
@@ -230,6 +239,7 @@ pub async fn plan(
     } else {
         None
     };
+    let mut firewall_policy = None;
     if let Some(mut firewall) = firewall {
         super::firewall::inspect_request(&mut firewall)?;
         let dependencies = plan
@@ -245,7 +255,8 @@ pub async fn plan(
         for resource in firewall_resources {
             plan.insert(resource)?;
         }
-        let policy_id = ResourceId::new("firewall", "linux");
+        let policy_id = firewall.policy_id();
+        firewall_policy = Some(policy_id.clone());
         let rule_ids = plan
             .ids()
             .filter(|id| id.kind == "firewall-rule")
@@ -271,9 +282,10 @@ pub async fn plan(
             .filter(|dependency| plan.contains(dependency))
             .cloned()
             .collect::<IndexSet<_>>();
-        let firewall = ResourceId::new("firewall", "linux");
-        if plan.contains(&firewall) {
-            dependencies.insert(firewall);
+        if let Some(firewall) = &firewall_policy
+            && plan.contains(firewall)
+        {
+            dependencies.insert(firewall.clone());
         }
         for dependency in request.explicit_dependencies() {
             if !plan.contains(dependency) {
@@ -298,6 +310,50 @@ pub async fn plan(
         plan.insert(resource)?;
         for dependency in dependencies {
             plan.add_dependency(&id, dependency)?;
+        }
+    }
+    // macOS power settings, and the host checks bootstrap cannot converge,
+    // which plan as unknown when they fail.
+    // A probe that fails plans as unknown, so a dry run that builds this
+    // plan reaches the warning bootstrap gives for it instead of stopping.
+    if super::power::is_available() {
+        let settings = super::power::requests_from_config(config)?;
+        match super::power::status(&settings) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for setting in &settings {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("power", &setting.name),
+                        format!("unknown ({err})"),
+                        setting.value.to_string(),
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
+        }
+    }
+    let checks = super::expect::from_config(config)?;
+    if super::expect::is_available() && !checks.is_empty() {
+        match super::expect::status(&checks) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for (name, expected) in super::expect::expected(&checks) {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("expect", name),
+                        format!("unknown ({err})"),
+                        expected,
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
         }
     }
     // Spotlight indexing. A probe that fails plans as unknown, so a dry run
@@ -364,9 +420,10 @@ pub async fn add_repos_and_hooks(
         .filter(|id| late_names.contains(id))
         .cloned()
         .collect::<Vec<_>>();
-    // macOS host settings run in the defaults step, after repos and dotfiles,
-    // between the `defaults` hooks
-    let is_macos_host = |id: &ResourceId| matches!(id.kind.as_str(), "spotlight");
+    // macOS power settings, host checks, and Spotlight indexing run in the
+    // defaults step, after repos and dotfiles, between the `defaults` hooks
+    let is_macos_host =
+        |id: &ResourceId| matches!(id.kind.as_str(), "power" | "expect" | "spotlight");
     let macos_host = plan
         .ids()
         .filter(|id| is_macos_host(id))

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# A task hook runs without anyone typing a command, so a lazy shim it calls installs only
+# what a trusted config asks for: the lazy tool's dependencies included.
+export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+export MISE_SHIMS_DIR="$HOME/.local/share/mise/user-shims"
+export PATH="$MISE_SHIMS_DIR:$PATH"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools.dummy]
+lazy = true
+lazy_bins = ["dummy"]
+version = "2.0.0"
+
+[tools.needs-dummy]
+depends = ["dummy"]
+lazy = true
+lazy_bins = ["needs-dummy"]
+version = "1.0.0"
+EOF
+mise reshim
+
+echo "=== a hook's lazy shim does not install a dependency an untrusted parent lists ==="
+# a plain tool list loads without trust; nobody asked for it to be installed
+mkdir -p tools-parent/proj
+echo "dummy 1.0.0" >tools-parent/.tool-versions
+cat <<'EOF' >tools-parent/proj/mise.toml
+[tasks.setup]
+run = 'needs-dummy --version || true'
+
+[hooks]
+enter = { task = "setup" }
+EOF
+mise trust tools-parent/proj >/dev/null
+(cd tools-parent/proj && MISE_NOT_FOUND_AUTO_INSTALL=0 mise hook-env -s bash >/dev/null 2>&1)
+assert_directory_not_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
+assert_contains "mise -C tools-parent trust --show" "untrusted"
+
+echo "=== it installs the dependency once the parent is trusted ==="
+mise uninstall --all needs-dummy >/dev/null 2>&1 || true
+mise trust tools-parent >/dev/null
+output="$(cd tools-parent/proj && MISE_NOT_FOUND_AUTO_INSTALL=0 mise hook-env -s bash 2>&1)"
+assert_contains_text "$output" "needs-dummy v1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"

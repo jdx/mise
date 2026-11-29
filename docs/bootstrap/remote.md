@@ -33,6 +33,20 @@ directory, or to an inventory host's `source`. A remote dry run still connects,
 sends the project, stages mise, and inspects the host. It skips only the
 bootstrap's changes, so it is not an offline plan.
 
+mise prints one line per step it takes on the host, then everything the host's
+`mise bootstrap` prints, including its prompts:
+
+```text
+mise bootstrap remote devbox (you@devbox)
+mise devbox: uploading /home/you/project/.
+mise devbox: staging mise
+mise devbox: using mise 2026.11.0 linux-x64 (2026-11-20)
+mise devbox: running mise bootstrap
+```
+
+Add `-v` (or set `MISE_VERBOSE=1`) to also see each internal `ssh` command mise
+runs. When one of them fails, the error names the command and what it printed.
+
 ::: warning The host does not keep mise
 By default, mise runs from a temporary staging directory and removes it
 afterwards. The host keeps the tools it installed under `~/.local/share/mise`,
@@ -80,6 +94,7 @@ mise_env = ["linux", "cache"]
 | `mise_bin`          | A host                         | Local mise executable to upload                                             |
 | `remote_mise`       | A host                         | A mise already installed on the host                                        |
 | `bootstrap_command` | A host                         | Shell command that installs mise on the host                                |
+| `forward`           | `[bootstrap.remote]`           | Secret inputs to resolve on this machine and forward                        |
 
 These rules decide each host's final settings:
 
@@ -459,7 +474,8 @@ package manager.
 mise installs the executable it would otherwise have staged, then runs the
 bootstrap with it, so the host ends on the version you ran. Replacing a mise
 that is running is safe, and an identical executable is not uploaded again. A
-dry run reports the install path but uses a temporary copy.
+dry run reports whether mise is already installed at the install path; if it
+would install it, the dry run uses a temporary copy.
 
 ::: warning Protect the install directory
 mise does not use sudo to install itself, so the SSH user must be able to write
@@ -522,8 +538,54 @@ mise does not copy your local environment to the host. A local `-E` only
 changes which local config files mise reads; the host loads the environments in
 `mise_env` or `--remote-env`, or the host's own miserc `env` when neither is
 set. [Secret inputs](/bootstrap/secrets.html) set on
-this machine are not available there either. Use `--prompt-secrets` for an
+this machine are not available there either, unless
+[`[bootstrap.remote.forward]`](/bootstrap/secrets.html#forward-to-remote-hosts)
+forwards them: mise then resolves them here, from the environment or a local
+command such as `gh api ...`, and passes them to the host's bootstrap without
+putting them on a command line. Otherwise use `--prompt-secrets` for an
 attended run, or make the values available on the host.
+
+## Check hosts {#remote-status}
+
+`mise bootstrap remote status` checks inventory hosts without changing them.
+For each host it shows whether SSH connects, the host's mise version next to
+yours, the host's [last-applied record](/bootstrap.html#last-applied), and
+whether the host has drifted from the config:
+
+```sh
+mise bootstrap remote status                 # every inventory host
+mise bootstrap remote status --tag mac-ci
+mise bootstrap remote status mac2 --json
+```
+
+<!-- cli: skip -->
+
+```text
+Host  SSH  mise                         Last applied                Drift
+mac1  ok   2026.11.4 (local 2026.11.5)  bfb7b1f 2h ago by me@laptop  2 pending (package 1, service 1)
+mac2  ok   2026.11.5                    bfb7b1f 2h ago by me@laptop  clean; unknown: file 1 (needs sudo)
+```
+
+The drift column comes from `mise bootstrap plan` run on the host against the
+source you would send, so it covers what [the plan](/bootstrap.html#plan-declarative-resources)
+covers: accounts, packages, files and directories, services, the firewall,
+Compose projects, and repositories. Dotfiles, tools, and the other parts the plan
+does not cover are not checked. Like a run, `status` uploads the source and
+stages mise in a temporary directory on each host, then removes it. It checks
+each source first, as a run without `--yes` does, and refuses a source such as
+your home directory or one over the size limit.
+
+`status` never asks for a password. SSH runs with `BatchMode=yes`, and the plan
+runs with `--unprivileged`: a file, directory, or firewall that only root can
+inspect shows `unknown (needs sudo)`, unless `sudo -n` works on the host. Hosts
+are checked four at a time; change that with `--jobs`.
+
+It exits with status 1 when a host is unreachable, cannot be checked, or has
+pending changes, so a scheduled job can alert on it. A host whose only
+problem is `unknown` resources does not fail. Pass `--no-fail` to exit 0
+whatever the hosts report; an error before any host is checked, such as `ssh`
+or `tar` missing on this machine, still fails. A host that takes longer than
+`--timeout` seconds (default 600) is reported as failed.
 
 ## Adopt a configuration repository on a host {#private-configuration-repositories}
 
@@ -600,12 +662,90 @@ ongoing synchronization, for example by running `gh auth login` and
 `gh auth setup-git` there, or by setting an SSH URL with
 `mise dot origin set`.
 
+## Let hosts pull instead {#pull-mode}
+
+`mise bootstrap remote` applies a configuration when you run it, from a
+terminal where you can answer sudo. To keep a fleet converged without anyone
+at a terminal, set each host up once with
+[pull mode](/bootstrap/pull.html). A root service on the host then fetches
+the configuration repository on a timer and applies each new commit that an
+allowed SSH key signed. Once the host has a root-owned mise and the allowed
+signers file, the setup is one command over SSH:
+
+```sh
+ssh -t devbox sudo /usr/local/libexec/mise bootstrap pull install \
+  --repo https://github.com/example/fleet.git \
+  --allowed-signers /etc/mise/allowed_signers
+```
+
 ## Borrow GitHub access
 
 `mise bootstrap remote` accepts the same `--github-relay-*` flags as
 [`mise ssh`](/cli/ssh.html), which let Git and mise on the host read private
 GitHub repositories with this machine's credentials for the length of the run.
 See [GitHub relay](/bootstrap/github-relay.html).
+
+## Run a command on hosts {#remote-exec}
+
+`mise bootstrap remote exec` runs one command on inventory hosts without
+bootstrapping them. It selects hosts and connects the same way as
+`mise bootstrap remote`: by name, `--tag`, `--all`, or `--host`, with each host's
+`user`, `port`, `identity_file`, and `ssh_options`, and the `--port`, `-i`,
+`--ssh-option`, and `--connect-timeout` overrides. Nothing is uploaded, and the
+host does not need mise.
+
+```sh
+# one host
+mise bootstrap remote exec mac1 -- uptime
+
+# every host tagged mac-ci, through sudo
+mise bootstrap remote exec --tag mac-ci --sudo -- \
+  launchctl print system/dev.mise.ci.actions-runner
+
+# a terminal on the host, so sudo can ask for a password
+mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all
+
+# a secret on stdin, never in the command line
+gh auth token | mise bootstrap remote exec mac1 -- \
+  sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'
+```
+
+The command goes after `--`. mise quotes each word for the remote POSIX shell,
+so an argument with spaces, quotes, or `$` arrives exactly as given; for pipes,
+redirection, or variables expanded on the host, run `sh -c '...'` yourself.
+`--sudo` runs the command as `sudo -- <command>`.
+
+Without `-t`, sudo cannot prompt for a password, and in an unattended run mise
+sets `BatchMode=yes` as it does for a bootstrap, so a prompt fails instead of
+waiting. `--parallel` with several hosts sets it too, so their SSH passphrase
+and host-key prompts cannot fight over one terminal. `-t` asks OpenSSH for a terminal (`-tt`) when stderr is a terminal.
+
+Hosts run one after another, in the order described in
+[Select hosts](#selecting-hosts). `--parallel` runs them all at once; it cannot be
+combined with `-t`. With one host, stdin, stdout, and stderr go straight to it,
+and mise exits with the command's exit status. With more than one:
+
+- each line of output starts with the host's name, unless `-t` is given;
+- piped stdin is read once and sent to every host. With `--parallel`, it is
+  read only as fast as the slowest running host takes it. mise keeps it in a
+  temporary file for hosts that start later, up to 1 GiB; a larger input fails
+  the run, so send it to one host at a time. Stdin from a terminal
+  goes to each host in turn when they run one after another, and to none of
+  them with `--parallel`;
+- every host runs even after one fails, then mise lists each host's exit status
+  and exits with status 1 if any failed. Status 255 usually means SSH itself
+  failed, for example because the host was unreachable.
+- if the input could not be kept or replayed, the hosts may have received only
+  part of it, so mise reports that and fails, after listing each host's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never bootstraps
+an inventory host named `exec`.
+
+```text
+$ mise bootstrap remote exec --tag mac-ci -- sw_vers -productVersion
+mac1 | 15.1
+mac2 | 15.1
+```
 
 ## How a remote run works {#transport-and-staging}
 
@@ -616,15 +756,25 @@ For each host, mise:
 3. Archives the source directory locally and extracts it into the staging
    directory, or sends the repository bundle for `--adopt`.
 4. Provides mise, staged or installed as described above.
-5. Runs `mise bootstrap` from the staged project or the adopted configuration.
+5. Sends any [forwarded secrets](/bootstrap/secrets.html#forward-to-remote-hosts)
+   into a private file in the staging directory, which is read and removed
+   before mise starts (not in a dry run).
+6. Runs `mise bootstrap` from the staged project or the adopted configuration.
    From the staged project, config search stops at the staging directory, so
    a `mise.toml` that another user left in the target's `/tmp` is not loaded.
    Hooks and tasks start in the staged project, which only the SSH user can
    read; see [Run commands as another account](#run-commands-as-another-account).
    With `--adopt`, a real run starts them in the host's global configuration
    directory instead.
-6. Removes the staging directory, even after a failed bootstrap, unless you
+7. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
+
+The remote `mise bootstrap` also receives the source's Git commit and your
+`user@host`, which it keeps in its
+[last-applied record](/bootstrap.html#last-applied). For a local source it also
+receives whether the checkout had uncommitted changes; with `--adopt` it gets
+the adopted revision, without a dirty flag. Nothing else about this machine is
+sent.
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails

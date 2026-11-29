@@ -56,6 +56,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("backends switch", Write),
     ("bin-paths", Read),
     ("bootstrap", Destructive),
+    ("bootstrap __account-tools-plan", Destructive),
     ("bootstrap __apply-account-plan", Destructive),
     ("bootstrap __apply-firewall-plan", Destructive),
     ("bootstrap __apply-service-plan", Destructive),
@@ -156,9 +157,19 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap plugins", Read),
     ("bootstrap plugins apply", Write),
     ("bootstrap plugins status", Read),
+    ("bootstrap pull", Read),
+    // Installs a root service that applies a repository's bootstrap on a timer.
+    ("bootstrap pull install", Destructive),
+    // Applies a pinned repository's bootstrap, hooks and tasks as root.
+    ("bootstrap pull run", Destructive),
+    ("bootstrap pull status", Read),
+    // Removes the service, and with --purge its state and checkout.
+    ("bootstrap pull uninstall", Destructive),
     // Runs the configured bootstrap, including destructive resource states and
     // arbitrary project hooks/tasks, on another machine.
     ("bootstrap remote", Destructive),
+    // connects and plans in a staging directory it removes; changes nothing on the host
+    ("bootstrap remote status", Read),
     ("bootstrap repos", Read),
     ("bootstrap repos apply", Write),
     ("bootstrap repos status", Read),
@@ -438,6 +449,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     (
         "bootstrap __service-exec",
         "runs the command a user service declares",
+    ),
+    (
+        "bootstrap remote exec",
+        "runs an arbitrary command on remote hosts",
     ),
     ("direnv exec", "runs an arbitrary command"),
     ("doctor project", "runs project-defined diagnostic commands"),
