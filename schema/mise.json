@@ -10900,6 +10900,54 @@
             "maxLength": 32
           }
         },
+        "tools": {
+          "type": "object",
+          "description": "tools that mise bootstrap installs as another account, keyed by account name",
+          "additionalProperties": {
+            "type": "object",
+            "description": "tools that mise bootstrap installs as another account, with that account's home and environment",
+            "additionalProperties": false,
+            "properties": {
+              "tools": {
+                "type": "object",
+                "description": "tools to install for the account, keyed by tool name (options in brackets, as in \"rust[profile=minimal]\"); each value is a version or a list of versions",
+                "additionalProperties": {
+                  "description": "a version, or a list of versions",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "description": "a version, such as \"1.91.1\", \"stable\" or \"latest\""
+                    },
+                    {
+                      "type": "array",
+                      "description": "several versions to install side by side",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "minLength": 1
+                }
+              },
+              "env": {
+                "type": "object",
+                "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            }
+          },
+          "propertyNames": {
+            "description": "the name of an account on this machine",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+          }
+        },
         "settings": {
           "type": "object",
           "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
