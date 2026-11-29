@@ -1135,23 +1135,27 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
         .try_for_each(|action| match plan.platform {
             Platform::Linux => action.linux_step().run(),
             Platform::Macos => {
-                let rollback = action.macos_rollback(&DsclDirectory);
                 let mut wrote_record = false;
-                let result = action.macos_steps(&DsclDirectory).and_then(|steps| {
-                    steps.into_iter().try_for_each(|step| {
-                        let is_record = matches!(step, AccountStep::Run { .. });
-                        step.run()?;
-                        wrote_record |= is_record;
-                        Ok(())
-                    })
-                });
+                let result = action
+                    .clone()
+                    .macos_steps(&DsclDirectory)
+                    .and_then(|steps| {
+                        steps.into_iter().try_for_each(|step| {
+                            let is_record = matches!(step, AccountStep::Run { .. });
+                            step.run()?;
+                            wrote_record |= is_record;
+                            Ok(())
+                        })
+                    });
                 if result.is_err() && wrote_record {
                     // `dscl` writes a record one attribute at a time. Remove a
                     // half-created one, and any group memberships it gained, so
                     // the next run creates it again instead of seeing an
                     // account that exists. Each step is best effort, so a
                     // failed membership edit never keeps the record.
-                    for step in rollback {
+                    // Look memberships up now, after the failure, so the
+                    // groups this attempt added are among them.
+                    for step in action.macos_rollback(&DsclDirectory) {
                         if let Err(error) = step.run() {
                             warn!("failed to undo part of a partially created account: {error}");
                         }
