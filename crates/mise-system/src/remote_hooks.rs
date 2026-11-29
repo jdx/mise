@@ -189,6 +189,12 @@ impl ControllerHooks {
         prefix: Option<&str>,
         apply: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        // A host the scheduler starts after an interrupt, while another host's
+        // post-host hook still runs, never started for the hooks: it gets
+        // neither of them.
+        if mise_util::cancel::is_cancelled() {
+            return Err(mise_util::exit::request(130));
+        }
         let result = match self
             .run_phase(Phase::PreHost, Some(host), vec![], prefix)
             .await
@@ -690,6 +696,60 @@ mod tests {
             );
             assert!(mise_util::cancel::is_cancelled());
             mise_util::cancel::reset();
+        }
+
+        /// With two hosts at a time, a queued host can start while an
+        /// interrupted host's post-host hook is still running; it must get no
+        /// hooks.
+        #[tokio::test]
+        async fn a_host_started_after_an_interrupt_gets_no_hooks() {
+            let _turn = TURN.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log");
+            let hooks = hooks(&format!(
+                r#"
+                pre-host = 'echo "pre $MISE_BOOTSTRAP_REMOTE_HOST" >> {log}'
+                post-host = 'echo "post $MISE_BOOTSTRAP_REMOTE_HOST" >> {log}; if [ "$MISE_BOOTSTRAP_REMOTE_HOST" = a ]; then sleep 0.5; fi'
+                "#,
+                log = log.display()
+            ))
+            .for_run(false, vec!["a".into(), "b".into(), "c".into()]);
+            let names = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+            let schedule = crate::remote_fleet::Schedule {
+                parallel: 2,
+                max_failures: None,
+            };
+            let fatal =
+                |error: &eyre::Report| mise_util::exit::requested_exit_code(error).is_some();
+            let result = crate::remote_fleet::run_hosts(&names, schedule, fatal, |index| {
+                let hooks = &hooks;
+                let name = names[index].clone();
+                async move {
+                    let host = host(&name);
+                    hooks
+                        .around_host(&host, None, async {
+                            match index {
+                                // interrupted early; its post-host takes a while
+                                0 => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    Err(mise_util::exit::request(130))
+                                }
+                                // finishes while a's post-host runs, freeing a slot for c
+                                _ => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                    Ok(())
+                                }
+                            }
+                        })
+                        .await
+                }
+            })
+            .await;
+            mise_util::cancel::reset();
+            assert!(result.is_err());
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert!(log.contains("post a") && log.contains("post b"), "{log}");
+            assert!(!log.contains(" c"), "{log}");
         }
 
         #[tokio::test]
