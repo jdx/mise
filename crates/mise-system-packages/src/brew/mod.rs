@@ -181,7 +181,13 @@ impl BrewManager {
             );
         }
         let roots: Vec<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let closure = resolve::resolve_closure_with_taps(pkgs, tap_urls, !opts.dry_run).await?;
+        let closure = resolve::resolve_closure_with_taps(
+            pkgs,
+            tap_urls,
+            !opts.dry_run,
+            resolve::ClosurePurpose::Install,
+        )
+        .await?;
         for rf in &closure {
             if rf.on_request
                 && !roots.contains(&rf.formula.name)
