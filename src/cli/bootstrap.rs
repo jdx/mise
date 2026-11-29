@@ -4685,12 +4685,13 @@ impl BootstrapRemote {
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
             );
         }
+        // the same rule as the output prefixes below: these hosts get no terminal
         if self.prompt_secrets
             && selected.len() > 1
-            && (fleet.parallel > 1 || sudo_source.is_some())
+            && (fleet.parallel > 1 || sudo_source.is_some() || !attended)
         {
             bail!(
-                "--prompt-secrets needs the terminal on each target; with several targets, it cannot be combined with --parallel, --ask-sudo-password, or --sudo-askpass"
+                "--prompt-secrets needs the terminal on each target; with several targets, it needs an attended run without --parallel, --ask-sudo-password, or --sudo-askpass"
             );
         }
 

@@ -166,6 +166,8 @@ fn build_argv(
 /// need sudo themselves. Mirrors [`run`]'s policy without running anything:
 /// - `"interactive"`: sudo may prompt on the controlling TTY (also returned
 ///   when already root — the subprocess won't elevate at euid 0 anyway)
+/// - `"askpass"`: no TTY, but `SUDO_ASKPASS` can answer; the subprocess
+///   uses `sudo -A`
 /// - `"noninteractive"`: no TTY; the subprocess must use `sudo -n` so it
 ///   fails instead of hanging on a password prompt
 /// - `"deny"`: elevation is disabled or sudo is unavailable
@@ -181,6 +183,8 @@ pub fn subprocess_mode() -> &'static str {
         "deny"
     } else if console::user_attended_stderr() {
         "interactive"
+    } else if askpass_configured() {
+        "askpass"
     } else {
         "noninteractive"
     }

@@ -14,10 +14,13 @@
 //! own account (and root) can reach it. The password never appears in argv,
 //! in the environment, in logs, or on the host's disk.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use eyre::{Result, bail, eyre};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
@@ -348,6 +351,8 @@ mod tests {
         assert!(host.tried.borrow().is_empty());
     }
 
+    // --sudo-askpass runs `sh -c`, which only Unix controllers use
+    #[cfg(unix)]
     #[tokio::test]
     async fn askpass_command_gets_the_host_and_is_checked() {
         let host = host(false);
@@ -362,6 +367,8 @@ mod tests {
         assert_eq!(*host.tried.borrow(), ["hunter2"]);
     }
 
+    // --sudo-askpass runs `sh -c`, which only Unix controllers use
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_wrong_askpass_password_is_tried_once() {
         let host = host(false);
@@ -374,6 +381,8 @@ mod tests {
         assert_eq!(host.tried.borrow().len(), 1);
     }
 
+    // --sudo-askpass runs `sh -c`, which only Unix controllers use
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_askpass_command_is_an_error() {
         let host = host(false);

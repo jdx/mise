@@ -210,6 +210,13 @@ task command in a session of its own, so the earlier answer does not count.
    forwards back to mise on this machine. Every sudo of the run gets its answer
    there, whether a hook, a step, or a task command calls it.
 
+The answers start once mise is on the host, so they cover adopting a
+repository with `--adopt` and everything `mise bootstrap` runs, but not
+[`bootstrap_command`](#provisioning-mise-itself), which runs earlier to put mise
+there. In a run without a terminal on the host, a `bootstrap_command` that
+needs sudo must be allowed without a password (`NOPASSWD`); a single attended
+host still gets the terminal for it.
+
 A host that cannot be checked, or rejects every answer, fails before anything
 changes on it; it counts towards `--max-failures`. `--dry-run` changes nothing,
 so it does not ask. Each host is asked separately; mise never tries one host's
@@ -388,13 +395,35 @@ later changes. Without `install_mise`, mise stages into a private `mktemp -d`
 directory instead.
 :::
 
-Installing mise does not put its directory on the host's `PATH`, and mise warns
-when the login `PATH` lacks it. `~/.local/bin` is on `PATH` by default on many
-Linux distributions, but not on macOS. Add the directory in the host's shell
-startup files, for example with a
-[`[dotfiles]` line entry](/bootstrap/shell.html#put-mise-on-path-first), before
-you rely on [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html): its
-blocks call `mise` by name.
+Installing mise does not put its directory on the host's `PATH`. The run
+itself does not need it, because mise calls the installed executable by its
+full path, but `mise` by name in a new terminal or over `ssh host mise` does,
+and so do the [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)
+blocks. `~/.local/bin` is on `PATH` by default on many Linux distributions,
+but not on macOS.
+
+mise does not edit the host's shell startup files for this. After the
+bootstrap, it reads `PATH` from the SSH user's login shell. When the run
+installed or replaced mise and that `PATH` lacks the install directory, mise
+warns with a [`[dotfiles]` line entry](/dotfiles/edits.html#lines) for the
+startup file that shell reads first. On a Mac with the default zsh:
+
+```text
+WARN  /Users/admin/.local/bin/mise is not on mac-mini's login PATH, so `mise` by name does not find it there; add /Users/admin/.local/bin to PATH in the login shell's startup file, for example with this entry in the bootstrap config:
+[dotfiles]
+"~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }
+```
+
+Add the entry to the config the host bootstraps from. The next run applies it
+before the check, so the warning goes away. A run that finds the same
+executable already installed reports the missing directory only in debug
+output, so the warning appears once per install, not on every run. For bash,
+the entry names `~/.bash_profile`, `~/.bash_login`, or `~/.profile`,
+whichever the login shell reads; for fish, `~/.config/fish/config.fish`. When
+`ZDOTDIR` or `XDG_CONFIG_HOME` moves those files, or the path holds characters
+the entry cannot quote, the warning says only which directory to add. See
+[Put mise on PATH first](/bootstrap/shell.html#put-mise-on-path-first) for the
+same entries written by hand.
 
 ## Options and secrets {#bootstrap-controls-and-secrets}
 

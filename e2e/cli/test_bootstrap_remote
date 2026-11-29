@@ -311,17 +311,45 @@ assert_fail "test -e '$install_target'"
 install_out=$(mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise="$install_target" --yes --skip tools 2>&1)
 assert_succeed "test -x '$install_target'"
 # the shell activation blocks call mise by name, so only PATH can fix this
-assert_contains_text "$install_out" "$install_target is not on install.test's login PATH; add $HOME/installed bin to PATH"
+# the e2e harness sets SHELL to bash, whose login shell reads ~/.bash_profile or ~/.profile
+assert_contains_text "$install_out" "$install_target is not on install.test's login PATH, so \`mise\` by name does not find it there; add $HOME/installed bin to PATH"
+assert_contains_text "$install_out" "/mise-path\" = { line = 'export PATH=\"\$HOME/installed bin:\$PATH\"', position = \"prepend\" }"
 assert_not_contains_text "$install_out" "mise_shell_activate"
 assert_succeed "'$install_target' version"
 assert_contains "cat $ssh_log" "mise-install"
 assert_contains "cat $ssh_log" "'$install_target' --cd"
 assert_fail "test -d $remote_stage"
 
+# an unchanged install does not repeat the warning
 : >"$ssh_log"
-assert_succeed "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --yes --skip tools"
+install_out=$(mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise="$install_target" --yes --skip tools 2>&1)
+assert_not_contains_text "$install_out" "login PATH"
 assert_not_contains "cat $ssh_log" "mise-install"
 assert_contains "cat $ssh_log" "'$install_target' --cd"
+
+# a [dotfiles] entry the same run applies puts the directory on the login PATH
+# before the check, so a new install is quiet (bash reads ~/.profile when there
+# is no ~/.bash_profile)
+assert_fail "test -e '$HOME/.bash_profile'"
+if test -e "$HOME/.profile"; then
+  cp "$HOME/.profile" "$PWD/profile-before-path"
+fi
+assert_not_contains "cat '$HOME/.profile' 2>/dev/null || true" "installed bin"
+mkdir path-source
+cat >path-source/mise.toml <<'EOF'
+[dotfiles]
+"~/.profile/mise-path" = { line = 'export PATH="$HOME/installed bin:$PATH"', position = "prepend" }
+EOF
+rm "$install_target"
+install_out=$(mise bootstrap remote --host install.test --source path-source --mise-bin bin/mise --install-mise="$install_target" --yes --skip tools 2>&1)
+assert_succeed "test -x '$install_target'"
+assert_contains "cat '$HOME/.profile'" "installed bin"
+assert_not_contains_text "$install_out" "login PATH"
+if test -e "$PWD/profile-before-path"; then
+  cp "$PWD/profile-before-path" "$HOME/.profile"
+else
+  rm -f "$HOME/.profile"
+fi
 
 assert_fail "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise=relative/mise --yes"
 assert_fail "mise bootstrap remote --host install.test --source . --install-mise --remote-mise mise --yes"
