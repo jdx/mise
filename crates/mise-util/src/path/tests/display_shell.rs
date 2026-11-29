@@ -295,6 +295,20 @@ fn test_cmd_verbatim_args() {
         sv(&["/s", "/c", r#""type ".\test dir\file.txt"""#])
     );
 
+    // cmd ignores the `\"` MSVCRT quoting writes for an inner quote, so that quote would end
+    // cmd's quoting and run what follows. Every metacharacter is escaped with `^` instead, and
+    // the child still reads `\"` as a literal quote.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "echo said", &[r#"x" & echo INJECTED"#.to_string()]),
+        sv(&["/s", "/c", r#""echo said ^"x\^" ^& echo INJECTED^"""#])
+    );
+
+    // cmd expands `%VAR%` even inside quotes, so a `%` is escaped outside them.
+    assert_eq!(
+        cmd_verbatim_args(&[c()], "echo", &["%PATH%".to_string(), "a %b".to_string()]),
+        sv(&["/s", "/c", r#""echo ^%PATH^% "a "^%"b"""#])
+    );
+
     // An explicit `/s` in the shell flags is not duplicated.
     assert_eq!(
         cmd_verbatim_args(&["/s".to_string(), c()], "echo hi", &[]),

@@ -250,15 +250,18 @@ pub fn inject_powershell_no_profile(shell: &mut Vec<String>) {
 /// #9355.
 ///
 /// `script` is emitted exactly as written (it carries the user's own quoting).
-/// Forwarded `args` are separate argv values, so each is MSVCRT-quoted *inside*
-/// the outer pair (cmd passes those inner quotes through untouched) — preserving
-/// the spaces-in-forwarded-args fix from #6744 instead of splitting them.
+/// Forwarded `args` are separate argv values, so each is escaped with
+/// [`escape_arg_for_cmd_line`] *inside* the outer pair: the child still sees one
+/// argument per value (the spaces-in-forwarded-args fix from #6744), and cmd
+/// reads none of it as syntax. Quoting alone is not enough, because cmd ignores
+/// the `\"` that MSVCRT quoting writes for an inner quote, so that quote would
+/// end cmd's quoting and a following `&` would start another command.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) -> Vec<String> {
     let mut body = join_cmd_script_lines(script);
     for arg in args {
         body.push(' ');
-        body.push_str(&quote_arg_for_cmd_body(arg));
+        body.push_str(&escape_arg_for_cmd_line(arg));
     }
     let mut out: Vec<String> = Vec::with_capacity(shell_flags.len() + 2);
     if !shell_flags.iter().any(|f| f.eq_ignore_ascii_case("/s")) {
@@ -369,9 +372,10 @@ fn last_cmd_segment(line: &str) -> &str {
 }
 
 /// MSVCRT/`CommandLineToArgvW`-style quoting for a single argument, matching the
-/// rules `std::process::Command` uses on Windows. Used for forwarded args placed
-/// inside [`cmd_verbatim_args`]' outer quote pair so the *child program* (parsed
-/// by the C runtime) sees each as one argument. Quotes when needed: empty, or
+/// rules `std::process::Command` uses on Windows, so the *child program* (parsed
+/// by the C runtime) sees the value as one argument. It does not protect a value
+/// with a `"` or `%` from cmd itself: [`escape_arg_for_cmd_line`] builds on it to
+/// do that. Quotes when needed: empty, or
 /// containing whitespace, `"`, or a cmd.exe metacharacter (`& | < > ( ) ^`).
 /// The metacharacters matter because, after `cmd /s /c` strips the single outer
 /// quote pair, an unquoted `a&b` would be parsed by cmd as shell syntax rather

@@ -414,7 +414,7 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
             .join(" "),
         InlineArgsStyle::CmdCommandText => args
             .iter()
-            .map(|arg| crate::path::quote_arg_for_cmd_body(arg))
+            .map(|arg| crate::path::escape_arg_for_cmd_line(arg))
             .join(" "),
         InlineArgsStyle::SeparateArgv => return Some(script.to_string()),
         InlineArgsStyle::Unknown => {
@@ -4245,6 +4245,12 @@ mod tests {
         assert_eq!(
             append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText).unwrap(),
             r#"echo "a with space" "a&b""#
+        );
+        // An inner quote must not end cmd's quoting and expose the `&` after it.
+        let args = [r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()];
+        assert_eq!(
+            append_inline_args("echo said", &args, InlineArgsStyle::CmdCommandText).unwrap(),
+            r#"echo said ^"x\^" ^& echo INJECTED^" ^%PATH^%"#
         );
     }
 
