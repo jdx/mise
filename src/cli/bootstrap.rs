@@ -210,6 +210,14 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     prompt_secrets: bool,
 
+    /// Environment variables `mise bootstrap remote` forwarded to this run
+    ///
+    /// Their values are redacted from the start. A mise too old to know the
+    /// flag refuses it before running anything, so a forwarded secret never
+    /// reaches a mise that would print it.
+    #[usage(long, hide = true, value_name = "NAME")]
+    forwarded_env: Vec<String>,
+
     /// Ask for `[vars]` entries that declare a `prompt` and have no saved answer
     ///
     /// mise saves each answer under `$MISE_STATE_DIR`, not in any config file,
@@ -2196,6 +2204,7 @@ impl Bootstrap {
                 .as_ref()
                 .expect("enabled accounts were prepared")
         });
+        system::secrets::redact_forwarded(&config, &self.forwarded_env);
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
             let files = system::files::files_from_config(&config)?;
@@ -2589,6 +2598,7 @@ impl Bootstrap {
                     let apply_config = &apply_config;
                     // the new config may declare secrets and templates that the
                     // first one did not
+                    system::secrets::redact_forwarded(apply_config, &self.forwarded_env);
                     let secrets = system::secrets::resolve(apply_config, self.prompt_secrets)?;
                     if !self.dry_run {
                         system::files::preflight_templates(apply_config, &files, &secrets)?;

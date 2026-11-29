@@ -687,7 +687,12 @@ async fn run_staged(
             "--".into(),
         ]);
     }
-    argv.extend([mise, "--cd".to_string(), project, "bootstrap".to_string()]);
+    argv.extend([
+        mise.clone(),
+        "--cd".to_string(),
+        project,
+        "bootstrap".to_string(),
+    ]);
     if options.dry_run {
         argv.push("--dry-run".to_string());
     }
@@ -712,10 +717,26 @@ async fn run_staged(
     // A dry run changes nothing, so it needs no secret: its plan shows what a
     // secret would decide as not inspected.
     if !options.dry_run && !options.forwarded_secrets.is_empty() {
+        // A mise from before forwarding would print a forwarded value where a
+        // hook shows it. It refuses the flag that names them, so ask it first:
+        // no value is resolved or sent unless the host's mise takes the flag.
+        let probe_name = options.forwarded_secrets.envs().next().unwrap_or_default();
+        session
+            .output_async(&[&mise, "bootstrap", "--forwarded-env", probe_name, "-h"])
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "the mise on remote host '{}' ({mise}) is too old to receive forwarded secrets; update it, or set remote_mise, mise_bin, or bootstrap_command to a newer one",
+                    session.host.name
+                )
+            })?;
         let values = options
             .forwarded_secrets
             .resolve(&session.host.name)
             .await?;
+        for (name, _) in &values {
+            argv.extend(["--forwarded-env".to_string(), name.clone()]);
+        }
         let file = format!("{staging}/secrets.env");
         upload_secrets(session, &file, &values).await?;
         // The file is read and removed before mise starts, so only the

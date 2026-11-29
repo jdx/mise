@@ -122,6 +122,28 @@ fn secrets_from_config_files(
     Ok(merged)
 }
 
+/// Redacts the values of the environment variables `mise bootstrap remote`
+/// forwarded to this run (`--forwarded-env`), so no hook, task or log line
+/// prints them, whether or not this config still declares them.
+pub fn redact_forwarded(config: &Config, names: &[String]) {
+    let present: EnvMap = names
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| (name.clone(), value))
+        })
+        .collect();
+    if !present.is_empty() {
+        config.add_redactions_excluding(
+            present.keys().cloned().collect(),
+            &present,
+            &BTreeSet::new(),
+        );
+    }
+}
+
 pub fn statuses(config: &Config) -> Result<Vec<SecretStatus>> {
     Ok(declarations_from_config(config)?
         .into_iter()
@@ -675,6 +697,10 @@ const RESERVED_FORWARDED_ENV: &[&str] = &[
     "PS4",
     "HOME",
     "SHELL",
+    // the host command clears or sets these to choose the host's environments
+    "MISE_ENV",
+    "MISE_PROFILE",
+    "MISE_ENVIRONMENT",
     // the wrapper's own variable, see remote::FORWARDED_SECRETS_SCRIPT
     "__mise_forwarded_secrets",
 ];
@@ -770,6 +796,13 @@ impl ForwardedSecrets {
             .iter()
             .map(|secret| secret.declaration.name.clone())
             .collect()
+    }
+
+    /// The environment variables the forwarded secrets are set in.
+    pub fn envs(&self) -> impl Iterator<Item = &str> {
+        self.secrets
+            .iter()
+            .map(|secret| secret.declaration.env.as_str())
     }
 
     /// Fail before any host is contacted when a secret has no way to get a

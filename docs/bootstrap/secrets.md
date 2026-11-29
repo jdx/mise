@@ -179,8 +179,8 @@ to the host's name. Its standard error and input stay attached to your terminal,
 so a command can ask you to log in; trailing newlines are removed from its
 output. A value from the environment or a prompt is read once and reused for
 every host. A value can be at most 64 KiB, and it cannot go in a variable
-that changes how the host runs mise, such as `PATH`, `IFS`, `HOME`, or an
-`LD_` or `DYLD_` variable. When a command exits non-zero or prints nothing, mise stops that
+that changes how the host runs mise, such as `PATH`, `IFS`, `HOME`, `MISE_ENV`,
+or an `LD_` or `DYLD_` variable. When a command exits non-zero or prints nothing, mise stops that
 host's bootstrap and names the secret. A forwarded input with no command, unset
 on this machine, stops the run before mise connects to any host.
 
@@ -196,6 +196,9 @@ How the value travels:
   from the start of the run, so a hook command line that templates the value
   in is redacted too. Output that a hook or task prints is its own, so do not
   echo the value.
+- The host's mise must be a version that supports forwarding. mise checks it
+  before resolving the value, and stops that host's bootstrap with an error if
+  the host has an older one, which would not redact the value.
 - `--dry-run` neither runs the command nor sends a value. The host's plan shows
   templates that need the secret as not inspected.
 
