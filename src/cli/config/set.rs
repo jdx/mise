@@ -140,7 +140,13 @@ impl ConfigSet {
                 (k.to_string(), v.to_string())
             }
         };
-        let file = super::target_file(self.file, self.global, self.system, self.override_file)?;
+        let file = super::target_file(
+            self.file,
+            self.global,
+            self.system,
+            self.override_file,
+            false,
+        )?;
         let Some(file) = file else {
             bail!("No mise.toml file found");
         };
@@ -287,10 +293,11 @@ impl ConfigSet {
         let raw = config.to_string();
         ensure_within_limit(&file, &raw)?;
         MiseToml::from_str(&raw, &file)?;
-        if let Some(parent) = file.parent() {
+        let destination = crate::config::config_file::checked_write_destination(&file)?;
+        if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&file, raw)?;
+        std::fs::write(&destination, raw)?;
         Ok(())
     }
 }

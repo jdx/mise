@@ -224,3 +224,23 @@ task_secret = { value = "task-secret-token", redact = true }
 EOF
 assert_contains "mise run a" "[redacted]"
 assert_not_contains "mise run a" "task-secret-token"
+
+# Task env can read the task's own vars (https://github.com/jdx/mise/issues/16233)
+cat <<EOF >mise.toml
+[vars]
+mode = "config"
+
+[tasks.test]
+vars = { mode = "headed" }
+env = { MODE = "{{ vars.mode }}" }
+run = "echo \$MODE"
+EOF
+assert "mise run test" "headed"
+
+cat <<EOF >mise.toml
+[tasks.test]
+vars = { mode = "headed" }
+env = { MODE = "{{ vars.mode }}" }
+run = "echo \$MODE"
+EOF
+assert "mise run test" "headed"

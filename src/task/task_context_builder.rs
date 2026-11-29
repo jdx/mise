@@ -474,9 +474,15 @@ impl TaskContextBuilder {
             );
         }
 
+        // The task's own vars apply to its env, not to the config-level env above.
+        // Its vars read `{{ env.X }}` from the env the config above resolved for the task's
+        // own hierarchy, as they do when `run` is rendered.
+        let mut task_tera_ctx = tera_ctx.clone();
+        task_tera_ctx.insert("env", &env);
+        task.insert_task_vars(config, &mut task_tera_ctx).await?;
         let task_env_directives = self.build_task_env_directives(task);
         let task_env_results = self
-            .resolve_env_directives(config, &tera_ctx, &env, task_env_directives)
+            .resolve_env_directives(config, &task_tera_ctx, &env, task_env_directives)
             .await?;
 
         let task_env = self.extract_task_env(&task_env_results);

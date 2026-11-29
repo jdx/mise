@@ -137,6 +137,8 @@ export const anchorRedirects = {
   "/bootstrap/files.html#commands": "/bootstrap/files.html#preview-and-apply",
   "/bootstrap/files.html#preview-and-inspect":
     "/bootstrap/files.html#preview-and-apply",
+  "/bootstrap/firewall.html#on-macos-and-windows":
+    "/bootstrap/firewall.html#other-platforms",
   "/bootstrap/firewall.html#policy-and-rules":
     "/bootstrap/firewall.html#write-rules",
   "/bootstrap/firewall.html#preview-the-target-s-policy":

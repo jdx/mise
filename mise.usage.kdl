@@ -1562,23 +1562,23 @@ edit, use `[dotfiles]` and `mise dotfiles`.
         example "mise bootstrap files apply --dry-run" help="Show what would change"
         example "mise bootstrap files apply --yes" help="Apply without a prompt"
     }
-    cmd firewall subcommand_required=#true help="Manage the Linux host firewall from `[bootstrap.linux.firewall]`" effect=read {
+    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
         long_help #"""
-Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 
-Works with nftables, firewalld, or UFW, and keeps mise's rules separate from
-other host rules. Over SSH, mise refuses a default incoming policy of deny
-or reject unless a rule allows the current connection or the config sets
-`allow_lockout = true`. Check `apply --dry-run` before applying a policy to
-a remote machine.
+On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+separate from other host rules. On macOS it drives the Application Firewall
+with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+current connection unless the config sets `allow_lockout = true`. Check
+`apply --dry-run` before applying a policy to a remote machine.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]`" effect=destructive {
+        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]`" effect=read {
+        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if the firewall differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
