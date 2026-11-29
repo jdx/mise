@@ -35,7 +35,7 @@ use crate::{
     config, dirs, env, file, hash,
     registry::REGISTRY,
 };
-use eyre::{Result, eyre};
+use eyre::{Result, bail, eyre};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use idiomatic_version::IdiomaticVersionFile;
 use indexmap::{IndexMap, IndexSet};
@@ -2231,17 +2231,31 @@ pub(crate) fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf
 /// `path` made absolute with each `..` resolved as the system resolves it: a `..` that goes up
 /// from a link goes to the directory above where the link leads, not above the link (see
 /// [`link_left_through_parent_dir`]). A command that only reads `path` reads the file the system
-/// opens for it, the one `cat` would show. A path with no such `..` is made absolute by name.
+/// opens for it, the one `cat` would show. A path with no `..` is made absolute by name.
+///
+/// A `..` after something that is not a directory, such as `file/..` or a link to a file, fails
+/// as the system fails to open it, rather than naming the directory that holds the file.
 pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
-    if link_left_through_parent_dir(path)?.is_none() {
+    let absolute = std::path::absolute(path)?;
+    let has_parent_dir = absolute
+        .components()
+        .any(|component| component == std::path::Component::ParentDir);
+    if !has_parent_dir {
         return Ok(path.absolutize()?.to_path_buf());
     }
     let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
+    for component in absolute.components() {
         match component {
             std::path::Component::ParentDir => {
                 if config_root::is_link(&resolved) {
                     resolved = std::fs::canonicalize(&resolved)?;
+                }
+                if resolved.exists() && !resolved.is_dir() {
+                    bail!(
+                        "{} is not a directory, so {} cannot be opened",
+                        style::display_path_escaped(&resolved),
+                        style::display_path_escaped(path)
+                    );
                 }
                 resolved.pop();
             }
@@ -4419,5 +4433,18 @@ mod hashed_path_filename_tests {
         );
         assert_eq!(opened("plain/../mise.toml"), proj.join("mise.toml"));
         assert_eq!(opened("linked/mise.toml"), proj.join("linked/mise.toml"));
+
+        // the system cannot go up from a file, through a link to one or not
+        std::fs::write(root.join("outside/deep/file.toml"), "").unwrap();
+        std::fs::write(proj.join("plain/file.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/file.toml"), proj.join("file-link"))
+            .unwrap();
+        for path in ["file-link/../mise.toml", "plain/file.toml/../mise.toml"] {
+            let err = absolutize_as_opened(&proj.join(path)).unwrap_err();
+            assert!(
+                err.to_string().contains("is not a directory"),
+                "{path}: {err}"
+            );
+        }
     }
 }

@@ -475,6 +475,11 @@ assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise tasks set --path linke
 assert "cat mise.toml" "[env]"
 assert_not_contains "cat ../outside/deep/mise.toml" "description"
 printf '[env]\n' >../outside/deep/mise.toml
+# a .. after a file, or a link to one, fails as the system fails to open it
+ln -s ../outside/deep/mise.toml filelink
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file filelink/../mise.toml env 2>&1" "is not a directory"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file mise.toml/../mise.toml env 2>&1" "is not a directory"
+rm filelink
 # a .. out of a regular directory names the file it appears to
 mkdir sub
 assert "mise edit --force sub/../mise.toml"
