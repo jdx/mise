@@ -292,6 +292,9 @@ fn apply_disabled(
                 "the Application Firewall stayed on after --setglobalstate off, so no other change was made; a configuration profile may manage it"
             );
         }
+        // Turning the firewall off can clear block all on older macOS versions, where it is a
+        // global state. Setting it again would turn the firewall back on, so check again.
+        macos.validate_safety(Some(&live))?;
     }
     for args in macos.commands(&live) {
         socketfilterfw(&args)?;
