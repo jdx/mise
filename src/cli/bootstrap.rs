@@ -604,6 +604,74 @@ fn require_checkout_on_branch(checkout: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// The last-applied record a successful `mise bootstrap` apply writes; see
+/// [`system::last_applied`].
+mod last_applied_record {
+    use super::*;
+    use system::last_applied::{LastApplied, Source, StepCounts};
+
+    struct Captured {
+        steps: indexmap::IndexMap<String, StepCounts>,
+        config_hash: String,
+    }
+
+    static CAPTURED: std::sync::Mutex<Option<Captured>> = std::sync::Mutex::new(None);
+
+    /// Before the run changes anything: count resources by kind from the
+    /// resource plan, which never asks for a password here, and hash the
+    /// config files being applied.
+    pub(super) async fn capture_steps(
+        config: &Arc<Config>,
+        secrets: &system::secrets::SecretValues,
+        skip: &HashSet<BootstrapPart>,
+    ) {
+        let config_hash =
+            system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path));
+        crate::ui::sudo::set_inspection_without_prompt(true);
+        let plan =
+            system::resources::plan(config, secrets, !skip.contains(&BootstrapPart::Firewall))
+                .await;
+        crate::ui::sudo::set_inspection_without_prompt(false);
+        let steps = plan.and_then(|plan| {
+            let output = plan.output()?;
+            Ok(system::last_applied::steps_from_plan(
+                output
+                    .resources
+                    .iter()
+                    .filter(|resource| !bootstrap_resource_is_skipped(&resource.id, skip))
+                    .map(|resource| (resource.id.kind.as_str(), resource.action)),
+            ))
+        });
+        let steps = steps.unwrap_or_else(|error| {
+            debug!("bootstrap: no resource counts for the last-applied record: {error:#}");
+            Default::default()
+        });
+        *CAPTURED.lock().unwrap() = Some(Captured { steps, config_hash });
+    }
+
+    /// After a successful apply. A failure to write is a warning: the run
+    /// itself succeeded.
+    pub(super) async fn write(only: Vec<String>, skip: Vec<String>) {
+        let Some(captured) = CAPTURED.lock().unwrap().take() else {
+            return;
+        };
+        let mut record = LastApplied::new(
+            env!("CARGO_PKG_VERSION"),
+            chrono::Utc::now(),
+            crate::env::MISE_ENV.clone(),
+            captured.config_hash,
+        );
+        record.only = only;
+        record.skip = skip;
+        record.source = Source::from_env();
+        record.steps = captured.steps;
+        match system::last_applied::write(&record) {
+            Ok(path) => debug!("bootstrap: recorded this run in {}", path.display()),
+            Err(error) => warn!("could not record this bootstrap run: {error:#}"),
+        }
+    }
+}
+
 fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<BootstrapPart>) -> bool {
     let part = match resource.kind.as_str() {
         "package" => BootstrapPart::Packages,
@@ -733,12 +801,30 @@ enum Commands {
         "mise bootstrap status --missing",
         help = "Exit with status 1 if anything differs from the config"
     ),
-    example("mise bootstrap status --json", help = "Print the state as JSON")
+    example("mise bootstrap status --json", help = "Print the state as JSON"),
+    example(
+        "mise bootstrap status --last-applied",
+        help = "Show only when bootstrap last applied, by whom, and what it changed"
+    )
 )]
 struct BootstrapStatus {
     /// Output in JSON format
     #[usage(long, short = 'J')]
     json: bool,
+
+    /// Show only the record of the last successful `mise bootstrap` apply
+    ///
+    /// Every apply that finishes without an error records the mise version,
+    /// time, user, config environments, a hash of the loaded config files, the
+    /// source commit for a `mise bootstrap remote` run, and resource counts per
+    /// kind. The record is kept in `/var/db/mise/bootstrap/last-applied.json`
+    /// (macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
+    /// can write there without a password prompt, and in
+    /// `$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
+    /// shown. With `--json`, prints `null` when there is none. Config is not
+    /// loaded.
+    #[usage(long, verbatim_doc_comment)]
+    last_applied: bool,
 
     /// Exit with status 1 if anything differs from the config (all entries are still listed)
     #[usage(long, verbatim_doc_comment)]
@@ -785,6 +871,15 @@ struct BootstrapPlan {
     /// Prompt securely for missing bootstrap secret inputs
     #[usage(long)]
     prompt_secrets: bool,
+
+    /// Never ask for a sudo password; report state only root can read as unknown
+    ///
+    /// Files, directories, and the firewall that only root can inspect show
+    /// `unknown (needs sudo)` instead, unless mise runs as root or `sudo -n`
+    /// already works (a NOPASSWD rule or cached credentials).
+    /// `mise bootstrap remote status` plans hosts this way.
+    #[usage(long)]
+    unprivileged: bool,
 }
 
 /// Remove what a config environment's bootstrap sections created
@@ -1278,6 +1373,9 @@ struct BootstrapComposeStatus {
     )
 )]
 struct BootstrapRemote {
+    #[usage(subcommand)]
+    command: Option<BootstrapRemoteCommands>,
+
     /// Adopt global configuration or shared dotfile history on each target
     #[usage(long, value_name = "GIT_URL|OWNER/REPO", conflicts = ["source", "copy_link", "copy_links", "exclude"])]
     adopt: Option<String>,
@@ -1457,6 +1555,81 @@ struct BootstrapRemote {
     /// End borrowed access after a duration such as `1h`; `0s` lasts the whole run (needs `--github-relay-read-only`)
     #[usage(long, value_name = "DURATION")]
     github_relay_max_duration: Option<String>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapRemoteCommands {
+    Status(BootstrapRemoteStatus),
+}
+
+/// Check inventory hosts without changing them
+///
+/// For each host in `[bootstrap.remote.hosts]`, shows whether it answers over
+/// SSH, its mise version next to this one, the record of its last successful
+/// bootstrap (source commit, age, and who applied it), and whether it has
+/// drifted from the config: a `mise bootstrap plan` taken on the host, with
+/// the number of pending changes per resource kind.
+///
+/// Like `mise bootstrap remote`, it uploads the source and stages mise in a
+/// temporary directory on each host, then removes them. It never asks for a
+/// password: SSH runs in batch mode, and resources only root can inspect show
+/// `unknown (needs sudo)` unless `sudo -n` works on the host. Hosts are
+/// checked in parallel, up to `--jobs` at a time.
+///
+/// Selects hosts by name, `--tag`, or `--all`; with none of them, every
+/// inventory host. Exits with status 1 when a host is unreachable, cannot be
+/// checked, or has pending changes, unless `--no-fail` is given. A host with
+/// only unknown resources does not fail.
+///
+/// The plan covers what `mise bootstrap plan` covers; dotfiles, tools, and the
+/// other parts it does not plan are not checked for drift.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example("mise bootstrap remote status", help = "Check every inventory host"),
+    example(
+        "mise bootstrap remote status --tag mac-ci",
+        help = "Check the hosts tagged mac-ci"
+    ),
+    example(
+        "mise bootstrap remote status mac2 --json",
+        help = "Print one host's status as JSON"
+    )
+)]
+struct BootstrapRemoteStatus {
+    /// Inventory host names from `[bootstrap.remote.hosts]`
+    #[usage(value_name = "TARGET")]
+    targets: Vec<String>,
+
+    /// Select every inventory host (the default when no host or tag is given)
+    #[usage(long)]
+    all: bool,
+
+    /// Select configured hosts with this tag; repeat to match any tag
+    #[usage(long, value_name = "TAG")]
+    tag: Vec<String>,
+
+    /// SSH connection timeout in seconds
+    #[usage(long, value_name = "SECONDS", default_value_t = 10, default = "10")]
+    connect_timeout: u16,
+
+    /// How many hosts to check at once
+    #[usage(
+        long,
+        short = 'j',
+        value_name = "N",
+        default_value_t = 4,
+        default = "4"
+    )]
+    jobs: usize,
+
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit 0 even when a host is unreachable or has drifted
+    #[usage(long)]
+    no_fail: bool,
 }
 
 /// Inspect bootstrap secret inputs without revealing their values
@@ -2169,6 +2342,22 @@ impl Bootstrap {
         {
             system::history::sync::run::bootstrap_completed();
         }
+        if let Ok(summary) = &result
+            && !self.dry_run
+            && !is_declined(summary)
+        {
+            last_applied_record::write(
+                self.only
+                    .iter()
+                    .map(|arg| bootstrap_part_name(&arg.part))
+                    .collect(),
+                self.skip
+                    .iter()
+                    .map(|arg| bootstrap_part_name(&arg.part))
+                    .collect(),
+            )
+            .await;
+        }
         result.map(|_| ())
     }
 
@@ -2197,6 +2386,9 @@ impl Bootstrap {
                 .expect("enabled accounts were prepared")
         });
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
+        if !self.dry_run {
+            last_applied_record::capture_steps(&config, &secrets, &skip).await;
+        }
         if !self.dry_run && !skip.contains(&BootstrapPart::Dotfiles) {
             let files = system::files::files_from_config(&config)?;
             system::files::preflight_templates(&config, &files, &secrets)?;
@@ -3867,6 +4059,9 @@ impl Commands {
 
 impl BootstrapPlan {
     async fn run(self) -> Result<()> {
+        if self.unprivileged {
+            crate::ui::sudo::set_inspection_without_prompt(true);
+        }
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut plan = system::resources::plan(&config, &secrets, true).await?;
@@ -4593,6 +4788,15 @@ impl BootstrapSecrets {
 
 impl BootstrapRemote {
     async fn run(self) -> Result<()> {
+        if let Some(BootstrapRemoteCommands::Status(status)) = self.command {
+            if !self.targets.is_empty() || self.all || !self.tag.is_empty() || !self.host.is_empty()
+            {
+                bail!(
+                    "select hosts after `status`, for example `mise bootstrap remote status --tag mac-ci`"
+                );
+            }
+            return status.run().await;
+        }
         warn_legacy_part_aliases(&self.only, &self.skip);
         crate::ui::ctrlc::exit_on_ctrl_c(false);
         let relay = crate::github_relay::Scope::from_flags(
@@ -4742,6 +4946,54 @@ impl BootstrapRemote {
     }
 }
 
+impl BootstrapRemoteStatus {
+    async fn run(self) -> Result<()> {
+        use futures_util::StreamExt as _;
+
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        if self.connect_timeout == 0 {
+            bail!("--connect-timeout must be greater than zero");
+        }
+        if self.jobs == 0 {
+            bail!("--jobs must be greater than zero");
+        }
+        let config = Config::get().await?;
+        let config_excludes = system::remote::excludes_from_config(&config);
+        let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
+        if inventory.is_empty() {
+            bail!("no remote hosts configured; add [bootstrap.remote.hosts]");
+        }
+        let all = self.all || (self.targets.is_empty() && self.tag.is_empty());
+        let selected = select_remote_inventory(&inventory, &self.targets, all, &self.tag)?;
+        if selected.is_empty() {
+            bail!("no inventory host has the tag {}", self.tag.join(" or "));
+        }
+        let connect_timeout = self.connect_timeout;
+        let statuses = futures_util::stream::iter(selected.values())
+            .map(|host| system::remote::status(host, connect_timeout))
+            .buffered(self.jobs)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&statuses)?);
+        } else {
+            let now = chrono::Utc::now();
+            let mut table =
+                MiseTable::new(false, &["Host", "SSH", "mise", "Last applied", "Drift"]);
+            for status in &statuses {
+                table.add_row(status.row(now));
+            }
+            table.print()?;
+        }
+        if !self.no_fail && statuses.iter().any(|status| status.is_failure()) {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
 fn select_remote_inventory(
     inventory: &indexmap::IndexMap<String, system::remote::RemoteHost>,
     targets: &[String],
@@ -4847,19 +5099,41 @@ impl BootstrapStatusReport {
 
 impl BootstrapStatus {
     async fn run(self) -> Result<()> {
+        let last_applied = system::last_applied::read_latest();
+        if self.last_applied {
+            if self.json {
+                miseprintln!("{}", serde_json::to_string_pretty(&last_applied)?);
+            } else if let Some(record) = &last_applied {
+                miseprintln!("{}", record.describe(chrono::Utc::now()));
+            } else {
+                info!("bootstrap has not been applied on this machine");
+            }
+            return Ok(());
+        }
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let report = self.collect(&config, &secrets).await?;
+        let mut report = self.collect(&config, &secrets).await?;
         if self.json {
+            report
+                .json
+                .insert("last_applied".to_string(), json!(last_applied));
             miseprintln!("{}", serde_json::to_string_pretty(&report.json)?);
-        } else if report.rows.is_empty() {
-            info!("nothing configured for bootstrap");
         } else {
-            let mut table = MiseTable::new(false, &["Part", "Item", "Current", "State"]);
-            for row in report.rows {
-                table.add_row(row);
+            if report.rows.is_empty() {
+                info!("nothing configured for bootstrap");
+            } else {
+                let mut table = MiseTable::new(false, &["Part", "Item", "Current", "State"]);
+                for row in report.rows {
+                    table.add_row(row);
+                }
+                table.print()?;
             }
-            table.print()?;
+            match &last_applied {
+                Some(record) => {
+                    miseprintln!("Last applied {}", record.describe(chrono::Utc::now()))
+                }
+                None => miseprintln!("Last applied: never"),
+            }
         }
         if self.missing && report.any_missing {
             return Err(crate::request_exit(1));

@@ -312,6 +312,43 @@ set. [Secret inputs](/bootstrap/secrets.html) set on
 this machine are not available there either. Use `--prompt-secrets` for an
 attended run, or make the values available on the host.
 
+## Check hosts {#remote-status}
+
+`mise bootstrap remote status` checks inventory hosts without changing them.
+For each host it shows whether SSH connects, the host's mise version next to
+yours, the host's [last-applied record](/bootstrap.html#last-applied), and
+whether the host has drifted from the config:
+
+```sh
+mise bootstrap remote status                 # every inventory host
+mise bootstrap remote status --tag mac-ci
+mise bootstrap remote status mac2 --json
+```
+
+<!-- cli: skip -->
+
+```text
+Host  SSH  mise                         Last applied                Drift
+mac1  ok   2026.11.4 (local 2026.11.5)  bfb7b1f 2h ago by me@laptop  2 pending (package 1, service 1)
+mac2  ok   2026.11.5                    bfb7b1f 2h ago by me@laptop  clean; unknown: file 1 (needs sudo)
+```
+
+The drift column comes from `mise bootstrap plan` run on the host against the
+source you would send, so it covers what [the plan](/bootstrap.html#plan-declarative-resources)
+covers: accounts, packages, files and directories, services, the firewall,
+Compose projects, and repositories. Dotfiles, tools, and the other parts the plan
+does not cover are not checked. Like a run, `status` uploads the source and
+stages mise in a temporary directory on each host, then removes it.
+
+`status` never asks for a password. SSH runs with `BatchMode=yes`, and the plan
+runs with `--unprivileged`: a file, directory, or firewall that only root can
+inspect shows `unknown (needs sudo)`, unless `sudo -n` works on the host. Hosts
+are checked four at a time; change that with `--jobs`.
+
+It exits with status 1 when a host is unreachable, cannot be checked, or has
+pending changes, so a scheduled job can alert on it. A host whose only
+problem is `unknown` resources does not fail. Pass `--no-fail` to always exit 0.
+
 ## Adopt a configuration repository on a host {#private-configuration-repositories}
 
 `--adopt` installs a configuration repository on each host instead of sending a
@@ -412,6 +449,11 @@ For each host, mise:
    directory instead.
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
+
+The remote `mise bootstrap` also receives the source directory's Git commit,
+whether it had uncommitted changes, and your `user@host`, which it keeps in its
+[last-applied record](/bootstrap.html#last-applied). Nothing else about this
+machine is sent.
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails

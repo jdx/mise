@@ -79,6 +79,7 @@ pub mod git_prerequisites;
 pub mod history;
 pub mod hooks;
 pub mod host;
+pub mod last_applied;
 pub mod launchd;
 pub mod login_items;
 pub mod login_shell;
@@ -93,6 +94,7 @@ pub use packages::options::{
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
 pub mod remote_repository;
+pub mod remote_status;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;

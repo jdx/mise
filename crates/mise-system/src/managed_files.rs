@@ -108,6 +108,10 @@ pub(crate) enum PrivilegedAction {
     },
 }
 
+/// The current state of a resource that only root can inspect, in a plan
+/// that may not ask for a password.
+pub const NEEDS_SUDO: &str = "unknown (needs sudo)";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PrivilegedPlan {
     pub actions: Vec<PrivilegedAction>,
@@ -187,6 +191,9 @@ enum PathInspection {
     UntrustedParent {
         symlink: PathBuf,
     },
+    /// Only root can read the path, and this run may not ask for a password
+    /// (`mise bootstrap plan --unprivileged`). Never produced by the helper.
+    NeedsElevation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1284,6 +1291,50 @@ fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
     }
 }
 
+/// Write `content` to `path` as a root-owned file, creating `directories`
+/// (root-owned, mode 0755) first. Runs the writes directly as root, and
+/// otherwise through the `__apply-system-plan` helper, which elevates.
+#[cfg(unix)]
+pub fn write_root_owned_file(directories: &[PathBuf], path: &Path, content: &str) -> Result<()> {
+    let mut actions = directories
+        .iter()
+        .map(|directory| PrivilegedAction::CreateDirectory {
+            path: directory.clone(),
+            owner: Some("root".to_string()),
+            group: None,
+            mode: 0o755,
+            replace: false,
+        })
+        .collect::<Vec<_>>();
+    actions.push(PrivilegedAction::WriteFile {
+        path: path.to_path_buf(),
+        content: content.to_string(),
+        owner: Some("root".to_string()),
+        group: None,
+        mode: 0o644,
+        replace: true,
+    });
+    if runs_as_root() {
+        for action in actions {
+            action.apply()?;
+        }
+        return Ok(());
+    }
+    let input = serde_json::to_vec(&PrivilegedPlan { actions })?;
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    crate::sudo::run_with_input(
+        &executable,
+        &[
+            "--no-config".to_string(),
+            "--no-env".to_string(),
+            "--no-hooks".to_string(),
+            "bootstrap".to_string(),
+            "__apply-system-plan".to_string(),
+        ],
+        &input,
+    )
+}
+
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     let plan: PrivilegedPlan = serde_json::from_reader(std::io::stdin().lock())?;
     for action in plan.actions {
@@ -1396,6 +1447,12 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
         .as_ref()
         .ok_or_else(|| eyre!("managed file was not inspected: {}", request.path.display()))?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (ManagedState::Absent, PathInspection::Missing) => Ok(ResourcePlan::new(
             id,
             "absent",
@@ -1527,6 +1584,19 @@ fn inspect_paths(
     if privileged.is_empty() {
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        for target in targets {
+            match target {
+                Target::File(index) => {
+                    files[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+                Target::Directory(index) => {
+                    directories[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+            }
+        }
+        return Ok(());
+    }
     let input = serde_json::to_vec(&PrivilegedInspectionPlan { paths: privileged })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
     let output = crate::sudo::run_with_input_output(
@@ -1571,6 +1641,12 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
         )
     })?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (_, PathInspection::UntrustedParent { symlink }) => Ok(ResourcePlan::new(
             id,
             format!("unknown ({})", untrusted_parent_reason(symlink)),

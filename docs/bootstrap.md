@@ -243,6 +243,7 @@ defaults, LaunchAgents, systemd user units, the login shell, tools, or the
 mise bootstrap plan
 mise bootstrap plan --json
 mise bootstrap plan --detailed-exitcode
+mise bootstrap plan --unprivileged   # never ask for sudo; root-only state is unknown
 ```
 
 With `--detailed-exitcode`, the exit code reports what the plan found:
@@ -265,6 +266,7 @@ mise reports it instead of skipping it, so you can resolve it by hand.
 mise bootstrap status
 mise bootstrap status --missing   # exit 1 if anything differs from the config
 mise bootstrap status --json
+mise bootstrap status --last-applied   # only the record of the last apply
 ```
 
 `status` lists every configured part, the tools in `[tools]`, and the system
@@ -274,6 +276,45 @@ subcommand, such as `mise bootstrap packages status`, and
 [`mise dot status`](/cli/dotfiles/status.html) covers dotfiles and their
 history. The exception is `[bootstrap.settings]` plugin sections, which only
 [`mise bootstrap settings status`](/bootstrap/settings-plugins.html) checks.
+
+### Last applied {#last-applied}
+
+Every `mise bootstrap` that applies changes and finishes without an error,
+including one started by [`mise bootstrap remote`](/bootstrap/remote.html),
+writes a small record of the run. `mise bootstrap status` ends with it, and
+`--last-applied` shows only the record:
+
+```sh
+mise bootstrap status --last-applied
+mise bootstrap status --last-applied --json
+```
+
+<!-- cli: skip -->
+
+```text
+2h ago (2026-11-28T21:03:00Z) by me@laptop with mise 2026.11.5, env mac-ci, commit bfb7b1f: 3 changed, 41 unchanged
+```
+
+The record holds the mise version, the time, the user who applied it, the
+selected config environments, a hash of the loaded config files, the parts
+named by `--only` or `--skip`, and resource counts per kind (changed,
+unchanged, and unknown) from the plan taken just before the run. A remote run
+adds the source's Git commit, whether the checkout was dirty, and the
+`user@host` that started it. It never holds secrets or file contents. A dry
+run or a failed run writes nothing.
+
+mise writes it to a root-owned file when it can do so without a password
+prompt, that is when it runs as root or `sudo -n` works (for example right
+after the run used sudo):
+
+| Platform | Location                                    |
+| -------- | ------------------------------------------- |
+| macOS    | `/var/db/mise/bootstrap/last-applied.json`  |
+| Linux    | `/var/lib/mise/bootstrap/last-applied.json` |
+
+Otherwise it goes to `$MISE_STATE_DIR/bootstrap/last-applied.json`, normally
+`~/.local/state/mise/bootstrap/last-applied.json`. Readers show whichever is
+newer.
 
 ### Follow-up items
 

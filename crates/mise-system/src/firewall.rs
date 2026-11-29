@@ -215,6 +215,18 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
         });
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        request.inspection = Some(FirewallInspection {
+            backend: None,
+            managed: false,
+            exact: false,
+            active: false,
+            reason: Some("needs sudo".to_string()),
+            current_rules: None,
+            preview: None,
+        });
+        return Ok(());
+    }
     let input = serde_json::to_vec(request)?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
     let output = crate::sudo::run_with_input_output(

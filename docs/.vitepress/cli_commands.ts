@@ -339,6 +339,11 @@ export const commands: { [key: string]: Command } = {
       },
       remote: {
         hide: false,
+        subcommands: {
+          status: {
+            hide: false,
+          },
+        },
       },
       repos: {
         hide: false,

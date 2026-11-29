@@ -80,6 +80,51 @@ fn is_sudo(elevator: &str) -> bool {
         .is_some_and(|name| name == "sudo")
 }
 
+static NO_PROMPT_INSPECTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// While on, read-only inspections that need root skip themselves instead of
+/// elevating, unless elevation works without asking for a password. Used by
+/// `mise bootstrap plan --unprivileged`, which `mise bootstrap remote status`
+/// runs on hosts with nobody at a terminal, and by the plan a bootstrap takes
+/// for its last-applied record. Changes are never made in this mode: turn it
+/// off before applying anything.
+pub fn set_inspection_without_prompt(on: bool) {
+    NO_PROMPT_INSPECTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an inspection that needs root should be reported as unknown
+/// rather than run, under [`set_inspection_without_prompt`].
+pub fn inspection_needs_prompt() -> bool {
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed) && !elevates_without_prompt()
+}
+
+/// Whether this process can run a command as root without anyone typing a
+/// password: it is root, or sudo is allowed and `sudo -n true` succeeds (a
+/// NOPASSWD rule or cached credentials). doas and run0 cannot be probed this
+/// way, so they count as needing a prompt. The answer is checked once.
+pub fn elevates_without_prompt() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        if is_root() {
+            return true;
+        }
+        if elevation_disabled() || !Settings::get().system_packages.sudo {
+            return false;
+        }
+        let elevator = elevator();
+        is_sudo(&elevator)
+            && mise_util::file::which(&elevator).is_some()
+            && Command::new(&elevator)
+                .args(["-n", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+    })
+}
+
 /// The argv that [`run`] would execute, including the `sudo` prefix when
 /// elevation would be used. For logging and `--dry-run`.
 pub fn argv(program: &str, args: &[String]) -> Vec<String> {
