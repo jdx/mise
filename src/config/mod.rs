@@ -8210,6 +8210,25 @@ fn collect_task_files_within(
     collect_task_files_with_limit(root, excludes, bounds, TASK_DIR_ENTRY_LIMIT)
 }
 
+/// Whether the task directory walk leaves out `path`, an entry below its root, and everything
+/// below it: a hidden entry, one under `excludes`, or a link to a directory outside `bounds`.
+/// `is_symlinked_dir` says `path` is a link that resolves to a directory.
+fn task_walk_skips_entry(
+    path: &Path,
+    is_symlinked_dir: bool,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        || excludes
+            .iter()
+            .any(|exclude| file::path_starts_with_resolved(path, exclude))
+        // Only a link leaves the directory it is in: below a directory that stays inside the
+        // bounds, anything else does too.
+        || (is_symlinked_dir && skip_task_file_outside(path, bounds))
+}
+
 fn collect_task_files_with_limit(
     root: &Path,
     excludes: &[PathBuf],
@@ -8222,15 +8241,12 @@ fn collect_task_files_with_limit(
         // skip hidden directories (if the root is hidden that's ok)
         .filter_entry(|entry| {
             entry.path() == root
-                || (!entry.file_name().to_string_lossy().starts_with('.')
-                    && !excludes
-                        .iter()
-                        .any(|exclude| file::path_starts_with_resolved(entry.path(), exclude))
-                    // Only a link leaves the directory it is in: below a directory that stays
-                    // inside the bounds, anything else does too.
-                    && !(entry.path_is_symlink()
-                        && entry.file_type().is_dir()
-                        && skip_task_file_outside(entry.path(), bounds)))
+                || !task_walk_skips_entry(
+                    entry.path(),
+                    entry.path_is_symlink() && entry.file_type().is_dir(),
+                    excludes,
+                    bounds,
+                )
         });
     let mut files = vec![];
     for (visited, entry) in walk.enumerate() {
@@ -8305,40 +8321,144 @@ fn select_task_include_files(
         path,
         require_trust,
     };
-    let is_toml = |p: &Path| p.extension().map(|e| e == "toml").unwrap_or(false);
-    let mut files = TaskIncludeFiles {
-        toml_files: vec![],
-        scripts: vec![],
+    let (toml_files, scripts): (Vec<_>, Vec<_>) =
+        list_task_include_files(root, excludes, bounds, |_| true)?
+            .into_iter()
+            .partition(|p| is_task_toml(p));
+    Ok(TaskIncludeFiles {
+        toml_files: toml_files.into_iter().map(include_file).collect(),
+        scripts: scripts.into_iter().map(include_file).collect(),
+    })
+}
+
+/// The TOML task files of [`select_task_include_files`], with no script opened to see whether
+/// it is one.
+fn select_task_include_toml_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    require_trust: bool,
+) -> Result<Vec<TaskIncludeFile>> {
+    Ok(
+        list_task_include_files(root, excludes, bounds, is_task_toml)?
+            .into_iter()
+            .map(|path| TaskIncludeFile {
+                path,
+                require_trust,
+            })
+            .collect(),
+    )
+}
+
+/// Whether [`select_task_include_files`] lists `path`, an absolute path, among the scripts of
+/// the include path `root`. Only `path` and the directories it is in are looked at, so no other
+/// file in the directory is read: a large one is not walked, and on Windows no other file is
+/// opened to look for a shebang. `path` is judged by the walk's own filters, so it counts only
+/// where the walk would reach it.
+fn task_include_selects_script(
+    root: &Path,
+    path: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> bool {
+    if is_task_path_excluded(root, excludes)
+        || skip_task_file_outside(root, bounds)
+        || !root.is_dir()
+        || is_task_toml(path)
+        || !path.is_file()
+    {
+        return false;
+    }
+    let Ok(relative) = root.absolutize().map_err(|_| ()).and_then(|root| {
+        path.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(|_| ())
+    }) else {
+        return false;
     };
+    let Ok(root_dir) = root.canonicalize() else {
+        return false;
+    };
+    let excludes = task_include_dir_excludes(excludes);
+    let components = relative.components().collect::<Vec<_>>();
+    let mut entry = root.to_path_buf();
+    let mut dirs = vec![root_dir];
+    for (i, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        entry.push(name);
+        let is_dir = i + 1 < components.len();
+        let is_link = entry
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if task_walk_skips_entry(&entry, is_link && is_dir, &excludes, bounds) {
+            return false;
+        }
+        if is_dir {
+            // The walk does not descend a link back into a directory it is already in.
+            let Ok(dir) = entry.canonicalize() else {
+                return false;
+            };
+            if dirs.contains(&dir) {
+                return false;
+            }
+            dirs.push(dir);
+        }
+    }
+    !components.is_empty() && task_include_file_kept(root, &entry, bounds)
+}
+
+fn is_task_toml(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "toml")
+}
+
+/// `excludes` and the `task.disable_paths` setting, which a task directory walk skips.
+fn task_include_dir_excludes(excludes: &[PathBuf]) -> Vec<PathBuf> {
+    Settings::get()
+        .task
+        .disable_paths
+        .iter()
+        .chain(excludes)
+        .cloned()
+        .collect()
+}
+
+/// Whether a file the walk of the task include directory `root` found is a task file: one that
+/// resolves inside `bounds`, and a TOML file not named like a mise config or an executable.
+fn task_include_file_kept(root: &Path, path: &Path, bounds: Option<&[PathBuf]>) -> bool {
+    // Where a file resolves is checked first: on Windows, `is_executable` opens a file with no
+    // known extension to look for a shebang, and one outside the project is not to be read.
+    !skip_task_file_outside(path, bounds)
+        && match is_task_toml(path) {
+            true => !is_mise_config_file_in_task_include(root, path),
+            false => file::is_executable(path),
+        }
+}
+
+/// The files [`select_task_include_files`] selects, in load order, of those `wanted` keeps.
+/// `wanted` is asked first, so a file it drops is never opened.
+fn list_task_include_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
     if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
-        return Ok(files);
+        return Ok(vec![]);
     }
-    if root.is_file() && is_toml(root) {
-        files.toml_files.push(include_file(root.to_path_buf()));
-    } else if root.is_dir() {
-        let all_excludes = Settings::get()
-            .task
-            .disable_paths
-            .iter()
-            .chain(excludes)
-            .cloned()
-            .collect::<Vec<_>>();
-        let (toml_files, scripts): (Vec<_>, Vec<_>) =
-            collect_task_files_within(root, &all_excludes, bounds)?
-                .into_iter()
-                // Where a file resolves is checked first: on Windows, `is_executable` opens a
-                // file with no known extension to look for a shebang, and one outside the
-                // project is not to be read.
-                .filter(|p| !skip_task_file_outside(p, bounds))
-                .filter(|p| match is_toml(p) {
-                    true => !is_mise_config_file_in_task_include(root, p),
-                    false => file::is_executable(p),
-                })
-                .partition(|p| is_toml(p));
-        files.toml_files = toml_files.into_iter().map(include_file).collect();
-        files.scripts = scripts.into_iter().map(include_file).collect();
+    if root.is_file() && is_task_toml(root) {
+        return Ok(vec![root.to_path_buf()]);
     }
-    Ok(files)
+    if !root.is_dir() {
+        return Ok(vec![]);
+    }
+    Ok(
+        collect_task_files_within(root, &task_include_dir_excludes(excludes), bounds)?
+            .into_iter()
+            .filter(|p| wanted(p) && task_include_file_kept(root, p, bounds))
+            .collect(),
+    )
 }
 
 async fn load_tasks_includes(
@@ -8557,6 +8677,10 @@ fn declared_task_roots(config_files: &ConfigMap) -> Vec<DeclaredTaskRoot<'_>> {
             &local_config_files,
             TaskConfigEntries::Literal,
         ) else {
+            // A templated exclude cascading from a parent fails the read, and the root is left
+            // out on purpose: resolving the exclude would render a template while approving, and
+            // ignoring it could approve a script through a file discovery excludes. A script
+            // only that root names is then approved as a config, as before this scan.
             continue;
         };
         push_declared_task_roots(&mut roots, &dir, configs, cascaded_task_config, None);
@@ -8685,22 +8809,25 @@ fn task_root_declares_script(
             )
         })
         .any(|include| {
-            let Ok(files) = select_task_include_files(
-                &include,
-                &plan.excludes,
-                plan.bounds.as_deref(),
-                plan.require_local_task_include_trust,
-            ) else {
-                return false;
-            };
             // A file with a config's name is never taken for a script here.
-            files.scripts.iter().any(|script| {
-                !has_own_config_filename(&script.path)
-                    && script.path.absolutize().is_ok_and(|script| script == path)
-            }) || files
-                .toml_files
-                .iter()
-                .any(|toml_file| task_toml_names_script(toml_file, &root.dir, path))
+            (!has_own_config_filename(path)
+                && task_include_selects_script(
+                    &include,
+                    path,
+                    &plan.excludes,
+                    plan.bounds.as_deref(),
+                ))
+                || select_task_include_toml_files(
+                    &include,
+                    &plan.excludes,
+                    plan.bounds.as_deref(),
+                    plan.require_local_task_include_trust,
+                )
+                .is_ok_and(|toml_files| {
+                    toml_files
+                        .iter()
+                        .any(|toml_file| task_toml_names_script(toml_file, &root.dir, path))
+                })
         })
 }
 
