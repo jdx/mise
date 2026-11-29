@@ -41,6 +41,8 @@ pub struct RemoteHost {
     pub mise_bin: Option<PathBuf>,
     pub remote_mise: Option<String>,
     pub bootstrap_command: Option<String>,
+    /// This host's own health check for a rolling apply
+    pub health_check: Option<mise_config::remote::RemoteHealthCheckTomlConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +160,7 @@ pub fn hosts_from_config(
                 mise_bin,
                 remote_mise: host.remote_mise,
                 bootstrap_command: host.bootstrap_command,
+                health_check: host.health_check,
             };
             hosts.insert(name, host);
         }
@@ -224,6 +227,7 @@ pub fn ad_hoc_host(
         mise_bin: None,
         remote_mise: None,
         bootstrap_command: None,
+        health_check: None,
     };
     target.validate()?;
     Ok(target)

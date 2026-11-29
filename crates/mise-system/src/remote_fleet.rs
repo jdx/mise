@@ -36,6 +36,8 @@ impl Default for Schedule {
 pub enum HostResult {
     Ok,
     Failed(String),
+    /// Applied, but its health check in a rolling apply did not pass
+    Unhealthy(String),
     /// Not started, because the run stopped first
     Skipped,
 }
@@ -232,6 +234,7 @@ pub fn summary_rows<T>(
             let (result, duration) = match &outcome.result {
                 HostResult::Ok => ("ok", format_duration(outcome.duration)),
                 HostResult::Failed(_) => ("failed", format_duration(outcome.duration)),
+                HostResult::Unhealthy(_) => ("unhealthy", format_duration(outcome.duration)),
                 HostResult::Skipped => ("skipped", "-".to_string()),
             };
             [
@@ -292,6 +295,7 @@ mod tests {
             .map(|outcome| match outcome.result {
                 HostResult::Ok => "ok",
                 HostResult::Failed(_) => "failed",
+                HostResult::Unhealthy(_) => "unhealthy",
                 HostResult::Skipped => "skipped",
             })
             .collect()

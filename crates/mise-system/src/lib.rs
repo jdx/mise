@@ -106,6 +106,7 @@ pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
 pub mod remote_repository;
+pub mod remote_rollout;
 pub mod remote_status;
 pub mod remote_sudo;
 pub mod repos;

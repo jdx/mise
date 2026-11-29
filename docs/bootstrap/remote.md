@@ -235,13 +235,14 @@ machines, so a failure on one does not make the next one less safe to change,
 and one unreachable host does not hold up the others. To try a change on a few
 hosts first, give those hosts a tag and run `--tag canary` before `--all`.
 
-| Option                 | Effect                                                               |
-| ---------------------- | -------------------------------------------------------------------- |
-| `--parallel <N>`       | Run up to N hosts at the same time, starting them in the order above |
-| `--max-failures <N>`   | Start no more hosts once N have failed; hosts already running finish |
-| `--fail-fast`          | The same as `--max-failures 1`                                       |
-| `--ask-sudo-password`  | Ask each host's sudo password once, up front ([Sudo](#sudo))         |
-| `--sudo-askpass <CMD>` | Get each host's sudo password from a local command ([Sudo](#sudo))   |
+| Option                 | Effect                                                                |
+| ---------------------- | --------------------------------------------------------------------- |
+| `--parallel <N>`       | Run up to N hosts at the same time, starting them in the order above  |
+| `--max-failures <N>`   | Start no more hosts once N have failed; hosts already running finish  |
+| `--fail-fast`          | The same as `--max-failures 1`                                        |
+| `--rolling`            | Apply in batches with health checks ([Rolling apply](#rolling-apply)) |
+| `--ask-sudo-password`  | Ask each host's sudo password once, up front ([Sudo](#sudo))          |
+| `--sudo-askpass <CMD>` | Get each host's sudo password from a local command ([Sudo](#sudo))    |
 
 ```sh
 mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
@@ -249,8 +250,8 @@ mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
 
 With more than one host, each line a host writes starts with its name, padded
 so the lines of every host line up (`mac-mini-1 | ...`), and mise prints a
-table when they are done with each host's result (`ok`, `failed`, or
-`skipped`), how long it took, and a `Changes` column. `skipped` hosts were
+table when they are done with each host's result (`ok`, `failed`, `skipped`,
+or `unhealthy` after a [rolling apply](#rolling-apply)), how long it took, and a `Changes` column. `skipped` hosts were
 never started because `--max-failures` was reached. `Changes` is how many
 resources the run set out to create, update, or remove, as the host's
 last-applied record counts them, which `mise bootstrap status` reads. It
@@ -354,6 +355,82 @@ keep it in a password manager or a file only you can read, and never echo it.
 Because the helper on the host is the staged mise (`mise ssh --sudo-askpass`),
 answering sudo needs a mise of this version or newer on the host; that is the
 case unless you set `remote_mise` or `bootstrap_command` to an older one.
+
+### Rolling apply {#rolling-apply}
+
+A bad change that reaches every host at once can take the whole fleet down.
+A rolling apply changes the hosts in batches, one host at a time by default,
+and runs a health check on each host after its apply. The next batch starts
+only when every host of the current one applied and passed its check. When a
+host fails either, the rollout stops after its batch and reports which hosts
+were done, which failed, and which were never started:
+
+```toml
+[bootstrap.remote.rollout]
+batch_size = 1
+# on this machine: are the host's GitHub runners online again?
+health_check = { local = "./scripts/runners-online.sh \"$MISE_REMOTE_HOST\"", timeout = "10m", interval = "15s" }
+
+[bootstrap.remote.hosts.mac1]
+host = "mac1.example.com"
+tags = ["mac-ci"]
+
+[bootstrap.remote.hosts.mac2]
+host = "mac2.example.com"
+tags = ["mac-ci"]
+# on the host itself, over SSH; replaces the rollout's check for this host
+health_check = { host = "launchctl print system/dev.mise.ci.actions-runner | grep -q 'state = running'" }
+```
+
+```text
+rolling apply stopped after batch 1 of 2
+  done: none
+  failed: mac1 (health check `./scripts/runners-online.sh "$MISE_REMOTE_HOST"` did not pass within 10m00s (40 attempt(s)): exit status: 1)
+  not started: mac2
+```
+
+A health check is a shell command, and exit status 0 means healthy. It runs
+in one of two places:
+
+- `local`: on this machine, with `sh -c` in the current directory, for a check
+  that asks another service about the host, such as the GitHub API.
+  `MISE_REMOTE_HOST` is the host's inventory name and `MISE_REMOTE_DESTINATION`
+  its `[user@]host`.
+- `host`: on the host, over SSH with `BatchMode=yes`, with `MISE_REMOTE_HOST`
+  set.
+
+mise retries a failing check every `interval` (default `10s`) until it passes
+or `timeout` (default `5m`) has passed, and then counts the host as
+`unhealthy`, with the end of the check's output in the error. A host's own
+`health_check` replaces the rollout's; a host with neither only has to apply.
+In a more local config file, each key of `[bootstrap.remote.rollout]` replaces
+the same key of a less local one.
+
+The table turns rolling on for every run of `mise bootstrap remote` that reads
+the file. These options change one run:
+
+| Option                               | Effect                                                                     |
+| ------------------------------------ | -------------------------------------------------------------------------- |
+| `--rolling`                          | Roll out even without `[bootstrap.remote.rollout]`                         |
+| `--batch-size <N>`                   | Apply N hosts at the same time in each batch (implies `--rolling`)         |
+| `--health-check-local <CMD>`         | Run this check on this machine for every host, replacing configured checks |
+| `--health-check-host <CMD>`          | Run this check on every host, replacing configured checks                  |
+| `--health-check-timeout <DURATION>`  | Retry each host's check this long                                          |
+| `--health-check-interval <DURATION>` | Wait this long between attempts                                            |
+| `--no-rolling`                       | Apply as without the table, with `--parallel` and `--max-failures`         |
+
+```sh
+# try one host first, then the rest two at a time
+mise bootstrap remote mac1 --ask-sudo-password
+mise bootstrap remote --tag mac-ci --batch-size 2 --ask-sudo-password
+```
+
+`--parallel`, `--max-failures` and `--fail-fast` do not apply to a rolling
+apply, which always stops at the first batch with a failure. `--dry-run`
+prints the rollout order and each host's check, previews every batch, and
+runs no checks, since nothing changed. With `--ask-sudo-password` or
+`--sudo-askpass`, every host's sudo is checked before the first batch, and a
+host that fails the check stops the rollout before anything changes.
 
 ## What gets sent
 

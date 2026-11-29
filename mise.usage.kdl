@@ -2392,6 +2392,40 @@ Targets start in inventory order. With more than one target, each output line st
 """#
             arg <N>
         }
+        flag --rolling help="Apply in batches and stop at the first batch with a failure or an unhealthy target" {
+            long_help #"""
+Apply in batches and stop at the first batch with a failure or an unhealthy target
+
+The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See https://mise.jdx.dev/bootstrap/remote.html#rolling-apply.
+"""#
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+        }
+        flag --no-rolling help="Apply to every target at once, as without `[bootstrap.remote.rollout]`"
+        flag --batch-size help="Targets applied at the same time in each batch of a rolling apply (default: 1)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <N>
+        }
+        flag --health-check-local help="Health check command run here after each target's apply, in a rolling apply" {
+            long_help #"""
+Health check command run here after each target's apply, in a rolling apply
+
+It runs with `sh -c` and `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
+"""#
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast" "--health-check-host"
+            arg <COMMAND>
+        }
+        flag --health-check-host help="Health check command run on each target over SSH after its apply, in a rolling apply" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <COMMAND>
+        }
+        flag --health-check-timeout help="How long to retry a failing health check, such as `10m` (default: `5m`)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <DURATION>
+        }
+        flag --health-check-interval help="Time between health check attempts, such as `15s` (default: `10s`)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <DURATION>
+        }
         flag --port help="SSH port, overriding the inventory and SSH config" {
             arg <PORT>
         }
