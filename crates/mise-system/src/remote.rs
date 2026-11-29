@@ -459,7 +459,7 @@ pub async fn status(
         let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
         report.drift = Some(
             match session
-                .output_async(&argv)
+                .output_limited_async(&argv, SshSession::PLAN_OUTPUT_LIMIT)
                 .await
                 .and_then(|output| Drift::from_plan_json(&output))
             {
@@ -470,13 +470,20 @@ pub async fn status(
         Ok(())
     })
     .await;
+    let checked = result.is_ok();
     let result = finish_session(&session, staging.as_deref(), false, result).await;
     if let Err(error) = result {
-        // only an interrupt ends the whole check; SSH's own 255 is this host's failure
-        if matches!(
+        let interrupted = matches!(
             mise_util::exit::requested_exit_code(&error),
             Some(129 | 130 | 143)
-        ) {
+        );
+        if checked && !interrupted {
+            // the check finished; finish_session already warned that the
+            // staging directory was left behind, which is not drift
+            return Ok(report);
+        }
+        // only an interrupt ends the whole check; SSH's own 255 is this host's failure
+        if interrupted {
             return Err(error);
         }
         report.error = Some(match mise_util::exit::requested_exit_code(&error) {
@@ -2689,6 +2696,13 @@ impl SshSession<'_> {
     /// only up to [`Self::OUTPUT_LIMIT`]: a host that keeps writing ends the
     /// command with an error instead of filling memory.
     async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
+        self.output_limited_async(remote_argv, Self::OUTPUT_LIMIT)
+            .await
+    }
+
+    /// [`Self::output_async`] with a larger cap, for an answer that grows
+    /// with the config, such as `mise bootstrap plan --json`.
+    async fn output_limited_async(&self, remote_argv: &[&str], limit: u64) -> Result<String> {
         let args = self.args(false, remote_argv);
         self.log_command(&args);
         let mut child = tokio::process::Command::new(&self.ssh)
@@ -2704,8 +2718,8 @@ impl SshSession<'_> {
         // once, even while the other stream is still open; returning drops the
         // child, which kills it
         let (stdout, stderr) = tokio::try_join!(
-            self.read_limited(stdout, Self::OUTPUT_LIMIT),
-            self.read_limited(stderr, Self::OUTPUT_LIMIT),
+            self.read_limited(stdout, limit),
+            self.read_limited(stderr, limit),
         )?;
         let status = child.wait().await?;
         checked_output(
@@ -2719,6 +2733,8 @@ impl SshSession<'_> {
     }
 
     const OUTPUT_LIMIT: u64 = 1024 * 1024;
+    /// Pretty-printed plan JSON for a host with thousands of resources.
+    const PLAN_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
     fn log_command(&self, args: &[String]) {
         if self.quiet {
