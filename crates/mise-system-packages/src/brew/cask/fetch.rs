@@ -125,11 +125,12 @@ async fn fetch_tap_cask_url(
     raw_base: Option<String>,
 ) -> Result<Cask> {
     use super::super::tap;
-    let Some(probe) = tap::published_metadata_url(owner, tap, tap_url, url).await else {
+    let probe = tap::published_metadata_url(owner, tap, tap_url, url).await;
+    let Some(probe_url) = &probe.url else {
         bail!("the tap publishes no API metadata for '{requested_token}'");
     };
-    let fetched = fetch_cask_url(requested_token, &probe, raw_base, false).await;
-    tap::remember_no_published_metadata(owner, tap, tap_url, url, fetched.as_ref().err()).await;
+    let fetched = fetch_cask_url(requested_token, probe_url, raw_base, false).await;
+    tap::remember_no_published_metadata(&probe, url, fetched.as_ref().err());
     fetched
 }
 

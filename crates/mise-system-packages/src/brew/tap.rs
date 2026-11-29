@@ -357,76 +357,76 @@ fn is_full_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Where to ask for a tap's published API metadata (`api/formula/<name>.json`
-/// or `api/cask/<token>.json` under the tap's `HEAD`), or `None` when the tap
-/// had none for it at the commit still at its head.
+/// What to ask for a tap's published API metadata (`api/formula/<name>.json`
+/// or `api/cask/<token>.json` under the tap's `HEAD`), and the tap head seen
+/// before asking.
+pub(super) struct MetadataProbe {
+    /// `None` when the tap had no metadata for it at the commit still at its
+    /// head.
+    pub(super) url: Option<String>,
+    head: Option<String>,
+}
+
+/// Decide whether to ask for a tap's published metadata at `head_url`.
 ///
 /// Most taps publish no API metadata at all, so without this every run would
 /// pay a 404 (two, with the unauthenticated retry) before evaluating the Ruby
 /// definition. Once [`remember_no_published_metadata`] has seen that 404, the
-/// file is asked for again only after the tap gets a new commit. A head that
-/// cannot be resolved asks as before.
+/// file is asked for again only after the tap gets a new commit. The head is
+/// resolved before the probe, so a commit landing during the probe is not
+/// recorded as lacking the file. A head that cannot be resolved asks as
+/// before and records nothing.
 pub(super) async fn published_metadata_url(
     owner: &str,
     tap: &str,
     tap_url: Option<&str>,
     head_url: &str,
-) -> Option<String> {
+) -> MetadataProbe {
     published_metadata_url_at(tap_api_base(owner, tap, tap_url), head_url).await
 }
 
-async fn published_metadata_url_at(api_base: Result<String>, head_url: &str) -> Option<String> {
-    let path = cache_path("tap-no-metadata", head_url);
-    let Ok(absent_at) = std::fs::read_to_string(&path) else {
-        return Some(head_url.to_string());
-    };
+async fn published_metadata_url_at(api_base: Result<String>, head_url: &str) -> MetadataProbe {
     let head = match api_base {
         Ok(api_base) => tap_head(&api_base).await,
         Err(err) => Err(err),
     };
-    match head {
-        Ok(head) if head == absent_at.trim() => None,
-        // Asked at `HEAD` rather than at the new commit, so a mirror that
-        // `url_replacements` names for the `HEAD` path still answers.
-        Ok(_) => Some(head_url.to_string()),
+    let head = match head {
+        Ok(head) => head,
         Err(err) => {
             debug!("brew: {err:#}; asking {head_url} for published metadata");
-            Some(head_url.to_string())
+            return MetadataProbe {
+                url: Some(head_url.to_string()),
+                head: None,
+            };
         }
+    };
+    let absent_at = std::fs::read_to_string(cache_path("tap-no-metadata", head_url)).ok();
+    // A moved head is asked at `HEAD` rather than at the new commit, so a
+    // mirror that `url_replacements` names for the `HEAD` path still answers.
+    let url = match absent_at {
+        Some(absent_at) if absent_at.trim() == head => None,
+        _ => Some(head_url.to_string()),
+    };
+    MetadataProbe {
+        url,
+        head: Some(head),
     }
 }
 
-/// Record that the tap has no published metadata at `head_url`, or forget it
-/// when `err` is anything but a 404: a failure that may be transient must not
-/// keep the next run from asking. Keyed by the tap's head as this process saw
-/// it, so the next commit asks again.
-pub(super) async fn remember_no_published_metadata(
-    owner: &str,
-    tap: &str,
-    tap_url: Option<&str>,
-    head_url: &str,
-    err: Option<&eyre::Report>,
-) {
-    remember_no_published_metadata_at(tap_api_base(owner, tap, tap_url), head_url, err).await;
-}
-
-async fn remember_no_published_metadata_at(
-    api_base: Result<String>,
+/// Record that the tap has no published metadata at `head_url`, keyed by the
+/// head `probe` saw before asking, so the next commit asks again. Any `err`
+/// but a 404 forgets the record instead: a failure that may be transient must
+/// not keep the next run from asking.
+pub(super) fn remember_no_published_metadata(
+    probe: &MetadataProbe,
     head_url: &str,
     err: Option<&eyre::Report>,
 ) {
     let path = cache_path("tap-no-metadata", head_url);
-    if !err.is_some_and(api::is_not_found) {
-        forget_cache_file(&path);
-        return;
-    }
-    let head = match api_base {
-        Ok(api_base) => tap_head(&api_base).await,
-        Err(err) => Err(err),
-    };
-    match head {
-        Ok(head) => store_cache_file(&path, head_url, &head),
-        Err(err) => debug!("brew: not caching missing metadata at {head_url}: {err:#}"),
+    match (&probe.head, err.is_some_and(api::is_not_found)) {
+        (Some(head), true) => store_cache_file(&path, head_url, head),
+        (None, true) => debug!("brew: not caching missing metadata at {head_url}: no tap head"),
+        (_, false) => forget_cache_file(&path),
     }
 }
 
@@ -1108,27 +1108,46 @@ mod tests {
         let not_found = eyre::eyre!("HTTP status client error (404 Not Found) for url");
         let unavailable = eyre::eyre!("HTTP status server error (503 Service Unavailable)");
 
+        let probe = published_metadata_url_at(Ok(unchanged.clone()), &head_url).await;
+        assert_eq!(probe.url, Some(head_url.clone()));
+        remember_no_published_metadata(&probe, &head_url, Some(&not_found));
         assert_eq!(
-            published_metadata_url_at(Ok(unchanged.clone()), &head_url).await,
-            Some(head_url.clone())
-        );
-        remember_no_published_metadata_at(Ok(unchanged.clone()), &head_url, Some(&not_found)).await;
-        assert_eq!(
-            published_metadata_url_at(Ok(unchanged.clone()), &head_url).await,
+            published_metadata_url_at(Ok(unchanged.clone()), &head_url)
+                .await
+                .url,
             None
         );
         // A new commit may have published it.
+        let probe = published_metadata_url_at(Ok(moved.clone()), &head_url).await;
+        assert_eq!(probe.url, Some(head_url.clone()));
+        // The record names the head seen before the probe, whatever the tap's
+        // head is by the time the 404 arrives.
+        remember_no_published_metadata(&probe, &head_url, Some(&not_found));
         assert_eq!(
-            published_metadata_url_at(Ok(moved), &head_url).await,
+            published_metadata_url_at(Ok(moved), &head_url).await.url,
+            None
+        );
+        assert_eq!(
+            published_metadata_url_at(Ok(unchanged.clone()), &head_url)
+                .await
+                .url,
             Some(head_url.clone())
         );
         // A failure that may pass does not keep the next run from asking.
-        remember_no_published_metadata_at(Ok(unchanged.clone()), &head_url, Some(&unavailable))
-            .await;
+        let probe = published_metadata_url_at(Ok(unchanged.clone()), &head_url).await;
+        remember_no_published_metadata(&probe, &head_url, Some(&not_found));
+        remember_no_published_metadata(&probe, &head_url, Some(&unavailable));
         assert_eq!(
-            published_metadata_url_at(Ok(unchanged), &head_url).await,
+            published_metadata_url_at(Ok(unchanged), &head_url)
+                .await
+                .url,
             Some(head_url.clone())
         );
+        // Without a known head nothing is recorded.
+        let probe = published_metadata_url_at(Err(eyre::eyre!("no repo")), &head_url).await;
+        assert_eq!(probe.url, Some(head_url.clone()));
+        remember_no_published_metadata(&probe, &head_url, Some(&not_found));
+        assert!(!cache_path("tap-no-metadata", &head_url).exists());
         Ok(())
     }
 

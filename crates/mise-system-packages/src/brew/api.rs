@@ -240,17 +240,11 @@ pub(super) async fn formula_with_tap_name(
              so mise can fetch metadata directly without the brew CLI"
         );
     };
-    let fetched = match super::tap::published_metadata_url(owner, tap, tap_url, &url).await {
-        Some(probe) => {
-            let fetched = HTTP_FETCH.json_cached::<Formula, _>(probe).await;
-            super::tap::remember_no_published_metadata(
-                owner,
-                tap,
-                tap_url,
-                &url,
-                fetched.as_ref().err(),
-            )
-            .await;
+    let probe = super::tap::published_metadata_url(owner, tap, tap_url, &url).await;
+    let fetched = match &probe.url {
+        Some(probe_url) => {
+            let fetched = HTTP_FETCH.json_cached::<Formula, _>(probe_url).await;
+            super::tap::remember_no_published_metadata(&probe, &url, fetched.as_ref().err());
             fetched
         }
         None => Err(eyre::eyre!(
