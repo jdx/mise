@@ -5658,10 +5658,21 @@ impl BootstrapRemote {
         // the post-run hook runs however the run ends
         let started = !run_hosts.is_empty();
         if started && let Err(error) = controller_hooks.pre_run().await {
+            // hosts that failed their sudo check failed; the rest never started
+            let (failed, skipped) = hosts.iter().zip(&prepared).fold(
+                (vec![], vec![]),
+                |(mut failed, mut skipped), (host, access)| {
+                    match access {
+                        Some(Err(_)) => failed.push(host.name.clone()),
+                        _ => skipped.push(host.name.clone()),
+                    }
+                    (failed, skipped)
+                },
+            );
             let outcome = system::remote_hooks::RunOutcome {
                 success: false,
-                failed: vec![],
-                skipped: names.clone(),
+                failed,
+                skipped,
             };
             if let Err(post) = controller_hooks.post_run(&outcome).await {
                 error!("{post:#}");
@@ -5731,15 +5742,18 @@ impl BootstrapRemote {
                 },
             })
             .collect::<Vec<_>>();
-        if several {
+        let printed = if several {
             let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
             for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
                 changes.map(|changes| changes.to_string())
             }) {
                 table.add_row(row.to_vec());
             }
-            table.print()?;
-        }
+            // printed or not, the post-run hook still has to run
+            table.print()
+        } else {
+            Ok(())
+        };
         let failures = outcomes
             .iter()
             .filter_map(|outcome| match &outcome.result {
@@ -5787,6 +5801,7 @@ impl BootstrapRemote {
             );
         }
         post_run?;
+        printed?;
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }

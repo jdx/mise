@@ -196,6 +196,13 @@ impl ControllerHooks {
             Ok(()) => apply.await,
             Err(error) => Err(error),
         };
+        // an interrupted host stops the others before its post-host hook runs:
+        // `run_hosts` only sees the interrupt once this returns
+        if let Err(error) = &result
+            && mise_util::exit::requested_exit_code(error).is_some()
+        {
+            mise_util::cancel::note_signal();
+        }
         if self.post_host.is_empty() {
             return result;
         }
@@ -332,33 +339,82 @@ async fn run_command(
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| eyre!("failed to run it with {program}: {err}"))?;
-    let wait = async {
-        Ok::<_, eyre::Report>(match prefix {
-            Some(prefix) => {
+    let pid = child.id();
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let interrupted = {
+        let wait = async {
+            let copy = async {
                 use crate::remote_fleet::{Stream, copy_prefixed};
-                let stdout = child.stdout.take().expect("piped stdout");
-                let stderr = child.stderr.take().expect("piped stderr");
-                let (status, out, err) = tokio::join!(
-                    child.wait(),
-                    copy_prefixed(stdout, prefix, Stream::Stdout),
-                    copy_prefixed(stderr, prefix, Stream::Stderr),
-                );
-                out?;
-                err?;
-                status?
-            }
-            None => child.wait().await?,
-        })
+                if let (Some(prefix), Some(stdout), Some(stderr)) = (prefix, stdout, stderr) {
+                    let (out, err) = tokio::join!(
+                        copy_prefixed(stdout, prefix, Stream::Stdout),
+                        copy_prefixed(stderr, prefix, Stream::Stderr),
+                    );
+                    out?;
+                    err?;
+                }
+                std::io::Result::Ok(())
+            };
+            let (status, copied) = tokio::join!(child.wait(), copy);
+            copied?;
+            status
+        };
+        tokio::pin!(wait);
+        let code = tokio::select! {
+            biased;
+            code = next_signal() => code?,
+            status = &mut wait => return check_status(command, status?),
+        };
+        // other hosts must not start while this one's cleanup runs
+        mise_util::cancel::note_signal();
+        // The hook stays in mise's process group, so a Ctrl-C at the terminal
+        // reached it and its commands too; a signal sent to mise alone is passed
+        // on. Then it gets time to stop, and its commands with it, before a
+        // cleanup hook can start changing the same things.
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            use nix::sys::signal::{Signal, kill};
+            let signal = match code {
+                129 => Signal::SIGHUP,
+                143 => Signal::SIGTERM,
+                _ => Signal::SIGINT,
+            };
+            let _ = kill(nix::unistd::Pid::from_raw(pid as i32), signal);
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        let stopped = tokio::time::timeout(INTERRUPT_GRACE, &mut wait)
+            .await
+            .is_ok();
+        (code, stopped)
     };
-    // dropping `wait` on an interrupt kills the child (`kill_on_drop`)
-    let status = until_interrupted(wait).await?;
+    let (code, stopped) = interrupted;
+    if !stopped {
+        warn!(
+            "a hook did not stop within {}s of the interrupt; killing it",
+            INTERRUPT_GRACE.as_secs()
+        );
+        let _ = child.kill().await;
+    }
+    Err(mise_util::exit::request(code))
+}
+
+/// How long an interrupted hook gets to stop before it is killed.
+const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn check_status(command: &str, status: std::process::ExitStatus) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        match status.signal() {
-            Some(2) => return Err(mise_util::exit::request(130)),
-            Some(15) => return Err(mise_util::exit::request(143)),
-            _ => {}
+        let code = match status.signal() {
+            Some(1) => Some(129),
+            Some(2) => Some(130),
+            Some(15) => Some(143),
+            _ => None,
+        };
+        if let Some(code) = code {
+            mise_util::cancel::note_signal();
+            return Err(mise_util::exit::request(code));
         }
     }
     if !status.success() {
@@ -368,31 +424,26 @@ async fn run_command(
     Ok(())
 }
 
-/// `operation`, or the exit request for a signal that arrives first. Unlike
-/// `remote::interruptible`, it does not fail at once in a run that was already
-/// interrupted, which would keep the cleanup hooks from running.
-async fn until_interrupted<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+/// The exit code for the next interrupting signal: SIGINT, SIGTERM or SIGHUP.
+/// Unlike `remote::interruptible`, it does not fail at once in a run that was
+/// already interrupted, which would keep the cleanup hooks from running.
+async fn next_signal() -> Result<i32> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
-        tokio::select! {
-            biased;
-            _ = interrupt.recv() => Err(mise_util::exit::request(130)),
-            _ = terminate.recv() => Err(mise_util::exit::request(143)),
-            _ = hangup.recv() => Err(mise_util::exit::request(129)),
-            result = operation => result,
-        }
+        Ok(tokio::select! {
+            _ = interrupt.recv() => 130,
+            _ = terminate.recv() => 143,
+            _ = hangup.recv() => 129,
+        })
     }
     #[cfg(not(unix))]
     {
-        tokio::select! {
-            biased;
-            _ = tokio::signal::ctrl_c() => Err(mise_util::exit::request(130)),
-            result = operation => result,
-        }
+        tokio::signal::ctrl_c().await?;
+        Ok(130)
     }
 }
 
@@ -504,6 +555,10 @@ mod tests {
     mod run {
         use super::*;
 
+        /// An interrupt marks the whole process cancelled, which would stop
+        /// the other tests' hooks, so these tests take turns.
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         fn log_hooks(dir: &std::path::Path) -> ControllerHooks {
             let log = dir.join("log");
             let log = log.display();
@@ -523,6 +578,7 @@ mod tests {
 
         #[tokio::test]
         async fn post_host_sees_success_and_failure() {
+            let _turn = TURN.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let hooks = log_hooks(dir.path());
             let ok = hooks
@@ -545,6 +601,7 @@ mod tests {
 
         #[tokio::test]
         async fn failing_pre_host_skips_the_apply_but_not_post_host() {
+            let _turn = TURN.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let hooks = log_hooks(dir.path());
             let applied = std::sync::atomic::AtomicBool::new(false);
@@ -569,6 +626,7 @@ mod tests {
 
         #[tokio::test]
         async fn failing_post_host_fails_a_good_host() {
+            let _turn = TURN.lock().await;
             let hooks = hooks("post-host = \"exit 3\"").for_run(false, vec!["good".into()]);
             let error = hooks
                 .around_host(&host("good"), None, async { Ok(()) })
@@ -582,6 +640,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_interrupted_hook_is_an_interrupt() {
+            let _turn = TURN.lock().await;
             let hooks = hooks("pre-host = \"kill -INT $$\"").for_run(false, vec!["good".into()]);
             let error = hooks
                 .around_host(&host("good"), None, async { Ok(()) })
@@ -592,10 +651,13 @@ mod tests {
                 Some(130),
                 "{error:#}"
             );
+            assert!(mise_util::cancel::is_cancelled());
+            mise_util::cancel::reset();
         }
 
         #[tokio::test]
         async fn post_run_gets_the_outcome() {
+            let _turn = TURN.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let hooks = log_hooks(dir.path());
             hooks
@@ -611,6 +673,7 @@ mod tests {
 
         #[tokio::test]
         async fn dry_run_runs_nothing() {
+            let _turn = TURN.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let hooks = log_hooks(dir.path()).for_run(true, vec!["bad".into()]);
             hooks
