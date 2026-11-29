@@ -172,6 +172,7 @@ mise bootstrap --update
 - [`mise bootstrap packages <SUBCOMMAND>`](/cli/bootstrap/packages.html)
 - [`mise bootstrap plan [FLAGS]`](/cli/bootstrap/plan.html)
 - [`mise bootstrap plugins <SUBCOMMAND>`](/cli/bootstrap/plugins.html)
+- [`mise bootstrap pull <SUBCOMMAND>`](/cli/bootstrap/pull.html)
 - [`mise bootstrap remote [FLAGS] [TARGET]…`](/cli/bootstrap/remote.html)
 - [`mise bootstrap repos <SUBCOMMAND>`](/cli/bootstrap/repos.html)
 - [`mise bootstrap secrets <SUBCOMMAND>`](/cli/bootstrap/secrets.html)

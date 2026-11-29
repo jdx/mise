@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+
+# Pull mode applies a local repository without root, and only commits signed
+# by an allowed SSH signer that fast-forward the last good commit.
+
+if ! command -v ssh-keygen >/dev/null; then
+  echo "skipping: ssh-keygen is not installed"
+  exit 0
+fi
+# As root, pull mode refuses a directory under the shared temporary directory,
+# and install without --no-service would install a real service.
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: pull mode's non-root test cannot run as root"
+  exit 0
+fi
+
+repo="$PWD/fleet"
+keys="$PWD/keys"
+dir="$PWD/pull"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N '' -C ops -f "$keys/ops"
+ssh-keygen -q -t ed25519 -N '' -C intruder -f "$keys/intruder"
+echo "ops@example.com namespaces=\"git\" $(cat "$keys/ops.pub")" >"$keys/allowed_signers"
+
+git init -q -b main "$repo"
+git -C "$repo" config user.email ops@example.com
+git -C "$repo" config user.name "mise test"
+git -C "$repo" config gpg.format ssh
+
+# commit <key|unsigned> <marker> [task command]
+commit() {
+  local key=$1 marker=$2
+  # shellcheck disable=SC2016 # expanded by the bootstrap task, not here
+  local task=${3:-'cat marker > "$HOME/pull-out"'}
+  printf '%s' "$marker" >"$repo/marker"
+  cat <<EOF >"$repo/mise.toml"
+[tasks.bootstrap]
+run = '$task'
+EOF
+  git -C "$repo" add .
+  if [[ $key == unsigned ]]; then
+    git -C "$repo" commit -qm "$marker"
+  else
+    git -C "$repo" -c user.signingkey="$keys/$key" commit -qS -m "$marker"
+  fi
+}
+
+pull_run="mise bootstrap pull run --dir '$dir'"
+
+# install pins the repository and signers; without root it needs --no-service
+assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir'" "needs root"
+assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/ops.pub' --dir '$dir' --no-service" "instead of a principal"
+assert_fail "mise bootstrap pull install --repo 'ext::sh -c evil' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service" "remote helpers"
+assert_fail "mise bootstrap pull install --repo '$repo' --ref 'main:evil' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service" "not a valid branch"
+assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --interval 5s" "at least one minute"
+assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+assert_contains "cat '$dir/pull.toml'" "repository = \"$repo\""
+assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     none"
+
+# a signed commit applies
+commit ops v1
+v1=$(git -C "$repo" rev-parse HEAD)
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "signed by ops@example.com"
+assert_contains "cat '$dir/last-applied.json'" "\"commit\": \"$v1\""
+assert_contains "cat '$dir/last-applied.json'" '"source": "pull"'
+
+# the same commit is not applied again
+rm ~/pull-out
+assert_succeed "$pull_run"
+assert_fail "cat ~/pull-out"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
+# --force applies it again
+assert_succeed "mise bootstrap pull run --dir '$dir' --force"
+assert "cat ~/pull-out" "v1"
+
+# an unsigned head is refused, and the host stays on the last good commit
+commit unsigned v2
+assert_fail "$pull_run" "is not signed"
+assert "cat ~/pull-out" "v1"
+assert "cat '$dir/checkout/marker'" "v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  rejected"
+assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v1"
+
+# so is a head signed by a key that is not an allowed signer
+commit intruder v3
+assert_fail "$pull_run" "not in the allowed signers file"
+assert "cat ~/pull-out" "v1"
+
+# a signed commit on top applies, even though commits under it are not signed
+commit ops v4
+v4=$(git -C "$repo" rev-parse HEAD)
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v4"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
+
+# a failing bootstrap keeps the last good commit checked out and backs off
+commit ops v5 'exit 3'
+v5=$(git -C "$repo" rev-parse HEAD)
+assert_fail "$pull_run" "mise bootstrap failed"
+assert "cat '$dir/checkout/marker'" "v4"
+assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v4"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
+# the first retry is on the next run, then it waits
+assert_fail "$pull_run" "mise bootstrap failed"
+assert_succeed "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
+assert_contains "mise bootstrap pull status --dir '$dir'" "$v5 failed 2 time(s)"
+assert_contains "cat '$dir/pull.log'" "exit 3"
+# a new commit is tried at once
+commit ops v6
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v6"
+
+# moving the branch back to an older signed commit is refused
+git -C "$repo" reset -q --hard "$v4"
+assert_fail "$pull_run" "moved back"
+assert "cat '$dir/checkout/marker'" "v6"
+
+# so is rewritten history, even when signed
+git -C "$repo" checkout -q --orphan rewritten
+commit ops v7
+git -C "$repo" branch -q -M rewritten main
+assert_fail "$pull_run" "does not descend from the last good commit"
+
+# the checkout's origin must stay the pinned URL
+git -C "$dir/checkout" remote set-url origin "$PWD/elsewhere"
+assert_fail "$pull_run" "pull mode never follows a changed URL"
+
+assert_contains "mise bootstrap pull status --dir '$dir' --json" '"good_commit": "'
+assert_succeed "mise bootstrap pull uninstall --dir '$dir' --purge"
+assert_fail "test -e '$dir'"

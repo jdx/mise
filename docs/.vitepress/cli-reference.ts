@@ -118,6 +118,7 @@ const guides: Record<string, [string, string]> = {
     "Project-local task entrypoints",
     "/tips-and-tricks.html#bootstrap-script",
   ],
+  "bootstrap pull": ["Pull mode", "/bootstrap/pull.html"],
   "bootstrap remote": ["Remote hosts", "/bootstrap/remote.html"],
   "bootstrap repos": ["Git repositories", "/bootstrap/repos.html"],
   "bootstrap secrets": ["Secret inputs", "/bootstrap/secrets.html"],

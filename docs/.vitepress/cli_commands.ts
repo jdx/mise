@@ -337,6 +337,23 @@ export const commands: { [key: string]: Command } = {
           },
         },
       },
+      pull: {
+        hide: false,
+        subcommands: {
+          install: {
+            hide: false,
+          },
+          run: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+          uninstall: {
+            hide: false,
+          },
+        },
+      },
       remote: {
         hide: false,
       },

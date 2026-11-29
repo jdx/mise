@@ -236,3 +236,10 @@ now write to the checkout, through the link. Commit their changes there.
 
 To adopt a repository on another machine over SSH, see
 [Remote hosts](/bootstrap/remote.html#private-configuration-repositories).
+
+## Keep a host up to date
+
+`--from --update` applies new commits only when someone runs it. For a host
+that should follow a repository on its own, such as a CI runner, use
+[pull mode](/bootstrap/pull.html): a root service fetches the repository on a
+timer and applies only commits signed by SSH keys you allow.

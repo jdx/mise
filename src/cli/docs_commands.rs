@@ -473,9 +473,10 @@ fn check(root: &SpecCommand, words: &[Word]) -> Result<(), String> {
         let text = word.text.as_str();
         let cmd = *path.last().unwrap();
         i += 1;
-        // `[--json]`, `[FLAGS]` and `<--brew>` are usage notation: the line
-        // describes the command and is not something to type
-        if !word.quoted && (text.starts_with('[') || text.starts_with("<-")) {
+        // `[--json]`, `[FLAGS]`, `<FLAGS>` (a command with required flags) and
+        // `<--brew>` are usage notation: the line describes the command and is
+        // not something to type
+        if !word.quoted && (text.starts_with('[') || text.starts_with("<-") || text == "<FLAGS>") {
             return Ok(());
         }
         // a flag is checked by its name, also when its value is a placeholder
