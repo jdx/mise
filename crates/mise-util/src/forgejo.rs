@@ -174,6 +174,7 @@ pub async fn get_release_for_url(api_url: &str, repo: &str, tag: &str) -> Result
         .get_or_try_init_async(async || get_release_(api_url, repo, tag).await)
         .await?
         .clone())
+    .and_then(|release| ensure_release_tag(release, repo, tag))
 }
 
 fn release_url(api_url: &str, repo: &str, tag: &str) -> String {
@@ -190,12 +191,28 @@ fn release_url(api_url: &str, repo: &str, tag: &str) -> String {
     }
 }
 
+/// The version installed and what is verified for it follow the release's
+/// tag, so an answer for another tag is refused before anything caches it,
+/// and again when it is read from the cache, which a release written before
+/// this check may be in.
+fn ensure_release_tag(release: ForgejoRelease, repo: &str, tag: &str) -> Result<ForgejoRelease> {
+    if tag != "latest" && release.tag_name != tag {
+        eyre::bail!(
+            "refusing Forgejo release {}: the API was asked for {repo}@{tag}; \
+             check the host `url_replacements` sends the Forgejo API to",
+            release.tag_name
+        );
+    }
+    Ok(release)
+}
+
 async fn get_release_(api_url: &str, repo: &str, tag: &str) -> Result<ForgejoRelease> {
     let url = release_url(api_url, repo, tag);
     let headers = get_headers(&url, api_url)?;
-    crate::http::HTTP_FETCH
+    let release: ForgejoRelease = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
-        .await
+        .await?;
+    ensure_release_tag(release, repo, tag)
 }
 
 fn next_page(headers: &HeaderMap) -> Option<String> {
@@ -226,7 +243,9 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
         return Ok(headers);
     }
 
-    if let Some((token, _source)) = resolve_token(url.host_str().unwrap_or("codeberg.org")) {
+    if let Some((token, _source)) =
+        resolve_token_inner(url.host_str().unwrap_or("codeberg.org"), Some(&url))
+    {
         headers.insert(
             reqwest::header::AUTHORIZATION,
             tokens::bearer_header("Forgejo", &token)?,
@@ -289,8 +308,17 @@ pub mod test_support {
 /// 5. fj CLI token (from `keys.json`)
 /// 6. `git credential fill` (if enabled)
 pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
-    // A host that project config named in safe mode; see `untrusted_hosts`.
-    if crate::untrusted_hosts::forge_token_denied(host) {
+    resolve_token_inner(host, None)
+}
+
+/// [`resolve_token`] for a request to `url`, when the caller has one.
+fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
+    // An origin that project config named in safe mode; see `untrusted_hosts`.
+    let forge = crate::untrusted_hosts::Forge::Forgejo;
+    if match url {
+        Some(url) => crate::untrusted_hosts::forge_token_denied_at(forge, url),
+        None => crate::untrusted_hosts::forge_token_denied(forge, host),
+    } {
         return None;
     }
     if crate::testing::in_tests()
@@ -337,7 +365,7 @@ pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
 
     // 6. git credential fill
     if settings.forgejo.use_git_credentials
-        && let Some(token) = tokens::get_git_credential_token("forgejo", host)
+        && let Some(token) = tokens::get_git_credential_token("forgejo", host, url)
     {
         return Some((token, TokenSource::GitCredential));
     }
@@ -694,6 +722,53 @@ something_else = "value"
         page1_mock.assert_async().await;
         page2_mock.assert_async().await;
         assert!(releases.iter().any(|r| r.tag_name == "v1.0.0"));
+    }
+    // The version and what is verified for it follow the release's tag, so an answer for
+    // another tag is refused.
+    #[tokio::test]
+    async fn test_get_release_refuses_a_release_for_another_tag() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let repo = "owner/tag-mismatch";
+        let mock = server
+            .mock(
+                "GET",
+                format!("/repos/{repo}/releases/tags/v3.27.1").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&release("v3.0.0", false, false)).unwrap())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = get_release_(&base, repo, "v3.27.1").await.unwrap_err();
+        mock.assert_async().await;
+        assert!(
+            err.to_string().contains("refusing Forgejo release v3.0.0"),
+            "{err}"
+        );
+    }
+    // A release kept in the cache under another tag, as one written before the tag was
+    // checked can be, is refused like a fresh answer.
+    #[tokio::test]
+    async fn test_cached_release_for_another_tag_is_refused() {
+        let server = mockito::Server::new_async().await;
+        let base = server.url();
+        let repo = "owner/cached-tag-mismatch";
+        let key = release_cache_key(&base, repo, "v3.27.1");
+        {
+            let cache_group = get_release_cache(&key).await;
+            let cache = cache_group.get(&key).unwrap();
+            cache.write(&release("v3.0.0", false, false)).unwrap();
+        }
+        let err = get_release_for_url(&base, repo, "v3.27.1")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("refusing Forgejo release v3.0.0"),
+            "{err}"
+        );
     }
     // #10343: the prerelease fallback is bounded to MAX_RELEASE_FALLBACK_PAGES pages.
     #[tokio::test]

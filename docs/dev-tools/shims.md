@@ -234,7 +234,8 @@ echo "$NODE_ENV"
 # production
 ```
 
-This works with either, because `node` runs through its shim:
+A mise tool sees the variable either way. Activation exports it into the
+shell, and a shim loads the environment before it runs the tool:
 
 ```sh
 mise set NODE_ENV=production
@@ -403,19 +404,34 @@ and plugin-provided shims skip them too. Version-qualified shims stay, so
 mise is out of that command's path and no longer loads config each time it
 runs.
 
-::: warning
 Excluding `python3` means `python3 -m venv` silently builds a virtualenv from
 the system interpreter. Use the version-qualified command, such as
 `python3.12 -m venv`, to get the mise-managed version. The setting affects only
 shims: under `mise activate` without `--shims`, a tool's whole `bin` directory
 joins `PATH`, so excluded names are still found there.
-:::
 
 ::: warning
 Do not install shells such as `bash` or `zsh` with mise. Nearly every script
 runs them by name, so a shim for one affects everything. Install them with your
 system package manager, which [`mise bootstrap`](/bootstrap.html) can manage.
 :::
+
+## Run an installed version when none is configured {#fallback-to-installed}
+
+A shim run in a directory where no config file selects its tool fails with
+`No version is set for shim`, and names the `mise use -g` and `mise x` commands
+that fix it, using an installed version. Set
+[`shims.fallback_to_installed`](/configuration/settings.html#shims.fallback_to_installed)
+to run the latest installed version instead:
+
+```sh
+mise settings shims.fallback_to_installed=true
+```
+
+It is off by default because the version it runs is one nobody chose. It never
+replaces a tool a config file does select: a pinned version that is missing
+still fails, as does a command named like a configured tool. It applies to Unix
+shims; Windows `.exe` shims still fail with the one-line error.
 
 ## Keep shims out of mise activate {#activate-shims}
 
@@ -452,7 +468,7 @@ names its commands with `lazy_bins`:
 ```
 
 Running one of a lazy tool's commands installs it, plus any configured tools it
-[depends](/dev-tools/#tool-dependencies) on that are missing, and then runs the
+[depends](/dev-tools/tool-options.html#tool-dependencies) on that are missing, and then runs the
 command. Nothing else is installed. This works even when
 `not_found_auto_install` is off. A lazy declaration never overrides a
 higher-precedence config that selects the same tool without `lazy`.
@@ -490,7 +506,10 @@ terraform = "tofu"
 
 Run `mise reshim` after adding or removing a wrapper. Wrappers work with both
 `mise activate` and `mise activate --shims` and take precedence over an
-executable with the same name. If the configured tool that provides the
+executable with the same name. The wrapper directory is the first entry of the
+`PATH` that `mise exec`, tasks and `mise env` set, ahead of directories you list
+before mise's shims, such as `~/.cargo/bin`, so a script or build tool started
+there also gets the wrapper. If the configured tool that provides the
 wrapper's command is missing, the wrapper installs it first, as that command's
 own shim would, subject to `not_found_auto_install` unless the tool is lazy.
 
@@ -530,9 +549,34 @@ command = "foo-real"
 env = { FOO_HOME = "{{ [xdg_data_home, 'foo'] | join_path }}" }
 ```
 
+In `args` and `env` values, `argv` is the list of arguments the user typed after the
+command name. It does not include the wrapper's own `command` or `args`, which still
+come first; the user's arguments are forwarded unchanged. `argv[0]` on an empty list
+is not an error; it compares unequal. For example, to run `rails test` with
+the `test` secrets profile and everything else with `development`:
+
+```toml [mise.toml]
+[wrappers.rails]
+command = "fnox"
+args = [
+  "--profile={{ 'test' if argv[0] == 'test' else 'development' }}",
+  "exec", "--", "rails",
+]
+```
+
+`rails test models/user_test.rb` runs `fnox --profile=test exec -- rails test
+models/user_test.rb`, and plain `rails` runs `fnox --profile=development exec -- rails`.
+`argv` can also pick an `env` value:
+
+```toml [mise.toml]
+[wrappers.myserver]
+command = "myserver-real"
+env = { RUST_LOG = "{{ 'debug' if '--verbose' in argv else 'info' }}" }
+```
+
 A literal <span v-pre>`{{`</span> or <span v-pre>`{%`</span> in a value, such as Docker's
-<span v-pre>`{{.Names}}`</span> format string, is now
-parsed as a template. Wrap it in a raw block:
+<span v-pre>`{{.Names}}`</span> format string, is parsed as a template. Wrap it
+in a raw block:
 
 ```toml [mise.toml]
 [wrappers.docker]
@@ -545,6 +589,19 @@ everything it starts, so `mbx` finds the real Cargo: mise-managed Rust when
 configured, otherwise rustup or the system installation. For mise-managed Rust,
 the [Rust guide](/lang/rust.html#share-cargo-builds-with-mr-boxington) sets this
 up with the `mr_boxington` tool option and the `mr-boxington` tool.
+
+The `cargo`, `npm` and `pipx` backends run their install commands without command
+wrappers on `PATH`, so a `cargo` wrapper does not take over the `cargo install` that
+a `cargo:` tool runs. A tool's `postinstall` hook keeps the wrapper directory where
+your `PATH` already has it, behind the tool's own directories.
+
+All projects share one wrapper directory. A shim that another project's wrapper left
+there does nothing in a project that does not wrap that command: the command runs as
+it would without the shim, with the `PATH` and environment the shim was started
+with, so a directory you list before mise's shims still wins over a mise tool, and
+the shim does not run `auto_update` for a tool of that name.
+The exception is a Windows `exe` or `file` shim, which runs the command with
+`mise exec`, and that looks mise's tools up first.
 
 Other wrappers still apply. If `pnpm` and `node` are both wrapped, a script that
 `pnpm` runs gets the `node` wrapper, with its `args` and `env`, while `pnpm`'s own

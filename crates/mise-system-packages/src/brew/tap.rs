@@ -2,9 +2,9 @@
 //!
 //! Homebrew does not publish JSON API metadata for most taps. For those taps,
 //! fetch the formula definition and evaluate only its metadata DSL with mise's
-//! own Ruby shim. The resulting formula deliberately has no bottles: source
-//! installation is the portable fallback and avoids duplicating Homebrew's
-//! bottle URL construction rules.
+//! own Ruby shim. The shim also reads the formula's `bottle do` block and builds
+//! the bottle URLs with Homebrew's rules; a formula without one is built from
+//! source.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ struct TapSource {
     raw_base: String,
     api_base: String,
     commit: String,
+    /// A checkout of the tap at `commit`, for a formula that reads its files.
+    checkout: Option<PathBuf>,
 }
 
 pub(super) async fn formula_from_ruby(
@@ -65,9 +67,13 @@ pub(super) async fn formula_from_ruby(
     provision_ruby: bool,
 ) -> Result<Formula> {
     validate_name(name)?;
-    let tap_source = resolve_tap_source(owner, tap, tap_url).await?;
+    let mut tap_source = resolve_tap_source(owner, tap, tap_url).await?;
     let (source, source_path) = fetch_formula_source(&tap_source, name).await?;
     let source_url = ruby_source_url(&tap_source.raw_base, &source_path);
+    if needs_tap_checkout(&source) {
+        tap_source.checkout =
+            Some(tap_checkout(&tap_source.raw_base, &tap_source.commit, None).await?);
+    }
     let evaluated = evaluate_formula(
         owner,
         tap,
@@ -95,8 +101,16 @@ async fn evaluate_formula(
     source: String,
     source_path: String,
 ) -> Result<Formula> {
+    let checkout = tap_source.checkout.clone();
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(name, provision_ruby).await?;
+    let mut sandbox = metadata_sandbox()?;
+    if let Some(checkout) = &checkout {
+        sandbox.allow_read.push(checkout.clone());
+        // Seatbelt matches real paths, so a cache reached through a symlink
+        // has to be allowed by the path it resolves to.
+        sandbox.resolve_paths(&[])?;
+    }
     let mut runner = CmdLineRunner::new(&ruby)
         .arg("--disable-gems")
         .arg("-e")
@@ -113,7 +127,14 @@ async fn evaluate_formula(
             ("MISE_BREW_ARCH", std::env::consts::ARCH.to_string()),
         ])
         .with_timeout(METADATA_TIMEOUT)
-        .with_sandbox(metadata_sandbox()?);
+        .with_sandbox(sandbox);
+    if let Some(checkout) = &checkout {
+        // Loaded by its path in the tap, so a `require_relative` resolves next
+        // to the formula, not against the directory mise runs in.
+        runner = runner
+            .current_dir(checkout)
+            .env("MISE_BREW_SOURCE_FILE", checkout.join(&source_path));
+    }
     runner.apply_sandbox().await?;
     let output = runner
         .read_bounded(METADATA_MAX_OUTPUT_BYTES)
@@ -121,20 +142,9 @@ async fn evaluate_formula(
         .wrap_err_with(|| format!("failed to evaluate {source_path}"))?;
 
     // The shim reports requirements it skipped alongside the metadata, since
-    // stderr from a successful run is discarded. Formula has no such field.
-    let mut metadata: serde_json::Value = serde_json::from_str(&output)
-        .wrap_err_with(|| format!("invalid metadata extracted from {source_path}"))?;
-    let unsupported = metadata
-        .as_object_mut()
-        .and_then(|object| object.remove("unsupported_requirements"))
-        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-        .unwrap_or_default();
-    for requirement in unsupported {
-        warn!(
-            "ignoring unsupported Homebrew requirement {requirement} in {owner}/{tap}/{name}; it is not enforced"
-        );
-    }
-    let formula: Formula = serde_json::from_value(metadata)
+    // stderr from a successful run is discarded. They are kept on the formula
+    // so the caller warns only once it knows the formula will be installed.
+    let formula: Formula = serde_json::from_str(&output)
         .wrap_err_with(|| format!("invalid metadata extracted from {source_path}"))?;
     if formula.name != name {
         bail!(
@@ -273,6 +283,7 @@ async fn resolve_tap_source(owner: &str, tap: &str, tap_url: Option<&str>) -> Re
         raw_base: raw_base.trim_end_matches("/HEAD").to_string() + "/" + &commit.sha,
         api_base,
         commit: commit.sha,
+        checkout: None,
     })
 }
 
@@ -291,13 +302,22 @@ pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
         .is_some()
 }
 
-async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
+/// A Ruby 3 or newer that is already on this machine: the one on `PATH`
+/// (never a mise shim), else mise's own.
+pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
     if let Some(ruby) = usable_system_ruby().await {
-        return Ok(ruby);
+        return Ok(Some(ruby));
     }
     if let Some(ruby) = crate::host::installed_ruby().await?
         && ruby_is_compatible(&ruby).await
     {
+        return Ok(Some(ruby));
+    }
+    Ok(None)
+}
+
+async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
+    if let Some(ruby) = available_metadata_ruby().await? {
         return Ok(ruby);
     }
     if provision_ruby {
@@ -306,9 +326,36 @@ async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> 
             return Ok(ruby);
         }
     }
-    bail!(
-        "evaluating the tap definition for {name} requires Ruby 3 or newer; install a compatible Ruby or run the apply command"
-    )
+    Err(RubyRequired {
+        name: name.to_string(),
+    }
+    .into())
+}
+
+/// A tap definition could not be evaluated because no Ruby 3 or newer was
+/// available and this lookup was not allowed to provision one.
+#[derive(Debug)]
+pub(super) struct RubyRequired {
+    name: String,
+}
+
+impl std::fmt::Display for RubyRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "evaluating the tap definition for {} requires Ruby 3 or newer; mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself",
+            self.name
+        )
+    }
+}
+
+impl std::error::Error for RubyRequired {}
+
+impl RubyRequired {
+    /// Whether `err` failed only for want of a Ruby to evaluate a tap definition.
+    pub(super) fn caused(err: &eyre::Report) -> bool {
+        err.chain().any(|cause| cause.is::<Self>())
+    }
 }
 
 fn github_repository<'a>(
@@ -406,6 +453,93 @@ fn formula_source_path(directory: &str, tree: &GithubTree, name: &str) -> Option
 }
 
 /// Encode each repository path component without turning directory separators into data.
+/// Whether a formula reads other files from its tap, which only resolve when
+/// it is loaded from a checkout of that tap rather than from its text alone.
+pub(super) fn needs_tap_checkout(source: &str) -> bool {
+    source.contains("require_relative")
+}
+
+/// A checkout of the tap at `commit`, downloaded once and cached. Homebrew
+/// loads a formula by its path inside the tap, so a `require_relative` finds
+/// the tap's own files; mise evaluates and builds from the same layout.
+///
+/// `raw_base` is the tap's `raw.githubusercontent.com` base, as
+/// [`api::tap_raw_base`] returns it.
+pub(super) async fn tap_checkout(
+    raw_base: &str,
+    commit: &str,
+    pr: Option<&dyn mise_ui::progress_report::SingleReport>,
+) -> Result<PathBuf> {
+    use mise_util::file::{self, ExtractOptions, ExtractionFormat};
+
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("tap commit '{commit}' is not a full commit SHA");
+    }
+    let repository = raw_base
+        .strip_prefix("https://raw.githubusercontent.com/")
+        .and_then(|rest| {
+            // `<owner>/<repo>`, followed by `HEAD` or a commit.
+            let mut parts = rest.split('/');
+            Some((parts.next()?, parts.next()?))
+        })
+        .filter(|(owner, repo)| {
+            [owner, repo]
+                .iter()
+                .all(|part| !part.is_empty() && !part.starts_with('.'))
+        })
+        .ok_or_else(|| eyre::eyre!("only GitHub taps can be checked out: {raw_base}"))?;
+    let (owner, repo) = repository;
+    let cache = mise_util::dirs::CACHE.join("system-brew").join("tap");
+    let dest = cache.join(format!("{owner}-{repo}-{commit}"));
+    if dest.is_dir() {
+        return Ok(dest);
+    }
+    // Each caller works in its own paths: formulae from one tap are evaluated
+    // concurrently, and a shared archive or staging directory would be deleted
+    // or half-written under another caller.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    );
+    // A private tap's files must stay unreadable to other local users, like
+    // its cached sources.
+    create_owner_only_dir(&cache)?;
+    let archive = cache.join(format!("{owner}-{repo}-{commit}.{unique}.tar.gz"));
+    // The API host is the one mise sends the GitHub token to, so a private tap
+    // downloads like its tree and formula files do.
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/tarball/{commit}");
+    HTTP_FETCH
+        .download_file(&url, &archive, pr)
+        .await
+        .wrap_err_with(|| format!("failed to download tap {owner}/{repo}"))?;
+    // Extracted beside the destination and renamed into place, so an
+    // interrupted run never leaves a partial checkout that reads as complete.
+    let staging = cache.join(format!("{owner}-{repo}-{commit}.{unique}.partial"));
+    file::create_dir_all(&staging)?;
+    let opts = ExtractOptions {
+        strip_components: 1,
+        ..Default::default()
+    };
+    if let Err(err) = file::extract_archive(&archive, &staging, ExtractionFormat::TarGz, &opts) {
+        let _ = file::remove_all(&staging);
+        let _ = file::remove_all(&archive);
+        return Err(err).wrap_err_with(|| format!("failed to extract tap {owner}/{repo}"));
+    }
+    if let Err(err) = std::fs::rename(&staging, &dest) {
+        // Another process may have finished the same checkout first.
+        if !dest.is_dir() {
+            return Err(err).wrap_err("failed to install the tap checkout");
+        }
+        file::remove_all(&staging)?;
+    }
+    file::remove_all(&archive)?;
+    Ok(dest)
+}
+
 pub(super) fn ruby_source_url(raw_base: &str, source_path: &str) -> String {
     let encoded_path = source_path
         .split('/')
@@ -485,11 +619,13 @@ async fn immutable_text(url: String) -> Result<String> {
 /// Parsed before it is stored, and a stored copy that does not parse is fetched
 /// again, so a malformed 200 cannot pin this sha to an error for good.
 async fn immutable_json<T: serde::de::DeserializeOwned>(url: String) -> Result<T> {
-    if let Some(value) = cached_immutable(&url).and_then(|text| serde_json::from_str(&text).ok()) {
+    if let Some(value) =
+        cached_immutable(&url).and_then(|text| mise_util::http::parse_json(text.as_bytes()).ok())
+    {
         return Ok(value);
     }
     let text = HTTP_FETCH.get_text_cached(url.as_str()).await?;
-    let value = serde_json::from_str(&text)?;
+    let value = mise_util::http::parse_json(text.as_bytes())?;
     store_immutable(&url, &text);
     Ok(value)
 }
@@ -543,6 +679,18 @@ pub(super) async fn test_ruby() -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The status query wraps the error in the cask's context; a missing Ruby
+    /// must still be recognised so a real apply provisions one first.
+    #[test]
+    fn ruby_required_is_found_through_wrapped_errors() {
+        let err = eyre::Report::from(RubyRequired {
+            name: "otel-desktop-viewer".to_string(),
+        })
+        .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
+        assert!(RubyRequired::caused(&err));
+        assert!(!RubyRequired::caused(&eyre::eyre!("tap is down")));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
@@ -751,6 +899,7 @@ mod tests {
                 api_base: format!("{}/api/{directory}", server.url()),
                 raw_base: format!("{}/raw/{directory}/deadbeef", server.url()),
                 commit: "deadbeef".to_string(),
+                checkout: None,
             };
             let (root_entries, source_path, encoded_path) = if directory.is_empty() {
                 (
@@ -824,6 +973,90 @@ mod tests {
             raw.assert_async().await;
         }
         Ok(())
+    }
+
+    /// `require_relative` resolves next to the formula when it is evaluated
+    /// from a tap checkout, whatever directory mise runs in.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn evaluates_require_relative_from_a_tap_checkout() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let tap = tempfile::tempdir()?;
+        mise_util::file::create_dir_all(tap.path().join("Formula"))?;
+        mise_util::file::create_dir_all(tap.path().join("require"))?;
+        mise_util::file::write(
+            tap.path().join("require/shared.rb"),
+            "SHARED_DEPENDENCY = \"libshared\"\n",
+        )?;
+        let source = r#"
+require_relative "../require/shared"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  depends_on SHARED_DEPENDENCY
+end
+"#;
+        mise_util::file::write(tap.path().join("Formula/widget.rb"), source)?;
+        let mut sandbox = metadata_sandbox()?;
+        sandbox.allow_read.push(tap.path().to_path_buf());
+        // A mise-installed Ruby lives outside the paths a sandbox always reads.
+        if let Some(prefix) = ruby.parent().and_then(Path::parent) {
+            sandbox.allow_read.push(prefix.to_path_buf());
+        }
+        // The temp directory is behind a symlink on macOS (`/var` is
+        // `/private/var`), and Seatbelt matches the real path.
+        sandbox.resolve_paths(&[])?;
+        let mut runner = CmdLineRunner::new(&ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(METADATA_SHIM_RB)
+            .stdin_string(source.to_string())
+            .current_dir(tap.path())
+            .env("MISE_BREW_NAME", "widget")
+            .env("MISE_BREW_TAP", "acme/tools")
+            .env("MISE_BREW_SOURCE_PATH", "Formula/widget.rb")
+            .env(
+                "MISE_BREW_SOURCE_FILE",
+                tap.path().join("Formula/widget.rb"),
+            )
+            .env("MISE_BREW_SOURCE_CHECKSUM", "bbbb")
+            .env("MISE_BREW_TAP_COMMIT", "deadbeef")
+            .env("MISE_BREW_MACOS_VERSION", "15.3")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", std::env::consts::ARCH)
+            .with_sandbox(sandbox);
+        runner.apply_sandbox().await?;
+        let formula: Formula = serde_json::from_str(&runner.read().await?)?;
+        assert_eq!(formula.dependencies, ["libshared"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tap_checkout_rejects_a_tap_that_is_not_on_github() {
+        let err = tap_checkout(
+            "https://example.com/acme/homebrew-tools/HEAD",
+            "0123456789abcdef0123456789abcdef01234567",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("only GitHub taps"));
+    }
+
+    #[tokio::test]
+    async fn tap_checkout_rejects_a_commit_that_is_not_a_full_sha() {
+        let err = tap_checkout(
+            "https://raw.githubusercontent.com/acme/homebrew-tools/HEAD",
+            "../../etc",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not a full commit SHA"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -922,6 +1155,299 @@ end
         Ok(serde_json::from_str(&runner.read().await?)?)
     }
 
+    /// A tap's `bottle do` block becomes bottle files using Homebrew's URL rules.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn reads_bottles_declared_by_the_tap() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const BOTTLE: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let widget = |bottle: &str| {
+            format!(
+                "class Widget < Formula\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  revision 1\n  bottle do\n{bottle}  end\nend\n"
+            )
+        };
+
+        // A custom root serves one tarball per tag, with the rebuild number in
+        // the filename.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\"\n    rebuild 2\n    sha256 cellar: :any_skip_relocation, arm64_sequoia: \"{BOTTLE}\"\n    sha256 x86_64_linux: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        let files = f.bottle_files().expect("bottle files");
+        let arm = &files["arm64_sequoia"];
+        assert_eq!(arm.cellar, ":any_skip_relocation");
+        assert_eq!(arm.sha256, BOTTLE);
+        assert_eq!(
+            arm.url,
+            "https://example.com/bottles/widget-1.2.3_1.arm64_sequoia.bottle.2.tar.gz"
+        );
+        assert_eq!(files["x86_64_linux"].cellar, "");
+
+        // A ghcr.io root is addressed by blob digest.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://ghcr.io/v2/acme/tools\"\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert_eq!(
+            f.bottle_files().unwrap()["arm64_sequoia"].url,
+            format!("https://ghcr.io/v2/acme/tools/widget/blobs/sha256:{BOTTLE}")
+        );
+
+        // A block-wide `cellar` applies to the older checksum form.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\"\n    cellar :any_skip_relocation\n    sha256 \"{BOTTLE}\" => :sonoma\n"
+            )),
+        )
+        .await?;
+        let sonoma = &f.bottle_files().unwrap()["sonoma"];
+        assert_eq!(sonoma.cellar, ":any_skip_relocation");
+        assert_eq!(
+            sonoma.url,
+            "https://example.com/bottles/widget-1.2.3_1.sonoma.bottle.tar.gz"
+        );
+
+        // Homebrew resolves a missing root through `bottle_domain`, which mise
+        // does not model, so the formula builds from source.
+        // A root that needs extra request options stays on the source path.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\", headers: [\"X-Access: 1\"]\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+        // A bottle block using a Homebrew-only constant cannot be evaluated; the
+        // formula still loads and builds from source.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\", using: GitHub::Missing\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+        // A tap that defines the strategy itself, with its own superclass, loads.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "class GitHubPrivateRepositoryReleaseDownloadStrategy < CurlDownloadStrategy; end\n\
+                 class Widget < Formula\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://github.com/acme/tools/releases/download/v1\", \
+                 using: GitHubPrivateRepositoryReleaseDownloadStrategy\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\nend\n"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            f.bottle_files().unwrap()["arm64_sequoia"].using.as_deref(),
+            Some("GitHubPrivateRepositoryReleaseDownloadStrategy")
+        );
+        // A symbol strategy is not one mise can run, so it builds from source too.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\", using: :nounzip\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+        // The options may also arrive as a positional hash.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\", {{ headers: [\"X-Access: 1\"] }}\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!("    sha256 arm64_sequoia: \"{BOTTLE}\"\n")),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+
+        // A bottle restriction is not evaluated, so the formula builds from source.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "class Widget < Formula\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://example.com/bottles\"\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\n  \
+                 pour_bottle? only_if: :clt_installed\nend\n"
+            ),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+        // The same formula without the restriction declares its bottle, so the
+        // assertion above is the restriction's doing and not a missing root.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://example.com/bottles\"\n    sha256 arm64_sequoia: \"{BOTTLE}\"\n"
+            )),
+        )
+        .await?;
+        assert!(f.bottle_files().is_some_and(|files| !files.is_empty()));
+
+        // A homebrew- prefixed ghcr.io repository is registered without it.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "class Widget < Formula\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://ghcr.io/v2/acme/homebrew-tools\"\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\nend\n"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            f.bottle_files().unwrap()["arm64_sequoia"].url,
+            format!("https://ghcr.io/v2/acme/tools/widget/blobs/sha256:{BOTTLE}")
+        );
+
+        // A `post_install` hook only runs on the source path, so such a
+        // formula declares no bottles.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "class Widget < Formula\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://example.com/bottles\"\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\n  \
+                 def post_install\n    system \"true\"\n  end\nend\n"
+            ),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+        assert!(f.from_tap_source);
+
+        // A hook mixed in from a module counts too.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "module Hooks\n  def post_install\n    system \"true\"\n  end\nend\n\
+                 class Widget < Formula\n  include Hooks\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://example.com/bottles\"\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\nend\n"
+            ),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+
+        // So does a `pour_bottle?` restriction mixed in from a module.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &format!(
+                "module Policy\n  def pour_bottle?\n    false\n  end\nend\n\
+                 class Widget < Formula\n  include Policy\n  url \"https://example.com/widget-1.2.3.tar.gz\"\n  \
+                 sha256 \"{SHA}\"\n  bottle do\n    root_url \"https://example.com/bottles\"\n    \
+                 sha256 arm64_sequoia: \"{BOTTLE}\"\n  end\nend\n"
+            ),
+        )
+        .await?;
+        assert!(f.bottle.is_empty());
+
+        // A custom root serves one tarball per tag.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget(&format!(
+                "    root_url \"https://dl.example.com/bottles/\"\n    sha256 \"{BOTTLE}\" => :sonoma\n"
+            )),
+        )
+        .await?;
+        assert_eq!(
+            f.bottle_files().unwrap()["sonoma"].url,
+            "https://dl.example.com/bottles/widget-1.2.3_1.sonoma.bottle.tar.gz"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_tap_formula_with_a_git_source_can_use_a_bottle() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        const BOTTLE: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        for (url, strategy) in [
+            ("https://github.com/acme/widget", "using: :git,"),
+            ("https://github.com/acme/widget.git", ""),
+            ("git://example.com/acme/widget", ""),
+        ] {
+            let mut formula = formula_metadata(
+                &ruby,
+                "widget",
+                &format!(
+                    r#"
+class Widget < Formula
+  url "{url}",
+      {strategy}
+      tag: "v2.3.1",
+      revision: "0123456789abcdef0123456789abcdef01234567"
+  bottle do
+    root_url "https://github.com/acme/widget/releases/download/v2.3.1",
+      using: GitHubPrivateRepositoryReleaseDownloadStrategy
+    sha256 cellar: :any, all: "{BOTTLE}"
+  end
+end
+"#
+                ),
+            )
+            .await?;
+            assert_eq!(formula.pkg_version()?, "2.3.1");
+            let source = formula.stable_url().unwrap();
+            assert_eq!(source.using.as_deref(), Some(":git"));
+            assert!(source.checksum.is_none());
+
+            let (tag, bottle) =
+                super::super::source::select_bottle(&formula).expect("usable bottle");
+            assert_eq!(tag, "all");
+            assert_eq!(bottle.sha256, BOTTLE);
+            assert_eq!(
+                bottle.url,
+                "https://github.com/acme/widget/releases/download/v2.3.1/widget-2.3.1.all.bottle.tar.gz"
+            );
+
+            formula.bottle.clear();
+            assert!(!super::super::source::has_bottle(&formula));
+            let err = super::super::source::check_buildable(&formula).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("uses the \":git\" download strategy")
+            );
+        }
+        Ok(())
+    }
+
     /// None of these formulae declare a `version`, so they pin the URL
     /// heuristics themselves. Every expectation below is what Homebrew's own
     /// `Version.detect` returns for the same URL.
@@ -988,6 +1514,59 @@ end
         )
         .await?;
         assert_eq!(f.versions.stable.as_deref(), Some("1.21.4"));
+
+        // A version with no dots is read when it ends the filename, as
+        // Homebrew's stem parsers do (`Version.detect` returns "210130").
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://github.com/o/r/archive/refs/tags/LUFA-210130.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("210130"));
+
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://example.com/tool-2024-01-31.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("2024-01-31"));
+
+        // A date wins over the wider hyphen-joined run in front of it.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://example.com/tool-1-2024-01-31.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("2024-01-31"));
+
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://example.com/tool-398-1.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("398-1"));
+
+        // A basename that is only digits is the version.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://example.com/210130.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("210130"));
+
+        // A basename that is itself the version keeps every component.
+        let f = formula_metadata(
+            &ruby,
+            "widget",
+            &widget("https://example.com/2024-01-31.tar.gz"),
+        )
+        .await?;
+        assert_eq!(f.versions.stable.as_deref(), Some("2024-01-31"));
 
         // An explicit `version` still wins over both heuristics.
         let f = formula_metadata(
@@ -1086,6 +1665,39 @@ end
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_supports_csv_version_array_helpers() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "2.2.1,20628"
+  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}.dmg"
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        assert_eq!(
+            metadata["url"],
+            "https://example.com/Widget-2.2.1-20628.dmg"
+        );
+        Ok(())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn serializes_cask_pkg_choices() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -1133,6 +1745,69 @@ end"##,
                 {"uninstall": {"pkgutil": "com.example.widget"}}
             ])
         );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn serializes_cask_command_wrappers() -> Result<()> {
+        use super::super::cask::cask_artifacts;
+
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let runner = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.2.3"
+  url "https://example.invalid/widget.tar.gz"
+  app "widget.app"
+  command_wrapper "widget",
+                  executable: "#{appdir}/widget.app/Contents/MacOS/widget",
+                  args:       ["--cli", :fast],
+                  env:        { "WIDGET_CLI" => "1" }
+  command_wrapper "inline", content: "echo hi"
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64");
+        let output = runner.read().await?;
+        let cask: Cask = serde_json::from_str(&output)?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        assert_eq!(
+            metadata["artifacts"],
+            serde_json::json!([
+                {"app": ["widget.app"]},
+                {"command_wrapper": ["widget", {
+                    "executable": "$APPDIR/widget.app/Contents/MacOS/widget",
+                    "args": ["--cli", "fast"],
+                    "env": {"WIDGET_CLI": "1"}
+                }]},
+                {"command_wrapper": ["inline", {"content": "echo hi"}]}
+            ])
+        );
+        let wrappers = cask_artifacts(&cask)?.command_wrappers;
+        assert_eq!(wrappers.len(), 2);
+        assert_eq!(wrappers[0].name, "widget");
+        assert_eq!(
+            wrappers[0].executable.as_deref(),
+            Some("$APPDIR/widget.app/Contents/MacOS/widget")
+        );
+        assert_eq!(wrappers[0].args, vec!["--cli", "fast"]);
+        assert_eq!(
+            wrappers[0].env.get("WIDGET_CLI").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(wrappers[1].content.as_deref(), Some("echo hi"));
         Ok(())
     }
 
@@ -1291,6 +1966,72 @@ end"##,
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn extracts_cask_zap_not_required_and_zap_directives() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        for (zap, expected) in [
+            (":not_required", serde_json::json!([])),
+            (
+                r#"trash: "~/.config/widget""#,
+                serde_json::json!({"trash": "~/.config/widget"}),
+            ),
+        ] {
+            let output = CmdLineRunner::new(&ruby)
+                .with_on_stderr(|line| eprintln!("{line}"))
+                .arg("--disable-gems")
+                .arg("-e")
+                .arg(CASK_METADATA_SHIM_RB)
+                .stdin_string(format!(
+                    r##"cask "widget" do
+  version "1.2.3"
+  url "https://example.invalid/widget.zip"
+  zap {zap}
+end"##
+                ))
+                .env("MISE_BREW_TOKEN", "widget")
+                .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+                .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+                .env("MISE_BREW_TAP_COMMIT", "fixture")
+                .env("MISE_BREW_MACOS_VERSION", "26")
+                .env("MISE_BREW_OS", "macos")
+                .env("MISE_BREW_ARCH", "aarch64")
+                .read()
+                .await?;
+            let _: Cask = serde_json::from_str(&output)?;
+            let metadata: serde_json::Value = serde_json::from_str(&output)?;
+            assert_eq!(
+                metadata["artifacts"],
+                serde_json::json!([{"zap": expected}])
+            );
+        }
+        // Mixing the exemption with directives must fail, not emit an empty zap.
+        let mixed = CmdLineRunner::new(&ruby)
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.2.3"
+  url "https://example.invalid/widget.zip"
+  zap :not_required, trash: "~/.config/widget"
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await;
+        assert!(mixed.is_err(), "mixed zap arguments must be rejected");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn extracts_cask_homebrew_prefix_as_relocatable_metadata() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -1391,6 +2132,66 @@ end
 
     const BUILD_SHIM_RB: &str = include_str!("shim.rb");
 
+    /// `Version` splits a hyphen-joined numeric version (a date) on its
+    /// hyphens and any other on its dots, as the build shim's accessors do.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn build_shim_version_splits_date_versions_by_component() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let class = BUILD_SHIM_RB
+            .lines()
+            .skip_while(|l| *l != "class Version")
+            .take_while(|l| *l != "end")
+            .chain(["end"])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let script = format!(
+            "{class}\nd = Version.new('2024-01-31'); v = Version.new('1.2.3')\n\
+             puts [d.major, d.minor, d.patch, d.major_minor, v.major, v.minor, v.major_minor].join(' ')"
+        );
+        let out = std::process::Command::new(&ruby)
+            .args(["-e", &script])
+            .output()
+            .expect("run ruby");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "2024 01 31 2024.1 1 2 1.2"
+        );
+        Ok(())
+    }
+
+    /// A tap's custom download strategy has to load under both shims: the
+    /// metadata one reads the formula, and the build one loads it again for
+    /// `install`. A stub missing from the build shim fails after the download.
+    #[test]
+    fn download_strategy_stubs_match_across_shims() {
+        fn stubs(src: &str) -> Vec<&str> {
+            src.lines()
+                .skip_while(|l| !l.starts_with("module Kernel"))
+                .take_while(|l| !l.starts_with("class GitDownloadStrategy"))
+                .chain(
+                    src.lines()
+                        .filter(|l| l.starts_with("class GitDownloadStrategy")),
+                )
+                .collect()
+        }
+        let metadata = stubs(METADATA_SHIM_RB);
+        assert_eq!(metadata, stubs(BUILD_SHIM_RB));
+        assert!(
+            metadata
+                .iter()
+                .any(|l| l.trim() == "when :GitHubPrivateRepositoryReleaseDownloadStrategy"),
+            "missing the release strategy stub: {metadata:?}"
+        );
+    }
+
     /// Both shims define the `Language::*` namespace, and they have to stay in
     /// step. A mixin that resolves while extracting metadata but not during a
     /// source build would fail late, as a NameError, after the download has
@@ -1469,6 +2270,8 @@ end
         )
         .await?;
         assert_eq!(formula.dependencies, ["libfoo"]);
+        // kept for the caller to warn about once it installs the formula
+        assert_eq!(formula.unsupported_requirements, ["WidgetMacOSRequirement"]);
         Ok(())
     }
 

@@ -117,6 +117,7 @@ pub async fn start(
     tasks: &[Task],
     dry_run: bool,
     install_tools: bool,
+    quiet: bool,
 ) -> Result<()> {
     // This run is the body of a task-backed daemon. Starting daemons again from
     // here is what would recurse, so stop at this one point and leave the rest
@@ -124,7 +125,8 @@ pub async fn start(
     if crate::env::var_is_true(super::DAEMON_TASK_MARKER) {
         return Ok(());
     }
-    if !gate(Settings::get().experimental, tasks)? {
+    let experimental = Settings::get().experimental_enabled(&mise_config::experimental::DAEMONS);
+    if !gate(experimental, tasks)? {
         return Ok(());
     }
     Settings::ensure_not_safe("starting task daemons")?;
@@ -288,14 +290,24 @@ pub async fn start(
             .collect();
         pending.push((rt, root, ids, checked, state.ports, _project_lock));
     }
+    // `--quiet` and `--silent` hide mise's own messages; the supervisor's
+    // startup log lines belong with them.
+    let settings = Settings::get();
+    let hush = quiet
+        || settings.quiet
+        || settings.silent
+        || settings.task.quiet
+        || settings
+            .task
+            .output
+            .is_some_and(|o| o.is_quiet() || o.is_silent());
     for (rt, root, ids, checked, ports, _project_lock) in pending {
-        rt.start(
-            &root,
-            [vec!["start".into()], ids].concat(),
-            &checked,
-            &ports,
-        )
-        .await?;
+        let mut args = vec!["start".to_string()];
+        if hush {
+            args.push("--quiet".into());
+        }
+        rt.start(&root, [args, ids].concat(), &checked, &ports)
+            .await?;
     }
     Ok(())
 }

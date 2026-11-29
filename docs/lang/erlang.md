@@ -49,12 +49,16 @@ source with kerl when none is available:
 
 Set [`erlang.compile`](/lang/erlang.html#erlang.compile) to `true` to always build from source,
 or to `false` to fail instead of compiling when no precompiled build exists.
+If [`mise.lock`](/dev-tools/mise-lock.html) pins a checksum for the precompiled
+build and mise cannot find that build, the install fails instead of compiling;
+set `erlang.compile = true` to build from source.
 mise sets no Erlang environment variables; the install's `bin` directory goes
 on `PATH`.
 
 On Linux, mise reads `/etc/os-release` to find the Ubuntu release. On GitHub
 Actions Ubuntu runners it reads the runner's `ImageOS` instead (`ubuntu20`,
-`ubuntu22` or `ubuntu24`). Where no precompiled build applies,
+`ubuntu22` or `ubuntu24`), unless it is the generic `Linux` that some images
+set, in which case it reads `/etc/os-release`. Where no precompiled build applies,
 [`mise lock`](/cli/lock.html) records the Erlang/OTP source archive, so every
 machine that uses the lockfile compiles the same release. When `mise lock`
 runs on macOS or Windows and resolves a Linux platform, it records Bob's
@@ -119,7 +123,7 @@ so values for those in `install_env` are ignored.
 Erlang has no Erlang-specific options. `install_env` reaches kerl source
 builds, the install step of precompiled Linux builds, and `postinstall`
 commands. Other generic options are described in
-[tool options](/dev-tools/#tool-options).
+[tool options](/dev-tools/tool-options.html).
 
 ## Settings
 

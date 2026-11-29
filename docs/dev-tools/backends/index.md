@@ -37,9 +37,10 @@ installs ripgrep from its GitHub releases and writes the identifier to
 The part after the colon is whatever the backend uses to find the tool: an
 `owner/repo` for `github:`, a package name for `npm:`, a module path for `go:`.
 Each backend's page lists its forms. Tool options can follow the name in
-brackets, such as `'pypi:black[extras=jupyter]'`. Options belong to a backend:
-one that `pypi:` understands means nothing to `aqua:`, so check the backend's
-page before you add one.
+brackets, such as `'pypi:black[extras=jupyter]'`. Options belong to a backend,
+and most backends fail the install when given
+[an option they do not read](/dev-tools/tool-options.html#unknown-options), so
+check the backend's page before you add one.
 
 Any identifier works in `mise.toml` without a registry entry; the
 [registry](/registry.html) only adds short names. Run `mise backends ls` to list
@@ -58,18 +59,31 @@ Versions are not necessarily semantic versions. Each backend decides what
 <span id="when-to-use-each-backend"></span>
 <span id="backend-capabilities-comparison"></span>
 
-Start with the tool's registry short name. When you choose a backend yourself,
-prefer one that installs the publisher's own prebuilt release:
+Start with the tool's registry short name: its registry entry lists the
+backends that can install the tool, most preferred first, with the options the
+tool needs. When you choose a backend yourself, use the first of these that
+can install the tool. The order runs from backends that need nothing but mise
+and can check what they download to backends that need a language toolchain or
+run a plugin's code:
 
 1. `packslip:` when the publisher signs its releases with packslip manifests.
    mise checks the signer and every artifact digest.
-2. `aqua:` when the aqua registry has an entry for the tool, or `github:`,
-   `gitlab:` or `forgejo:` for release assets on those forges.
-3. `http:` or `s3:` for archives you host yourself.
-4. A language package backend when the tool ships only as a package, or when
+2. `aqua:` when the aqua registry has a recipe for the tool. The recipe names
+   the asset for each platform and the checksums, signatures or provenance the
+   publisher provides, so mise does not have to guess them.
+3. `github:`, `gitlab:` or `forgejo:` for release assets on those forges. mise
+   picks the asset for your platform by its file name, and options correct a
+   wrong pick.
+4. `http:` or `s3:` for archives at URLs you provide, such as ones you host
+   yourself.
+5. `conda:` when the tool has no self-contained release but a conda channel
+   packages it. mise installs the package and its dependencies itself.
+6. A language package backend when the tool ships only as a package, or when
    you need package options such as Cargo features or Python extras. You then
-   supply that language's runtime.
-5. A plugin only when installing the tool needs custom logic.
+   supply that language's runtime or toolchain.
+7. A plugin (`vfox:`, or the legacy `asdf:`) only when installing the tool
+   needs custom logic. A plugin is code from its author's repository that runs
+   with your permissions.
 
 | Backend                                                                                                                           | Installs                                      | Example                            | Needs                                            |
 | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ---------------------------------- | ------------------------------------------------ |
@@ -88,7 +102,6 @@ prefer one that installs the publisher's own prebuilt release:
 | [spinel](/dev-tools/backends/spinel.html) (experimental)                                                                          | Ruby programs compiled to native executables  | `spinel:tobi/try`                  | `experimental = true`, Spinel, Git, a C compiler |
 | [vfox](/dev-tools/backends/vfox.html)                                                                                             | Tools installed by a Lua plugin               | `vfox:version-fox/vfox-cmake`      | Trust in the plugin's code                       |
 | [asdf](/dev-tools/backends/asdf.html) (legacy)                                                                                    | Tools installed by a shell-script plugin      | `asdf:MetricMike/asdf-awscli`      | Bash and Unix tools; not available on Windows    |
-| [ubi](/dev-tools/backends/ubi.html) (deprecated)                                                                                  | GitHub and GitLab release assets              | `ubi:BurntSushi/ripgrep`           | Migrate to `github:`                             |
 | core                                                                                                                              | Tools built into mise                         | `core:node`                        | See [core tools](/core-tools.html)               |
 
 Language package backends (cargo, go, npm, pypi, gem, dotnet) install
@@ -101,8 +114,8 @@ Verification differs by backend and by tool. A backend can check a signature or
 provenance only when the publisher provides one, so read
 [security](/security.html) before you rely on a particular check.
 
-`ubi:` is deprecated: mise warns when it uses it, and mise 2027.1.0 removes it.
-Use the `github:` backend (or `gitlab:` or `http:` for other hosts); see the
+mise no longer has the `ubi:` backend. Use the `github:` backend (or `gitlab:`
+or `http:` for other hosts); see the
 [ubi migration guide](/dev-tools/backends/ubi.html).
 
 [Backend plugins](/backend-plugin-development.html) add a backend of your own
@@ -125,8 +138,9 @@ these that applies:
    when that backend can serve the requested version.
 5. An installed plugin with the same name, unless its backend is disabled.
 6. The first backend in the tool's registry entry that runs on this platform,
-   is not listed in [`disable_backends`](#disable-backends), and supports the
-   requested version. Experimental backends count only with
+   is allowed by [`enable_backends`](#enable-backends) and
+   [`disable_backends`](#disable-backends), and supports the requested
+   version. Experimental backends count only with
    [`experimental = true`](/configuration/settings.html#experimental).
 
 `mise tool` shows the result, and `mise registry` shows the registry's list in
@@ -217,6 +231,32 @@ Short names then skip those backends in their registry list, and installing an
 explicit identifier such as `asdf:owner/asdf-tool` fails. Versions already
 installed stay on disk and work again if you enable the backend. mise never
 uses the asdf backend on Windows, whatever this setting says.
+
+### Allow only some backends {#enable-backends}
+
+Set [`enable_backends`](/configuration/settings.html#enable_backends) to list
+the only backends mise may use. A backend mise adds later stays off until you
+add it to the list. Core tools such as `node` and `python` use the `core`
+backend:
+
+```toml [mise.toml]
+[settings]
+enable_backends = ["core", "aqua", "github"]
+```
+
+A short name then skips registry backends that are not listed, so `fnox`,
+whose registry entry lists `packslip` before `github`, installs from
+`github:jdx/fnox`. An identifier whose backend is not listed fails:
+
+```sh
+mise install gem:rake
+# mise ERROR backend gem is not listed in enable_backends
+```
+
+`disable_backends` still applies to the backends in the list. An empty list,
+the default, allows every backend. The setting checks the backend each tool is
+configured with, not tools a backend runs itself, such as the `node` that the
+`npm` backend uses.
 
 ## Troubleshooting {#troubleshooting}
 

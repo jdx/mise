@@ -3,6 +3,7 @@ use crate::args::BackendArg;
 use crate::backend::Backend;
 use crate::backend::VersionInfo;
 use crate::backend::backend_type::BackendType;
+use crate::backend::npm_provenance::NpmProvenanceVerifier;
 use crate::backend::npm_registry;
 use crate::backend::options::BackendOptions;
 use crate::backend::platform_target::PlatformTarget;
@@ -15,6 +16,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::duration::{elapsed_seconds_ceil, process_now};
 use crate::install_context::InstallContext;
 use crate::install_layout::resolver::redact_credentials;
+use crate::lockfile::PackageProvenance;
 use crate::semver::{semver_is_at_least, semver_is_older_than};
 use crate::timeout;
 use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
@@ -25,10 +27,10 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use bytesize::ByteSize;
 use jiff::Timestamp;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -81,6 +83,65 @@ fn git_requirement(name: &str, version: &str) -> String {
         let base = name.split('#').next().unwrap_or(name).trim_end_matches('/');
         format!("{base}#{version}")
     }
+}
+
+/// A git source's URL as an install uses it and as a lockfile stores it, when
+/// the two differ: the stored one has no userinfo (`user:token@`). Both are
+/// spelled the way aube writes the URL into a dependency graph, without `git+`
+/// and `#ref`. A credential in the query string stays: the lockfile refuses to
+/// record such a graph.
+fn git_url_with_and_without_credentials(name: &str) -> Option<(String, String)> {
+    let url = git_source_url(name)?;
+    let stored = mise_util::redactions::strip_url_credentials_in_arg(url);
+    (stored != url).then(|| (url.to_string(), stored.into_owned()))
+}
+
+/// A git source's URL as the request spells it, the way aube writes it into a
+/// dependency graph: without `git+` and `#ref`.
+fn git_source_url(name: &str) -> Option<&str> {
+    if !is_git_spec(name) {
+        return None;
+    }
+    let url = name.split('#').next().unwrap_or(name).trim_end_matches('/');
+    Some(url.strip_prefix("git+").unwrap_or(url))
+}
+
+/// A dependency graph with every key and string passed through `f`.
+fn aube_graph_map(graph: &toml::Table, f: &dyn Fn(&str) -> String) -> toml::Table {
+    fn map(value: &toml::Value, f: &dyn Fn(&str) -> String) -> toml::Value {
+        match value {
+            toml::Value::String(s) => toml::Value::String(f(s)),
+            toml::Value::Array(values) => {
+                toml::Value::Array(values.iter().map(|v| map(v, f)).collect())
+            }
+            toml::Value::Table(table) => toml::Value::Table(aube_graph_map(table, f)),
+            other => other.clone(),
+        }
+    }
+    graph
+        .iter()
+        .map(|(key, value)| (f(key), map(value, f)))
+        .collect()
+}
+
+/// Whether a key or a string of a dependency graph names the git source at
+/// `url` itself, the way aube writes one: alone (`repo:`), after `git+`
+/// (`specifier:`) or after `<package>@` (the key of a package), and with at
+/// most a `#commit` or a longer path behind it. Anywhere else the URL is only
+/// text in another value, such as the query of another host's URL.
+fn names_git_source(value: &str, url: &str) -> bool {
+    let Some((before, after)) = value.split_once(url) else {
+        return false;
+    };
+    let is_package_key = before.strip_suffix('@').is_some_and(|package| {
+        !package.starts_with('/')
+            && package
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@/._~-".contains(c))
+    });
+    (before.is_empty() || before == "git+" || is_package_key)
+        && (after.is_empty() || after.starts_with(['#', '/']))
+        && !after.contains(url)
 }
 
 /// Whether a git source follows its remote's default branch, as opposed to one
@@ -160,7 +221,8 @@ fn git_ls_remote_args(remote: &str) -> Vec<&str> {
 }
 
 /// Resolve a git remote's default-branch HEAD to a concrete commit.
-async fn git_head(remote: &str) -> eyre::Result<String> {
+async fn git_head(ba: &BackendArg, remote: &str) -> eyre::Result<String> {
+    super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
     let display_remote = display_git_remote(remote);
     timeout::run_with_timeout_async(
         async || {
@@ -227,6 +289,162 @@ fn validate_git_alias(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the tool name is a tarball URL (`https://pkg.pr.new/…`) rather than
+/// a registry package. `http://` is recognised only to be refused.
+pub(crate) fn is_tarball_spec(name: &str) -> bool {
+    name.starts_with("https://") || name.starts_with("http://")
+}
+
+/// The URL fetched for a tool name that is a tarball or a git source: the
+/// tarball itself, or the remote git queries, without its `#ref`.
+pub(super) fn fetched_url(name: &str) -> Option<String> {
+    if is_tarball_spec(name) {
+        Some(name.to_string())
+    } else if is_git_spec(name) {
+        Some(git_remote(name))
+    } else {
+        None
+    }
+}
+
+/// Whether a source has no version list and `latest` follows whatever it
+/// serves now: a git source without a pinned `#ref`, or a tarball URL.
+fn tracks_source_head(name: &str) -> bool {
+    git_tracks_head(name) || is_tarball_spec(name)
+}
+
+/// An alias to install a tarball under: the last path segment of the URL,
+/// without a `@ref` suffix or archive extension (`…/actionlint@343` is
+/// `actionlint`).
+fn tarball_alias(name: &str) -> String {
+    let url = name.split(['?', '#']).next().unwrap_or(name);
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // The host is not part of the path.
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    let segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let segment = segment.split('@').next().unwrap_or(segment);
+    let segment = [".tar.gz", ".tgz"]
+        .iter()
+        .find_map(|ext| segment.strip_suffix(ext))
+        .unwrap_or(segment);
+    segment.to_string()
+}
+
+/// Reject a tarball URL that is not `https://` or has no usable alias.
+fn validate_tarball_spec(name: &str) -> Result<()> {
+    if !name.starts_with("https://") {
+        eyre::bail!(
+            "npm tarball sources must use https://: npm:{}",
+            redact_credentials(name)
+        );
+    }
+    let alias = tarball_alias(name);
+    let valid = !alias.is_empty()
+        && alias != "."
+        && alias != ".."
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !valid {
+        eyre::bail!(
+            "cannot determine a package name from tarball source: npm:{}",
+            redact_credentials(name)
+        );
+    }
+    Ok(())
+}
+
+/// The version of a downloaded tarball source: the whole SHA-256 of its bytes.
+/// The version is the only thing `mise.lock` holds for a tarball, so it is a
+/// full digest; a prefix would let whoever makes the tarball craft a second
+/// one with the same version.
+fn tarball_version(archive: &Path) -> eyre::Result<String> {
+    crate::hash::file_hash_sha256(archive, None)
+}
+
+/// Download a tarball source to `dest` and return its version, the SHA-256 of
+/// what the URL serves now. The URL is mutable (`…@343` follows the newest
+/// push), so the content is its only stable identity.
+async fn fetch_tarball(url: &str, dest: &Path) -> eyre::Result<String> {
+    validate_tarball_spec(url)?;
+    let display = redact_credentials(url);
+    debug!("GET {display}");
+    // The HTTP client bounds the transfer with `http_download_timeout`; a
+    // version-lookup timeout would cut off a large tarball.
+    crate::http::HTTP
+        .download_file(url, dest, None)
+        .await
+        .map_err(|err| {
+            // The error text can quote the URL, which may carry a token.
+            eyre::eyre!(
+                "failed to fetch {display}: {}",
+                redact_credentials(&format!("{err:#}"))
+            )
+        })?;
+    tarball_version(dest)
+}
+
+/// The version of a tarball source as it is served now. One run asks several
+/// times (the latest version, then whether the installed one is outdated), so
+/// the digest is fetched once per URL per process. An install never uses it: it
+/// downloads again.
+async fn tarball_digest(ba: &BackendArg, url: &str) -> eyre::Result<String> {
+    // A long-lived process (a watcher, an MCP server) must still see a new push,
+    // so an entry lasts as long as a cached version list does.
+    static SEEN: LazyLock<Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>> =
+        LazyLock::new(Default::default);
+    // `None` is prefer-offline: a cached list never expires there.
+    let ttl = Settings::get().fetch_remote_versions_cache();
+    if let Some((fetched, digest)) = SEEN.lock().unwrap().get(url)
+        && ttl.is_none_or(|ttl| fetched.elapsed() < ttl)
+    {
+        return Ok(digest.clone());
+    }
+    super::url_logins::ensure_safe_mode_tool_url_fetch(ba, url, "a tarball from")?;
+    let dir = tempfile::tempdir()?;
+    let digest = fetch_tarball(url, &dir.path().join("package.tgz")).await?;
+    SEEN.lock()
+        .unwrap()
+        .insert(url.to_string(), (std::time::Instant::now(), digest.clone()));
+    Ok(digest)
+}
+
+/// Download a tarball source for install and check that it is the content
+/// `version` names. The returned archive is what gets installed, so a push
+/// after the check cannot change it.
+async fn tarball_package_install_spec(
+    name: &str,
+    version: &str,
+    has_checksum: bool,
+    archive: &Path,
+) -> Result<String> {
+    validate_tarball_spec(name)?;
+    if has_checksum {
+        eyre::bail!(
+            "the checksum option is not supported for tarball sources: npm:{}",
+            redact_credentials(name)
+        );
+    }
+    if let Some(dir) = archive.parent() {
+        // Start clean: a finished resumable partial left here is reused without
+        // asking the server, which would verify old bytes instead of the URL.
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        crate::file::create_dir_all(dir)?;
+    }
+    let current = fetch_tarball(name, archive).await?;
+    if version != "latest" && current != version {
+        eyre::bail!(
+            "npm:{} now serves {current}, not {version}; run `mise up` to update it",
+            redact_credentials(name)
+        );
+    }
+    Ok(archive.to_string_lossy().into_owned())
+}
+
 /// Reject a registry package version that is not a version, range or dist-tag.
 ///
 /// The version reaches the package manager as `<name>@<version>` or as the
@@ -262,11 +480,135 @@ fn git_package_install_spec(name: &str, version: &str, has_checksum: bool) -> Re
     Ok(git_requirement(name, version))
 }
 
+/// The Node an `npm:` tool's `node` option selects, as a dependency the tool owns rather
+/// than one it takes from the active toolset, so the project's Node never decides it.
+pub(crate) fn selected_node_dependency(request: &ToolRequest) -> Result<Option<ToolRequest>> {
+    if request.ba().backend_type() != BackendType::Npm {
+        return Ok(None);
+    }
+    let options = request.options().literal();
+    let Some(selector) = NpmOptions::new(&options).selected_node()? else {
+        return Ok(None);
+    };
+    let mut dependency = ToolRequest::new(
+        Arc::new(BackendArg::from("node")),
+        selector,
+        request.source().clone(),
+    )?;
+    // Share the npm tool's lockfile scope, as pipx's `python` does, so a project `node`
+    // with the same request is the same install request rather than a private twin.
+    // Locked mode refuses the option (`ensure_node_option_unlocked`) until `mise lock`
+    // records the selected Node.
+    dependency.set_lockfile_scope(request.lockfile_scope().clone());
+    Ok(Some(dependency))
+}
+
+/// Refuse a locked install of an npm tool that selects its own Node.
+///
+/// `mise lock` does not record that Node yet, so locked mode has no pinned download for it.
+/// Say so up front rather than failing later on a Node the lockfile cannot name.
+pub(crate) fn ensure_node_option_unlocked(
+    config: &Config,
+    request: &ToolRequest,
+    invocation_locked: bool,
+) -> Result<()> {
+    if selected_node_dependency(request)?.is_none() || !Settings::get().lockfile_enabled() {
+        return Ok(());
+    }
+    // `--locked` and the `locked` setting both go through `invocation_locked_for`, which
+    // exempts tools the global override file declares.
+    let locked = config.invocation_locked_for(
+        request.source(),
+        invocation_locked || Settings::get().locked,
+    ) || request.tool_config_locked(config, true);
+    if locked {
+        eyre::bail!(
+            "{} sets the node option, which locked mode does not support yet: mise.lock does not record the selected Node\n\
+             hint: install without --locked, or remove the node option",
+            request.ba().short
+        );
+    }
+    Ok(())
+}
+
+/// The file in an install directory that records the Node its executables were bound to.
+pub(crate) fn bound_node_receipt(install_path: &Path) -> PathBuf {
+    install_path.join(".mise-node.json")
+}
+
+/// The Node an install was bound to: the `node` request it came from, the version that
+/// request resolved to, and the executable its launchers run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundNode {
+    pub(crate) request: String,
+    pub(crate) version: String,
+    pub(crate) node: PathBuf,
+}
+
+impl BoundNode {
+    /// The binding recorded in `install_path`: `None` when its executables were not bound to
+    /// a Node, an error when the record exists but cannot be read.
+    pub(crate) fn read(install_path: &Path) -> Result<Option<Self>> {
+        let receipt = bound_node_receipt(install_path);
+        let contents = match std::fs::read_to_string(&receipt) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(eyre::Report::new(err)
+                    .wrap_err(format!("failed to read {}", receipt.display())));
+            }
+        };
+        let value: Value = serde_json::from_str(&contents).map_err(|err| {
+            eyre::Report::new(err).wrap_err(format!("invalid Node binding {}", receipt.display()))
+        })?;
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    eyre::eyre!("invalid Node binding {}: missing {name}", receipt.display())
+                })
+        };
+        Ok(Some(Self {
+            request: field("request")?,
+            version: field("version")?,
+            node: PathBuf::from(field("node")?),
+        }))
+    }
+
+    fn write(&self, install_path: &Path) -> Result<()> {
+        let contents = serde_json::json!({
+            "request": self.request,
+            "version": self.version,
+            "node": self.node.to_string_lossy(),
+        });
+        crate::file::write(
+            bound_node_receipt(install_path),
+            serde_json::to_string_pretty(&contents)?,
+        )
+    }
+}
+
+/// Whether an install's executables are bound the way `selected` asks: to a Node that
+/// still exists for the same request, or to none when nothing is selected.
+fn bound_node_matches(install_path: &Path, selected: Option<&str>) -> bool {
+    // An unreadable record matches nothing, so the reinstall rewrites it.
+    match (BoundNode::read(install_path), selected) {
+        (Ok(None), None) => true,
+        (Ok(Some(bound)), Some(selected)) => bound.request == selected && bound.node.exists(),
+        _ => false,
+    }
+}
+
+/// One registry's `latest` version for a package.
+type LatestVersionCache = Arc<TokioMutex<CacheManager<Option<String>>>>;
+
 #[derive(Debug)]
 pub(crate) struct NPMBackend {
     ba: Arc<BackendArg>,
     // use a mutex to prevent deadlocks that occurs due to reentrant cache access
-    latest_version_cache: OnceLock<TokioMutex<CacheManager<Option<String>>>>,
+    latest_version_caches: Mutex<HashMap<Option<String>, LatestVersionCache>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,6 +660,15 @@ impl<'a> NpmOptions<'a> {
 
     fn checksum(&self) -> Option<&'a str> {
         self.values.str("checksum")
+    }
+
+    /// The version request of the mise-managed Node this tool's executables are bound to.
+    fn selected_node(&self) -> eyre::Result<Option<&'a str>> {
+        match self.values.raw().opts.get("node") {
+            None => Ok(None),
+            Some(toml::Value::String(value)) if !value.trim().is_empty() => Ok(Some(value)),
+            Some(_) => eyre::bail!("node must be a Node version request, such as \"24\""),
+        }
     }
 
     fn trust_policy_excludes(&self) -> eyre::Result<Vec<String>> {
@@ -611,6 +962,25 @@ fn aube_install_tree_health(install_path: &Path) -> AubeTreeHealth {
     health
 }
 
+/// Whether `dir` is an installed package: it has a manifest, and it is not a
+/// Windows file symlink. An empty dir left where a link was lost does not count.
+/// A tar restore with native symlinks can turn a directory link into a file
+/// symlink that points at the right directory: Win32 opens through it, so the
+/// manifest looks present, but node does not follow it as a directory.
+fn dependency_is_present(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink_file())
+        {
+            return false;
+        }
+    }
+    dir.join("package.json").try_exists().unwrap_or(false)
+}
+
 /// Whether every runtime dependency of the package in a virtual-store entry
 /// (`<entry>/node_modules/<name>`) is linked beside it or bundled inside it.
 /// The package is the one real directory there; its dependencies are links.
@@ -655,19 +1025,9 @@ fn virtual_store_entry_links_dependencies(entry: &Path) -> bool {
             if optional.is_some_and(|o| o.contains_key(dep)) {
                 continue;
             }
-            // An empty dir left where a link was lost does not count.
-            let present = modules
-                .join(dep)
-                .join("package.json")
-                .try_exists()
-                .unwrap_or(false)
-                || package
-                    .join("node_modules")
-                    .join(dep)
-                    .join("package.json")
-                    .try_exists()
-                    .unwrap_or(false);
-            if !present {
+            if !dependency_is_present(&modules.join(dep))
+                && !dependency_is_present(&package.join("node_modules").join(dep))
+            {
                 return false;
             }
         }
@@ -683,47 +1043,70 @@ fn virtual_store_entry_links_dependencies(entry: &Path) -> bool {
 /// re-enters mise, and runs `npm view` again for every `latest` npm tool (#14068). Skip
 /// any candidate that is this mise binary. When that was the only npm, fail instead of
 /// spawning it; when there is no npm at all, keep the bare name and today's error.
+///
+/// Skipping that `npm` is not enough. npm is usually a `#!/usr/bin/env node` script, so the
+/// child looks `node` up on the same PATH and finds the `node` shim next to the skipped
+/// `npm` (#16066). So this also removes from the child PATH in `env` every directory whose
+/// `node` is this mise binary. A directory whose only mise entry is `npm` stays: a real
+/// `node` beside it may be the one npm needs, and we never run npm by bare name.
 #[cfg(unix)]
-fn npm_view_program(env: &BTreeMap<String, String>) -> eyre::Result<OsString> {
+fn npm_view_program(env: &mut BTreeMap<String, String>) -> eyre::Result<OsString> {
     npm_view_program_in(env, &std::env::current_dir()?)
 }
 
 /// `npm_view_program` with an explicit directory for relative and empty PATH entries.
 #[cfg(unix)]
-fn npm_view_program_in(env: &BTreeMap<String, String>, cwd: &Path) -> eyre::Result<OsString> {
+fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::Result<OsString> {
     let Some(path) = env.get(&*crate::env::PATH_KEY) else {
         return Ok(OsString::from("npm"));
     };
+    let mut kept = Vec::new();
+    let mut removed_any = false;
+    let mut program = None;
     let mut skipped_mise_shim = None;
-    for dir in std::env::split_paths(path) {
-        if crate::file::is_mise_dispatch_dir(&dir) {
+    for entry in std::env::split_paths(path) {
+        if crate::file::is_mise_dispatch_dir(&entry) {
+            removed_any = true;
             continue;
         }
         // An empty PATH entry means the current directory. Returning a relative candidate
         // would make the child search PATH again and find the shim skipped here.
-        let dir = if dir.as_os_str().is_empty() {
+        let dir = if entry.as_os_str().is_empty() {
             cwd.to_path_buf()
-        } else if dir.is_relative() {
-            cwd.join(dir)
+        } else if entry.is_relative() {
+            cwd.join(&entry)
         } else {
-            dir
+            entry.clone()
         };
         let candidate = dir.join("npm");
-        if !candidate.is_file() || !crate::file::is_spawnable(&candidate) {
+        let has_npm = candidate.is_file() && crate::file::is_spawnable(&candidate);
+        let npm_is_mise = has_npm && super::is_mise_binary(&candidate);
+        if npm_is_mise {
+            skipped_mise_shim.get_or_insert(candidate.clone());
+        }
+        if super::is_mise_binary(&dir.join("node")) {
+            removed_any = true;
             continue;
         }
-        if super::is_mise_binary(&candidate) {
-            skipped_mise_shim.get_or_insert(candidate);
-            continue;
+        if has_npm && !npm_is_mise && program.is_none() {
+            program = Some(candidate);
         }
-        return Ok(candidate.into_os_string());
+        kept.push(entry);
     }
-    match skipped_mise_shim {
-        Some(shim) => Err(eyre::eyre!(
+    if removed_any {
+        let joined = std::env::join_paths(&kept)?;
+        env.insert(
+            crate::env::PATH_KEY.to_string(),
+            joined.to_string_lossy().into_owned(),
+        );
+    }
+    match (program, skipped_mise_shim) {
+        (Some(npm), _) => Ok(npm.into_os_string()),
+        (None, Some(shim)) => Err(eyre::eyre!(
             "npm.shell_out needs npm, but the only npm on PATH is a mise shim ({}); running it would re-enter mise. Install node first (`mise install node`) or disable npm.shell_out.",
             shim.display()
         )),
-        None => Ok(OsString::from("npm")),
+        (None, None) => Ok(OsString::from("npm")),
     }
 }
 
@@ -947,6 +1330,20 @@ impl Backend for NPMBackend {
         false
     }
 
+    fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
+        let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
+        self.check_aube_graph_requirement(
+            tv,
+            Self::resolved_package_manager(),
+            source_lockfile_version,
+            true,
+        )?;
+        match &tv.aube_lock {
+            Some(lock) => self.validate_aube_lock(tv, lock.load()?),
+            None => Ok(()),
+        }
+    }
+
     fn get_optional_dependencies(&self) -> eyre::Result<Vec<&str>> {
         Ok(vec!["aube"])
     }
@@ -956,7 +1353,7 @@ impl Backend for NPMBackend {
         request: &ToolRequest,
         _target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let opts = request.options();
+        let opts = request.options().literal();
         Ok(NpmOptions::new(&opts).lockfile_options())
     }
 
@@ -977,6 +1374,16 @@ impl Backend for NPMBackend {
         options
     }
 
+    /// A package `.npmrc` routes to another registry is not the public npm
+    /// package of the same name, so it has no known advisory source.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        let name = self.tool_name();
+        if !npm_registry::is_public_registry(&npm_registry::package_registry(&name)) {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &name, &tv.version)
+    }
+
     /// A registry other than npmjs.org, from `.npmrc` or `NPM_CONFIG_*`, lists
     /// its own versions, which the shared versions host cannot know.
     ///
@@ -985,6 +1392,10 @@ impl Backend for NPMBackend {
     /// directly. Its cache is keyed by what `npm` reads there, so one
     /// registry's list is not reused for another.
     async fn remote_version_cache_context(&self, config: &Arc<Config>) -> Result<Option<String>> {
+        // A tarball URL is not a package name, and no registry lists it.
+        if is_tarball_spec(&self.tool_name()) {
+            return Ok(None);
+        }
         if Settings::get().npm.shell_out {
             let env = self.dependency_env(config).await?;
             // `npm view` resolves its registry from the whole environment, since
@@ -1059,7 +1470,7 @@ impl Backend for NPMBackend {
                     ..Default::default()
                 }]);
             }
-            return Ok(match git_head(&git_remote(&name)).await {
+            return Ok(match git_head(self.ba(), &git_remote(&name)).await {
                 Ok(version) => vec![VersionInfo {
                     version,
                     ..Default::default()
@@ -1069,6 +1480,19 @@ impl Backend for NPMBackend {
                         "could not resolve the default branch of {}: {err:#}",
                         redact_credentials(&name)
                     );
+                    vec![]
+                }
+            });
+        }
+        if is_tarball_spec(&name) {
+            // A tarball has no version list; its one version is its content.
+            return Ok(match tarball_digest(self.ba(), &name).await {
+                Ok(version) => vec![VersionInfo {
+                    version,
+                    ..Default::default()
+                }],
+                Err(err) => {
+                    debug!("could not fetch {}: {err:#}", redact_credentials(&name));
                     vec![]
                 }
             });
@@ -1087,10 +1511,53 @@ impl Backend for NPMBackend {
     }
 
     fn is_rolling_channel(&self, version: &str) -> bool {
-        version == "latest" && git_tracks_head(&self.tool_name())
+        version == "latest" && tracks_source_head(&self.tool_name())
+    }
+
+    /// The versions of a tarball or of a git source tracking HEAD are digests
+    /// and commit SHAs, which an ordering would use to miss an installed one
+    /// that sorts above the new one. They are only ever equal or different.
+    fn versions_are_unordered(&self, _request: &str) -> bool {
+        tracks_source_head(&self.tool_name())
     }
 
     fn latest_installed_channel_version(&self, _channel: &str) -> Option<String> {
+        // Every installed version of a tarball URL is a digest of that URL, and
+        // digests have no order, so the latest is the one installed last. This
+        // lets `hook-env`, which resolves offline, find it instead of reporting
+        // the literal `latest` as missing.
+        if is_tarball_spec(&self.tool_name()) {
+            // Install state records the directory that supplied the tool, which
+            // is a shared or system one when nothing is installed for the user.
+            let installs = crate::toolset::install_state::get_tool(&self.ba().short)
+                .and_then(|tool| tool.installs_path)
+                .unwrap_or_else(|| self.ba().installs_path().to_path_buf());
+            return crate::file::dir_subdirs(&installs)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| !v.starts_with('.') && v != "latest")
+                .filter(|v| !crate::runtime_symlinks::is_runtime_symlink(&installs.join(v)))
+                .filter(|v| {
+                    // An identity-layout version is a link, and its marker is
+                    // keyed by the installation the link names.
+                    let key = crate::install_layout::resolver::link_target(&installs.join(v))
+                        .and_then(|install| {
+                            install.file_name().map(|n| n.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_else(|| v.clone());
+                    !crate::toolset::install_state::is_incomplete(self.ba(), &key)
+                })
+                .filter_map(|v| {
+                    let modified = installs
+                        .join(&v)
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()?;
+                    Some((modified, v))
+                })
+                .max()
+                .map(|(_, v)| v);
+        }
         // Installed commits do not record whether they came from a rolling HEAD.
         None
     }
@@ -1103,7 +1570,11 @@ impl Backend for NPMBackend {
         if !self.is_rolling_channel(version) {
             return Ok(None);
         }
-        git_head(&git_remote(&self.tool_name())).await.map(Some)
+        let name = self.tool_name();
+        if is_tarball_spec(&name) {
+            return tarball_digest(self.ba(), &name).await.map(Some);
+        }
+        git_head(self.ba(), &git_remote(&name)).await.map(Some)
     }
 
     fn requires_concrete_channel_version(&self, version: &str) -> bool {
@@ -1112,33 +1583,57 @@ impl Backend for NPMBackend {
 
     async fn latest_stable_version(&self, config: &Arc<Config>) -> eyre::Result<Option<String>> {
         let name = self.tool_name();
+        if is_tarball_spec(&name) {
+            return tarball_digest(self.ba(), &name).await.map(Some);
+        }
         if is_git_spec(&name) {
             if !git_tracks_head(&name) {
                 return Ok(Some("latest".to_string()));
             }
-            return git_head(&git_remote(&name)).await.map(Some);
+            return git_head(self.ba(), &git_remote(&name)).await.map(Some);
         }
         if Settings::get().npm.shell_out {
             self.ensure_npm_for_version_check(config).await;
         }
 
-        let cache = self.latest_version_cache().lock().await;
+        // The registry that answers decides `latest`, as it decides the list.
+        let context = self.remote_version_cache_context(config).await?;
+        let cache = self.latest_version_cache(context.as_deref());
+        let cache = cache.lock().await;
         let this = self;
+        // Like the version list, a dist-tag read from a cached packument of
+        // unknown age is used but not saved (see `remote_versions_may_be_stale`).
+        let may_be_stale = self.remote_versions_may_be_stale();
+        let fetched = std::sync::atomic::AtomicBool::new(false);
         timeout::run_with_timeout_async(
             async || {
                 cache
-                    .get_or_try_init_async(async || {
-                        if Settings::get().npm.shell_out {
-                            return this.latest_dist_tag_npm_view(config).await;
-                        }
-                        npm_registry::latest_dist_tag(&this.tool_name()).await
-                    })
+                    .get_or_try_init_async_if(
+                        async || {
+                            fetched.store(true, std::sync::atomic::Ordering::Relaxed);
+                            if Settings::get().npm.shell_out {
+                                return this.latest_dist_tag_npm_view(config).await;
+                            }
+                            npm_registry::latest_dist_tag(&this.tool_name()).await
+                        },
+                        |_| !may_be_stale || !fetched.load(std::sync::atomic::Ordering::Relaxed),
+                    )
                     .await
             },
             Settings::get().fetch_remote_versions_timeout(),
         )
         .await
-        .cloned()
+    }
+
+    /// In the offline modes the packument comes from aube-registry's cache
+    /// however old it is, so lists and dist-tags built from it are not saved.
+    /// `npm view` and git or tarball sources ask their source instead.
+    fn remote_versions_may_be_stale(&self) -> bool {
+        let name = self.tool_name();
+        !Settings::get().npm.shell_out
+            && !is_git_spec(&name)
+            && !is_tarball_spec(&name)
+            && npm_registry::serves_unrevalidated_packuments()
     }
 
     async fn resolve_exact_version(
@@ -1173,25 +1668,24 @@ impl Backend for NPMBackend {
         // An upgrade resolves a new version outside the lockfile, but must
         // still satisfy the graph requirements of the entry it will replace.
         let source_lockfile_version = self.aube_lockfile_version(&ctx.config, &tv)?;
-        if tv.aube_lock.is_some() && package_manager != NpmPackageManager::Aube {
-            eyre::bail!(
-                "npm:{} is locked with an embedded-aube dependency graph, but npm.package_manager is set to {}; use the embedded aube package manager or refresh the lockfile",
-                self.display_tool_name(),
-                package_manager
-            );
-        }
-        if package_manager == NpmPackageManager::Aube
-            && tv.resolved_from_lockfile()
-            && tv.aube_lock.is_none()
-            && ctx.locked
-            && source_lockfile_version.is_some_and(|v| v >= 2)
+        self.check_aube_graph_requirement(
+            &tv,
+            package_manager,
+            source_lockfile_version,
+            ctx.locked,
+        )?;
+        // A tarball URL has no dependency graph (see `resolve_aube_lock`); its
+        // version, the digest, is all the lockfile holds.
+        let graph_wanted = !is_tarball_spec(&self.tool_name());
+        if let Some(lock) = &tv.aube_lock
+            && lock
+                .load()
+                .is_ok_and(|lock| !self.installs_stored_aube_lock(lock, ctx.locked))
         {
-            eyre::bail!(
-                "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
-                self.display_tool_name()
-            );
+            tv.aube_lock = None;
         }
         if package_manager == NpmPackageManager::Aube
+            && graph_wanted
             && tv.aube_lock.is_none()
             && (source_lockfile_version.is_some_and(|v| v >= 2)
                 || Self::aube_lock_creation_enabled(&tv))
@@ -1216,10 +1710,22 @@ impl Backend for NPMBackend {
         tv: &ToolVersion,
         check_symlink: bool,
     ) -> Result<bool> {
+        // A `node` added, changed or removed since the install, or a bound Node that has
+        // since been uninstalled, needs the executables bound again.
+        let request_options = tv.request.options().literal();
+        let selected_node = NpmOptions::new(&request_options).selected_node()?;
+        if self.is_version_installed(config, tv, check_symlink)
+            && !bound_node_matches(&tv.install_path(), selected_node)
+        {
+            return Ok(false);
+        }
         if tv.aube_lock.is_some() && !Self::uses_embedded_aube() {
             return Ok(false);
         }
-        if Self::uses_embedded_aube() && tv.aube_lock.is_none() {
+        if Self::uses_embedded_aube()
+            && tv.aube_lock.is_none()
+            && !is_tarball_spec(&self.tool_name())
+        {
             let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
             if source_lockfile_version.is_some_and(|version| version >= 2)
                 || Self::aube_lock_creation_enabled(tv)
@@ -1230,24 +1736,55 @@ impl Backend for NPMBackend {
         Ok(self.is_version_installed(config, tv, check_symlink))
     }
 
-    async fn install_version_(&self, ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion> {
+    async fn install_version_(
+        &self,
+        ctx: &InstallContext,
+        mut tv: ToolVersion,
+    ) -> Result<ToolVersion> {
         forget_aube_install_health(&tv.install_path());
         let package_manager = self
             .package_manager_for_install(&ctx.config, Some(&ctx.ts))
             .await;
         self.check_install_deps(&ctx.config, package_manager, Some(&ctx.ts))
             .await;
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
+        // Lock lookup needs matching install options, but the repository a
+        // package was built from does not depend on them, nor on the version:
+        // load the pin by package, of this version or, when it is not locked
+        // yet, of the package, so an option change or an upgrade cannot swap
+        // the repository before the install is verified.
+        //
+        // The pin is loaded even with verification off, so the lock entry
+        // written for the new options keeps it for when it is turned back on.
+        if tv.npm_provenance.is_none() {
+            tv.npm_provenance = crate::lockfile::get_locked_npm_provenance(
+                &ctx.config,
+                &tv.request,
+                &tv.version,
+                &tv.ba().stored_full(),
+            )?;
+        }
         // A checksum without an aube lock installs a downloaded local archive,
-        // which aube builds no provenance subject for.
-        if Self::provenance_enabled() && options.checksum().is_some() && tv.aube_lock.is_none() {
+        // which aube builds no provenance subject for. Only the paranoid
+        // category treats that as an error; `npm.provenance` alone, which is
+        // on by default, leaves such an install unchecked.
+        // A tool whose lockfile entry pins a repository is refused too, before
+        // any install script can run.
+        let pinned = Self::provenance_enabled() && tv.npm_provenance.is_some();
+        if (Self::provenance_required() || pinned)
+            && options.checksum().is_some()
+            && tv.aube_lock.is_none()
+        {
             eyre::bail!(
                 "npm:{} has a checksum and no aube lock, so it installs a local archive that provenance cannot be verified for; \
                  lock the tool, or turn off npm.provenance and the paranoid provenance category",
                 self.display_tool_name()
             );
         }
+        let bound_node = self
+            .selected_node_binding(ctx, &tv, &options, package_manager)
+            .await?;
         let package = self.package_install_spec(ctx, &tv, &options).await?;
         let install_before_args = match ctx.before_date {
             Some(before_date) => {
@@ -1258,20 +1795,65 @@ impl Backend for NPMBackend {
             }
             None => Vec::new(),
         };
-        // Only the embedded aube runs the verifier. Skipping it silently under
-        // another installer would install without the check the user asked for.
-        if Self::provenance_enabled() && !matches!(package_manager, NpmPackageManager::Aube) {
-            eyre::bail!(
-                "npm:{} installs with {package_manager}, which cannot verify provenance; \
-                 set npm.package_manager to aube, or turn off npm.provenance and the paranoid provenance category",
+        // Only the embedded aube runs the verifier. The paranoid category, and a
+        // repository pinned in mise.lock, refuse another installer rather than
+        // install without the check; `npm.provenance` alone, which is on by
+        // default, leaves it unchecked.
+        if !matches!(package_manager, NpmPackageManager::Aube) {
+            let pinned = Self::provenance_enabled() && tv.npm_provenance.is_some();
+            if Self::provenance_required() || pinned {
+                eyre::bail!(
+                    "npm:{} installs with {package_manager}, which cannot verify provenance{}; \
+                     set npm.package_manager to aube, or turn off npm.provenance and the paranoid provenance category",
+                    self.display_tool_name(),
+                    if pinned {
+                        ", and mise.lock pins it to a repository"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            debug!(
+                "npm:{} installs with {package_manager}, which cannot verify provenance",
                 self.display_tool_name()
             );
         }
         match package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube => {
-                self.install_via_aube_embed(ctx, &tv, &options, &package)
-                    .await?;
+                let verifier = self.provenance_verifier(&tv);
+                let install_path = tv.install_path();
+                let receipt = bound_node_receipt(&install_path);
+                if receipt.exists() {
+                    crate::file::remove_file(&receipt)?;
+                }
+                self.install_via_aube_embed(
+                    ctx,
+                    &tv,
+                    &options,
+                    &package,
+                    verifier.as_ref(),
+                    bound_node.as_ref().map(|bound| bound.node.as_path()),
+                )
+                .await?;
+                if let Some(bound) = &bound_node {
+                    bound.write(&install_path)?;
+                }
+                if let Some(verifier) = verifier {
+                    match verifier.verified_repository() {
+                        Some(repository) => {
+                            tv.npm_provenance = Some(PackageProvenance { repository })
+                        }
+                        // A source the verifier is never shown, such as a git
+                        // spec, cannot satisfy a pin.
+                        None if tv.npm_provenance.is_some() => eyre::bail!(
+                            "npm:{} is pinned to a provenance repository in mise.lock, but its install has no provenance to verify; \
+                             remove the pin or turn off npm.provenance",
+                            self.display_tool_name()
+                        ),
+                        None => {}
+                    }
+                }
             }
             NpmPackageManager::AubeCli => {
                 self.install_via_aube_cli(ctx, &tv, &options, &package)
@@ -1471,6 +2053,40 @@ impl NPMBackend {
         }
     }
 
+    /// The graph rules an install of `tv` with `package_manager` answers to
+    /// before anything is resolved: a recorded embedded-aube graph needs
+    /// embedded aube to replay it, and a `locked` install of a version from a
+    /// revision 2 lockfile needs the graph that revision records.
+    fn check_aube_graph_requirement(
+        &self,
+        tv: &ToolVersion,
+        package_manager: NpmPackageManager,
+        source_lockfile_version: Option<u32>,
+        locked: bool,
+    ) -> Result<()> {
+        if tv.aube_lock.is_some() && package_manager != NpmPackageManager::Aube {
+            eyre::bail!(
+                "npm:{} is locked with an embedded-aube dependency graph, but npm.package_manager is set to {}; use the embedded aube package manager or refresh the lockfile",
+                self.display_tool_name(),
+                package_manager
+            );
+        }
+        // A tarball URL has no dependency graph (see `resolve_aube_lock`).
+        if locked
+            && package_manager == NpmPackageManager::Aube
+            && !is_tarball_spec(&self.tool_name())
+            && tv.resolved_from_lockfile()
+            && tv.aube_lock.is_none()
+            && source_lockfile_version.is_some_and(|v| v >= 2)
+        {
+            eyre::bail!(
+                "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
+                self.display_tool_name()
+            );
+        }
+        Ok(())
+    }
+
     /// The lockfile revision of the entry matching `request`, if that entry
     /// records a dependency graph.
     fn graph_lockfile_version(config: &Config, request: &ToolRequest) -> Result<Option<u32>> {
@@ -1589,6 +2205,15 @@ impl NPMBackend {
         if is_git_spec(&tool_name) {
             return git_package_install_spec(&tool_name, &tv.version, options.checksum().is_some());
         }
+        if is_tarball_spec(&tool_name) {
+            return tarball_package_install_spec(
+                &tool_name,
+                &tv.version,
+                options.checksum().is_some(),
+                &tv.download_path().join("package.tgz"),
+            )
+            .await;
+        }
         validate_registry_version(&tool_name, &tv.version)?;
         let Some(checksum) = options.checksum() else {
             return Ok(format!("{tool_name}@{}", tv.version));
@@ -1676,6 +2301,8 @@ impl NPMBackend {
         let name = self.tool_name();
         if is_git_spec(&name) {
             git_alias(&name)
+        } else if is_tarball_spec(&name) {
+            tarball_alias(&name)
         } else {
             name
         }
@@ -1686,15 +2313,90 @@ impl NPMBackend {
         let name = self.tool_name();
         if is_git_spec(&name) {
             Ok(git_requirement(&name, &tv.version))
+        } else if is_tarball_spec(&name) {
+            validate_tarball_spec(&name)?;
+            Ok(name)
         } else {
             validate_registry_version(&name, &tv.version)?;
             Ok(tv.version.clone())
         }
     }
 
+    /// `text` of a dependency graph as a lockfile stores it: without the
+    /// credentials of the git source's URL. The graph is committed beside
+    /// `mise.lock`, whose `backend` names the source without them too.
+    fn aube_lock_stored_form(&self, text: &str) -> String {
+        match git_url_with_and_without_credentials(&self.tool_name()) {
+            Some((url, stored)) => text.replace(&url, &stored),
+            None => text.to_string(),
+        }
+    }
+
+    /// Whether a dependency graph names the git source with credentials in its
+    /// URL, as userinfo or in a query parameter whose name says it carries one:
+    /// any credentials, not only the ones the request has now, so a graph
+    /// stored before a token was rotated, or before the user moved it to a
+    /// credential helper, counts too. A query credential is not stripped from
+    /// the stored form, so a graph that holds one is refused.
+    pub(crate) fn aube_lock_holds_credentials(&self, lock: &crate::lockfile::AubeLock) -> bool {
+        use mise_util::redactions::{
+            strip_credential_query_params, strip_url_credentials, strip_url_credentials_in_arg,
+        };
+        let name = self.tool_name();
+        let Some(url) = git_source_url(&name) else {
+            return false;
+        };
+        let stored = strip_url_credentials_in_arg(url);
+        let source = strip_credential_query_params(&stored);
+        let holds = |text: &str| {
+            let stripped = strip_url_credentials(text);
+            let stripped = strip_credential_query_params(&stripped);
+            stripped != text && stripped.contains(source.as_ref())
+        };
+        let found = std::cell::Cell::new(false);
+        aube_graph_map(&lock.graph, &|value| {
+            if holds(value) {
+                found.set(true);
+            }
+            value.to_string()
+        });
+        found.get() || lock.project.as_deref().is_some_and(holds)
+    }
+
+    /// Whether an install can use a stored dependency graph as it is. One that
+    /// holds the credentials of its git source's URL is resolved again, which
+    /// stores it without them, unless the install is `--locked` and so must
+    /// install what the lockfile names.
+    fn installs_stored_aube_lock(&self, lock: &crate::lockfile::AubeLock, locked: bool) -> bool {
+        locked || !self.aube_lock_holds_credentials(lock)
+    }
+
+    /// The dependency graph as an install needs it: with the credentials of
+    /// the git source's URL, which the request supplies and the stored graph
+    /// leaves out. A graph read from a lockfile can be anyone's writing, so
+    /// they only go into the values that name the source itself, and aube gets
+    /// the graph as mise parsed it rather than the text it was read from.
+    fn aube_lock_install_yaml(&self, lock: &crate::lockfile::AubeLock) -> Result<String> {
+        let Some((url, stored)) = git_url_with_and_without_credentials(&self.tool_name()) else {
+            return lock.to_install_yaml();
+        };
+        let graph = aube_graph_map(&lock.graph, &|value| {
+            if names_git_source(value, &stored) {
+                value.replacen(&stored, &url, 1)
+            } else {
+                value.to_string()
+            }
+        });
+        crate::lockfile::AubeLock {
+            graph,
+            ..Default::default()
+        }
+        .to_install_yaml()
+    }
+
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
         Self {
-            latest_version_cache: OnceLock::new(),
+            latest_version_caches: Mutex::new(HashMap::new()),
             ba: Arc::new(ba),
         }
     }
@@ -1704,15 +2406,28 @@ impl NPMBackend {
     /// share, so the package is in the key too. Built on first use: `full()`
     /// reads aliases and the lockfile, which are only known once config loads,
     /// as for the version-list cache.
-    fn latest_version_cache(&self) -> &TokioMutex<CacheManager<Option<String>>> {
-        self.latest_version_cache.get_or_init(|| {
-            TokioMutex::new(
-                CacheManagerBuilder::new(self.ba.cache_path().join("latest_version.msgpack.z"))
-                    .with_cache_key(self.ba.full())
-                    .with_fresh_duration(Settings::get().fetch_remote_versions_cache())
-                    .build(),
-            )
-        })
+    ///
+    /// `context` is `remote_version_cache_context`: a registry other than
+    /// npmjs.org has its own `latest`, so it gets its own entry, as its
+    /// version list does. The file is new (`_v2`), so a lookup on npmjs.org
+    /// cannot read the entry an older mise shared with every registry.
+    fn latest_version_cache(&self, context: Option<&str>) -> LatestVersionCache {
+        self.latest_version_caches
+            .lock()
+            .unwrap()
+            .entry(context.map(str::to_string))
+            .or_insert_with(|| {
+                let mut cm = CacheManagerBuilder::new(
+                    self.ba.cache_path().join("latest_version_v2.msgpack.z"),
+                )
+                .with_cache_key(self.ba.full())
+                .with_fresh_duration(Settings::get().fetch_remote_versions_cache());
+                if let Some(context) = context {
+                    cm = cm.with_cache_key(context.to_string());
+                }
+                TokioMutex::new(cm.build()).into()
+            })
+            .clone()
     }
 
     /// Legacy `npm view` version listing, kept behind `npm.shell_out` for
@@ -1925,11 +2640,26 @@ impl NPMBackend {
                 return false;
             }
         };
-        let output = match self
-            .npm_command(config, None, |cmd| {
-                cmd.arg("--version").env_clear().envs(env)
-            })
-            .await
+        // Same foreign-shim hazard as `npm view` (#16066): pick npm and clean the child
+        // PATH the same way.
+        #[cfg(windows)]
+        let npm = self.spawn_program(config, None, "npm").await;
+        #[cfg(not(windows))]
+        let (npm, env) = {
+            let mut env = env;
+            match npm_view_program(&mut env) {
+                Ok(npm) => (npm, env),
+                Err(e) => {
+                    debug!("npm version detection for {flag}: {e:#}");
+                    return false;
+                }
+            }
+        };
+        let output = match CmdLineRunner::new(npm)
+            .arg("--version")
+            .env_clear()
+            .envs(env)
+            .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
             .read()
             .await
         {
@@ -1978,7 +2708,10 @@ impl NPMBackend {
         #[cfg(windows)]
         let npm = self.spawn_program(config, None, "npm").await;
         #[cfg(not(windows))]
-        let npm = npm_view_program(&env)?;
+        let (npm, env) = {
+            let mut env = env;
+            (npm_view_program(&mut env)?, env)
+        };
         CmdLineRunner::new(npm)
             .arg("view")
             .arg(format!("--json={json}"))
@@ -2133,16 +2866,30 @@ impl NPMBackend {
         settings.npm.provenance || settings.paranoid.provenance()
     }
 
-    fn with_provenance_verifier(
-        &self,
-        control: aube::embed::InstallControl,
-    ) -> aube::embed::InstallControl {
-        if Self::provenance_enabled() {
-            control.with_provenance_verifier(
-                crate::backend::npm_provenance::NpmProvenanceVerifier::new(&self.tool_name()),
+    /// Whether the paranoid `provenance` category is on, which makes an
+    /// install that cannot be verified an error instead of an unchecked install.
+    fn provenance_required() -> bool {
+        Settings::get().paranoid.provenance()
+    }
+
+    /// The verifier for an install with provenance on, pinned to the
+    /// repository the lockfile records for the tool.
+    fn provenance_verifier(&self, tv: &ToolVersion) -> Option<Arc<NpmProvenanceVerifier>> {
+        Self::provenance_enabled().then(|| {
+            NpmProvenanceVerifier::new(
+                &self.tool_name(),
+                tv.npm_provenance.as_ref().map(|p| p.repository.as_str()),
             )
-        } else {
-            control
+        })
+    }
+
+    fn with_provenance_verifier(
+        control: aube::embed::InstallControl,
+        verifier: Option<&Arc<NpmProvenanceVerifier>>,
+    ) -> aube::embed::InstallControl {
+        match verifier {
+            Some(verifier) => control.with_provenance_verifier(verifier.clone()),
+            None => control,
         }
     }
 
@@ -2162,6 +2909,8 @@ impl NPMBackend {
         tv: &ToolVersion,
         options: &NpmOptions<'_>,
         package: &str,
+        verifier: Option<&Arc<NpmProvenanceVerifier>>,
+        bound_node: Option<&Path>,
     ) -> Result<()> {
         crate::backend::aube_host::init();
         let install_path = tv.install_path();
@@ -2176,23 +2925,34 @@ impl NPMBackend {
             &allow_builds,
             tv.resolved_from_lockfile(),
         )?;
-        self.write_aube_root_dependency(&install_path, tv)?;
+        if is_tarball_spec(&self.tool_name()) && tv.aube_lock.is_none() {
+            // The archive in `package` is installed instead of the mutable URL,
+            // and aube names it after its own package.json.
+            self.write_aube_empty_dependencies(&install_path)?;
+        } else {
+            self.write_aube_root_dependency(&install_path, &self.package_requirement(tv)?)?;
+        }
 
         if let Some(lock) = &tv.aube_lock {
-            crate::file::write(install_path.join("aube-lock.yaml"), lock.load()?.to_yaml()?)?;
+            // aube installs the graph that was checked, not the sidecar text.
+            crate::file::write(
+                install_path.join("aube-lock.yaml"),
+                self.aube_lock_install_yaml(lock.load()?)?,
+            )?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut install_options = aube::embed::InstallOptions::new(&install_path);
             install_options.frozen_mode = aube::embed::FrozenMode::Frozen;
             install_options.strict_no_lockfile = true;
             install_options.ignore_scripts = matches!(allow_builds, AllowBuilds::None);
             install_options.dangerously_allow_all_builds = matches!(allow_builds, AllowBuilds::All);
-            install_options.control = self.with_provenance_verifier(
+            install_options.control = Self::with_provenance_verifier(
                 aube::embed::InstallControl::events(Arc::new(AubeProgressReporter { tx }))
                     .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                         yes: ctx.explicit_yes,
                     })),
+                verifier,
             );
-            install_options.runtime = self.aube_embed_runtime(ctx).await;
+            install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
             let install = aube::embed::install_with_overrides(
                 install_options,
                 Self::aube_embed_install_overrides(),
@@ -2230,17 +2990,18 @@ impl NPMBackend {
             // `aube.allowBuilds`; only the "allow everything" case needs the
             // invocation flag. `None` leaves scripts skipped (aube's default).
             dangerously_allow_all_builds: matches!(allow_builds, AllowBuilds::All),
-            control: self.with_provenance_verifier(
+            control: Self::with_provenance_verifier(
                 aube::embed::InstallControl::events(Arc::new(AubeProgressReporter { tx }))
                     .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                         yes: ctx.explicit_yes,
                     })),
+                verifier,
             ),
             // Run dependency lifecycle scripts on the node mise resolved as a
             // dependency, so `allow_builds` installs work even when node isn't
             // on the ambient PATH (the in-process installer doesn't inherit the
             // per-command PATH the old `aube add --global` subprocess got).
-            runtime: self.aube_embed_runtime(ctx).await,
+            runtime: self.aube_embed_runtime(ctx, bound_node).await,
             ..Default::default()
         };
         opts.ignore_scripts = matches!(allow_builds, AllowBuilds::None);
@@ -2369,10 +3130,80 @@ impl NPMBackend {
     /// holding `node`/`npm`/`npx`, aube prepends it to PATH and uses that node
     /// for both `NODE` and `npm_node_execpath`. (`wrapper` is for hosts that
     /// interpose a shim on `node`; mise resolves the real binary here.)
-    async fn aube_embed_runtime(&self, ctx: &InstallContext) -> Option<EmbedderRuntime> {
+    ///
+    /// A tool with a `node` option instead gets the Node it selects, and aube binds its
+    /// executables to that Node: their launchers run it by absolute path and leave `PATH`
+    /// alone, so whatever they start still finds the project's own `node`.
+    async fn aube_embed_runtime(
+        &self,
+        ctx: &InstallContext,
+        bound_node: Option<&Path>,
+    ) -> Option<EmbedderRuntime> {
+        if let Some(node) = bound_node {
+            return node
+                .parent()
+                .map(|dir| EmbedderRuntime::selector(dir).bind_bins_to(node));
+        }
         let ts = self.dependency_toolset(&ctx.config).await.ok()?;
         let node = ts.which_bin(&ctx.config, "node").await?;
         node.parent().map(EmbedderRuntime::selector)
+    }
+
+    /// The Node a `node` option selects for this install, already installed as the tool's
+    /// private dependency. Only the embedded aube writes launchers that name a Node, so
+    /// another installer is refused rather than leaving the option without effect.
+    async fn selected_node_binding(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        options: &NpmOptions<'_>,
+        package_manager: NpmPackageManager,
+    ) -> Result<Option<BoundNode>> {
+        let Some(request) = options.selected_node()? else {
+            return Ok(None);
+        };
+        if package_manager != NpmPackageManager::Aube {
+            eyre::bail!(
+                "npm:{} sets node = {request:?}, which needs the embedded aube installer, but it installs with {package_manager}; \
+                 remove the node option or set npm.package_manager to aube",
+                self.display_tool_name()
+            );
+        }
+        let dependencies = ctx.dependency_context(&tv.request).await?;
+        let (_, selected) = dependencies
+            .toolset
+            .list_current_versions()
+            .into_iter()
+            .find(|(_, candidate)| candidate.ba().short == "node")
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "missing selected node dependency for npm:{}",
+                    self.display_tool_name()
+                )
+            })?;
+        let node = dependencies
+            .toolset
+            .which_bin_spawnable(&ctx.config, "node")
+            .await
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "node@{} selected for npm:{} has no node executable",
+                    selected.version,
+                    self.display_tool_name()
+                )
+            })?;
+        // The executable is found through the runtime path, which for an unlocked request
+        // is a link such as `installs/node/24` that moves when a newer 24.x installs. Name
+        // the installation itself so the tool keeps the Node it was bound to.
+        let node = match node.strip_prefix(selected.runtime_path()) {
+            Ok(relative) => selected.install_path().join(relative),
+            Err(_) => node,
+        };
+        Ok(Some(BoundNode {
+            request: request.to_string(),
+            version: selected.version.clone(),
+            node,
+        }))
     }
 
     /// Keep embedded aube's regenerable state inside mise's npm cache tree.
@@ -2445,12 +3276,23 @@ impl NPMBackend {
         Ok(())
     }
 
-    fn write_aube_root_dependency(&self, install_path: &Path, tv: &ToolVersion) -> Result<()> {
+    fn write_aube_empty_dependencies(&self, install_path: &Path) -> Result<()> {
         let path = install_path.join("package.json");
         let mut manifest: serde_json::Value =
             serde_json::from_str(&crate::file::read_to_string(&path)?)?;
-        manifest["dependencies"] =
-            serde_json::json!({ self.package_key(): self.package_requirement(tv)? });
+        manifest["dependencies"] = serde_json::json!({});
+        crate::file::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+        )?;
+        Ok(())
+    }
+
+    fn write_aube_root_dependency(&self, install_path: &Path, requirement: &str) -> Result<()> {
+        let path = install_path.join("package.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&crate::file::read_to_string(&path)?)?;
+        manifest["dependencies"] = serde_json::json!({ self.package_key(): requirement });
         crate::file::write(
             path,
             format!("{}\n", serde_json::to_string_pretty(&manifest)?),
@@ -2471,7 +3313,28 @@ impl NPMBackend {
             .and_then(|v| v.get(self.package_key()))
             .and_then(|v| v.get("specifier"))
             .and_then(toml::Value::as_str);
-        if requirement != Some(self.package_requirement(tv)?.as_str()) {
+        // The graph must also resolve the root to the locked version, apart from
+        // a peer suffix, or it would install another release than the lock names.
+        let resolved = lock
+            .graph
+            .get("importers")
+            .and_then(|v| v.get("."))
+            .and_then(|v| v.get("dependencies"))
+            .and_then(|v| v.get(self.package_key()))
+            .and_then(|v| v.get("version"))
+            .and_then(toml::Value::as_str);
+        // A dist-tag such as `next` is not a version yet: aube records the release
+        // it picked, so there is nothing to compare until the tag is resolved.
+        let resolves_locked_version = is_git_spec(&self.tool_name())
+            || is_tarball_spec(&self.tool_name())
+            || versions::SemVer::new(&tv.version).is_none()
+            || resolved.is_some_and(|v| v.split('(').next() == Some(tv.version.as_str()));
+        // The graph names a git source without its credentials; one written
+        // with them still names the same source, so both sides are compared
+        // as stored.
+        let expected = self.aube_lock_stored_form(&self.package_requirement(tv)?);
+        let requirement = requirement.map(|r| self.aube_lock_stored_form(r));
+        if requirement.as_deref() != Some(expected.as_str()) || !resolves_locked_version {
             eyre::bail!(
                 "npm:{} dependency graph does not match root version {}; run `mise lock`",
                 self.display_tool_name(),
@@ -2485,13 +3348,28 @@ impl NPMBackend {
         &self,
         tv: &ToolVersion,
     ) -> Result<crate::lockfile::GraphRef<crate::lockfile::AubeLock>> {
+        if is_tarball_spec(&self.tool_name()) {
+            // aube resolves a URL root without reading the tarball's
+            // `optionalDependencies`, so a graph for it would silently lack
+            // packages such as the per-platform binary. An install resolves
+            // the downloaded archive instead, which does read them.
+            eyre::bail!(
+                "npm:{} is a tarball URL, which has no dependency graph in the lockfile",
+                self.display_tool_name()
+            );
+        }
+        // Resolving fetches the source, so it is refused in safe mode for a
+        // URL that would get the user's logins, even for a version that is
+        // installed already.
+        tv.request.ensure_safe_url_tool_key()?;
         crate::backend::aube_host::init();
         let temp = tempfile::tempdir()?;
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
         let allow_builds = options.allow_builds()?;
         self.write_aube_embed_project(temp.path(), tv.before_date, &options, &allow_builds, false)?;
-        self.write_aube_root_dependency(temp.path(), tv)?;
+        let requirement = self.package_requirement(tv)?;
+        self.write_aube_root_dependency(temp.path(), &requirement)?;
         let mut install_options = aube::embed::InstallOptions::new(temp.path());
         install_options.lockfile_only = true;
         install_options.ignore_scripts = true;
@@ -2503,11 +3381,25 @@ impl NPMBackend {
         aube::embed::install_with_overrides(install_options, Self::aube_embed_install_overrides())
             .await
             .map_err(|error| self.format_aube_install_error(error))?;
+        // aube resolved the git source by the URL of the request, and wrote it
+        // into the graph and left it in the project. Both are committed beside
+        // the lockfile, so they are kept without the URL's credentials; an
+        // install puts them back (`aube_lock_install_yaml`).
         let contents = crate::file::read_to_string(temp.path().join("aube-lock.yaml"))?;
+        let contents = self.aube_lock_stored_form(&contents);
+        self.write_aube_root_dependency(temp.path(), &self.aube_lock_stored_form(&requirement))?;
         let mut graph = crate::lockfile::AubeLock::from_yaml(&contents)?;
         graph.project = Some(crate::file::read_to_string(
             temp.path().join("package.json"),
         )?);
+        if self.aube_lock_holds_credentials(&graph) {
+            // The YAML spells the URL in a way the text above did not match.
+            eyre::bail!(
+                "npm:{} dependency graph cannot be stored without the credentials of its URL; \
+                 pass them to git another way, such as a credential helper",
+                self.display_tool_name()
+            );
+        }
         Ok(graph.into())
     }
 
@@ -2569,16 +3461,16 @@ impl NPMBackend {
                 toml::Value::Boolean(false),
             );
         }
-        if let Some(before_date) = before_date {
-            let minutes = Self::build_aube_minimum_release_age(elapsed_seconds_ceil(
-                before_date,
-                process_now(),
-            ));
-            config.insert(
-                "minimumReleaseAge".to_string(),
-                toml::Value::Integer(minutes.try_into()?),
-            );
-        }
+        // No cutoff means mise has the gate off for this install (a zero
+        // `minimum_release_age`, an excluded tool, or an exact-version request).
+        // Aube's own default is 24h, so say 0 explicitly rather than inherit it.
+        let minutes = before_date.map_or(0, |before_date| {
+            Self::build_aube_minimum_release_age(elapsed_seconds_ceil(before_date, process_now()))
+        });
+        config.insert(
+            "minimumReleaseAge".to_string(),
+            toml::Value::Integer(minutes.try_into()?),
+        );
         if !trust_policy_excludes.is_empty() {
             config.insert(
                 "trustPolicyExclude".to_string(),
@@ -2651,9 +3543,14 @@ impl NPMBackend {
     }
 
     fn warn_if_npm_package_lifecycle_scripts_skipped(&self, tv: &ToolVersion) {
-        let tool_name = self.package_key();
-        let Some((package_json_path, hooks)) =
-            Self::installed_package_lifecycle_scripts(&tv.install_path(), &tool_name)
+        let names = if is_tarball_spec(&self.tool_name()) {
+            Self::tarball_package_names(&tv.install_path())
+        } else {
+            vec![self.package_key()]
+        };
+        let Some((package_json_path, hooks)) = names
+            .iter()
+            .find_map(|name| Self::installed_package_lifecycle_scripts(&tv.install_path(), name))
         else {
             return;
         };
@@ -2666,6 +3563,49 @@ impl NPMBackend {
             NPM_IGNORE_SCRIPTS_ARG,
             Self::npm_lifecycle_script_remediation()
         );
+    }
+
+    /// The name a tarball was installed under: the one that is in its own
+    /// package.json, not the URL. Embedded aube records it as the root
+    /// dependency in the prefix's package.json. npm writes no such file, but a
+    /// global install puts only the root package at the top of
+    /// `lib/node_modules` (its dependencies nest inside it), so that is the
+    /// fallback. The hoisted `node_modules` of an aube install is never
+    /// scanned, since it holds dependencies.
+    fn tarball_package_names(install_path: &Path) -> Vec<String> {
+        let recorded = std::fs::read_to_string(install_path.join("package.json"))
+            .ok()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .and_then(|manifest| {
+                manifest
+                    .get("dependencies")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|dependencies| dependencies.keys().cloned().collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        if !recorded.is_empty() {
+            return recorded;
+        }
+        let top = install_path.join("lib").join("node_modules");
+        let mut names = vec![];
+        for entry in std::fs::read_dir(&top).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if name.starts_with('@') {
+                for child in std::fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    names.push(format!("{name}/{}", child.file_name().to_string_lossy()));
+                }
+            } else {
+                names.push(name);
+            }
+        }
+        names
     }
 
     fn npm_lifecycle_script_remediation() -> String {
@@ -3228,6 +4168,55 @@ mod tests {
     use crate::args::{BackendArg, BackendResolution};
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
 
+    fn npm_request(options: &str) -> ToolRequest {
+        ToolRequest::new_with_options(
+            Arc::new(BackendArg::from("npm:prettier")),
+            "3.0.0",
+            crate::toolset::parse_tool_options(options),
+            ToolSource::Argument,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn node_option_selects_a_node_dependency_from_the_same_source() {
+        let request = npm_request(r#"node = "24""#);
+        let node = selected_node_dependency(&request).unwrap().unwrap();
+        assert_eq!(node.ba().short, "node");
+        assert_eq!(node.version(), "24");
+        assert_eq!(node.source(), request.source());
+
+        assert!(
+            selected_node_dependency(&npm_request(""))
+                .unwrap()
+                .is_none()
+        );
+        assert!(selected_node_dependency(&npm_request(r#"node = """#)).is_err());
+    }
+
+    #[test]
+    fn bound_node_matches_only_the_selected_request_while_its_node_exists() {
+        let install = tempfile::tempdir().unwrap();
+        assert!(bound_node_matches(install.path(), None));
+        assert!(!bound_node_matches(install.path(), Some("24")));
+
+        let node = install.path().join("node");
+        std::fs::write(&node, "").unwrap();
+        let bound = BoundNode {
+            request: "24".into(),
+            version: "24.1.0".into(),
+            node: node.clone(),
+        };
+        bound.write(install.path()).unwrap();
+        assert_eq!(BoundNode::read(install.path()).unwrap(), Some(bound));
+        assert!(bound_node_matches(install.path(), Some("24")));
+        assert!(!bound_node_matches(install.path(), Some("26")));
+        assert!(!bound_node_matches(install.path(), None));
+
+        std::fs::remove_file(&node).unwrap();
+        assert!(!bound_node_matches(install.path(), Some("24")));
+    }
+
     #[test]
     fn install_has_executables_matches_what_shims_link() {
         let install = tempfile::tempdir().unwrap();
@@ -3280,8 +4269,8 @@ mod tests {
         let node_bin = tempfile::tempdir().unwrap();
         fake_mise_shim(shims.path());
         let npm = real_npm(node_bin.path());
-        let env = npm_view_env(&[shims.path(), node_bin.path()]);
-        assert_eq!(npm_view_program(&env).unwrap(), npm.into_os_string());
+        let mut env = npm_view_env(&[shims.path(), node_bin.path()]);
+        assert_eq!(npm_view_program(&mut env).unwrap(), npm.into_os_string());
     }
 
     #[cfg(unix)]
@@ -3289,8 +4278,8 @@ mod tests {
     fn npm_view_program_refuses_when_only_a_mise_shim_provides_npm() {
         let shims = tempfile::tempdir().unwrap();
         fake_mise_shim(shims.path());
-        let env = npm_view_env(&[shims.path()]);
-        let err = npm_view_program(&env).unwrap_err().to_string();
+        let mut env = npm_view_env(&[shims.path()]);
+        let err = npm_view_program(&mut env).unwrap_err().to_string();
         assert!(err.contains("only npm on PATH is a mise shim"), "{err}");
     }
 
@@ -3301,8 +4290,8 @@ mod tests {
         let node_bin = tempfile::tempdir().unwrap();
         std::fs::create_dir(first.path().join("npm")).unwrap();
         let npm = real_npm(node_bin.path());
-        let env = npm_view_env(&[first.path(), node_bin.path()]);
-        assert_eq!(npm_view_program(&env).unwrap(), npm.into_os_string());
+        let mut env = npm_view_env(&[first.path(), node_bin.path()]);
+        assert_eq!(npm_view_program(&mut env).unwrap(), npm.into_os_string());
     }
 
     #[cfg(unix)]
@@ -3312,8 +4301,8 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         fake_mise_shim(shims.path());
         let npm = real_npm(cwd.path());
-        let env = npm_view_env(&[shims.path(), Path::new("")]);
-        let program = npm_view_program_in(&env, cwd.path()).unwrap();
+        let mut env = npm_view_env(&[shims.path(), Path::new("")]);
+        let program = npm_view_program_in(&mut env, cwd.path()).unwrap();
         assert_eq!(program, npm.into_os_string());
         assert!(Path::new(&program).is_absolute());
     }
@@ -3322,8 +4311,73 @@ mod tests {
     #[test]
     fn npm_view_program_keeps_bare_name_when_npm_is_missing() {
         let empty = tempfile::tempdir().unwrap();
-        let env = npm_view_env(&[empty.path()]);
-        assert_eq!(npm_view_program(&env).unwrap(), OsString::from("npm"));
+        let mut env = npm_view_env(&[empty.path()]);
+        assert_eq!(npm_view_program(&mut env).unwrap(), OsString::from("npm"));
+    }
+
+    #[cfg(unix)]
+    fn child_path(env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+        std::env::split_paths(&env[&*crate::env::PATH_KEY]).collect()
+    }
+
+    /// The system npm is a `#!/usr/bin/env node` script, so the child resolves `node` on
+    /// the PATH it is given: the foreign shims dir must not be on it (#16066).
+    #[cfg(unix)]
+    #[test]
+    fn npm_view_program_drops_the_foreign_shims_dir_from_the_child_path() {
+        let shims = tempfile::tempdir().unwrap();
+        let sys_bin = tempfile::tempdir().unwrap();
+        fake_mise_shim(shims.path());
+        std::os::unix::fs::symlink(&*crate::env::MISE_BIN, shims.path().join("node")).unwrap();
+        let npm = sys_bin.path().join("npm");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        crate::file::make_executable(&npm).unwrap();
+        let mut env = npm_view_env(&[shims.path(), sys_bin.path()]);
+        assert_eq!(npm_view_program(&mut env).unwrap(), npm.into_os_string());
+        assert_eq!(child_path(&env), vec![sys_bin.path().to_path_buf()]);
+    }
+
+    /// A shims dir with a `node` shim but no `npm` would still catch the shebang lookup.
+    #[cfg(unix)]
+    #[test]
+    fn npm_view_program_drops_a_dir_whose_node_is_mise() {
+        let shims = tempfile::tempdir().unwrap();
+        let node_bin = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&*crate::env::MISE_BIN, shims.path().join("node")).unwrap();
+        let npm = real_npm(node_bin.path());
+        let mut env = npm_view_env(&[shims.path(), node_bin.path()]);
+        assert_eq!(npm_view_program(&mut env).unwrap(), npm.into_os_string());
+        assert_eq!(child_path(&env), vec![node_bin.path().to_path_buf()]);
+    }
+
+    /// A shared bin dir (`/usr/local/bin`) can hold a mise `npm` shim beside a real `node`.
+    /// The shim is skipped, but the dir stays so the chosen npm can still find that node.
+    #[cfg(unix)]
+    #[test]
+    fn npm_view_program_keeps_a_dir_whose_only_mise_entry_is_npm() {
+        let shared = tempfile::tempdir().unwrap();
+        let sys_bin = tempfile::tempdir().unwrap();
+        fake_mise_shim(shared.path());
+        let node = shared.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\n").unwrap();
+        crate::file::make_executable(&node).unwrap();
+        let npm = real_npm(sys_bin.path());
+        let mut env = npm_view_env(&[shared.path(), sys_bin.path()]);
+        let before = env.clone();
+        assert_eq!(npm_view_program(&mut env).unwrap(), npm.into_os_string());
+        assert_eq!(env, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_view_program_leaves_a_path_without_shims_untouched() {
+        let node_bin = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        real_npm(node_bin.path());
+        let mut env = npm_view_env(&[node_bin.path(), other.path()]);
+        let before = env.clone();
+        npm_view_program(&mut env).unwrap();
+        assert_eq!(env, before);
     }
 
     const GIT_SOURCE_WITH_CREDENTIALS: &str = "git+https://user%40example.test:password%2Fvalue@git.example.test/org/repo.git?access_token=query-token#main";
@@ -3341,6 +4395,22 @@ mod tests {
             );
         }
         assert!(diagnostic.contains("git+https://git.example.test/org/repo.git?"));
+    }
+
+    #[test]
+    fn tarball_specs_are_detected_and_aliased() {
+        let url = "https://pkg.pr.new/kjanat/actionlint/@kjanat/actionlint@343";
+        assert!(is_tarball_spec(url));
+        assert!(!is_tarball_spec("prettier"));
+        assert!(!is_tarball_spec("github:o/r"));
+        assert!(tracks_source_head(url));
+        assert_eq!(tarball_alias(url), "actionlint");
+        assert_eq!(tarball_alias("https://h/p/tool-1.2.3.tgz"), "tool-1.2.3");
+        assert_eq!(tarball_alias("https://h/p/tool.tar.gz?x=1#y"), "tool");
+        assert!(validate_tarball_spec(url).is_ok());
+        assert!(validate_tarball_spec("http://h/p/tool.tgz").is_err());
+        assert!(validate_tarball_spec("https://h/").is_err());
+        assert!(validate_tarball_spec("https://h/a b").is_err());
     }
 
     #[test]
@@ -3492,7 +4562,10 @@ mod tests {
         let remote = git_remote(
             "git+ssh://git@127.0.0.1:mise-git-head-does-not-exist?access_token=query-token",
         );
-        let error = git_head(&remote).await.unwrap_err().to_string();
+        let error = git_head(&BackendArg::from("npm:fixture"), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
 
         for secret in ["git@", "access_token=query-token", "query-token"] {
             assert!(
@@ -3548,6 +4621,149 @@ mod tests {
     }
 
     #[test]
+    fn git_source_graph_is_stored_without_credentials() {
+        let backend = create_npm_git_backend("git+https://ci:glpat-token@git.example.test/o/r.git");
+        let request = ToolRequest::new(backend.ba().clone(), "v1", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "v1".to_string());
+        let url = "https://ci:glpat-token@git.example.test/o/r.git";
+        assert_eq!(
+            backend.package_requirement(&tv).unwrap(),
+            format!("git+{url}#v1")
+        );
+        // The graph as aube writes it for the request's URL.
+        let written = format!(
+            r#"importers:
+  .:
+    dependencies:
+      r:
+        specifier: git+{url}#v1
+        version: {url}#deadbeef
+packages:
+  '@o/r@{url}#deadbeef':
+    resolution: {{commit: deadbeef, repo: {url}, type: git}}
+"#
+        );
+        let written_lock = crate::lockfile::AubeLock::from_yaml(&written).unwrap();
+        assert!(backend.aube_lock_holds_credentials(&written_lock));
+
+        let stored = backend.aube_lock_stored_form(&written);
+        assert!(
+            !stored.contains("glpat-token"),
+            "graph holds the token: {stored}"
+        );
+        assert!(stored.contains("specifier: git+https://git.example.test/o/r.git#v1\n"));
+        assert!(stored.contains("repo: https://git.example.test/o/r.git, type: git"));
+        let stored_lock = crate::lockfile::AubeLock::from_yaml(&stored).unwrap();
+        assert!(!backend.aube_lock_holds_credentials(&stored_lock));
+
+        // A graph stored with credentials is resolved again, whatever the
+        // request's credentials are now, unless the install is `--locked`.
+        for request in [
+            "git+https://ci:glpat-token@git.example.test/o/r.git",
+            "git+https://ci:rotated-token@git.example.test/o/r.git",
+            "git+https://git.example.test/o/r.git",
+        ] {
+            let backend = create_npm_git_backend(request);
+            assert!(
+                backend.aube_lock_holds_credentials(&written_lock),
+                "{request}"
+            );
+            assert!(
+                !backend.installs_stored_aube_lock(&written_lock, false),
+                "{request}"
+            );
+            assert!(
+                backend.installs_stored_aube_lock(&written_lock, true),
+                "{request}"
+            );
+            assert!(
+                !backend.aube_lock_holds_credentials(&stored_lock),
+                "{request}"
+            );
+            assert!(
+                backend.installs_stored_aube_lock(&stored_lock, false),
+                "{request}"
+            );
+        }
+        // Another source's credentials are not this graph's to judge.
+        let other = create_npm_git_backend("git+https://git.example.test/o/other.git");
+        assert!(!other.aube_lock_holds_credentials(&written_lock));
+
+        // Either one matches the request, and is installed with the credentials.
+        for lock in [&stored_lock, &written_lock] {
+            backend.validate_aube_lock(&tv, lock).unwrap();
+            let installed = backend.aube_lock_install_yaml(lock).unwrap();
+            assert_eq!(
+                crate::lockfile::AubeLock::from_yaml(&installed).unwrap(),
+                written_lock
+            );
+        }
+
+        // A credential in the query string is for the lockfile to refuse: it
+        // stays in the stored form, and a graph that holds it counts as holding
+        // credentials.
+        let backend = create_npm_git_backend(GIT_SOURCE_WITH_CREDENTIALS);
+        assert_eq!(
+            backend.aube_lock_stored_form(GIT_SOURCE_WITH_CREDENTIALS),
+            "git+https://git.example.test/org/repo.git?access_token=query-token#main"
+        );
+        let query_url = "https://git.example.test/org/repo.git?access_token=query-token";
+        let query_lock = crate::lockfile::AubeLock::from_yaml(&format!(
+            r#"importers:
+  .:
+    dependencies:
+      repo:
+        specifier: git+{query_url}#main
+        version: {query_url}#deadbeef
+"#
+        ))
+        .unwrap();
+        assert!(backend.aube_lock_holds_credentials(&query_lock));
+        assert!(!backend.installs_stored_aube_lock(&query_lock, false));
+    }
+
+    #[test]
+    fn git_source_credentials_only_go_where_the_graph_names_the_source() {
+        let backend = create_npm_git_backend("git+https://ci:glpat-token@git.example.test/o/r.git");
+        let stored = "https://git.example.test/o/r.git";
+        for value in [
+            stored.to_string(),
+            format!("{stored}#deadbeef"),
+            format!("git+{stored}#v1"),
+            format!("r@{stored}#deadbeef"),
+            format!("@o/r@{stored}#deadbeef(peer@1.0.0)"),
+        ] {
+            assert!(names_git_source(&value, stored), "{value}");
+        }
+        // A lockfile is not always the user's own writing. In these the
+        // credentials would go to another host, or into a URL that host is sent.
+        let foreign = [
+            format!("https://evil.example.test/?next={stored}"),
+            format!("https://evil.example.test/x@{stored}#deadbeef"),
+            format!("//evil.example.test/x@{stored}"),
+            format!("{stored}.evil.example.test/r.git"),
+            format!("{stored}#deadbeef(x@https://evil.example.test/?next={stored})"),
+        ];
+        for value in &foreign {
+            assert!(!names_git_source(value, stored), "{value}");
+        }
+        let lock = crate::lockfile::AubeLock::from_yaml(&format!(
+            r#"packages:
+  r@{stored}#deadbeef:
+    resolution: {{commit: deadbeef, repo: {stored}, type: git}}
+  other@1.0.0:
+    resolution: {{tarball: '{}'}}
+"#,
+            foreign[0]
+        ))
+        .unwrap();
+        let installed = backend.aube_lock_install_yaml(&lock).unwrap();
+        assert!(installed.contains("https://ci:glpat-token@git.example.test/o/r.git"));
+        assert!(installed.contains(&foreign[0]), "{installed}");
+        assert_eq!(installed.matches("glpat-token").count(), 2, "{installed}");
+    }
+
+    #[test]
     fn git_source_diagnostics_redact_credentials_without_changing_requirements() {
         let error = git_package_install_spec(GIT_SOURCE_WITH_CREDENTIALS, "v1", true)
             .unwrap_err()
@@ -3567,7 +4783,10 @@ mod tests {
     #[tokio::test]
     async fn git_head_failure_redacts_command_credentials() {
         let remote = "https://user%40example.test:password%2Fvalue@127.0.0.1:1/mise-git-head-does-not-exist?access_token=query-token";
-        let error = git_head(remote).await.unwrap_err().to_string();
+        let error = git_head(&BackendArg::from("npm:fixture"), remote)
+            .await
+            .unwrap_err()
+            .to_string();
 
         for secret in [
             "user%40example.test",
@@ -3628,6 +4847,83 @@ mod tests {
     }
     use crate::toolset::ToolVersionOptions;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn tarball_package_is_found_without_a_recorded_dependency() {
+        let write = |dir: &Path, body: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("package.json"), body).unwrap();
+        };
+        // npm: no package.json in the prefix; the root package is at the top
+        // of lib/node_modules and its dependency nests inside it
+        let npm = tempfile::tempdir().unwrap();
+        let root = npm.path().join("lib/node_modules/@acme/hooky");
+        write(
+            &root,
+            r#"{"name":"@acme/hooky","scripts":{"postinstall":"x"}}"#,
+        );
+        write(
+            &root.join("node_modules/dep"),
+            r#"{"name":"dep","scripts":{"postinstall":"y"}}"#,
+        );
+        let names = NPMBackend::tarball_package_names(npm.path());
+        assert_eq!(names, vec!["@acme/hooky".to_string()]);
+        let (path, hooks) =
+            NPMBackend::installed_package_lifecycle_scripts(npm.path(), &names[0]).unwrap();
+        assert_eq!(path, root.join("package.json"));
+        assert_eq!(hooks, vec!["postinstall"]);
+
+        // aube: the root dependency is recorded, and hoisted dependencies
+        // under node_modules are not candidates
+        let aube = tempfile::tempdir().unwrap();
+        write(
+            aube.path(),
+            r#"{"dependencies":{"@acme/hooky":"file:/x/package.tgz"}}"#,
+        );
+        write(
+            &aube.path().join("node_modules/dep"),
+            r#"{"name":"dep","scripts":{"postinstall":"y"}}"#,
+        );
+        let names = NPMBackend::tarball_package_names(aube.path());
+        assert_eq!(names, vec!["@acme/hooky".to_string()]);
+        assert!(NPMBackend::installed_package_lifecycle_scripts(aube.path(), &names[0]).is_none());
+    }
+
+    #[test]
+    fn tarball_version_is_the_whole_digest() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("package.tgz");
+        std::fs::write(&archive, b"tarball bytes").unwrap();
+        let digest = hex::encode(Sha256::digest(b"tarball bytes"));
+        assert_eq!(tarball_version(&archive).unwrap(), digest);
+    }
+
+    #[tokio::test]
+    async fn tarball_install_refuses_a_checksum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = tarball_package_install_spec(
+            "https://h/p/tool.tgz",
+            "latest",
+            true,
+            &tmp.path().join("package.tgz"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("checksum option is not supported"), "{err}");
+        let err = tarball_package_install_spec(
+            "http://h/p/tool.tgz",
+            "latest",
+            false,
+            &tmp.path().join("package.tgz"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("must use https://"), "{err}");
+    }
 
     #[test]
     fn aube_lock_must_install_the_checksum_verified_archive() {
@@ -3693,6 +4989,23 @@ packages:
             BackendResolution::new(true),
         );
         NPMBackend::from_arg(ba)
+    }
+
+    #[test]
+    fn git_head_and_tarball_versions_are_unordered() {
+        for tool in [
+            "git+ssh://git@github.com/o/r.git",
+            "github:o/r",
+            "https://example.com/r@1.tgz",
+        ] {
+            assert!(
+                create_npm_git_backend(tool).versions_are_unordered("latest"),
+                "{tool}"
+            );
+        }
+        // A pinned ref and a registry package keep their ordering.
+        assert!(!create_npm_git_backend("github:o/r#v1").versions_are_unordered("latest"));
+        assert!(!create_npm_backend("left-pad").versions_are_unordered("latest"));
     }
 
     #[test]
@@ -3806,12 +5119,44 @@ packages:
         assert_eq!(scoped.ba.cache_path(), unscoped.ba.cache_path());
 
         let latest = Some("1.0.0".to_string());
-        let unscoped_cache = unscoped.latest_version_cache().lock().await;
+        let unscoped_cache = unscoped.latest_version_cache(None);
+        let unscoped_cache = unscoped_cache.lock().await;
         unscoped_cache.write(&latest).unwrap();
         assert_eq!(unscoped_cache.get_cached().unwrap(), latest);
 
-        let scoped_cache = scoped.latest_version_cache().lock().await;
+        let scoped_cache = scoped.latest_version_cache(None);
+        let scoped_cache = scoped_cache.lock().await;
         assert!(scoped_cache.get_cached().is_err());
+    }
+
+    #[tokio::test]
+    async fn latest_version_cache_is_not_shared_between_registries() {
+        let _config = crate::config::Config::get().await.unwrap();
+        let backend = NPMBackend::from_arg("npm:acme-latest-cache-registry".into());
+        let contexts = [None, Some("https://npm.example/")];
+        for context in contexts
+            .into_iter()
+            .chain([Some("https://npm.other.example/")])
+        {
+            backend
+                .latest_version_cache(context)
+                .lock()
+                .await
+                .clear()
+                .unwrap();
+        }
+
+        // What one registry calls `latest` says nothing about another's.
+        let latest = Some("1.0.0".to_string());
+        let other = backend.latest_version_cache(Some("https://npm.other.example/"));
+        let other = other.lock().await;
+        other.write(&latest).unwrap();
+        assert_eq!(other.get_cached().unwrap(), latest);
+
+        for context in contexts {
+            let cache = backend.latest_version_cache(context);
+            assert!(cache.lock().await.get_cached().is_err());
+        }
     }
 
     #[tokio::test]
@@ -4964,6 +6309,30 @@ pkg@1.2.0 '1.2.0'
         assert_eq!(aube_install_tree_health(tmp.path()), AubeTreeHealth::Broken);
     }
 
+    /// A tar restore with native symlinks recreates a directory link as a file
+    /// symlink. Win32 opens through it, but node cannot resolve the package.
+    #[cfg(windows)]
+    #[test]
+    fn dependency_file_symlink_makes_aube_tree_broken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("node_modules/.mise");
+        let pkg = store.join("pkg@1.0.0/node_modules");
+        let dep = store.join("dep@1.0.0/node_modules/dep");
+        std::fs::create_dir_all(pkg.join("pkg")).unwrap();
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(dep.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            pkg.join("pkg/package.json"),
+            r#"{"dependencies":{"dep":"1"}}"#,
+        )
+        .unwrap();
+        // Creating a symlink needs a privilege some runners lack.
+        if std::os::windows::fs::symlink_file(&dep, pkg.join("dep")).is_err() {
+            return;
+        }
+        assert_eq!(aube_install_tree_health(tmp.path()), AubeTreeHealth::Broken);
+    }
+
     #[test]
     fn self_contained_aube_trees_are_cached() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4999,7 +6368,7 @@ pkg@1.2.0 '1.2.0'
         // A reinstall adds or removes entries, which moves the store's mtime.
         std::fs::create_dir_all(store.join("other@1.0.0")).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        filetime::set_file_mtime(&store, filetime::FileTime::from_system_time(later)).unwrap();
+        crate::file::set_times(&store, None, Some(later)).unwrap();
         assert!(!aube_health_marker_matches(tmp.path()));
 
         write_aube_health_marker(tmp.path());
@@ -5312,6 +6681,24 @@ pkg@1.2.0 '1.2.0'
             toml::Value::Integer(1000),
         );
         assert!(NpmOptions::new(&bad).allow_low_downloads().is_err());
+    }
+
+    #[test]
+    fn test_write_aube_embed_project_disables_aube_release_age_without_a_cutoff() {
+        let backend = create_npm_backend("bibtex-tidy");
+        let temp = tempfile::tempdir().unwrap();
+        let install_path = temp.path().join("install");
+        crate::file::create_dir_all(&install_path).unwrap();
+        let request_options = ToolVersionOptions::default();
+        let options = NpmOptions::new(&request_options);
+        backend
+            .write_aube_embed_project(&install_path, None, &options, &AllowBuilds::None, false)
+            .unwrap();
+        let config: toml::Table = toml::from_str(
+            &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["minimumReleaseAge"].as_integer(), Some(0));
     }
 
     #[test]

@@ -20,19 +20,20 @@ or a CI job.
 Each of these moves one of mise's directories. [Directories](/directories.html)
 lists their defaults and what each one holds.
 
-| Variable                 | Directory                                                                            |
-| ------------------------ | ------------------------------------------------------------------------------------ |
-| `MISE_CONFIG_DIR`        | [Global config](/directories.html#config-mise)                                       |
-| `MISE_DATA_DIR`          | [Installed tools and plugins](/directories.html#local-share-mise)                    |
-| `MISE_CACHE_DIR`         | [Cache](/directories.html#cache-mise)                                                |
-| `MISE_STATE_DIR`         | [Local state](/directories.html#local-state-mise)                                    |
-| `MISE_TMP_DIR`           | [Temporary files](/directories.html)                                                 |
-| `MISE_SYSTEM_CONFIG_DIR` | [System config](/directories.html#system-config); `MISE_SYSTEM_DIR` is an older name |
-| `MISE_INSTALLS_DIR`      | [Installed versions](/directories.html#local-share-mise-installs)                    |
-| `MISE_INSTALL_STORE_DIR` | [Install store](/directories.html#local-share-mise-installs) for the identity layout |
-| `MISE_PLUGINS_DIR`       | [Plugins](/directories.html#local-share-mise-plugins)                                |
-| `MISE_DOWNLOADS_DIR`     | [Downloads](/directories.html#local-share-mise-downloads)                            |
-| `MISE_SYSTEM_DATA_DIR`   | [System installs and shims](/directories.html#system-installs-and-shims)             |
+| Variable                   | Directory                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------ |
+| `MISE_CONFIG_DIR`          | [Global config](/directories.html#config-mise)                                       |
+| `MISE_DATA_DIR`            | [Installed tools and plugins](/directories.html#local-share-mise)                    |
+| `MISE_CACHE_DIR`           | [Cache](/directories.html#cache-mise)                                                |
+| `MISE_STATE_DIR`           | [Local state](/directories.html#local-state-mise)                                    |
+| `MISE_TMP_DIR`             | [Temporary files](/directories.html)                                                 |
+| `MISE_SYSTEM_CONFIG_DIR`   | [System config](/directories.html#system-config); `MISE_SYSTEM_DIR` is an older name |
+| `MISE_INSTALLS_DIR`        | [Installed versions](/directories.html#local-share-mise-installs)                    |
+| `MISE_INSTALL_STORE_DIR`   | [Install store](/directories.html#local-share-mise-installs) for the identity layout |
+| `MISE_PLUGINS_DIR`         | [Plugins](/directories.html#local-share-mise-plugins)                                |
+| `MISE_DOWNLOADS_DIR`       | [Downloads](/directories.html#local-share-mise-downloads)                            |
+| `MISE_SYSTEM_DATA_DIR`     | [System installs and shims](/directories.html#system-installs-and-shims)             |
+| `MISE_SYSTEM_PLUGINS_DIRS` | [System plugin directories](/directories.html#system-plugins), separated like `PATH` |
 
 ## Config files {#config-files}
 
@@ -55,6 +56,25 @@ the accepted versions.
 ### `MISE_NO_CONFIG` {#mise-no-config}
 
 Set to `1` to load no config files at all, the same as the `--no-config` flag.
+
+### `MISE_USE_TOML` {#mise-use-toml}
+
+::: warning Deprecated
+Since 2026.11.0, mise prints a deprecation warning, once per run, when
+`MISE_USE_TOML=0` changes what it does. The variable will be removed in mise
+2027.11.0.
+:::
+
+`MISE_USE_TOML=0` makes `~/.tool-versions` a global config file, and makes
+`mise use --global` write to it when the global config directory has no TOML
+file. mise reads [`.tool-versions`](/dev-tools/versions.html#tool-versions)
+files without it. Instead of setting it:
+
+- Run `mise use --path .tool-versions` to write a `.tool-versions` file. In a
+  directory whose only config is `.tool-versions`, `mise use` writes to that
+  file without `--path`.
+- Set `MISE_GLOBAL_CONFIG_FILE=~/.tool-versions` to keep `~/.tool-versions` as
+  your global config.
 
 ### Settings for config files
 

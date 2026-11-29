@@ -14,10 +14,10 @@ install them with its package manager or [mise deps](/dev-tools/deps.html).
 
 <span id="dependencies"></span>
 
-mise lists and installs npm tools with the embedded aube package manager, so it
-needs neither Node.js nor npm for that. Most CLIs still need Node.js to run, and so do some
-lifecycle scripts. Add `node` to `[tools]`: mise installs it before your npm
-tools, but never adds it for you.
+With the embedded installer, mise needs neither Node.js nor npm to list or
+install npm tools. Most CLIs still need Node.js to run, and so do some lifecycle
+scripts. Add `node` to `[tools]`: mise installs it before your npm tools, but
+never adds it for you.
 
 Other installers need their own executable; see
 [choosing an installer](#choosing-an-installer).
@@ -58,6 +58,47 @@ mise use 'npm:git+https://github.com/owner/repo'
 mise use 'npm:github:owner/repo@v1.2.0'
 ```
 
+For a private repository, keep the credentials in git's credential helper
+rather than in the URL. mise records the tool, and its dependency graph beside
+`mise.lock`, without URL credentials, but the `package.json` and
+`aube-lock.yaml` in the install directory keep the URL they were installed
+from, credentials included.
+
+### Install from a tarball URL
+
+An `https://` tarball URL is also a source, such as a preview build from
+[pkg.pr.new](https://pkg.pr.new). A tarball has no version list, so `latest` is
+what the URL serves now: mise uses the tarball's whole SHA-256 as the
+version. `mise outdated` and `mise up` fetch the URL again and compare the
+digest for equality, so they update when it differs from the installed one.
+
+```toml
+[tools."npm:https://pkg.pr.new/owner/repo/@scope/pkg@343"]
+version = "latest"
+allow_exotic_deps = ["@scope/pkg-linux-x64"]
+```
+
+The whole URL is the tool name, including any `@` in its path, so
+`mise use 'npm:https://…/pkg@343'` does not read `343` as a version. Installing
+downloads the tarball once, compares its digest with the version (it
+fails if they differ, until `mise up`), and installs that file, so a push between
+the check and the install cannot change what is installed. The package keeps
+the name in its own `package.json`.
+
+A tarball URL in a project's config, other than one on github.com, gitlab.com
+or bitbucket.org, needs [trust](/security.html#what-needs-trust): mise sends
+your `~/.netrc` login for the URL's host when it downloads the tarball. So does
+a Git URL over `http(s)` on another host, which git fetches with your
+credential helper and `~/.netrc` logins.
+
+`http://` URLs and the `checksum` option are not supported. `mise.lock` records
+the version but no dependency graph for a tarball URL, because aube would
+resolve it without the tarball's `optionalDependencies`. With embedded aube or `aube_cli`, a tarball's own
+dependencies on other URLs, such as per-platform `optionalDependencies`, need
+[`allow_exotic_deps`](#allow-exotic-deps). Name the ones you need, as above,
+rather than `true`, which exempts the whole graph; npm, pnpm and Bun do not
+enforce that check.
+
 ## Private registries {#registry-configuration}
 
 mise reads package metadata from the registry over HTTP, and embedded aube
@@ -75,8 +116,9 @@ a registry problem with npm itself.
 ## Dependency locking
 
 With the embedded aube installer, `mise.lock` records each npm tool's full
-dependency graph (lockfile format 2 or later, which new lockfiles use). Create a
-lockfile, or upgrade one written by an older mise, then install from it:
+dependency graph. That needs lockfile format 2 or later. `mise lock --upgrade`
+creates the lockfile, or raises an existing one to the current format; then
+install from it:
 
 ```sh
 mise lock --upgrade
@@ -107,7 +149,9 @@ dependencies. See [dependency graphs](/dev-tools/mise-lock.html#dependency-graph
 
 mise applies [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
 to the tool's dependencies as well as the tool. Embedded aube handles it
-itself. For a locked graph, the cutoff applies when the graph is resolved;
+itself, and it gets no gate when the setting is off for the tool (a zero
+value, an excluded tool, or an exact version request) rather than aube's own 24h
+default. For a locked graph, the cutoff applies when the graph is resolved;
 installs replay the committed dependencies.
 
 External installers need a version that supports the flag mise passes:
@@ -183,20 +227,29 @@ add an exception, and aube's
 ### Provenance {#provenance}
 
 The trust policy reads the shape of a release's attestation metadata but does
-not verify the signed bundle. With
-[`npm.provenance`](/configuration/settings.html#npm.provenance) on, or the
-`provenance` category of [`paranoid`](/configuration/settings.html#paranoid),
-mise verifies the Sigstore provenance npm publishes for the tool's own package.
-The attestation must name the same sha512 integrity the install locks, which
-aube checks every tarball against before it extracts it.
+not verify the signed bundle. mise verifies it by default
+([`npm.provenance`](/configuration/settings.html#npm.provenance); the
+`provenance` category of [`paranoid`](/configuration/settings.html#paranoid)
+turns it on even when that is off). It verifies the Sigstore provenance npm
+publishes for the tool's own package. The attestation must name the same sha512
+integrity the install locks, which aube checks every tarball against before it extracts it.
 
 A package that publishes no provenance, and a private registry that serves none,
-install as they do with the setting off. Dependencies are not checked. Only the
+install as they do with the setting off, unless `mise.lock` pins the tool's
+[provenance repository](/dev-tools/mise-lock-reference.html#npm-package-provenance):
+then a package that no longer publishes provenance fails to install. Dependencies
+are not checked. Only the
 embedded aube package manager supports this; with any other
 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) the
-install fails instead of skipping the check. A tool with a `checksum` option
-installs a downloaded archive that has no provenance to verify unless it is
-locked, so without a lockfile entry that install fails too.
+install is unchecked. A package manager that `package.json` pins with a
+[checksum suffix](/lang/node.html#package-manager-versions-in-package-json)
+installs from a downloaded archive, which has no provenance to verify unless it
+is locked. With the paranoid
+`provenance` category on, both of those installs fail instead of going unchecked,
+and so does an install through another package manager of a tool whose
+`mise.lock` entry pins a provenance repository.
+Set `npm.provenance = false` to skip verification; that does not skip it while the
+paranoid `provenance` category is on.
 
 ### Low-download and new packages
 
@@ -348,7 +401,7 @@ installer.
 
 Set these on the tool's entry in `[tools]`, or inline, as in
 `'npm:some-tool[allow_low_downloads=true]'`. Options every backend accepts are
-described under [tool options](/dev-tools/#tool-options).
+described under [tool options](/dev-tools/tool-options.html).
 
 | Option                  | Installers                                          | What it does                                                                                                                         |
 | ----------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -361,6 +414,7 @@ described under [tool options](/dev-tools/#tool-options).
 | `bun_args`              | Bun                                                 | Extra arguments for `bun install --global`                                                                                           |
 | `npm_args`              | npm                                                 | Extra arguments for `npm install -g`                                                                                                 |
 | `install_env`           | `aube_cli`, pnpm, Bun, npm                          | Environment variables for the installer; see below                                                                                   |
+| `node`                  | embedded aube                                       | Runs the tool's executables on this mise-managed Node; see below                                                                     |
 
 ### `aube_args`, `pnpm_args`, `bun_args` and `npm_args`
 
@@ -394,6 +448,34 @@ npm.package_manager = "npm"
 "npm:some-tool" = { version = "latest", install_env = { NODE_OPTIONS = "--max-old-space-size=4096" } }
 ```
 
+### `node`
+
+Pin the Node a CLI runs on, separately from the project's Node. Without it, an
+npm executable starts with `#!/usr/bin/env node` and runs on whichever `node` is
+on `PATH`, so a project that pins an older Node can break a globally installed
+CLI.
+
+```toml
+[tools]
+"npm:@earendil-works/pi-coding-agent" = { version = "0.86.1", node = "26" }
+```
+
+mise installs the selected Node alongside the tool and writes the tool's
+launchers with that Node's absolute path. `PATH` is left alone, so processes the
+CLI starts still see the project's `node`. `mise prune` keeps the bound Node
+while a tool uses it.
+
+- Only the embedded aube installer can bind executables. With another
+  `npm.package_manager`, the option is an error.
+- The binding is fixed when the tool installs. A tool with `node` is installed
+  apart from the same version without it, and each `node` value gets its own
+  copy, so two projects that pin different Nodes do not fight over one install.
+  Changing `node` installs a new copy, and `mise prune` removes the old one once
+  nothing uses it; a newer Node matching the same request takes effect on the
+  next reinstall.
+- The selected Node is not yet recorded in `mise.lock`, so locked mode
+  (`--locked`, `locked = true` or `tool_config.locked`) refuses the option.
+
 ## Settings
 
 <script setup>
@@ -405,7 +487,7 @@ import Settings from '/components/settings.vue';
 
 | Symptom                                               | What to do                                                                                                             |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `node` is missing when the CLI starts                 | Add `node` to `[tools]`; the embedded installer does not add a runtime to your project.                                |
+| `node` is missing when the CLI starts                 | Add `node` to `[tools]`, or set the tool's [`node`](#node) option.                                                     |
 | A native dependency is missing                        | Its build script did not run. Approve only that package with [`allow_builds`](#build-scripts-and-supply-chain-checks). |
 | Version listing works but installation fails          | Check which installer you selected and whether it can read the registry and credentials.                               |
 | aube refuses a package for trust, downloads or source | Read the error, then the matching section under [supply-chain checks](#build-scripts-and-supply-chain-checks).         |

@@ -10,15 +10,17 @@ user on Linux, macOS, and Windows, or to start, stop, and enable the Linux
 systemd units that a package installed. Several bootstrap sections can run
 something in the background; pick the one that fits:
 
-| You want to                                                           | Use                                                           |
-| --------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)           |
-| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                      |
-| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                          |
-| Start, stop, or enable a systemd user unit that a package provides    | An [existing user unit](#existing-user-units)                 |
-| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)  |
-| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html) |
-| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)              |
+| You want to                                                           | Use                                                                          |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)                          |
+| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                                     |
+| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                                         |
+| Start, stop, or enable a systemd user unit that a package provides    | An [existing user unit](#existing-user-units)                                |
+| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 |
+| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                |
+| Run a program at boot on macOS, as root or a service account          | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) |
+| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)                             |
+| Run a project's database or development server while you work on it   | [`[daemons]`](/daemons.html)                                                 |
 
 ## User services
 
@@ -51,17 +53,6 @@ mise creates a definition for your platform and starts the service:
 | Linux    | `~/.config/systemd/user/dev.mise.<name>.service`                                         | `systemctl --user` |
 | macOS    | `~/Library/LaunchAgents/dev.mise.<name>.plist`                                           | `launchctl`        |
 | Windows  | Scheduled Task `mise\<name>`, with its definition under `$MISE_STATE_DIR/user-services/` | `schtasks`         |
-
-On Windows 11 24H2, Windows Server 2025, and later versions, mise's built-in
-services and its environment launcher replace a private Windows Terminal
-console with a windowless console.
-Console programs that the service starts inherit it. A terminal window can
-appear during startup until mise replaces the console. Startup work and system
-load determine when replacement happens. Windows Terminal can retain the
-disconnected tab if its profile is configured to keep terminated tabs open.
-A watcher started in a shared interactive console leaves that console alone.
-Classic Console Host windows are hidden directly. Older Windows versions retain
-the existing window-hiding behavior, which can leave Windows Terminal visible.
 
 mise runs `command` directly, not through a shell, so pipes, redirection, and
 globs do not work there; put such a command in a script or run `sh -c '...'`.
@@ -199,6 +190,17 @@ This needs mise installed at a [permanent path](#durable-executable); without
 one, status reports the service as `unknown`. Without `environment`, the
 command runs directly.
 
+Task Scheduler starts a console program in a console of its own. mise hides
+that console for built-in services and for services that run through mise for
+`environment`, and the console programs they start inherit it instead of
+opening windows of their own. A classic Console Host window is hidden. On
+Windows 11 24H2, Windows Server 2025, and later, a Windows Terminal console is
+replaced with a windowless one: a terminal window can appear at startup until
+mise replaces it, and Windows Terminal keeps the disconnected tab if its
+profile keeps closed tabs open. On older Windows versions, a Windows Terminal
+window can stay visible. A watcher you start from an interactive shell shares
+that shell's console, and mise leaves it alone.
+
 ### Remove a user service {#remove-and-disable}
 
 `state = "absent"` removes the installed unit, agent, or task, and keeps it
@@ -268,7 +270,7 @@ install the package or write the file first.
 
 | Key         | Values                                                      | Default               |
 | ----------- | ----------------------------------------------------------- | --------------------- |
-| `state`     | `"running"` or `"stopped"`                                  | `"running"`           |
+| `state`     | `"running"`, `"stopped"`, or `"unchanged"`                  | `"running"`           |
 | `enabled`   | `true` starts the unit at boot                              | `true`                |
 | `masked`    | `true` prevents the unit from starting at all               | `false`               |
 | `on_change` | `"reload_or_restart"`, `"reload"`, `"restart"`, or `"none"` | `"reload_or_restart"` |
@@ -297,6 +299,26 @@ A unit that does not exist yet is accepted only when the same run writes its
 unit file (or its `name@.service` template) into a systemd unit directory such
 as `/etc/systemd/system` through `[bootstrap.files]`, and that file entry lists
 the service in `notify`.
+
+### Enable a service without starting it {#enable-without-starting}
+
+`state = "unchanged"` sets only whether the unit starts at boot, and never
+starts or stops it. Use it for a unit that should take over later, such as a
+login manager that would replace the console you are provisioning from:
+
+```toml
+[bootstrap.services.greetd]
+state = "unchanged"
+enabled = true
+```
+
+mise runs `systemctl enable greetd.service` if the unit is not enabled yet, and
+nothing once it is, whether or not greetd is running. A managed file that
+`notify`s the service does not reload or restart it. The same works for an
+[existing user unit](#existing-user-units), such as one that belongs to a
+graphical session that has not started yet. `"unchanged"` cannot be combined
+with `masked = true`, because masking stops the unit, and it is not available
+for user services that mise defines with `command` or `builtin`.
 
 ### Stop and disable a service
 
@@ -348,7 +370,9 @@ User services work on all three platforms. System services are Linux-only: on
 macOS and Windows, `mise bootstrap`, `mise bootstrap status`, and
 `mise bootstrap plan` ignore them, while `mise bootstrap services status` and
 `apply` fail when one is declared. Keep system services in a config that only
-Linux machines load, such as a [machine module](/bootstrap/modules.html).
+Linux machines load, such as a [machine module](/bootstrap/modules.html). To run
+a program at boot on macOS, declare a
+[LaunchDaemon](/bootstrap/launchd.html#launchdaemons).
 
 ## See also
 

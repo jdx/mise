@@ -95,18 +95,20 @@ of them except the GitHub-only verification options; the
 and [forgejo](/dev-tools/backends/forgejo.html#differences-from-the-github-backend)
 pages list what behaves differently there. Options that every backend accepts,
 such as `postinstall` and `os`, are described in
-[tool options](/dev-tools/#tool-options).
+[tool options](/dev-tools/tool-options.html). Any other option
+[fails the install](/dev-tools/tool-options.html#unknown-options).
 
 | Option                                                                                       | Use it to                                                          |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | [`asset_pattern`](#asset-pattern)                                                            | Name the asset to download                                         |
 | [`matching`](#matching), [`matching_regex`](#matching-regex)                                 | Narrow the assets that autodetection chooses from                  |
 | [`no_app`](#no-app)                                                                          | Prefer a command-line archive over a macOS `.app` bundle           |
+| [`libc`](#libc)                                                                              | Choose the glibc or musl build on Linux                            |
 | [`additional_asset_patterns`](#additional-asset-patterns)                                    | Extract more archives from the same release into the install       |
 | [`version_prefix`](#version-prefix)                                                          | Read versions from tags with a prefix other than `v`               |
 | [`version_regex`](#version-regex)                                                            | List only the release tags that match a pattern                    |
 | [`prerelease`](#prerelease)                                                                  | Include prereleases                                                |
-| [`version_order`](#version-order)                                                            | Order versions by semantic version                                 |
+| [`version_order`](#version-order)                                                            | Order versions by semantic version or publication date             |
 | [`url`](#platform-specific-urls)                                                             | Download a URL instead of a release asset on one platform          |
 | [`format`](#format)                                                                          | Set the archive format                                             |
 | [`strip_components`](#strip-components)                                                      | Remove leading directories when extracting                         |
@@ -183,6 +185,27 @@ version = "latest"
 rename_exe = "swiftformat"
 no_app = true # use swiftformat.zip, not SwiftFormat.for.Xcode.app.zip
 ```
+
+#### `libc`
+
+On Linux, autodetection prefers assets named for the host's C library (`gnu` or
+`glibc`, or `musl`), but takes one for the other libc when that is the best
+match. Set `libc` to choose for one tool:
+
+```toml
+[tools]
+"github:jdx/fnox" = { version = "latest", libc = "musl" }
+```
+
+Accepted values are `glibc` (or `gnu`) and `musl`. When set, mise refuses
+assets named for the other libc, keeps assets that name none, and the value
+overrides [`libc = "glibc"`](/configuration/settings.html#libc) in settings. It
+cannot select glibc on a musl platform: an Alpine host, `libc = "musl"` in
+settings, or a `linux-*-musl` lockfile platform. It has no effect when
+`asset_pattern` or `url` is set.
+
+The value is recorded in the lockfile, so changing it resolves the tool again.
+Run `mise install --force` to switch a version that is already installed.
 
 #### `additional_asset_patterns` {#additional-asset-patterns}
 
@@ -273,8 +296,9 @@ To include prereleases for every tool, set the
 
 #### `version_order` {#version-order}
 
-By default, `mise ls-remote` lists releases in the order they were published.
-Set `version_order = "semver"` when a repository publishes backports after
+By default, `mise ls-remote` lists releases oldest first, following GitHub's
+newest-first release order reversed, which usually, but not always, matches
+publication order. Set `version_order = "semver"` when a repository publishes backports after
 newer releases, so that the list and prefixes such as `1.2` follow semantic
 version order:
 
@@ -284,7 +308,21 @@ version order:
 ```
 
 `latest` still resolves to the release GitHub or Forgejo marks as latest when
-there is one. See [version ordering](/dev-tools/versions.html#version-ordering).
+there is one, except under `published_at` below. See [version ordering](/dev-tools/versions.html#version-ordering).
+
+A stable release cut from an older commit can be listed before a prerelease
+published after it. Set `version_order = "published_at"`
+to sort by publication date, oldest to newest, so `latest` is the release
+published most recently, whatever its version number. It is meant for
+`prerelease = true`, to follow a repository's stable and alpha channels
+together:
+
+```toml
+[tools]
+"github:openai/codex" = { version = "latest", prerelease = true, version_prefix = "rust-v", version_order = "published_at" }
+```
+
+A release without a publication date sorts before every dated one.
 
 ### Per-platform options
 
@@ -477,16 +515,22 @@ On Windows, name the file with its extension (`filter_bins = "pandoc.exe"`).
 The entries in `.mise-bins` are copies there, so `mise x` and shims start the
 installed file instead, and it finds the DLLs and data beside it. A shell that
 finds the copy on `PATH` by itself, as with `mise activate`, still runs the
-copy. Each copy records which file it came from when it is installed, so
-reinstall a tool installed by an older mise (`mise install --force`) to get
-this.
+copy. Each copy records which file it came from when it is installed, so if
+`mise x` still runs the copy, reinstall the tool with `mise install --force`.
 
 ### Verification
 
 When GitHub reports a digest for the asset, or the release publishes a checksum
-file that lists it, mise checks the download against it. When lockfiles are
+file that lists it, mise checks the download against it. mise reads lists
+written by `sha256sum`, `sha512sum` and `sha256sum --tag`, including entries
+that name the file by path (`./tool.tar.gz`). When a checksum file cannot be
+downloaded, or names the asset without a hash mise can read, the install fails
+unless another checksum file of the release lists the asset or the
+[`checksum`](#checksum) option pins it. When lockfiles are
 enabled, mise records the checksum in [mise.lock](/dev-tools/mise-lock.html)
-and checks later installs against it. On public GitHub mise also checks GitHub
+and checks later installs against it. mise uses an md5 or sha1 list only when
+no list of the release gives a stronger hash, and then checks the download
+with it but records a sha256 or blake3 digest of the file in `mise.lock`. On public GitHub mise also checks GitHub
 artifact attestations. The options below pin values by hand, add SLSA
 provenance checks, or turn the attestation check off.
 
@@ -534,6 +578,13 @@ provenance for the tool, run `mise lock` again after setting this option:
 otherwise the install fails, because the lockfile requires a check the tool has
 turned off. The [`github.github_attestations`](/configuration/settings.html#github.github_attestations)
 setting turns the check off for every tool. This option is GitHub only.
+
+An attestation that names a tag must name the tag of the release being
+installed: the release attestation GitHub makes for an immutable release always
+names one, and so does build provenance from a workflow run that a tag started.
+Without that check, an older release's asset and its attestation would pass for
+a newer version. Build provenance from a run on a branch names no tag and still
+counts.
 
 #### `slsa_signer_identity` and `slsa_signer_issuer` {#slsa-signer-identity-and-slsa-signer-issuer}
 
@@ -604,8 +655,8 @@ a single-quoted TOML string when the template contains double quotes, as in the
 
 ::: v-pre
 Single-brace placeholders such as `{version}` and `{x86_64_arch}` are
-deprecated. mise has warned about them since 2026.3.0 and will stop accepting
-them in 2027.3.0. Replace them as follows:
+deprecated. mise warns about them and stops accepting them in 2027.3.0.
+Replace them as follows:
 
 | Deprecated      | Replacement                                 |
 | --------------- | ------------------------------------------- |

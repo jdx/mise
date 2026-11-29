@@ -147,6 +147,7 @@ impl SystemImport {
             global_write_section: Some(GlobalWriteSection::Packages),
             existing_global_paths,
             has_new_global_entries,
+            read_only: self.dry_run,
         })?;
 
         let configured_taps = configured_brew_taps(&path).await?;
@@ -344,7 +345,7 @@ mod tests {
 
     #[test]
     fn dry_run_preserves_inherited_package_options() {
-        let inherited = PackageTomlConfig::Options(PackageOptionsTomlConfig {
+        let inherited = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
             version: "1.0.0".to_string(),
             os: vec!["macos".to_string()],
             env: vec!["work".to_string()],
@@ -354,15 +355,17 @@ mod tests {
             url: None,
             sha256: None,
             artifact: None,
+            cask: None,
             channel: None,
             classic: None,
-        });
+            names: Default::default(),
+        }));
         assert_eq!(
             imported_package_value(None, Some(&inherited)).to_string(),
             r#"{ version = "latest", os = ["macos"], env = ["work"] }"#
         );
 
-        let adopted = PackageTomlConfig::Options(PackageOptionsTomlConfig {
+        let adopted = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
             version: "1.0.0".to_string(),
             os: vec![],
             env: vec![],
@@ -372,15 +375,17 @@ mod tests {
             url: None,
             sha256: None,
             artifact: None,
+            cask: None,
             channel: None,
             classic: None,
-        });
+            names: Default::default(),
+        }));
         assert_eq!(
             imported_package_value(None, Some(&adopted)).to_string(),
             r#"{ version = "latest", adopt = true }"#
         );
 
-        let appdir = PackageTomlConfig::Options(PackageOptionsTomlConfig {
+        let appdir = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
             version: "1.0.0".to_string(),
             os: vec![],
             env: vec![],
@@ -390,9 +395,11 @@ mod tests {
             url: None,
             sha256: None,
             artifact: None,
+            cask: None,
             channel: None,
             classic: None,
-        });
+            names: Default::default(),
+        }));
         assert_eq!(
             imported_package_value(None, Some(&appdir)).to_string(),
             r#"{ version = "latest", appdir = "/Applications" }"#

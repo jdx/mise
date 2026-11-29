@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::{WrapErr, bail};
 
-use super::api::Formula;
+use super::api::{BottleFile, Formula};
 use super::pour;
 use super::prefix;
 use super::resolve::ResolvedFormula;
@@ -38,10 +38,74 @@ pub(super) fn has_bottle(formula: &Formula) -> bool {
     {
         return false;
     }
-    formula
-        .bottle_files()
-        .and_then(|files| tag::select(files))
-        .is_some()
+    select_bottle(formula).is_some()
+}
+
+/// The bottle to pour for `formula` on this host, as `(tag, bottle)`.
+///
+/// Core formulae and published API JSON pick the newest tag that is not newer
+/// than the host, and resolve dependencies through per-tag `variations`.
+/// Metadata mise extracted from a tap's formula source has its
+/// dependencies evaluated for this host and carries no `variations`, so only
+/// a version-independent bottle or one built for exactly this host is safe; a
+/// bottle for an older tag could miss a dependency that tag needs.
+pub(super) fn select_bottle(formula: &Formula) -> Option<(String, &BottleFile)> {
+    let files = formula.bottle_files()?;
+    let is_tap = formula.tap.as_deref().is_some_and(|t| t != "homebrew/core");
+    // A bottle that names a download strategy is fetched as a GitHub release
+    // asset; one hosted anywhere else is built from source instead.
+    let fetchable =
+        |b: &BottleFile| b.using.is_none() || super::private_release::is_release_url(&b.url);
+    let cellar = prefix::cellar();
+    if formula.from_tap_source {
+        // A native Linux bottle can need a newer glibc than the host, a
+        // dependency Homebrew injects and the tap shim does not emit, so only
+        // an `all` bottle is taken on Linux; the rest build from source.
+        pick_tap_bottle(files, tag::cask_variation_tag().as_deref(), |t, b| {
+            !t.ends_with("_linux") && cellar_fits(t, &b.cellar, &cellar) && fetchable(b)
+        })
+    } else {
+        // the newest tag whose bottle fits, so one that does not is skipped
+        tag::candidates().into_iter().find_map(|t| {
+            files
+                .get(&t)
+                .filter(|b| (!is_tap || cellar_fits(&t, &b.cellar, &cellar)) && fetchable(b))
+                .map(|b| (t, b))
+        })
+    }
+}
+
+/// A bottle pinned to a Cellar path (`/opt/homebrew/Cellar`) only works when
+/// that is where mise installs; `:any` and `:any_skip_relocation` relocate.
+///
+/// A bottle that declares no `cellar:` is pinned to Homebrew's default Cellar
+/// for its platform, which is the empty string here.
+fn cellar_fits(tag: &str, bottle_cellar: &str, cellar: &Path) -> bool {
+    if bottle_cellar.is_empty() {
+        let default = match tag {
+            "all" => return true,
+            t if t.ends_with("_linux") => "/home/linuxbrew/.linuxbrew/Cellar",
+            t if t.starts_with("arm64_") => "/opt/homebrew/Cellar",
+            _ => "/usr/local/Cellar",
+        };
+        return Path::new(default) == cellar;
+    }
+    bottle_cellar.starts_with(':') || Path::new(bottle_cellar) == cellar
+}
+
+/// `host` is `None` on a macOS release mise does not know, where no versioned
+/// bottle is known to fit.
+fn pick_tap_bottle<'a>(
+    files: &'a HashMap<String, BottleFile>,
+    host: Option<&str>,
+    usable: impl Fn(&str, &BottleFile) -> bool,
+) -> Option<(String, &'a BottleFile)> {
+    host.into_iter().chain(["all"]).find_map(|tag| {
+        files
+            .get(tag)
+            .filter(|f| usable(tag, f))
+            .map(|f| (tag.to_string(), f))
+    })
 }
 
 /// why `has_bottle` is false, for log/dry-run output
@@ -63,11 +127,18 @@ pub(super) fn check_buildable(formula: &Formula) -> Result<()> {
         bail!("{}: formula has no stable source URL", formula.name);
     };
     if let Some(using) = &src.using {
-        bail!(
-            "{}: source uses the {using:?} download strategy, which mise cannot build from \
-             (and no bottle exists for this machine)",
-            formula.name,
-        );
+        // A tap's own download strategy is a class name with no leading colon;
+        // mise fetches its GitHub release assets itself. Homebrew's core API
+        // writes symbol strategies (`git`, `nounzip`) without a colon too, so
+        // only a tap formula's name is read as a class.
+        let is_tap = formula.tap.as_deref().is_some_and(|t| t != "homebrew/core");
+        if using.starts_with(':') || !is_tap || !super::private_release::is_release_url(&src.url) {
+            bail!(
+                "{}: source uses the {using:?} download strategy, which mise cannot build from \
+                 (and no bottle exists for this machine)",
+                formula.name,
+            );
+        }
     }
     if src.checksum.is_none() {
         bail!("{}: source archive has no sha256 in the API", formula.name);
@@ -125,6 +196,17 @@ pub(super) async fn build(
         mise_util::file::remove_all(&build_root)?;
     }
     mise_util::file::create_dir_all(&build_root)?;
+    // A private release's contents must not be readable by other local users,
+    // so the tree they are extracted into is owner-only.
+    #[cfg(unix)]
+    if formula
+        .urls
+        .get("stable")
+        .is_some_and(|u| u.using.is_some())
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&build_root, std::fs::Permissions::from_mode(0o700))?;
+    }
     pr.set_message("extract source".to_string());
     let buildpath = stage_source(&archive, &build_root, &source_basename(formula))?;
     let shim_path = build_root.join("mise-brew-shim.rb");
@@ -138,9 +220,13 @@ pub(super) async fn build(
     }
 
     pr.set_message("build from source".to_string());
+    // Like `brew`, start from a clean environment: toolchain variables from the
+    // caller's shell (GOROOT, CC, GOFLAGS, CARGO_HOME, ...) must not reach the build.
     let cmd = CmdLineRunner::new(&ruby)
         .arg(&shim_path)
         .current_dir(&buildpath)
+        .env_clear()
+        .envs(allowed_inherited_env(std::env::vars_os()))
         .envs(build_env(
             rf,
             closure,
@@ -193,6 +279,41 @@ pub(super) async fn build(
 /// Download the formula's .rb from homebrew/core, pinned to the commit the
 /// API metadata was generated from and verified against its sha256.
 async fn fetch_formula_rb(rf: &ResolvedFormula, pr: &dyn SingleReport) -> Result<PathBuf> {
+    let downloaded = fetch_formula_rb_file(rf, pr).await?;
+    // A tap formula that reads other files from its tap is loaded from a
+    // checkout of the tap, where `require_relative` finds them.
+    let (Some(raw_base), Some(commit), Some(rb_path), Some(sha256)) = (
+        rf.tap_raw_base.as_deref(),
+        rf.formula.tap_git_head.as_deref(),
+        rf.formula.ruby_source_path.as_deref(),
+        rf.formula
+            .ruby_source_checksum
+            .as_ref()
+            .and_then(|c| c.sha256.as_deref()),
+    ) else {
+        return Ok(downloaded);
+    };
+    if !super::tap::needs_tap_checkout(&mise_util::file::read_to_string(&downloaded)?) {
+        return Ok(downloaded);
+    }
+    let checkout = super::tap::tap_checkout(raw_base, commit, Some(pr)).await?;
+    // `rb_path` comes from the tap's metadata, so keep it inside the checkout.
+    if Path::new(rb_path)
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        bail!(
+            "{}: formula source path '{rb_path}' is not a relative path inside its tap",
+            rf.formula.name
+        );
+    }
+    let in_tap = checkout.join(rb_path);
+    mise_util::hash::ensure_checksum(&in_tap, sha256, Some(pr), "sha256")?;
+    Ok(in_tap)
+}
+
+/// Download the formula's .rb on its own into the cache.
+async fn fetch_formula_rb_file(rf: &ResolvedFormula, pr: &dyn SingleReport) -> Result<PathBuf> {
     let formula = &rf.formula;
     // all guaranteed present by check_buildable
     let rb_path = formula.ruby_source_path.as_ref().unwrap();
@@ -244,7 +365,11 @@ async fn fetch_source(formula: &Formula, pr: &dyn SingleReport) -> Result<PathBu
     pr.set_message(format!("download {basename}"));
     // GNU formulae point at ftpmirror.gnu.org, which may redirect to a
     // plain-HTTP mirror; brew follows it, and the pinned sha256 makes it safe.
-    mise_util::http::download_file_checksum_pinned(&src.url, &dest, sha256, Some(pr)).await?;
+    if src.using.is_some() {
+        super::private_release::download(&src.url, &dest, sha256, Some(pr)).await?;
+    } else {
+        mise_util::http::download_file_checksum_pinned(&src.url, &dest, sha256, Some(pr)).await?;
+    }
     Ok(dest)
 }
 
@@ -268,6 +393,45 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
         [single] if single.is_dir() => Ok(single.clone()),
         _ => Ok(stage),
     }
+}
+
+/// Variables a formula build still inherits from the caller, mirroring the
+/// allowlist `brew` keeps when it re-execs under `env -i`.
+fn is_inherited_var(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "LANG",
+        "SSH_AUTH_SOCK",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "SOURCE_DATE_EPOCH",
+        // selects the Xcode / Command Line Tools install on macOS
+        "DEVELOPER_DIR",
+        // the shim prints Ruby backtraces on failure only when this is set
+        "MISE_DEBUG",
+    ];
+    EXACT.contains(&name)
+        || name.starts_with("LC_")
+        || name.starts_with("HOMEBREW_")
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "http_proxy" | "https_proxy" | "all_proxy" | "ftp_proxy" | "no_proxy"
+        )
+}
+
+fn allowed_inherited_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter(|(k, _)| k.to_str().is_some_and(is_inherited_var))
+        .collect()
 }
 
 /// The environment the formula builds in: dependency kegs first on PATH,
@@ -353,6 +517,10 @@ fn build_env(
         [
             ("MISE_BREW_PREFIX", prefix.display().to_string()),
             ("MISE_BREW_CELLAR", prefix::cellar().display().to_string()),
+            (
+                "MISE_BREW_REPOSITORY",
+                prefix::repository().display().to_string(),
+            ),
             ("MISE_BREW_FORMULA_FILE", formula_rb.display().to_string()),
             ("MISE_BREW_NAME", rf.formula.name.clone()),
             ("MISE_BREW_VERSION", stable_version),
@@ -400,6 +568,38 @@ fn build_env(
 mod tests {
     use std::collections::HashMap;
 
+    #[test]
+    fn build_env_drops_toolchain_vars_but_keeps_essentials() {
+        let vars = [
+            ("GOROOT", "/mise/go"),
+            ("CC", "/nonexistent/cc"),
+            ("GOFLAGS", "-x"),
+            ("PYTHONPATH", "/x"),
+            ("HOME", "/home/u"),
+            ("MISE_DEBUG", "1"),
+            ("HTTPS_PROXY", "http://p"),
+            ("no_proxy", "localhost"),
+            ("LC_ALL", "C"),
+            ("HOMEBREW_NO_ANALYTICS", "1"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let kept: Vec<String> = allowed_inherited_env(vars)
+            .into_iter()
+            .map(|(k, _)| k.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "HOME",
+                "MISE_DEBUG",
+                "HTTPS_PROXY",
+                "no_proxy",
+                "LC_ALL",
+                "HOMEBREW_NO_ANALYTICS"
+            ]
+        );
+    }
+
     use super::super::api::{BottleFile, BottleSpec, RubySourceChecksum, SourceUrl, Versions};
     use super::*;
 
@@ -413,6 +613,7 @@ mod tests {
                         cellar: ":any".to_string(),
                         url: "https://example.com/bottle.tar.gz".to_string(),
                         sha256: "0".repeat(64),
+                        using: None,
                     },
                 )
             })
@@ -424,6 +625,8 @@ mod tests {
         Formula {
             name: "test".to_string(),
             tap: None,
+            from_tap_source: false,
+            unsupported_requirements: vec![],
             aliases: vec![],
             oldnames: vec![],
             versions: Versions {
@@ -455,6 +658,152 @@ mod tests {
     }
 
     #[test]
+    fn a_native_linux_tap_bottle_is_not_poured() {
+        // its glibc requirement is not in the tap metadata, on any host
+        let mut f = formula(&["x86_64_linux", "arm64_linux"]);
+        f.from_tap_source = true;
+        assert!(select_bottle(&f).is_none());
+        let mut f = formula(&["x86_64_linux", "all"]);
+        f.from_tap_source = true;
+        assert_eq!(select_bottle(&f).map(|(t, _)| t).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn a_tap_bottle_needs_the_exact_host_tag_or_all() {
+        let bottle = |tags: &[&str]| formula(tags).bottle_files().unwrap().clone();
+        let pick = |tags: &[&str], host: Option<&str>| {
+            pick_tap_bottle(&bottle(tags), host, |_, _| true).map(|(tag, _)| tag)
+        };
+        assert_eq!(pick(&["all"], None).as_deref(), Some("all"));
+        assert_eq!(
+            pick(&["arm64_sequoia"], Some("arm64_sequoia")).as_deref(),
+            Some("arm64_sequoia")
+        );
+        assert_eq!(pick(&["arm64_sequoia"], Some("arm64_tahoe")), None);
+        // an unknown macOS release has no exact tag, so no versioned bottle fits
+        assert_eq!(pick(&["arm64_tahoe"], None), None);
+        // an older versioned bottle does not hide a usable `all` one
+        assert_eq!(
+            pick(&["arm64_sequoia", "all"], Some("arm64_tahoe")).as_deref(),
+            Some("all")
+        );
+        // the exact tag wins over `all`
+        assert_eq!(
+            pick(&["arm64_tahoe", "all"], Some("arm64_tahoe")).as_deref(),
+            Some("arm64_tahoe")
+        );
+    }
+
+    #[test]
+    fn a_pinned_cellar_must_match_the_install_cellar() {
+        let cellar = Path::new("/opt/homebrew/Cellar");
+        assert!(cellar_fits("arm64_tahoe", ":any", cellar));
+        assert!(cellar_fits("arm64_tahoe", ":any_skip_relocation", cellar));
+        assert!(cellar_fits("arm64_tahoe", "/opt/homebrew/Cellar", cellar));
+        assert!(!cellar_fits("arm64_tahoe", "/usr/local/Cellar", cellar));
+        // no `cellar:` declared means the platform default
+        assert!(cellar_fits("arm64_tahoe", "", cellar));
+        assert!(
+            !cellar_fits("sequoia", "", cellar),
+            "intel default is /usr/local"
+        );
+        assert!(cellar_fits("sequoia", "", Path::new("/usr/local/Cellar")));
+        assert!(cellar_fits(
+            "x86_64_linux",
+            "",
+            Path::new("/home/linuxbrew/.linuxbrew/Cellar")
+        ));
+        assert!(cellar_fits("all", "", Path::new("/srv/brew/Cellar")));
+        assert!(!cellar_fits(
+            "arm64_tahoe",
+            "",
+            Path::new("/srv/brew/Cellar")
+        ));
+    }
+
+    #[test]
+    fn an_incompatible_exact_tag_bottle_falls_back_to_all() {
+        let mut files = formula(&["arm64_tahoe", "all"])
+            .bottle_files()
+            .unwrap()
+            .clone();
+        files.get_mut("arm64_tahoe").unwrap().cellar = "/srv/brew/Cellar".to_string();
+        let cellar = Path::new("/opt/homebrew/Cellar");
+        let pick = pick_tap_bottle(&files, Some("arm64_tahoe"), |t, b| {
+            cellar_fits(t, &b.cellar, cellar)
+        });
+        assert_eq!(pick.map(|(tag, _)| tag).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn published_tap_json_skips_a_misfit_tag_for_a_later_one() {
+        let tags: Vec<String> = tag::candidates();
+        if tags.len() < 2 || tags[1] == "all" {
+            return;
+        }
+        let mut tap = formula(&[tags[0].as_str(), tags[1].as_str()]);
+        tap.tap = Some("acme/tools".to_string());
+        tap.bottle
+            .get_mut("stable")
+            .unwrap()
+            .files
+            .get_mut(&tags[0])
+            .unwrap()
+            .cellar = "/srv/brew/Cellar".to_string();
+        assert_eq!(select_bottle(&tap).map(|(t, _)| t), Some(tags[1].clone()));
+    }
+
+    #[test]
+    fn a_tap_bottle_for_another_tag_builds_from_source() {
+        // Only macOS has tags older than the host's.
+        if let Some(older) = tag::candidates().into_iter().filter(|t| t != "all").nth(1) {
+            let mut tap = formula(&[older.as_str()]);
+            assert!(has_bottle(&tap), "core formulae use per-tag variations");
+            // Published tap JSON carries correct variations, so it may pour an older tag.
+            tap.tap = Some("acme/tools".to_string());
+            assert!(has_bottle(&tap));
+            tap.tap = Some("acme/tools".to_string());
+            tap.from_tap_source = true;
+            assert!(!has_bottle(&tap));
+        }
+        // The exact tag exists only on a host mise knows; a native Linux
+        // bottle is never taken from tap source (see select_bottle).
+        if let Some(host) = tag::cask_variation_tag() {
+            let mut tap = formula(&[host.as_str()]);
+            tap.tap = Some("acme/tools".to_string());
+            tap.from_tap_source = true;
+            assert_eq!(has_bottle(&tap), !host.ends_with("_linux"));
+        }
+        let mut tap = formula(&["all"]);
+        tap.tap = Some("acme/tools".to_string());
+        tap.from_tap_source = true;
+        assert!(has_bottle(&tap));
+    }
+
+    #[test]
+    fn a_bottle_with_a_download_strategy_needs_a_github_release_url() {
+        let mut f = formula(&["all"]);
+        let bottle = f
+            .bottle
+            .get_mut("stable")
+            .unwrap()
+            .files
+            .get_mut("all")
+            .unwrap();
+        bottle.using = Some("PrivateStrategy".to_string());
+        assert!(!has_bottle(&f), "a host mise cannot authenticate to");
+        let bottle = f
+            .bottle
+            .get_mut("stable")
+            .unwrap()
+            .files
+            .get_mut("all")
+            .unwrap();
+        bottle.url = "https://github.com/acme/tools/releases/download/v1/w.tar.gz".to_string();
+        assert!(has_bottle(&f));
+    }
+
+    #[test]
     fn test_has_bottle() {
         // the version-independent "all" tag matches every machine
         assert!(has_bottle(&formula(&["all"])));
@@ -480,6 +829,17 @@ mod tests {
         let mut git_source = formula(&[]);
         git_source.urls.get_mut("stable").unwrap().using = Some("git".to_string());
         assert!(check_buildable(&git_source).is_err());
+
+        // a core formula's colon-less symbol strategy is not a tap's class,
+        // even on a GitHub release URL
+        let mut core_symbol = formula(&[]);
+        let src = core_symbol.urls.get_mut("stable").unwrap();
+        src.url = "https://github.com/acme/widget/releases/download/v1/widget-1.tar.gz".into();
+        src.using = Some("nounzip".to_string());
+        assert!(check_buildable(&core_symbol).is_err());
+        // a tap formula's strategy class on a release URL is fetched by mise
+        core_symbol.tap = Some("acme/tools".to_string());
+        assert!(check_buildable(&core_symbol).is_ok());
 
         let mut no_checksum = formula(&[]);
         no_checksum.urls.get_mut("stable").unwrap().checksum = None;
@@ -543,6 +903,123 @@ end
                 keg.join("share/fish/vendor_completions.d/example.fish")
             )?,
             "completions fish\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_defines_homebrew_constants() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    raise "prefix" unless HOMEBREW_PREFIX.to_s == ENV["MISE_BREW_PREFIX"]
+    raise "cellar" unless HOMEBREW_CELLAR.to_s == ENV["MISE_BREW_CELLAR"]
+    raise "repository" unless HOMEBREW_REPOSITORY.to_s == ENV["MISE_BREW_REPOSITORY"]
+    raise "library" unless HOMEBREW_LIBRARY.to_s == ENV["MISE_BREW_REPOSITORY"] + "/Library"
+    (prefix/"passed").write("ok")
+  end
+end
+"#,
+        )?;
+
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_REPOSITORY", tmp.path().join("Homebrew"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(cellar.join("example/1.0.0/passed").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_with_env_scopes_values_and_restores_after_errors() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    ENV["MISE_SCOPE_EXISTING"] = "original"
+    ENV.delete("MISE_SCOPE_NEW")
+    result = with_env(MISE_SCOPE_EXISTING: nil, MISE_SCOPE_NEW: buildpath) do
+      raise "nil must unset" if ENV.key?("MISE_SCOPE_EXISTING")
+      raise "Pathname value" unless ENV["MISE_SCOPE_NEW"] == buildpath.to_s
+      with_env("MISE_SCOPE_NEW" => 42) do
+        raise "nested value" unless ENV["MISE_SCOPE_NEW"] == "42"
+      end
+      raise "nested restore" unless ENV["MISE_SCOPE_NEW"] == buildpath.to_s
+      :result
+    end
+    raise "block result" unless result == :result
+    raise "restore existing" unless ENV["MISE_SCOPE_EXISTING"] == "original"
+    raise "remove new" if ENV.key?("MISE_SCOPE_NEW")
+    begin
+      with_env("MISE_SCOPE_EXISTING" => "temporary", MISE_SCOPE_NEW: "new") do
+        raise "expected failure"
+      end
+    rescue RuntimeError => e
+      raise unless e.message == "expected failure"
+    end
+    raise "restore after error" unless ENV["MISE_SCOPE_EXISTING"] == "original"
+    raise "remove after error" if ENV.key?("MISE_SCOPE_NEW")
+    (prefix/"passed").write("ok")
+  end
+end
+"#,
+        )?;
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/passed"))?,
+            "ok"
         );
         Ok(())
     }
@@ -637,6 +1114,59 @@ end
         );
         let tool = tmp.path().join("Cellar-alias/example/1.0.0/bin/tool");
         assert!(tool.is_file() && !tool.is_symlink());
+        Ok(())
+    }
+
+    /// `bin.install` makes the installed file executable, as Homebrew does,
+    /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
+    /// directories keep the source's mode.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_bin_install_makes_files_executable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        for name in ["tool", "admin", "data", "nested"] {
+            let src = buildpath.join(name);
+            mise_util::file::write(&src, "#!/bin/sh\n")?;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644))?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            "class Example < Formula\n  def install\n    bin.install \"tool\"\n    inreplace bin/\"tool\", \"sh\", \"bash\"\n    sbin.install \"admin\"\n    pkgshare.install \"data\"\n    (pkgshare/\"bin\").install \"nested\"\n  end\nend\n",
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = tmp.path().join("Cellar/example/1.0.0");
+        let mode = |p: &str| -> Result<u32> {
+            Ok(std::fs::metadata(keg.join(p))?.permissions().mode() & 0o777)
+        };
+        assert_eq!(mode("bin/tool")?, 0o755);
+        assert_eq!(mode("sbin/admin")?, 0o755);
+        assert_eq!(mode("share/example/data")?, 0o644);
+        assert_eq!(mode("share/example/bin/nested")?, 0o644);
         Ok(())
     }
 
@@ -831,5 +1361,193 @@ end
             b"#!/bin/sh\necho hi\n"
         );
         assert_eq!(std::fs::read(keg.join("empty")).unwrap(), b"");
+    }
+    /// A PEP 517 project that builds with an in-tree backend, so the sdist
+    /// needs no setuptools: `--no-build-isolation` installs only see the venv.
+    fn python_project(name: &str, module: &str, entry: &str, body: &str) -> Vec<(String, String)> {
+        const BACKEND: &str = r#"import base64, hashlib, os, zipfile
+
+NAME = "@NAME@"
+MODULE = "@MODULE@"
+ENTRY = "@ENTRY@"
+
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    dist = NAME + "-1.0.dist-info"
+    files = {
+        MODULE + ".py": open(MODULE + ".py", "rb").read(),
+        dist + "/METADATA": ("Metadata-Version: 2.1\nName: " + NAME + "\nVersion: 1.0\n").encode(),
+        dist + "/WHEEL": b"Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    if ENTRY:
+        files[dist + "/entry_points.txt"] = ("[console_scripts]\n" + ENTRY + "\n").encode()
+    record = ""
+    for n, d in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode()
+        record += "%s,sha256=%s,%d\n" % (n, digest, len(d))
+    files[dist + "/RECORD"] = (record + dist + "/RECORD,,\n").encode()
+    wheel = NAME + "-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(os.path.join(wheel_directory, wheel), "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    return wheel
+"#;
+        vec![
+            (
+                "pyproject.toml".into(),
+                "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n"
+                    .into(),
+            ),
+            (
+                "backend.py".into(),
+                BACKEND
+                    .replace("@NAME@", name)
+                    .replace("@MODULE@", module)
+                    .replace("@ENTRY@", entry),
+            ),
+            (format!("{module}.py"), body.into()),
+        ]
+    }
+
+    /// `virtualenv_install_with_resources` (qmk, and most Python CLI formulae):
+    /// each resource sdist is verified and installed into a venv under the
+    /// keg's libexec, the formula's own source is installed after them, and its
+    /// console scripts are linked into the keg's bin. The download cache is
+    /// pre-seeded, and pip runs with `--no-index`, so nothing reaches a network.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_virtualenv_install_with_resources() {
+        use flate2::{Compression, write::GzEncoder};
+        use sha2::{Digest, Sha256};
+
+        let ruby = super::super::tap::test_ruby()
+            .await
+            .unwrap()
+            .expect("this test needs a ruby on PATH or an installed mise ruby");
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        mise_util::file::create_dir_all(&cache).unwrap();
+
+        let dep = python_project(
+            "fakedep",
+            "fakedep",
+            "",
+            "GREETING = 'hello from fakedep'\n",
+        );
+        let mut builder = jdx_tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        for (path, content) in &dep {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(
+                    &mut header,
+                    format!("fakedep-1.0/{path}"),
+                    content.as_bytes(),
+                )
+                .unwrap();
+        }
+        let sdist = builder.into_inner().unwrap().finish().unwrap();
+        let sha256 = hex::encode(Sha256::digest(&sdist));
+        std::fs::write(cache.join(format!("{sha256}--fakedep-1.0.tar.gz")), &sdist).unwrap();
+
+        // a pure-Python wheel resource must be installed as the file, not unzipped
+        let wheel_path = tmp.path().join("fakewheel-1.0-py3-none-any.whl");
+        let made = std::process::Command::new("python3")
+            .args(["-c", "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], \"w\")\nz.writestr(\"fakewheel.py\", \"WHEEL_GREETING = \x27and fakewheel\x27\\n\")\nz.writestr(\"fakewheel-1.0.dist-info/METADATA\", \"Metadata-Version: 2.1\\nName: fakewheel\\nVersion: 1.0\\n\")\nz.writestr(\"fakewheel-1.0.dist-info/WHEEL\", \"Wheel-Version: 1.0\\nGenerator: t\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n\")\nz.writestr(\"fakewheel-1.0.dist-info/RECORD\", \"\")\nz.close()"])
+            .arg(&wheel_path)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(made.success(), "this test needs python3 on PATH");
+        let wheel = std::fs::read(&wheel_path).unwrap();
+        let wheel_sha256 = hex::encode(Sha256::digest(&wheel));
+        std::fs::write(
+            cache.join(format!("{wheel_sha256}--fakewheel-1.0-py3-none-any.whl")),
+            &wheel,
+        )
+        .unwrap();
+
+        // the formula's own source, staged by Rust before the shim runs
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath).unwrap();
+        for (path, content) in python_project(
+            "fakeapp",
+            "fakeapp",
+            "fakeapp = fakeapp:main",
+            "import fakedep, fakewheel\n\n\ndef main():\n    print(fakedep.GREETING, fakewheel.WHEEL_GREETING)\n",
+        ) {
+            std::fs::write(buildpath.join(path), content).unwrap();
+        }
+
+        let formula = tmp.path().join("example.rb");
+        std::fs::write(
+            &formula,
+            format!(
+                r#"class Example < Formula
+  include Language::Python::Virtualenv
+  depends_on "python@3.99"
+
+  resource "fakedep" do
+    url "https://example.invalid/fakedep-1.0.tar.gz"
+    sha256 "{sha256}"
+  end
+
+  resource "fakewheel" do
+    url "https://example.invalid/fakewheel-1.0-py3-none-any.whl"
+    sha256 "{wheel_sha256}"
+  end
+
+  def install
+    virtualenv_install_with_resources
+  end
+end
+"#
+            ),
+        )
+        .unwrap();
+        let shim = tmp.path().join("shim.rb");
+        std::fs::write(&shim, SHIM_RB).unwrap();
+
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path().join("prefix"))
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", &cache)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let keg = tmp.path().join("Cellar/example/1.0.0");
+        let link = keg.join("bin/fakeapp");
+        assert!(
+            link.symlink_metadata().unwrap().file_type().is_symlink(),
+            "console script was not linked into bin"
+        );
+        assert!(
+            !keg.join("bin/python").exists(),
+            "only the formula's console scripts belong in bin"
+        );
+        let run = std::process::Command::new(&link).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "hello from fakedep and fakewheel",
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 }

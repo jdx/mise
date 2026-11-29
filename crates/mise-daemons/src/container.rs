@@ -55,7 +55,8 @@ const CONTAINER_KEYS: &[&str] = &[
 const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Runtime {
+#[cfg_attr(test, derive(strum::EnumIter))]
+pub(crate) enum Runtime {
     /// Docker if it is on PATH, otherwise Podman.
     Auto,
     Docker,
@@ -63,7 +64,7 @@ enum Runtime {
 }
 
 impl Runtime {
-    fn parse(name: &str, value: &toml::Value) -> Result<Self> {
+    pub(crate) fn parse(name: &str, value: &toml::Value) -> Result<Self> {
         match value.as_str() {
             Some("auto") => Ok(Self::Auto),
             Some("docker") => Ok(Self::Docker),
@@ -257,7 +258,7 @@ fn port_number(name: &str, key: &str, value: &toml::Value) -> Result<u16> {
 
 /// A named port becomes a template variable and the middle of an exported
 /// variable name.
-fn validate_port_name(name: &str, key: &str) -> Result<()> {
+pub(crate) fn validate_port_name(name: &str, key: &str) -> Result<()> {
     let mut chars = key.chars();
     let valid = chars
         .next()

@@ -22,7 +22,7 @@ pub use confirm::TaskConfirm;
 pub use decl::{TaskDecl, TaskTemplate};
 pub use decls::{TaskDecls, TaskTemplateDecls};
 pub use dep::TaskDep;
-pub use lock::TaskLock;
+pub use lock::{NamedLock, TaskLock};
 pub use outputs::TaskOutputs;
 pub(crate) use schema::{defs as schema_defs, task_template as template_schema};
 pub use secrets::{G7_TEXT, TaskSecrets};
@@ -593,6 +593,8 @@ pub struct TaskCacheConfig {
     pub enabled: bool,
     /// Report project files read or written outside the declared cache contract.
     pub audit: bool,
+    /// Run the task in a sandbox derived from its sources and outputs.
+    pub sandbox: bool,
     /// Ambient environment variables whose resolved values affect the cache key.
     pub env: Vec<String>,
     /// Commands whose stdout and stderr affect the cache key.
@@ -621,6 +623,9 @@ pub enum TaskOutput {
     #[default]
     Prefix,
     Replacing,
+    /// One line for each task that passed, and everything a failed task
+    /// printed, once it ends.
+    Summary,
     Timed,
     Quiet,
     Silent,
@@ -643,14 +648,20 @@ pub struct TaskConfig {
     pub cache: Option<TaskCacheConfig>,
     #[schemars(with = "Option<shapes::RustCacheDecl>")]
     pub rust_cache: Option<TaskRustCacheConfig>,
-    /// experimental ambient environment variable names added to every enabled task cache key in this config scope
+    /// ambient environment variable names added to every enabled task cache key in this config scope
+    #[schemars(transform = crate::experimental::TASK_GLOBAL_ENV.labels())]
     pub global_env: Vec<String>,
-    /// experimental ambient environment variable names preserved under environment denial without affecting task cache keys
+    /// ambient environment variable names preserved under environment denial without affecting task cache keys
+    #[schemars(transform = crate::experimental::TASK_GLOBAL_ENV.labels())]
     pub global_pass_through_env: Vec<String>,
-    /// experimental config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>
+    /// config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>
+    #[schemars(transform = crate::experimental::TASK_INPUT_GROUPS.labels())]
     pub global_inputs: Vec<String>,
-    /// experimental reusable config-root-relative source groups referenced with @group:<name>
-    #[schemars(with = "IndexMap<String, shapes::TaskInputGroup>")]
+    /// reusable config-root-relative source groups referenced with @group:<name>
+    #[schemars(
+        with = "IndexMap<String, shapes::TaskInputGroup>",
+        transform = crate::experimental::TASK_INPUT_GROUPS.labels()
+    )]
     pub input_groups: IndexMap<String, Vec<String>>,
     #[schemars(with = "Option<shapes::TaskIncludes>")]
     pub includes: Option<Vec<String>>,
@@ -696,13 +707,16 @@ mod shape_tests {
         let declared = keys::<TaskDependencyTable>();
         assert_eq!(
             declared,
-            ["args", "env", "optional", "task"].map(String::from).into()
+            ["args", "env", "optional", "tag", "task"]
+                .map(String::from)
+                .into()
         );
         for key in &declared {
             let sample = match key.as_str() {
                 "task" => "\"build\"",
                 "args" => "[\"a\"]",
                 "env" => "{ A = \"b\" }",
+                "tag" => "[\"lint\"]",
                 _ => "true",
             };
             let table = format!(

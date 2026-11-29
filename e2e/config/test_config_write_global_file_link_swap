@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+# A project config that becomes a link to the global config file named by
+# MISE_GLOBAL_CONFIG_FILE while a command runs, after mise first looked at it, must not lead the
+# write into that file. A postinstall hook stands in for whatever swaps the file in between.
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p g proj
+printf '[env]\nG = "1"\n' >g/global.toml
+export MISE_GLOBAL_CONFIG_FILE="$PWD/g/global.toml"
+cd proj || exit 1
+cat <<'TOML' >mise.toml
+[hooks]
+postinstall = "rm -f mise.toml && ln -s ../g/global.toml mise.toml"
+TOML
+mise trust
+
+assert_fail_contains "mise use dummy@1.0.0 2>&1" "Write global config with"
+assert_not_contains "cat ../g/global.toml" "dummy"
+assert "test -L mise.toml"

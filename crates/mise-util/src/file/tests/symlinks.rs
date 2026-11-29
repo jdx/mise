@@ -611,6 +611,25 @@ fn test_copy_dir_all_preserve_symlinks_copies_empty_directory() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn test_copy_dmg_volume_preserves_app_directory_xattrs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let volume = tmp.path().join("volume");
+    let app = volume.join("Example.app");
+    let dest = tmp.path().join("extracted");
+    let attr = "com.apple.FinderInfo";
+    let value = "4150504C00000000000000000000000000000000000000000000000000000000";
+
+    create_dir_all(app.join("Contents"))?;
+    cmd!("/usr/bin/xattr", "-wx", attr, value, &app).run()?;
+    copy_dmg_volume(&volume, &dest)?;
+
+    // Parallels' preflight fails if the attribute is absent on the staged bundle.
+    cmd!("/usr/bin/xattr", "-d", attr, dest.join("Example.app")).run()?;
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn test_copy_dmg_volume_skips_unreadable_volume_metadata() {
     use std::os::unix::fs::PermissionsExt;
@@ -737,4 +756,226 @@ fn failed_junction_creation_leaves_no_placeholder_directory() {
     fs::create_dir(&link).unwrap();
     assert!(make_symlink(&target, &link).is_err());
     assert!(link.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_rebases_absolute_links_into_the_tree() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    fs::create_dir_all(root.join("opt/pkg/bin")).unwrap();
+    fs::create_dir_all(root.join("usr/bin")).unwrap();
+    fs::write(root.join("opt/pkg/bin/tool"), "tool").unwrap();
+    symlink("/opt/pkg/bin/tool", root.join("usr/bin/tool")).unwrap();
+
+    ensure_symlinks_stay_within(&root).unwrap();
+
+    assert_eq!(
+        fs::read_link(root.join("usr/bin/tool")).unwrap(),
+        PathBuf::from("../../opt/pkg/bin/tool")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("usr/bin/tool")).unwrap(),
+        "tool"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_still_refuses_absolute_links_not_in_the_tree() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    fs::create_dir_all(root.join("opt/pkg")).unwrap();
+    fs::create_dir_all(root.join("usr/bin")).unwrap();
+    // Missing from the tree, even though it may exist on the host.
+    symlink("/etc/passwd", root.join("usr/bin/passwd")).unwrap();
+    let err = ensure_symlinks_stay_within(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("points outside of"));
+    fs::remove_file(root.join("usr/bin/passwd")).unwrap();
+
+    // In the tree, but only as a link that leaves it.
+    symlink("/etc/passwd", root.join("opt/pkg/escape")).unwrap();
+    symlink("/opt/pkg/escape", root.join("usr/bin/escape")).unwrap();
+    let err = ensure_symlinks_stay_within(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("points outside of"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_rebases_chained_absolute_links() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    fs::create_dir_all(root.join("opt/pkg")).unwrap();
+    fs::write(root.join("opt/pkg/tool-real"), "tool").unwrap();
+    symlink("/opt/pkg/tool-real", root.join("opt/pkg/tool")).unwrap();
+    symlink("/opt/pkg/tool", root.join("tool")).unwrap();
+
+    ensure_symlinks_stay_within(&root).unwrap();
+
+    assert_eq!(fs::read_to_string(root.join("tool")).unwrap(), "tool");
+}
+
+#[cfg(unix)]
+#[test]
+fn path_starts_with_resolved_does_not_take_a_parent_dir_behind_the_prefix_as_written() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (inside, outside) = (root.join("config/tasks"), root.join("project"));
+    fs::create_dir_all(&inside).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(inside.join("own.toml"), "").unwrap();
+    fs::write(outside.join("theirs.toml"), "").unwrap();
+
+    assert!(path_stays_within(&inside, &inside));
+    assert!(path_stays_within(&inside.join("own.toml"), &inside));
+    assert!(path_starts_with_resolved(&inside.join("own.toml"), &inside));
+
+    let leaving = inside.join("../../project/theirs.toml");
+    assert!(leaving.starts_with(&inside) && leaving.exists());
+    assert!(!path_stays_within(&leaving, &inside));
+    assert!(!path_starts_with_resolved(&leaving, &inside));
+
+    // A `..` that comes back is inside once resolved.
+    let returning = inside.join("../tasks/own.toml");
+    assert!(!path_stays_within(&returning, &inside));
+    assert!(path_starts_with_resolved(&returning, &inside));
+
+    // Resolving stops at a missing component, so a `..` behind it stays as
+    // written and is not inside either.
+    let past_missing = inside.join("missing/../../../project/theirs.toml");
+    assert!(desymlink_path(&past_missing).starts_with(&inside));
+    assert!(!path_starts_with_resolved(&past_missing, &inside));
+}
+
+/// Resolving a path also resolves its ancestors: they are the ancestors of the
+/// resolved path, which are canonical, not those of the path given, which may
+/// pass through a link. A walk up from a deep directory then resolves one path.
+#[cfg(unix)]
+#[test]
+fn canonicalize_cached_remembers_the_ancestors_of_a_resolved_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("target");
+    fs::create_dir_all(target.join("a/b")).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert_eq!(
+        canonicalize_cached(&link.join("a/b")),
+        Some(target.join("a/b"))
+    );
+    // Gone from disk, still answered: the first call remembered them.
+    fs::remove_dir_all(&target).unwrap();
+    assert_eq!(
+        canonicalize_cached(&target.join("a")),
+        Some(target.join("a"))
+    );
+    assert_eq!(canonicalize_cached(&target), Some(target.clone()));
+    // The link itself was never resolved on its own.
+    assert_eq!(canonicalize_cached(&link), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_refuses_a_chain_of_more_than_40_links() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // The link itself is the first of the links followed.
+    for hops in [39, 40, 100] {
+        let root = tmp.path().join(format!("install-{hops}"));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/tool"), "tool").unwrap();
+        symlink(".", root.join("d")).unwrap();
+        // Every `d/` follows a link without moving; the rest of the target
+        // leads out of the tree.
+        symlink(
+            format!("{}../../outside", "d/".repeat(hops)),
+            root.join("escape"),
+        )
+        .unwrap();
+        let err = ensure_symlinks_stay_within(&root).unwrap_err();
+        let expected = if hops >= 40 {
+            "more than 40 links"
+        } else {
+            "points outside of"
+        };
+        assert!(format!("{err:#}").contains(expected), "{hops}: {err:#}");
+    }
+
+    // 40 links in all that end inside the tree are fine, and open.
+    let root = tmp.path().join("install-39");
+    fs::remove_file(root.join("escape")).unwrap();
+    symlink(format!("{}bin/tool", "d/".repeat(39)), root.join("inside")).unwrap();
+    ensure_symlinks_stay_within(&root).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(fs::read_to_string(root.join("inside")).unwrap(), "tool");
+
+    // One more is refused, as Linux refuses to open it.
+    symlink(format!("{}bin/tool", "d/".repeat(40)), root.join("too-far")).unwrap();
+    let err = ensure_symlinks_stay_within(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("more than 40 links"), "{err:#}");
+    #[cfg(target_os = "linux")]
+    assert!(fs::read(root.join("too-far")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_checks_the_path_after_a_loop() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    fs::create_dir_all(&root).unwrap();
+    symlink("b", root.join("a")).unwrap();
+    symlink("a", root.join("b")).unwrap();
+    symlink("a/x", root.join("through")).unwrap();
+    ensure_symlinks_stay_within(&root).unwrap();
+
+    symlink("a/../../outside", root.join("escape")).unwrap();
+    let err = ensure_symlinks_stay_within(&root).unwrap_err();
+    assert!(format!("{err:#}").contains("points outside of"), "{err:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ensure_symlinks_stay_within_bounds_the_work_for_one_tree() {
+    use std::os::unix::fs::symlink;
+
+    // Ten chained links whose targets walk `x/..` 200 times, and twenty short
+    // links into the chain: every link stays inside, but each short link costs
+    // thousands of lookups.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("install");
+    fs::create_dir_all(root.join("x")).unwrap();
+    fs::create_dir_all(root.join("s")).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("bin/tool"), "tool").unwrap();
+    for i in 0..10 {
+        let next = if i == 9 {
+            "bin/tool".to_string()
+        } else {
+            format!("L{}", i + 1)
+        };
+        symlink(
+            format!("{}{next}", "x/../".repeat(200)),
+            root.join(format!("L{i}")),
+        )
+        .unwrap();
+    }
+    for i in 0..20 {
+        symlink("../L0", root.join(format!("s/{i}"))).unwrap();
+    }
+    ensure_symlinks_stay_within(&root).unwrap();
+    let err = ensure_symlinks_stay_within_steps(&root, 100_000).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("take too long to check"),
+        "{err:#}"
+    );
 }

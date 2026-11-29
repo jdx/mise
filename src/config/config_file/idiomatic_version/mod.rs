@@ -4,14 +4,16 @@ use eyre::{Result, eyre};
 
 use crate::args::{BackendArg, BackendResolution};
 use crate::backend::BackendList;
-use crate::config::config_file::{ConfigFile, trust_check, version_requires_trust};
+use crate::config::config_file::{
+    ConfigFile, ensure_tool_request_count, trust_check, version_requires_trust,
+};
 use crate::config::{Settings, is_global_config};
 use crate::file;
 use crate::plugins;
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource};
 use crate::watch_files::WatchFile;
 
-pub(crate) mod package_json;
+pub mod package_json;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IdiomaticVersionFile {
@@ -34,6 +36,12 @@ impl IdiomaticVersionFile {
     /// [`version_requires_trust`]).
     pub(crate) async fn path_requires_trust(path: &Path, plugins: &BackendList) -> bool {
         if is_global_config(path) {
+            return false;
+        }
+        // `parse` does not read such a link, so it has nothing to ask trust for,
+        // and no plugin may read it here either: the size check below goes by
+        // what `stat` reports, which says nothing about a file under `/proc`.
+        if super::diagnostic::links_to_another_name(path) {
             return false;
         }
         // Before any plugin reads it whole: each reads the file unbounded.
@@ -85,9 +93,12 @@ impl IdiomaticVersionFile {
             return Ok(Self { tools, path });
         }
 
+        let mut count = 0;
         for plugin in plugins {
             match plugin.parse_idiomatic_file_with_options(&path).await {
                 Ok(versions) => {
+                    count += versions.len();
+                    ensure_tool_request_count(&path, count)?;
                     for (version, mut options) in versions {
                         if version_requires_trust(&version) && !is_global_config(&path) {
                             trust_check(&path)?;
@@ -102,6 +113,11 @@ impl IdiomaticVersionFile {
                         tr.set_options(options);
                         tools.add_version(tr, &source);
                     }
+                }
+                // A parser counts the versions before it builds them, and a file
+                // over the limit is refused, not skipped for that plugin.
+                Err(e) if e.downcast_ref::<super::TooManyToolRequests>().is_some() => {
+                    return Err(e);
                 }
                 Err(e) => {
                     trace!("skipping {} for {}: {}", path.display(), plugin.id(), e);
@@ -143,7 +159,17 @@ fn package_manager_checksum_backend(
             "npm:bun"
         }
         "npm" => "npm:npm",
-        "pnpm" => "npm:pnpm",
+        "pnpm" => {
+            // pnpm 12 installs its native binary from an install script; without it
+            // pnpm falls back to Node.js and warns on every run. A per-package
+            // `["pnpm"]` approval is ignored for the archive a checksum installs
+            // from, so approve all builds; pnpm's only dependencies are its
+            // platform binaries.
+            options
+                .opts
+                .insert("allow_builds".to_string(), toml::Value::Boolean(true));
+            "npm:pnpm"
+        }
         "yarn" => {
             let version = semver::Version::parse(version).map_err(|error| {
                 eyre!("packageManager checksum requires an exact Yarn version: {error}")
@@ -318,6 +344,31 @@ mod tests {
         );
     }
 
+    /// `parse` skips a version file linked to a file of another name, so the
+    /// trust check must not hand it to the plugins either: the target is a file
+    /// outside the project, and may have no end, as `/proc/self/pagemap` has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_trust_check_does_not_read_a_link_to_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("token");
+        std::fs::write(&target, "path:/tmp/bin\n").unwrap();
+        let path = tmp.path().join(".node-version");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let backend = Arc::new(MockBackend::new(
+            "node",
+            false,
+            Some("path:/tmp/bin".to_string()),
+        ));
+        let plugins: BackendList = vec![backend.clone()];
+
+        assert!(!IdiomaticVersionFile::path_requires_trust(&path, &plugins).await);
+        assert!(
+            !backend.read.load(std::sync::atomic::Ordering::SeqCst),
+            "a plugin read the linked file"
+        );
+    }
+
     #[tokio::test]
     async fn test_idiomatic_parse_error_propagation() {
         let _config = Config::get().await.unwrap();
@@ -384,7 +435,7 @@ mod tests {
             // tool's explicit choice, so later requests follow the registry.
             assert!(backend.has_explicit_backend());
             assert!(!backend.records_explicit_backend());
-            if tool == "bun" {
+            if tool == "bun" || tool == "pnpm" {
                 assert_eq!(
                     options.opts.get("allow_builds"),
                     Some(&toml::Value::Boolean(true))

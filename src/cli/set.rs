@@ -218,7 +218,7 @@ impl Set {
 
             // Handle age encryption if requested
             if self.age_encrypt {
-                Settings::get().ensure_experimental("age encryption")?;
+                Settings::get().ensure_experimental(mise_config::experimental::AGE.what)?;
                 // Collect recipients once before the loop to avoid repeated I/O
                 let recipients = self.collect_age_recipients().await?;
                 for ev in env_vars {
@@ -326,13 +326,21 @@ impl Set {
         // For local configs, check directives directly
         let env_entries = config.env_entries()?;
         for eva in filter {
-            match env_entries.iter().find_map(|ev| match ev {
-                EnvDirective::Val(k, v, _) if k == &eva.key => Some((v.clone(), Some(ev))),
-                EnvDirective::Age {
-                    key: k, value: v, ..
-                } if k == &eva.key => Some((v.clone(), Some(ev))),
-                _ => None,
-            }) {
+            // `[[env]]` groups can set a key more than once. mise applies the entries with
+            // `tools = true` after the others, so its value is the last of those, or the last
+            // entry when no group uses the option
+            let last = |tools: bool| {
+                env_entries.iter().rev().find_map(|ev| match ev {
+                    EnvDirective::Val(k, v, _)
+                    | EnvDirective::Age {
+                        key: k, value: v, ..
+                    } if k == &eva.key && ev.options().tools == tools => {
+                        Some((v.clone(), Some(ev)))
+                    }
+                    _ => None,
+                })
+            };
+            match last(true).or_else(|| last(false)) {
                 Some((value, directive)) => {
                     // this does not obey strict=false, since we want to fail if the decryption fails
                     let decrypted =

@@ -179,11 +179,6 @@ version = "1.2.3"
 url = "https://artifacts.example.com/internal-cli-{{ version }}.tar.gz"
 headers = { Authorization = "Bearer {{ env.ARTIFACTS_TOKEN }}" }
 `,
-  "tools.<ubi:…>": toml`
-[tools."ubi:goreleaser/goreleaser"]
-version = "latest"
-exe = "goreleaser"
-`,
   "tools.<aqua:…>": toml`
 [tools]
 "aqua:BurntSushi/ripgrep" = "latest"
@@ -367,6 +362,11 @@ npm run build
 run = "rm -rf dist"
 run_windows = "rmdir /s /q dist"
 `,
+  "tasks.<name>.lock.name": toml`
+[tasks.build]
+run = "cargo build"
+lock = [{ name = "cpu", count = 2 }]
+`,
   "tasks.<name>.description": toml`
 [tasks.build]
 description = "Compile the project"
@@ -380,6 +380,15 @@ run = "cargo build"
 [tasks.test]
 alias = ["t", "check"]
 run = "cargo test"
+`,
+  "tasks.<name>.tags": toml`
+[tasks.clippy]
+tags = "lint"
+run = "cargo clippy"
+
+[tasks.e2e]
+tags = ["test", "slow"]
+run = "./e2e/run"
 `,
   "tasks.<name>.depends": toml`
 [tasks.build]
@@ -1289,6 +1298,14 @@ login_shell = "zsh"
 version = "16"
 os = "linux"
 `,
+  "bootstrap.packages.<key>.names.<key>": toml`
+[bootstrap.packages.openssl]
+names = { apt = "libssl-dev" }
+`,
+  "bootstrap.packages.<key>.names": toml`
+[bootstrap.packages.openssl]
+names = { apt = "libssl-dev", dnf = "openssl-devel" }
+`,
   "bootstrap.repos": toml`
 [bootstrap.repos."~/src/mise"]
 url = "https://github.com/jdx/mise.git"
@@ -1326,6 +1343,16 @@ template = true
 owner = "root"
 group = "root"
 mode = "0644"
+`,
+  "bootstrap.files.<key>.block": toml`
+[bootstrap.files."/etc/hosts"]
+block = "127.0.0.1 dev.local"
+id = "dev"
+`,
+  "bootstrap.files.<key>.id": toml`
+[bootstrap.files."/etc/hosts"]
+block = "127.0.0.1 dev.local"
+id = "dev"
 `,
   "bootstrap.directories": toml`
 [bootstrap.directories."/srv/app"]
@@ -1439,6 +1466,33 @@ group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
 `,
+  "bootstrap.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>": toml`
+[bootstrap.tools.mise-ci]
+tools = { node = ["22", "24"] }
+env = { MISE_DATA_DIR = "/opt/mise-ci/mise" }
+`,
+  "bootstrap.tools.<account>.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1", "rust[profile=minimal]" = "stable" }
+`,
+  "bootstrap.tools.<account>.tools.<tool>": toml`
+[bootstrap.tools.mise-ci.tools]
+node = ["22", "24"]
+`,
+  "bootstrap.tools.<account>.env": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>.env.<NAME>": toml`
+[bootstrap.tools.mise-ci.env]
+CARGO_HOME = "/opt/mise-ci/cargo"
+`,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
 uris = "https://download.docker.com/linux/ubuntu"
@@ -1489,85 +1543,122 @@ my-org = "https://github.com/my-org/homebrew-tools.git"
 my-org = "https://github.com/my-org/homebrew-tools.git"
 `,
   "bootstrap.macos": toml`
-[bootstrap.macos.dock]
+[bootstrap.macos.launchd.agents.backup]
+program = "/usr/local/bin/backup"
+start_interval = 3600
+`,
+  "bootstrap.settings": toml`
+[bootstrap.settings.macos.dock]
+autohide = true
+
+[bootstrap.settings.omarchy.appearance]
+blur = true
+`,
+  "bootstrap.settings.git": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"
+pull.rebase = true
+safe.directory = ["/srv/app", "/srv/web"]
+
+[bootstrap.settings.git.user]
+email = "me@example.com"
+`,
+  "bootstrap.settings.git.<key>": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"   # a string, a boolean or an integer
+safe.directory = ["/srv/app"] # every value of a key Git allows more than once
+`,
+  "bootstrap.settings.git.<key>.<key>": toml`
+[bootstrap.settings.git.user]
+email = "me@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.git.<key>.<key>.<key>": toml`
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.macos": toml`
+[bootstrap.settings.macos.dock]
 autohide = true
 orientation = "left"
 tilesize = 48
 
-[bootstrap.macos.finder]
+[bootstrap.settings.macos.finder]
 show_pathbar = true
 preferred_view_style = "column"
 
-[bootstrap.macos.keyboard]
+[bootstrap.settings.macos.keyboard]
 key_repeat = 2
 initial_key_repeat = 15
 
-[bootstrap.macos.trackpad]
+[bootstrap.settings.macos.trackpad]
 tap_to_click = true
 `,
-  "bootstrap.macos.dock": toml`
-[bootstrap.macos.dock]
+  "bootstrap.settings.macos.dock": toml`
+[bootstrap.settings.macos.dock]
 apps = ["/Applications/Safari.app", "~/Applications/Zed.app"]
 autohide = true
 orientation = "left"
 tilesize = 48
 show_recents = false
 `,
-  "bootstrap.macos.finder": toml`
-[bootstrap.macos.finder]
+  "bootstrap.settings.macos.finder": toml`
+[bootstrap.settings.macos.finder]
 show_all_files = true
 show_pathbar = true
 show_status_bar = true
 preferred_view_style = "column"
 `,
-  "bootstrap.macos.keyboard": toml`
-[bootstrap.macos.keyboard]
+  "bootstrap.settings.macos.keyboard": toml`
+[bootstrap.settings.macos.keyboard]
 key_repeat = 2
 initial_key_repeat = 15
 press_and_hold = false
 automatic_capitalization = false
 `,
-  "bootstrap.macos.trackpad": toml`
-[bootstrap.macos.trackpad]
+  "bootstrap.settings.macos.trackpad": toml`
+[bootstrap.settings.macos.trackpad]
 tap_to_click = true
 three_finger_drag = true
 `,
-  "bootstrap.macos.defaults": toml`
-[bootstrap.macos.defaults."com.apple.screencapture"]
+  "bootstrap.settings.macos.defaults": toml`
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
 location = "~/Screenshots"
 type = "png"
 
-[bootstrap.macos.defaults.NSGlobalDomain]
+[bootstrap.settings.macos.defaults.NSGlobalDomain]
 AppleShowAllExtensions = true
 NSAutomaticQuoteSubstitutionEnabled = false
 `,
-  "bootstrap.macos.defaults.<key>": toml`
-[bootstrap.macos.defaults."com.apple.screencapture"]
+  "bootstrap.settings.macos.defaults.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
 location = "~/Screenshots"
 type = "png"
 disable-shadow = true
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.finder".FXInfoPanesExpanded]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.finder".FXInfoPanesExpanded]
 General = true
 Preview = false
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64"]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64"]
 enabled = false
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
 parameters = [32, 49, 1048576]
 type = "standard"
 `,
-  "bootstrap.macos.defaults_entries": toml`
-[[bootstrap.macos.defaults_entries]]
+  "bootstrap.settings.macos.defaults_entries": toml`
+[[bootstrap.settings.macos.defaults_entries]]
 domain = "com.apple.finder"
 key = "FXPreferredViewStyle"
 value = "clmv"
 
-[[bootstrap.macos.defaults_entries]]
+[[bootstrap.settings.macos.defaults_entries]]
 domain = "com.apple.dock"
 key = "persistent-apps"
 host = "current"
@@ -1603,10 +1694,44 @@ weekday = 1
 hour = 2
 minute = 30
 `,
-  "bootstrap.macos.login_items": toml`
-[bootstrap.macos.login_items]
+  "bootstrap.macos.launchd.daemons": toml`
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+program = "/opt/runner/run.sh"
+run_at_load = true
+keep_alive = true
+`,
+  "bootstrap.macos.launchd.daemons.<name>": toml`
+# load only once /opt/runner/.runner exists
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+group = "staff"
+program = "/opt/runner/run.sh"
+working_directory = "/opt/runner"
+run_at_load = true
+keep_alive = true
+stdout_path = "/opt/runner/log/runner.log"
+requires_paths = ["/opt/runner/.runner"]
+`,
+  "bootstrap.settings.macos.login_items": toml`
+[bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
+`,
+  "bootstrap.macos.firewall": toml`
+[bootstrap.macos.firewall]
+stealth_mode = true
+allow_signed_downloaded = false
+
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+`,
+  "bootstrap.macos.firewall.apps": toml`
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"~/bin/dev-server" = "block"
+"/Applications/Old.app" = "absent"
 `,
   "bootstrap.linux": toml`
 [bootstrap.linux.firewall]
@@ -1718,11 +1843,6 @@ run = [{ task = "test", env = { CI = "1" } }]
 [tasks.ci]
 run = [{ tasks = ["lint", "test"] }, "echo done"]
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
-parameters = [32, 49, 1048576]
-type = "standard"
-`,
 };
 
 // Sections a task, and a task template, can set for itself, which read the same as the
@@ -1806,7 +1926,6 @@ const platformOptions: Record<
     linux: '"tool-*-linux-amd64.tar.gz"',
     macos: '"tool-*-darwin-arm64.tar.gz"',
   },
-  ubi: { repository: "owner/tool", key: "bin_path", linux: '"bin"' },
   http: {
     repository: "my-tool",
     key: "url",

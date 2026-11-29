@@ -44,6 +44,13 @@ Run `mise ls-remote aqua:BurntSushi/ripgrep` to list available versions.
 Recipes download and extract published artifacts. A tool that needs custom
 install steps or environment setup needs another backend.
 
+### Java packages
+
+A package that ships a single `.jar` file runs through `java -jar`, as it does in aqua. mise
+writes a small launcher script under the package's binary name, so `ktfmt` or `checkstyle` runs
+directly. Java comes from you, the same way it does for `gradle`; add `java` to your tools. This is
+not available on Windows.
+
 ## The bundled registry {#bundled-registry}
 
 Each mise release bundles a snapshot of the aqua registry and uses it by
@@ -113,6 +120,21 @@ run depends on what each package's recipe declares.
 | SLSA                         | A registry provenance configuration with `signer_identity` and `signer_issuer`, plus the publisher's provenance artifact. |
 | Minisign                     | A signature and the expected public key.                                                                                  |
 
+A Minisign signature whose trusted comment names a file (`file:<name>`, which
+`minisign -S` writes by default) must name the file mise downloaded. When each
+release names its files after its version, as `tool-2.0.0.tar.gz` does, a
+download host cannot pass off another release's file and signature as the
+requested version. The check does not tell apart releases that publish a file
+under the same name, and a signature without a `file:` field is accepted.
+
+When a recipe declares a checksum file, `mise install` refuses an artifact when
+that file cannot be downloaded or does not list the artifact. `mise lock`
+does the same for each platform it locks, unless a signature or attestation it
+verified covers that artifact. With
+[`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode) it warns
+and records the entry without a checksum, and the install checks the file
+itself.
+
 The `aqua.*` verification [settings](#settings) are on by default. Some checks
 also have a global setting, such as
 [`github_attestations`](/configuration/settings.html#github_attestations) or
@@ -122,8 +144,14 @@ A recipe's GitHub artifact attestations are checked when the release has them.
 A release with none is installed on its other checks, unless the mise registry
 sets [`attestations_since`](/contributing/registry.html#required-attestations)
 on the tool's `aqua:` backend: from that version on, a missing attestation fails
-`mise install` and `mise lock` as a possible downgrade. Earlier versions, and
-versions that are not semantic versions, are unaffected.
+`mise install` and `mise lock` as a possible downgrade. A version of only
+dot-separated numbers, such as `0.72`, is placed by those numbers. Earlier
+versions, and channels or refs such as `nightly`, are unaffected.
+
+An attestation that names a tag (GitHub's release attestation, or build
+provenance from a workflow run that a tag started) must name the version's
+release tag, when mise knows it. An older release's asset and attestation would
+otherwise pass for a newer version.
 
 The SLSA signer fields are the exact Fulcio certificate URI subject and OIDC
 issuer. Packages whose recipe has no signer skip SLSA and may use another check.
@@ -140,7 +168,7 @@ to verify provenance again during locked installs.
 
 Set these on the tool's entry in `[tools]`. Options every backend accepts, such
 as `install_env` and `depends`, are described under
-[tool options](/dev-tools/#tool-options).
+[tool options](/dev-tools/tool-options.html).
 
 ### `symlink_bins`
 
@@ -163,9 +191,8 @@ On Windows the entries in `.mise-bins` are copies. A program that finds its DLLs
 or data next to its own executable would look in `.mise-bins`, so `mise x`, and
 shims, which run through it, start the installed file instead. A shell that
 finds the copy on `PATH` by itself, as with `mise activate`, still runs the
-copy. Each copy records which file it came from when it is installed, so
-reinstall a tool installed by an older mise (`mise install --force`) to get
-this.
+copy. Each copy records which file it came from when it is installed, so if
+`mise x` still runs the copy, reinstall the tool with `mise install --force`.
 
 ### `vars`
 

@@ -5,9 +5,10 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::options::{BackendOptions, VersionOrder};
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
-    ArchiveLayout, VerifiableError, ensure_plain_asset_name, get_filename_from_url,
-    install_artifact, lookup_platform_key, lookup_with_fallback, pinned_checksum, render_bin_path,
-    tag_candidates, template_string, try_allowed_release_tags, verify_artifact,
+    ArchiveLayout, VerifiableError, ensure_plain_asset_name, forget_locked_login,
+    get_filename_from_url, install_artifact, is_weak_checksum, lock_url, lookup_platform_key,
+    lookup_with_fallback, pin_download_with_login, pinned_checksum, render_bin_path,
+    tag_candidates, template_string, try_allowed_release_tags, verify_artifact, with_login_of,
 };
 use crate::backend::{MISE_BINS_DIR, SecurityFeature, runtime_path_for_install_path};
 use crate::config::{Config, Settings, SettingsExt};
@@ -19,8 +20,9 @@ use crate::toolset::ToolVersionOptions;
 use crate::toolset::{ToolRequest, ToolVersion};
 use crate::{backend::Backend, forgejo, github, gitlab};
 use async_trait::async_trait;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::Path;
@@ -42,6 +44,44 @@ struct ReleaseAsset {
     /// looked up on that same release. `None` when it came from elsewhere (a
     /// lockfile URL, a direct `url`, GitLab or Forgejo).
     release_tag: Option<String>,
+}
+
+/// A candidate tag whose release is newer than the release-age cutoff its
+/// version was chosen under.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("release {tag} was published {published}, after the minimum_release_age cutoff {before}")]
+struct HiddenByCutoff {
+    tag: String,
+    published: String,
+    before: jiff::Timestamp,
+}
+
+/// Why a candidate tag gave no asset. A release the cutoff hides counts as a
+/// tag that is not there, so the version's other spellings are tried.
+struct TagError(eyre::Report);
+
+impl From<eyre::Report> for TagError {
+    fn from(err: eyre::Report) -> Self {
+        Self(err)
+    }
+}
+
+impl VerifiableError for TagError {
+    fn is_not_found(&self) -> bool {
+        self.0.is::<HiddenByCutoff>() || self.0.is_not_found()
+    }
+
+    fn into_eyre(self) -> eyre::Report {
+        self.0
+    }
+}
+
+/// The release-age cutoff that chose `tv`'s version, if one did. A lockfile
+/// entry and a request naming the version exactly are installed whatever
+/// their age, as `minimum_release_age` documents.
+fn selection_cutoff(tv: &ToolVersion) -> Option<jiff::Timestamp> {
+    let chosen = tv.resolved_from_lockfile() || tv.request_pinned_this_version();
+    tv.before_date.filter(|_| !chosen)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,15 +129,32 @@ impl<'a> GitBackendOptions<'a> {
         }
     }
 
+    /// The per-tool `libc` option, normalized to `gnu` or `musl`.
+    fn libc(&self) -> Result<Option<&'static str>> {
+        let backend = match self.default_api_url {
+            DEFAULT_GITLAB_API_BASE_URL => "gitlab",
+            DEFAULT_FORGEJO_API_BASE_URL => "forgejo",
+            _ => "github",
+        };
+        self.values.libc(backend)
+    }
+
     fn raw(&self) -> &'a ToolVersionOptions {
         self.values.raw()
     }
 
-    fn api_url(&self) -> String {
+    /// An option mise uses as written and never renders, with the escapes config load put in
+    /// substituted text undone (see [`ToolVersionOptions::literal`]).
+    fn plain_str(&self, key: &str) -> Option<Cow<'a, str>> {
         self.values
-            .str("api_url")
-            .unwrap_or(self.default_api_url)
-            .to_string()
+            .str(key)
+            .map(crate::tera::unescape_template_syntax)
+    }
+
+    fn api_url(&self) -> String {
+        self.plain_str("api_url")
+            .map(Cow::into_owned)
+            .unwrap_or_else(|| self.default_api_url.to_string())
     }
 
     fn github_attestations(&self) -> bool {
@@ -129,18 +186,17 @@ impl<'a> GitBackendOptions<'a> {
         ))
     }
 
-    fn version_prefix(&self) -> Option<&'a str> {
-        self.values.str("version_prefix")
+    fn version_prefix(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("version_prefix")
     }
 
     /// The release tags this tool lists. An invalid `version_regex` is an
     /// error rather than a filter that lists nothing.
     fn tag_filter(&self) -> Result<TagFilter<'a>> {
         let regex = self
-            .values
-            .str("version_regex")
+            .plain_str("version_regex")
             .map(|pattern| {
-                Regex::new(pattern)
+                Regex::new(&pattern)
                     .map_err(|e| eyre::eyre!("invalid version_regex {pattern:?}: {e}"))
             })
             .transpose()?;
@@ -259,8 +315,14 @@ impl<'a> GitBackendOptions<'a> {
     }
 
     fn filter_bins(&self) -> Option<Vec<String>> {
-        self.parse_filter_bins(self.values.platform_value_without_base("filter_bins"))
-            .or_else(|| self.parse_filter_bins(self.values.raw().opts.get("filter_bins")))
+        let bins = self
+            .parse_filter_bins(self.values.platform_value_without_base("filter_bins"))
+            .or_else(|| self.parse_filter_bins(self.values.raw().opts.get("filter_bins")))?;
+        Some(
+            bins.iter()
+                .map(|bin| crate::tera::unescape_template_syntax(bin).into_owned())
+                .collect(),
+        )
     }
 
     fn parse_filter_bins(&self, value: Option<&toml::Value>) -> Option<Vec<String>> {
@@ -281,15 +343,15 @@ impl<'a> GitBackendOptions<'a> {
     }
 
     /// Substring an asset name must contain to remain a candidate, applied as a
-    /// pre-filter before platform autodetection (ported from the ubi backend).
-    fn matching(&self) -> Option<&'a str> {
-        self.values.str("matching")
+    /// pre-filter before platform autodetection.
+    fn matching(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("matching")
     }
 
     /// Regex an asset name must match to remain a candidate, applied as a
-    /// pre-filter before platform autodetection (ported from the ubi backend).
-    fn matching_regex(&self) -> Option<&'a str> {
-        self.values.str("matching_regex")
+    /// pre-filter before platform autodetection.
+    fn matching_regex(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("matching_regex")
     }
 
     /// `matching`/`matching_regex` for *provenance* selection, suppressed when
@@ -309,12 +371,40 @@ impl<'a> GitBackendOptions<'a> {
         &self,
         target: &PlatformTarget,
         explicit_pattern: bool,
-    ) -> (Option<&'a str>, Option<&'a str>) {
+    ) -> (Option<Cow<'a, str>>, Option<Cow<'a, str>>) {
         if explicit_pattern || self.asset_pattern_for_target(target).is_some() {
             (None, None)
         } else {
             (self.matching(), self.matching_regex())
         }
+    }
+
+    /// The libc a provenance picker matches for `target`, so the provenance follows
+    /// the archive that was picked. A Linux archive that names its libc decides, however
+    /// it was chosen. Otherwise the `libc` option applies, unless `asset_pattern`, a
+    /// direct `url` or an explicit URL chose the archive without it.
+    fn libc_for_provenance(
+        &self,
+        target: &PlatformTarget,
+        explicit_pattern: bool,
+        asset_name: &str,
+        tool_name: &str,
+    ) -> Result<Option<String>> {
+        let tool_libc = self.libc()?;
+        if target.os_name() == "linux"
+            && let Some(libc) = asset_matcher::linux_libc_named_by(asset_name, tool_name)
+        {
+            return Ok(Some(libc.to_string()));
+        }
+        let picked_without_option = explicit_pattern
+            || self.asset_pattern_for_target(target).is_some()
+            || self.direct_url_for_target(target).is_some();
+        let tool_libc = if picked_without_option {
+            None
+        } else {
+            tool_libc
+        };
+        Ok(asset_matcher::tool_target_libc(target, tool_libc).0)
     }
 
     fn lockfile_options(&self, target: &PlatformTarget) -> BTreeMap<String, String> {
@@ -325,8 +415,8 @@ impl<'a> GitBackendOptions<'a> {
         if let Some(value) = self.version_prefix() {
             result.insert("version_prefix".to_string(), value.to_string());
         }
-        if let Some(value) = self.values.str("version_regex") {
-            result.insert("version_regex".to_string(), value.to_string());
+        if let Some(value) = self.plain_str("version_regex") {
+            result.insert("version_regex".to_string(), value.into_owned());
         }
         if let Some(value) = self.asset_pattern_for_target(target) {
             result.insert("asset_pattern".to_string(), value);
@@ -349,6 +439,10 @@ impl<'a> GitBackendOptions<'a> {
         }
         if let Some(value) = self.matching_regex() {
             result.insert("matching_regex".to_string(), value.to_string());
+        }
+        // `resolve_lockfile_options` rejects an invalid value before this runs.
+        if let Ok(Some(libc)) = self.libc() {
+            result.insert("libc".to_string(), libc.to_string());
         }
         result
     }
@@ -404,17 +498,94 @@ fn ensure_registry_provenance(
 /// (a private repository). A custom API (GitHub Enterprise, a self-hosted
 /// GitLab or Forgejo) is used directly.
 async fn asset_download_url(asset: &ReleaseAsset) -> String {
-    if asset.url_api.is_empty() {
-        asset.url.clone()
-    } else if is_public_forge_api_url(&asset.url_api) {
-        github::pick_reachable_asset_url(&asset.url, &asset.url_api).await
-    } else {
+    release_file_url(&asset.url, &asset.url_api, None).await
+}
+
+/// The request that downloads `asset`: the URL [`asset_download_url`] picks,
+/// with the headers `headers_for` gives that URL (the forge token). The
+/// install and every download `mise lock` hashes send this request.
+async fn asset_download(
+    asset: &ReleaseAsset,
+    headers_for: impl Fn(&str) -> Result<reqwest::header::HeaderMap>,
+) -> Result<(String, reqwest::header::HeaderMap)> {
+    let url = asset_download_url(asset).await;
+    let headers = headers_for(&url)?;
+    Ok((url, headers))
+}
+
+/// Downloads a release's checksum files from where the install download would get
+/// them, with the same forge token. A private repository serves a checksum file
+/// only from its API endpoint, as it does the asset itself.
+struct ForgeChecksumSource<'a> {
+    backend: &'a UnifiedGitBackend,
+    api_url: String,
+}
+
+impl asset_matcher::ChecksumSource for ForgeChecksumSource<'_> {
+    async fn fetch_text(&self, file: &Asset) -> Result<String> {
+        // Before the headers: finding a forge token can refresh it over the
+        // network, and the download would be refused offline anyway.
+        eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+        let forge_headers = |url: &str| {
+            if self.backend.is_gitlab() {
+                gitlab::get_headers(url, &self.api_url)
+            } else if self.backend.is_forgejo() {
+                forgejo::get_headers(url, &self.api_url)
+            } else {
+                github::get_headers(url, &self.api_url)
+            }
+        };
+        // The probe that picks between the browser and API URLs carries the
+        // same forge headers as the request, and nothing added by host.
+        let url = release_file_url(&file.url, &file.url_api, Some(&forge_headers)).await;
+        let headers = forge_headers(&url)?;
+        // The release chooses this URL, and a GitLab or Forgejo release link can
+        // point anywhere. The response is recorded as the asset's checksum (in
+        // `mise.lock`, or a mismatch error), so the request carries only the
+        // forge headers above: the GitHub token the shared client adds by host
+        // would read a private GitHub file for the release's author. A netrc
+        // login follows the tool's scope, as for the release's assets.
+        HTTP.get_text_request(url)
+            .without_host_auth()
+            .headers(&headers)
+            .send()
+            .await
+    }
+}
+
+/// Builds the forge headers for a request to a URL.
+type ForgeHeaders<'a> = dyn Fn(&str) -> Result<reqwest::header::HeaderMap> + Sync + 'a;
+
+/// [`asset_download_url`] for any file in a release, such as a checksum file.
+/// With `probe_headers`, the probe of the browser URL carries only the headers
+/// it builds for that URL, not the credentials the HTTP client adds by host
+/// alone.
+async fn release_file_url(
+    url: &str,
+    url_api: &str,
+    probe_headers: Option<&ForgeHeaders<'_>>,
+) -> String {
+    if let Some(url_api) = custom_api_download_url(url_api) {
         debug!(
             "Since the tool resides on a custom GitHub/GitLab API ({:?}), the asset download will be performed using the given API instead of browser URL download",
-            asset.url_api
+            url_api
         );
-        asset.url_api.clone()
+        url_api.to_string()
+    } else if url_api.is_empty() {
+        url.to_string()
+    } else {
+        match probe_headers {
+            Some(headers) => github::pick_reachable_release_link_url(url, url_api, headers).await,
+            None => github::pick_reachable_asset_url(url, url_api).await,
+        }
     }
+}
+
+/// `url_api` when a release file is downloaded from it alone: an API URL on a
+/// custom API (GitHub Enterprise, a self-hosted GitLab or Forgejo). The public
+/// forges serve the browser URL first (#14465).
+fn custom_api_download_url(url_api: &str) -> Option<&str> {
+    (!url_api.is_empty() && !is_public_forge_api_url(url_api)).then_some(url_api)
 }
 
 /// How `mise lock` marks `asset`'s digest in the lockfile: one from a release
@@ -438,8 +609,8 @@ fn record_release_asset(
     asset: &ReleaseAsset,
     pinned: Option<String>,
 ) -> Option<String> {
-    platform_info.url = Some(asset.url.clone());
-    platform_info.url_api = (!asset.url_api.is_empty()).then(|| asset.url_api.clone());
+    platform_info.url = Some(lock_url(&asset.url));
+    platform_info.url_api = lock_url_api(&asset.url_api);
     if let Some(digest) = &asset.digest
         && platform_info.checksum.is_none()
     {
@@ -449,6 +620,352 @@ fn record_release_asset(
     pinned.or_else(|| {
         crate::versions_host::digest_download_pin(asset.digest.as_deref(), Some(&asset.url_api))
     })
+}
+
+/// An asset's `url_api` as `mise.lock` records it, without a login. A Forgejo
+/// attachment URL is built from `api_url`, and a direct `url` option is the
+/// user's own, so either can hold one (`https://user:token@host/api/v1`).
+fn lock_url_api(url_api: &str) -> Option<String> {
+    (!url_api.is_empty()).then(|| lock_url(url_api))
+}
+
+/// An entry's `download_url`, `download_url_api` and `download_headers`, as
+/// [`UnifiedGitBackend::lock_download`] gives them.
+type LockDownload = (
+    Option<crate::lockfile::LoginUrl>,
+    Option<crate::lockfile::LoginUrl>,
+    Option<crate::lockfile::DownloadHeaders>,
+);
+
+/// The URLs `mise lock` downloads `locked` from to complete its checksum or
+/// check a replaced md5 or sha1 pin: the lock entry's `download_url` and
+/// `download_url_api`. `locked` is the asset a locked install downloads, as
+/// [`ConfiguredLogins::locked_primary`] or
+/// [`ConfiguredLogins::locked_additional`] builds it from the entry, so these
+/// name the file [`asset_download_url`] gives that install, with the login it
+/// sends. On a custom API that is the API URL alone, so neither check can hash
+/// the browser URL instead. On a public forge the browser URL stays first, as
+/// the install prefers it (#14465), and only the logins the recorded URLs
+/// leave out are added.
+fn lock_download_urls(
+    locked: &ReleaseAsset,
+) -> (
+    Option<crate::lockfile::LoginUrl>,
+    Option<crate::lockfile::LoginUrl>,
+) {
+    if let Some(api) = custom_api_download_url(&locked.url_api) {
+        let api = crate::lockfile::LoginUrl::new(api);
+        return (Some(api.clone()), Some(api));
+    }
+    (
+        crate::lockfile::LoginUrl::of(&locked.url),
+        crate::lockfile::LoginUrl::of(&locked.url_api),
+    )
+}
+
+/// The `url`, `url_api` and checksum `mise lock` records for `asset`, the
+/// asset a locked install downloads (see [`locked_lock_asset`]). With no
+/// checksum, or an md5 or sha1 one, an asset whose URLs hold a login is hashed
+/// now, downloaded as the install downloads it ([`asset_download`]), and
+/// checked against the weak checksum. The recorded URLs, without the login,
+/// would be refused later. This happens in either `lockfile_mode`: a
+/// merge-mode lock would otherwise hash the recorded URLs, and nothing else
+/// keeps a login that only `url_api` or an additional artifact holds.
+async fn lock_urls_of(
+    asset: &ReleaseAsset,
+    headers_for: impl Fn(&str) -> Result<reqwest::header::HeaderMap>,
+) -> Result<(String, Option<String>, Option<String>)> {
+    let has_login = |url: &str| lock_url(url) != url;
+    let mut checksum = asset.digest.clone();
+    if checksum.as_deref().is_none_or(is_weak_checksum)
+        && (has_login(&asset.url) || has_login(&asset.url_api))
+    {
+        let (url, headers) = asset_download(asset, headers_for).await?;
+        checksum = Some(checksum_of_download(&url, &headers, checksum.as_deref()).await?);
+    }
+    Ok((lock_url(&asset.url), lock_url_api(&asset.url_api), checksum))
+}
+
+/// `asset`, as the release gave it to `mise lock`, replaced by the asset a
+/// locked install of the entry downloads: at the URLs the entry records, with
+/// only the logins `logins` puts back from the configuration
+/// ([`ConfiguredLogins::locked_primary`], or
+/// [`ConfiguredLogins::locked_additional`] when `primary` is false).
+/// Everything `mise lock` downloads to hash or verify the asset then sends
+/// the request that install sends.
+///
+/// The release can give a URL with a login of its own, such as a GitLab
+/// release link. `mise.lock` does not record it, and nothing puts it back, so
+/// the install downloads that URL without it. The asset is downloaded so now,
+/// with `headers_for`: a server that needs the login fails `mise lock` here,
+/// before the entry is written, and otherwise the bytes it served are what the
+/// checksum pins. Returns whether it was downloaded.
+async fn locked_lock_asset(
+    asset: ReleaseAsset,
+    logins: &ConfiguredLogins,
+    primary: bool,
+    headers_for: impl Fn(&str) -> Result<reqwest::header::HeaderMap>,
+) -> Result<(ReleaseAsset, bool)> {
+    let mut locked = locked_asset_of(&asset, logins, primary);
+    if !loses_login(&asset, &locked) {
+        return Ok((locked, false));
+    }
+    let (download_url, headers) = asset_download(&locked, headers_for).await?;
+    let checksum = checksum_of_download(&download_url, &headers, locked.digest.as_deref())
+        .await
+        .wrap_err_with(|| lost_login_error(&asset.name, &download_url))?;
+    locked.digest = Some(checksum);
+    Ok((locked, true))
+}
+
+/// The asset a locked install downloads for the entry that records `asset`:
+/// its URLs without a login, with only the logins `logins` puts back
+/// ([`ConfiguredLogins::locked_primary`], or
+/// [`ConfiguredLogins::locked_additional`] when `primary` is false). The
+/// name, release tag and digest are `asset`'s.
+fn locked_asset_of(asset: &ReleaseAsset, logins: &ConfiguredLogins, primary: bool) -> ReleaseAsset {
+    let (url, url_api) = (
+        lock_url(&asset.url),
+        lock_url_api(&asset.url_api).unwrap_or_default(),
+    );
+    let mut locked = if primary {
+        logins.locked_primary(&url, &url_api)
+    } else {
+        logins.locked_additional(&url, &url_api)
+    };
+    locked.name = asset.name.clone();
+    locked.release_tag = asset.release_tag.clone();
+    locked.digest = asset.digest.clone();
+    locked
+}
+
+/// Whether a URL of `asset` holds a login that `locked`, the asset a locked
+/// install downloads for it ([`locked_asset_of`]), does not get back.
+fn loses_login(asset: &ReleaseAsset, locked: &ReleaseAsset) -> bool {
+    let lost = |given: &str, kept: &str| lock_url(given) != given && !same_url(given, kept);
+    lost(&asset.url, &locked.url) || lost(&asset.url_api, &locked.url_api)
+}
+
+/// Why a download of `name` from `download_url` without the release's login
+/// failed, for `mise lock` and for the lockfile update after an install.
+pub(crate) fn lost_login_error(name: &str, download_url: &str) -> String {
+    format!(
+        "{name}: the release gives a URL with a login, which mise.lock does not record. \
+         A locked install downloads {} with only the logins of the `api_url` and \
+         `url` options, and that download failed. Put the login in one of those \
+         options, or give the server a token mise sends.",
+        lock_url(download_url)
+    )
+}
+
+/// What a locked install downloads for `asset`, when a URL of `asset` holds a
+/// login nothing in the configuration puts back, such as a GitLab release
+/// link's: the asset a locked install of the entry downloads
+/// ([`locked_asset_of`]), from the `forge` whose token `api_url` selects. The
+/// install downloads the release's URL as it is and marks its entry with this
+/// ([`crate::lockfile::PlatformInfo::locked_download`]). Nothing is requested
+/// here: the entry is recorded without the login, so the lockfile update, when
+/// it writes the entry, makes the download ([`locked_download_request`]) and
+/// leaves the entry out when a locked install could not fetch it
+/// ([`crate::lockfile::check_locked_downloads`]).
+fn locked_download_of(
+    asset: &ReleaseAsset,
+    logins: &ConfiguredLogins,
+    primary: bool,
+    forge: &BackendType,
+    api_url: &str,
+) -> Option<crate::lockfile::LockedDownload> {
+    let locked = locked_asset_of(asset, logins, primary);
+    loses_login(asset, &locked).then(|| crate::lockfile::LockedDownload {
+        name: asset.name.clone(),
+        url: crate::lockfile::LoginUrl::new(&locked.url),
+        url_api: crate::lockfile::LoginUrl::new(&locked.url_api),
+        api_url: crate::lockfile::LoginUrl::new(api_url),
+        forge: forge.clone(),
+    })
+}
+
+/// The request a locked install sends for `download`, as [`asset_download`]
+/// builds it: the URL it picks, which can mean asking the public forge which
+/// URL serves the asset, and the forge token for that URL.
+pub(crate) async fn locked_download_request(
+    download: &crate::lockfile::LockedDownload,
+) -> Result<(String, reqwest::header::HeaderMap)> {
+    let asset = ReleaseAsset {
+        name: download.name.clone(),
+        url: download.url.as_str().to_string(),
+        url_api: download.url_api.as_str().to_string(),
+        digest: None,
+        release_tag: None,
+    };
+    asset_download(&asset, |url| {
+        forge_headers(&download.forge, url, download.api_url.as_str())
+    })
+    .await
+}
+
+/// The headers a download from `url` sends to `forge`: the forge token
+/// configured for the server of `api_url`, when `url` is on it.
+fn forge_headers(
+    forge: &BackendType,
+    url: &str,
+    api_url: &str,
+) -> Result<reqwest::header::HeaderMap> {
+    match forge {
+        BackendType::Gitlab => gitlab::get_headers(url, api_url),
+        BackendType::Forgejo => forgejo::get_headers(url, api_url),
+        _ => github::get_headers(url, api_url),
+    }
+}
+
+/// Whether `a` and `b` name the same URL, login included, however each is
+/// spelled (`https://host:443/a` is `https://host/a`).
+fn same_url(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (url::Url::parse(a), url::Url::parse(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// The sha256 of the file at `url`, downloaded with `headers` and checked
+/// against `expected` (`algorithm:hash`) first.
+async fn checksum_of_download(
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    expected: Option<&str>,
+) -> Result<String> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("artifact");
+    HTTP.download_file_with_headers(url, &path, headers, None)
+        .await?;
+    if let Some((algorithm, hash)) = expected.and_then(|c| c.split_once(':')) {
+        crate::hash::ensure_checksum(&path, hash, None, algorithm)?;
+    }
+    Ok(format!(
+        "sha256:{}",
+        crate::hash::file_hash_sha256(&path, None)?
+    ))
+}
+
+/// The configured URLs whose login goes back on a URL read from `mise.lock`,
+/// one for each role: the direct `url` option for the asset it names, and
+/// `api_url` for the API URLs of release assets. A URL gets only the login of
+/// its own role's URL, and only on that URL's server (same scheme, host and
+/// port), so two logins on one server stay apart.
+#[derive(Debug, Default)]
+struct ConfiguredLogins {
+    direct: Option<url::Url>,
+    api: Option<url::Url>,
+}
+
+impl ConfiguredLogins {
+    fn new(opts: &GitBackendOptions<'_>, tv: &ToolVersion, target: &PlatformTarget) -> Self {
+        let with_login = |url: String| {
+            url::Url::parse(&url)
+                .ok()
+                .filter(|url| !url.username().is_empty() || url.password().is_some())
+        };
+        Self {
+            direct: opts
+                .direct_url_for_target(target)
+                .and_then(|url| with_login(template_string_for_target(&url, tv, target))),
+            api: with_login(opts.api_url()),
+        }
+    }
+
+    /// The `url` and `url_api` of the primary asset. A direct `url` asset
+    /// records that URL as both.
+    fn primary(&self, url: &str, url_api: &str) -> (String, String) {
+        let api = if self.direct.is_some() && url_api == url {
+            self.direct.as_ref()
+        } else {
+            self.api.as_ref()
+        };
+        (
+            with_configured_login(url, self.direct.as_ref()),
+            with_configured_login(url_api, api),
+        )
+    }
+
+    /// The `url_api` of an additional artifact, which is never a direct `url`.
+    fn additional_api(&self, url_api: &str) -> String {
+        with_configured_login(url_api, self.api.as_ref())
+    }
+
+    /// The primary asset a locked install downloads, for the entry that
+    /// records it at `url` and `url_api`. `mise lock` builds the URLs it checks
+    /// the asset at from this too (see [`lock_download_urls`]), so the two
+    /// send the same login to the same server.
+    fn locked_primary(&self, url: &str, url_api: &str) -> ReleaseAsset {
+        let (with_login, with_login_api) = self.primary(url, url_api);
+        ReleaseAsset {
+            name: get_filename_from_url(url),
+            url: with_login,
+            url_api: with_login_api,
+            digest: None, // Don't use old digest from lockfile, will be fetched fresh if needed
+            release_tag: None,
+        }
+    }
+
+    /// [`Self::locked_primary`] for an additional artifact.
+    fn locked_additional(&self, url: &str, url_api: &str) -> ReleaseAsset {
+        ReleaseAsset {
+            name: get_filename_from_url(url),
+            url: url.to_string(),
+            url_api: self.additional_api(url_api),
+            digest: None,
+            release_tag: None,
+        }
+    }
+}
+
+/// `url` with the login of `base` put back when it is on that server. Any
+/// other URL is returned as it is.
+fn with_configured_login(url: &str, base: Option<&url::Url>) -> String {
+    let (Some(base), Ok(parsed)) = (base, url::Url::parse(url)) else {
+        return url.to_string();
+    };
+    let restored = with_login_of(parsed.clone(), base);
+    if restored == parsed {
+        url.to_string()
+    } else {
+        restored.to_string()
+    }
+}
+
+/// Whether the tool's options or lockfile pin the checksum of the asset being
+/// resolved for `target`. The primary asset (`asset_pattern` is None) is pinned
+/// by the tool's checksum; an additional artifact by the checksum mise.lock
+/// keeps at its pattern's position, which is all an untrusted lockfile keeps
+/// of it (see `Lockfile::drop_what_needs_trust`). Download verification then
+/// checks the asset against that checksum.
+fn pins_asset(
+    tv: &ToolVersion,
+    opts: &GitBackendOptions<'_>,
+    target: &PlatformTarget,
+    asset_pattern: Option<&str>,
+) -> bool {
+    let platform_key = target.to_key();
+    let Some(asset_pattern) = asset_pattern else {
+        return pinned_checksum(tv, &platform_key, opts.raw()).is_some();
+    };
+    let patterns = opts.additional_asset_patterns_for_target(target);
+    let Some(artifacts) = tv
+        .lock_platforms
+        .get(&platform_key)
+        .map(|platform| &platform.additional_artifacts)
+        .filter(|artifacts| artifacts.len() == patterns.len())
+    else {
+        return false;
+    };
+    patterns
+        .iter()
+        .zip(artifacts)
+        .find(|(pattern, _)| *pattern == asset_pattern)
+        .is_some_and(|(_, artifact)| {
+            artifact.checksum.is_some() && artifact.checksum_source.is_none()
+        })
 }
 
 /// Whether `url` is under one of the public forges' API base URLs. Compared on
@@ -552,6 +1069,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "bin".into(),
         "rename_exe".into(),
         "bin_path".into(),
+        "libc".into(),
     ]
 }
 
@@ -597,13 +1115,13 @@ fn direct_url_cache_context(effective: bool, registry_default: bool) -> Option<S
 /// The regex only filters. A listed tag still becomes a version by the usual
 /// prefix stripping, so the install path finds the tag again the same way.
 struct TagFilter<'a> {
-    prefix: Option<&'a str>,
+    prefix: Option<Cow<'a, str>>,
     regex: Option<Regex>,
 }
 
 impl TagFilter<'_> {
     fn lists(&self, tag: &str) -> bool {
-        self.prefix.is_none_or(|p| tag.starts_with(p)) && self.allows(tag)
+        self.prefix.as_deref().is_none_or(|p| tag.starts_with(p)) && self.allows(tag)
     }
 
     /// Whether a tag may be installed from. Installing still tries the tag
@@ -646,8 +1164,21 @@ fn forgejo_release_has_assets(release: &forgejo::ForgejoRelease) -> bool {
 
 #[async_trait]
 impl Backend for UnifiedGitBackend {
+    /// A release from another host, such as GitHub Enterprise, is not the
+    /// public repository of the same name, so it is not looked up.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        let raw_opts = tv.request.options();
+        if self.options(&raw_opts).api_url() != self.default_api_url() {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+
     fn version_order(&self, opts: &ToolVersionOptions) -> Result<VersionOrder> {
-        VersionOrder::from_options_or(opts, self.ba.registry_version_order().unwrap_or_default())
+        VersionOrder::from_dated_options_or(
+            opts,
+            self.ba.registry_version_order().unwrap_or_default(),
+        )
     }
 
     fn option_spec(&self) -> Option<crate::backend::OptionSpec> {
@@ -665,6 +1196,25 @@ impl Backend for UnifiedGitBackend {
 
     fn resolves_locked_url_from_checksum(&self) -> bool {
         true
+    }
+
+    fn locked_artifacts_error(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        locked_platform: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        let patterns = self
+            .options(&tv.request.options())
+            .additional_asset_patterns_for_target(target);
+        self.locked_additional_artifacts_incomplete(tv, target, &patterns, locked_platform)
+            .then(|| {
+                eyre::eyre!(
+                    "No matching complete lockfile artifact list found for {} on platform {} (--locked mode)",
+                    tv.style(),
+                    target.to_key()
+                )
+            })
     }
 
     fn get_type(&self) -> BackendType {
@@ -1005,7 +1555,7 @@ impl Backend for UnifiedGitBackend {
 
         match try_allowed_release_tags(
             version,
-            version_prefix,
+            version_prefix.as_deref(),
             Some(&repo),
             Some(&api_url),
             listed_tag.as_deref(),
@@ -1063,11 +1613,15 @@ impl Backend for UnifiedGitBackend {
             .asset_pattern_for_target(&PlatformTarget::from_current())
             .is_none()
         {
-            asset_matcher::validate_matching_regex(opts.matching_regex())?;
+            asset_matcher::validate_matching_regex(opts.matching_regex().as_deref())?;
         }
+        // A locked URL below skips asset selection, where an invalid `libc` would fail.
+        opts.libc()?;
 
         // Check if URL already exists in lockfile platforms first
         let platform_key = self.get_platform_key();
+        // The lockfile records URLs without the login the configuration holds.
+        let logins = ConfiguredLogins::new(&opts, &tv, &current_target);
         let asset = if let Some(existing_platform) = tv.lock_platforms.get(&platform_key)
             && existing_platform.url.is_some()
         {
@@ -1076,34 +1630,15 @@ impl Backend for UnifiedGitBackend {
                 platform_key,
                 existing_platform.url.clone().unwrap_or_default()
             );
-            ReleaseAsset {
-                name: get_filename_from_url(existing_platform.url.as_deref().unwrap_or("")),
-                url: existing_platform.url.clone().unwrap_or_default(),
-                url_api: existing_platform.url_api.clone().unwrap_or_default(),
-                digest: None, // Don't use old digest from lockfile, will be fetched fresh if needed
-                release_tag: None,
-            }
+            logins.locked_primary(
+                existing_platform.url.as_deref().unwrap_or_default(),
+                existing_platform.url_api.as_deref().unwrap_or_default(),
+            )
         } else {
             // Find the asset URL for this specific version
             self.resolve_asset_url(&tv, &opts, &repo).await?
         };
 
-        let locked_additional_artifacts_present = tv
-            .lock_platforms
-            .get(&platform_key)
-            .is_some_and(|platform| !platform.additional_artifacts.is_empty());
-        // A lockfile that is not trusted loses its artifact URLs but keeps the
-        // checksums (see `Lockfile::drop_what_needs_trust`). The main asset is
-        // then resolved from the release, and so are the extra ones, each still
-        // verified against the checksum kept at its position.
-        let locked_additional_urls_dropped =
-            tv.lock_platforms.get(&platform_key).is_some_and(|p| {
-                !p.additional_artifacts.is_empty()
-                    && p.additional_artifacts.len() == additional_patterns.len()
-                    && p.additional_artifacts
-                        .iter()
-                        .all(|a| a.url.is_empty() && a.checksum.is_some())
-            });
         let additional_assets = match tv.lock_platforms.get(&platform_key) {
             Some(platform)
                 if self.additional_artifacts_match_patterns(
@@ -1116,18 +1651,22 @@ impl Backend for UnifiedGitBackend {
                 platform
                     .additional_artifacts
                     .iter()
-                    .map(|artifact| ReleaseAsset {
-                        name: get_filename_from_url(&artifact.url),
-                        url: artifact.url.clone(),
-                        url_api: artifact.url_api.clone().unwrap_or_default(),
-                        digest: None,
-                        release_tag: None,
+                    .map(|artifact| {
+                        logins.locked_additional(
+                            &artifact.url,
+                            artifact.url_api.as_deref().unwrap_or_default(),
+                        )
                     })
                     .collect()
             }
-            _ if ctx.locked
-                && (!additional_patterns.is_empty() || locked_additional_artifacts_present)
-                && !locked_additional_urls_dropped =>
+            locked_platform
+                if ctx.locked
+                    && self.locked_additional_artifacts_incomplete(
+                        &tv,
+                        &current_target,
+                        &additional_patterns,
+                        locked_platform,
+                    ) =>
             {
                 eyre::bail!(
                     "No matching complete lockfile artifact list found for {} on platform {} (--locked mode)",
@@ -1195,7 +1734,11 @@ impl Backend for UnifiedGitBackend {
         target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
         let raw_opts = request.options();
-        Ok(self.options(&raw_opts).lockfile_options(target))
+        let opts = self.options(&raw_opts);
+        // Fail here rather than drop the option: an entry locked without `libc` would
+        // otherwise still match, and the install would reuse its URL.
+        opts.libc()?;
+        Ok(opts.lockfile_options(target))
     }
 
     /// Resolve platform-specific lock information for cross-platform lockfile generation.
@@ -1219,8 +1762,11 @@ impl Backend for UnifiedGitBackend {
         // same `asset_pattern` precedence as everywhere else, so an ignored regex is
         // never validated.
         if opts.asset_pattern_for_target(target).is_none() {
-            asset_matcher::validate_matching_regex(opts.matching_regex())?;
+            asset_matcher::validate_matching_regex(opts.matching_regex().as_deref())?;
         }
+
+        // The logins a locked install of the entry puts back on its URLs.
+        let logins = ConfiguredLogins::new(&opts, tv, target);
 
         // Resolve asset for the target platform
         let asset = self
@@ -1228,7 +1774,12 @@ impl Backend for UnifiedGitBackend {
             .await;
 
         match asset {
-            Ok(mut asset) => {
+            Ok(asset) => {
+                // From here on, the asset a locked install of this entry downloads.
+                let (mut asset, probed) = locked_lock_asset(asset, &logins, true, |url| {
+                    self.forge_headers(url, &opts.api_url())
+                })
+                .await?;
                 let primary_explicit_pattern = opts.asset_pattern_for_target(target).is_some();
                 // Detect provenance availability from release assets and attestation API
                 // A registry requirement is recorded without asking anyone;
@@ -1245,7 +1796,7 @@ impl Backend for UnifiedGitBackend {
                 // Every recorded provenance claim must be verified, including
                 // artifacts for platforms other than the host running mise lock.
                 // That downloads the artifact and checks its digest.
-                let primary_downloaded = provenance.is_some();
+                let primary_downloaded = probed || provenance.is_some();
                 if provenance.is_some() {
                     match self
                         .verify_provenance_at_lock_time(
@@ -1268,7 +1819,7 @@ impl Backend for UnifiedGitBackend {
                 ensure_registry_provenance(tv, required.as_ref(), provenance.as_ref())?;
                 let mut additional_artifacts = Vec::new();
                 for pattern in opts.additional_asset_patterns_for_target(target) {
-                    let mut additional = self
+                    let additional = self
                         .resolve_asset_url_for_target_with_pattern(
                             tv,
                             &opts,
@@ -1276,6 +1827,11 @@ impl Backend for UnifiedGitBackend {
                             target,
                             Some(&pattern),
                         )
+                        .await?;
+                    let (mut additional, probed) =
+                        locked_lock_asset(additional, &logins, false, |url| {
+                            self.forge_headers(url, &opts.api_url())
+                        })
                         .await?;
                     // The registry's requirement covers every asset of the release.
                     let mut additional_provenance = if let Some(required) = required.clone() {
@@ -1286,7 +1842,7 @@ impl Backend for UnifiedGitBackend {
                     } else {
                         None
                     };
-                    let additional_downloaded = additional_provenance.is_some();
+                    let additional_downloaded = probed || additional_provenance.is_some();
                     if additional_provenance.is_some() {
                         additional_provenance = self
                             .verify_provenance_at_lock_time(
@@ -1303,21 +1859,42 @@ impl Backend for UnifiedGitBackend {
                         required.as_ref(),
                         additional_provenance.as_ref(),
                     )?;
+                    let checksum_source = locked_digest_source(&additional, additional_downloaded);
+                    let (url, url_api, checksum) =
+                        lock_urls_of(&additional, |url| self.forge_headers(url, &opts.api_url()))
+                            .await?;
+                    let (download_url, download_url_api, download_headers) =
+                        self.lock_download(&additional, &opts.api_url())?;
                     additional_artifacts.push(ArtifactInfo {
-                        checksum_source: locked_digest_source(&additional, additional_downloaded),
-                        checksum: additional.digest,
-                        url: additional.url,
-                        url_api: (!additional.url_api.is_empty()).then_some(additional.url_api),
+                        checksum_source,
+                        checksum,
+                        url,
+                        url_api,
+                        download_headers,
+                        download_url,
+                        download_url_api,
                         provenance: additional_provenance,
                         ..Default::default()
                     });
                 }
 
+                let checksum_source = locked_digest_source(&asset, primary_downloaded);
+                let (url, url_api, checksum) =
+                    lock_urls_of(&asset, |url| self.forge_headers(url, &opts.api_url())).await?;
+                // Where `mise lock` downloads the asset again to complete its
+                // checksum or check a replaced md5 or sha1 pin: where a locked
+                // install of this entry downloads it, with the same login and
+                // forge token.
+                let (download_url, download_url_api, download_headers) =
+                    self.lock_download(&asset, &opts.api_url())?;
                 Ok(PlatformInfo {
-                    checksum_source: locked_digest_source(&asset, primary_downloaded),
-                    url: Some(asset.url),
-                    url_api: (!asset.url_api.is_empty()).then_some(asset.url_api),
-                    checksum: asset.digest,
+                    download_url,
+                    download_url_api,
+                    download_headers,
+                    checksum_source,
+                    url: Some(url),
+                    url_api,
+                    checksum,
                     provenance,
                     github_attestations: None,
                     additional_artifacts,
@@ -1348,6 +1925,30 @@ impl Backend for UnifiedGitBackend {
 impl UnifiedGitBackend {
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
         Self { ba: Arc::new(ba) }
+    }
+
+    /// The headers a download from `url` sends: the forge token configured for
+    /// the server of `api_url`, when `url` is on it.
+    fn forge_headers(&self, url: &str, api_url: &str) -> Result<reqwest::header::HeaderMap> {
+        forge_headers(&self.ba.backend_type(), url, api_url)
+    }
+
+    /// Where `mise lock` downloads `locked`, the asset a locked install
+    /// downloads (see [`locked_lock_asset`]), to complete its
+    /// checksum or check a replaced md5 or sha1 pin: the entry's
+    /// `download_url` and `download_url_api` ([`lock_download_urls`]) and, as
+    /// `download_headers`, the forge headers the install sends there. A
+    /// private repository's API asset endpoint needs that token.
+    fn lock_download(&self, locked: &ReleaseAsset, api_url: &str) -> Result<LockDownload> {
+        let (download_url, download_url_api) = lock_download_urls(locked);
+        let headers = if locked.url_api.is_empty() {
+            None
+        } else {
+            Some(crate::lockfile::DownloadHeaders::Client(
+                self.forge_headers(&locked.url_api, api_url)?,
+            ))
+        };
+        Ok((download_url, download_url_api, headers))
     }
 
     fn options<'a>(&self, raw: &'a ToolVersionOptions) -> GitBackendOptions<'a> {
@@ -1381,11 +1982,37 @@ impl UnifiedGitBackend {
             && settings.github.github_attestations
             && opts.github_attestations()
             && attestations_supported(&opts.api_url())
-            && crate::registry::requires_github_attestations(
+            && crate::registry::tool_version_requires_github_attestations(
                 &self.ba.full_without_opts(),
-                &tv.version,
+                tv,
             ))
         .then_some(ProvenanceType::GithubAttestations)
+    }
+
+    /// Whether `--locked` refuses the additional artifacts the lockfile
+    /// records for `target`: they must be one complete entry per configured
+    /// pattern, each with a URL that matches it.
+    fn locked_additional_artifacts_incomplete(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        patterns: &[String],
+        locked_platform: Option<&PlatformInfo>,
+    ) -> bool {
+        let artifacts = locked_platform.map_or(&[][..], |p| &p.additional_artifacts[..]);
+        if self.additional_artifacts_match_patterns(tv, target, patterns, artifacts) {
+            return false;
+        }
+        // A lockfile that is not trusted loses its artifact URLs but keeps the
+        // checksums (see `Lockfile::drop_what_needs_trust`). The main asset is
+        // then resolved from the release, and so are the extra ones, each still
+        // verified against the checksum kept at its position.
+        let urls_dropped = !artifacts.is_empty()
+            && artifacts.len() == patterns.len()
+            && artifacts
+                .iter()
+                .all(|a| a.url.is_empty() && a.checksum.is_some());
+        (!patterns.is_empty() || !artifacts.is_empty()) && !urls_dropped
     }
 
     fn additional_artifacts_match_patterns(
@@ -1480,7 +2107,7 @@ impl UnifiedGitBackend {
         let tags = opts.tag_filter()?;
         let mut first_release = None;
         let mut not_found = None;
-        for candidate in tag_candidates(version, opts.version_prefix(), Some(repo))
+        for candidate in tag_candidates(version, opts.version_prefix().as_deref(), Some(repo))
             .into_iter()
             .filter(|candidate| tags.allows(candidate))
         {
@@ -1595,8 +2222,14 @@ impl UnifiedGitBackend {
             let picker = AssetPicker::with_libc(
                 target.os_name().to_string(),
                 target.arch_name().to_string(),
-                target.qualifier().map(|s| s.to_string()),
+                opts.libc_for_provenance(
+                    target,
+                    explicit_pattern,
+                    &asset.name,
+                    &self.preferred_asset_name(),
+                )?,
             )
+            .with_preferred_name(self.preferred_asset_name())
             .with_matching(matching.unwrap_or_default())
             .with_matching_regex(matching_regex.unwrap_or_default());
             if let Some(provenance_name) = pick_slsa_provenance(&picker, &asset_names, &asset.name)
@@ -1640,14 +2273,8 @@ impl UnifiedGitBackend {
             filename
         );
 
-        let download_url = asset_download_url(asset).await;
-        let headers = if self.is_gitlab() {
-            gitlab::get_headers(&download_url, &api_url)?
-        } else if self.is_forgejo() {
-            forgejo::get_headers(&download_url, &api_url)?
-        } else {
-            github::get_headers(&download_url, &api_url)?
-        };
+        let (download_url, headers) =
+            asset_download(asset, |url| self.forge_headers(url, &api_url)).await?;
         HTTP.download_file_with_headers(&download_url, &artifact_path, &headers, None)
             .await?;
 
@@ -1678,6 +2305,7 @@ impl UnifiedGitBackend {
                     &artifact_path,
                     owner,
                     repo_name,
+                    &self.attestation_tags(tv, opts, &api_url, asset, target),
                     None,
                     Some(&api_url),
                     true,
@@ -1729,8 +2357,14 @@ impl UnifiedGitBackend {
             let picker = AssetPicker::with_libc(
                 target.os_name().to_string(),
                 target.arch_name().to_string(),
-                target.qualifier().map(|s| s.to_string()),
+                opts.libc_for_provenance(
+                    target,
+                    verification.explicit_pattern,
+                    &asset.name,
+                    &self.preferred_asset_name(),
+                )?,
             )
+            .with_preferred_name(self.preferred_asset_name())
             .with_matching(matching.unwrap_or_default())
             .with_matching_regex(matching_regex.unwrap_or_default());
 
@@ -1839,7 +2473,13 @@ impl UnifiedGitBackend {
     /// Shared by the version listing and the stable-latest shortcut, which have
     /// to agree: a release reached through one and then described by the other
     /// would otherwise be handed two different URLs.
+    ///
+    /// A login in `api_url` (`https://user:token@host/api/v3`) authenticates
+    /// the API requests and is not part of the web URL, which is printed as
+    /// `release_url` and stored in the version cache.
     fn web_url_base(&self, api_url: &str, repo: &str) -> String {
+        let api_url = mise_util::redactions::strip_credentials_in_value(api_url);
+        let api_url = api_url.as_ref();
         if self.is_gitlab() {
             if api_url == DEFAULT_GITLAB_API_BASE_URL {
                 format!("https://gitlab.com/{repo}")
@@ -1926,24 +2566,24 @@ impl UnifiedGitBackend {
             .lock_platforms
             .get(&platform_key)
             .is_some_and(|p| p.checksum.is_some());
+        // Whether that checksum stands for a download that was verified. The one a
+        // lockfile that is not trusted keeps has no URL until the asset is recorded
+        // below: it pins the bytes and replaces no check.
+        let lockfile_vouches = tv
+            .lock_platforms
+            .get(&platform_key)
+            .is_some_and(PlatformInfo::has_vouched_checksum);
         // Read before the asset's digest is recorded below.
         let pinned = pinned_checksum(tv, &platform_key, opts.raw());
         let platform_info = tv.lock_platforms.entry(platform_key).or_default();
         let pinned = record_release_asset(platform_info, asset, pinned);
 
-        let url = asset_download_url(asset).await;
-
-        let headers = if self.is_gitlab() {
-            gitlab::get_headers(&url, &opts.api_url())?
-        } else if self.is_forgejo() {
-            forgejo::get_headers(&url, &opts.api_url())?
-        } else {
-            github::get_headers(&url, &opts.api_url())?
-        };
+        let (url, headers) =
+            asset_download(asset, |url| self.forge_headers(url, &opts.api_url())).await?;
 
         ctx.pr.set_message(format!("download {filename}"));
         HTTP.download_file_linked(
-            url,
+            &url,
             &file_path,
             &headers,
             pinned.as_deref(),
@@ -1982,16 +2622,34 @@ impl UnifiedGitBackend {
             )
             .await);
         }
+        // The entry records the URLs without a login, so `mise lock` could not
+        // fetch the artifact to replace a missing, md5 or sha1 checksum: pin
+        // what was downloaded through the login now. A login nothing in the
+        // configuration puts back marks the entry with the download a locked
+        // install makes, for the lockfile update to check.
+        let logins = ConfiguredLogins::new(opts, tv, &PlatformTarget::from_current());
+        let locked_download = locked_download_of(
+            asset,
+            &logins,
+            true,
+            &self.ba.backend_type(),
+            &opts.api_url(),
+        );
+        if let Some(info) = tv.lock_platforms.get_mut(&platform_key) {
+            forget_locked_login(info, &url, &file_path)?;
+            info.locked_download = locked_download;
+        }
 
         let settings = Settings::get();
         let force_verify = settings.force_provenance_verify();
         // `has_lockfile_integrity` also counts a checksum taken from the release API above;
-        // only a checksum the lockfile already had may stand in for verification.
-        if lockfile_has_checksum && has_lockfile_integrity && !force_verify {
+        // only a checksum the lockfile already had, and vouches for, may stand in for
+        // verification.
+        if lockfile_vouches && has_lockfile_integrity && !force_verify {
             // Still check that the recorded provenance type's setting is enabled —
             // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if !force_verify && locked_provenance.is_none() && lockfile_has_checksum {
+        } else if !force_verify && locked_provenance.is_none() && lockfile_vouches {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -2055,28 +2713,26 @@ impl UnifiedGitBackend {
             .cloned()
             .unwrap_or_default();
         let lockfile_has_checksum = artifact_info.checksum.is_some();
+        // Read before the URL is recorded below: a lockfile that is not trusted
+        // keeps the checksum without it, as a pin that replaces no check.
+        let lockfile_vouches = artifact_info.has_vouched_checksum();
         let required = self.registry_required_provenance(tv, opts);
-        let has_lockfile_integrity = artifact_info.has_checksum_and_provenance()
+        let has_lockfile_integrity = lockfile_vouches
+            && artifact_info.has_checksum_and_provenance()
             && locked_provenance_satisfies(artifact_info.provenance.as_ref(), required.as_ref());
-        artifact_info.url = asset.url.clone();
-        artifact_info.url_api = (!asset.url_api.is_empty()).then(|| asset.url_api.clone());
+        artifact_info.url = lock_url(&asset.url);
+        artifact_info.url_api = lock_url_api(&asset.url_api);
         if let Some(digest) = &asset.digest
             && !lockfile_has_checksum
         {
             artifact_info.checksum = Some(digest.clone());
         }
 
-        let url = asset_download_url(asset).await;
-        let headers = if self.is_gitlab() {
-            gitlab::get_headers(&url, &opts.api_url())?
-        } else if self.is_forgejo() {
-            forgejo::get_headers(&url, &opts.api_url())?
-        } else {
-            github::get_headers(&url, &opts.api_url())?
-        };
+        let (url, headers) =
+            asset_download(asset, |url| self.forge_headers(url, &opts.api_url())).await?;
 
         ctx.pr.set_message(format!("download {filename}"));
-        HTTP.download_file_with_headers(url, &file_path, &headers, Some(ctx.pr.as_ref()))
+        HTTP.download_file_with_headers(&url, &file_path, &headers, Some(ctx.pr.as_ref()))
             .await?;
         ctx.pr.next_operation();
 
@@ -2091,6 +2747,21 @@ impl UnifiedGitBackend {
             )
             .await);
         }
+        // As for the main asset: the recorded URL has no login.
+        pin_download_with_login(
+            &mut artifact_info.checksum,
+            &mut artifact_info.checksum_source,
+            &url,
+            &file_path,
+        )?;
+        let logins = ConfiguredLogins::new(opts, tv, &PlatformTarget::from_current());
+        artifact_info.locked_download = locked_download_of(
+            asset,
+            &logins,
+            false,
+            &self.ba.backend_type(),
+            &opts.api_url(),
+        );
         let expected_provenance =
             expected_install_provenance(artifact_info.provenance.clone(), required);
         if has_lockfile_integrity && !Settings::get().force_provenance_verify() {
@@ -2099,7 +2770,7 @@ impl UnifiedGitBackend {
             }
         } else if !Settings::get().force_provenance_verify()
             && expected_provenance.is_none()
-            && lockfile_has_checksum
+            && lockfile_vouches
         {
             debug!(
                 "skipping provenance detection for additional asset {} \
@@ -2322,15 +2993,23 @@ impl UnifiedGitBackend {
         let version_prefix = opts.version_prefix();
         let tags = opts.tag_filter()?;
         let allowed = |tag: &str| tags.allows(tag);
-        if self.is_gitlab() {
+        // Two tags can spell one version (`2.0.0` and `v2.0.0`), each its own
+        // release with its own date, and the cutoff chose the version by the
+        // date of one that passed it. A candidate whose release the cutoff
+        // hides is passed over for the version's other spellings.
+        let cutoff = selection_cutoff(tv);
+        let hidden = &std::sync::Mutex::new(None);
+        let resolved = if self.is_gitlab() {
             try_allowed_release_tags(
                 version,
-                version_prefix,
+                version_prefix.as_deref(),
                 None,
                 None,
                 None,
                 allowed,
                 |candidate| async move {
+                    self.check_release_age(opts, repo, &candidate, cutoff, hidden)
+                        .await?;
                     self.resolve_gitlab_asset_url_for_target(
                         tv,
                         opts,
@@ -2340,18 +3019,21 @@ impl UnifiedGitBackend {
                         asset_pattern,
                     )
                     .await
+                    .map_err(TagError)
                 },
             )
             .await
         } else if self.is_forgejo() {
             try_allowed_release_tags(
                 version,
-                version_prefix,
+                version_prefix.as_deref(),
                 None,
                 None,
                 None,
                 allowed,
                 |candidate| async move {
+                    self.check_release_age(opts, repo, &candidate, cutoff, hidden)
+                        .await?;
                     self.resolve_forgejo_asset_url_for_target(
                         tv,
                         opts,
@@ -2361,6 +3043,7 @@ impl UnifiedGitBackend {
                         asset_pattern,
                     )
                     .await
+                    .map_err(TagError)
                 },
             )
             .await
@@ -2370,12 +3053,14 @@ impl UnifiedGitBackend {
             let api_url = opts.api_url();
             try_allowed_release_tags(
                 version,
-                version_prefix,
+                version_prefix.as_deref(),
                 Some(repo),
                 Some(&api_url),
                 listed_tag.as_deref(),
                 allowed,
                 |candidate| async move {
+                    self.check_release_age(opts, repo, &candidate, cutoff, hidden)
+                        .await?;
                     self.resolve_github_asset_url_for_target(
                         tv,
                         opts,
@@ -2385,10 +3070,83 @@ impl UnifiedGitBackend {
                         asset_pattern,
                     )
                     .await
+                    .map_err(TagError)
                 },
             )
             .await
+        };
+        match resolved {
+            Err(err) if err.is_not_found() || err.is::<HiddenByCutoff>() => {
+                let Some(hidden) = hidden.lock().unwrap().take() else {
+                    return Err(err);
+                };
+                eyre::bail!(
+                    "refusing to install {}@{version}: minimum_release_age chose {version} by a release older than the cutoff, but the only release of it mise found is newer: {hidden}. \
+                     Install it by naming the version exactly ({}@{version}), or wait until the release is older than minimum_release_age.",
+                    self.ba(),
+                    self.ba(),
+                )
+            }
+            resolved => resolved,
         }
+    }
+
+    /// Refuses the release tagged `tag` when it was published after `cutoff`.
+    /// Such a tag is recorded in `hidden` and counts as not found, so the
+    /// version's other spellings are tried. This runs before an asset is
+    /// picked from the release, so a problem with a hidden release's assets
+    /// or checksum files never stops the search for an older spelling.
+    async fn check_release_age(
+        &self,
+        opts: &GitBackendOptions<'_>,
+        repo: &str,
+        tag: &str,
+        cutoff: Option<jiff::Timestamp>,
+        hidden: &std::sync::Mutex<Option<HiddenByCutoff>>,
+    ) -> std::result::Result<(), TagError> {
+        let Some(before) = cutoff else {
+            return Ok(());
+        };
+        let published = self.release_published_at(opts, repo, tag).await?;
+        let release = VersionInfo {
+            created_at: published.clone(),
+            ..Default::default()
+        };
+        if !release.hidden_by_date(before) {
+            return Ok(());
+        }
+        let found = HiddenByCutoff {
+            tag: tag.to_string(),
+            published: published.unwrap_or_default(),
+            before,
+        };
+        debug!("{repo}: {found}; trying the version's other tags");
+        hidden.lock().unwrap().get_or_insert_with(|| found.clone());
+        Err(TagError(eyre::Report::new(found)))
+    }
+
+    /// The date the version list gives the release tagged `tag`. The asset is
+    /// picked from the same release next, and reads it from the cache.
+    async fn release_published_at(
+        &self,
+        opts: &GitBackendOptions<'_>,
+        repo: &str,
+        tag: &str,
+    ) -> Result<Option<String>> {
+        let api_url = opts.api_url();
+        Ok(if self.is_gitlab() {
+            let release = gitlab::get_release_for_url(&api_url, repo, tag).await?;
+            release.published_at().map(str::to_string)
+        } else if self.is_forgejo() {
+            Some(
+                forgejo::get_release_for_url(&api_url, repo, tag)
+                    .await?
+                    .created_at,
+            )
+        } else {
+            let release = self.get_github_release_for_url(&api_url, repo, tag).await?;
+            Some(release.released_at().to_string())
+        })
     }
 
     /// Resolves GitHub asset URL for a specific target platform
@@ -2411,7 +3169,7 @@ impl UnifiedGitBackend {
         let assets_with_urls: Vec<Asset> = release
             .assets
             .iter()
-            .map(|a| Asset::new(&a.name, &a.browser_download_url))
+            .map(|a| Asset::new(&a.name, &a.browser_download_url).with_api_url(&a.url))
             .collect();
 
         // Try explicit pattern first. `asset_pattern` replaces autodetection
@@ -2429,8 +3187,15 @@ impl UnifiedGitBackend {
                 .pick_by_pattern(release.assets, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
                     eyre::eyre!(
-                        "No matching asset found for pattern: {}\nAvailable assets: {}",
+                        "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
+                        // `matching_regex` narrows the primary asset only, so
+                        // do not suggest it for an additional asset pattern.
+                        if asset_pattern.is_none() {
+                            asset_matcher::asset_pattern_hint(&templated_pattern)
+                        } else {
+                            ""
+                        },
                         Self::format_asset_list(available_assets.iter())
                     )
                 })?;
@@ -2439,8 +3204,13 @@ impl UnifiedGitBackend {
             let digest = if asset.digest.is_some() {
                 asset.digest
             } else {
-                self.try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-                    .await
+                self.try_fetch_checksum_from_assets(
+                    opts,
+                    &assets_with_urls,
+                    &asset.name,
+                    pins_asset(tv, opts, target, asset_pattern),
+                )
+                .await?
             };
 
             return Ok(ReleaseAsset {
@@ -2454,7 +3224,7 @@ impl UnifiedGitBackend {
 
         // Fall back to auto-detection for target platform
         let asset_name = asset_matcher::AssetMatcher::new()
-            .for_target(target)
+            .for_tool_target(target, opts.libc()?)
             .with_no_app(opts.no_app_for_target(target))
             .with_preferred_name(self.preferred_asset_name())
             .with_matching(opts.matching().unwrap_or_default())
@@ -2475,8 +3245,13 @@ impl UnifiedGitBackend {
         let digest = if asset.digest.is_some() {
             asset.digest.clone()
         } else {
-            self.try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-                .await
+            self.try_fetch_checksum_from_assets(
+                opts,
+                &assets_with_urls,
+                &asset.name,
+                pins_asset(tv, opts, target, asset_pattern),
+            )
+            .await?
         };
 
         Ok(ReleaseAsset {
@@ -2512,7 +3287,7 @@ impl UnifiedGitBackend {
             .assets
             .links
             .iter()
-            .map(|a| Asset::new(&a.name, &a.direct_asset_url))
+            .map(|a| Asset::new(&a.name, &a.direct_asset_url).with_api_url(&a.url))
             .collect();
 
         // Try explicit pattern first. `asset_pattern` replaces autodetection
@@ -2530,16 +3305,28 @@ impl UnifiedGitBackend {
                 .pick_by_pattern(release.assets.links, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
                     eyre::eyre!(
-                        "No matching asset found for pattern: {}\nAvailable assets: {}",
+                        "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
+                        // `matching_regex` narrows the primary asset only, so
+                        // do not suggest it for an additional asset pattern.
+                        if asset_pattern.is_none() {
+                            asset_matcher::asset_pattern_hint(&templated_pattern)
+                        } else {
+                            ""
+                        },
                         Self::format_asset_list(available_assets.iter())
                     )
                 })?;
 
             // GitLab doesn't provide digests, so try fetching from release assets
             let digest = self
-                .try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-                .await;
+                .try_fetch_checksum_from_assets(
+                    opts,
+                    &assets_with_urls,
+                    &asset.name,
+                    pins_asset(tv, opts, target, asset_pattern),
+                )
+                .await?;
 
             return Ok(ReleaseAsset {
                 name: asset.name,
@@ -2552,7 +3339,7 @@ impl UnifiedGitBackend {
 
         // Fall back to auto-detection for target platform
         let asset_name = asset_matcher::AssetMatcher::new()
-            .for_target(target)
+            .for_tool_target(target, opts.libc()?)
             .with_no_app(opts.no_app_for_target(target))
             .with_preferred_name(self.preferred_asset_name())
             .with_matching(opts.matching().unwrap_or_default())
@@ -2571,8 +3358,13 @@ impl UnifiedGitBackend {
 
         // GitLab doesn't provide digests, so try fetching from release assets
         let digest = self
-            .try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-            .await;
+            .try_fetch_checksum_from_assets(
+                opts,
+                &assets_with_urls,
+                &asset.name,
+                pins_asset(tv, opts, target, asset_pattern),
+            )
+            .await?;
 
         Ok(ReleaseAsset {
             name: asset.name.clone(),
@@ -2597,13 +3389,6 @@ impl UnifiedGitBackend {
         let release = forgejo::get_release_for_url(&api_url, repo, version).await?;
         let available_assets: Vec<String> = release.assets.iter().map(|a| a.name.clone()).collect();
 
-        // Build asset list with URLs for checksum fetching
-        let assets_with_urls: Vec<Asset> = release
-            .assets
-            .iter()
-            .map(|a| Asset::new(&a.name, &a.browser_download_url))
-            .collect();
-
         // Helper to build API attachment URL
         let asset_url_api = |asset_uuid: &str| {
             format!(
@@ -2612,6 +3397,15 @@ impl UnifiedGitBackend {
                 asset_uuid
             )
         };
+
+        // Build asset list with URLs for checksum fetching
+        let assets_with_urls: Vec<Asset> = release
+            .assets
+            .iter()
+            .map(|a| {
+                Asset::new(&a.name, &a.browser_download_url).with_api_url(asset_url_api(&a.uuid))
+            })
+            .collect();
 
         // Try explicit pattern first. `asset_pattern` replaces autodetection
         // entirely, so it intentionally takes precedence over and ignores
@@ -2628,16 +3422,28 @@ impl UnifiedGitBackend {
                 .pick_by_pattern(release.assets, &templated_pattern, |a| &a.name)
                 .ok_or_else(|| {
                     eyre::eyre!(
-                        "No matching asset found for pattern: {}\nAvailable assets: {}",
+                        "No matching asset found for pattern: {}{}\nAvailable assets: {}",
                         templated_pattern,
+                        // `matching_regex` narrows the primary asset only, so
+                        // do not suggest it for an additional asset pattern.
+                        if asset_pattern.is_none() {
+                            asset_matcher::asset_pattern_hint(&templated_pattern)
+                        } else {
+                            ""
+                        },
                         Self::format_asset_list(available_assets.iter())
                     )
                 })?;
 
             // Try to get checksum from API digest or fetch from release assets
             let digest = self
-                .try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-                .await;
+                .try_fetch_checksum_from_assets(
+                    opts,
+                    &assets_with_urls,
+                    &asset.name,
+                    pins_asset(tv, opts, target, asset_pattern),
+                )
+                .await?;
 
             return Ok(ReleaseAsset {
                 name: asset.name,
@@ -2650,7 +3456,7 @@ impl UnifiedGitBackend {
 
         // Fall back to auto-detection for target platform
         let asset_name = asset_matcher::AssetMatcher::new()
-            .for_target(target)
+            .for_tool_target(target, opts.libc()?)
             .with_no_app(opts.no_app_for_target(target))
             .with_preferred_name(self.preferred_asset_name())
             .with_matching(opts.matching().unwrap_or_default())
@@ -2669,8 +3475,13 @@ impl UnifiedGitBackend {
 
         // Try to get checksum from API digest or fetch from release assets
         let digest = self
-            .try_fetch_checksum_from_assets(&assets_with_urls, &asset.name)
-            .await;
+            .try_fetch_checksum_from_assets(
+                opts,
+                &assets_with_urls,
+                &asset.name,
+                pins_asset(tv, opts, target, asset_pattern),
+            )
+            .await?;
 
         Ok(ReleaseAsset {
             name: asset.name.clone(),
@@ -2746,9 +3557,13 @@ impl UnifiedGitBackend {
     ) -> Option<&'r str> {
         let tag = release.tag_name.as_str();
         if self.strip_version_prefix(tag, opts) == tv.version
-            || tag_candidates(&tv.version, opts.version_prefix(), Some(&self.repo()))
-                .iter()
-                .any(|candidate| candidate == tag)
+            || tag_candidates(
+                &tv.version,
+                opts.version_prefix().as_deref(),
+                Some(&self.repo()),
+            )
+            .iter()
+            .any(|candidate| candidate == tag)
         {
             return Some(tag);
         }
@@ -2756,10 +3571,51 @@ impl UnifiedGitBackend {
         None
     }
 
+    /// The tags a GitHub attestation of `tv`'s `asset` may name: the ways to
+    /// spell `tv`'s version as a tag, and the tag of the release the asset
+    /// came from (the one in its URL, when that is all there is) if it spells
+    /// that version too. As for [`Self::slsa_source_tag`], a tag only the API
+    /// or a lockfile vouches for does not count: one that names another
+    /// version would let that version's attestation pass. The tag in the
+    /// `url` option for `target`, rendered for `tv`, counts as written: the
+    /// user says there where the version is. Only the option's own URL gives
+    /// that tag; a locked URL or another asset's URL is held to the version
+    /// check. Empty, which skips the check, for `latest`.
+    fn attestation_tags(
+        &self,
+        tv: &ToolVersion,
+        opts: &GitBackendOptions<'_>,
+        api_url: &str,
+        asset: &ReleaseAsset,
+        target: &PlatformTarget,
+    ) -> Vec<String> {
+        if tv.version == "latest" {
+            return vec![];
+        }
+        let repo = self.repo();
+        let web_url = self.web_url_base(api_url, &repo);
+        let mut tags = tag_candidates(&tv.version, opts.version_prefix().as_deref(), Some(&repo));
+        let found = asset
+            .release_tag
+            .clone()
+            .or_else(|| crate::backend::release_tag_from_download_url(&asset.url, &web_url))
+            .filter(|tag| self.strip_version_prefix(tag, opts) == tv.version);
+        let configured = opts.direct_url_for_target(target).and_then(|url| {
+            let url = template_string_for_target(&url, tv, target);
+            crate::backend::release_tag_from_download_url(&url, &web_url)
+        });
+        for tag in found.into_iter().chain(configured) {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        tags
+    }
+
     fn strip_version_prefix(&self, tag_name: &str, opts: &GitBackendOptions<'_>) -> String {
         // If a custom version_prefix is configured, strip it first
         if let Some(prefix) = opts.version_prefix()
-            && let Some(stripped) = tag_name.strip_prefix(prefix)
+            && let Some(stripped) = tag_name.strip_prefix(&*prefix)
         {
             return stripped.to_string();
         }
@@ -2793,14 +3649,31 @@ impl UnifiedGitBackend {
     /// This method looks for checksum files (SHA256SUMS, *.sha256, etc.) in the release
     /// assets and attempts to extract the checksum for the target asset.
     ///
-    /// Returns the checksum in "sha256:hash" format if found, None otherwise.
+    /// Returns the checksum in "sha256:hash" format if found, None when the
+    /// release's checksum files do not list the asset. Fails when a checksum
+    /// file that may hold the asset's checksum could not be downloaded or read
+    /// and no other one gives it, unless `pinned`: the tool's options or
+    /// lockfile already give the checksum the download is checked against.
     async fn try_fetch_checksum_from_assets(
         &self,
+        opts: &GitBackendOptions<'_>,
         assets: &[Asset],
         asset_name: &str,
-    ) -> Option<String> {
+        pinned: bool,
+    ) -> Result<Option<String>> {
         let fetcher = ChecksumFetcher::new(assets);
-        match fetcher.fetch_checksum_for(asset_name).await {
+        let source = ForgeChecksumSource {
+            backend: self,
+            api_url: opts.api_url(),
+        };
+        let found = match fetcher.fetch_checksum_for(asset_name, &source).await {
+            Err(e) if pinned => {
+                debug!("using the pinned checksum: {e:#}");
+                None
+            }
+            found => found?,
+        };
+        match found {
             Some(result) => {
                 debug!(
                     "Found checksum for {} from {}: {}",
@@ -2808,11 +3681,11 @@ impl UnifiedGitBackend {
                     result.source_file,
                     result.to_string_formatted()
                 );
-                Some(result.to_string_formatted())
+                Ok(Some(result.to_string_formatted()))
             }
             None => {
                 trace!("No checksum file found for {}", asset_name);
-                None
+                Ok(None)
             }
         }
     }
@@ -3001,8 +3874,10 @@ impl UnifiedGitBackend {
             && opts.github_attestations()
             && attestations_supported(&api_url)
         {
+            let tags =
+                self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
             match self
-                .try_verify_github_attestations(ctx, tv, file_path, &api_url)
+                .try_verify_github_attestations(ctx, tv, file_path, &api_url, &tags)
                 .await
             {
                 Ok(true) => {
@@ -3111,6 +3986,7 @@ impl UnifiedGitBackend {
         tv: &ToolVersion,
         file_path: &std::path::Path,
         api_url: &str,
+        tags: &[String],
     ) -> std::result::Result<bool, VerificationStatus> {
         ctx.pr
             .set_message("verify GitHub artifact attestations".to_string());
@@ -3129,6 +4005,7 @@ impl UnifiedGitBackend {
             file_path,
             owner,
             repo_name,
+            tags,
             None, // We don't know the expected workflow
             Some(api_url),
             true,
@@ -3161,7 +4038,7 @@ impl UnifiedGitBackend {
         additional_overlay: bool,
         signer: crate::github::sigstore::SlsaSignerIdentity<'_>,
     ) -> Result<bool> {
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let format = if !additional_overlay
             && let Some(format_opt) = lookup_with_fallback(&raw_opts, "format")
         {
@@ -3273,8 +4150,15 @@ impl UnifiedGitBackend {
         let picker = AssetPicker::with_libc(
             current_platform.os_name().to_string(),
             current_platform.arch_name().to_string(),
-            current_platform.qualifier().map(|s| s.to_string()),
+            opts.libc_for_provenance(
+                &current_platform,
+                verification.explicit_pattern,
+                asset_name,
+                &self.preferred_asset_name(),
+            )
+            .map_err(|e| VerificationStatus::Error(e.to_string()))?,
         )
+        .with_preferred_name(self.preferred_asset_name())
         .with_matching(matching.unwrap_or_default())
         .with_matching_regex(matching_regex.unwrap_or_default());
 
@@ -3418,17 +4302,18 @@ fn template_string_for_target(template: &str, tv: &ToolVersion, target: &Platfor
     };
 
     // Check for legacy {placeholder} syntax (any of the supported placeholders)
-    let has_legacy_placeholder = [
-        "{version}",
-        "{os}",
-        "{arch}",
-        "{darwin_os}",
-        "{amd64_arch}",
-        "{x86_64_arch}",
-        "{gnu_arch}",
-    ]
-    .iter()
-    .any(|p| template.contains(p) && !template.contains(&format!("{{{p}}}")));
+    const LEGACY_NAMES: [&str; 7] = [
+        "version",
+        "os",
+        "arch",
+        "darwin_os",
+        "amd64_arch",
+        "x86_64_arch",
+        "gnu_arch",
+    ];
+    let has_legacy_placeholder = LEGACY_NAMES.iter().any(|name| {
+        template.contains(&format!("{{{name}}}")) && !template.contains(&format!("{{{{{name}}}}}"))
+    });
 
     if has_legacy_placeholder {
         deprecated_at!(
@@ -3437,20 +4322,34 @@ fn template_string_for_target(template: &str, tv: &ToolVersion, target: &Platfor
             "legacy-version-template",
             "Use Tera syntax (e.g., {{{{ version }}}}) instead of legacy {{version}} in templates"
         );
-        // Legacy support: replace {placeholder} patterns
-        return template
+    }
+    // Legacy support: replace {placeholder} patterns
+    let legacy_replace = || {
+        template
             .replace("{version}", version)
             .replace("{os}", os)
             .replace("{arch}", arch)
             .replace("{darwin_os}", darwin_os)
             .replace("{amd64_arch}", amd64_arch)
             .replace("{x86_64_arch}", x86_64_arch)
-            .replace("{gnu_arch}", gnu_arch);
-    }
+            .replace("{gnu_arch}", gnu_arch)
+    };
 
     if !crate::tera::contains_template_syntax(template) {
-        return template.to_string();
+        return if has_legacy_placeholder {
+            legacy_replace()
+        } else {
+            template.to_string()
+        };
     }
+    // A template with Tera syntax as well, such as text that the config-load render escaped,
+    // takes its legacy placeholders through the same render, which also turns that text back
+    // into the data it was.
+    let source = if has_legacy_placeholder {
+        crate::backend::static_helpers::legacy_placeholders_as_tera(template, &LEGACY_NAMES, false)
+    } else {
+        template.to_string()
+    };
 
     // Use Tera rendering for templates
     let mut ctx = crate::tera::BASE_CONTEXT.clone();
@@ -3477,11 +4376,15 @@ fn template_string_for_target(template: &str, tv: &ToolVersion, target: &Platfor
     tera.register_function("os", make_remapping_fn(os.to_string()));
     tera.register_function("arch", make_remapping_fn(arch.to_string()));
 
-    match crate::tera::render_str_v2(&mut tera, template, &ctx) {
+    match crate::tera::render_str_v2(&mut tera, &source, &ctx) {
         Ok(rendered) => rendered,
         Err(e) => {
             warn!("Failed to render template '{}': {}", template, e);
-            template.to_string()
+            if has_legacy_placeholder {
+                legacy_replace()
+            } else {
+                template.to_string()
+            }
         }
     }
 }
@@ -3490,6 +4393,205 @@ fn template_string_for_target(template: &str, tv: &ToolVersion, target: &Platfor
 mod tests {
     use super::*;
     use crate::backend::static_helpers::try_release_tags;
+
+    /// An install recording an asset it downloaded through a login keeps its
+    /// md5 pin from mise.lock through `record_release_asset`; the pin taken
+    /// after the download replaces it by the archive's sha256, as aqua's does,
+    /// for the main asset and an additional one, since `mise lock` could not
+    /// fetch the URL recorded without the login.
+    #[test]
+    fn test_install_pins_a_weak_checksum_downloaded_through_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("t.tar.gz");
+        std::fs::write(&archive, b"artifact").unwrap();
+        let sha256 = format!(
+            "sha256:{}",
+            crate::hash::file_hash_sha256(&archive, None).unwrap()
+        );
+        let md5 = "md5:8e5b948a454515dbabfc7eb718daa52f";
+        let login = "https://ci:token@ghe.example/o/t/releases/download/v1/t.tar.gz";
+        let plain = "https://ghe.example/o/t/releases/download/v1/t.tar.gz";
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: login.to_string(),
+            url_api: String::new(),
+            digest: None,
+            release_tag: None,
+        };
+
+        let mut info = PlatformInfo {
+            checksum: Some(md5.to_string()),
+            checksum_source: Some(ChecksumSource::VersionsHost),
+            ..Default::default()
+        };
+        record_release_asset(&mut info, &asset, None);
+        assert_eq!(info.checksum.as_deref(), Some(md5));
+        forget_locked_login(&mut info, login, &archive).unwrap();
+        assert_eq!(info.url.as_deref(), Some(plain));
+        assert_eq!(info.checksum.as_deref(), Some(sha256.as_str()));
+        assert_eq!(info.checksum_source, None);
+
+        let mut artifact = ArtifactInfo {
+            url: plain.to_string(),
+            checksum: Some(md5.to_string()),
+            ..Default::default()
+        };
+        pin_download_with_login(
+            &mut artifact.checksum,
+            &mut artifact.checksum_source,
+            login,
+            &archive,
+        )
+        .unwrap();
+        assert_eq!(artifact.checksum.as_deref(), Some(sha256.as_str()));
+        // A download without a login keeps the pin it was checked against.
+        let mut checksum = Some(md5.to_string());
+        pin_download_with_login(&mut checksum, &mut None, plain, &archive).unwrap();
+        assert_eq!(checksum.as_deref(), Some(md5));
+    }
+
+    /// A Forgejo attachment URL is built from `api_url`, login included. The
+    /// lockfile records it without the login, and a locked install puts the
+    /// login back only on the configured API's server.
+    #[tokio::test]
+    async fn test_forgejo_lockfile_url_api_has_no_login() {
+        let api_url = "https://user:pass@forgejo.example/api/v1";
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: "https://forgejo.example/o/t/releases/download/v1/t.tar.gz".to_string(),
+            url_api: format!("{}/attachments/1234", api_url.replace("/api/v1", "")),
+            digest: Some("sha256:aaaa".to_string()),
+            release_tag: None,
+        };
+        let locked = "https://forgejo.example/attachments/1234";
+
+        // `mise install`
+        let mut info = PlatformInfo::default();
+        record_release_asset(&mut info, &asset, None);
+        assert_eq!(info.url_api.as_deref(), Some(locked));
+        assert_eq!(info.url.as_deref(), Some(asset.url.as_str()));
+
+        // `mise lock`, with a digest so nothing is downloaded
+        let (url, url_api, checksum) =
+            lock_urls_of(&asset, |_| unreachable!("nothing is downloaded"))
+                .await
+                .unwrap();
+        assert_eq!(url_api.as_deref(), Some(locked));
+        assert_eq!(url, asset.url);
+        assert_eq!(checksum.as_deref(), Some("sha256:aaaa"));
+
+        let logins = ConfiguredLogins {
+            direct: None,
+            api: Some(url::Url::parse(api_url).unwrap()),
+        };
+        assert_eq!(logins.additional_api(locked), asset.url_api);
+        assert_eq!(
+            logins.primary(&asset.url, locked),
+            (asset.url.clone(), asset.url_api.clone())
+        );
+        for other in [
+            "https://other.example/attachments/1234",
+            "http://forgejo.example/attachments/1234",
+            "https://forgejo.example:8443/attachments/1234",
+            "https://own:login@forgejo.example/attachments/1234",
+        ] {
+            assert_eq!(logins.additional_api(other), other);
+        }
+        assert_eq!(logins.additional_api(""), "");
+    }
+
+    /// `api_url` and the direct `url` option can hold different logins on one
+    /// server. A URL from mise.lock gets back only the login of the configured
+    /// URL of its own role.
+    #[test]
+    fn test_locked_urls_get_the_login_of_their_own_role() {
+        let logins = ConfiguredLogins {
+            direct: Some(url::Url::parse("https://dl:one@forge.example/files/t-1.tar.gz").unwrap()),
+            api: Some(url::Url::parse("https://api:two@forge.example/api/v1").unwrap()),
+        };
+        // A direct `url` asset records that URL as its `url` and `url_api`.
+        let direct = "https://forge.example/files/t-1.tar.gz";
+        let with_direct_login = "https://dl:one@forge.example/files/t-1.tar.gz";
+        assert_eq!(
+            logins.primary(direct, direct),
+            (with_direct_login.to_string(), with_direct_login.to_string())
+        );
+        // A release asset's API URL gets the API login, never the direct one.
+        let attachment = "https://forge.example/attachments/1";
+        assert_eq!(
+            logins.additional_api(attachment),
+            "https://api:two@forge.example/attachments/1"
+        );
+        let release = "https://forge.example/o/t/releases/download/v1/t.tar.gz";
+        assert_eq!(
+            logins.primary(release, attachment).1,
+            "https://api:two@forge.example/attachments/1"
+        );
+        // Without a direct `url`, a download URL gets no login.
+        let api_only = ConfiguredLogins {
+            direct: None,
+            ..logins
+        };
+        assert_eq!(api_only.primary(direct, direct).0, direct);
+    }
+
+    /// `mise lock` hashes an asset with no digest whose URLs hold a login when it
+    /// resolves it, since the URLs it records have no login. It downloads it as the
+    /// install does: from the URL the install picks, with the forge headers for that
+    /// URL. Only the recorded URLs leave the login out.
+    #[test]
+    fn test_lock_hashes_a_login_asset_with_the_install_headers() {
+        let _guard = crate::test::SettingsGuard::lock();
+        for mode in ["generate", "merge"] {
+            let mut settings =
+                <crate::config::settings::SettingsPartial as confique::Layer>::empty();
+            settings.lockfile_mode = Some(mode.to_string());
+            Settings::reset(Some(settings));
+            lock_hashes_a_login_asset_with_the_install_headers();
+        }
+    }
+
+    fn lock_hashes_a_login_asset_with_the_install_headers() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut server = mockito::Server::new_async().await;
+                let mock = server
+                    .mock("GET", "/attachments/1")
+                    .match_header("private-token", "secret")
+                    .with_body("artifact")
+                    .create_async()
+                    .await;
+                let base = server.url();
+                let with_login = base.replace("http://", "http://user:pass@");
+                let asset = ReleaseAsset {
+                    name: "t.tar.gz".to_string(),
+                    url: format!("{base}/o/t/releases/download/v1/t.tar.gz"),
+                    url_api: format!("{with_login}/attachments/1"),
+                    digest: None,
+                    release_tag: None,
+                };
+                let asked = std::sync::Mutex::new(Vec::new());
+                let (url, url_api, checksum) = lock_urls_of(&asset, |url| {
+                    asked.lock().unwrap().push(url.to_string());
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert("private-token", "secret".parse().unwrap());
+                    Ok(headers)
+                })
+                .await
+                .unwrap();
+                mock.assert_async().await;
+                assert_eq!(*asked.lock().unwrap(), vec![asset.url_api.clone()]);
+                assert_eq!(
+                    checksum.as_deref(),
+                    Some("sha256:c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
+                );
+                assert_eq!(url, asset.url);
+                assert_eq!(url_api, Some(format!("{base}/attachments/1")));
+            });
+    }
 
     #[test]
     fn test_mirrored_digest_is_recorded_but_not_a_download_pin() {
@@ -3553,6 +4655,391 @@ mod tests {
         // GitHub's own digest.
         let direct = "https://api.github.com/repos/acme/c/releases/assets/9102";
         assert_eq!(locked_digest_source(&asset(direct), false), None);
+    }
+
+    /// `mise lock` hashes and checks an asset on a custom API where a locked
+    /// install of the entry it writes downloads it: the same URL, with the same
+    /// login and forge headers. That holds for the asset `mise lock` works with
+    /// (the one it downloads to hash or verify), and for the old md5 or sha1
+    /// pin check. Each case is checked for the primary asset and for an
+    /// additional artifact:
+    /// - the old entry held a login only in its browser URL: the API
+    ///   attachment is checked, not the browser URL;
+    /// - the old entry recorded a login of its own: it is not sent, the
+    ///   configured `api_url` login is;
+    /// - the release gives the API URL without the login of `api_url`: it is
+    ///   put back, as the locked install puts it back;
+    /// - `api_url` is on another port: its login is not added;
+    /// - a GitLab release link holds a login of its own, which no
+    ///   configuration puts back: it is downloaded without it, as the install
+    ///   downloads it, and pinned by what that download returned.
+    #[tokio::test]
+    async fn test_lock_downloads_what_the_locked_install_downloads() {
+        use crate::lockfile::generate::{api_only_download_url, old_pin_download};
+        let mut server = mockito::Server::new_async().await;
+        // The release link's own login is never sent: a request with it gets
+        // mockito's 501. A path of its own keeps a download kept by an earlier
+        // run from answering the first request. The second can be answered
+        // from the first, as it would be for the install.
+        let path = unique_mock_path("t.tar.gz");
+        let link = server
+            .mock("GET", path.as_str())
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body("artifact")
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let link_url = format!("{}{path}", server.url());
+        let link_with_login = link_url.replace("http://", "http://link:secret@");
+        let artifact = "sha256:c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c";
+        struct Case {
+            backend: &'static str,
+            api_url: &'static str,
+            url: String,
+            url_api: String,
+            old_url: String,
+            old_api: String,
+            expected: String,
+            digest: &'static str,
+        }
+        let case = |backend, api_url, [url, url_api, old_url, old_api, expected]: [&str; 5]| Case {
+            backend,
+            api_url,
+            url: url.to_string(),
+            url_api: url_api.to_string(),
+            old_url: old_url.to_string(),
+            old_api: old_api.to_string(),
+            expected: expected.to_string(),
+            digest: "sha256:aaaa",
+        };
+        let cases = [
+            case(
+                "github:o/r",
+                "https://ghe.example/api/v3",
+                [
+                    "https://ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ci:old@ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                ],
+            ),
+            case(
+                "forgejo:o/r",
+                "https://ci:token@forge.example/api/v1",
+                [
+                    "https://forge.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ci:token@forge.example/api/v1/repos/o/r/releases/1/assets/2",
+                    "https://forge.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ci:old@forge.example/api/v1/repos/o/r/releases/1/assets/2",
+                    "https://ci:token@forge.example/api/v1/repos/o/r/releases/1/assets/2",
+                ],
+            ),
+            case(
+                "github:o/r",
+                "https://ci:token@ghe.example/api/v3",
+                [
+                    "https://ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ci:old@ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ci:token@ghe.example/api/v3/repos/o/r/releases/assets/1",
+                ],
+            ),
+            case(
+                "gitlab:o/r",
+                "https://ci:token@gitlab.example/api/v4",
+                [
+                    "https://gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz",
+                    "https://gitlab.example/api/v4/projects/1/packages/generic/t/v1/t.tar.gz",
+                    "https://ci:old@gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz",
+                    "https://gitlab.example/api/v4/projects/1/packages/generic/t/v1/t.tar.gz",
+                    "https://ci:token@gitlab.example/api/v4/projects/1/packages/generic/t/v1/t.tar.gz",
+                ],
+            ),
+            case(
+                "github:o/r",
+                "https://ci:token@ghe.example:8443/api/v3",
+                [
+                    "https://ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ghe.example/o/r/releases/download/v1/t.tar.gz",
+                    "https://ci:old@ghe.example/api/v3/repos/o/r/releases/assets/1",
+                    "https://ghe.example/api/v3/repos/o/r/releases/assets/1",
+                ],
+            ),
+            Case {
+                digest: artifact,
+                ..case(
+                    "gitlab:o/r",
+                    "https://gitlab.example/api/v4",
+                    [
+                        "https://gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz",
+                        &link_with_login,
+                        "https://gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz",
+                        &link_with_login,
+                        &link_url,
+                    ],
+                )
+            },
+        ];
+        for case in cases {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(case.backend));
+            let logins = ConfiguredLogins {
+                direct: None,
+                api: url::Url::parse(case.api_url)
+                    .ok()
+                    .filter(|url| !url.username().is_empty()),
+            };
+            let headers_for = |url: &str| backend.forge_headers(url, case.api_url);
+            for primary in [true, false] {
+                // `mise lock` resolves the asset from the release. Its digest
+                // keeps `lock_urls_of` from downloading it.
+                let asset = ReleaseAsset {
+                    name: "t.tar.gz".to_string(),
+                    url: case.url.clone(),
+                    url_api: case.url_api.clone(),
+                    digest: Some(case.digest.to_string()),
+                    release_tag: None,
+                };
+                let (locked, probed) = locked_lock_asset(asset, &logins, primary, headers_for)
+                    .await
+                    .unwrap();
+                assert_eq!(probed, case.digest == artifact, "{}", case.backend);
+                assert_eq!(locked.digest.as_deref(), Some(case.digest));
+                let (url, url_api, _) = lock_urls_of(&locked, |_| unreachable!("not downloaded"))
+                    .await
+                    .unwrap();
+                let url_api = url_api.unwrap_or_default();
+                let (download_url, download_url_api, download_headers) =
+                    backend.lock_download(&locked, case.api_url).unwrap();
+
+                // A locked install of the entry `mise lock` wrote.
+                let installed = if primary {
+                    logins.locked_primary(&url, &url_api)
+                } else {
+                    logins.locked_additional(&url, &url_api)
+                };
+                let (install_url, install_headers) =
+                    asset_download(&installed, headers_for).await.unwrap();
+                assert_eq!(install_url, case.expected, "{}", case.backend);
+                // `mise lock` downloads the asset the install downloads.
+                assert_eq!(
+                    asset_download(&locked, headers_for).await.unwrap(),
+                    (install_url.clone(), install_headers.clone())
+                );
+
+                // `mise lock` checking an old pin.
+                let (check_url, check_api, check_headers) = old_pin_download(
+                    (&case.old_url, Some(&case.old_api)),
+                    api_only_download_url(download_url.as_ref(), download_url_api.as_ref()),
+                    (Some(&url), Some(&url_api)),
+                    download_headers.as_ref(),
+                );
+                assert_eq!(check_url, install_url, "{}", case.backend);
+                assert_eq!(check_api.as_deref(), Some(install_url.as_str()));
+                assert_eq!(
+                    check_headers,
+                    Some(&crate::lockfile::DownloadHeaders::Client(install_headers))
+                );
+            }
+        }
+        link.assert_async().await;
+    }
+
+    /// A release link whose server needs the login only the release gives
+    /// fails `mise lock`, before the entry is written: a locked install would
+    /// download it without that login. The error does not show the login.
+    #[tokio::test]
+    async fn test_lock_fails_for_a_login_no_locked_install_has() {
+        let mut server = mockito::Server::new_async().await;
+        let path = unique_mock_path("t.tar.gz");
+        let link = server
+            .mock("GET", path.as_str())
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let link_with_login =
+            format!("{}{path}", server.url()).replace("http://", "http://link:secret@");
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: "https://gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz".to_string(),
+            url_api: link_with_login,
+            digest: None,
+            release_tag: None,
+        };
+        let err = locked_lock_asset(asset, &ConfiguredLogins::default(), true, |_| {
+            Ok(reqwest::header::HeaderMap::new())
+        })
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("mise.lock does not record"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        link.assert_async().await;
+    }
+
+    /// An install downloads a release asset as the release gives it, login
+    /// included. When a URL holds a login nothing in the configuration puts
+    /// back (a GitLab release link's), its entry is marked with what a locked
+    /// install of it downloads: the URLs without that login, and the forge
+    /// and `api_url` whose token goes with them. A login `api_url` gives back,
+    /// or an asset with none, leaves no mark.
+    #[test]
+    fn test_install_marks_a_release_login_asset_with_the_locked_download() {
+        let link = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: "https://gitlab.example/o/r/-/releases/v1/downloads/t.tar.gz".to_string(),
+            url_api: "https://link:secret@files.example/t.tar.gz".to_string(),
+            digest: Some("sha256:aaaa".to_string()),
+            release_tag: Some("v1".to_string()),
+        };
+        let api_url = "https://gitlab.example/api/v4";
+        let none = ConfiguredLogins::default();
+        for primary in [true, false] {
+            let download = locked_download_of(&link, &none, primary, &BackendType::Gitlab, api_url)
+                .expect("marked with the locked download");
+            assert_eq!(download.name, link.name);
+            assert_eq!(download.url.as_str(), link.url);
+            assert_eq!(download.url_api.as_str(), "https://files.example/t.tar.gz");
+            assert_eq!(download.api_url.as_str(), api_url);
+            assert_eq!(download.forge, BackendType::Gitlab);
+        }
+
+        let api = ConfiguredLogins {
+            direct: None,
+            api: Some(url::Url::parse("https://link:secret@files.example/api/v4").unwrap()),
+        };
+        for primary in [true, false] {
+            assert!(
+                locked_download_of(&link, &api, primary, &BackendType::Gitlab, api_url).is_none()
+            );
+        }
+        let plain = ReleaseAsset {
+            url_api: "https://files.example/t.tar.gz".to_string(),
+            ..link.clone()
+        };
+        assert!(locked_download_of(&plain, &none, true, &BackendType::Gitlab, api_url).is_none());
+    }
+
+    /// Marking an install's entry sends no request, so an install whose entry
+    /// no lockfile records (`lockfile = false`, or no `mise.lock` to update)
+    /// downloads only what it installs. The lockfile update sends the locked
+    /// install's request when it writes the entry, and pins what it served.
+    #[tokio::test]
+    async fn test_release_login_asset_is_requested_only_when_its_entry_is_written() {
+        let mut server = mockito::Server::new_async().await;
+        let path = unique_mock_path("t.tar.gz");
+        let locked = server
+            .mock("GET", path.as_str())
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body("artifact")
+            .expect(1)
+            .create_async()
+            .await;
+        let plain = format!("{}{path}", server.url());
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: plain.replacen("http://", "http://ci:t0ken@", 1),
+            url_api: String::new(),
+            digest: None,
+            release_tag: None,
+        };
+        let mut info = PlatformInfo {
+            url: Some(plain.clone()),
+            locked_download: locked_download_of(
+                &asset,
+                &ConfiguredLogins::default(),
+                true,
+                &BackendType::Github,
+                "https://api.github.com",
+            ),
+            ..Default::default()
+        };
+        assert!(info.locked_download.is_some());
+        assert!(!locked.matched_async().await, "marking sent a request");
+
+        crate::lockfile::check_locked_downloads("t", "1.0", &mut info)
+            .await
+            .unwrap();
+        locked.assert_async().await;
+        assert!(info.locked_download.is_none());
+        assert_eq!(
+            info.checksum.as_deref(),
+            Some("sha256:c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
+        );
+    }
+
+    /// A mock path no other test or earlier run requests, ending in `file`.
+    /// Downloads are kept by request, so a path used before can be answered
+    /// without reaching the server.
+    fn unique_mock_path(file: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("/files/{}-{nanos}-{n}/{file}", std::process::id())
+    }
+
+    /// `mise lock` checks a replaced weak pin, or completes a checksum, by
+    /// downloading the file the install downloads: on a custom API the API
+    /// URL, even with no login to add; on github.com the browser URL first.
+    #[test]
+    fn test_lock_download_urls_name_the_file_the_install_downloads() {
+        let asset = |url: &str, url_api: &str| ReleaseAsset {
+            name: "c.tar.gz".to_string(),
+            url: url.to_string(),
+            url_api: url_api.to_string(),
+            digest: None,
+            release_tag: None,
+        };
+        let urls = |asset: &ReleaseAsset| {
+            let (url, url_api) = lock_download_urls(asset);
+            (
+                url.map(|u| u.as_str().to_string()),
+                url_api.map(|u| u.as_str().to_string()),
+            )
+        };
+        let some = |url: &str| Some(url.to_string());
+
+        let forgejo_api = "https://forge.example/api/v1/repos/o/r/releases/1/assets/2";
+        let custom = asset(
+            "https://forge.example/o/r/releases/download/v1/c",
+            forgejo_api,
+        );
+        assert_eq!(urls(&custom), (some(forgejo_api), some(forgejo_api)));
+        let with_login = "https://ci:token@forge.example/api/v1/repos/o/r/releases/1/assets/2";
+        let custom = asset(
+            "https://forge.example/o/r/releases/download/v1/c",
+            with_login,
+        );
+        assert_eq!(urls(&custom), (some(with_login), some(with_login)));
+
+        let public = asset(
+            "https://github.com/o/r/releases/download/v1/c",
+            "https://api.github.com/repos/o/r/releases/assets/3",
+        );
+        assert_eq!(urls(&public), (None, None));
+        let public_login = asset(
+            "https://github.com/o/r/releases/download/v1/c",
+            "https://x-access-token:t@api.github.com/repos/o/r/releases/assets/3",
+        );
+        assert_eq!(
+            urls(&public_login),
+            (
+                None,
+                some("https://x-access-token:t@api.github.com/repos/o/r/releases/assets/3")
+            )
+        );
+        let direct = asset("https://ci:token@files.example/c.tar.gz", "");
+        assert_eq!(
+            urls(&direct),
+            (some("https://ci:token@files.example/c.tar.gz"), None)
+        );
     }
 
     #[test]
@@ -3661,6 +5148,34 @@ mod tests {
             "github:Aubepkg/Aube",
             "2.3.0"
         ));
+    }
+
+    #[test]
+    fn test_registry_attestation_requirement_follows_the_requested_version() {
+        // registry/aube.toml: github:aubepkg/aube, attestations_since = 2.2.5
+        let tv = |request: &str, version: &str| {
+            ToolVersion::new(
+                crate::toolset::ToolRequest::new(
+                    std::sync::Arc::new(BackendArg::from("github:aubepkg/aube")),
+                    request,
+                    crate::toolset::ToolSource::Argument,
+                )
+                .unwrap(),
+                version.into(),
+            )
+        };
+        let required = |tv: &ToolVersion| {
+            crate::registry::tool_version_requires_github_attestations("github:aubepkg/aube", tv)
+        };
+        // A release lookup that renames the request to an older or unplaceable
+        // version keeps the requirement the request meets.
+        assert!(required(&tv("2.3.0", "2.0.0")));
+        assert!(required(&tv("2.3.0", "2.3.0.1")));
+        // Legitimate requests are judged as before.
+        assert!(required(&tv("2.3.0", "2.3.0")));
+        assert!(required(&tv("latest", "2.3.0")));
+        assert!(!required(&tv("2.2.4", "2.2.4")));
+        assert!(!required(&tv("latest", "2.2.4")));
     }
     use crate::args::BackendArg;
 
@@ -3837,6 +5352,405 @@ mod tests {
         bare_tag.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn test_version_chosen_under_the_release_age_cutoff_is_not_installed_from_a_newer_twin_tag()
+     {
+        // `2.0.0` is years old and `v2.0.0` was published after the cutoff.
+        // Both list as version 2.0.0, and `v2.0.0` is the spelling tried first.
+        // `v3.0.0` is the only release of 3.0.0 and is also too new.
+        let asset_url = |tag: &str| format!("https://example.com/{tag}/tool-linux-x64.tar.gz");
+        let gitlab_release = |tag: &str, date: &str| {
+            serde_json::json!({
+                "tag_name": tag,
+                "description": null,
+                "created_at": date,
+                "released_at": date,
+                "assets": { "sources": [], "links": [{
+                    "id": 1,
+                    "name": "tool-linux-x64.tar.gz",
+                    "url": asset_url(tag),
+                    "direct_asset_url": asset_url(tag),
+                    "link_type": "package",
+                }] },
+            })
+        };
+        let forgejo_release = |tag: &str, date: &str| {
+            serde_json::json!({
+                "id": 1,
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": false,
+                "created_at": date,
+                "assets": [{
+                    "id": 1,
+                    "name": "tool-linux-x64.tar.gz",
+                    "uuid": "0",
+                    "browser_download_url": asset_url(tag),
+                }],
+            })
+        };
+        let releases = [
+            ("2.0.0", Some("2021-01-10T00:00:00Z")),
+            ("v2.0.0", Some("2025-06-02T00:00:00Z")),
+            ("v3.0.0", Some("2025-06-02T00:00:00Z")),
+            ("3.0.0", None),
+        ];
+        let before = crate::duration::parse_into_timestamp("2025-06-01").unwrap();
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+
+        for forge in ["gitlab", "forgejo"] {
+            let mut server = mockito::Server::new_async().await;
+            for (tag, date) in releases {
+                let path = if forge == "gitlab" {
+                    format!(r"^/projects/.+/releases/{}$", regex::escape(tag))
+                } else {
+                    format!(r"^/repos/.+/releases/tags/{}$", regex::escape(tag))
+                };
+                let mock = server.mock("GET", mockito::Matcher::Regex(path));
+                match date {
+                    Some(date) => {
+                        let body = if forge == "gitlab" {
+                            gitlab_release(tag, date)
+                        } else {
+                            forgejo_release(tag, date)
+                        };
+                        mock.with_header("content-type", "application/json")
+                            .with_body(body.to_string())
+                    }
+                    None => mock.with_status(404),
+                }
+                .create_async()
+                .await;
+            }
+            let backend = if forge == "gitlab" {
+                create_test_gitlab_backend()
+            } else {
+                create_test_forgejo_backend()
+            };
+            let mut raw = ToolVersionOptions::default();
+            raw.opts
+                .insert("api_url".into(), toml::Value::String(server.url()));
+            let opts = backend.options(&raw);
+            let repo = format!("test/twin-tags-under-cutoff-{forge}");
+            let installed_from = async |requested: &str, version: &str| {
+                let request = ToolRequest::new(
+                    backend.ba.clone(),
+                    requested,
+                    crate::toolset::ToolSource::Argument,
+                )
+                .unwrap();
+                let mut tv = ToolVersion::new(request, version.to_string());
+                tv.before_date = Some(before);
+                backend
+                    .resolve_asset_url_for_target(&tv, &opts, &repo, &target)
+                    .await
+                    .map(|asset| asset.url)
+            };
+
+            // The cutoff chose 2.0.0 by the old release, so that one is installed.
+            for requested in ["latest", "2"] {
+                assert_eq!(
+                    installed_from(requested, "2.0.0").await.unwrap(),
+                    asset_url("2.0.0"),
+                    "{forge} {requested}"
+                );
+            }
+            // A request that names the version is not subject to the cutoff.
+            assert_eq!(
+                installed_from("2.0.0", "2.0.0").await.unwrap(),
+                asset_url("v2.0.0"),
+                "{forge} exact"
+            );
+            assert_eq!(
+                installed_from("3.0.0", "3.0.0").await.unwrap(),
+                asset_url("v3.0.0"),
+                "{forge} exact"
+            );
+            // A version whose only release is too new is refused, not installed.
+            let err = installed_from("latest", "3.0.0").await.unwrap_err();
+            assert!(
+                err.to_string().contains("refusing to install")
+                    && err.to_string().contains("release v3.0.0 was published"),
+                "{forge}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_release_hidden_by_the_cutoff_does_not_stop_the_search_with_its_checksum_file() {
+        // `v2.0.0` is tried first and is newer than the cutoff, and its checksum
+        // file cannot be downloaded. The cutoff chose 2.0.0 by the old `2.0.0`
+        // release, which must still be found.
+        let asset = "tool-linux-x64.tar.gz";
+        let sidecar = format!("{asset}.sha256");
+        let before = crate::duration::parse_into_timestamp("2025-06-01").unwrap();
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        for forge in ["gitlab", "forgejo"] {
+            let mut server = mockito::Server::new_async().await;
+            let server_url = server.url();
+            let file_url = |tag: &str, name: &str| format!("{server_url}/files/{tag}/{name}");
+            let release = |tag: &str, date: &str, files: &[&str]| {
+                if forge == "gitlab" {
+                    serde_json::json!({
+                        "tag_name": tag,
+                        "description": null,
+                        "created_at": date,
+                        "released_at": date,
+                        "assets": { "sources": [], "links": files.iter().map(|name| serde_json::json!({
+                            "id": 1,
+                            "name": name,
+                            "url": file_url(tag, name),
+                            "direct_asset_url": file_url(tag, name),
+                            "link_type": "package",
+                        })).collect::<Vec<_>>() },
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": 1,
+                        "tag_name": tag,
+                        "draft": false,
+                        "prerelease": false,
+                        "created_at": date,
+                        "assets": files.iter().map(|name| serde_json::json!({
+                            "id": 1,
+                            "name": name,
+                            "uuid": name,
+                            "browser_download_url": file_url(tag, name),
+                        })).collect::<Vec<_>>(),
+                    })
+                }
+            };
+            for (tag, date, files) in [
+                ("2.0.0", "2021-01-10T00:00:00Z", vec![asset]),
+                (
+                    "v2.0.0",
+                    "2025-06-02T00:00:00Z",
+                    vec![asset, sidecar.as_str()],
+                ),
+            ] {
+                let path = if forge == "gitlab" {
+                    format!(r"^/projects/.+/releases/{}$", regex::escape(tag))
+                } else {
+                    format!(r"^/repos/.+/releases/tags/{}$", regex::escape(tag))
+                };
+                server
+                    .mock("GET", mockito::Matcher::Regex(path))
+                    .with_header("content-type", "application/json")
+                    .with_body(release(tag, date, &files).to_string())
+                    .create_async()
+                    .await;
+            }
+            server
+                .mock("GET", mockito::Matcher::Regex(r"\.sha256$".into()))
+                .with_status(500)
+                .create_async()
+                .await;
+            let backend = if forge == "gitlab" {
+                create_test_gitlab_backend()
+            } else {
+                create_test_forgejo_backend()
+            };
+            let mut raw = ToolVersionOptions::default();
+            raw.opts
+                .insert("api_url".into(), toml::Value::String(server.url()));
+            let opts = backend.options(&raw);
+            let repo = format!("test/hidden-twin-checksum-{forge}");
+            let installed_from = async |requested: &str| {
+                let request = ToolRequest::new(
+                    backend.ba.clone(),
+                    requested,
+                    crate::toolset::ToolSource::Argument,
+                )
+                .unwrap();
+                let mut tv = ToolVersion::new(request, "2.0.0".to_string());
+                tv.before_date = Some(before);
+                backend
+                    .resolve_asset_url_for_target(&tv, &opts, &repo, &target)
+                    .await
+                    .map(|asset| asset.url)
+            };
+
+            assert_eq!(
+                installed_from("latest")
+                    .await
+                    .unwrap_or_else(|e| panic!("{forge}: {e:#}")),
+                file_url("2.0.0", asset),
+                "{forge}"
+            );
+            // Named exactly, the version is installed from `v2.0.0`, and its
+            // unreadable checksum file still fails the install.
+            let err = installed_from("2.0.0").await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cannot verify tool-linux-x64.tar.gz"),
+                "{forge}: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pinned_checksum_installs_when_the_release_checksum_file_cannot_be_read() {
+        let pin = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        for forge in ["gitlab", "forgejo"] {
+            let mut server = mockito::Server::new_async().await;
+            let asset = "tool-linux-x64.tar.gz";
+            let sidecar = format!("{asset}.sha256");
+            let server_url = server.url();
+            let file_url = |name: &str| format!("{server_url}/files/{forge}/{name}");
+            let release = if forge == "gitlab" {
+                serde_json::json!({
+                    "tag_name": "v1.0.0",
+                    "description": null,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "released_at": "2024-01-01T00:00:00Z",
+                    "assets": { "sources": [], "links": ([asset, sidecar.as_str()].map(|name| serde_json::json!({
+                        "id": 1,
+                        "name": name,
+                        "url": file_url(name),
+                        "direct_asset_url": file_url(name),
+                        "link_type": "package",
+                    }))) },
+                })
+            } else {
+                serde_json::json!({
+                    "id": 1,
+                    "tag_name": "v1.0.0",
+                    "draft": false,
+                    "prerelease": false,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "assets": ([(asset, "a"), (sidecar.as_str(), "s")].map(|(name, uuid)| serde_json::json!({
+                        "id": 1,
+                        "name": name,
+                        "uuid": uuid,
+                        "browser_download_url": file_url(name),
+                    }))),
+                })
+            };
+            let path = if forge == "gitlab" {
+                r"^/projects/.+/releases/v1\.0\.0$"
+            } else {
+                r"^/repos/.+/releases/tags/v1\.0\.0$"
+            };
+            server
+                .mock("GET", mockito::Matcher::Regex(path.into()))
+                .with_header("content-type", "application/json")
+                .with_body(release.to_string())
+                .create_async()
+                .await;
+            server
+                .mock("GET", mockito::Matcher::Regex(path.replace(r"/v1", "/1")))
+                .with_status(404)
+                .create_async()
+                .await;
+            // Every download of the checksum file fails, however it is asked for.
+            server
+                .mock(
+                    "GET",
+                    mockito::Matcher::Regex(r"\.sha256$|/attachments/s$".into()),
+                )
+                .with_status(404)
+                .create_async()
+                .await;
+            let backend = if forge == "gitlab" {
+                create_test_gitlab_backend()
+            } else {
+                create_test_forgejo_backend()
+            };
+            let repo = format!("test/unreadable-checksum-file-{forge}");
+            let resolve = async |checksum_option: Option<&str>, lock_pin: Option<&str>| {
+                let mut raw = ToolVersionOptions::default();
+                raw.opts
+                    .insert("api_url".into(), toml::Value::String(server.url()));
+                if let Some(checksum) = checksum_option {
+                    raw.opts
+                        .insert("checksum".into(), toml::Value::String(checksum.into()));
+                }
+                let opts = backend.options(&raw);
+                let request = ToolRequest::new(
+                    backend.ba.clone(),
+                    "1.0.0",
+                    crate::toolset::ToolSource::Argument,
+                )
+                .unwrap();
+                let mut tv = ToolVersion::new(request, "1.0.0".to_string());
+                if let Some(checksum) = lock_pin {
+                    tv.lock_platforms.insert(
+                        target.to_key(),
+                        crate::lockfile::PlatformInfo {
+                            checksum: Some(checksum.to_string()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                backend
+                    .resolve_asset_url_for_target(&tv, &opts, &repo, &target)
+                    .await
+            };
+
+            let err = resolve(None, None).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cannot verify tool-linux-x64.tar.gz"),
+                "{forge}: {err:#}"
+            );
+            for (option, lock) in [(Some(pin), None), (None, Some(pin))] {
+                let asset = resolve(option, lock)
+                    .await
+                    .unwrap_or_else(|e| panic!("{forge} {option:?} {lock:?}: {e:#}"));
+                assert_eq!(asset.url, file_url("tool-linux-x64.tar.gz"), "{forge}");
+                assert_eq!(asset.digest, None, "{forge}");
+            }
+
+            // An additional asset is pinned by the checksum mise.lock keeps at
+            // its pattern's position, with no URL as in an untrusted lockfile.
+            let resolve_additional = async |lock_pin: Option<&str>| {
+                let mut raw = ToolVersionOptions::default();
+                raw.opts
+                    .insert("api_url".into(), toml::Value::String(server.url()));
+                raw.opts.insert(
+                    "additional_asset_patterns".into(),
+                    toml::Value::String(asset.into()),
+                );
+                let opts = backend.options(&raw);
+                let request = ToolRequest::new(
+                    backend.ba.clone(),
+                    "1.0.0",
+                    crate::toolset::ToolSource::Argument,
+                )
+                .unwrap();
+                let mut tv = ToolVersion::new(request, "1.0.0".to_string());
+                tv.lock_platforms.insert(
+                    target.to_key(),
+                    crate::lockfile::PlatformInfo {
+                        additional_artifacts: vec![crate::lockfile::ArtifactInfo {
+                            checksum: lock_pin.map(str::to_string),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                backend
+                    .resolve_asset_url_for_target_with_pattern(
+                        &tv,
+                        &opts,
+                        &repo,
+                        &target,
+                        Some(asset),
+                    )
+                    .await
+            };
+            let err = resolve_additional(None).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cannot verify tool-linux-x64.tar.gz"),
+                "{forge}: {err:#}"
+            );
+            let additional = resolve_additional(Some(pin))
+                .await
+                .unwrap_or_else(|e| panic!("{forge} additional: {e:#}"));
+            assert_eq!(additional.url, file_url(asset), "{forge}");
+            assert_eq!(additional.digest, None, "{forge}");
+        }
+    }
+
     #[test]
     fn test_release_tag_from_download_url() {
         let repo = "https://github.com/kubernetes-sigs/kustomize";
@@ -3869,11 +5783,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_web_url_base_drops_api_url_credentials() {
+        for (backend, api_url, expected) in [
+            (
+                create_test_backend(),
+                "https://ci:s3cret@ghe.example.com/api/v3",
+                "https://ghe.example.com/test/repo",
+            ),
+            (
+                create_test_backend(),
+                "https://ci:s3cret@api.github.com",
+                "https://github.com/test/repo",
+            ),
+            (
+                create_test_gitlab_backend(),
+                "https://ci:s3cret@gitlab.example.com/api/v4",
+                "https://gitlab.example.com/test/repo",
+            ),
+            (
+                create_test_forgejo_backend(),
+                "https://ci:s3cret@forgejo.example.com/api/v1",
+                "https://forgejo.example.com/test/repo",
+            ),
+            (
+                create_test_backend(),
+                "https://ghe.example.com/api/v3",
+                "https://ghe.example.com/test/repo",
+            ),
+        ] {
+            assert_eq!(backend.web_url_base(api_url, "test/repo"), expected);
+        }
+    }
+
     fn create_test_backend() -> UnifiedGitBackend {
         UnifiedGitBackend::from_arg(BackendArg::new(
             "github:test/repo".to_string(),
             Some("github:test/repo".to_string()),
         ))
+    }
+
+    /// Legacy `{placeholder}`s in a pattern whose text the config-load render escaped are
+    /// substituted, and the escaped text renders back to the data it was.
+    #[test]
+    fn test_legacy_placeholders_render_escaped_data_back() {
+        let tv = ToolVersion::new(
+            crate::toolset::ToolRequest::new(
+                std::sync::Arc::new(BackendArg::from("github:example/tool")),
+                "2.3.0",
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap(),
+            "2.3.0".into(),
+        );
+        let target = PlatformTarget::new(crate::platform::Platform::parse("macos-x64").unwrap());
+        let data = crate::tera::escape_template_syntax("a{{b{%c");
+        assert_eq!(
+            template_string_for_target(
+                &format!("{data}/tool-{{version}}-{{darwin_os}}-{{x86_64_arch}}.tgz"),
+                &tv,
+                &target
+            ),
+            "a{{b{%c/tool-2.3.0-darwin-x86_64.tgz"
+        );
+        assert_eq!(
+            template_string_for_target("tool-{version}-{os}-{amd64_arch}", &tv, &target),
+            "tool-2.3.0-macos-amd64"
+        );
+    }
+
+    /// The GitHub backend renders its patterns with Tera 2 whatever `tera_v1` says, so the
+    /// legacy placeholder scan reads a `\"` in a string as Tera 2 does, as an escaped quote.
+    #[test]
+    fn test_legacy_placeholder_scan_follows_tera_2_under_tera_v1() {
+        let _settings = crate::test::SettingsGuard::lock();
+        Settings::override_with(|settings| settings.tera_v1 = Some(true)).unwrap();
+        let tv = ToolVersion::new(
+            crate::toolset::ToolRequest::new(
+                std::sync::Arc::new(BackendArg::from("github:example/tool")),
+                "2.3.0",
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap(),
+            "2.3.0".into(),
+        );
+        let target = PlatformTarget::new(crate::platform::Platform::parse("macos-x64").unwrap());
+        assert_eq!(
+            template_string_for_target(r#"{{ "a\" }}{version}" }}-{version}"#, &tv, &target),
+            r#"a" }}{version}-2.3.0"#
+        );
     }
 
     fn create_test_gitlab_backend() -> UnifiedGitBackend {
@@ -4339,6 +6337,29 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         );
     }
 
+    /// A libc token in the tool's own name must not rank the provenance files, in either
+    /// listing order, when no sidecar is named after the archive.
+    #[test]
+    fn test_slsa_provenance_ignores_libc_in_the_tool_name() {
+        let picker = AssetPicker::with_libc(
+            "linux".to_string(),
+            "x86_64".to_string(),
+            Some("musl".to_string()),
+        )
+        .with_preferred_name("gnu-tool");
+        let gnu = "gnu-tool-linux-x64-gnu.intoto.jsonl".to_string();
+        let musl = "gnu-tool-linux-x64-musl.intoto.jsonl".to_string();
+        for assets in [
+            vec![gnu.clone(), musl.clone()],
+            vec![musl.clone(), gnu.clone()],
+        ] {
+            assert_eq!(
+                pick_slsa_provenance(&picker, &assets, "gnu-tool-linux-x64-musl.tar.gz").as_deref(),
+                Some(musl.as_str())
+            );
+        }
+    }
+
     /// An artifact whose name looks like provenance must not be offered as its own
     /// provenance: downloading it a second time would replace the verified file.
     #[test]
@@ -4786,6 +6807,64 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
     }
 
     #[test]
+    fn test_attestation_tags_must_name_the_version() {
+        let backend = create_test_backend();
+        let tv = |version: &str| {
+            let backend_arg = Arc::new(BackendArg::new(
+                "github:test/repo".to_string(),
+                Some("github:test/repo".to_string()),
+            ));
+            let source = crate::toolset::ToolSource::Unknown;
+            let request = ToolRequest::new(backend_arg, version, source).unwrap();
+            ToolVersion::new(request, version.to_string())
+        };
+        let asset = |tag: &str| ReleaseAsset {
+            name: "tool-linux.tar.gz".to_string(),
+            url: format!("https://github.com/test/repo/releases/download/{tag}/tool-linux.tar.gz"),
+            url_api: String::new(),
+            digest: None,
+            release_tag: None,
+        };
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let tags = |options: &[(&str, &str)], version: &str, tag: &str| {
+            let mut opts = ToolVersionOptions::default();
+            for (key, value) in options {
+                opts.opts
+                    .insert(key.to_string(), toml::Value::String(value.to_string()));
+            }
+            let opts = backend.options(&opts);
+            let api_url = opts.api_url();
+            backend.attestation_tags(&tv(version), &opts, &api_url, &asset(tag), &target)
+        };
+        let spellings = ["v1.0.0", "1.0.0", "repo@1.0.0", "test/repo@1.0.0"];
+
+        assert_eq!(tags(&[], "1.0.0", "v1.0.0"), spellings);
+        // A URL that names another version adds no tag for 1.0.0: accepting
+        // it would let 0.9.0's attestation pass.
+        assert_eq!(tags(&[], "1.0.0", "v0.9.0"), spellings);
+        assert_eq!(tags(&[], "1.0.0", "build-42"), spellings);
+        // A tag that spells the version another way is added.
+        let prefixed = tags(&[("version_prefix", "release-")], "1.0.0", "v1.0.0");
+        assert_eq!(prefixed.last().unwrap(), "v1.0.0");
+        // So is the tag in a URL that the tool's options wrote for the platform.
+        let url = asset("build-42").url;
+        let with_url = tags(&[("platform_linux_x64_url", &url)], "1.0.0", "build-42");
+        assert_eq!(with_url.last().unwrap(), "build-42");
+        // That option vouches for its own URL only: an asset URL from a
+        // lockfile or a release listing that names another tag adds nothing.
+        let elsewhere = tags(&[("platform_linux_x64_url", &url)], "1.0.0", "v0.9.0");
+        assert!(!elsewhere.contains(&"v0.9.0".to_string()), "{elsewhere:?}");
+        assert_eq!(elsewhere.last().unwrap(), "build-42");
+        // The option's tag is read after rendering it for the version.
+        let templated =
+            "https://github.com/test/repo/releases/download/nightly-{{ version }}/tool.tar.gz";
+        let rendered = tags(&[("platform_linux_x64_url", templated)], "1.0.0", "v0.9.0");
+        assert_eq!(rendered.last().unwrap(), "nightly-1.0.0");
+        // Nothing spells `latest`.
+        assert!(tags(&[], "latest", "v1.0.0").is_empty());
+    }
+
+    #[test]
     fn test_matching_options_are_install_time_keys() {
         // `matching`/`matching_regex` must be install-time-only keys so a stale
         // cached filter from a prior install can't silently override what's in
@@ -4838,6 +6917,146 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_libc_option_is_validated_and_locked() {
+        let linux = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let libc_opts = |value: &str| {
+            let mut opts = ToolVersionOptions::default();
+            opts.opts
+                .insert("libc".to_string(), toml::Value::String(value.to_string()));
+            opts
+        };
+        let backend = create_test_backend();
+        let glibc = libc_opts("glibc");
+        assert_eq!(backend.options(&glibc).libc().unwrap(), Some("gnu"));
+        assert_eq!(
+            backend.options(&glibc).lockfile_options(&linux).get("libc"),
+            Some(&"gnu".to_string())
+        );
+        let musl = libc_opts("musl");
+        assert_eq!(
+            backend.options(&musl).lockfile_options(&linux).get("libc"),
+            Some(&"musl".to_string())
+        );
+        let unset = ToolVersionOptions::default();
+        assert!(
+            !backend
+                .options(&unset)
+                .lockfile_options(&linux)
+                .contains_key("libc")
+        );
+
+        let bad = libc_opts("uclibc");
+        let err = backend.options(&bad).libc().unwrap_err();
+        assert!(
+            err.to_string().contains("invalid github `libc` option"),
+            "{err}"
+        );
+        let gitlab = UnifiedGitBackend::from_arg(BackendArg::from("gitlab:o/r"));
+        let err = gitlab.options(&bad).libc().unwrap_err();
+        assert!(
+            err.to_string().contains("invalid gitlab `libc` option"),
+            "{err}"
+        );
+        // Locking fails rather than dropping the option, so an older entry without it
+        // cannot match and hand the install its URL.
+        let mut request = ToolRequest::new(
+            backend.ba().clone(),
+            "1.0.0",
+            crate::toolset::ToolSource::Unknown,
+        )
+        .unwrap();
+        request.set_options(bad.clone());
+        let err = backend
+            .resolve_lockfile_options(&request, &linux)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid github `libc` option"),
+            "{err}"
+        );
+        assert!(
+            !backend
+                .options(&bad)
+                .lockfile_options(&linux)
+                .contains_key("libc")
+        );
+
+        // Provenance follows the libc the picked archive names. When it names none, the
+        // tool's libc applies, except when `asset_pattern` or a `url` picked the binary.
+        let provenance_libc = |opts: &ToolVersionOptions, explicit: bool, asset: &str| {
+            backend
+                .options(opts)
+                .libc_for_provenance(&linux, explicit, asset, &backend.preferred_asset_name())
+                .unwrap()
+        };
+        assert_eq!(
+            provenance_libc(&musl, false, "tool-linux-musl.tar.gz").as_deref(),
+            Some("musl")
+        );
+        assert_eq!(
+            provenance_libc(&musl, true, "tool-linux-gnu.tar.gz").as_deref(),
+            Some("gnu")
+        );
+        assert_eq!(provenance_libc(&musl, true, "tool-linux.tar.gz"), None);
+        assert_eq!(
+            provenance_libc(&musl, false, "tool-linux.tar.gz").as_deref(),
+            Some("musl")
+        );
+        // A direct platform `url` to a musl archive on a glibc host, with no sidecar named after
+        // it: the musl provenance still outranks the gnu one.
+        let mut direct = ToolVersionOptions::default();
+        direct.opts.insert(
+            "platform_linux_x64_url".to_string(),
+            toml::Value::String("https://example.com/tool-linux-musl.tar.gz".to_string()),
+        );
+        let libc = provenance_libc(&direct, false, "tool-linux-musl.tar.gz");
+        assert_eq!(libc.as_deref(), Some("musl"));
+        let picker = AssetPicker::with_libc("linux".to_string(), "x86_64".to_string(), libc);
+        let assets = vec![
+            "tool-linux-gnu.intoto.jsonl".to_string(),
+            "tool-linux-musl.intoto.jsonl".to_string(),
+        ];
+        assert_eq!(
+            pick_slsa_provenance(&picker, &assets, "tool-linux-musl.tar.gz").as_deref(),
+            Some("tool-linux-musl.intoto.jsonl")
+        );
+        let mut direct_plain = libc_opts("musl");
+        direct_plain.opts.insert(
+            "platform_linux_x64_url".to_string(),
+            toml::Value::String("https://example.com/tool.tar.gz".to_string()),
+        );
+        assert_eq!(provenance_libc(&direct_plain, false, "tool.tar.gz"), None);
+        let mut patterned = libc_opts("musl");
+        patterned.opts.insert(
+            "asset_pattern".to_string(),
+            toml::Value::String("tool-linux-gnu.tar.gz".to_string()),
+        );
+        assert_eq!(
+            provenance_libc(&patterned, false, "tool-linux-gnu.tar.gz").as_deref(),
+            Some("gnu")
+        );
+        // Without the option, an `asset_pattern` that picks the musl archive on a glibc
+        // host ranks the musl provenance first.
+        let mut musl_pattern = ToolVersionOptions::default();
+        musl_pattern.opts.insert(
+            "asset_pattern".to_string(),
+            toml::Value::String("tool-linux-musl.tar.gz".to_string()),
+        );
+        let libc = provenance_libc(&musl_pattern, false, "tool-linux-musl.tar.gz");
+        assert_eq!(libc.as_deref(), Some("musl"));
+        let picker = AssetPicker::with_libc("linux".to_string(), "x86_64".to_string(), libc);
+        let assets = vec![
+            "tool-linux-gnu.tar.gz".to_string(),
+            "tool-linux-gnu.tar.gz.intoto.jsonl".to_string(),
+            "tool-linux-musl.tar.gz".to_string(),
+            "tool-linux-musl.tar.gz.intoto.jsonl".to_string(),
+        ];
+        assert_eq!(
+            pick_slsa_provenance(&picker, &assets, "tool-linux-musl.tar.gz").as_deref(),
+            Some("tool-linux-musl.tar.gz.intoto.jsonl")
+        );
     }
 
     #[test]
@@ -5050,7 +7269,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             backend
                 .options(&opts)
                 .matching_for_provenance(&macos, false),
-            (Some("oxlint"), Some("^oxlint-"))
+            (Some("oxlint".into()), Some("^oxlint-".into()))
         );
     }
 
@@ -5093,12 +7312,12 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
 
             // Accessors the three resolve_*_asset_url_for_target functions read.
             assert_eq!(
-                resolved.matching(),
+                resolved.matching().as_deref(),
                 Some("oxlint"),
                 "matching() must be readable for {backend_type:?}"
             );
             assert_eq!(
-                resolved.matching_regex(),
+                resolved.matching_regex().as_deref(),
                 Some("^oxlint-"),
                 "matching_regex() must be readable for {backend_type:?}"
             );
@@ -5277,5 +7496,173 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         assert!(!attestations_supported("https://ghe.example.com/api/v3"));
         assert!(!attestations_supported("https://gitlab.com/api/v4"));
         assert!(!attestations_supported("https://codeberg.org/api/v1"));
+    }
+
+    /// Seeds a GitLab token for 127.0.0.1 for the lifetime of the guard.
+    struct GitlabTokenGuard;
+
+    impl GitlabTokenGuard {
+        fn set(token: &str) -> Self {
+            let tokens = std::collections::HashMap::from([("127.0.0.1".to_string(), token.into())]);
+            *gitlab::test_support::TOKENS_FILE_OVERRIDE.write().unwrap() = Some(tokens);
+            Self
+        }
+    }
+
+    impl Drop for GitlabTokenGuard {
+        fn drop(&mut self) {
+            *gitlab::test_support::TOKENS_FILE_OVERRIDE.write().unwrap() = None;
+        }
+    }
+
+    /// A private GitLab project answers its browser URL with a login page, so
+    /// the checksum file must come from the API URL with the token. Otherwise
+    /// `mise lock` gets a 401 and downloads every archive just to hash it.
+    #[tokio::test]
+    async fn test_checksum_file_is_fetched_from_the_api_url_with_the_token() {
+        let _token = GitlabTokenGuard::set("glpat_checksum_test");
+        let mut server = mockito::Server::new_async().await;
+        let browser = server
+            .mock("GET", "/browser/SHA256SUMS")
+            .with_status(401)
+            .expect(0)
+            .create_async()
+            .await;
+        let api = server
+            .mock("GET", "/api/v4/files/SHA256SUMS")
+            .match_header("authorization", "Bearer glpat_checksum_test")
+            .with_body(format!("{} tool-linux.tar.gz\n", "a".repeat(64)))
+            .expect(1)
+            .create_async()
+            .await;
+        let assets = vec![
+            Asset::new(
+                "tool-linux.tar.gz",
+                format!("{}/browser/tool", server.url()),
+            )
+            .with_api_url(format!("{}/api/v4/files/tool", server.url())),
+            Asset::new("SHA256SUMS", format!("{}/browser/SHA256SUMS", server.url()))
+                .with_api_url(format!("{}/api/v4/files/SHA256SUMS", server.url())),
+        ];
+        let source = ForgeChecksumSource {
+            backend: &create_test_gitlab_backend(),
+            api_url: format!("{}/api/v4", server.url()),
+        };
+        let result = ChecksumFetcher::new(&assets)
+            .fetch_checksum_for("tool-linux.tar.gz", &source)
+            .await
+            .unwrap()
+            .expect("checksum is found");
+        assert_eq!(
+            result.to_string_formatted(),
+            format!("sha256:{}", "a".repeat(64))
+        );
+        api.assert_async().await;
+        browser.assert_async().await;
+    }
+
+    /// A GitLab release link can point anywhere, such as at the contents API of
+    /// a GitHub Enterprise Server, where the GitHub token reads by host alone.
+    /// The checksum file ends up in `mise.lock`, so it is fetched with the
+    /// release forge's own headers only.
+    #[test]
+    fn test_checksum_file_a_release_links_elsewhere_gets_no_github_token() {
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+
+        struct GithubTokenGuard;
+        impl Drop for GithubTokenGuard {
+            fn drop(&mut self) {
+                *crate::github::test_support::TOKENS_FILE_OVERRIDE
+                    .write()
+                    .unwrap() = None;
+            }
+        }
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut partial = SettingsPartial::empty();
+        partial.github.enterprise_hosts = Some(vec!["127.0.0.1".to_string()]);
+        Settings::reset(Some(partial));
+        let tokens = std::collections::HashMap::from([(
+            "127.0.0.1".to_string(),
+            "ghp_operator".to_string(),
+        )]);
+        *crate::github::test_support::TOKENS_FILE_OVERRIDE
+            .write()
+            .unwrap() = Some(tokens);
+        let _token = GithubTokenGuard;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut server = mockito::Server::new_async().await;
+                let path = "/api/v3/repos/owner/private/contents/SHA256SUMS";
+                let linked = server
+                    .mock("GET", path)
+                    .match_header("authorization", mockito::Matcher::Missing)
+                    .with_body(format!("{} tool-linux.tar.gz\n", "c".repeat(64)))
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let assets = vec![
+                    Asset::new("tool-linux.tar.gz", "https://gitlab.example/tool"),
+                    Asset::new("SHA256SUMS", format!("{}{path}", server.url())),
+                ];
+                let source = ForgeChecksumSource {
+                    backend: &create_test_gitlab_backend(),
+                    api_url: "https://gitlab.example/api/v4".to_string(),
+                };
+                // A project tool's scope, so a developer's netrc entry for
+                // 127.0.0.1 cannot add an Authorization header of its own.
+                let fetch = ChecksumFetcher::new(&assets);
+                let result = mise_util::untrusted_hosts::with_tool_scope(
+                    false,
+                    fetch.fetch_checksum_for("tool-linux.tar.gz", &source),
+                )
+                .await
+                .unwrap()
+                .expect("checksum is found");
+                assert_eq!(
+                    result.to_string_formatted(),
+                    format!("sha256:{}", "c".repeat(64))
+                );
+                linked.assert_async().await;
+            });
+    }
+
+    /// An asset with no API URL, such as one on a public project's release
+    /// page, is fetched from its browser URL as before.
+    #[tokio::test]
+    async fn test_checksum_file_without_an_api_url_uses_the_browser_url() {
+        let mut server = mockito::Server::new_async().await;
+        let browser = server
+            .mock("GET", "/browser/SHA256SUMS")
+            .with_body(format!("{} tool-linux.tar.gz\n", "b".repeat(64)))
+            .expect(1)
+            .create_async()
+            .await;
+        let assets = vec![
+            Asset::new(
+                "tool-linux.tar.gz",
+                format!("{}/browser/tool", server.url()),
+            ),
+            Asset::new("SHA256SUMS", format!("{}/browser/SHA256SUMS", server.url())),
+        ];
+        let source = ForgeChecksumSource {
+            backend: &create_test_gitlab_backend(),
+            api_url: format!("{}/api/v4", server.url()),
+        };
+        let result = ChecksumFetcher::new(&assets)
+            .fetch_checksum_for("tool-linux.tar.gz", &source)
+            .await
+            .unwrap()
+            .expect("checksum is found");
+        assert_eq!(
+            result.to_string_formatted(),
+            format!("sha256:{}", "b".repeat(64))
+        );
+        browser.assert_async().await;
     }
 }

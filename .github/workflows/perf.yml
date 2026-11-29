@@ -55,7 +55,7 @@ jobs:
 
       # Compile inside the pinned job container. mise's cache remains disabled:
       # mbx uses the appliance-local content-addressed store mounted above.
-      - uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           cache: false
         env:

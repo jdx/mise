@@ -81,8 +81,16 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// it. Returns the entry's index, or an error when it could not be written
 /// to disk (the caller decides whether to proceed).
 pub(crate) fn record(entry: JournalEntry) -> Result<Option<u32>> {
+    Ok(record_all(vec![entry])?.map(|seqs| seqs.start))
+}
+
+/// [`record`] for several entries, persisted with one write. Persisting the
+/// pending record rewrites all of it and syncs it, so an entry per write
+/// costs the square of the journal's length. Returns the indices the entries
+/// were given, or nothing when no operation is open.
+pub(crate) fn record_all(entries: Vec<JournalEntry>) -> Result<Option<std::ops::Range<u32>>> {
     match started() {
-        Some(shared) => lock_unpoisoned(&shared).record(entry).map(Some),
+        Some(shared) => lock_unpoisoned(&shared).record_all(entries).map(Some),
         None => Ok(None),
     }
 }
@@ -207,7 +215,7 @@ impl OperationScope {
     }
 
     pub async fn begin_kind(kind: OperationKind, command: &str, dry_run: bool) -> Result<Self> {
-        Self::begin_with_wait(kind, command, dry_run, OPERATION_LOCK_WAIT, false).await
+        Self::begin_with_wait(kind, command, dry_run, operation_lock_wait(), false).await
     }
 
     /// The watcher retries contention later rather than delaying its event loop.
@@ -230,7 +238,7 @@ impl OperationScope {
             OperationKind::Apply,
             "bootstrap --adopt --replace-history",
             false,
-            OPERATION_LOCK_WAIT,
+            operation_lock_wait(),
             true,
         )
         .await
@@ -353,7 +361,8 @@ impl OperationScope {
                 return;
             }
         }
-        let started = tokio::task::spawn_blocking(|| open_lazy(OPERATION_LOCK_WAIT)).await;
+        let wait = operation_lock_wait();
+        let started = tokio::task::spawn_blocking(move || open_lazy(wait)).await;
         match started {
             Ok(Ok(true)) => {}
             // an earlier write already ran without a journal; no second try
@@ -668,7 +677,8 @@ impl Writer {
         draft.protective = true;
         // A tree equal to the newest checkpoint's is already protected by it:
         // the operation's `before` points there instead of recording a copy.
-        draft.skip_unchanged = self.kind() == OperationKind::Bootstrap;
+        draft.skip_unchanged =
+            matches!(self.kind(), OperationKind::Bootstrap | OperationKind::Apply);
         // Restoration must protect the actual selected live files, including
         // unsaved manual entries, without saving unrelated manual edits.
         draft.explicit_paths = paths.to_vec();
@@ -732,39 +742,49 @@ impl Writer {
             .expect("an operation record always has an operation")
     }
 
-    fn record(&mut self, entry: JournalEntry) -> Result<u32> {
-        let seq = self.operation().journal.len() as u32;
-        self.operation_mut().journal.push(entry);
+    fn record_all(&mut self, entries: Vec<JournalEntry>) -> Result<std::ops::Range<u32>> {
+        let first = self.operation().journal.len() as u32;
+        if entries.is_empty() {
+            return Ok(first..first);
+        }
+        self.operation_mut().journal.extend(entries);
+        let seqs = first..self.operation().journal.len() as u32;
         self.write_pending()
             .map_err(|err| eyre::eyre!("could not persist the operation journal: {err:#}"))?;
-        if self.kind() == OperationKind::Bootstrap
-            && let Some((_, before)) = &self.before
-            && let JournalEntry::PathChanged { path, prior, .. } =
-                &self.operation().journal[seq as usize]
-        {
-            match self.store.protect_manual_preimage(
-                before,
-                &self.tracked,
-                path,
-                prior,
-                &self.operation().journal[..seq as usize],
-            ) {
-                Ok(Some(entry)) => {
-                    self.operation_mut().before = Some(entry.checkpoint.uuid.clone());
-                    self.before = Some((entry.id, entry.checkpoint.uuid));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(
-                        "history: cannot preserve the operation's manual-file preimage: {err:#}; historical undo will be unavailable"
-                    );
-                    self.before = None;
-                    self.operation_mut().before = None;
+        let mut protected = false;
+        for seq in seqs.clone() {
+            if self.kind() == OperationKind::Bootstrap
+                && let Some((_, before)) = &self.before
+                && let JournalEntry::PathChanged { path, prior, .. } =
+                    &self.operation().journal[seq as usize]
+            {
+                protected = true;
+                match self.store.protect_manual_preimage(
+                    before,
+                    &self.tracked,
+                    path,
+                    prior,
+                    &self.operation().journal[..seq as usize],
+                ) {
+                    Ok(Some(entry)) => {
+                        self.operation_mut().before = Some(entry.checkpoint.uuid.clone());
+                        self.before = Some((entry.id, entry.checkpoint.uuid));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            "history: cannot preserve the operation's manual-file preimage: {err:#}; historical undo will be unavailable"
+                        );
+                        self.before = None;
+                        self.operation_mut().before = None;
+                    }
                 }
             }
+        }
+        if protected {
             self.write_pending()?;
         }
-        Ok(seq)
+        Ok(seqs)
     }
 
     fn write_pending(&self) -> Result<()> {
@@ -826,11 +846,13 @@ impl Writer {
         draft.uuid = Some(checkpoint.uuid.clone());
         draft.labels = checkpoint.labels.clone();
         draft.operation = Some(operation.clone());
-        // A bootstrap that succeeded without changing anything leaves no
-        // trace worth a snapshot: the tree matches the checkpoint before it.
-        draft.skip_unchanged = self.kind() == OperationKind::Bootstrap
-            && operation.status == OperationStatus::Completed
-            && operation.journal.is_empty();
+        // A bootstrap or pull that succeeded without changing anything leaves
+        // no trace worth a snapshot: the tree matches the checkpoint before
+        // it, which for a pull is the merge it adopted.
+        draft.skip_unchanged =
+            matches!(self.kind(), OperationKind::Bootstrap | OperationKind::Apply)
+                && operation.status == OperationStatus::Completed
+                && operation.journal.is_empty();
         draft.explicit_paths = self.promote.clone();
         // Bootstrap writes are explicit saves of the paths it actually
         // changed, including manual-save destinations. Do not promote
@@ -915,7 +937,7 @@ fn would_record(state_dir: &Path, tracked: &TrackedSet, kind: OperationKind) -> 
 /// own (an explicit save) holds this for its duration too, so it never
 /// interleaves with a bootstrap, rollback, or undo.
 pub fn take_operation_lock(store: &Store, tracked: &TrackedSet) -> Result<fslock::LockFile> {
-    take_operation_lock_with_wait(store, tracked, OPERATION_LOCK_WAIT)
+    take_operation_lock_with_wait(store, tracked, operation_lock_wait())
 }
 
 /// Network synchronization may skip a capture while a write operation owns
@@ -985,6 +1007,31 @@ impl std::fmt::Display for OperationLockBusy {
 
 impl std::error::Error for OperationLockBusy {}
 
+/// The operation lock, held without recording anything. For a step that must
+/// not overlap a history operation but cannot open a scope, such as a pull of
+/// the config the scope would have to read. Released on drop.
+pub struct OperationLockGuard {
+    _lock: Option<fslock::LockFile>,
+}
+
+/// Waits for the operation lock for `history.lock_wait` like a scope does,
+/// and fails with the same error when another operation still holds it. Run
+/// inside an operation of a parent mise, it takes nothing: the parent holds
+/// the lock and waits for this process, as with `OperationScope::begin`.
+pub async fn hold_operation_lock() -> Result<OperationLockGuard> {
+    if std::env::var_os(ENV_VAR).is_some() {
+        debug!("history: attached to the parent mise operation");
+        return Ok(OperationLockGuard { _lock: None });
+    }
+    let wait = operation_lock_wait();
+    let lock = tokio::task::spawn_blocking(move || {
+        let store = Store::open_in(&super::local::root())?;
+        acquire_operation_lock(&store, wait)
+    })
+    .await??;
+    Ok(OperationLockGuard { _lock: Some(lock) })
+}
+
 fn acquire_operation_lock(store: &Store, wait: std::time::Duration) -> Result<fslock::LockFile> {
     let state_dir = store.state_dir();
     let path = store::operation_lock_in(state_dir);
@@ -1014,8 +1061,24 @@ fn acquire_operation_lock(store: &Store, wait: std::time::Duration) -> Result<fs
     Ok(lock)
 }
 
-/// How long an operation waits for a running one, and how often it looks.
-const OPERATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an operation waits for a running one (`history.lock_wait`), and
+/// how often it looks. An unreadable value falls back to the default rather
+/// than failing a command that only wanted to save.
+fn operation_lock_wait() -> std::time::Duration {
+    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(30);
+    match parse_lock_wait(&Settings::get().history.lock_wait) {
+        Ok(wait) => wait,
+        Err(err) => {
+            warn!("history.lock_wait: {err}; using {DEFAULT:?}");
+            DEFAULT
+        }
+    }
+}
+
+fn parse_lock_wait(value: &str) -> Result<std::time::Duration> {
+    const MAX: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    Ok(mise_util::duration::parse_duration(value)?.min(MAX))
+}
 const OPERATION_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Closes the pending records of operations that died. Only the holder of
@@ -1207,6 +1270,54 @@ fn outcome_trigger(kind: OperationKind) -> Trigger {
 mod tests {
     use super::*;
     use crate::history::shadow::HistoryRepo;
+
+    #[test]
+    fn a_batch_of_entries_is_persisted_with_one_write() -> Result<()> {
+        use super::super::journal::{Capture, PathSnapshot};
+
+        let temp = tempfile::tempdir()?;
+        let live = temp.path().join("live");
+        let mut writer = Writer::begin(
+            temp.path(),
+            OperationKind::Apply,
+            "apply",
+            TrackedSet::default(),
+            std::time::Duration::ZERO,
+            false,
+        )?;
+        let entries: Vec<_> = (0..50)
+            .map(|i| JournalEntry::PathChanged {
+                part: "files".into(),
+                item: format!("item {i}"),
+                path: live.join(i.to_string()),
+                prior: PathSnapshot::capture_with(
+                    temp.path(),
+                    &live.join(i.to_string()),
+                    Capture::Full,
+                ),
+            })
+            .collect();
+        let writes = || store::PENDING_WRITES.with(|writes| writes.get());
+        let before = writes();
+        assert_eq!(writer.record_all(entries)?, 0..50);
+        assert_eq!(writes() - before, 1);
+        assert_eq!(writer.record_all(vec![])?, 50..50);
+        assert_eq!(writes() - before, 1);
+        let seqs = writer.record_all(vec![JournalEntry::Note {
+            message: "after".into(),
+        }])?;
+        assert_eq!(seqs, 50..51);
+        let persisted = store::list_pending_in(temp.path())?;
+        let journal = &persisted[0]
+            .1
+            .checkpoint
+            .operation
+            .as_ref()
+            .unwrap()
+            .journal;
+        assert_eq!(journal.len(), 51);
+        Ok(())
+    }
 
     #[test]
     fn accepting_current_files_preserves_edits_and_other_pending_operations() -> Result<()> {
@@ -1453,5 +1564,15 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn lock_wait_accepts_durations_and_caps_at_one_hour() -> Result<()> {
+        assert_eq!(parse_lock_wait("5m")?.as_secs(), 300);
+        assert_eq!(parse_lock_wait("45")?.as_secs(), 45);
+        assert!(parse_lock_wait("0")?.is_zero());
+        assert_eq!(parse_lock_wait("2h")?.as_secs(), 3600);
+        assert!(parse_lock_wait("soon").is_err());
+        Ok(())
     }
 }

@@ -206,7 +206,8 @@ fn show_version() -> std::io::Result<()> {
 }
 
 pub(crate) async fn show_latest() {
-    if (ci_info::is_ci() && !cfg!(test))
+    if (*mise_util::env::IS_CI && !cfg!(test))
+        || *env::AI_AGENT
         || Settings::try_get().is_ok_and(|settings| settings.disable_update_warning)
     {
         return;
@@ -235,12 +236,12 @@ fn select_version_hint(
     auto_update: bool,
     homebrew: bool,
     windows: bool,
-    winget: bool,
+    official_package: bool,
 ) -> Option<VersionHint> {
     if self_update_available {
         (!auto_update).then_some(VersionHint::AutoUpdate)
-    } else if winget {
-        // WinGet installs the official build, and `upgrade_instructions_or_hint` already says how to update it.
+    } else if official_package {
+        // These installs are the official build, and `upgrade_instructions_or_hint` already says how to update it.
         None
     } else if homebrew {
         Some(VersionHint::Homebrew)
@@ -281,7 +282,9 @@ pub(crate) fn show_version_hint() {
         settings.self_update.auto.is_on(),
         is_homebrew_install(),
         cfg!(windows),
-        crate::upgrade_hint::installed_by_winget(),
+        // WinGet and the official deb, rpm and npm packages ship mise's own build.
+        crate::upgrade_hint::installed_by_winget()
+            || crate::upgrade_hint::upgrade_instructions_text().is_some(),
     ) {
         Some(VersionHint::AutoUpdate) => show_auto_update_hint(),
         Some(VersionHint::Homebrew) => hint!(
@@ -310,14 +313,16 @@ fn is_homebrew_install() -> bool {
 }
 
 pub(crate) async fn check_for_new_version(cache_duration: Duration) -> Option<String> {
-    if let Some(latest) = get_latest_version(cache_duration)
+    lookup_new_version(cache_duration).await.flatten()
+}
+
+/// Like [`check_for_new_version`], but tells a failed lookup (`None`) from a
+/// successful one that found nothing newer (`Some(None)`).
+pub(crate) async fn lookup_new_version(cache_duration: Duration) -> Option<Option<String>> {
+    let latest = get_latest_version(cache_duration)
         .await
-        .and_then(Versioning::new)
-        && *V < latest
-    {
-        return Some(latest.to_string());
-    }
-    None
+        .and_then(Versioning::new)?;
+    Some((*V < latest).then(|| latest.to_string()))
 }
 
 /// A build newer than the newest release past the age gate has nothing newer to
@@ -445,12 +450,15 @@ pub(crate) fn mise_release_key(version: &str) -> Result<(u32, u32, u32)> {
 fn select_eligible_release(index: &str, cutoff: jiff::Timestamp) -> Result<String> {
     let mut candidates = Vec::new();
     for line in index.lines().filter(|line| !line.trim().is_empty()) {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        eyre::ensure!(fields.len() == 2, "invalid mise release index row");
-        let key = mise_release_key(fields[0])?;
-        let published = jiff::Timestamp::from_second(fields[1].parse()?)?;
+        let mut fields = line.split_whitespace();
+        let (Some(version), Some(published), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            eyre::bail!("invalid mise release index row");
+        };
+        let key = mise_release_key(version)?;
+        let published = jiff::Timestamp::from_second(published.parse()?)?;
         if published <= cutoff {
-            candidates.push((key, fields[0].trim_start_matches('v')));
+            candidates.push((key, version.trim_start_matches('v')));
         }
     }
     candidates.sort_unstable_by_key(|(key, _)| *key);

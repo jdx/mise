@@ -83,13 +83,22 @@ impl Backend for SpinelBackend {
 
     async fn _list_remote_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
         let repo = validate_repo(&self.tool_name())?;
-        let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
+        let opts = config
+            .get_tool_opts_with_overrides(self.ba())
+            .await?
+            .literal();
         let prefix = SpinelOptions::new(&opts).tag_prefix().to_string();
         let remote = repo_url(&repo);
         timeout::run_with_timeout_async(
             async || {
                 // git ls-remote rather than the GitHub API: no token, no rate limit.
-                let output = crate::git::ls_remote(&["--tags", "--refs"], &remote, &[]).await?;
+                // Sorted by version, not text, so `v1.10.0` comes after `v1.9.0`.
+                let output = crate::git::ls_remote(
+                    &["--tags", "--refs", "--sort=version:refname"],
+                    &remote,
+                    &[],
+                )
+                .await?;
                 Ok(versions_from_ls_remote(&output, &prefix))
             },
             Settings::get().fetch_remote_versions_timeout(),
@@ -104,7 +113,7 @@ impl Backend for SpinelBackend {
         _ctx: &crate::install_context::InstallContext,
         tv: crate::toolset::ToolVersion,
     ) -> Result<crate::toolset::ToolVersion> {
-        Settings::get().ensure_experimental("the spinel backend")?;
+        Settings::get().ensure_experimental(mise_config::experimental::SPINEL.what)?;
         if cfg!(windows) {
             bail!("the spinel backend does not support Windows");
         }
@@ -116,7 +125,7 @@ impl Backend for SpinelBackend {
         ctx: &crate::install_context::InstallContext,
         tv: crate::toolset::ToolVersion,
     ) -> Result<crate::toolset::ToolVersion> {
-        let request_opts = tv.request.options();
+        let request_opts = tv.request.options().literal();
         if SpinelOptions::new(&request_opts)
             .values
             .str("spinel")

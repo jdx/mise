@@ -70,7 +70,11 @@ const pathExamples: Record<string, string> = {
   "bootstrap.repos": "~/src/mise",
   "bootstrap.macos.defaults": "com.apple.dock",
   "bootstrap.macos.defaults.<key>": "autohide",
+  "bootstrap.settings": "omarchy",
+  "bootstrap.settings.macos.defaults": "com.apple.dock",
+  "bootstrap.settings.macos.defaults.<key>": "autohide",
   "bootstrap.macos.launchd.agents": "backup",
+  "bootstrap.macos.firewall.apps": "/opt/homebrew/bin/node",
   "bootstrap.linux.systemd.units": "sync-notes",
   "bootstrap.apt.sources": "docker",
   "bootstrap.dnf.repos": "ghostty",
@@ -78,6 +82,7 @@ const pathExamples: Record<string, string> = {
   "bootstrap.secrets": "GITHUB_TOKEN",
   "bootstrap.groups": "deploy",
   "bootstrap.users": "deploy",
+  "bootstrap.tools": "mise-ci",
 };
 
 // `<github:…>` is `github:cli/cli`; the rest of the backends get a generic name.
@@ -94,7 +99,6 @@ const backendExamples: Record<string, string> = {
   go: "go:golang.org/x/tools/gopls",
   http: "http:my-tool",
   s3: "s3:my-tool",
-  ubi: "ubi:goreleaser/goreleaser",
   spm: "spm:nicklockwood/SwiftFormat",
   packslip: "packslip:github.com/jdx/hk",
   spinel: "spinel:tobi/try",

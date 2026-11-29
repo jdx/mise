@@ -10,11 +10,9 @@ $BaseName = "mise-v$Version-$Env:OS-$Env:ARCH"
 # binary carries a second TLS stack (native-tls + schannel) next to the rustls
 # one we actually use.
 #
-# No `openssl/vendored` here. It was needed when mise linked git2/libgit2
-# (removed in 3463ef185, which moved to the pure-Rust gix), and it survived a
-# revert/re-apply of the MITM-firewall fix (93b0d136e, f336df457) that left it
-# stacked alongside rustls. On Windows native-tls is schannel, so vendored
-# OpenSSL was compiled into every release and never called.
+# There is no `openssl/vendored`: it was needed when mise linked git2/libgit2
+# (removed in 3463ef185, which moved to the pure-Rust gix), and the release
+# feature set uses rustls, so OpenSSL is not in the dependency graph at all.
 $Features = "rustls-native-roots,self_update,vfox/vendored-lua"
 
 # The serious profile sets `panic = "abort"`, which Windows cannot use. Lua
@@ -52,6 +50,15 @@ $ShimText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBy
 if (-not $ShimText.Contains("mise-shim-version:")) {
     Write-Error "mise-shim.exe has no mise-shim-version tag"
     exit 1
+}
+# The binaries must link the C runtime statically. A vcruntime140.dll import makes them fail to
+# start (0xC0000135, no message) on Windows Server Core, which has no VC++ redistributable.
+foreach ($Exe in @("mise.exe", "mise-shim.exe")) {
+    $ExeText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes("dist/mise/bin/$Exe"))
+    if ($ExeText -match "(?i)vcruntime140") {
+        Write-Error "$Exe imports vcruntime140.dll; the C runtime must be linked statically"
+        exit 1
+    }
 }
 cp README.md dist/mise/README.md
 cp LICENSE dist/mise/LICENSE

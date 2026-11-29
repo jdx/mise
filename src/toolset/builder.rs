@@ -5,6 +5,7 @@ use eyre::Result;
 use itertools::Itertools;
 
 use crate::args::{BackendArg, ToolArg};
+use crate::config::config_file::EffectiveToolRequests;
 use crate::config::{Config, ConfigMap};
 use crate::env_diff::EnvMap;
 use crate::errors::Error;
@@ -24,6 +25,8 @@ pub enum ConfigScope {
     LocalOnly,
     /// Only include tools from the global config file
     GlobalOnly,
+    /// Only include tools from the system config file
+    SystemOnly,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +39,8 @@ pub struct ToolsetBuilder {
     config_files: Option<ConfigMap>,
     warn_overridden_lockfiles: bool,
     skip_runtime_env: bool,
+    args_are_task_tools: bool,
+    task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
 }
 
 impl ToolsetBuilder {
@@ -55,6 +60,30 @@ impl ToolsetBuilder {
 
     pub fn with_scope(mut self, scope: ConfigScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// The args are a task's tools (and `mise run --tool`), which the task
+    /// itself declares. A task tool that no config lists is still pinned by the
+    /// lockfile, so its version and dependency graph are read from it, as
+    /// installing the task's tools does. Without this, installing used the
+    /// lock and running did not, and the two named different install dirs.
+    pub fn with_task_tool_args(mut self) -> Self {
+        self.args_are_task_tools = true;
+        self
+    }
+
+    /// The config that declares the task. Its lockfile pins the task's tools,
+    /// including for a monorepo subproject whose config is not in
+    /// `config.config_files`, which the default lookup would not read. It
+    /// applies only to the args equal to one of `task_tools`, the tools the task
+    /// declares; other args, such as `mise run --tool`, keep the default lookup.
+    pub fn with_task_tool_lockfile_owner(
+        mut self,
+        owner: ToolSource,
+        task_tools: &[ToolArg],
+    ) -> Self {
+        self.task_tools_lockfile_owner = Some((owner, task_tools.to_vec()));
         self
     }
 
@@ -150,14 +179,27 @@ impl ToolsetBuilder {
     fn load_config_files(&self, config: &Arc<Config>, ts: &mut Toolset) -> eyre::Result<()> {
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
 
-        for cf in config_files.values().rev() {
+        // highest priority first, so only the requests that take effect count
+        let mut effective = EffectiveToolRequests::default();
+        let mut per_file = Vec::with_capacity(config_files.len());
+        for cf in config_files.values() {
             let is_global = config::is_global_config(cf.get_path());
             match self.scope {
                 ConfigScope::GlobalOnly if !is_global => continue,
                 ConfigScope::LocalOnly if is_global => continue,
+                ConfigScope::SystemOnly if !config::is_system_config(cf.get_path()) => continue,
                 _ => {}
             }
-            ts.merge(cf.to_toolset()?);
+            if effective.is_full() {
+                effective.skip(cf.get_path());
+                continue;
+            }
+            let mut cf_ts = cf.to_toolset()?;
+            effective.add(cf.get_path(), &mut cf_ts.versions, |tvl| tvl.requests.len());
+            per_file.push(cf_ts);
+        }
+        for cf_ts in per_file.into_iter().rev() {
+            ts.merge(cf_ts);
         }
         let scoped_files = config_files
             .iter()
@@ -165,6 +207,7 @@ impl ToolsetBuilder {
                 ConfigScope::All => true,
                 ConfigScope::LocalOnly => !config::is_global_config(cf.get_path()),
                 ConfigScope::GlobalOnly => config::is_global_config(cf.get_path()),
+                ConfigScope::SystemOnly => config::is_system_config(cf.get_path()),
             })
             .map(|(path, cf)| (path.clone(), cf.clone()))
             .collect();
@@ -335,7 +378,7 @@ impl ToolsetBuilder {
                 .get(&args[0].ba)
                 .map(|tvl| tvl.requests.clone())
                 .unwrap_or_default();
-            let apply_arg_options = |mut tvr: ToolRequest| {
+            let apply_arg_options = |mut tvr: ToolRequest, arg: &ToolArg| {
                 if let Some(config_options) =
                     configured_options_for_runtime_request(&configured, &tvr)
                 {
@@ -343,6 +386,17 @@ impl ToolsetBuilder {
                 }
                 if self.resolve_options.use_locked_version {
                     let scope = match configured.iter().find(|request| request.is_os_supported()) {
+                        // A task declares its own tools, so a pin may live in the
+                        // task's lockfile even when another config lists the same
+                        // tool at a different version; reading only that config's
+                        // lockfile would not find it. `mise x tool@1` is not declared
+                        // by anything and keeps the owner scope below.
+                        _ if self.args_are_task_tools => match &self.task_tools_lockfile_owner {
+                            Some((owner, tools)) if tools.contains(arg) => {
+                                LockfileScope::Source(owner.clone())
+                            }
+                            _ => LockfileScope::Default,
+                        },
                         Some(configured) if configured.source().path().is_some() => {
                             LockfileScope::Source(configured.source().clone())
                         }
@@ -356,7 +410,7 @@ impl ToolsetBuilder {
             };
             for arg in args {
                 if let Some(tvr) = &arg.tvr {
-                    let tvr = apply_arg_options(tvr.clone());
+                    let tvr = apply_arg_options(tvr.clone(), arg);
                     arg_ts.add_version(tvr);
                 } else if self.default_to_latest {
                     // this logic is required for `mise x` because with that specific command mise
@@ -377,12 +431,12 @@ impl ToolsetBuilder {
                             &current_active.version(),
                             ToolSource::Argument,
                         )?;
-                        let tvr = apply_arg_options(tvr);
+                        let tvr = apply_arg_options(tvr, arg);
                         arg_ts.add_version(tvr);
                     } else {
                         // no active version, so use "latest"
                         let tvr = ToolRequest::new(arg.ba.clone(), "latest", ToolSource::Argument)?;
-                        let tvr = apply_arg_options(tvr);
+                        let tvr = apply_arg_options(tvr, arg);
                         arg_ts.add_version(tvr);
                     }
                 }
@@ -593,6 +647,78 @@ mod tests {
         let request = &ts.versions[&ba].requests[0];
         assert_eq!(request.source(), &ToolSource::Argument);
         assert_eq!(request.lockfile_source(), None);
+
+        // A task's own tools are pinned by the lockfile even when no config lists them.
+        let mut ts = Toolset::default();
+        ToolsetBuilder::new()
+            .with_args(&["dummy@1".parse().unwrap()])
+            .with_task_tool_args()
+            .load_runtime_args(&mut ts)
+            .unwrap();
+        assert_eq!(
+            ts.versions[&ba].requests[0].lockfile_source(),
+            Some(&ToolSource::Argument)
+        );
+
+        // ...and when another config lists the same tool at another version.
+        let parent = ToolSource::MiseToml("/parent/mise.toml".into());
+        let mut ts = Toolset::new(parent.clone());
+        ts.add_version(ToolRequest::new(ba.clone(), "2", parent.clone()).unwrap());
+        ToolsetBuilder::new()
+            .with_args(&["dummy@1".parse().unwrap()])
+            .with_task_tool_args()
+            .load_runtime_args(&mut ts)
+            .unwrap();
+        let task_request = ts.versions[&ba]
+            .requests
+            .iter()
+            .find(|request| request.version() == "1")
+            .unwrap();
+        assert_eq!(task_request.lockfile_scope(), &LockfileScope::Default);
+
+        // A monorepo task reads the lockfile of the config that declares it.
+        let owner = ToolSource::MiseToml("/sub/mise.toml".into());
+        let mut ts = Toolset::default();
+        ToolsetBuilder::new()
+            .with_args(&["dummy@1".parse().unwrap()])
+            .with_task_tool_args()
+            .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
+            .load_runtime_args(&mut ts)
+            .unwrap();
+        assert_eq!(ts.versions[&ba].requests[0].lockfile_source(), Some(&owner));
+
+        // ...nor does a `--tool` argument for a tool the task declares at another version.
+        let mut ts = Toolset::default();
+        ToolsetBuilder::new()
+            .with_args(&["dummy@1".parse().unwrap(), "dummy@3".parse().unwrap()])
+            .with_task_tool_args()
+            .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
+            .load_runtime_args(&mut ts)
+            .unwrap();
+        let sources = |version: &str| {
+            ts.versions[&ba]
+                .requests
+                .iter()
+                .find(|request| request.version() == version)
+                .unwrap()
+                .lockfile_source()
+                .cloned()
+        };
+        assert_eq!(sources("1"), Some(owner.clone()));
+        assert_eq!(sources("3"), Some(ToolSource::Argument));
+
+        // ...but a `--tool` argument that the task does not declare does not.
+        let mut ts = Toolset::default();
+        ToolsetBuilder::new()
+            .with_args(&["dummy@1".parse().unwrap()])
+            .with_task_tool_args()
+            .with_task_tool_lockfile_owner(owner, &[])
+            .load_runtime_args(&mut ts)
+            .unwrap();
+        assert_eq!(
+            ts.versions[&ba].requests[0].lockfile_source(),
+            Some(&ToolSource::Argument)
+        );
 
         let source = ToolSource::Environment("MISE_DUMMY_VERSION".into(), "2".into());
         let mut ts = Toolset::new(source.clone());

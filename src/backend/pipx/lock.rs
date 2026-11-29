@@ -35,6 +35,14 @@ impl LockPython {
         }
     }
 }
+/// Whether a Python version is a release number uv can be asked for, as opposed to
+/// `system`, a path or a ref.
+fn is_plain_python_release(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.clone().count() <= 3
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 const DISCOVER_SCRIPTS: &str = r#"
 import importlib.metadata
 import json
@@ -78,7 +86,7 @@ print(json.dumps(sorted(names)))
 impl PIPXBackend {
     pub(crate) fn uv_lock_allowed(&self, tv: &ToolVersion) -> bool {
         Settings::get().pypi.uvx != Some(false)
-            && !PipxOptions::new(&tv.request.options()).uvx_disabled()
+            && !PipxOptions::new(&tv.request.options().literal()).uvx_disabled()
             && matches!(
                 self.tool_name().parse::<PipxRequest>(),
                 Ok(PipxRequest::Pypi(_))
@@ -162,7 +170,7 @@ impl PIPXBackend {
     }
 
     pub(crate) fn uv_lock_options_supported(&self, tv: &ToolVersion) -> bool {
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let opts = PipxOptions::new(&raw);
         [opts.uvx_args(), opts.pipx_args()]
             .into_iter()
@@ -186,6 +194,29 @@ impl PIPXBackend {
         Ok(())
     }
 
+    /// Whether installing `tv` needs a uv dependency graph: its lockfile
+    /// revision records one, or a new resolution would create one.
+    pub(crate) fn uv_graph_required(&self, config: &Config, tv: &ToolVersion) -> Result<bool> {
+        // Index sources reach uv only through the graph's project file, so a tool
+        // that sets them has no version-only install.
+        if PipxOptions::new(&tv.request.options().literal()).has_index_options() {
+            return Ok(true);
+        }
+        let revision = self.uv_lockfile_version(config, tv)?;
+        Ok(revision.is_some_and(|v| v >= 2)
+            || (!tv.resolved_from_lockfile() && Settings::get().lockfile_creation_enabled()))
+    }
+
+    /// Why `--locked` refuses a version whose required uv graph is missing.
+    pub(crate) fn missing_uv_graph_error(&self, tv: &ToolVersion) -> eyre::Report {
+        self.validate_lock_options(tv).err().unwrap_or_else(|| {
+            eyre::eyre!(
+                "{} has no uv dependency graph; run `mise lock`",
+                self.ba.short
+            )
+        })
+    }
+
     async fn lock_uv_program(&self, config: &Arc<Config>) -> Result<PathBuf> {
         let uv = self.spawnable_dependency(config, None, "uv").await
             .ok_or_else(|| eyre!("Python dependency locks require uv >= {MIN_UV_VERSION}; install it with `mise use uv`"))?;
@@ -198,6 +229,20 @@ impl PIPXBackend {
             bail!("Python dependency locks require uv >= {MIN_UV_VERSION}");
         }
         Ok(uv)
+    }
+
+    /// The version of the project's own `python` as uv can request it, when the
+    /// configuration names one that is a plain release number (`3.12`, `3.12.4`).
+    async fn configured_python_request(&self, config: &Arc<Config>) -> Option<String> {
+        let ts = self
+            .dependency_toolset_of(config, Some("python"))
+            .await
+            .ok()?;
+        let (_, python) = ts
+            .list_current_versions()
+            .into_iter()
+            .find(|(_, tv)| tv.ba().short == "python")?;
+        is_plain_python_release(&python.version).then_some(python.version)
     }
 
     async fn configured_python_identity(&self, config: &Arc<Config>) -> Option<String> {
@@ -240,7 +285,7 @@ impl PIPXBackend {
         // provenance file is the only safe way to recover that identity before
         // installation. In particular, do not let a later default-Python
         // upgrade silently rebind a selected tool.
-        if PipxOptions::new(&tv.request.options())
+        if PipxOptions::new(&tv.request.options().literal())
             .selected_python()
             .ok()
             .flatten()
@@ -336,7 +381,7 @@ impl PIPXBackend {
         ctx: &InstallContext,
         tv: &mut ToolVersion,
     ) -> Result<()> {
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let selected = PipxOptions::new(&raw).selected_python()?;
         let (python, identity) = if selected.is_some() {
             let dependencies = ctx.dependency_context(&tv.request).await?;
@@ -380,7 +425,7 @@ impl PIPXBackend {
         let PipxRequest::Pypi(package) = self.tool_name().parse()? else {
             bail!("uv graph locking requires a PyPI package");
         };
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let opts = PipxOptions::new(&raw);
         Ok(format!(
             "{package}{}=={}",
@@ -390,11 +435,25 @@ impl PIPXBackend {
     }
 
     fn lock_requirements(&self, tv: &ToolVersion) -> Result<Vec<String>> {
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let opts = PipxOptions::new(&raw);
         let mut requirements = vec![self.lock_requirement(tv)?];
         requirements.extend(opts.with()?);
         requirements.extend(opts.expose()?);
+        // uv applies a source to direct dependencies only, and rejects one for
+        // anything else, so name the mistake before uv does.
+        let direct = requirements
+            .iter()
+            .filter_map(|requirement| PipxOptions::requirement_package_name(requirement))
+            .map(super::normalize_package_name)
+            .collect::<Vec<_>>();
+        for (normalized, (package, _)) in opts.sources()? {
+            if !direct.contains(&normalized) {
+                bail!(
+                    "source {package} is not the tool or one of its `with` or `expose` requirements"
+                );
+            }
+        }
         Ok(requirements)
     }
 
@@ -405,6 +464,14 @@ impl PIPXBackend {
         uv: &Path,
         project: &Path,
     ) -> Result<CmdLineRunner<'static>> {
+        // Installing refuses `install_env` in safe mode (`ensure_safe_install_options`), and
+        // `mise lock` starts uv without installing anything, so this is where uv gets it.
+        if !tv.install_env().is_empty() {
+            Settings::ensure_not_safe(&format!(
+                "using tool-level install_env for {}",
+                self.ba.short
+            ))?;
+        }
         let registry = self.get_registry_url(config).await?;
         let index = uv_index_url(&registry)?;
         let mut cmd = CmdLineRunner::new(uv)
@@ -415,7 +482,7 @@ impl PIPXBackend {
             .env_remove("UV_WORKING_DIR")
             .env_remove("UV_PROJECT_ENVIRONMENT")
             .env_remove("VIRTUAL_ENV");
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let default_index = uv_index_url(&global_registry_url())?;
         cmd = if PipxOptions::new(&raw).registry_index_priority()? && index != default_index {
             // The registry is searched first and the global index (PyPI unless
@@ -493,7 +560,7 @@ impl PIPXBackend {
         };
         // A pinned prerelease is a valid selection whatever `prerelease` says, so
         // list with prereleases included to find it.
-        let mut opts = tv.request.options();
+        let mut opts = tv.request.options().literal();
         opts.opts
             .insert("prerelease".into(), toml::Value::String("true".into()));
         let versions = match self
@@ -566,7 +633,9 @@ impl PIPXBackend {
             Some((python, _)) if !python.as_os_str().is_empty() => Some(python.clone()),
             _ => None,
         };
-        if let Some(selector) = PipxOptions::new(&tv.request.options()).selected_python()? {
+        if let Some(selector) =
+            PipxOptions::new(&tv.request.options().literal()).selected_python()?
+        {
             let bound = match bound {
                 Some(path) => Some(path),
                 None => self.installed_selected_python(config, tv).await,
@@ -598,6 +667,19 @@ impl PIPXBackend {
             Some(path) => LockPython::Installed(path.into()),
             None => LockPython::Unspecified,
         };
+        // `replay` may be a Python found on PATH, which is the very thing to avoid here.
+        if configured.is_none()
+            && let Some(request) = self.configured_python_request(config).await
+        {
+            // The project asks for a Python that is not installed. Guessing from PATH
+            // would lock a graph for an unrelated interpreter, so let uv fetch the
+            // requested one for the resolution, as it does for a per-tool selector.
+            let python = LockPython::Version {
+                request: request.into(),
+                download: !Settings::get().offline(),
+            };
+            return Ok((python.clone(), python));
+        }
         Ok((installed(configured), installed(replay)))
     }
 
@@ -610,18 +692,55 @@ impl PIPXBackend {
         let uv = self.lock_uv_program(config).await?;
         let registry = self.get_registry_url(config).await?;
         let requirements = self.lock_requirements(tv)?;
-        let root = self
-            .release_python_requirement(&registry, &self.tool_name(), &tv.version)
+        let sources = PipxOptions::new(&tv.request.options().literal()).sources()?;
+        // A tool pinned to its own index is looked up there: its name must never
+        // reach the registry, which may not host it at all.
+        let root_registry = match sources.get(&super::normalize_package_name(&self.tool_name())) {
+            Some((_, index)) => {
+                let tool_options = tv.request.options().literal();
+                let url = PipxOptions::new(&tool_options)
+                    .indexes()?
+                    .iter()
+                    .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(index))
+                    .and_then(|table| table.get("url").and_then(toml::Value::as_str))
+                    .ok_or_else(|| eyre!("index {index} is not defined"))?
+                    .to_string();
+                format!("{}/{{}}/", url.trim_end_matches('/'))
+            }
+            None => registry.clone(),
+        };
+        let root_pinned = root_registry != registry;
+        let root_package = if root_pinned {
+            super::normalize_package_name(&self.tool_name())
+        } else {
+            self.tool_name()
+        };
+        let root = match self
+            .release_python_requirement(&root_registry, &root_package, &tv.version)
             .await
-            .wrap_err_with(|| format!("failed to lock {}", self.ba.short))?;
+        {
+            Ok(root) => root,
+            // The index may need credentials that only uv reads (UV_INDEX_*), so the
+            // range is best-effort there; the `python` option narrows it by hand.
+            Err(err) if root_pinned => {
+                debug!("no requires-python from the pinned index: {err:#}");
+                String::new()
+            }
+            Err(err) => {
+                return Err(err).wrap_err_with(|| format!("failed to lock {}", self.ba.short));
+            }
+        };
         let mut constraints = vec![">=3.8".to_string()];
-        if let Some(selector) = PipxOptions::new(&tv.request.options()).selected_python()? {
+        if let Some(selector) =
+            PipxOptions::new(&tv.request.options().literal()).selected_python()?
+        {
             constraints.push(selector.requires_python());
         }
         constraints.extend(python_constraint(&root));
         // In `priority` mode a pinned injection the registry does not host comes from
         // the global index, so its release is looked up there too.
-        let fallback = (PipxOptions::new(&tv.request.options()).registry_index_priority()?
+        let fallback = (PipxOptions::new(&tv.request.options().literal())
+            .registry_index_priority()?
             && uv_index_url(&registry)? != uv_index_url(&global_registry_url())?)
         .then(global_registry_url);
         // Everything in `with` and `expose` shares the sidecar's interpreter, so a
@@ -632,6 +751,11 @@ impl PIPXBackend {
             let Some((package, version)) = pinned_requirement(requirement) else {
                 continue;
             };
+            // A package pinned to its own index is not looked up on the registry:
+            // that would send its name to an index that must never serve it.
+            if sources.contains_key(&super::normalize_package_name(package)) {
+                continue;
+            }
             let mut release = self
                 .release_python_requirement(&registry, package, version)
                 .await;
@@ -665,6 +789,9 @@ impl PIPXBackend {
             }
             .into(),
         );
+        if let Some(tool) = PipxOptions::new(&tv.request.options().literal()).uv_project_tool()? {
+            project.insert("tool".into(), tool.into());
+        }
         let temp = tempfile::tempdir()?;
         crate::file::write(
             temp.path().join("pyproject.toml"),
@@ -680,7 +807,13 @@ impl PIPXBackend {
             .args(Self::uv_exclude_newer_args(tv.before_date))
             .args(self.uv_exempt_undated_release(config, tv).await);
         cmd = lock_python.apply(cmd);
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
+        if let Some(uv_config) = PipxOptions::new(&raw).uv_config_file()? {
+            // Not named uv.toml: uv must read it only because it is passed here.
+            let path = temp.path().join("mise-uv-config.toml");
+            crate::file::write(&path, toml::to_string(&uv_config)?)?;
+            cmd = cmd.arg("--config-file").arg(path);
+        }
         if let Some(value) = PipxOptions::new(&raw).dependency_prereleases()? {
             cmd = cmd.args(["--prerelease", value]);
         }
@@ -739,6 +872,11 @@ impl PIPXBackend {
         if project.get("dependencies").and_then(toml::Value::as_array) != Some(&expected)
             || project.get("name").and_then(toml::Value::as_str) != Some(PROJECT_NAME)
             || project.get("requires-python") != lock.graph.get("requires-python")
+            || lock.project.get("tool")
+                != PipxOptions::new(&tv.request.options().literal())
+                    .uv_project_tool()?
+                    .map(toml::Value::Table)
+                    .as_ref()
         {
             bail!(
                 "Python lock does not match the requested tool; run `mise lock --bump {}`",
@@ -772,7 +910,7 @@ impl PIPXBackend {
                     .and_then(|m| m.get("requires-dist"))
                     .and_then(toml::Value::as_array)
                     .ok_or_else(|| eyre!("missing uv root requirements"))?;
-                let raw = tv.request.options();
+                let raw = tv.request.options().literal();
                 let extras = PipxOptions::new(&raw)
                     .extras()
                     .unwrap_or_default()
@@ -839,7 +977,11 @@ impl PIPXBackend {
         }
         validate_portable_urls(&toml::Value::Table(lock.graph.clone()))?;
         // No arbitrary project settings or build systems are accepted from a lockfile.
-        if lock.project.len() != 1 || project.len() != 4 {
+        // The only other table is the `tool` one the tool's options generate, which
+        // was already compared with them above.
+        if lock.project.len() != 1 + usize::from(lock.project.contains_key("tool"))
+            || project.len() != 4
+        {
             bail!("unsupported Python lock project settings");
         }
         Ok(())
@@ -933,7 +1075,7 @@ impl PIPXBackend {
             .ok_or_else(|| eyre!("missing locked Python root requirement"))?;
         let root = PipxOptions::requirement_package_name(root_requirement)
             .ok_or_else(|| eyre!("invalid locked Python root requirement"))?;
-        let raw = tv.request.options();
+        let raw = tv.request.options().literal();
         let mut packages = vec![root.to_string()];
         packages.extend(PipxOptions::new(&raw).exposed_package_names()?);
         Ok(packages)
@@ -1459,6 +1601,24 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             GraphRef::from(lock).identity(),
             GraphRef::from(changed).identity()
         );
+    }
+
+    #[test]
+    fn plain_python_releases() {
+        for version in ["3", "3.12", "3.12.4"] {
+            assert!(is_plain_python_release(version), "{version}");
+        }
+        for version in [
+            "",
+            "system",
+            "3.12.4.1",
+            "3.13t",
+            "3..2",
+            "ref:main",
+            "/usr/bin/python",
+        ] {
+            assert!(!is_plain_python_release(version), "{version}");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ its declaration. For example, `../mirror-pipeline/mise.toml` declares a worker:
 ```toml
 [daemons.worker]
 run = "exec npm run worker"
+port = 4100
 ```
 
 Reference it from your application's `mise.toml`:
@@ -74,8 +75,11 @@ reference cannot point to another reference. A reference table accepts only
 the project that defines the daemon.
 
 All of the referenced project's config must be trusted, including inherited
-files. mise reports the path and the `mise trust` command to run after you
-review it. `mise run` and `mise daemons start` never trust another project's
+files: a `.tool-versions` or an idiomatic version file such as `.node-version`
+in a parent directory counts as much as a `mise.toml`. Files that are already
+part of your own project's config do not need trusting again, but a project
+nested inside yours is not covered by your project's trust. mise reports the
+path and the `mise trust` command to run after you review it. `mise run` and `mise daemons start` never trust another project's
 config for you.
 
 ### Environment and lifecycle
@@ -84,6 +88,26 @@ The worker runs in its own project, with that project's tools, environment,
 namespace, and data directories. Referencing a preset does not add its exports,
 such as `DATABASE_URL`, to your application's environment; configure the
 application's connection yourself.
+
+A reference does export the daemon's port and URL, named after the reference
+rather than the daemon it points at. The `pipeline` reference above exports
+`PIPELINE_PORT` and, when the daemon has a [stable URL](/daemons/worktrees.html#stable-urls-per-worktree),
+`PIPELINE_URL`. They follow the rules for a local daemon's
+`<NAME>_PORT` and `<NAME>_URL`: two names
+that fold onto one variable export neither, and a variable one of your own
+daemons already exports keeps its value. Pointing the reference at another
+checkout, for example in `mise.local.toml`, moves the variables with it:
+
+```toml
+[env]
+PIPELINE_API_URL = "{{ env.PIPELINE_URL }}"
+```
+
+When the reference is in a daemon's `depends`, templates can use the same name:
+<code v-pre>{{ daemons.pipeline.url }}</code> in `run`, `ready_cmd` or the daemon's `env`. This
+needs pitchfork 2.36.0 or later; with an older pitchfork, templates reach the
+dependency by its qualified key, which includes a namespace mise generates per
+checkout.
 
 `mise daemons start` and `restart` install missing tools in each project, then
 start the selected daemons and their dependencies. The referenced project's
@@ -255,3 +279,12 @@ NATS providers require mise-managed, loopback-only configuration: they reject
 custom configuration files and TLS or certificate authentication. Use an
 ordinary NATS daemon for those setups. mise does not rewrite an existing NATS
 configuration or certificate mapping.
+
+## Next steps
+
+- [Ports, URLs, and worktrees](/daemons/worktrees.html): namespaces, and the
+  port and URL variables a reference exports.
+- [Data and cleanup](/daemons/data.html): where project and provider data
+  live, and what pruning removes.
+- [Set up a development stack](/daemons/development-stack.html): a shared
+  service in a worked example.

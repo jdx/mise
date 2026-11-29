@@ -6,6 +6,14 @@ mod ls;
 mod set;
 mod unset;
 
+/// Writes `contents` to config file `path` for `mise settings set` and `unset`, refusing a link
+/// that leads where the user did not choose: see
+/// [`crate::config::config_file::symlink_check_before_write`].
+fn write_settings_file(path: &std::path::Path, contents: &str) -> Result<()> {
+    let destination = crate::config::config_file::checked_write_destination(path)?;
+    crate::file::write(destination, contents)
+}
+
 fn canonical_setting(key: &str) -> &str {
     match key {
         "pipx" => "pypi",
@@ -13,6 +21,19 @@ fn canonical_setting(key: &str) -> &str {
         "pipx.registry_url" => "pypi.registry_url",
         _ => key,
     }
+}
+
+/// Splits `task.lock_pools.cpu` into the map setting `task.lock_pools` and its entry `cpu`.
+/// The entry is everything after the map setting's name, so it may hold dots, as the URL keys of
+/// `url_replacements` do. None unless a prefix of the key is a map setting.
+fn map_entry(key: &str) -> Option<(&str, &str)> {
+    use crate::config::settings::{SETTINGS_META, SettingsType};
+    key.match_indices('.').find_map(|(dot, _)| {
+        let (map_key, entry) = (&key[..dot], &key[dot + 1..]);
+        let meta = SETTINGS_META.get(map_key)?;
+        (matches!(meta.type_, SettingsType::IndexMap) && !entry.is_empty())
+            .then_some((map_key, entry))
+    })
 }
 
 fn remove_legacy_pypi_setting(settings: &mut dyn toml_edit::TableLike, key: &str) -> bool {

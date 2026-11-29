@@ -19,11 +19,12 @@
 
 use async_trait::async_trait;
 use eyre::{WrapErr, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
+use crate::options::ManagerPackageOptions;
 use eyre::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
@@ -40,6 +41,7 @@ mod maintenance;
 mod post_install;
 mod pour;
 mod prefix;
+mod private_release;
 mod relocate;
 mod resolve;
 mod source;
@@ -84,10 +86,51 @@ pub fn package_root(name: &str) -> Result<PathBuf> {
         .wrap_err_with(|| format!("failed to locate installed brew:{name}"))
 }
 
-/// Require one normal path component so a formula name stays within its expected rack.
+/// Require one normal path component so a formula name or version stays
+/// within its expected rack. Separators are refused outright: `Path` would
+/// drop a trailing `/` or an inner `.` and accept the rest.
 fn is_normal_formula_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+    !name.contains(['/', '\\', '\0'])
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+}
+
+/// The formulae of a resolved closure that have no keg yet. A malformed
+/// version is an error, not "already poured".
+fn formulae_to_pour(
+    closure: &[resolve::ResolvedFormula],
+    keg_installed: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<resolve::ResolvedFormula>> {
+    let mut to_pour = vec![];
+    for rf in closure {
+        let pkg_version = rf.formula.pkg_version()?;
+        if !keg_installed(&rf.formula.name, &pkg_version) {
+            to_pour.push(rf.clone());
+        }
+    }
+    Ok(to_pour)
+}
+
+/// One warning per custom Homebrew requirement mise skips in a formula it is
+/// about to pour or build.
+fn unsupported_requirement_warnings(to_pour: &[resolve::ResolvedFormula]) -> Vec<String> {
+    let mut warnings = vec![];
+    for rf in to_pour {
+        let formula = &rf.formula;
+        let tap = formula
+            .tap
+            .as_deref()
+            .map(|t| format!("{t}/"))
+            .unwrap_or_default();
+        for requirement in &formula.unsupported_requirements {
+            warnings.push(format!(
+                "ignoring unsupported Homebrew requirement {requirement} in {tap}{}; it is not enforced",
+                formula.name
+            ));
+        }
+    }
+    warnings
 }
 
 impl BrewManager {
@@ -122,7 +165,12 @@ impl BrewManager {
     }
 
     /// Prefetch bottles concurrently, then install the closure in dependency order.
-    async fn install_via_pour(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+    async fn install_via_pour(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        tap_urls: &BTreeMap<String, String>,
+    ) -> Result<()> {
         // bottles only exist for a formula's current version — versioning is
         // expressed in the formula name itself (postgresql@17); the CLI
         // filters pinned requests out before calling
@@ -133,7 +181,7 @@ impl BrewManager {
             );
         }
         let roots: Vec<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let closure = resolve::resolve_closure_with_taps(pkgs, !opts.dry_run).await?;
+        let closure = resolve::resolve_closure_with_taps(pkgs, tap_urls, !opts.dry_run).await?;
         for rf in &closure {
             if rf.on_request
                 && !roots.contains(&rf.formula.name)
@@ -148,17 +196,20 @@ impl BrewManager {
                 );
             }
         }
-        let mut to_pour: Vec<_> = vec![];
-        for rf in &closure {
-            // a malformed version is an error, not "already poured"
-            let pkg_version = rf.formula.pkg_version()?;
-            if !pour::keg_installed(&rf.formula.name, &pkg_version) {
-                to_pour.push(rf.clone());
-            }
+        let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
+        if !opts.dry_run {
+            // also on a no-op install, so racks an older mise left behind
+            // disappear without waiting for a bottle to be poured
+            pour::remove_legacy_rack_locks();
         }
         if to_pour.is_empty() {
             info!("brew: all formulae already poured");
             return Ok(());
+        }
+        // only now: a formula that is already poured is not touched, so its
+        // unenforced requirements are not worth a warning
+        for message in unsupported_requirement_warnings(&to_pour) {
+            warn!("{message}");
         }
         // formulae without a usable bottle are built from source by
         // evaluating their Ruby with mise's formula shim; reject the ones
@@ -232,7 +283,7 @@ impl BrewManager {
             .iter()
             .map(|rf| {
                 source::has_bottle(&rf.formula)
-                    .then(|| rf.formula.bottle_files().and_then(tag::select))
+                    .then(|| source::select_bottle(&rf.formula))
                     .flatten()
                     .map(|(tag, bottle)| (tag.to_string(), bottle.clone()))
             })
@@ -448,6 +499,18 @@ impl SystemPackageManager for BrewManager {
     }
 
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        self.install_with_options(pkgs, opts, &ManagerPackageOptions::None)
+            .await
+    }
+
+    async fn install_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<()> {
+        let defaults = BTreeMap::new();
+        let tap_urls = manager_options.brew_taps().unwrap_or(&defaults);
         let repaired = self.repair_records(pkgs, opts)?;
         let remaining = pkgs
             .iter()
@@ -460,16 +523,28 @@ impl SystemPackageManager for BrewManager {
                 .into_iter()
                 .map(normalize_core_request)
                 .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts).await?;
+            self.install_via_pour(&core, opts, tap_urls).await?;
         }
         if !tapped.is_empty() {
             let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts).await?;
+            self.install_via_pour(&tapped, opts, tap_urls).await?;
         }
         Ok(())
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        self.upgrade_with_options(pkgs, opts, &ManagerPackageOptions::None)
+            .await
+    }
+
+    async fn upgrade_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<()> {
+        let defaults = BTreeMap::new();
+        let tap_urls = manager_options.brew_taps().unwrap_or(&defaults);
         let repaired = self.repair_records(pkgs, opts)?;
         let remaining = pkgs
             .iter()
@@ -482,11 +557,11 @@ impl SystemPackageManager for BrewManager {
                 .into_iter()
                 .map(normalize_core_request)
                 .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts).await?;
+            self.install_via_pour(&core, opts, tap_urls).await?;
         }
         if !tapped.is_empty() {
             let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts).await?;
+            self.install_via_pour(&tapped, opts, tap_urls).await?;
         }
         Ok(())
     }
@@ -557,6 +632,59 @@ fn split_formula_name(name: &str) -> Option<(&str, &str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    fn resolved_with_requirements(name: &str, requirements: &[&str]) -> resolve::ResolvedFormula {
+        resolve::ResolvedFormula {
+            formula: serde_json::from_value(serde_json::json!({
+                "name": name,
+                "tap": "acme/tools",
+                "versions": {"stable": "1.0"},
+                "unsupported_requirements": requirements,
+            }))
+            .unwrap(),
+            tap_raw_base: None,
+            tap_inferred: false,
+            on_request: true,
+        }
+    }
+
+    /// An up-to-date formula is not touched, so it must not warn; this is the
+    /// no-op `upgrade` and its dry run.
+    #[test]
+    fn no_warning_when_every_formula_is_already_poured() {
+        let closure = [resolved_with_requirements("splash", &["SplashRequirement"])];
+        let to_pour = formulae_to_pour(&closure, |_, _| true).unwrap();
+        assert!(to_pour.is_empty());
+        assert!(unsupported_requirement_warnings(&to_pour).is_empty());
+    }
+
+    /// A formula that will be poured, or listed by a dry run, warns.
+    #[test]
+    fn warns_for_a_formula_that_needs_pouring() {
+        let closure = [resolved_with_requirements("splash", &["SplashRequirement"])];
+        let to_pour = formulae_to_pour(&closure, |_, _| false).unwrap();
+        assert_eq!(
+            unsupported_requirement_warnings(&to_pour),
+            [
+                "ignoring unsupported Homebrew requirement SplashRequirement in \
+                 acme/tools/splash; it is not enforced"
+            ]
+        );
+    }
+
+    /// In a batch only the formulae that need work warn.
+    #[test]
+    fn warns_only_for_the_missing_formulae_in_a_batch() {
+        let closure = [
+            resolved_with_requirements("installed", &["InstalledRequirement"]),
+            resolved_with_requirements("missing", &["MissingRequirement"]),
+            resolved_with_requirements("plain", &[]),
+        ];
+        let to_pour = formulae_to_pour(&closure, |name, _| name == "installed").unwrap();
+        let warnings = unsupported_requirement_warnings(&to_pour);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("MissingRequirement in acme/tools/missing"));
+    }
+
     use super::*;
 
     #[test]

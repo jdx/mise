@@ -12,6 +12,17 @@ description = "Run all CI checks"
 description = 'Run all lint checks'
 depends = ['lint:*']
 
+# The Clippy passes CI runs (.github/workflows/test-impl.yml). Kept out of
+# hk.pkl so the git pre-commit hook, which runs every hk step, stays fast.
+["lint:clippy"]
+description = 'Run Clippy with the flags CI uses'
+wait_for = ["build"]
+run = [
+  "cargo clippy --ignore-rust-version -- -D warnings",
+  "cargo clippy --all-features --all-targets --ignore-rust-version -- -D warnings",
+]
+run_windows = "cargo clippy --workspace --all-targets --ignore-rust-version -- -D warnings"
+
 [build]
 alias = "b"
 run = "{{ get_env(name='MISE_CARGO_BUILD_COMMAND', default='cargo build') }} --all-features {{ get_env(name='MISE_CARGO_BUILD_EXTRA_ARGS', default='') }}"
@@ -69,18 +80,48 @@ done
 description = 'Generate usage documentation'
 depends = ["build"]
 env = { CLICOLOR_FORCE = "0" }
-run = [
-  "mise usage > mise.usage.kdl",
-  "mise generate task-docs > tasks.md",
-  "rm -rf docs/cli && mkdir -p docs/cli",
-  "mise x usage -- usage generate markdown -m --out-dir docs/cli --url-prefix /cli --link-extension .html --html-encode --file mise.usage.kdl --replace-pre-with-code-fences",
-  # usage-lib renders <SUBCOMMAND> for any command with subcommands. `mise bootstrap`
-  # can run without a subcommand, so normalize the generated markdown.
-  "perl -0pi -e 's/mise bootstrap \\[FLAGS\\] <SUBCOMMAND>/mise bootstrap [FLAGS] [SUBCOMMAND]/g' docs/cli/bootstrap.md docs/cli/index.md",
-  "node --test docs/.vitepress/cli-reference.test.ts",
-  "node docs/.vitepress/cli-reference.ts",
-  "markdownlint --fix docs/cli",
-]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Everything is written to a scratch directory first. mise.usage.kdl and
+# tasks.md are moved into place once their command has succeeded, and the pages
+# replace docs/cli only after every step has passed, so a failed run leaves
+# docs/cli as it was. The scratch directory is in the repository so each move
+# is a rename on one filesystem, and the pages sit at docs/cli inside it
+# because markdownlint matches .markdownlintignore against paths relative to
+# its working directory.
+root="$PWD"
+tmp="$(mktemp -d "$root/.render-usage.XXXXXX")"
+out="$tmp/docs/cli"
+cleanup() {
+  # Put the previous pages back when the swap stopped between its two renames.
+  if [ ! -e "$root/docs/cli" ] && [ -e "$tmp/previous" ]; then
+    mv "$tmp/previous" "$root/docs/cli"
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+mkdir -p "$out"
+
+mise usage > "$tmp/mise.usage.kdl"
+mv "$tmp/mise.usage.kdl" mise.usage.kdl
+mise generate task-docs > "$tmp/tasks.md"
+mv "$tmp/tasks.md" tasks.md
+
+mise x usage -- usage generate markdown -m --out-dir "$out" --url-prefix /cli --link-extension .html --html-encode --file mise.usage.kdl --replace-pre-with-code-fences
+# usage-lib renders <SUBCOMMAND> for any command with subcommands. `mise bootstrap`
+# can run without a subcommand, so normalize the generated markdown.
+perl -0pi -e 's/mise bootstrap \[FLAGS\] <SUBCOMMAND>/mise bootstrap [FLAGS] [SUBCOMMAND]/g' "$out/bootstrap.md" "$out/index.md"
+node --test docs/.vitepress/cli-reference.test.ts
+node docs/.vitepress/cli-reference.ts "$out"
+(cd "$tmp" && markdownlint --fix --config "$root/.markdownlint.json" --ignore-path "$root/.markdownlintignore" docs/cli)
+
+if [ -e docs/cli ]; then
+  mv docs/cli "$tmp/previous"
+fi
+mv "$out" docs/cli
+'''
 
 ["render:completions"]
 description = 'Generate shell completions'
@@ -159,11 +200,26 @@ env = { CARGO_TERM_COLOR = "always", "RUST_TEST_THREADS" = "1" }
 description = "run unit tests with CI time limits"
 # NEXTEST_PROFILE lets CI pick `ci-shared` on shared runners, where the strict
 # ceilings are not a usable signal. Defaults to the strict `ci` profile.
-run = [
-  "cargo nextest run --profile ${NEXTEST_PROFILE:-ci} --all-features --ignore-rust-version --no-fail-fast",
-  "cargo nextest run --profile ${NEXTEST_PROFILE:-ci} --workspace --exclude mise --ignore-rust-version --no-fail-fast",
-  "cargo test --doc --workspace --exclude mise --ignore-rust-version",
-]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Both commands select the whole workspace with the same features, so Cargo
+# resolves the features of every dependency once and compiles each crate once.
+# Cargo resolves features for the selected packages only: testing `mise` and
+# then `--workspace --exclude mise` gives the ~300 crates they share two
+# feature sets, and the second command compiles all of them again.
+#
+# `--all-features` on the workspace would also turn on the members' own
+# optional features, such as `vfox/cli`. Naming every feature of `mise` is
+# `--all-features` for `mise` alone.
+mise_features="$(
+  cargo metadata --no-deps --format-version 1 |
+    jq -r '[.packages[] | select(.name == "mise") | .features | keys[] | "mise/" + .] | join(",")'
+)"
+cargo nextest run --profile "${NEXTEST_PROFILE:-ci}" --workspace --features "$mise_features" --ignore-rust-version --no-fail-fast
+cargo test --doc --workspace --features "$mise_features" --ignore-rust-version
+'''
 
 ["test:shuffle"]
 description = 'Run tests with shuffling enabled'

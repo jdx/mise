@@ -71,6 +71,11 @@ repository. Their releases and installation requirements can differ.
 
 Other forms, including direct HTTPS archive URLs, are not supported.
 
+A Git URL over `http(s)` on a host other than github.com, gitlab.com or
+bitbucket.org needs [trust](/security.html#what-needs-trust) in a project's
+config, because git fetches it with your credential helper and `~/.netrc`
+logins for that host.
+
 For GitHub sources, `latest` selects the newest GitHub release, and installs
 from the default branch only when the repository has no releases. For other Git
 URLs, `latest` resolves the default branch's HEAD to a commit. You can request
@@ -124,6 +129,11 @@ when its own version has not changed:
 ```sh
 mise lock --bump pypi:black
 ```
+
+With a [minimum release age](#minimum-release-age), uv writes the cutoff it
+resolved under into `uv.lock` (`exclude-newer`). When `--bump` selects the same
+packages again, mise keeps the graph with the cutoff it has, so `mise.lock` and
+the sidecar change only when a dependency does.
 
 You can also inspect or edit a sidecar with uv. For a tool locked to Black
 24.10.0 in the default sidecar layout:
@@ -232,8 +242,7 @@ a numeric CPython minor or exact patch. mise resolves and installs that runtime
 as a private dependency of the tool; it does not add Python to the shell's
 active tools. The selected runtime is recorded as an ordinary `python` entry in
 the same lockfile scope, so commit the refreshed lockfile before using locked
-installs. This requires a mise version that supports the `python` PyPI-tool
-option.
+installs.
 
 ```toml
 [tools]
@@ -298,7 +307,7 @@ mean mise runs the `uvx` command.
 
 Set these on the tool's entry in `[tools]`, or inline, as in
 `'pypi:psf/black[extras=jupyter]@latest'`. Options every backend accepts are
-described under [tool options](/dev-tools/#tool-options).
+described under [tool options](/dev-tools/tool-options.html).
 
 | Option                   | Installer                 |
 | ------------------------ | ------------------------- |
@@ -310,6 +319,8 @@ described under [tool options](/dev-tools/#tool-options).
 | `with`                   | uv                        |
 | `expose`                 | uv 0.8.5 or later         |
 | `dependency_prereleases` | uv                        |
+| `indexes`                | uv, dependency graph      |
+| `sources`                | uv, dependency graph      |
 | `python`                 | uv and pipx               |
 | `uvx_args`               | uv, version-only installs |
 | `uvx`                    | chooses pipx when `false` |
@@ -348,7 +359,7 @@ Choose how dependency locking uses this tool's [`registry_url`](#registry-url).
 - `default` (the default): the registry replaces PyPI, so the tool and all of its
   dependencies must come from it. This is right for full PyPI mirrors and for
   air-gapped setups. A dependency the registry lacks is never fetched from
-  elsewhere: mise warns and keeps a version-only lock entry for the tool.
+  elsewhere: mise warns and leaves the tool's lock entry as it is, including any graph it already has.
 - `priority`: the registry is searched first and PyPI second, which suits a registry
   that hosts only its own packages (Gitea, Forgejo, pypiserver, a static index).
 
@@ -447,6 +458,53 @@ locking a graph and in version-only installs.
 "pypi:azure-cli" = { version = "latest", dependency_prereleases = "allow" }
 ```
 
+### `indexes` and `sources` {#indexes-and-sources}
+
+Pin individual packages to a package index, as uv's
+[`tool.uv.index`](https://docs.astral.sh/uv/concepts/indexes/#defining-an-index) and
+[`tool.uv.sources`](https://docs.astral.sh/uv/concepts/indexes/#pinning-a-package-to-an-index)
+do. `registry_url` replaces the index for the whole dependency graph; these
+options send only the named packages to a private index, so a public dependency
+is never looked up there.
+
+- `indexes` is an array of `{ name, url, explicit, exclude-newer }` tables. Names
+  are unique and use ASCII letters, digits, dashes and underscores.
+  `explicit = true` makes uv use the index only for packages pinned to it.
+  `exclude-newer = false` exempts the index from
+  [`minimum_release_age`](#minimum-release-age), as uv's
+  [per-index `exclude-newer`](https://docs.astral.sh/uv/concepts/indexes/#configuring-exclude-newer-for-an-index)
+  does. Use it for an index that serves no upload times, such as a PEP 503 HTML
+  index like GitLab's: uv treats every release from it as newer than the cutoff,
+  so the graph cannot resolve. Only `false` is accepted; set time-based cutoffs
+  with `minimum_release_age`.
+- `sources` is a table of `package = { index = "name" }`. A package must be the
+  tool itself or one of its [`with`](#with) or [`expose`](#expose) requirements,
+  and `index` must name an entry of `indexes`. A tool pinned to its own index
+  has its `requires-python` read from that index, never the registry. An index that needs credentials may refuse that read, which uv does with its own `UV_INDEX_*` variables; set `python` then to pick the interpreter.
+
+```toml
+[tools."pypi:zensical"]
+version = "0.1.1"
+with = ["my-zensical-theme==1.2.3"]
+indexes = [{ name = "private", url = "https://pypi.example.com/simple/", explicit = true }]
+sources = { my-zensical-theme = { index = "private" } }
+```
+
+uv reads these from the project file of the tool's dependency graph, so they need
+uv and a graph: `mise lock` writes it, and `mise install` creates it when the
+lockfile is enabled. A tool that sets them is never installed version-only, and
+cannot be combined with `uvx = false`, `uvx_args` or `pipx_args`. Index URLs
+cannot contain credentials or a query string, because the lockfile records
+them. Provide credentials through uv's
+[environment variables](https://docs.astral.sh/uv/concepts/indexes/#providing-credentials),
+such as `UV_INDEX_PRIVATE_USERNAME` and `UV_INDEX_PRIVATE_PASSWORD` for an index
+named `private`; set them in `install_env` or the environment.
+
+mise does not read the Python requirement of a pinned `with` package from the
+registry, since that would send its name there. When the package supports a
+narrower range of Python than the tool, set [`python`](#choosing-python) so the
+graph resolves for it.
+
 ### `uvx_args`
 
 Additional arguments for `uv tool install` in version-only installs. They
@@ -484,11 +542,11 @@ import Settings from '/components/settings.vue';
 
 ## Troubleshooting
 
-| Message                                                                  | What to do                                                                                |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `<tool> has no uv dependency graph; run mise lock`                       | The lockfile has no graph for the tool. Run `mise lock`, then install again.              |
-| `semantic options (with, expose, and dependency_prereleases) require uv` | Add `uv` to `[tools]`, and make sure neither `uvx = false` nor `pypi.uvx = false` is set. |
-| `pipx is required to install <tool> but was not found`                   | Add `pipx` to `[tools]`, or `uv` unless the tool sets `uvx = false`.                      |
-| A tool stops working after a Python change                               | Reinstall it; see [Python upgrades](#python-upgrades).                                    |
+| Message                                                                                    | What to do                                                                                |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `<tool> has no uv dependency graph; run mise lock`                                         | The lockfile has no graph for the tool. Run `mise lock`, then install again.              |
+| `semantic options (with, expose, dependency_prereleases, indexes, and sources) require uv` | Add `uv` to `[tools]`, and make sure neither `uvx = false` nor `pypi.uvx = false` is set. |
+| `pipx is required to install <tool> but was not found`                                     | Add `pipx` to `[tools]`, or `uv` unless the tool sets `uvx = false`.                      |
+| A tool stops working after a Python change                                                 | Reinstall it; see [Python upgrades](#python-upgrades).                                    |
 
 Implementation: [`src/backend/pipx.rs`](https://github.com/jdx/mise/blob/main/src/backend/pipx.rs).

@@ -11,6 +11,8 @@
 # environment variables:
 #   MISE_BREW_PREFIX        Homebrew prefix (/opt/homebrew, ...)
 #   MISE_BREW_CELLAR        <prefix>/Cellar
+#   MISE_BREW_REPOSITORY    Homebrew repository (== prefix on macOS,
+#                           <prefix>/Homebrew on Linux); optional
 #   MISE_BREW_FORMULA_FILE  path to the formula .rb (sha-verified by Rust)
 #   MISE_BREW_NAME          canonical formula name
 #   MISE_BREW_VERSION       upstream version ("2.12.3")
@@ -33,6 +35,49 @@ require "rbconfig"
 require "shellwords"
 require "tmpdir"
 
+# A tap that ships its own download strategy loads Homebrew's with
+# `require "download_strategy"` and subclasses one of its classes. mise has
+# already fetched the source archive (a private GitHub release asset, through
+# the configured credentials), so these only let the formula load. Kept in
+# step with tap_formula_metadata.rb.
+module Kernel
+  HOMEBREW_INTERNAL_LIBS = %w[download_strategy formula utils utils/github utils/curl utils/formatter].freeze
+  alias_method :mise_original_require, :require
+  def require(name) = HOMEBREW_INTERNAL_LIBS.include?(name.to_s) ? true : mise_original_require(name)
+end
+
+class AbstractDownloadStrategy
+  def initialize(*, **); end
+  def method_missing(*) = nil
+  def respond_to_missing?(*) = true
+
+  class << self
+    def method_missing(*) = nil
+    def respond_to_missing?(*) = true
+  end
+end
+class CurlDownloadStrategy < AbstractDownloadStrategy; end
+class NoUnzipCurlDownloadStrategy < CurlDownloadStrategy; end
+class CurlGitHubPackagesDownloadStrategy < CurlDownloadStrategy; end
+# A tap may define these itself with its own superclass (`class X <
+# CurlDownloadStrategy`), which a predefined class would reject as a superclass
+# mismatch. They are created only when a formula refers to one that no file
+# has defined.
+class Object
+  def self.const_missing(name)
+    case name
+    when :GitHubPrivateRepositoryDownloadStrategy
+      const_set(name, Class.new(CurlDownloadStrategy))
+    when :GitHubPrivateRepositoryReleaseDownloadStrategy
+      const_set(name, Class.new(GitHubPrivateRepositoryDownloadStrategy))
+    else
+      super
+    end
+  end
+end
+class VCSDownloadStrategy < AbstractDownloadStrategy; end
+class GitDownloadStrategy < VCSDownloadStrategy; end
+
 MISE_BREW_PREFIX = Pathname.new(ENV.fetch("MISE_BREW_PREFIX"))
 MISE_BREW_CELLAR = Pathname.new(ENV.fetch("MISE_BREW_CELLAR"))
 MISE_BREW_FORMULA_FILE = Pathname.new(ENV.fetch("MISE_BREW_FORMULA_FILE"))
@@ -42,6 +87,13 @@ MISE_BREW_PKG_VERSION = ENV.fetch("MISE_BREW_PKG_VERSION")
 MISE_BREW_BUILDPATH = Pathname.new(ENV.fetch("MISE_BREW_BUILDPATH"))
 MISE_BREW_CACHE = Pathname.new(ENV.fetch("MISE_BREW_CACHE"))
 MISE_BREW_MAKE_JOBS = ENV.fetch("MISE_BREW_MAKE_JOBS", "4")
+
+# Homebrew defines these as globals, and tap formulae and their helpers read
+# them directly (e.g. `HOMEBREW_PREFIX.to_s != "/usr/local"`).
+HOMEBREW_PREFIX = MISE_BREW_PREFIX
+HOMEBREW_CELLAR = MISE_BREW_CELLAR
+HOMEBREW_REPOSITORY = Pathname.new(ENV.fetch("MISE_BREW_REPOSITORY", MISE_BREW_PREFIX.to_s))
+HOMEBREW_LIBRARY = HOMEBREW_REPOSITORY + "Library"
 
 def ohai(*args)
   $stdout.puts "==> #{args.join(" ")}"
@@ -214,7 +266,7 @@ class Version
 
   def initialize(version) = @version = version.to_s
 
-  def <=>(other) = Gem::Version.new(@version.gsub(/[^0-9.].*\z/, "")) <=> Gem::Version.new(other.to_s.gsub(/[^0-9.].*\z/, ""))
+  def <=>(other) = Gem::Version.new(comparable(@version)) <=> Gem::Version.new(comparable(other))
   def to_s = @version
   def to_str = @version
   def inspect = @version.inspect
@@ -222,14 +274,23 @@ class Version
   def major = token(0)
   def minor = token(1)
   def patch = token(2)
-  def major_minor = Version.new(@version.split(".")[0, 2].to_a.join("."))
-  def major_minor_patch = Version.new(@version.split(".")[0, 3].to_a.join("."))
+  def major_minor = Version.new(parts[0, 2].to_a.map { |t| t.match?(/\A[0-9]+\z/) ? t.to_i.to_s : t }.join("."))
+  def major_minor_patch = Version.new(parts[0, 3].to_a.map { |t| t.match?(/\A[0-9]+\z/) ? t.to_i.to_s : t }.join("."))
   def csv = @version.split(",").map { |part| Version.new(part) }
 
   private
 
+  # Hyphen-joined numbers such as a date (2024-01-31) compare by component.
+  def comparable(version) = version.to_s.tr("-", ".").gsub(/[^0-9.].*\z/, "").sub(/\.\z/, "")
+
+  # A hyphen-joined numeric version (2024-01-31) has its components split on
+  # the hyphens, any other version on its dots.
+  def separator = @version.match?(/\A[0-9]+(?:-[0-9]+)+\z/) ? "-" : "."
+
+  def parts = @version.split(separator)
+
   def token(idx)
-    part = @version.split(".")[idx]
+    part = parts[idx]
     part.nil? ? nil : Version.new(part)
   end
 end
@@ -253,6 +314,12 @@ class Pathname
     raise "cannot install #{src}: does not exist" unless src.exist? || src.symlink?
     dest.dirname.mkpath
     FileUtils.mv src.to_s, dest.to_s
+    # Homebrew makes what a formula puts in its own bin or sbin executable, whatever
+    # mode a download left it with. Owner write stays so a later inreplace or
+    # write in the same install still works.
+    keg = MISE_BREW_CELLAR + MISE_BREW_NAME + MISE_BREW_PKG_VERSION
+    exec_dirs = [keg + "bin", keg + "sbin"].map { |dir| dir.cleanpath.to_s }
+    dest.chmod(0o755) if dest.file? && !dest.symlink? && exec_dirs.include?(dest.dirname.cleanpath.to_s)
   end
   private :install_one
 
@@ -554,10 +621,10 @@ end
 # covers it: an undefined one raises NameError while the class body is still
 # being evaluated, before the build can report what it does not support.
 #
-# The mixins only contribute install-time helpers, so empty modules are the
-# right shape. Calling one still fails loudly and specifically through
-# Formula#method_missing, which reports it as an unsupported install-time
-# helper rather than as a bare NameError.
+# The mixins only contribute install-time helpers, so empty modules are the right
+# shape: calling one still fails loudly and specifically through
+# Formula#method_missing. tap.rs keeps this block identical to the metadata
+# shim's; Python::Virtualenv is filled in right after it.
 module Language
   module Java; end
   module Node
@@ -572,6 +639,124 @@ module Language
   module Python
     module Shebang; end
     module Virtualenv; end
+  end
+end
+
+module Language
+  module Python
+    # The subset of Library/Homebrew/language/python.rb that
+    # `virtualenv_install_with_resources` needs. Like Homebrew, each resource is
+    # staged and installed on its own, in declaration order, with `--no-deps`
+    # and `--no-binary :all:`, so every runtime package is a resource whose
+    # sha256 the formula declares. Like Homebrew, pip builds in an isolated
+    # environment by default, so a build backend such as setuptools or hatchling
+    # is fetched by pip itself; `build_isolation: false` uses only what the venv
+    # already has, with no index access.
+    module Virtualenv
+      class Virtualenv
+        attr_reader :root
+
+        def initialize(formula, root, python)
+          @formula = formula
+          @root = Pathname.new(root.to_s)
+          @python = python.to_s
+        end
+
+        def create(system_site_packages: true, without_pip: true)
+          args = ["-m", "venv"]
+          args << "--system-site-packages" if system_site_packages
+          args << "--without-pip" if without_pip
+          @formula.system @python, *args, @root.to_s
+        end
+
+        def pip_install(targets, build_isolation: true)
+          Array(targets).flatten.each do |target|
+            if target.is_a?(Resource) && target.url.to_s.end_with?(".whl")
+              # a pure-Python wheel is installed as the file itself, under its
+              # own name (pip validates it); staging would unzip it
+              wheel = MiseDownload.fetch(target.url, target.sha256, "resource #{target.name}")
+              Dir.mktmpdir("mise-wheel-") do |dir|
+                named = Pathname.new(dir) + File.basename(URI(target.url).path)
+                FileUtils.cp wheel, named
+                do_install(named, build_isolation)
+              end
+            elsif target.is_a?(Resource)
+              target.stage { do_install(Pathname.pwd, build_isolation) }
+            else
+              do_install(target, build_isolation)
+            end
+          end
+        end
+
+        # install and expose the console scripts it created in the keg's bin
+        def pip_install_and_link(targets, **options)
+          before = bin_entries
+          pip_install(targets, **options)
+          created = bin_entries - before
+          @formula.bin.install_symlink(created) unless created.empty?
+        end
+
+        private
+
+        def bin_entries = Dir[(@root + "bin" + "*").to_s].map { |path| Pathname.new(path) }
+
+        # The venv has no pip of its own (`--without-pip`); the interpreter it
+        # was created from installs into it, as Homebrew does.
+        def do_install(target, build_isolation)
+          venv_python = (@root + "bin/python").to_s
+          args = ["-v", "--no-deps", "--no-binary=:all:", "--ignore-installed",
+                  "--disable-pip-version-check"]
+          args += ["--no-build-isolation", "--no-index"] unless build_isolation
+          @formula.system @python, "-m", "pip", "--python=#{venv_python}", "install", *args, target.to_s
+        end
+      end
+
+      def virtualenv_create(venv_root, python = "python", formula = self, system_site_packages: true, without_pip: true)
+        venv = Virtualenv.new(formula, venv_root, shim_python_for(python))
+        venv.create(system_site_packages: system_site_packages, without_pip: without_pip)
+        venv
+      end
+
+      def virtualenv_install_with_resources(system_site_packages: true, without: nil, start_with: nil, end_with: nil, using: nil)
+        python = using || shim_default_python
+        venv = virtualenv_create(libexec, python, system_site_packages: system_site_packages)
+
+        excluded = Array(without).map(&:to_s)
+        first = Array(start_with).map(&:to_s)
+        last = Array(end_with).map(&:to_s)
+        pending = resources.reject { |r| excluded.include?(r.name) }
+        by_name = pending.to_h { |r| [r.name, r] }
+        # start_with/end_with are ordered lists: honor the order given, not the
+        # declaration order
+        head = first.filter_map { |n| by_name[n] }
+        tail = last.filter_map { |n| by_name[n] }
+        ordered = head + (pending - head - tail) + tail
+        venv.pip_install ordered
+        venv.pip_install_and_link buildpath
+        venv
+      end
+
+      private
+
+      # `python@3.12` -> the dependency's opt keg, else whatever is on PATH
+      def shim_python_for(python)
+        python = python.to_s
+        declared = self.class.declared_dependency_names
+        key = python.delete("@")
+        dep = declared.find { |name| name == python || name.delete("@") == key }
+        if dep
+          path = MISE_BREW_PREFIX + "opt" + dep + "bin" + dep.delete("@")
+          return path.to_s if path.executable?
+        end
+        found = which(python) || which(key) || which("python3")
+        raise "no #{python} interpreter found; the formula must depend on one" if found.nil?
+        found.to_s
+      end
+
+      def shim_default_python
+        self.class.declared_dependency_names.find { |name| name.match?(/\Apython@3\.\d+\z/) } || "python3"
+      end
+    end
   end
 end
 
@@ -676,7 +861,15 @@ class Formula
       class_exec(&block) if block
     end
 
-    def depends_on(*); end
+    # only the names are kept: the build needs to know which python the formula
+    # asked for. Dependencies themselves are poured by the Rust side.
+    def depends_on(*args)
+      spec = args.first
+      name = spec.is_a?(Hash) ? spec.keys.first : spec
+      declared_dependency_names << name if name.is_a?(String)
+    end
+
+    def declared_dependency_names = (@declared_dependency_names ||= [])
     def uses_from_macos(*, **); end
     def keg_only(*); end
     def skip_clean(*); end
@@ -903,6 +1096,17 @@ class Formula
     path = Pathname.new(name.to_s)
     path.mkpath
     block ? Dir.chdir(path.to_s, &block) : path
+  end
+
+  def with_env(env)
+    values = env.to_h { |key, value| [key.to_s, value.nil? ? nil : value.to_s] }
+    previous = values.to_h { |key, _value| [key, ENV[key]] }
+    begin
+      ENV.update(values)
+      yield
+    ensure
+      ENV.update(previous)
+    end
   end
 
   def loader_path = OS.mac? ? "@loader_path" : "$ORIGIN"

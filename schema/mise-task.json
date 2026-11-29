@@ -225,6 +225,22 @@
           "type": "string",
           "description": "description of task"
         },
+        "tags": {
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "what kind of task this is, such as `test` or `lint`; `mise run --tag` and `mise tasks ls --tag` select tasks by it"
+            },
+            {
+              "type": "array",
+              "description": "what kind of task this is, such as `test`, `lint` or `slow`; `mise run --tag` and `mise tasks ls --tag` select tasks by them",
+              "items": {
+                "type": "string",
+                "description": "a tag, such as `test`, `lint` or `slow`"
+              }
+            }
+          ]
+        },
         "dir": {
           "type": "string",
           "description": "directory to run script in, default is the project's base directory",
@@ -251,9 +267,6 @@
             },
             "^forgejo:": {
               "$ref": "#/$defs/tool_forgejo"
-            },
-            "^ubi:": {
-              "$ref": "#/$defs/tool_ubi"
             },
             "^http:": {
               "$ref": "#/$defs/tool_http"
@@ -340,7 +353,7 @@
         },
         "cache": {
           "type": "object",
-          "description": "experimental local artifact cache for declared task outputs",
+          "description": "[experimental] local artifact cache for declared task outputs",
           "properties": {
             "enabled": {
               "type": "boolean",
@@ -350,6 +363,11 @@
             "audit": {
               "type": "boolean",
               "description": "report project files read or written outside declared cache sources and outputs",
+              "default": false
+            },
+            "sandbox": {
+              "type": "boolean",
+              "description": "run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux)",
               "default": false
             },
             "env": {
@@ -398,12 +416,13 @@
         },
         "output": {
           "type": "string",
-          "description": "output style for this task (prefix, interleave, keep-order, replacing, timed, quiet, silent). Independent of the quiet/silent verbosity fields.",
+          "description": "output style for this task (prefix, interleave, keep-order, replacing, summary, timed, quiet, silent). Independent of the quiet/silent verbosity fields.",
           "enum": [
             "prefix",
             "interleave",
             "keep-order",
             "replacing",
+            "summary",
             "timed",
             "quiet",
             "silent"
@@ -512,17 +531,71 @@
               "description": "`true` lets one run of this task at a time across every worktree of its repository; `false` takes no lock"
             },
             {
-              "type": "string",
-              "description": "a lock name shared by every task on this machine that names it",
-              "pattern": "^[^,]*\\S[^,]*$"
+              "description": "a lock shared by every task on this machine that names it",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "a lock name shared by every task on this machine that names it; the task holds one of its slots",
+                  "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                },
+                {
+                  "type": "object",
+                  "description": "a lock shared by every task on this machine that names it, of which the task holds `count` slots",
+                  "required": ["name"],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "a lock name shared by every task on this machine that names it",
+                      "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                    },
+                    "count": {
+                      "type": "integer",
+                      "description": "how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it",
+                      "minimum": 1
+                    },
+                    "if_pool": {
+                      "type": "boolean",
+                      "description": "take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere"
+                    }
+                  },
+                  "unevaluatedProperties": false
+                }
+              ]
             },
             {
               "type": "array",
-              "description": "lock names shared by every task on this machine that names them, taken in sorted order",
+              "description": "locks shared by every task on this machine that names them, taken in sorted order",
               "items": {
-                "type": "string",
-                "description": "a lock name shared by every task on this machine that names it",
-                "pattern": "^[^,]*\\S[^,]*$"
+                "description": "a lock shared by every task on this machine that names it",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "a lock name shared by every task on this machine that names it; the task holds one of its slots",
+                    "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                  },
+                  {
+                    "type": "object",
+                    "description": "a lock shared by every task on this machine that names it, of which the task holds `count` slots",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "a lock name shared by every task on this machine that names it",
+                        "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                      },
+                      "count": {
+                        "type": "integer",
+                        "description": "how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it",
+                        "minimum": 1
+                      },
+                      "if_pool": {
+                        "type": "boolean",
+                        "description": "take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere"
+                      }
+                    },
+                    "required": ["name"],
+                    "unevaluatedProperties": false
+                  }
+                ]
               }
             }
           ]
@@ -556,6 +629,11 @@
           "description": "block env var inheritance",
           "default": false
         },
+        "deny_unix": {
+          "type": "boolean",
+          "description": "block connections to Unix sockets outside the sandbox; Linux 7.1 or later",
+          "default": false
+        },
         "allow_read": {
           "type": "array",
           "description": "allow reads from specific paths",
@@ -577,6 +655,13 @@
             "type": "string"
           }
         },
+        "allow_unix": {
+          "type": "array",
+          "description": "allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later",
+          "items": {
+            "type": "string"
+          }
+        },
         "allow_env": {
           "type": "array",
           "description": "allow specific env vars through",
@@ -586,7 +671,7 @@
         },
         "pass_through_env": {
           "type": "array",
-          "description": "experimental ambient env vars preserved under environment denial without affecting the task cache key",
+          "description": "[experimental] ambient env vars preserved under environment denial without affecting the task cache key",
           "items": {
             "type": "string"
           }
@@ -1264,7 +1349,24 @@
       "properties": {
         "task": {
           "type": "string",
-          "description": "task name, alias, or pattern"
+          "description": "task name, alias, or pattern; needed unless `tag` is set"
+        },
+        "tag": {
+          "description": "select the tasks that have this tag, or any of these tags; with `task`, only the tasks it matches that have one",
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "what kind of task this is, such as `test` or `lint`; `mise run --tag` and `mise tasks ls --tag` select tasks by it"
+            },
+            {
+              "type": "array",
+              "description": "what kind of task this is, such as `test`, `lint` or `slow`; `mise run --tag` and `mise tasks ls --tag` select tasks by them",
+              "items": {
+                "type": "string",
+                "description": "a tag, such as `test`, `lint` or `slow`"
+              }
+            }
+          ]
         },
         "args": {
           "type": "array",
@@ -1286,8 +1388,28 @@
           "description": "do not fail when the task name or pattern has no matches"
         }
       },
-      "required": ["task"],
-      "unevaluatedProperties": false
+      "unevaluatedProperties": false,
+      "anyOf": [
+        {
+          "required": ["task"]
+        },
+        {
+          "required": ["tag"],
+          "properties": {
+            "tag": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "tool_github": {
       "description": "a tool installed with the github backend",
@@ -1386,38 +1508,6 @@
                 "platform": {
                   "description": "per-platform option overrides (alias of platforms)",
                   "$ref": "#/$defs/tool_forge_platforms"
-                }
-              }
-            }
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "tool_ubi": {
-      "description": "a tool installed with the ubi backend",
-      "oneOf": [
-        {
-          "description": "version of the tool to install",
-          "type": "string"
-        },
-        {
-          "allOf": [
-            {
-              "$ref": "#/$defs/tool"
-            },
-            {
-              "$ref": "#/$defs/tool_ubi_options"
-            },
-            {
-              "properties": {
-                "platforms": {
-                  "description": "per-platform option overrides",
-                  "$ref": "#/$defs/tool_ubi_platforms"
-                },
-                "platform": {
-                  "description": "per-platform option overrides (alias of platforms)",
-                  "$ref": "#/$defs/tool_ubi_platforms"
                 }
               }
             }
@@ -1695,7 +1785,7 @@
       ]
     },
     "tool_spinel": {
-      "description": "a tool installed with the spinel backend",
+      "description": "[experimental] a tool installed with the spinel backend",
       "oneOf": [
         {
           "description": "version of the tool to install",
@@ -1896,8 +1986,12 @@
           "deprecated": true
         },
         "version_order": {
-          "description": "ordering applied to remote versions: \"source\" keeps the backend's order, \"semver\" sorts semantic versions",
-          "enum": ["source", "semver"]
+          "description": "ordering applied to remote versions: \"source\" keeps the backend's order, \"semver\" sorts semantic versions, \"published_at\" sorts by release date on github, gitlab and forgejo tools",
+          "enum": ["source", "semver", "published_at"]
+        },
+        "bump": {
+          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "$ref": "#/$defs/tool_bool"
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -2112,6 +2206,11 @@
         "bin_path": {
           "type": "string",
           "description": "directory inside the install that contains binaries (tera templated)"
+        },
+        "libc": {
+          "type": "string",
+          "description": "force strict glibc or musl asset selection on linux",
+          "enum": ["glibc", "gnu", "musl"]
         }
       }
     },
@@ -2151,48 +2250,6 @@
         "api_url": {
           "type": "string",
           "description": "api base url, for self-hosted forgejo or gitea instances"
-        }
-      }
-    },
-    "tool_ubi_options": {
-      "type": "object",
-      "properties": {
-        "exe": {
-          "type": "string",
-          "description": "name of the executable inside the archive to extract"
-        },
-        "rename_exe": {
-          "type": "string",
-          "description": "name to give the extracted executable"
-        },
-        "matching": {
-          "type": "string",
-          "description": "substring to match release filenames when several match the os and arch"
-        },
-        "matching_regex": {
-          "type": "string",
-          "description": "regex release filenames must match before os and arch matching"
-        },
-        "provider": {
-          "type": "string",
-          "description": "forge used to fetch releases and assets",
-          "enum": ["github", "gitlab"]
-        },
-        "api_url": {
-          "type": "string",
-          "description": "provider api base url, for self-hosted instances"
-        },
-        "tag_regex": {
-          "type": "string",
-          "description": "regex release tags must match to be listed as versions"
-        },
-        "extract_all": {
-          "description": "extract every file in the archive instead of only the binary",
-          "$ref": "#/$defs/tool_bool"
-        },
-        "bin_path": {
-          "type": "string",
-          "description": "directory in the install containing binaries, used with extract_all"
         }
       }
     },
@@ -2319,6 +2376,20 @@
         "bin_path": {
           "type": "string",
           "description": "directory inside the install that contains binaries (tera templated)"
+        },
+        "filter_bins": {
+          "description": "only expose these binaries on PATH",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
         },
         "shared_extraction": {
           "description": "share extracted content between installs with identical artifacts",
@@ -2628,6 +2699,10 @@
         "npm_args": {
           "type": "string",
           "description": "extra arguments for npm installs (shell-split)"
+        },
+        "node": {
+          "type": "string",
+          "description": "mise-managed Node version this tool's executables always run on (embedded aube only)"
         }
       }
     },
@@ -2680,6 +2755,51 @@
           "type": "string",
           "description": "uv prerelease policy for dependency resolution (requires uv)",
           "enum": ["disallow", "allow", "if-necessary", "explicit"]
+        },
+        "indexes": {
+          "type": "array",
+          "description": "extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph)",
+          "items": {
+            "type": "object",
+            "description": "a uv package index",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "unique index name: ASCII letters, digits, dashes and underscores"
+              },
+              "url": {
+                "type": "string",
+                "description": "index url, without credentials"
+              },
+              "explicit": {
+                "description": "only use this index for packages pinned to it in sources",
+                "$ref": "#/$defs/tool_bool"
+              },
+              "exclude-newer": {
+                "type": "boolean",
+                "description": "false skips the minimum_release_age cutoff for this index, which serves no upload times",
+                "const": false
+              }
+            },
+            "required": ["name", "url"],
+            "additionalProperties": false
+          }
+        },
+        "sources": {
+          "type": "object",
+          "description": "pin packages to a named entry of indexes: a table of package = { index = \"name\" } (requires uv and a dependency graph)",
+          "additionalProperties": {
+            "type": "object",
+            "description": "the index a package is installed from",
+            "properties": {
+              "index": {
+                "type": "string",
+                "description": "name of an entry in indexes"
+              }
+            },
+            "required": ["index"],
+            "additionalProperties": false
+          }
         },
         "python": {
           "type": "string",
@@ -2795,6 +2915,11 @@
         "variant": {
           "type": "string",
           "description": "publisher-declared alternative build to select, such as fips"
+        },
+        "libc": {
+          "type": "string",
+          "description": "force strict glibc or musl artifact selection on linux",
+          "enum": ["glibc", "gnu", "musl"]
         },
         "pubkey": {
           "type": "string",
@@ -3073,22 +3198,6 @@
         }
       }
     },
-    "tool_ubi_platforms": {
-      "description": "per-platform option overrides keyed by <os>-<arch>, such as linux-x64 or macos-arm64",
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[A-Za-z]+-[A-Za-z0-9_]+$"
-      },
-      "additionalProperties": {
-        "description": "options for this platform, overriding the same options set for the whole tool",
-        "type": "object",
-        "properties": {
-          "bin_path": {
-            "$ref": "#/$defs/tool_ubi_options/properties/bin_path"
-          }
-        }
-      }
-    },
     "tool_http_platforms": {
       "description": "per-platform option overrides keyed by <os>-<arch>, such as linux-x64 or macos-arm64",
       "type": "object",
@@ -3131,6 +3240,9 @@
           },
           "bin_path": {
             "$ref": "#/$defs/tool_http_options/properties/bin_path"
+          },
+          "filter_bins": {
+            "$ref": "#/$defs/tool_http_options/properties/filter_bins"
           },
           "windows_script_interpreter": {
             "$ref": "#/$defs/tool_http_options/properties/windows_script_interpreter"

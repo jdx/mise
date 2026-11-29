@@ -153,12 +153,18 @@ existing configuration is unaffected.
 
 When mise loads the config it rejects an allocated named port that resolves to
 a port another daemon in the same project uses, or that runs past 65535 in a
-worktree. That check covers one project in one checkout. mise does not compare
-ports across worktrees or projects, so ranges that overlap can still collide
-there: slots run up to 511 times the `stride`, so one daemon's `27000` in a
-worktree can equal another daemon's `27000 + n` in a different checkout. Give
-each daemon, and each named port, a `base` at least 512 ports (more with a larger
-`stride`) away from the others.
+worktree. That check covers one project in one checkout. Ranges that overlap can still
+collide across checkouts: slots run up to 511 times the `stride`, so one
+daemon's `27000` in a worktree can equal another daemon's `27000 + n` in a
+different checkout. Give each daemon, and each named port, a `base` at least 512
+ports (more with a larger `stride`) away from the others.
+
+mise warns when a worktree's slot moves one of a custom daemon's ports onto the
+number the primary checkout uses for another of its ports, for example `app`
+at `5173` and `db` at `5432` in a worktree on slot 259, because both cannot run
+at once. When you start a daemon, mise also checks its named ports against the
+daemons other checkouts are running, as it does for `port`; the error names the
+daemon, the port and the checkout holding it.
 
 mise exports each named port as `<NAME>_<PORT_NAME>`, with the daemon's name
 folded as for [port variables](#port-variables): a `crdb` daemon from the
@@ -175,6 +181,32 @@ port = "auto"
 [env]
 COCKROACH_CONSOLE = "http://127.0.0.1:{{ env.CRDB_HTTP_PORT }}"
 ```
+
+### Named ports on custom daemons
+
+A `run` or `task` daemon can declare several ports of its own, for example a
+Docker Compose stack that publishes more than one. Each gets a name, and an
+allocated one needs a `base` because there is no preset default to start from:
+
+```toml
+[daemons.stack]
+run = "docker compose up"
+ports.app = { auto = true, base = 8080 }
+ports.db = { auto = true, base = 5432 }
+```
+
+The primary checkout uses `8080` and `5432`, and each linked worktree adds the
+same slot to both. mise exports them as `STACK_APP_PORT` and `STACK_DB_PORT`
+before the daemon starts, so `mise env` and `mise exec` see them, and you can map
+them to the names the stack reads:
+
+```toml
+[env]
+APP_PORT = "{{ env.STACK_APP_PORT }}"
+DB_PORT = "{{ env.STACK_DB_PORT }}"
+```
+
+Named ports take part in the same collision checks as on a preset.
 
 ### Automatic ports
 
@@ -359,8 +391,9 @@ every preset opts out of the proxy and keeps exporting its own connection
 variables, such as `PGPORT`, `DATABASE_URL`, and `REDIS_URL`.
 
 A daemon without a `port`, or with `proxy = false`, gets no hostname and no
-`<NAME>_URL`. `mise daemons urls` still lists it, without a URL, and shows its
-port when it has one.
+`<NAME>_URL` of this kind. `mise daemons urls` still lists it, without a URL,
+and shows its port when it has one. A daemon can declare the URL it answers on
+instead, as described in [Declare a URL](#declare-a-url).
 
 ### Per-daemon proxy settings
 
@@ -400,8 +433,41 @@ port = 3000
 proxy_tls = "passthrough"
 ```
 
-Both keys go to pitchfork unchanged and need pitchfork 2.26.0 or later. An
-older supervisor starts the daemons but does not serve their hostnames.
+`proxy_tls` applies only to a daemon the proxy routes: setting it with
+`proxy = false`, or on a daemon without a `port`, is an error.
+
+Both keys need pitchfork 2.26.0 or later. An older supervisor starts the
+daemons but does not serve their hostnames.
+
+### Declare a URL
+
+A daemon the proxy does not serve has no hostname, so nothing says what address
+to give its clients, or which scheme it speaks. `url` declares it, as a
+template that sees the daemon's `port`, `ports` and `name`:
+
+```toml
+[daemons.cache]
+run = "exec redis-server --port $PORT"
+port = 6380
+proxy = false
+url = "redis://127.0.0.1:{{ port }}/0"
+
+[env]
+REDIS_ENDPOINT = "{{ env.CACHE_URL }}"
+```
+
+mise exports `CACHE_URL` as `redis://127.0.0.1:6380/0`, and pitchfork gives the
+same address as <code v-pre>{{ daemons.cache.url }}</code> in its own templates. A daemon the
+proxy does serve keeps its hostname: `url` applies only when there is none,
+because `proxy = false` is set, a hostname collision withdrew it, or the daemon
+has no `port`. A `project` reference to a daemon with a `url` exports it as
+`<NAME>_URL`, named after the reference.
+
+<code v-pre>{{ port }}</code> is the port the daemon is configured for. A port that `auto`
+resolves is the resolved one. mise renders only `port`, `ports` and `name`; a
+`url` that reads another variable, such as `namespace`, works in pitchfork's
+templates but exports no `<NAME>_URL`, and mise warns. `url` needs pitchfork
+2.36.0 or later.
 
 ### Choose hostname labels
 
@@ -577,3 +643,12 @@ port 443 under `.localhost`. `mise env` therefore exports a URL even before the
 proxy is turned on. See pitchfork's
 [port management guide](https://pitchfork.jdx.dev/guides/port-management) to
 enable the proxy and trust its certificate.
+
+## Next steps
+
+- [Set up a development stack](/daemons/development-stack.html): turn on the
+  proxy and use these ports and URLs in a worked example.
+- [Share daemons across projects](/daemons/sharing.html): share one process or
+  one database server between worktrees instead of running one each.
+- [Data and cleanup](/daemons/data.html): prune the state a removed worktree
+  leaves behind.

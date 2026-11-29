@@ -223,14 +223,16 @@ pub(crate) fn canonical_backend(full: &str) -> String {
 /// is used.
 pub(crate) fn identity_of(tv: &ToolVersion) -> Option<InstallIdentity> {
     let backend = tv.backend().ok()?;
-    // Credentials in an option (a registry URL, a signed download URL) must not
-    // reach the catalog or a receipt, which are plain files: URL userinfo is
-    // dropped, and a query string, which can carry a token but can also choose
-    // what is downloaded, takes part in the identity only as a digest.
+    // Credentials in an option (a registry URL, a signed download URL, an npm
+    // `_authToken` in `npm_args`) must not reach the catalog or a receipt,
+    // which are plain files: URL userinfo is dropped, an npm credential
+    // setting is masked as a lockfile masks it, and a query string, which can
+    // carry a token but can also choose what is downloaded, takes part in the
+    // identity only as a digest.
     let mut options: BTreeMap<String, String> = backend
         .install_identity_options(tv)
         .into_iter()
-        .map(|(key, value)| (key, redact_credentials(&value)))
+        .map(|(key, value)| (key, identity_option_value(&value)))
         .collect();
     let core = tv.request.options();
     if !core.install_env.is_empty() {
@@ -268,6 +270,13 @@ pub(crate) fn identity_of(tv: &ToolVersion) -> Option<InstallIdentity> {
     })
 }
 
+/// An option value as an identity records it: [`redact_credentials`], after
+/// the value of an npm credential setting (`--//host/:_authToken=`, `--_auth=`,
+/// `--_password=`), which is not part of a URL, is masked.
+fn identity_option_value(value: &str) -> String {
+    redact_credentials(&crate::lockfile::strip_lock_option_credentials(value))
+}
+
 /// `value` with the parts of URLs in it that can carry credentials kept out of
 /// plain text: userinfo (`user:token@`) is removed, and the query string, where
 /// signed URLs and API keys (`?token=`) put them but which can also choose what
@@ -285,9 +294,16 @@ pub(crate) fn redact_credentials(value: &str) -> String {
         // whatever precedes the last `@` inside it.
         let end = ends_at(tail, &|c| matches!(c, '/' | '?' | '#') || c.is_whitespace());
         let authority = &tail[..end];
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
+        let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+        // The `url` crate, which sends the request, ends the authority of an
+        // `http(s)` URL at a `\`, so in `https://evil.example\@gitlab.com/` the
+        // text before the `@` names the host. Such a userinfo stays in the
+        // identity as a digest of itself: the URL is not the one without it,
+        // and a password with a `\` in it is still not written out.
+        if userinfo.contains('\\') {
+            out.push_str(&digest_of_string(userinfo)[..16]);
+            out.push('@');
+        }
         out.push_str(host);
         // The path runs to the query; the query to the fragment or whitespace.
         let tail = &tail[end..];
@@ -2201,6 +2217,27 @@ mod tests {
         );
     }
 
+    /// A `\` ends the authority of an `http(s)` URL for the parser that sends
+    /// the request, so `https://evil.example\@gitlab.com/` is evil.example and
+    /// must not share an identity with gitlab.com.
+    #[test]
+    fn a_backslash_host_keeps_an_identity_of_its_own() {
+        let backslash = redact_credentials(r"https://evil.example\@gitlab.com/api/v4");
+        assert_ne!(backslash, "https://gitlab.com/api/v4");
+        assert_eq!(
+            backslash,
+            format!(
+                "https://{}@gitlab.com/api/v4",
+                &digest_of_string(r"evil.example\")[..16]
+            )
+        );
+        assert!(!redact_credentials(r"https://user:to\ken@host.example/x").contains("ken"));
+        assert_ne!(
+            canonical_backend(r"cargo:https://evil.example\@github.com/acme/tool"),
+            canonical_backend("cargo:https://github.com/acme/tool")
+        );
+    }
+
     #[test]
     fn credentials_never_reach_identity_values() {
         assert_eq!(
@@ -2259,6 +2296,26 @@ mod tests {
             redact_credentials("--index-url https://u:p@h.example/x --other https://h2/y"),
             "--index-url https://h.example/x --other https://h2/y"
         );
+        // An npm credential setting is not part of a URL; an option value has
+        // it masked, and is otherwise recorded as before.
+        let npm_args = identity_option_value(
+            "--//npm.example.com/:_authToken=tok --registry=https://u:p@npm.example.com/",
+        );
+        assert_eq!(
+            shell_words::split(&npm_args).unwrap(),
+            [
+                "--//npm.example.com/:_authToken=[redacted]",
+                "--registry=https://npm.example.com/",
+            ]
+        );
+        for value in [
+            "--index-url https://u:p@h.example/x --other https://h2/y",
+            "git+ssh://git@github.com:org/repo.git",
+            "https://tok@host.example/a?b=c@d",
+            "plain value",
+        ] {
+            assert_eq!(identity_option_value(value), redact_credentials(value));
+        }
     }
 
     /// An installation in the real installs root of the test environment with a

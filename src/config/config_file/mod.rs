@@ -18,6 +18,7 @@ use crate::config::settings::IdiomaticVersionFileSettings;
 use crate::config::{AliasMap, CommandWrapper, Settings, SettingsExt, settings};
 use crate::deps::DepsConfig;
 use crate::errors::Error::{UntrustedConfig, UntrustedEnvFile};
+use crate::errors::Untrusted;
 use crate::file::display_path;
 use crate::hash::hash_to_str;
 use crate::hooks::Hook;
@@ -34,10 +35,11 @@ use crate::{
     config, dirs, env, file, hash,
     registry::REGISTRY,
 };
-use eyre::{Result, eyre};
-use globset::{GlobBuilder, GlobMatcher};
+use eyre::{Result, bail, eyre};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use idiomatic_version::IdiomaticVersionFile;
 use indexmap::{IndexMap, IndexSet};
+use path_absolutize::Absolutize;
 use std::sync::LazyLock as Lazy;
 use tool_versions::ToolVersions;
 
@@ -45,11 +47,14 @@ use super::Config;
 
 pub mod config_root;
 pub mod diagnostic;
-pub(crate) mod idiomatic_version;
+pub mod idiomatic_version;
 pub(crate) mod min_version;
 pub mod mise_toml;
 pub(crate) mod tool_versions;
+mod typed_consent;
 mod unknown_key;
+
+pub use typed_consent::{CommandOrigin, set_command_origin};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConfigFileType {
@@ -107,6 +112,132 @@ fn ensure_versions_are_not_templates(
         }
     }
     Ok(())
+}
+
+/// The most tool versions a config file, and the config files together, may request: the
+/// `tool_request_limit` setting, with `0` for no limit.
+///
+/// `.tool-versions`, idiomatic version files and plain `[tools]` entries load without trust, and
+/// every request is resolved whenever the toolset is built (on each prompt under `mise activate`),
+/// which costs far more time and memory than the few bytes it takes to write one. Real configs
+/// name tens of tools, mise's own about thirty; the default of 1000 leaves room for far larger
+/// ones while keeping the cost of a hostile file to a fraction of a second. The setting is
+/// global-only, so a project cannot raise it for itself.
+fn max_tool_requests() -> usize {
+    const DEFAULT: usize = 1000;
+    match Settings::get().tool_request_limit {
+        0 => usize::MAX,
+        // Only `0` lifts the limit: a negative value is a mistake, not a request for no bound.
+        limit if limit < 0 => {
+            warn_once!("tool_request_limit is {limit}, using {DEFAULT}; set it to 0 for no limit");
+            DEFAULT
+        }
+        limit => usize::try_from(limit).unwrap_or(usize::MAX),
+    }
+}
+
+/// A config file that requests more tool versions than [`max_tool_requests`] allows. It has its
+/// own type so a caller that skips a plugin's parse error still refuses the file.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{path} requests {count} tool versions, a config file may request {limit}; \
+     raise the tool_request_limit setting to allow more"
+)]
+pub(crate) struct TooManyToolRequests {
+    path: String,
+    count: usize,
+    limit: usize,
+}
+
+/// Refuse a config file that requests more than [`max_tool_requests`] tool versions, before any
+/// of the requests is built.
+pub(crate) fn ensure_tool_request_count(path: &Path, count: usize) -> Result<()> {
+    let limit = max_tool_requests();
+    if count > limit {
+        return Err(TooManyToolRequests {
+            path: display_path(path),
+            count,
+            limit,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The same bound on what the config files request together: each can stay below it and name
+/// other tools, and the toolset is what they add up to.
+///
+/// What is bounded is the requests that take effect. A config file's list for a tool replaces
+/// the lists of lower-priority files for that tool, so the files are given from the highest
+/// priority down and [`Self::add`] drops the tools a closer file already named before counting.
+/// Past the bound, the closer files win: the tools that would take the count over, and every
+/// file below them, are left out with a warning rather than refused. The config still loads, so
+/// `mise use` and `mise unuse` can still fix it, and the requests that are built stay bounded.
+#[derive(Debug)]
+pub(crate) struct EffectiveToolRequests {
+    named: HashSet<Arc<BackendArg>>,
+    count: usize,
+    limit: usize,
+    full: bool,
+}
+
+impl Default for EffectiveToolRequests {
+    fn default() -> Self {
+        Self {
+            named: HashSet::new(),
+            count: 0,
+            limit: max_tool_requests(),
+            full: false,
+        }
+    }
+}
+
+impl EffectiveToolRequests {
+    /// Drop from `tools` the tools a higher-priority file named, and those that would take the
+    /// count over [`max_tool_requests`]; count the rest.
+    pub(crate) fn add<V>(
+        &mut self,
+        path: &Path,
+        tools: &mut IndexMap<Arc<BackendArg>, V>,
+        requests: impl Fn(&V) -> usize,
+    ) {
+        tools.retain(|ba, _| !self.named.contains(ba));
+        let mut ignored = 0;
+        tools.retain(|ba, v| {
+            let n = requests(v);
+            if self.full || self.count.saturating_add(n) > self.limit {
+                self.full = true;
+                ignored += n;
+                return false;
+            }
+            self.count += n;
+            self.named.insert(ba.clone());
+            true
+        });
+        if ignored > 0 {
+            self.warn_over_bound(path, &format!("{ignored} tool versions"));
+        }
+    }
+
+    /// Whether the bound is reached, so the files below need not be built: check before
+    /// building a file's requests, and [`Self::skip`] it if so.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Leave out a file below the bound, with a warning.
+    pub(crate) fn skip(&self, path: &Path) {
+        self.warn_over_bound(path, "its tools");
+    }
+
+    fn warn_over_bound(&self, path: &Path, what: &str) {
+        warn_once!(
+            "ignoring {what} in {}: the config files request more than {} tool versions together; \
+             raise the tool_request_limit setting to allow more",
+            display_path(path),
+            self.limit
+        );
+    }
 }
 
 /// A templated tool entry's options as written and as the config that declares them renders
@@ -208,6 +339,15 @@ pub trait ConfigFile: Debug + Send + Sync {
     }
     fn aliases(&self) -> eyre::Result<AliasMap> {
         Ok(Default::default())
+    }
+    /// The backend each `[tool_alias]` stands for, by alias name. Unlike [`Self::aliases`]
+    /// it does not render version aliases, so one that fails does not hide these.
+    fn backend_aliases(&self) -> IndexMap<String, String> {
+        self.aliases()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(name, alias)| Some((name, alias.backend?)))
+            .collect()
     }
 
     fn settings(&self) -> Option<&settings::SettingsPartial> {
@@ -441,7 +581,10 @@ impl dyn ConfigFile {
     }
 }
 
-async fn init(path: &Path) -> Result<Arc<dyn ConfigFile>> {
+/// Starts a new, empty config for `path` without reading it. Nothing is written until the
+/// config is saved, so a preview of a new config uses this even where `path` is a dangling
+/// link that [`parse_or_init`] refuses.
+pub async fn init(path: &Path) -> Result<Arc<dyn ConfigFile>> {
     let settings = IdiomaticVersionFileSettings::current();
     let detection = detect_config_file_with_settings(path, &settings).await;
     match detection {
@@ -464,6 +607,11 @@ pub async fn parse_or_init(path: &Path) -> eyre::Result<Arc<dyn ConfigFile>> {
     } else {
         path.into()
     };
+    // A dangling link is not a missing config: starting a new one would create the file the
+    // link names, wherever that is. The write checks where a link leads before it follows one.
+    if !path.exists() && path.is_symlink() {
+        symlink_check_before_write(&path)?;
+    }
     let cf = match path.exists() {
         true => parse(&path).await?,
         false => init(&path).await?,
@@ -559,7 +707,19 @@ pub(super) async fn parse_detected(
 /// A `path:<dir>` version names a directory that is already on disk, so it needs
 /// no install step: its `bin` is put on PATH as soon as the config loads, which
 /// would let an untrusted repository shadow any command.
-pub(crate) fn version_requires_trust(version: &str) -> bool {
+///
+/// A `ref:` or `rev:` version (or `ref-`/`rev-`, which `ToolRequest` reads the same way) names
+/// any commit the tool's repository serves, and forges serve commits nobody published there:
+/// a pull request's head (`refs/pull/1/head`) or, on GitHub, a fork's commit by its id. A
+/// shim or the not-found handler builds such a version from source when another version of
+/// the tool is installed. `tag:` and `branch:` only name what the repository's maintainers
+/// pushed, as a plain version names what they released.
+pub fn version_requires_trust(version: &str) -> bool {
+    is_path_version(version) || matches!(version.split_once([':', '-']), Some(("ref" | "rev", _)))
+}
+
+/// Whether a tool version is a `path:` version, which safe mode ignores in project config.
+pub(crate) fn is_path_version(version: &str) -> bool {
     version.starts_with("path:")
 }
 
@@ -568,9 +728,17 @@ pub(crate) fn version_requires_trust(version: &str) -> bool {
 /// Inline options (`tool[postinstall=...]`) can run code or redirect a backend.
 /// An `spm:` package named by the URL of a self-hosted forge makes mise derive
 /// that host's API from the name and send it the user's forge token, as an
-/// `api_url` option would.
-fn tool_key_requires_trust(tool: &str) -> bool {
-    tool.contains('[') || crate::backend::spm::tool_key_selects_api_host(tool)
+/// `api_url` option would. An `npm:` tarball or `npm:`/`pipx:` git source on a
+/// host other than a public forge gets the user's netrc and git
+/// credential-helper logins for that host when mise or git fetches it.
+///
+/// The key is checked as `BackendArg` reads it, after `unalias_backend` drops
+/// leading `core:` prefixes, so `core:spm:<url>` is the same `spm:` key.
+pub fn tool_key_requires_trust(tool: &str) -> bool {
+    let tool = crate::backend::unalias_backend(tool.trim());
+    tool.contains('[')
+        || crate::backend::spm::tool_key_selects_api_host(&tool)
+        || crate::backend::url_logins::tool_key_login_url(&tool).is_some()
 }
 
 /// Whether a detected config requires trust before tracked loading may parse it.
@@ -612,25 +780,61 @@ pub fn trust_root_for_cli(path: &Path) -> PathBuf {
 }
 
 /// Whether a path the user names is a mise config file, as opposed to an env file or a script.
+///
+/// Only mise's own config names, global config and the names the user's environment sets
+/// count. The names in effect also hold the overrides a project `.miserc.toml` sets without
+/// trust, and one that lists `.env` would turn an approval of that file into trust of the whole
+/// project. A project also picks the names of its env files, so a name that merely looks like a
+/// config (`config.toml`, `secrets.mise.toml`, `x.tool-versions`) does not count either.
+///
+/// Global config counts where it is, not through a project file that links to it: such a file is
+/// named by the project, and as config its trust root would be global config's, the home
+/// directory, so approving it would trust every project config there.
 fn looks_like_config_file(path: &Path) -> bool {
-    if path.is_dir() || detect_config_file_type_by_filename(path).is_some() {
-        return true;
-    }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return true;
-    };
-    name.ends_with(".toml") && (name.contains("mise") || name == "config.toml")
-        || name.contains("tool-versions")
-        || config::load_config_paths(&config::DEFAULT_CONFIG_FILENAMES, true)
-            .iter()
-            .any(|config| config == path)
+    path.is_dir()
+        || path.file_name().and_then(|name| name.to_str()).is_none()
+        || (config::is_global_config(path) && !config::is_project_link_to_global_config(path))
+        || config::has_own_config_filename(path)
+}
+
+/// The project directory `path` belongs to, whatever paranoid mode makes its trust root: the
+/// project a link inside it leads from, or that holds the nested root it is in, else its config
+/// root.
+pub fn config_project(path: &Path) -> PathBuf {
+    config_root::linked_project(path)
+        .or_else(|| config_root::nested_root_project(path))
+        .unwrap_or_else(|| config_root::config_root(path))
+}
+
+/// The paths of the project at `project` with a trust record that approves them as config,
+/// whether or not they are still on disk. In paranoid mode each config is its own trust root, so
+/// these are the files the user approved there, a config that another branch brings back
+/// included. Env file approvals are not trust in a config and are left out.
+///
+/// A record belongs to the project its own path names, not the one a link now at that path
+/// leads to: a config replaced by a link to global config keeps its record in the project, so
+/// that record goes with the project's and the file asks again if it comes back. Global config
+/// itself, such as a dotfiles checkout the global config dir links to, is left out, also a file
+/// there for an environment that is not selected.
+pub fn trusted_configs_of_project(project: &Path) -> Vec<PathBuf> {
+    let project = record_identity(project);
+    trusted_paths_below(&project)
+        .into_iter()
+        .filter(|path| {
+            config_root::project_by_name(path) == project
+                && !(config::is_global_config(path)
+                    && !config::is_project_link_to_global_config(path))
+                && !config::is_global_config_for_any_env(path)
+                && !TrustRecord::find(path).is_env_file_approval()
+        })
+        .collect()
 }
 
 pub fn config_trust_root(path: &Path) -> PathBuf {
     if settings::is_loaded() && Settings::get().paranoid.config() {
         path.to_path_buf()
     } else {
-        config_root::config_root(path)
+        config_root::linked_project(path).unwrap_or_else(|| config_root::config_root(path))
     }
 }
 
@@ -638,8 +842,55 @@ pub fn config_trust_root(path: &Path) -> PathBuf {
 ///
 /// Unlike a passing [`trust_check`], this is false for files that merely do
 /// not *need* trust (e.g. safe configs loaded without it).
+///
+/// A config reached through a symlink inside its project is judged by that project alone:
+/// trust in what the link leads to, another project or a file approved by content, is not trust
+/// in the project that holds the link.
+///
+/// A nested root of an ignored project is ignored with it, as config discovery leaves it out
+/// ([`project_is_ignored`]), so the trust its own directory has, from a trusted monorepo root
+/// above it or from CI, does not count. `trusted_config_paths` still does.
 pub fn is_path_trusted(path: &Path) -> bool {
+    if let Some(project) = config_root::linked_project(path) {
+        return is_trusted(&project);
+    }
+    if project_is_ignored(path) && !is_trusted_via_config_paths(path) {
+        return false;
+    }
     is_trusted(&config_trust_root(path)) || is_trusted(path)
+}
+
+/// Whether mise may put a directory that lives in the project at `dir` first on PATH, such as
+/// the `bin` of a virtualenv there. Its files then run in place of system commands, which is
+/// what `_.python.venv` and `_.path` in that project's own config need trust for.
+///
+/// True when a loaded config file rooted at `dir` is trusted, or, outside paranoid mode, when
+/// `dir` itself is (`mise trust <dir>`). A trust record of a parent directory does not count: a
+/// clone below a trusted project is not that project. What already trusts every config file
+/// below a directory, a `trusted_config_paths` entry or a trusted monorepo root, does count,
+/// through [`is_trusted`]: the project's own config could then put its files on PATH anyway.
+/// A project file linked to global config does not lend it global config's trust. Safe mode
+/// trusts no project, so this is false there.
+pub fn is_project_dir_trusted(config: &Config, dir: &Path) -> bool {
+    if Settings::safe_mode() {
+        return false;
+    }
+    let trusted_config_here = config.config_files.iter().any(|(path, cf)| {
+        cf.project_root().as_deref() == Some(dir)
+            && !config::is_project_link_to_global_config(path)
+            && is_path_trusted(path)
+    });
+    trusted_config_here || (!Settings::get().paranoid.config() && is_trusted(dir))
+}
+
+/// What to run so that [`is_project_dir_trusted`] accepts `dir`, for a warning that names it.
+pub fn project_dir_trust_hint(dir: &Path) -> String {
+    let dir = display_path(dir);
+    if Settings::get().paranoid.config() {
+        format!("trust a mise config file in {dir} with `mise trust <file>`")
+    } else {
+        format!("run `mise trust {dir}`")
+    }
 }
 
 static IMPLICITLY_TRUST_ACTIVE_CONFIG: AtomicBool = AtomicBool::new(false);
@@ -652,6 +903,20 @@ static STRICT_TRUST: AtomicBool = AtomicBool::new(false);
 /// Env files and scripts that paranoid mode skipped as untrusted, with the config that named
 /// each. A file the `env_file` setting names has no config.
 static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(Vec::new());
+
+/// The mise.toml files this process wrote, such as the one `mise use` or
+/// `mise unuse` edited. The lockfiles regenerated after an install include
+/// theirs, wherever they live.
+static SAVED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn note_saved(path: &Path) {
+    SAVED_CONFIGS.lock().unwrap().push(path.to_path_buf());
+}
+
+/// The mise.toml files this process has written so far.
+pub fn saved_configs() -> Vec<PathBuf> {
+    SAVED_CONFIGS.lock().unwrap().clone()
+}
 
 /// Makes untrusted config skip instead of load or prompt, even for `mise trust`.
 pub fn require_strict_trust() {
@@ -703,11 +968,12 @@ pub fn trust_active_config() -> Result<()> {
             continue;
         }
         let config_root = config_trust_root(&path);
-        if is_ignored(&config_root) || is_ignored(&path) {
+        if !implicit_trust_may_record(&path, &config_root) {
             continue;
         }
         if !is_trusted(&config_root) {
             trust(&config_root)?;
+            granted_by_this_command(&config_root);
             newly_trusted = true;
         }
     }
@@ -724,8 +990,95 @@ pub fn trust_active_config() -> Result<()> {
 fn trust_and_reload_settings(config_root: &Path) -> eyre::Result<()> {
     let was_trusted = is_trusted(config_root);
     trust(config_root)?;
+    if !was_trusted {
+        granted_by_this_command(config_root);
+    }
     if !was_trusted && settings::is_loaded() {
         Settings::reload()?;
+    }
+    Ok(())
+}
+
+/// The config roots this process trusted that were not trusted when it started, resolved.
+static GRANTED_BY_THIS_COMMAND: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+fn resolved_root(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Notes that this process trusted `config_root`. Every way a command grants trust on its own
+/// comes through here: a command that implies trust, one typed on a terminal, a yes to the
+/// prompt, and the `yes` setting.
+fn granted_by_this_command(config_root: &Path) {
+    granted_resolved_root(resolved_root(config_root));
+}
+
+/// [`granted_by_this_command`] for `root`, resolved already, which is not resolved again.
+fn granted_resolved_root(root: PathBuf) {
+    GRANTED_BY_THIS_COMMAND
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashSet::new)
+        .insert(root);
+}
+
+/// Whether this process trusted `config_root`, rather than finding it trusted when it started.
+/// A root below a monorepo root that this process trusted counts too: the monorepo root's
+/// marker trusts it, so it needs no record of its own, and its trust came from this command
+/// just the same. Such a root counts even when it was also trusted on its own before, as the
+/// monorepo root's trust would hide that.
+fn trusted_by_this_command(config_root: &Path) -> bool {
+    let granted = GRANTED_BY_THIS_COMMAND.lock().unwrap();
+    let Some(roots) = granted.as_ref() else {
+        return false;
+    };
+    let root = resolved_root(config_root);
+    roots.contains(&root)
+        || root
+            .ancestors()
+            .skip(1)
+            .any(|dir| roots.contains(dir) && has_monorepo_marker(dir))
+}
+
+/// Whether a command that implies trust may record it for `path`. An ignore always wins: the user
+/// refused that config, and trust implied by a command neither overrides nor removes the refusal,
+/// even where something else (a trusted monorepo root, a file record) already trusts the file.
+///
+/// Nor may it for a path whose `..` goes up from a link, which [`trust_check`] refuses whatever
+/// is trusted: its root is the project above the link, and recording it would let the
+/// project's other config load unasked.
+fn implicit_trust_may_record(path: &Path, config_root: &Path) -> bool {
+    refuse_config_through_parent_dir_out_of_link(path).is_ok()
+        && !is_ignored(config_root)
+        && !is_ignored(path)
+        && !project_is_ignored(path)
+}
+
+/// Whether `path` sits in a config root nested in a project (a conf.d folder, `.config/mise`)
+/// whose project is ignored. Ignoring a project ignores those roots too, including one that
+/// arrives after the ignore.
+pub fn project_is_ignored(path: &Path) -> bool {
+    config_root::nested_root_project(path).is_some_and(|project| is_ignored(&project))
+}
+
+/// [`trust_and_reload_settings`] that takes the record back when the reload fails on the
+/// project's own `[settings]`. Every later command would fail on that setting at startup,
+/// `mise untrust` too, so a record left behind could not be removed with mise.
+fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> eyre::Result<()> {
+    let was_trusted = is_trusted(config_root);
+    trust(config_root)?;
+    if !was_trusted {
+        granted_by_this_command(config_root);
+    }
+    if !was_trusted
+        && settings::is_loaded()
+        && let Err(err) = Settings::reload()
+    {
+        untrust(config_root)?;
+        if let Ok(canonical) = config_root.canonicalize() {
+            IS_TRUSTED.lock().unwrap().remove(&canonical);
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -740,16 +1093,21 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
     if Settings::safe_mode() {
         return Ok(());
     }
+    // Before any trust is consulted or implied: no trust approves such a path.
+    refuse_config_through_parent_dir_out_of_link(path)?;
     // Commands that execute project-defined behavior are an explicit signal
     // to trust their active config in normal mode. Persist the decision here
     // so unsafe config can load before the command starts; safe config is
     // persisted by `trust_active_config` after settings initialization.
+    // Global config is trusted without a record; its root is the home directory,
+    // so a record would trust a project in `~` and clear an ignore for it.
     if implicitly_trusts_active_config()
-        && !ci_info::is_ci()
+        && !config::is_global_config(path)
+        && !*mise_util::env::IS_CI
         && Settings::try_get().is_ok_and(|settings| !settings.paranoid.config())
     {
         let config_root = config_trust_root(path);
-        if is_path_trusted(path) || (!is_ignored(&config_root) && !is_ignored(path)) {
+        if implicit_trust_may_record(path, &config_root) {
             trust_and_reload_settings(&config_root)?;
             return Ok(());
         }
@@ -772,9 +1130,20 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
         return Ok(());
     }
     if *REQUIRE_EXPLICIT_TRUST {
-        Err(UntrustedConfig(path.into()))?
+        Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
     }
-    if cmd != "hook-env" && !strict && !is_ignored(&config_root) && !is_ignored(path) {
+    ensure_trust_can_approve(path)?;
+    // The prompt hook neither asks nor trusts. The parsed command catches `mise -q hook-env`;
+    // argv[1] covers config loaded before the command line is parsed.
+    let prompt_hook = cmd == "hook-env" || typed_consent::is_prompt_hook();
+    if !prompt_hook && !strict && !is_ignored(&config_root) && !is_ignored(path) {
+        // A typed command implies trust like the commands above, so an ignored project's
+        // nested root is left to the prompt too.
+        if implicit_trust_may_record(path, &config_root)
+            && typed_consent::trust_typed_command(path, &config_root)?
+        {
+            return Ok(());
+        }
         let ans = if settings::is_loaded()
             && Settings::try_get().is_ok_and(|settings| settings.yes && !settings.paranoid.config())
         {
@@ -798,7 +1167,42 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
             Confirmation::Unanswered | Confirmation::Unavailable => {}
         }
     }
-    Err(UntrustedConfig(path.into()))?
+    Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
+}
+
+/// Fails with [`Untrusted::LinkedInProject`] for a config that paranoid mode reaches through a
+/// symlink inside a project. Paranoid mode approves a file by its content, and a link inside a
+/// project is that project's to change, so no trust record can approve such a config: loading it
+/// and `mise trust` both refuse it.
+///
+/// In either mode it also fails, with [`Untrusted::ParentDirOutOfLink`], for a path whose `..`
+/// goes up from a link: see [`refuse_config_through_parent_dir_out_of_link`].
+pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
+    refuse_config_through_parent_dir_out_of_link(path)?;
+    if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
+        && let Some(project) = config_root::linked_project(path)
+    {
+        Err(UntrustedConfig(
+            path.into(),
+            Untrusted::LinkedInProject(project),
+        ))?
+    }
+    Ok(())
+}
+
+/// Fails with [`Untrusted::ParentDirOutOfLink`] for a config path, as written, whose `..` goes
+/// up from a link (see [`config_root::link_left_through_parent_dir`]). The system opens the file
+/// beside where the link leads, while trust would be decided from the components left once the
+/// `..` is dropped by name. No record approves it, in either mode, and `trusted_config_paths`
+/// does not either.
+pub fn refuse_config_through_parent_dir_out_of_link(path: &Path) -> eyre::Result<()> {
+    if let Some((link, project)) = config_root::link_left_through_parent_dir(path) {
+        Err(UntrustedConfig(
+            path.into(),
+            Untrusted::ParentDirOutOfLink { link, project },
+        ))?
+    }
+    Ok(())
 }
 
 /// Whether paranoid mode lets a file named by `env._.file` load.
@@ -818,13 +1222,33 @@ pub(crate) fn env_file_trust_check(path: &Path) -> eyre::Result<bool> {
 
 /// [`env_file_trust_check`] for a file that `declared_in` names, so a skipped file is recorded
 /// with the config that asked for it.
+///
+/// In safe mode it refuses every file. Safe mode drops the `_.file` and `_.source` entries of
+/// project config before they get here, and callers do not ask about a file the operator named
+/// outright, so what is left was found by searching (`env_file`, `find_up`, a glob) and can be a
+/// file a repository supplies. Trust does not bring it back, as it does not bring back a
+/// trusted project's `[env]`.
 pub(crate) fn env_file_trust_check_from(
     path: &Path,
     declared_in: Option<&Path>,
 ) -> eyre::Result<bool> {
-    if Settings::safe_mode()
-        || !Settings::try_get().is_ok_and(|settings| settings.paranoid.env_files())
-    {
+    if Settings::safe_mode() {
+        debug!(
+            "safe mode: not loading env file {}",
+            style::display_path_escaped(path)
+        );
+        return Ok(false);
+    }
+    named_env_file_trust_check(path, declared_in)
+}
+
+/// [`env_file_trust_check_from`] for a file the operator named outright, which safe mode keeps.
+/// Paranoid mode still needs it approved.
+pub(crate) fn named_env_file_trust_check(
+    path: &Path,
+    declared_in: Option<&Path>,
+) -> eyre::Result<bool> {
+    if !Settings::try_get().is_ok_and(|settings| settings.paranoid.env_files()) {
         return Ok(true);
     }
     // A file that is not there is not loaded. Returning false rather than true means one that
@@ -840,12 +1264,9 @@ pub(crate) fn env_file_trust_check_from(
             ));
         }
     };
-    // `is_trusted` memoizes by path, which would let a long-lived process (a reload after the
-    // file was edited) keep accepting changed contents. Forget the memo so the hash is checked.
-    IS_TRUSTED.lock().unwrap().remove(&canonical);
     // An env file is its own trust root, and its trust is always bound to its content, even
     // when the `config` category is off and project config is trusted the normal way.
-    if is_trusted_with(path, true) {
+    if check_trust(path, &canonical, true, TrustAs::EnvFile) {
         return Ok(true);
     }
     if config::skip_untrusted_path(path) {
@@ -863,49 +1284,107 @@ pub fn is_trusted(path: &Path) -> bool {
     is_trusted_with(path, Settings::get().paranoid.config())
 }
 
+/// Whether `dir` has a trust record of its own, as `mise trust` there writes. Trust it gets from
+/// a trusted directory above it, `trusted_config_paths`, or CI is not counted: those trust every
+/// directory below them, so they do not say that `dir` is a project.
+pub(crate) fn has_own_trust_record(dir: &Path) -> bool {
+    TrustRecord::find(&record_identity(dir)).owned
+}
+
 /// Whether an env file has content-bound trust, which a trusted project config does not give.
 pub fn is_env_file_trusted(path: &Path) -> bool {
-    is_trusted_with(path, true)
+    match path.canonicalize() {
+        Ok(canonical) => check_trust(path, &canonical, true, TrustAs::EnvFile),
+        Err(err) => {
+            debug!("trust canonicalize: {err}");
+            false
+        }
+    }
+}
+
+/// What a trust check approves the file for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrustAs {
+    /// Config, which an approval of the file as an env file does not trust, and which the
+    /// process remembers once trusted.
+    Config,
+    /// An env file, whose trust is bound to its content and checked again on every call, so a
+    /// long-lived process (a reload after the file was edited) does not keep accepting changed
+    /// contents.
+    EnvFile,
 }
 
 /// [`is_trusted`] with the trust rules chosen by the caller: `content_bound` ties trust to the
 /// file's hash and turns off the shortcuts that trust by path, namely a monorepo marker, a
 /// sibling git worktree, and CI.
 fn is_trusted_with(path: &Path, content_bound: bool) -> bool {
-    let canonicalized_path = match path.canonicalize() {
-        Ok(p) => p,
+    match path.canonicalize() {
+        Ok(canonical) => check_trust(path, &canonical, content_bound, TrustAs::Config),
         Err(err) => {
             debug!("trust canonicalize: {err}");
-            return false;
+            false
         }
-    };
+    }
+}
+
+/// The trust check for `path`, whose canonical form the caller resolved once.
+fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs) -> bool {
     // The `ignored_config_paths` setting is an explicit "never load this
     // config" instruction and is a hard block that takes precedence over
     // everything, including `trusted_config_paths`.
     if is_config_ignored_via_setting(path) {
         return false;
     }
-    if IS_TRUSTED
-        .lock()
-        .unwrap()
-        .contains(canonicalized_path.as_path())
-    {
+    if kind == TrustAs::Config && IS_TRUSTED.lock().unwrap().contains(canonical) {
         return true;
     }
-    // `trusted_config_paths` is trusted by configuration and overrides the
-    // persisted ignore list (a dismissed trust prompt or `mise trust
-    // --ignore`), matching the "still trusted via settings" warnings emitted by
-    // `mise trust`. It only ever turns a "not trusted" answer into "trusted",
-    // so it is the fallback: matching it canonicalizes every entry, which is a
-    // real filesystem call each (slow on autofs/network mounts) and would
-    // otherwise be paid on every startup even for configs trusted by record.
-    if is_trusted_without_config_paths(path, &canonicalized_path, content_bound)
-        || trusted_config_path_matches(canonicalized_path.as_path())
+    let record = TrustRecord::find(canonical);
+    // An env file approved as one is approved for that, never as config: the same path can
+    // load as config through a link, a directory that replaced it or a filename setting.
+    // Only `trusted_config_paths`, which global config sets, trusts it as config, and global
+    // config stays trusted where it is: approving it as an env file (through a project `.env`
+    // linked to it, or a record an older version wrote) takes nothing from it. Such a file is
+    // never remembered as trusted, so the memo above cannot answer for it.
+    let env_file_approval = kind == TrustAs::Config && record.is_env_file_approval();
+    let trusted = if env_file_approval {
+        is_global_config_trusted(path, canonical) || trusted_config_path_matches(canonical)
+    } else {
+        // `trusted_config_paths` is trusted by configuration and overrides the
+        // persisted ignore list (a dismissed trust prompt or `mise trust
+        // --ignore`), matching the "still trusted via settings" warnings emitted by
+        // `mise trust`. It only ever turns a "not trusted" answer into "trusted",
+        // so it is the fallback: matching it canonicalizes every entry, which is a
+        // real filesystem call each (slow on autofs/network mounts) and would
+        // otherwise be paid on every startup even for configs trusted by record.
+        is_trusted_without_config_paths(path, canonical, content_bound, &record)
+            || trusted_config_path_matches(canonical)
+    };
+    // Trust that depends on the file's content is checked again next time: the file can change
+    // within one process, and the memo would keep accepting it.
+    if trusted
+        && kind == TrustAs::Config
+        && !env_file_approval
+        && !content_bound
+        && !record.has_hash()
     {
-        add_trusted(canonicalized_path.to_path_buf());
-        return true;
+        add_trusted(canonical.to_path_buf());
     }
-    false
+    trusted
+}
+
+/// Whether the trust root a file belongs to is on the ignore list. `mise trust --ignore` and a
+/// declined prompt record the root, so the files in it count as ignored too, ahead of every rule
+/// that trusts a file by where it lies (a trusted monorepo root, a sibling git worktree, CI).
+/// A directory is a trust root of its own and was looked up by itself.
+fn root_is_ignored(path: &Path, canonicalized_path: &Path) -> bool {
+    !canonicalized_path.is_dir()
+        && (is_persisted_ignored(&config_trust_root(path)) || project_is_ignored(path))
+}
+
+/// Whether `path` is trusted as global config, which is trusted by where it is unless its own
+/// path is on the ignore list, as [`is_trusted_without_config_paths`] decides it.
+fn is_global_config_trusted(path: &Path, canonicalized_path: &Path) -> bool {
+    !is_canonical_path_persisted_ignored(canonicalized_path) && config::is_global_config(path)
 }
 
 /// The trust rules that need no `trusted_config_paths` lookup.
@@ -913,62 +1392,94 @@ fn is_trusted_without_config_paths(
     path: &Path,
     canonicalized_path: &Path,
     content_bound: bool,
+    record: &TrustRecord,
 ) -> bool {
     // The persisted ignore list blocks trust only when the path is not trusted
     // via `trusted_config_paths`, which the caller checks afterwards.
-    if is_persisted_ignored(canonicalized_path) {
+    if is_canonical_path_persisted_ignored(canonicalized_path) {
         return false;
     }
     if config::is_global_config(path) {
-        add_trusted(canonicalized_path.to_path_buf());
         return true;
     }
-
-    // Check if this path is within a trusted monorepo root
-    // Monorepo roots are marked with a special marker file when trusted.
-    // The marker only extends the root's own trust to its descendants, so it
-    // counts for nothing unless the root is still trusted itself: trust that
-    // ended (`mise trust --ignore`, a `trusted_config_paths` entry removed, a CI
-    // run) must not live on in a marker.
+    if !content_bound && root_is_ignored(path, canonicalized_path) {
+        return false;
+    }
     // The marker trusts descendants by path, so paranoid mode, which binds
     // trust to file contents, ignores it and checks each file's hash below.
-    if !content_bound && let Some(parent) = canonicalized_path.parent() {
-        let mut current = parent;
-        while let Some(dir) = current.parent() {
-            let monorepo_marker = with_appended_extension(&trust_path(dir), "monorepo");
-            if monorepo_marker.exists() && is_trusted_with(dir, content_bound) {
-                add_trusted(canonicalized_path.to_path_buf());
-                return true;
-            }
-            current = dir;
-        }
+    if !content_bound && trusted_monorepo_ancestor(canonicalized_path) {
+        return true;
     }
     if content_bound {
-        let trusted = trust_file_hash(path).unwrap_or_else(|e| {
+        let trusted = record.matches_content(path).unwrap_or_else(|e| {
             warn!("trust_file_hash: {e}");
             false
         });
         if !trusted {
             return false;
         }
-    } else if mise_util::testing::in_tests() || ci_info::is_ci() {
+    } else if mise_util::testing::in_tests() || *mise_util::env::IS_CI {
         // in tests/CI we trust everything
         return true;
-    } else if !trust_path(path).exists() {
+    } else if !record.owned {
         // No direct trust record. A config inside a linked git worktree
         // shares trust with the equivalent path in the repo's main checkout.
         // Not applicable in paranoid mode (excluded above), where trust is
-        // tied to file contents that can differ between worktree branches.
-        if let Some(main_path) = crate::git::main_checkout_equivalent(canonicalized_path)
-            && is_trusted(&main_path)
-        {
-            add_trusted(canonicalized_path.to_path_buf());
-            return true;
-        }
+        // tied to file contents that can differ between worktree branches,
+        // nor to a main-checkout record with a hash, which approves the
+        // content of the file there and not the path.
+        //
+        // Or the same path was trusted for every checkout of the repository with
+        // `mise trust --worktrees`, which is how worktrees of a bare repository,
+        // having no main checkout, share trust.
+        return crate::git::main_checkout_equivalent(canonicalized_path)
+            .is_some_and(|main_path| !has_trust_hash(&main_path) && is_trusted(&main_path))
+            || crate::git::repository_path(canonicalized_path)
+                .is_some_and(|repo_path| worktrees_trust_path(&repo_path).exists());
+    } else if record.has_hash() && !record.matches_content(path).unwrap_or(false) {
+        // A record with a hash approves the content of one file, so it stops counting once
+        // that content changes, also when the path is loaded as config.
         return false;
     }
-    add_trusted(canonicalized_path.to_path_buf());
     true
+}
+
+/// Whether a directory above `canonical` is a trusted monorepo root, which trusts the configs
+/// below it. A root is marked with a sidecar of its trust record when trusted. The marker only
+/// extends the root's own trust to its descendants, so it counts for nothing unless the root is
+/// still trusted itself: trust that ended (`mise trust --ignore`, a `trusted_config_paths` entry
+/// removed, a CI run) must not live on in a marker.
+///
+/// `canonical` has no symlinks, and so neither has any of its ancestors: each one's record name
+/// is derived from it as it is, and only a directory that has a marker is checked further.
+///
+/// The search starts above the root `canonical` belongs to: its parent when it is a directory, a
+/// project trusted as one, and its grandparent when it is a file, which lies in its root.
+fn trusted_monorepo_ancestor(canonical: &Path) -> bool {
+    let own_levels = if canonical.is_dir() { 1 } else { 2 };
+    canonical
+        .ancestors()
+        .skip(own_levels)
+        .any(|dir| has_monorepo_marker(dir) && is_trusted_with(dir, false))
+}
+
+/// Whether `dir`, resolved, is marked as a monorepo root, under the current record name or an
+/// older one.
+fn has_monorepo_marker(dir: &Path) -> bool {
+    let record = dirs::TRUSTED_CONFIGS.join(record_name(dir));
+    with_appended_extension(&record, "monorepo").exists() || has_legacy_monorepo_marker(dir)
+}
+
+remove_by!("2027.11.0", "legacy-trust-record-names");
+
+/// Whether `dir` has a monorepo marker beside a record under a name that mise 2026.11.14 and
+/// earlier used. Loading the root's config writes the marker under the current name, but settings
+/// are read before that, so the first run after an upgrade would otherwise leave out the
+/// `[settings]` of a subproject trusted through the root.
+fn has_legacy_monorepo_marker(dir: &Path) -> bool {
+    legacy_records(&dirs::TRUSTED_CONFIGS, dir)
+        .iter()
+        .any(|record| with_appended_extension(record, "monorepo").exists())
 }
 
 static IS_TRUSTED: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -984,13 +1495,18 @@ pub fn add_ignored(path: PathBuf) -> Result<()> {
     IS_IGNORED.lock().unwrap().insert(path);
     Ok(())
 }
-pub(crate) fn rm_ignored(path: PathBuf) -> Result<()> {
-    let path = path.canonicalize()?;
-    let ignore_path = ignore_path(&path);
-    if ignore_path.exists() {
+pub fn rm_ignored(path: PathBuf) -> Result<()> {
+    // A path that is gone, such as a nested root `mise untrust` found by its record, still has
+    // its records removed: they hold it as it was resolved.
+    rm_ignored_record(&record_identity(&path))
+}
+
+/// [`rm_ignored`] for `identity`, a path resolved already, which is not resolved again.
+fn rm_ignored_record(identity: &Path) -> Result<()> {
+    for ignore_path in records_of_identity(&dirs::IGNORED_CONFIGS, identity) {
         file::remove_file(&ignore_path)?;
     }
-    IS_IGNORED.lock().unwrap().remove(&path);
+    IS_IGNORED.lock().unwrap().remove(identity);
     Ok(())
 }
 /// Whether an already-canonicalized path lives under a `trusted_config_paths`
@@ -1055,10 +1571,39 @@ fn path_is_under_any(path: &Path, ignored: &[PathBuf]) -> bool {
         .any(|p| canonical.starts_with(p))
 }
 
+/// The longest glob [`compile_path_glob`] accepts, in bytes: what a path can be
+/// on Linux. The regex globset generates takes memory in proportion to the
+/// pattern before the size limit of the compiled regex can reject it.
+const GLOB_MAX_LEN: usize = 4096;
+/// The most `{` it accepts. globset recurses once per nested `{…}` while it
+/// builds a glob, so a deeply nested pattern overflows the stack. Every `{` is
+/// counted rather than the nesting itself: a `}` that is escaped or inside a
+/// character class closes nothing, and a depth counter that missed one would
+/// let the nesting through.
+const GLOB_MAX_BRACES: usize = 64;
+
+/// Compiles a path glob that can come from a file read without trust: a
+/// project `.miserc.toml` sets `ignored_config_paths` and the override
+/// filenames, which become the config filename patterns.
+///
+/// `Glob::compile_matcher` panics when the regex it generates is rejected, for
+/// nesting too deep or growing too large. `GlobSetBuilder::build` returns that
+/// as an error instead.
+pub(crate) fn compile_path_glob(pattern: &str) -> Result<GlobSet> {
+    if pattern.len() > GLOB_MAX_LEN {
+        return Err(eyre!("the pattern is longer than {GLOB_MAX_LEN} bytes"));
+    }
+    if pattern.matches('{').count() > GLOB_MAX_BRACES {
+        return Err(eyre!("more than {GLOB_MAX_BRACES} `{{` in the pattern"));
+    }
+    let glob = GlobBuilder::new(pattern).literal_separator(true).build()?;
+    Ok(GlobSetBuilder::new().add(glob).build()?)
+}
+
 #[derive(Default)]
 struct IgnoredConfigPathMatcher {
     literals: Vec<PathBuf>,
-    globs: Vec<GlobMatcher>,
+    globs: Vec<GlobSet>,
 }
 
 impl IgnoredConfigPathMatcher {
@@ -1070,8 +1615,8 @@ impl IgnoredConfigPathMatcher {
                 matcher.literals.push(path.clone());
                 continue;
             }
-            match GlobBuilder::new(&pattern).literal_separator(true).build() {
-                Ok(glob) => matcher.globs.push(glob.compile_matcher()),
+            match compile_path_glob(&pattern) {
+                Ok(glob) => matcher.globs.push(glob),
                 Err(err) => {
                     warn!("invalid ignored_config_paths glob {pattern}: {err}");
                     matcher.literals.push(path.clone());
@@ -1170,6 +1715,17 @@ fn ignored_entry_path(entry: &Path) -> Option<PathBuf> {
 /// a dismissed prompt, so it is overridden by `trusted_config_paths` (see
 /// [`is_trusted_via_config_paths`]).
 pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
+    match file::canonicalize_cached(path) {
+        Some(path) => is_canonical_path_persisted_ignored(&path),
+        None => {
+            debug!("is_persisted_ignored: path canonicalize failed");
+            true
+        }
+    }
+}
+
+/// [`is_persisted_ignored`] for a path that is already canonical.
+fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         if !dirs::IGNORED_CONFIGS.exists() {
@@ -1182,13 +1738,7 @@ pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
             }
         }
     });
-    match path.canonicalize() {
-        Ok(path) => IS_IGNORED.lock().unwrap().contains(&path),
-        Err(_) => {
-            debug!("is_persisted_ignored: path canonicalize failed");
-            true
-        }
-    }
+    IS_IGNORED.lock().unwrap().contains(path)
 }
 
 /// Whether `path` is ignored, by either the `ignored_config_paths` setting or
@@ -1199,32 +1749,232 @@ pub(crate) fn is_ignored(path: &Path) -> bool {
 }
 
 pub fn trust(path: &Path) -> Result<()> {
+    trust_as(path, TrustAs::Config)
+}
+
+/// Approves `path` as an env file, which is never trust in the same path as config, whichever
+/// paranoid categories are on.
+pub fn trust_env_file(path: &Path) -> Result<()> {
+    trust_as(path, TrustAs::EnvFile)
+}
+
+/// Records trust in `path` for `kind`. [`trust`] approves an env file too, under only the
+/// `env_files` category, when the file is not named like a config.
+fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
     rm_ignored(path.to_path_buf())?;
-    let hashed_path = trust_path(path);
-    if !hashed_path.exists() {
-        file::create_dir_all(hashed_path.parent().unwrap())?;
-        file::make_symlink_or_file(path.canonicalize()?.as_path(), &hashed_path)?;
-    }
+    let canonicalized_path = path.canonicalize()?;
     // The hash is only read for content-bound trust. Record it for an env file too, which is
     // bound to its content when only the `env_files` category is on. A trust root that is a
     // directory is a config trusted the normal way and has no content to hash.
     let paranoid = &Settings::get().paranoid;
-    if paranoid.config() || (paranoid.env_files() && path.is_file()) {
-        let trust_hash_path = with_appended_extension(&hashed_path, "hash");
-        let hash = hash::file_hash_sha256(path, None)?;
+    let env_file = kind == TrustAs::EnvFile
+        || (paranoid.env_files()
+            && !paranoid.config()
+            && path.is_file()
+            && !looks_like_config_file(path));
+    let hash = if env_file || paranoid.config() || (paranoid.env_files() && path.is_file()) {
+        Some(hash::file_hash_sha256(path, None)?)
+    } else {
+        None
+    };
+    write_trust_record(&canonicalized_path, hash, env_file)
+}
+
+/// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
+/// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
+/// file approval when `env_file` is set.
+fn write_trust_record(
+    canonicalized_path: &Path,
+    hash: Option<String>,
+    env_file: bool,
+) -> Result<()> {
+    // Written under the current name: a record under an older name does not say what it approves
+    // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
+    let hashed_path = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
+    // What this writes decides the next check, which the memo would answer from the old state.
+    IS_TRUSTED.lock().unwrap().remove(canonicalized_path);
+    file::create_dir_all(hashed_path.parent().unwrap())?;
+    // The record is written last, after the sidecars that say what it approves: a write that
+    // fails part way leaves no new record, rather than one without its env file marker that
+    // would count as trust in the path as config.
+    let trust_hash_path = with_appended_extension(&hashed_path, "hash");
+    let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
+    if let Some(hash) = hash {
         file::write(trust_hash_path, hash)?;
+    } else if trust_hash_path.exists() {
+        // This is trust by path. A hash left by an approval of a file that was at this path
+        // would keep the record bound to that file's content.
+        file::remove_file(&trust_hash_path)?;
+    }
+    // An env file approval, which `is_trusted` never takes as trust in the path as config.
+    if env_file {
+        file::write(env_file_path, "")?;
+    } else if env_file_path.exists() {
+        file::remove_file(&env_file_path)?;
+    }
+    if !record_points_at(&hashed_path, canonicalized_path) {
+        file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
+    }
+    remove_by!("2027.11.0", "legacy-trust-record-names");
+    for legacy in legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path) {
+        // The monorepo marker moves to the new record: settings are read before the root's
+        // config loads and writes it again.
+        let marker = with_appended_extension(&legacy, "monorepo");
+        if marker.exists() {
+            file::write(with_appended_extension(&hashed_path, "monorepo"), "")?;
+        }
+        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL] {
+            let sidecar = with_appended_extension(&legacy, ext);
+            if sidecar.exists() {
+                file::remove_file(&sidecar)?;
+            }
+        }
+        file::remove_file(&legacy)?;
     }
     Ok(())
 }
 
+/// The sidecar of a trust record that approves an env file and not a config.
+pub const ENV_FILE_APPROVAL: &str = "env-file";
+
+/// Whether the trust record of `path` approves it as an env file only.
+#[cfg(test)]
+fn is_env_file_approval(path: &Path) -> bool {
+    TrustRecord::find(&record_identity(path)).is_env_file_approval()
+}
+
+/// Whether the trust record of `path` is bound to the content of a file.
+fn has_trust_hash(path: &Path) -> bool {
+    TrustRecord::find(&record_identity(path)).has_hash()
+}
+
 /// Records trust for the root of a config file mise has just written for the user, as
 /// `mise use` and `mise set` do. Safe mode loads config without a trust decision, so a write
-/// there has none to record and leaves trust as it was.
-pub fn trust_after_write(path: &Path) -> Result<()> {
-    if Settings::safe_mode() {
+/// there has none to record and leaves trust as it was. Global config is trusted without a
+/// record, and its trust root is the home directory: a record for it would trust a project
+/// in `~`, and clear a decision to ignore that project.
+///
+/// `before` is [`trusted_before_write`], taken before the write changed the file, and it decides
+/// everything done here: which record is written, for which resolved path. Nothing is resolved
+/// again after the write, and nothing is read back from disk: a content-bound record gets the
+/// hash of `written`, what the write put in the file. A link or file swapped in during the save
+/// therefore gets no trust from it. Trust the record adds is this command's, so a later write in
+/// the same root does not count it as trust from before the command and follow a link out of
+/// the project. A record that only renews trust from before, as paranoid mode's content-bound
+/// one does, is not.
+pub fn trust_after_write(before: TrustBeforeWrite, written: &str) -> Result<()> {
+    match before.after {
+        AfterWrite::Nothing => {}
+        // A write through a link that leaves the project was approved by that project's trust,
+        // which the guard required before the command. The file it reached belongs to wherever
+        // the link leads, and the trust recorded here would go to that place, so no record is
+        // added. One the file had already, bound to the content the write replaced, is renewed
+        // for the new content.
+        AfterWrite::Renew(destination) => renew_trust_record(&destination, written)?,
+        AfterWrite::Record { root, file } => {
+            rm_ignored_record(&root)?;
+            let hash = file.then(|| hash::hash_sha256_to_str(written));
+            write_trust_record(&root, hash, false)?;
+            if !before.trusted {
+                granted_resolved_root(root);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What [`trusted_before_write`] found before a write, for [`trust_after_write`] to act on.
+pub struct TrustBeforeWrite {
+    trusted: bool,
+    after: AfterWrite,
+}
+
+/// The record [`trust_after_write`] writes, decided before the write.
+#[derive(Debug, PartialEq)]
+enum AfterWrite {
+    /// None: safe mode, global config, or a write that leaves its project to a file with no
+    /// record to renew.
+    Nothing,
+    /// Renew the paranoid record of this resolved file outside the project: see
+    /// [`renewable_destination`].
+    Renew(PathBuf),
+    /// Record trust for `root`, the write's trust root resolved. In paranoid mode that is the
+    /// file the write goes to, and the record is bound to its content (`file`).
+    Record { root: PathBuf, file: bool },
+}
+
+impl TrustBeforeWrite {
+    /// Whether the trust [`trust_after_write`] records was there before the write.
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+}
+
+/// `destination`, the file a write reaches through a link out of its project, resolved, when
+/// paranoid mode's record of that file approves its current content. The record is the user's
+/// approval of the file there, and the write would leave it approving content the file no longer
+/// has. A record for an env file approves nothing as config, and an ignored file stays ignored,
+/// so neither is renewed.
+fn renewable_destination(destination: &Path) -> Option<PathBuf> {
+    if !Settings::get().paranoid.config() {
+        return None;
+    }
+    let destination = destination.canonicalize().ok()?;
+    let record = TrustRecord::find(&destination);
+    let approved = !record.is_env_file_approval()
+        && record.matches_content(&destination).unwrap_or(false)
+        && !is_ignored(&destination);
+    approved.then_some(destination)
+}
+
+/// Renews the content-bound record of `destination`, the resolved file a write reached, for
+/// `written`, the content mise wrote there. Nothing is resolved again: the record is the one
+/// [`renewable_destination`] found for that path before the write, so a link changed since
+/// cannot move the renewal to another file, and the hash is of what mise wrote, not of what is
+/// on disk now, which may have replaced it. A record removed meanwhile is not written again.
+fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
+    let record = TrustRecord::find(destination);
+    if !record.has_hash() {
         return Ok(());
     }
-    trust(&config_trust_root(path))
+    IS_TRUSTED.lock().unwrap().remove(destination);
+    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(written))?;
+    Ok(())
+}
+
+/// Whether the trust [`trust_after_write`] records for `path` is already there, asked before the
+/// write. It has to be asked then: in paranoid mode the record is the file's own and bound to its
+/// content, so once the write changes the file it no longer counts. The file's trust in paranoid
+/// mode is also the trust loading goes by, a linked project's `trusted_config_paths` included.
+/// Otherwise the record is the config root's, so the root's own trust has to be there already
+/// too: a file record does not make the root's new record trust from before. Either way the file
+/// has to load as trusted, so a nested root of an ignored project, which its directory's trust
+/// does not cover, counts as newly trusted.
+///
+/// It also decides, before the write, which record [`trust_after_write`] writes and for which
+/// resolved path. `destination` is the file [`checked_write_destination`] approved for the
+/// write, which is asked about rather than where `path` leads now. In paranoid mode the record
+/// is that file's own; otherwise it is the trust root's, resolved now. A write through a link
+/// out of the project adds no record and only renews one the destination had: see
+/// [`renewable_destination`].
+pub fn trusted_before_write(path: &Path, destination: &Path) -> TrustBeforeWrite {
+    // Asked of the settings first: `config_trust_root` takes the file as the root in paranoid
+    // mode only once they are loaded.
+    let file = Settings::get().paranoid.config();
+    let config_root = config_trust_root(path);
+    let trusted = is_path_trusted(path) && (file || is_trusted(&config_root));
+    let after = if Settings::safe_mode() || config::is_global_config_write(path) {
+        AfterWrite::Nothing
+    } else if write_leaves_its_project(path, destination) {
+        renewable_destination(destination).map_or(AfterWrite::Nothing, AfterWrite::Renew)
+    } else {
+        let root = if file { destination } else { &config_root };
+        AfterWrite::Record {
+            root: record_identity(root),
+            file,
+        }
+    };
+    TrustBeforeWrite { trusted, after }
 }
 
 /// Asks for the trust that [`trust_after_write`] is about to record, before the write.
@@ -1239,7 +1989,7 @@ pub fn trust_after_write(path: &Path) -> Result<()> {
 ///
 /// Global config is trusted without a record, so writing it decides nothing about a project.
 pub fn trust_check_before_write(path: &Path) -> Result<()> {
-    if Settings::safe_mode() || config::is_global_config(path) {
+    if Settings::safe_mode() || config::is_global_config_write(path) {
         return Ok(());
     }
     let config_root = config_trust_root(path);
@@ -1259,6 +2009,425 @@ pub fn trust_check_before_write(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuses to write config file `path` through a symlink to a file the user did not choose.
+///
+/// The symlink is `path` itself, or a directory between the project and `path`, such as a
+/// linked `.config` or `.mise`: the lockfile writer checks the same directories.
+///
+/// A project's links come with its working tree, so in a checkout nobody reviewed their author
+/// would choose which file `mise use` or `mise set` replaces: a file elsewhere in the user's
+/// home, or a trust record in mise's state directory. A link that stays in the config root is
+/// followed. One that leaves it is followed only for global or system config, which the user
+/// links into place themselves (a dotfiles checkout), or for a project outside safe mode that
+/// was trusted before this command started. A project's link to global config, a link into the
+/// state directory, and a link out of the root whose target does not exist are never followed,
+/// so a write never creates a file outside the project.
+///
+/// A writer that asks a question before it writes, such as a trust prompt, checks again with
+/// [`checked_write_destination`] after the answer, as the links can change while it waits.
+pub fn symlink_check_before_write(path: &Path) -> Result<()> {
+    checked_write_destination(path).map(drop)
+}
+
+/// Whether `destination` is in mise's state directory, where trust records live. Neither a config
+/// write nor a task change goes there, whatever links lead to it.
+fn in_state_dir(destination: &Path) -> bool {
+    destination.starts_with(file::desymlink_path(&dirs::STATE))
+}
+
+/// The project that [`checked_write_destination`] checks a write to `path` against, when a link
+/// lies between that project and the file. `abs` is `path` made absolute.
+///
+/// The project is the one a config in this directory would be found in. A file mise does not
+/// look for there, such as `.mise/mise.local.toml`, is its own root by name, which would leave a
+/// linked `.mise` out of the directories checked; the config mise reads there, here
+/// `.mise/config.toml`, takes it back to the project around it, as for a lockfile. Both are asked
+/// and the outermost project wins: a link at the file alone makes that file's own root, `.mise`,
+/// its project, and `.mise` may itself be a link out of the project. A root that is a link, such
+/// as a `sub` holding `sub/mise.toml`, is checked from the project around it.
+fn write_guard_project(path: &Path, abs: &Path) -> Option<PathBuf> {
+    [
+        config_root::linked_project(path),
+        config_root::linked_lockfile_project(abs),
+        config_root::project_around_linked_root(abs),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|project| project.components().count())
+}
+
+/// Whether `destination`, the file [`checked_write_destination`] approved for a write to `path`,
+/// is outside the project it checked the write against, through a link the project holds. Such a
+/// write was approved by that project's trust, and the file it reached belongs to wherever the
+/// link leads. A project that cannot be resolved counts as left.
+fn write_leaves_its_project(path: &Path, destination: &Path) -> bool {
+    let Ok(abs) = path.absolutize() else {
+        return true;
+    };
+    let Some(project) = write_guard_project(path, &abs) else {
+        return false;
+    };
+    !matches!(project.canonicalize(), Ok(project) if destination.starts_with(&project))
+}
+
+/// Whether the trust a write to `path` through a link out of its project needs was there before
+/// this command: the trust of `linked_project`, the project the write was checked against, or of
+/// the config's own trust root when there is none. Trust the command granted itself does not
+/// count, and [`granted_by_this_command`] notes it for a trust root, never for a file in one.
+fn trusted_before_this_command(path: &Path, linked_project: Option<&Path>) -> bool {
+    match linked_project {
+        Some(project) => is_trusted(project) && !trusted_by_this_command(project),
+        None => is_path_trusted(path) && !trusted_by_this_command(&config_trust_root(path)),
+    }
+}
+
+/// [`symlink_check_before_write`], returning the file the check approved: `path` in its
+/// directory resolved, or the file its link leads to. Writing there rather than to `path` goes to
+/// the destination this check saw even if a link changes afterwards. That narrows the window to
+/// the write itself but does not close it: mise opens the file by its path, not through a
+/// directory it holds open.
+pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
+    refuse_parent_dir_out_of_link("write", path)?;
+    // The directory is resolved from the absolute path: a bare file name such as `mise.toml`
+    // has an empty parent, which does not resolve. A directory the write is about to create is
+    // resolved through the part of it that exists, so a link above it is judged where it leads.
+    let abs = path.absolutize()?;
+    let dir = abs.parent().map(file::desymlink_path);
+    let linked_project = write_guard_project(path, &abs);
+    let dir_leads_out = linked_project.as_ref().is_some_and(|project| {
+        let project = project.canonicalize().ok();
+        !matches!((&dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
+    });
+    // A directory link that stays in the project can still lead to global config, as a home
+    // directory's `.mise` linked to `.config/mise` does, so that case is never waved through,
+    // and neither is one that would create a global config file that does not exist yet.
+    let to_global = || config::write_reaches_global_config_through_link(&abs);
+    // When the state directory is inside the project, a directory link that stays in the project
+    // can still lead into it, so no destination there is accepted.
+    if !path.is_symlink() && !dir_leads_out && !to_global() {
+        let destination = match (dir, abs.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => abs.to_path_buf(),
+        };
+        if in_state_dir(&destination) {
+            return Err(eyre!(
+                "refusing to write {} to {}: it is in mise's state directory. Write the config somewhere else, or replace the linked directory with a regular one",
+                style::display_path_escaped(path),
+                style::display_path_escaped(&destination)
+            ));
+        }
+        return Ok(destination);
+    }
+    let target = file::atomic_write_target(path)?;
+    let through = if path.is_symlink() {
+        "its symlink"
+    } else {
+        "a linked directory"
+    };
+    let refuse = |why: &str| -> Result<PathBuf> {
+        Err(eyre!(
+            "refusing to write {} through {through} to {}: {why}. Write the file it links to directly, or replace the link with a regular file",
+            style::display_path_escaped(path),
+            style::display_path_escaped(&target)
+        ))
+    };
+    let unresolved = target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if unresolved || in_state_dir(&target) {
+        return refuse("the target is in mise's state directory or cannot be resolved");
+    }
+    // Global config's root is the home directory, which holds the project too, so a project's
+    // link to global config would pass every check below, and the trust it would need is the
+    // home directory's. The project's author chose that link, and `-g` writes the same file.
+    if to_global() {
+        return refuse(
+            "a project's link to global config is not followed. Write global config with `-g`",
+        );
+    }
+    // Below a directory link that leaves the project, the config root and the link's own
+    // directory resolve to wherever that link leads, so neither says the target stays.
+    let root = config_root::config_root(path).canonicalize().ok();
+    let in_root = !dir_leads_out
+        && (root.is_some_and(|root| target.starts_with(root))
+            || dir.is_some_and(|dir| target.starts_with(dir)));
+    if in_root || config::is_global_config_write(path) {
+        return Ok(target);
+    }
+    if !target.exists() {
+        return refuse("the link leaves the config's directory and its target does not exist");
+    }
+    if Settings::safe_mode() {
+        return refuse(
+            "a link out of the config's directory is only followed for global config, or for a trusted project outside safe mode",
+        );
+    }
+    // Only trust from before the command started covers a link out of the project. Trust the
+    // command granted itself, however it was granted, came before anyone looked at where the
+    // project's links lead: the prompt names the directory, not the files its links reach.
+    // The trust asked for is the project's the path was checked against: when a link leaves it,
+    // the config's own root is where the link leads, which may be another project the user
+    // trusted, and an untrusted checkout must not write there on that project's trust.
+    if trusted_before_this_command(path, linked_project.as_deref()) {
+        return Ok(target);
+    }
+    // Paranoid mode approves a config by its content, which `mise trust` records for each file,
+    // not for the directory whose trust is asked here, so only `trusted_config_paths` approves it.
+    if let Some(project) = &linked_project
+        && Settings::get().paranoid.config()
+    {
+        return Err(eyre!(
+            "refusing to write {} through {through} to {}: the link leaves the project, and paranoid mode cannot approve it: it approves a file by its content, and a link inside a project is that project's to change. Check where the link leads, add {} to `trusted_config_paths` and run the command again, or replace the link with a regular file",
+            style::display_path_escaped(path),
+            style::display_path_escaped(&target),
+            style::display_path_escaped(project)
+        ));
+    }
+    let project = linked_project.unwrap_or_else(|| config_trust_root(path));
+    Err(eyre!(
+        "refusing to write {} through {through} to {}: the link leaves the project, and mise follows such a link only for a project that was trusted before this command. Check where the link leads, run `mise trust` in {} and run the command again, or replace the link with a regular file",
+        style::display_path_escaped(path),
+        style::display_path_escaped(&target),
+        style::display_path_escaped(&project)
+    ))
+}
+
+/// Refuses to `verb` `path` when a `..` in it goes up from a link (see
+/// [`link_left_through_parent_dir`]) or from an existing file, which the system cannot open a
+/// path through. Checked on the path as written, before it is made absolute: both would have
+/// mise write a different file from the one the system opens for `path`.
+pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
+    if let Some(link) = link_left_through_parent_dir(path)? {
+        return Err(eyre!(
+            "refusing to {verb} {}: its `..` goes up from {}, a link, so it names the directory above where that link leads rather than the one it appears to. Use a path without `..`",
+            style::display_path_escaped(path),
+            style::display_path_escaped(&link)
+        ));
+    }
+    refuse_parent_dir_out_of_file_in(path)
+}
+
+/// The link that `path` goes up from with `..`, if any. The system resolves `link/..` to the
+/// directory above where the link leads, while [`Absolutize`] drops both by name, so a path such
+/// as `linked/../mise.toml` opens one file and would be checked, and written, as another. Windows
+/// resolves `..` by name too, and `std::path::absolute` already removes it there.
+pub(crate) fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf>> {
+    let mut prefix = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if config_root::is_link(&prefix) {
+                    return Ok(Some(prefix));
+                }
+                prefix.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => prefix.push(component),
+        }
+    }
+    Ok(None)
+}
+
+/// `path` made absolute with each `..` resolved as the system resolves it: a `..` that goes up
+/// from a link goes to the directory above where the link leads, not above the link (see
+/// [`link_left_through_parent_dir`]). A command that only reads `path` reads the file the system
+/// opens for it, the one `cat` would show. A path with no `..` is made absolute by name.
+///
+/// A `..` after something that is not a directory, such as `file/..` or a link to a file, fails
+/// as the system fails to open it, rather than naming the directory that holds the file.
+pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let has_parent_dir = absolute
+        .components()
+        .any(|component| component == std::path::Component::ParentDir);
+    if !has_parent_dir {
+        return Ok(path.absolutize()?.to_path_buf());
+    }
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if config_root::is_link(&resolved) {
+                    resolved = std::fs::canonicalize(&resolved)?;
+                }
+                refuse_parent_dir_out_of_file(&resolved, path)?;
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => resolved.push(component),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Refuses to name `path` when the `..` that follows `dir` in it goes up from an existing file
+/// rather than a directory. The system fails to open such a path, so neither a read nor a write
+/// gives it the file the components spell with the `..` dropped.
+fn refuse_parent_dir_out_of_file(dir: &Path, path: &Path) -> Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        bail!(
+            "{} is not a directory, so {} cannot be opened",
+            style::display_path_escaped(dir),
+            style::display_path_escaped(path)
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `path` when a `..` in it goes up from an existing file, as [`absolutize_as_opened`]
+/// refuses to read it. Run by [`refuse_parent_dir_out_of_link`] once no link is left before a
+/// `..`, so each directory above one is the one its name gives.
+fn refuse_parent_dir_out_of_file_in(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                refuse_parent_dir_out_of_file(&prefix, path)?;
+                prefix.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => prefix.push(component),
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to write task script `script`, found in a task directory of config root `root`,
+/// through a link that leaves the root: the script itself, or a directory between the root and
+/// the script. See [`script_check_before_remove`] for the rule. Returns the path to write: the
+/// script with the links this check approved resolved, so the write goes where it passed.
+pub fn script_check_before_write(script: &Path, root: &Path) -> Result<PathBuf> {
+    script_link_check(script, root, true)
+}
+
+/// Refuses to remove task script `script`, found in a task directory of config root `root`,
+/// through a directory link that leaves the root. Removing a script deletes its own link, not
+/// what the link leads to, so only the directories are checked. Returns the path to remove: the
+/// script in its directory resolved, so the removal goes to the directory this check approved.
+///
+/// The rule is [`symlink_check_before_write`]'s: a project's links come with its working tree, so
+/// a linked `mise-tasks` would let its author choose which file `mise tasks rm` deletes or
+/// `mise tasks add --file` writes. A link that stays in the root is followed. One that leaves it
+/// is followed only for global or system config's own tasks, which the user links into place
+/// themselves, or for a project outside safe mode that was trusted before this command started,
+/// and never to create a file. A script outside the root, which an include named, is the
+/// config's choice and is left alone.
+pub fn script_check_before_remove(script: &Path, root: &Path) -> Result<PathBuf> {
+    script_link_check(script, root, false)
+}
+
+/// [`script_check_before_write`] when `follow_own_link` is set, else
+/// [`script_check_before_remove`]. Returns the path the change goes to.
+fn script_link_check(script: &Path, root: &Path, follow_own_link: bool) -> Result<PathBuf> {
+    let script = script.absolutize()?;
+    let mut root = root.absolutize()?.into_owned();
+    // A conf.d folder, and `.config/mise` with a `mise.toml` of its own, are config roots of
+    // their own, but they sit in a project's directory, and a link there is the project's. When
+    // the root or a directory above it, up to the project, is a link, the project is the
+    // boundary, as it is for the root's trust and lockfile and for config writes.
+    if let Some(project) = config_root::linked_project(&root.join("mise.toml")) {
+        root = project;
+    }
+    let (Some(dir), Some(name)) = (script.parent(), script.file_name()) else {
+        return Ok(script.into_owned());
+    };
+    let target = if follow_own_link {
+        file::atomic_write_target(&script)?
+    } else {
+        dir.canonicalize()?.join(name)
+    };
+    // As for config writes: when the state directory is inside the project, a link that stays in
+    // the project can still lead to a trust record.
+    if in_state_dir(&target) {
+        let verb = if follow_own_link { "write" } else { "remove" };
+        return Err(eyre!(
+            "refusing to {verb} task {} at {}: it is in mise's state directory. Replace the linked directory with a regular one",
+            style::display_path_escaped(&script),
+            style::display_path_escaped(&target)
+        ));
+    }
+    let Ok(below_root) = script.strip_prefix(&root) else {
+        return Ok(target);
+    };
+    if [&*dirs::CONFIG, &*dirs::SYSTEM_CONFIG]
+        .into_iter()
+        .any(|config_dir| config_dir.absolutize().is_ok_and(|d| script.starts_with(d)))
+    {
+        return Ok(target);
+    }
+    let own_link = follow_own_link && script.is_symlink();
+    let dir_link = below_root
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .any(|relative| config_root::is_link(&root.join(relative)));
+    if !own_link && !dir_link {
+        return Ok(target);
+    }
+    let (verb, through) = match (follow_own_link, own_link) {
+        (false, _) => ("remove", "a linked directory"),
+        (true, true) => ("write", "its symlink"),
+        (true, false) => ("write", "a linked directory"),
+    };
+    let refuse = |why: &str| -> Result<PathBuf> {
+        Err(eyre!(
+            "refusing to {verb} task {} through {through} to {}: {why}",
+            style::display_path_escaped(&script),
+            style::display_path_escaped(&target)
+        ))
+    };
+    // A link that stays in the root can still lead into global or system config, as a home
+    // directory project's task linked to `.config/mise/config.toml` does. That config loads
+    // without trust, and the project's author chose the link, so it is never followed there, as
+    // a config write through such a link is not.
+    if [&*dirs::CONFIG, &*dirs::SYSTEM_CONFIG]
+        .into_iter()
+        .any(|config_dir| {
+            config_dir
+                .canonicalize()
+                .is_ok_and(|dir| target.starts_with(dir))
+        })
+        || config::is_global_config_write(&target)
+    {
+        return refuse(
+            "the link leads into global config, which loads without trust. Edit global config directly",
+        );
+    }
+    if root
+        .canonicalize()
+        .is_ok_and(|root| target.starts_with(root))
+    {
+        return Ok(target);
+    }
+    if target.symlink_metadata().is_err() {
+        return refuse(
+            "the link leaves the project and its target does not exist. Replace the link with a regular directory",
+        );
+    }
+    if Settings::safe_mode() {
+        return refuse(
+            "a link out of the project is only followed for global config, or for a trusted project outside safe mode",
+        );
+    }
+    if is_trusted(&root) && !trusted_by_this_command(&root) {
+        return Ok(target);
+    }
+    // Paranoid mode approves a config by its content, which `mise trust` records for each file,
+    // not for the directory. It does not load a task reached through a link inside a project
+    // either (see `ensure_trust_can_approve`), so only `trusted_config_paths` approves the link.
+    if Settings::get().paranoid.config() {
+        return refuse(&format!(
+            "the link leaves the project, and paranoid mode cannot approve it: it approves a file by its content, and a link inside a project is that project's to change. Replace the link with a regular directory, or add {} to `trusted_config_paths`",
+            style::display_path_escaped(&root)
+        ));
+    }
+    refuse(&format!(
+        "the link leaves the project, and mise follows such a link only for a project that was trusted before this command. Check where the link leads, run `mise trust` in {} and run the command again, or replace the link",
+        style::display_path_escaped(&root)
+    ))
 }
 
 /// Whether a config file, as it is on disk, loads only once trusted.
@@ -1282,52 +2451,311 @@ fn config_requires_trust(path: &Path) -> bool {
 /// nobody trusted. CI trusts everything and records nothing, so it leaves the
 /// marker alone.
 pub(crate) fn set_monorepo_root_marker(path: &Path, enabled: bool) -> Result<()> {
-    if ci_info::is_ci() {
+    if *mise_util::env::IS_CI {
         return Ok(());
     }
     let config_root = config_trust_root(path);
     let enabled = enabled && is_trusted(&config_root);
-    let hashed_path = trust_path(&config_root);
+    // The marker is written under the current name, also for a root whose record has an older
+    // one; `trusted_monorepo_ancestor` reads an older name's marker only until this runs.
+    let hashed_path = dirs::TRUSTED_CONFIGS.join(hashed_path_filename(&config_root));
     let monorepo_marker = with_appended_extension(&hashed_path, "monorepo");
     if enabled && !monorepo_marker.exists() {
         file::create_dir_all(monorepo_marker.parent().unwrap())?;
         file::write(&monorepo_marker, "")?;
-    } else if !enabled && monorepo_marker.exists() {
-        file::remove_file(&monorepo_marker)?;
-        if let Ok(config_root) = config_root.canonicalize() {
-            IS_TRUSTED
-                .lock()
-                .unwrap()
-                .retain(|path| path == &config_root || !path.starts_with(&config_root));
+    } else if !enabled
+        && remove_monorepo_markers(&config_root, &monorepo_marker)?
+        && let Ok(config_root) = config_root.canonicalize()
+    {
+        IS_TRUSTED
+            .lock()
+            .unwrap()
+            .retain(|path| path == &config_root || !path.starts_with(&config_root));
+    }
+    Ok(())
+}
+
+/// Removes `marker`, the current-name monorepo marker of `config_root`, and any marker beside one
+/// of its records under an older name, which [`trusted_monorepo_ancestor`] still reads. Returns
+/// whether one was removed.
+fn remove_monorepo_markers(config_root: &Path, marker: &Path) -> Result<bool> {
+    remove_by!("2027.11.0", "legacy-trust-record-names");
+    let legacy = legacy_records(&dirs::TRUSTED_CONFIGS, &record_identity(config_root))
+        .into_iter()
+        .map(|record| with_appended_extension(&record, "monorepo"));
+    let mut removed = false;
+    for marker in std::iter::once(marker.to_path_buf()).chain(legacy) {
+        if marker.exists() {
+            file::remove_file(&marker)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+/// The paths strictly below `dir` that have a trust record, whether or not they are still on
+/// disk: a config root that the current checkout lacks keeps its record, and gets it back when
+/// another branch brings its config back.
+pub fn trusted_paths_below(dir: &Path) -> Vec<PathBuf> {
+    let dir = record_identity(dir);
+    file::ls(&dirs::TRUSTED_CONFIGS)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|record| record_target(&record))
+        .filter(|target| target != &dir && target.starts_with(&dir))
+        .collect()
+}
+
+pub fn untrust(path: &Path) -> eyre::Result<()> {
+    untrust_recorded(&record_identity(path))
+}
+
+/// Removes the trust and ignore records of `identity`, a path as a record holds it: resolved
+/// when it was recorded, and not resolved again here. A recorded path that has since become a
+/// link loses its own records this way, while [`untrust`] would resolve the link and remove the
+/// records of the file it leads to, which can be another checkout's.
+pub fn untrust_recorded(identity: &Path) -> eyre::Result<()> {
+    for ignore_path in records_of_identity(&dirs::IGNORED_CONFIGS, identity) {
+        file::remove_file(&ignore_path)?;
+    }
+    IS_IGNORED.lock().unwrap().remove(identity);
+    // The current name also covers sidecars left without a record, such as the monorepo marker
+    // of a root trusted through `trusted_config_paths`.
+    let current = dirs::TRUSTED_CONFIGS.join(record_name(identity));
+    let mut records = records_of_identity(&dirs::TRUSTED_CONFIGS, identity);
+    if !records.contains(&current) {
+        records.push(current);
+    }
+    for hashed_path in records {
+        if record_points_at(&hashed_path, identity) {
+            file::remove_file(&hashed_path)?;
+        }
+        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL] {
+            let sidecar = with_appended_extension(&hashed_path, ext);
+            if sidecar.exists() {
+                file::remove_file(&sidecar)?;
+            }
         }
     }
     Ok(())
 }
 
-pub fn untrust(path: &Path) -> eyre::Result<()> {
+/// Trusts the trust root `path` in every checkout of its git repository: the main checkout and
+/// every linked worktree, present and future, including worktrees of a bare repository. Returns
+/// the repository's git dir, or None when `path` is not in a checkout of one.
+///
+/// The record stays in mise's own trust store, keyed by the repository's git dir and the path
+/// within a checkout, so it covers that one path in each checkout, as sharing trust with a main
+/// checkout does, and never travels with a copy of the repository.
+pub fn trust_in_worktrees(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(repo_path) = crate::git::repository_path(&path.canonicalize()?) else {
+        return Ok(None);
+    };
     rm_ignored(path.to_path_buf())?;
-    let hashed_path = trust_path(path);
-    if hashed_path.exists() {
-        file::remove_file(&hashed_path)?;
+    let record = worktrees_trust_path(&repo_path);
+    if !record.exists() {
+        file::create_dir_all(&*dirs::TRUSTED_CONFIGS)?;
+        // Pointing at the repository lets `mise prune --configs` remove the record with it.
+        file::make_symlink_or_file(&repo_path.common_dir, &record)?;
     }
-    let hash_path = with_appended_extension(&hashed_path, "hash");
-    if hash_path.exists() {
-        file::remove_file(&hash_path)?;
-    }
-    let monorepo_path = with_appended_extension(&hashed_path, "monorepo");
-    if monorepo_path.exists() {
-        file::remove_file(&monorepo_path)?;
-    }
-    Ok(())
+    Ok(Some(repo_path.common_dir))
 }
 
-/// generates a path like ~/.mise/trusted-configs/dir-file-3e8b8c44c3.toml
+/// Removes the record [`trust_in_worktrees`] keeps for `path`. Returns whether there was one.
+pub fn untrust_in_worktrees(path: &Path) -> Result<bool> {
+    let Some(repo_path) = path
+        .canonicalize()
+        .ok()
+        .and_then(|path| crate::git::repository_path(&path))
+    else {
+        return Ok(false);
+    };
+    let record = worktrees_trust_path(&repo_path);
+    if record.exists() {
+        file::remove_file(&record)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether `path` is trusted for every checkout of its repository by [`trust_in_worktrees`].
+pub fn is_trusted_in_worktrees(path: &Path) -> bool {
+    path.canonicalize()
+        .ok()
+        .and_then(|path| crate::git::repository_path(&path))
+        .is_some_and(|repo_path| worktrees_trust_path(&repo_path).exists())
+}
+
+/// generates a path like ~/.mise/trusted-configs/worktrees-3e8b8c44c3
+///
+/// The prefix keeps these apart from the records of single paths, whose names start with the
+/// trusted path's parent directory and file name.
+///
+/// The key joins the two paths with a NUL, which no path contains, rather than hashing them one
+/// after the other: `Path` hashes its components without marking where the path ends, so two
+/// different splits of the same components would otherwise share one record.
+fn worktrees_trust_path(repo_path: &crate::git::RepositoryPath) -> PathBuf {
+    let mut key = repo_path.common_dir.as_os_str().to_owned();
+    key.push("\0");
+    key.push(repo_path.relative.as_os_str());
+    dirs::TRUSTED_CONFIGS.join(format!("worktrees-{}", hash_to_str(&key)))
+}
+
+/// The trust record for `path`, e.g. `~/.local/state/mise/trusted-configs/dir-file-<sha256>`.
+#[cfg(test)]
 fn trust_path(path: &Path) -> PathBuf {
-    dirs::TRUSTED_CONFIGS.join(hashed_path_filename(path))
+    record_path(&dirs::TRUSTED_CONFIGS, path)
 }
 
 fn ignore_path(path: &Path) -> PathBuf {
-    dirs::IGNORED_CONFIGS.join(hashed_path_filename(path))
+    record_path(&dirs::IGNORED_CONFIGS, path)
+}
+
+/// Whether `path` has a trust record of its own: one whose stored target is `path`. A record
+/// name is derived from the path, so a file of that name proves nothing until its target is
+/// compared.
+#[cfg(test)]
+fn has_trust_record(path: &Path) -> bool {
+    TrustRecord::find(&record_identity(path)).owned
+}
+
+/// The file in `dir` that holds the record for `path`: the current name, or an older name whose
+/// record points at `path`. `.hash` and `.monorepo` sidecars sit beside the record it returns.
+fn record_path(dir: &Path, path: &Path) -> PathBuf {
+    RecordLookup::in_dir(dir, &record_identity(path)).path
+}
+
+/// Where the record for a path is and whether it is that path's own, looked up once.
+struct RecordLookup {
+    path: PathBuf,
+    /// Whether the record stores the path it is looked up for as its target. A record name is
+    /// derived from the path, so a file of that name proves nothing until its target is compared.
+    owned: bool,
+    /// Whether the record has a name that mise 2026.11.14 and earlier used.
+    legacy: bool,
+}
+
+impl RecordLookup {
+    /// The record in `dir` for `identity`, a path already resolved by [`record_identity`].
+    fn in_dir(dir: &Path, identity: &Path) -> Self {
+        let current = dir.join(record_name(identity));
+        if let Some(target) = record_target(&current) {
+            let owned = target == identity;
+            return Self {
+                path: current,
+                owned,
+                legacy: false,
+            };
+        }
+        match legacy_records(dir, identity).into_iter().next() {
+            Some(path) => Self {
+                path,
+                owned: true,
+                legacy: true,
+            },
+            None => Self {
+                path: current,
+                owned: false,
+                legacy: false,
+            },
+        }
+    }
+}
+
+/// A path's trust record, with the sidecars a trust check reads.
+type TrustRecord = RecordLookup;
+
+impl TrustRecord {
+    /// The trust record of `identity`, a path already resolved by [`record_identity`].
+    fn find(identity: &Path) -> Self {
+        Self::in_dir(&dirs::TRUSTED_CONFIGS, identity)
+    }
+
+    fn sidecar(&self, ext: &str) -> PathBuf {
+        with_appended_extension(&self.path, ext)
+    }
+
+    /// Whether the record is bound to the content of a file.
+    fn has_hash(&self) -> bool {
+        self.owned && self.sidecar("hash").exists()
+    }
+
+    /// Whether the record approves its file as an env file only. [`trust`] writes that marker
+    /// only together with a hash, so a record without one is not looked at further.
+    ///
+    /// mise 2026.11.14 and earlier wrote no marker, and recorded an env file approval exactly as
+    /// it recorded paranoid trust in a config file: a record with a hash. Such a record under an
+    /// old name does not say which one the user approved, so it counts only as the narrower one,
+    /// an env file approval. A config trusted that way is asked about again once, and trusting
+    /// it moves the record to the current name.
+    fn is_env_file_approval(&self) -> bool {
+        remove_by!("2027.11.0", "legacy-trust-record-names");
+        self.has_hash() && (self.legacy || self.sidecar(ENV_FILE_APPROVAL).exists())
+    }
+
+    /// Whether the record has a hash and `path` still has the content it approved.
+    fn matches_content(&self, path: &Path) -> eyre::Result<bool> {
+        if !self.owned {
+            return Ok(false);
+        }
+        let hash = match std::fs::read_to_string(self.sidecar("hash")) {
+            Ok(hash) => hash,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => Err(err)?,
+        };
+        Ok(hash == hash::file_hash_sha256(path, None)?)
+    }
+}
+
+/// The records in `dir` that hold `identity`, a path already resolved, under its current name
+/// and under the older names.
+fn records_of_identity(dir: &Path, identity: &Path) -> Vec<PathBuf> {
+    let current = dir.join(record_name(identity));
+    let mut records = vec![];
+    if record_points_at(&current, identity) {
+        records.push(current);
+    }
+    records.extend(legacy_records(dir, identity));
+    records
+}
+
+remove_by!("2027.11.0", "legacy-trust-record-names");
+
+/// Records under the names that mise 2026.11.14 and earlier used, which hash the path with
+/// `Hash`. That hash skips separators, so different paths can share a name, and a record found
+/// under one counts only when it points at `identity`.
+fn legacy_records(dir: &Path, identity: &Path) -> Vec<PathBuf> {
+    let hash = hash_to_str(&identity);
+    [hash_to_str(&hash), prefixed_record_name(identity, hash)]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .filter(|record| record_points_at(record, identity))
+        .collect()
+}
+
+/// Whether the record file `record` stores `identity` as its target.
+fn record_points_at(record: &Path, identity: &Path) -> bool {
+    record_target(record).is_some_and(|target| target == identity)
+}
+
+/// The path the record file `record` stores, or `None` when there is no such file. Records are
+/// symlinks, read with one call; only something else at that name, such as the plain file holding
+/// the path that Windows gets, is read the slower way.
+fn record_target(record: &Path) -> Option<PathBuf> {
+    match std::fs::read_link(record) {
+        Ok(target) => Some(target),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => file::resolve_symlink(record).ok().flatten(),
+    }
+}
+
+/// The path a record is named for and points at.
+fn record_identity(path: &Path) -> PathBuf {
+    // canonicalize needs access to every ancestor, which a sandbox can deny (e.g. Codex
+    // "workspace write" on Windows), so fall back to the absolute path instead of panicking.
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Appends an extension to a path without replacing existing dots in the filename.
@@ -1344,46 +2772,31 @@ pub fn with_appended_extension(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(os_string)
 }
 
-/// creates the filename portion of trust/ignore files, e.g.:
+/// The file name of the trust and ignore records for `path`: the parent and file names, for
+/// people reading the directory, then the SHA-256 of the whole path's bytes, which tells apart
+/// paths that the readable part does not.
 fn hashed_path_filename(path: &Path) -> String {
-    let canonicalized_path = path.canonicalize().unwrap();
-    let hash = hash_to_str(&canonicalized_path);
-    let trunc_str = |s: &OsStr| {
-        let mut s = s.to_string_lossy().to_string();
-        s = s.chars().take(20).collect();
-        s
-    };
-    let trust_path = dirs::TRUSTED_CONFIGS.join(hash_to_str(&hash));
-    if trust_path.exists() {
-        return trust_path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-    }
-    let parent = canonicalized_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default()
-        .file_name()
-        .map(trunc_str);
-    let filename = canonicalized_path.file_name().map(trunc_str);
+    record_name(&record_identity(path))
+}
+
+/// [`hashed_path_filename`] for a path already resolved by [`record_identity`], which needs no
+/// filesystem call.
+fn record_name(identity: &Path) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(identity.as_os_str().as_encoded_bytes());
+    let hash = digest.iter().map(|b| format!("{b:02x}")).collect();
+    prefixed_record_name(identity, hash)
+}
+
+fn prefixed_record_name(identity: &Path, hash: String) -> String {
+    let trunc_str = |s: &OsStr| s.to_string_lossy().chars().take(20).collect::<String>();
+    let parent = identity.parent().and_then(|p| p.file_name()).map(trunc_str);
+    let filename = identity.file_name().map(trunc_str);
     [parent, filename, Some(hash)]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join("-")
-}
-
-fn trust_file_hash(path: &Path) -> eyre::Result<bool> {
-    let trust_path = trust_path(path);
-    let trust_hash_path = with_appended_extension(&trust_path, "hash");
-    if !trust_hash_path.exists() {
-        return Ok(false);
-    }
-    let hash = file::read_to_string(&trust_hash_path)?;
-    let actual = hash::file_hash_sha256(path, None)?;
-    Ok(hash == actual)
 }
 
 pub(crate) fn matching_idiomatic_filenames<'a>(
@@ -1765,6 +3178,50 @@ mod ignored_config_path_tests {
     }
 
     #[test]
+    fn brace_glob_matches_each_alternative() {
+        let root = tempfile::tempdir().unwrap();
+        let pattern = root.path().join("{vendor,third_party}/**/mise.toml");
+        let matcher = IgnoredConfigPathMatcher::new(&[pattern]);
+
+        assert!(matcher.is_match(&root.path().join("vendor/jj/mise.toml")));
+        assert!(matcher.is_match(&root.path().join("third_party/jj/mise.toml")));
+        assert!(!matcher.is_match(&root.path().join("src/jj/mise.toml")));
+    }
+
+    /// A project `.miserc.toml` supplies these patterns without trust, so one
+    /// that globset cannot compile is kept as a literal path instead of taking
+    /// the process down.
+    #[test]
+    fn glob_that_cannot_be_compiled_is_kept_as_a_literal() {
+        let nested = |depth: usize| format!("/x/{}b{}", "{a,".repeat(depth), "}".repeat(depth));
+        for pattern in [
+            // past the regex parser's nesting limit
+            nested(125),
+            // deep enough to overflow the stack in globset's glob-to-regex pass
+            nested(100_000),
+            // 1000 levels again, each `{` followed by a `}` that closes nothing
+            format!("/x/{}b{}", r"{\}".repeat(1000), "}".repeat(1000)),
+            format!("/x/{}b{}", "{[}]".repeat(1000), "}".repeat(1000)),
+            // past the size limit of the compiled regex
+            format!("/x/{}", "?".repeat(2_000_000)),
+        ] {
+            let path = PathBuf::from(pattern);
+            let matcher = IgnoredConfigPathMatcher::new(std::slice::from_ref(&path));
+            assert!(matcher.globs.is_empty());
+            assert_eq!(matcher.literals, [path]);
+        }
+    }
+
+    #[test]
+    fn path_glob_at_the_limits_still_compiles() {
+        let nested = |depth: usize| format!("{}b{}", "{a,".repeat(depth), "}".repeat(depth));
+        assert!(compile_path_glob(&nested(GLOB_MAX_BRACES)).is_ok());
+        assert!(compile_path_glob(&nested(GLOB_MAX_BRACES + 1)).is_err());
+        assert!(compile_path_glob(&"?".repeat(GLOB_MAX_LEN)).is_ok());
+        assert!(compile_path_glob(&"?".repeat(GLOB_MAX_LEN + 1)).is_err());
+    }
+
+    #[test]
     fn literal_entries_keep_directory_prefix_behavior() {
         let root = tempfile::tempdir().unwrap();
         let ignored = root.path().join("vendor");
@@ -1783,6 +3240,97 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn only_tool_requests_that_take_effect_count_toward_the_bound() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let files = |sizes: &[(&str, usize)]| {
+            sizes
+                .iter()
+                .map(|(tool, n)| (Arc::new(BackendArg::from(*tool)), vec![(); *n]))
+                .collect::<IndexMap<_, _>>()
+        };
+        let path = Path::new("mise.toml");
+        // What each file keeps, and the total.
+        let total = |stack: &[&[(&str, usize)]]| {
+            let mut effective = EffectiveToolRequests::default();
+            let kept = stack
+                .iter()
+                .map(|file| {
+                    if effective.is_full() {
+                        return vec![];
+                    }
+                    let mut tools = files(file);
+                    effective.add(path, &mut tools, Vec::len);
+                    tools.keys().map(|ba| ba.short.clone()).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (kept, effective.count)
+        };
+
+        // a project replaces the 600 node versions two parents request
+        let parents: &[&[(&str, usize)]] = &[&[("node", 1)], &[("node", 600)], &[("python", 500)]];
+        assert_eq!(total(parents).1, 501);
+        let at_limit: &[&[(&str, usize)]] = &[&[("node", 600)], &[("python", 400)]];
+        assert_eq!(total(at_limit).1, 1000);
+        // past the bound the closer files win, and nothing below the bound is kept
+        let spread: &[&[(&str, usize)]] = &[
+            &[("node", 600)],
+            &[("ruby", 1), ("python", 401), ("go", 1)],
+            &[("deno", 1)],
+        ];
+        let (kept, count) = total(spread);
+        assert_eq!(count, 601);
+        assert_eq!(kept, [vec!["node"], vec!["ruby"], vec![]]);
+
+        let mut effective = EffectiveToolRequests::default();
+        let mut lower = files(&[("python", 3), ("node", 2)]);
+        effective.add(path, &mut files(&[("node", 1)]), Vec::len);
+        effective.add(path, &mut lower, Vec::len);
+        assert_eq!(
+            lower.keys().map(|ba| ba.short.as_str()).collect::<Vec<_>>(),
+            ["python"]
+        );
+        assert!(effective.named.contains(&BackendArg::from("node")));
+    }
+
+    /// The `tool_request_limit` setting moves the bound for a file and for the files together,
+    /// and `0` lifts it.
+    #[test]
+    fn the_tool_request_limit_setting_moves_the_bound() {
+        use confique::Layer;
+        let _settings = crate::test::SettingsGuard::lock();
+        let set_limit = |limit| {
+            let mut settings = crate::config::settings::SettingsPartial::empty();
+            settings.tool_request_limit = Some(limit);
+            Settings::reset(Some(settings));
+        };
+        let path = Path::new("mise.toml");
+        let node = || IndexMap::from([(Arc::new(BackendArg::from("node")), vec![(); 5])]);
+
+        set_limit(4);
+        let err = ensure_tool_request_count(path, 5).unwrap_err().to_string();
+        assert!(err.contains("may request 4"), "{err}");
+        assert!(err.contains("tool_request_limit"), "{err}");
+        let mut effective = EffectiveToolRequests::default();
+        let mut tools = node();
+        effective.add(path, &mut tools, Vec::len);
+        assert!(tools.is_empty() && effective.is_full());
+
+        set_limit(-1);
+        let err = ensure_tool_request_count(path, 1001)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may request 1000"), "{err}");
+
+        set_limit(0);
+        ensure_tool_request_count(path, 1_000_000).unwrap();
+        let mut effective = EffectiveToolRequests::default();
+        let mut tools = node();
+        effective.add(path, &mut tools, Vec::len);
+        assert_eq!(tools.len(), 1);
+        assert!(!effective.is_full());
+    }
 
     #[tokio::test]
     async fn test_detect_config_file_type() {
@@ -1810,6 +3358,288 @@ mod tests {
             detect_config_file_with_settings(Path::new("/foo/bar/mise.toml"), &settings).await,
             ConfigFileDetection::Recognized(ConfigFileType::MiseToml)
         ));
+    }
+
+    #[test]
+    fn a_root_trusted_through_a_monorepo_root_this_command_trusted_is_trusted_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mono = dir.path().canonicalize().unwrap().join("mono");
+        let child = mono.join("packages/app");
+        std::fs::create_dir_all(&child).unwrap();
+        granted_by_this_command(&mono);
+        assert!(trusted_by_this_command(&mono));
+        // Without the marker the monorepo root does not trust the child, so neither does this
+        // command.
+        assert!(!trusted_by_this_command(&child));
+        let record = dirs::TRUSTED_CONFIGS.join(record_name(&mono));
+        let marker = with_appended_extension(&record, "monorepo");
+        file::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        assert!(trusted_by_this_command(&child));
+        std::fs::remove_file(&marker).unwrap();
+    }
+
+    /// Tests trust every path unless trust is bound to content, so paranoid mode is what leaves
+    /// the config untrusted before the write. Its trust root is then the file itself.
+    #[test]
+    fn trust_recorded_after_a_write_is_this_commands() {
+        use confique::Layer;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(mise_settings::Paranoid::all());
+        Settings::reset(Some(settings));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        assert!(!is_trusted(&path));
+        let root = config_trust_root(&path);
+        assert_eq!(root, path);
+        let trusted_before = trusted_before_write(&path, &path);
+        assert!(!trusted_before.trusted());
+        std::fs::write(&path, "[env]\n").unwrap();
+        trust_after_write(trusted_before, "[env]\n").unwrap();
+        assert!(is_trusted(&root));
+        assert!(trusted_by_this_command(&root));
+        untrust(&root).unwrap();
+
+        // A file trusted before the write keeps trust from before the command once the write
+        // has changed it and renewed its record, so a second write may follow its links too.
+        let renewed = dir.path().canonicalize().unwrap().join("renewed.toml");
+        std::fs::write(&renewed, "").unwrap();
+        trust(&renewed).unwrap();
+        let trusted_before = trusted_before_write(&renewed, &renewed);
+        assert!(trusted_before.trusted());
+        std::fs::write(&renewed, "[env]\n").unwrap();
+        assert!(!is_trusted(&renewed));
+        trust_after_write(trusted_before, "[env]\n").unwrap();
+        assert!(is_trusted(&renewed));
+        assert!(!trusted_by_this_command(&renewed));
+        untrust(&renewed).unwrap();
+        Settings::reset(None);
+    }
+
+    #[test]
+    fn trust_this_command_granted_a_root_is_not_trust_from_before_for_a_file_in_it() {
+        // Tests trust every path, so what is checked is the trust the command granted itself,
+        // which is noted for the root and asked for the file that is written.
+        let _held = crate::test::SettingsGuard::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(config_trust_root(&path), root);
+        assert!(trusted_before_this_command(&path, None));
+        assert!(trusted_before_this_command(&path, Some(&root)));
+        granted_by_this_command(&root);
+        assert!(!trusted_before_this_command(&path, None));
+        assert!(!trusted_before_this_command(&path, Some(&root)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renewed_record_approves_what_mise_wrote_where_the_check_approved() {
+        use confique::Layer;
+        use std::os::unix::fs::symlink;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(mise_settings::Paranoid::all());
+        Settings::reset(Some(settings));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other, third) = (base.join("proj"), base.join("other"), base.join("third"));
+        for d in [&proj, &other, &third] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let destination = other.join("mise.toml");
+        let elsewhere = third.join("mise.toml");
+        std::fs::write(&destination, "[env]\n").unwrap();
+        std::fs::write(&elsewhere, "[env]\n").unwrap();
+        trust(&destination).unwrap();
+        trust(&elsewhere).unwrap();
+        // The project's config is a link to a trusted file of another project.
+        let path = proj.join("mise.toml");
+        symlink(&destination, &path).unwrap();
+
+        let before = trusted_before_write(&path, &destination);
+        assert_eq!(before.after, AfterWrite::Renew(destination.clone()));
+        let written = "[env]\nWRITTEN = \"1\"\n";
+        std::fs::write(&destination, written).unwrap();
+        // Between the write and the renewal the link moves to another trusted file, which
+        // changes, and the file the write reached is replaced.
+        std::fs::remove_file(&path).unwrap();
+        symlink(&elsewhere, &path).unwrap();
+        std::fs::write(&elsewhere, "[env]\nPLANTED = \"1\"\n").unwrap();
+        std::fs::write(&destination, "[env]\nREPLACED = \"1\"\n").unwrap();
+        trust_after_write(before, written).unwrap();
+
+        // Only the record of the file the check approved is renewed, and only for what mise
+        // wrote there.
+        assert!(!is_trusted(&elsewhere));
+        assert!(!is_trusted(&destination));
+        std::fs::write(&destination, written).unwrap();
+        assert!(is_trusted(&destination));
+        untrust(&destination).unwrap();
+        untrust(&elsewhere).unwrap();
+        Settings::reset(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_recorded_after_a_write_in_its_project_approves_only_what_mise_wrote_there() {
+        use confique::Layer;
+        use std::os::unix::fs::symlink;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(mise_settings::Paranoid::all());
+        Settings::reset(Some(settings));
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        for d in [&proj, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let path = proj.join("mise.toml");
+        let planted = other.join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&planted, "[env]\nPLANTED = \"1\"\n").unwrap();
+        let written = "[env]\nWRITTEN = \"1\"\n";
+
+        // Between the write and the record, the config is swapped for a link to another file.
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        assert_eq!(
+            before.after,
+            AfterWrite::Record {
+                root: destination.clone(),
+                file: true
+            }
+        );
+        std::fs::write(&destination, written).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&planted, &path).unwrap();
+        trust_after_write(before, written).unwrap();
+        assert!(!is_trusted(&planted));
+        assert!(!is_path_trusted(&path));
+
+        // Between the write and the record, the file the write reached gets other content.
+        std::fs::remove_file(&path).unwrap();
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        std::fs::write(&destination, written).unwrap();
+        std::fs::write(&destination, "[env]\nREPLACED = \"1\"\n").unwrap();
+        trust_after_write(before, written).unwrap();
+        assert!(!is_trusted(&path));
+        std::fs::write(&path, written).unwrap();
+        assert!(is_trusted(&path));
+        untrust(&path).unwrap();
+        Settings::reset(None);
+
+        // Without paranoid mode the record is the project's, resolved before the write: a
+        // project directory swapped for a link meanwhile does not move it to where that leads.
+        let destination = checked_write_destination(&path).unwrap();
+        let before = trusted_before_write(&path, &destination);
+        let decided = AfterWrite::Record {
+            root: proj.clone(),
+            file: false,
+        };
+        assert_eq!(before.after, decided);
+        std::fs::write(&destination, written).unwrap();
+        std::fs::rename(&proj, base.join("moved")).unwrap();
+        symlink(&other, &proj).unwrap();
+        trust_after_write(before, written).unwrap();
+        let record = |root: &Path| dirs::TRUSTED_CONFIGS.join(record_name(root));
+        assert!(record(&proj).symlink_metadata().is_ok());
+        assert!(record(&other).symlink_metadata().is_err());
+        std::fs::remove_file(record(&proj)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifting_an_ignore_after_a_write_leaves_the_project_a_link_now_leads_to_ignored() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        for d in [&proj, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        add_ignored(other.clone()).unwrap();
+        // The record for `proj` was decided before the write; then `proj` became a link to
+        // `other`. Lifting the ignore of `proj` must not resolve it again to `other`'s.
+        let identity = record_identity(&proj);
+        std::fs::rename(&proj, base.join("moved")).unwrap();
+        symlink(&other, &proj).unwrap();
+        rm_ignored_record(&identity).unwrap();
+        assert!(ignore_path(&other).symlink_metadata().is_ok());
+        rm_ignored(other).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_goes_to_the_destination_its_check_approved() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("proj");
+        std::fs::create_dir_all(project.join("config")).unwrap();
+        std::fs::write(project.join("config/real.toml"), "").unwrap();
+        symlink("config/real.toml", project.join("mise.toml")).unwrap();
+        // A link that stays in the project: the write goes to the file it leads to, so a link
+        // swapped in afterwards is not what it writes through.
+        assert_eq!(
+            checked_write_destination(&project.join("mise.toml")).unwrap(),
+            project.join("config/real.toml")
+        );
+        // A regular file: its own path, in its directory resolved.
+        std::fs::write(project.join("mise.local.toml"), "").unwrap();
+        symlink(&project, dir.path().join("alias")).unwrap();
+        assert_eq!(
+            checked_write_destination(&dir.path().join("alias/mise.local.toml")).unwrap(),
+            project.join("mise.local.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_does_not_go_up_out_of_a_link() {
+        // `linked/..` is the directory above where the link leads, which is where the system
+        // opens the file, so checking `mise.toml` in the project instead would approve another file.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("proj");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("outside/deep/dir")).unwrap();
+        std::fs::write(project.join("mise.toml"), "").unwrap();
+        std::fs::write(root.join("outside/deep/mise.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/dir"), project.join("linked")).unwrap();
+
+        let err = checked_write_destination(&project.join("linked/../mise.toml")).unwrap_err();
+        assert!(err.to_string().contains("goes up from"), "{err}");
+        let err = checked_write_destination(&project.join("linked/x/../../mise.toml")).unwrap_err();
+        assert!(err.to_string().contains("goes up from"), "{err}");
+        // A `..` out of a regular directory names the file it appears to.
+        assert_eq!(
+            checked_write_destination(&project.join("sub/../mise.toml")).unwrap(),
+            project.join("mise.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_dot_mise_is_checked_for_a_file_mise_does_not_look_for_there() {
+        // `.mise/mise.local.toml` is not a name mise reads in `.mise`, so by its name the file is
+        // its own root, and the link `.mise` would be that root rather than a link in the project.
+        // Tests trust every project, so the link leads to a file that does not exist yet, which is
+        // refused whatever the trust.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(project.join("mise.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), project.join(".mise")).unwrap();
+
+        let err = checked_write_destination(&project.join(".mise/mise.local.toml")).unwrap_err();
+        assert!(err.to_string().contains("refusing to write"), "{err}");
     }
 
     #[test]
@@ -2153,6 +3983,24 @@ mod env_file_trust_tests {
         assert!(env_file_trust_check(&path).unwrap());
     }
 
+    /// Config trust bound to the content is not memoized either: the check after an edit
+    /// compares the hash again.
+    #[test]
+    fn an_edited_config_needs_new_trust_even_after_a_passing_check() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "[env]\nA = '1'\n").unwrap();
+
+        trust(&path).unwrap();
+        assert!(is_trusted(&path));
+        assert!(is_trusted(&path));
+
+        std::fs::write(&path, "[env]\nA = '2'\n").unwrap();
+        assert!(!is_trusted(&path));
+    }
+
     #[test]
     fn a_missing_file_is_not_loaded() {
         let held = crate::test::SettingsGuard::lock();
@@ -2205,6 +4053,70 @@ mod env_file_trust_tests {
         assert!(is_untrusted(&path));
     }
 
+    /// With only `env_files` on, approving an env file is not trust in the same path as config,
+    /// in this run or a later one, and trusting that path the normal way replaces the approval.
+    #[test]
+    fn an_approved_env_file_is_not_config_trust() {
+        use confique::Layer;
+        use mise_settings::{Paranoid, ParanoidCategory};
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(Paranoid::only([ParanoidCategory::EnvFiles]));
+        Settings::reset(Some(settings));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".env");
+        std::fs::write(&path, "A=1\n").unwrap();
+
+        trust(&path).unwrap();
+        assert!(env_file_trust_check(&path).unwrap());
+        assert!(!is_trusted(&path));
+        Settings::reset(None);
+        assert!(!is_trusted(&path));
+
+        // A config named by its file name is approved as config.
+        let config = tmp.path().join("mise.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(Paranoid::only([ParanoidCategory::EnvFiles]));
+        Settings::reset(Some(settings));
+        trust(&config).unwrap();
+        assert!(!is_env_file_approval(&config));
+
+        // A directory that replaced the file is trusted by path once the user trusts it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        trust(&path).unwrap();
+        assert!(!is_env_file_approval(&path));
+        assert!(!has_trust_hash(&path));
+        untrust(&path).unwrap();
+        untrust(&config).unwrap();
+    }
+
+    /// With both categories on, an env file `mise trust` approves for an env directive is still
+    /// not trust in the same path as config.
+    #[test]
+    fn an_env_file_approval_is_not_config_trust_in_full_paranoid_mode() {
+        use confique::Layer;
+        use mise_settings::Paranoid;
+        let _held = crate::test::SettingsGuard::lock();
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(Paranoid::all());
+        Settings::reset(Some(settings));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("env.toml");
+        std::fs::write(&path, "A = 1\n").unwrap();
+
+        trust_env_file(&path).unwrap();
+        assert!(env_file_trust_check(&path).unwrap());
+        assert!(!is_trusted(&path));
+
+        // Trusting the path as config replaces the approval.
+        trust(&path).unwrap();
+        assert!(is_trusted(&path));
+        untrust(&path).unwrap();
+        Settings::reset(None);
+    }
+
     #[test]
     fn outside_paranoid_mode_every_file_loads() {
         let _held = crate::test::SettingsGuard::lock();
@@ -2212,5 +4124,362 @@ mod env_file_trust_tests {
         let path = tmp.path().join(".env");
         std::fs::write(&path, "A=1\n").unwrap();
         assert!(env_file_trust_check(&path).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod hashed_path_filename_tests {
+    use super::*;
+
+    #[test]
+    fn survives_uncanonicalizable_path() {
+        // canonicalize fails for a missing path, as it does when a sandbox denies access
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope").join("mise.toml");
+        assert!(missing.canonicalize().is_err());
+        let name = hashed_path_filename(&missing);
+        assert!(name.starts_with("nope-mise.toml-"), "{name}");
+        assert_eq!(name, hashed_path_filename(&missing));
+
+        // a relative path must hash like its absolute form, not as written
+        let relative = Path::new("mise-nonexistent-dir").join("mise.toml");
+        assert!(relative.canonicalize().is_err());
+        let absolute = std::path::absolute(&relative).unwrap();
+        assert_eq!(
+            hashed_path_filename(&relative),
+            hashed_path_filename(&absolute)
+        );
+    }
+
+    /// Two env files whose paths differ only in where the separators are.
+    fn files_that_differ_in_separators() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("platform/deploy/staging/api/.env");
+        let b = tmp.path().join("plat/formdeploys/taging/api/.env");
+        for path in [&a, &b] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "A=1\n").unwrap();
+        }
+        // `Path`'s `Hash` skips separators, so these share the name older versions gave a record.
+        let legacy_name = |p: &Path| {
+            let identity = record_identity(p);
+            prefixed_record_name(&identity, hash_to_str(&identity))
+        };
+        assert_eq!(legacy_name(&a), legacy_name(&b));
+        (tmp, a, b)
+    }
+
+    #[test]
+    fn a_record_of_another_path_is_not_trust() {
+        let (_tmp, a, b) = files_that_differ_in_separators();
+        assert_ne!(hashed_path_filename(&a), hashed_path_filename(&b));
+        trust(&a).unwrap();
+        assert!(has_trust_record(&a));
+        assert!(!has_trust_record(&b));
+        untrust(&a).unwrap();
+        assert!(!has_trust_record(&a));
+    }
+
+    #[test]
+    fn a_record_under_the_old_name_counts_only_for_its_target() {
+        let (_tmp, a, b) = files_that_differ_in_separators();
+        let identity = record_identity(&a);
+        let legacy =
+            dirs::TRUSTED_CONFIGS.join(prefixed_record_name(&identity, hash_to_str(&identity)));
+        file::create_dir_all(&*dirs::TRUSTED_CONFIGS).unwrap();
+        file::make_symlink_or_file(&identity, &legacy).unwrap();
+        assert!(has_trust_record(&a));
+        assert!(!has_trust_record(&b));
+        // Re-trusting the other path leaves the old record alone and writes its own.
+        trust(&b).unwrap();
+        assert!(has_trust_record(&a));
+        assert!(has_trust_record(&b));
+        untrust(&a).unwrap();
+        assert!(!legacy.exists());
+        assert!(!has_trust_record(&a));
+        assert!(has_trust_record(&b));
+        untrust(&b).unwrap();
+    }
+
+    /// mise 2026.11.14 and earlier wrote an env file approval as a record with a hash and no
+    /// marker, just as it wrote paranoid trust in a config. Such a record approves an env file,
+    /// never config, until the user trusts the path again.
+    #[test]
+    fn a_hashed_record_under_the_old_name_is_not_config_trust() {
+        use confique::Layer;
+        use mise_settings::{Paranoid, ParanoidCategory};
+        let _held = crate::test::SettingsGuard::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "[env]\nA = \"1\"\n").unwrap();
+        let identity = record_identity(&path);
+        let legacy =
+            dirs::TRUSTED_CONFIGS.join(prefixed_record_name(&identity, hash_to_str(&identity)));
+        file::create_dir_all(&*dirs::TRUSTED_CONFIGS).unwrap();
+        file::make_symlink_or_file(&identity, &legacy).unwrap();
+
+        // Without a hash the old record is trust by path, as before.
+        assert!(!is_env_file_approval(&path));
+
+        file::write(
+            with_appended_extension(&legacy, "hash"),
+            hash::file_hash_sha256(&path, None).unwrap(),
+        )
+        .unwrap();
+        assert!(is_env_file_approval(&path));
+        // Tests trust every config that has no env file approval, so this fails only on it.
+        assert!(!is_trusted(&path));
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.paranoid = Some(Paranoid::only([ParanoidCategory::EnvFiles]));
+        Settings::reset(Some(settings));
+        assert!(env_file_trust_check(&path).unwrap());
+        Settings::reset(None);
+
+        // Trusting the path again replaces the old record with one under the current name.
+        trust(&path).unwrap();
+        assert!(!legacy.exists());
+        assert!(!with_appended_extension(&legacy, "hash").exists());
+        assert!(
+            dirs::TRUSTED_CONFIGS
+                .join(hashed_path_filename(&path))
+                .exists()
+        );
+        assert!(!is_env_file_approval(&path));
+        assert!(is_trusted(&path));
+        untrust(&path).unwrap();
+    }
+
+    #[test]
+    fn trusting_a_path_keeps_the_ignore_of_another() {
+        let (_tmp, a, b) = files_that_differ_in_separators();
+        let identity = record_identity(&b);
+        let legacy =
+            dirs::IGNORED_CONFIGS.join(prefixed_record_name(&identity, hash_to_str(&identity)));
+        file::create_dir_all(&*dirs::IGNORED_CONFIGS).unwrap();
+        file::make_symlink_or_file(&identity, &legacy).unwrap();
+        trust(&a).unwrap();
+        assert_eq!(file::resolve_symlink(&legacy).unwrap(), Some(identity));
+        rm_ignored(b.clone()).unwrap();
+        assert!(!legacy.exists());
+        untrust(&a).unwrap();
+    }
+
+    #[test]
+    fn an_ignored_subproject_stays_ignored_under_a_trusted_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mono = tmp.path().canonicalize().unwrap().join("mono");
+        let sub = mono.join("apps/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(mono.join("mise.toml"), "monorepo_root = true\n").unwrap();
+        std::fs::write(sub.join("mise.toml"), "").unwrap();
+        let config = sub.join("mise.toml");
+        trust(&mono).unwrap();
+        file::write(with_appended_extension(&trust_path(&mono), "monorepo"), "").unwrap();
+        add_ignored(sub.clone()).unwrap();
+
+        // The ignore of the subproject's root covers its config file, ahead of the trusted
+        // monorepo root above it.
+        assert!(!is_trusted_with(&config, false));
+        assert!(!is_path_trusted(&config));
+        // A command that implies trust records none for it, so the ignore is not removed.
+        assert!(!implicit_trust_may_record(
+            &config,
+            &config_trust_root(&config)
+        ));
+
+        rm_ignored(sub).unwrap();
+        untrust(&mono).unwrap();
+    }
+
+    /// A nested root of an ignored project, also one that arrives after the ignore, is not
+    /// trusted through its own directory, which a trusted monorepo root above it (or, here, the
+    /// test run) would trust.
+    #[test]
+    fn a_nested_root_of_an_ignored_project_is_not_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mono = tmp.path().canonicalize().unwrap().join("mono");
+        let sub = mono.join("apps/sub");
+        let late = sub.join(".mise/conf.d/late");
+        std::fs::create_dir_all(&late).unwrap();
+        std::fs::write(mono.join("mise.toml"), "monorepo_root = true\n").unwrap();
+        std::fs::write(sub.join("mise.toml"), "").unwrap();
+        trust(&mono).unwrap();
+        file::write(with_appended_extension(&trust_path(&mono), "monorepo"), "").unwrap();
+        add_ignored(sub.clone()).unwrap();
+        let config = late.join("mise.toml");
+        std::fs::write(&config, "").unwrap();
+
+        assert!(is_trusted(&config_trust_root(&config)));
+        assert!(!is_path_trusted(&config));
+
+        rm_ignored(sub).unwrap();
+        assert!(is_path_trusted(&config));
+        untrust(&mono).unwrap();
+    }
+
+    #[test]
+    fn a_monorepo_marker_under_the_old_name_trusts_the_subprojects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mono = tmp.path().canonicalize().unwrap().join("mono");
+        let sub = mono.join("apps/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(mono.join("mise.toml"), "monorepo_root = true\n").unwrap();
+        std::fs::write(sub.join("mise.toml"), "[settings]\njobs = 3\n").unwrap();
+        let config = sub.join("mise.toml");
+
+        // What mise 2026.11.14 left behind: the root's record and marker under the old name,
+        // and nothing under the current one. Settings are read before the root's config loads
+        // and rewrites the marker, so the old marker has to count on its own.
+        let identity = record_identity(&mono);
+        let legacy =
+            dirs::TRUSTED_CONFIGS.join(prefixed_record_name(&identity, hash_to_str(&identity)));
+        file::create_dir_all(&*dirs::TRUSTED_CONFIGS).unwrap();
+        file::make_symlink_or_file(&identity, &legacy).unwrap();
+        file::write(with_appended_extension(&legacy, "monorepo"), "").unwrap();
+        let current = with_appended_extension(
+            &dirs::TRUSTED_CONFIGS.join(hashed_path_filename(&mono)),
+            "monorepo",
+        );
+        assert!(!current.exists());
+
+        // Tests trust every config without a marker, so the lookup is asserted directly.
+        let canonical = config.canonicalize().unwrap();
+        assert!(trusted_monorepo_ancestor(&canonical));
+        assert!(is_trusted_with(&config, false));
+        assert!(is_path_trusted(&config));
+
+        // A root that stops being a monorepo loses the old-name marker too, so it no longer
+        // trusts the subprojects.
+        assert!(remove_monorepo_markers(&mono, &current).unwrap());
+        assert!(!with_appended_extension(&legacy, "monorepo").exists());
+        assert!(!trusted_monorepo_ancestor(&canonical));
+        assert!(!remove_monorepo_markers(&mono, &current).unwrap());
+
+        untrust(&mono).unwrap();
+    }
+
+    /// A project directory trusted as a whole, as a config linked into it is, looks for the
+    /// monorepo root from its parent: a project right below the root is still in it.
+    #[test]
+    fn a_project_directory_right_below_a_monorepo_root_is_in_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mono = tmp.path().canonicalize().unwrap().join("mono");
+        let app = mono.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(mono.join("mise.toml"), "monorepo_root = true\n").unwrap();
+        trust(&mono).unwrap();
+        let marker =
+            with_appended_extension(&dirs::TRUSTED_CONFIGS.join(record_name(&mono)), "monorepo");
+        file::write(&marker, "").unwrap();
+
+        assert!(trusted_monorepo_ancestor(&app));
+        assert!(!trusted_monorepo_ancestor(&mono));
+        // A file is looked up from above its own directory, the root it lies in.
+        std::fs::write(mono.join("mise.local.toml"), "").unwrap();
+        assert!(!trusted_monorepo_ancestor(&mono.join("mise.local.toml")));
+        assert!(trusted_monorepo_ancestor(&app.join("mise.toml")));
+
+        file::remove_file(&marker).unwrap();
+        untrust(&mono).unwrap();
+    }
+
+    /// A task script is written where the check followed its links to, so a link that changes
+    /// after the check cannot send the write elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_script_write_goes_to_the_destination_the_check_approved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(project.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", project.join("mise-tasks")).unwrap();
+        let destination =
+            script_check_before_write(&project.join("mise-tasks/new"), &project).unwrap();
+        assert_eq!(destination, project.join("real/new"));
+    }
+
+    /// `.config/mise` holding a `mise.toml` is a config root of its own, but a link at it is the
+    /// project's, so it does not take the root, and a task written there, out of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_root_that_is_itself_a_link_out_of_the_project_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let outside = base.join("outside/mise");
+        std::fs::create_dir_all(outside.join("tasks")).unwrap();
+        std::fs::write(outside.join("mise.toml"), "").unwrap();
+        std::fs::create_dir_all(project.join(".config")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".config/mise")).unwrap();
+        let root = project.join(".config/mise");
+        assert_eq!(config_root::config_root(&root.join("mise.toml")), root);
+        let err = script_check_before_write(&root.join("tasks/new"), &root).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("through a linked directory"),
+            "{err:#}"
+        );
+        assert!(script_check_before_remove(&root.join("tasks/new"), &root).is_err());
+    }
+
+    #[test]
+    fn worktrees_trust_records_do_not_depend_on_where_the_paths_split() {
+        use crate::git::RepositoryPath;
+        let record = |common: &str, relative: &str| {
+            worktrees_trust_path(&RepositoryPath {
+                common_dir: PathBuf::from(common),
+                relative: PathBuf::from(relative),
+            })
+        };
+        assert_ne!(record("/a/b", "c"), record("/a", "b/c"));
+        assert_ne!(record("/a/b", ""), record("/a", "b"));
+        assert_eq!(record("/a", "b/c"), record("/a", "b/c"));
+    }
+
+    /// A `..` that goes up from a link resolves beside where the link leads, as `cat` would
+    /// open it; one with no link before it, and a path with no `..`, keep their names.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_dir_out_of_a_link_resolves_to_the_file_the_system_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(root.join("outside/deep/dir/sub")).unwrap();
+        std::fs::create_dir_all(root.join("proj/plain")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/dir"), root.join("proj/linked"))
+            .unwrap();
+        let proj = root.join("proj");
+        let opened = |path: &str| absolutize_as_opened(&proj.join(path)).unwrap();
+        assert_eq!(
+            opened("linked/../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../mise.toml"),
+            proj.join("linked/mise.toml")
+        );
+        assert_eq!(opened("plain/../mise.toml"), proj.join("mise.toml"));
+        assert_eq!(opened("linked/mise.toml"), proj.join("linked/mise.toml"));
+
+        // the system cannot go up from a file, through a link to one or not
+        std::fs::write(root.join("outside/deep/file.toml"), "").unwrap();
+        std::fs::write(proj.join("plain/file.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/file.toml"), proj.join("file-link"))
+            .unwrap();
+        for path in ["file-link/../mise.toml", "plain/file.toml/../mise.toml"] {
+            let err = absolutize_as_opened(&proj.join(path)).unwrap_err();
+            assert!(
+                err.to_string().contains("is not a directory"),
+                "{path}: {err}"
+            );
+        }
+        // and a write refuses the same path through a plain file, while a `..` after a
+        // directory or a missing name is still fine
+        let err = refuse_parent_dir_out_of_link("write", &proj.join("plain/file.toml/../x.toml"))
+            .unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+        refuse_parent_dir_out_of_link("write", &proj.join("plain/../x.toml")).unwrap();
+        refuse_parent_dir_out_of_link("write", &proj.join("missing/../x.toml")).unwrap();
     }
 }

@@ -8,6 +8,7 @@ repository = "https://github.com/jdx/mise"
 
 [dependencies]
 age = { version = "0.12", features = ["ssh", "plugin"] }
+age-core = { version = "0.12", features = ["plugin"] }
 aho-corasick = "1"
 axum = { version = "0.8", default-features = false, features = [
   "http1",
@@ -29,7 +30,6 @@ digest = "0.11"
 duct = "1"
 dunce = "1"
 eyre = "0.6"
-filetime = "0.2"
 flate2 = "1"
 fslock = "0.2"
 futures-util = "0.3"
@@ -40,6 +40,7 @@ gix = { version = "<1", default-features = false, features = [
   "sha256",
   "interrupt",
   "auto-chain-error",
+  "blocking-network-client",
 ] }
 globset = "0.4"
 heck = "0.5"
@@ -50,9 +51,8 @@ indexmap = { version = "2", features = ["serde"] }
 indoc = "2"
 itertools = "0.15"
 jdx-tar = "1"
-jiff = "0.2"
+jiff = "1"
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
-junction = "2"
 log = "0.4"
 md-5 = "0.11"
 mise-agent-env = { path = "../mise-agent-env", version = "0.1" }
@@ -66,7 +66,7 @@ nodejs-semver = "7"
 nucleo-matcher = "0.3"
 num_cpus = "1"
 once_cell = "1"
-packslip = { version = "1.5", default-features = false }
+packslip = { version = "1.11.3", default-features = false }
 path-absolutize = "4"
 petgraph = "0.8"
 pgp = "0.21"
@@ -89,7 +89,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-sevenz-rust2 = "0.24"
+sevenz-rust2 = "0.25"
 sha1 = "0.11"
 sha2 = "0.11"
 shell-escape = "0.1"
@@ -129,7 +129,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["dir", "fs", "signal", "term", "user"] }
+nix = { version = "0.32", features = ["dir", "fs", "signal", "term", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
@@ -137,6 +137,7 @@ seccompiler = "0.5"
 signal-hook-registry = "1"
 
 [target.'cfg(windows)'.dependencies]
+junction = "2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Globalization",

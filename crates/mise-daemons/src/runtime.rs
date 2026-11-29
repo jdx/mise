@@ -1,4 +1,4 @@
-use super::ports::PortClaim;
+use super::ports::{PortClaim, claim_daemon, describe_claim, named_claim_key};
 use super::{DaemonSet, DaemonSettings, state_dir};
 use eyre::{Result, bail};
 use mise_util::cmd::CmdLineRunner;
@@ -14,6 +14,17 @@ use tokio::process::Command;
 /// higher-precedence file replaces the whole daemon, so the other keys are
 /// repeated there.
 const PIN_A_PORT: &str = "declare the daemon again in a gitignored mise.local.toml with a fixed `port = <n>`, or with `port = { auto = true, base = <n> }` to move its range. That declaration replaces the whole daemon, so repeat its other keys.";
+
+/// The same for a named port, which is moved with its own key instead of `port`.
+const PIN_A_NAMED_PORT: &str = "declare the daemon again in a gitignored mise.local.toml with that port fixed (`ports.<name> = <n>`) or given another base (`ports.<name> = { auto = true, base = <n> }`). That declaration replaces the whole daemon, so repeat its other keys.";
+
+fn pin_a_port(key: &str) -> &'static str {
+    if key.contains('/') {
+        PIN_A_NAMED_PORT
+    } else {
+        PIN_A_PORT
+    }
+}
 
 /// Names a nested mise withholds from pitchfork: the secrets it inherited and
 /// the marker that names them.
@@ -183,6 +194,15 @@ pub struct State {
     /// stopped; until then the unchanged fast path must not be taken.
     #[serde(default)]
     pub label_detach_pending: bool,
+    /// Identity of the pitchfork executable `named_depends` was probed with, so
+    /// a shell hook does not run `pitchfork schema` on every prompt.
+    #[serde(default)]
+    pub named_depends_for: String,
+    /// Whether that pitchfork reads `depends = [{ id, as }]`. Without it, a
+    /// reference's dependency is written as its plain ID and templates reach it
+    /// by the qualified key.
+    #[serde(default)]
+    pub named_depends: bool,
 }
 
 /// Cheap summary of the other projects' state files: their names, sizes and
@@ -264,14 +284,17 @@ fn carry_port_claims(
 ) -> BTreeMap<String, PortClaim> {
     let mut ports: BTreeMap<String, PortClaim> = previous
         .iter()
-        .filter(|(name, _)| !set.daemons.contains_key(*name))
-        .map(|(name, claim)| (name.clone(), *claim))
+        .filter(|(key, _)| !set.daemons.contains_key(claim_daemon(key)))
+        .map(|(key, claim)| (key.clone(), *claim))
         .collect();
-    ports.extend(
-        set.daemons
-            .values()
-            .filter_map(|d| d.port.map(|claim| (d.name.clone(), claim))),
-    );
+    for d in set.daemons.values() {
+        ports.extend(d.port.map(|claim| (d.name.clone(), claim)));
+        ports.extend(
+            d.named_ports
+                .iter()
+                .map(|(key, claim)| (named_claim_key(&d.name, key), *claim)),
+        );
+    }
     ports
 }
 
@@ -285,7 +308,7 @@ fn ports_being_started(
 ) -> BTreeMap<String, PortClaim> {
     ports
         .iter()
-        .filter(|(name, _)| starting.iter().any(|s| s == *name))
+        .filter(|(key, _)| starting.iter().any(|s| s == claim_daemon(key)))
         .map(|(name, claim)| (name.clone(), *claim))
         .collect()
 }
@@ -396,6 +419,15 @@ impl Runtime {
         Ok(())
     }
 
+    /// Whether this pitchfork reads `{ id, as }` entries in `depends` (2.36.0).
+    /// Asked of the config schema, like `supports_argv_run`. A failed probe
+    /// is None: it counts as no for this run but is asked again next time.
+    pub(crate) async fn supports_named_depends(&self, root: &Path) -> Option<bool> {
+        let schema = self.output(root, &["schema".into()]).await.ok()?;
+        let schema = serde_json::from_str(&schema).ok()?;
+        Some(schema_accepts_named_depends(&schema))
+    }
+
     pub async fn status(&self, root: &Path, id: &str) -> Result<serde_json::Value> {
         let out = self
             .output(root, &["status".into(), id.into(), "--json".into()])
@@ -485,12 +517,13 @@ impl Runtime {
             // Probing costs a pitchfork call per matching root, so it runs only
             // here. An unreachable supervisor leaves the port available rather
             // than blocking a start that used to work.
+            let other_daemon = claim_daemon(&other_name);
             let id = other
                 .ids
                 .iter()
-                .find(|id| id.rsplit('/').next() == Some(other_name.as_str()))
+                .find(|id| id.rsplit('/').next() == Some(other_daemon))
                 .cloned()
-                .unwrap_or_else(|| format!("{}/{other_name}", other.namespace));
+                .unwrap_or_else(|| format!("{}/{other_daemon}", other.namespace));
             let serving = self
                 .status(&other.root, &id)
                 .await
@@ -503,9 +536,12 @@ impl Runtime {
                 continue;
             }
             bail!(
-                "daemon {name} would use port {port}, in use by {other_name} running in {}. \
-                 Stop it, or {PIN_A_PORT}",
-                other.root.display()
+                "daemon {} would use port {port}, in use by {} running in {}. \
+                 Stop it, or {}",
+                describe_claim(name),
+                describe_claim(&other_name),
+                other.root.display(),
+                pin_a_port(name)
             );
         }
         Ok(clear)
@@ -621,6 +657,33 @@ impl Runtime {
             label_registered: false,
             label_unsupported_by: String::new(),
             label_detach_pending: false,
+            named_depends_for: previous.named_depends_for.clone(),
+            named_depends: previous.named_depends,
+        };
+        // Only a project that names a dependency needs to know, so the probe
+        // is skipped for everyone else.
+        let named_depends = if set
+            .daemons
+            .values()
+            .any(|d| crate::names_dependencies(&d.table))
+        {
+            let identity = pitchfork_identity(&self.bin);
+            if state.named_depends_for == identity {
+                state.named_depends
+            } else {
+                match self.supports_named_depends(root).await {
+                    Some(supported) => {
+                        state.named_depends = supported;
+                        state.named_depends_for = identity;
+                        supported
+                    }
+                    // A failed probe counts as no for this run only; nothing
+                    // is recorded, so the next registration asks again.
+                    None => false,
+                }
+            }
+        } else {
+            false
         };
         for daemon in set.daemons.values() {
             let id = format!("{}/{}", state.namespace, daemon.name);
@@ -628,7 +691,7 @@ impl Runtime {
                 state.ids.push(id);
             }
         }
-        let content = render(set, &state)?;
+        let content = render(set, &state, named_depends)?;
         let file = state_dir(root).join("pitchfork.toml");
         // The pitchfork is part of it: a different or replaced one, such as one a
         // project was downgraded to, may not read this configuration, so it has to
@@ -792,17 +855,19 @@ impl Runtime {
         if result.is_err() {
             for (name, claim) in self.taken_auto_ports(root, ids, ports).await {
                 warn!(
-                    "[daemons] {name} did not start and its automatically allocated port {} ({}) is in use by another process. To move it, {PIN_A_PORT}",
+                    "[daemons] {} did not start and its automatically allocated port {} ({}) is in use by another process. To move it, {}",
+                    describe_claim(&name),
                     claim.port,
-                    port_origin(&claim)
+                    port_origin(&claim),
+                    pin_a_port(&name)
                 );
             }
         }
         result
     }
 
-    /// The daemons in `ids` whose automatically allocated port is held by
-    /// something other than the daemon itself.
+    /// The automatically allocated ports, primary or named, of the daemons in
+    /// `ids` that something other than the daemon itself holds.
     async fn taken_auto_ports(
         &self,
         root: &Path,
@@ -811,11 +876,14 @@ impl Runtime {
     ) -> Vec<(String, PortClaim)> {
         let mut taken = Vec::new();
         for id in ids {
-            let name = id.rsplit('/').next().unwrap_or(id);
-            let Some(claim) = ports.get(name).filter(|claim| claim.is_auto()) else {
-                continue;
-            };
-            if !port_is_taken(claim.port) {
+            let daemon = id.rsplit('/').next().unwrap_or(id);
+            let held: Vec<_> = ports
+                .iter()
+                .filter(|(key, claim)| {
+                    claim_daemon(key) == daemon && claim.is_auto() && port_is_taken(claim.port)
+                })
+                .collect();
+            if held.is_empty() {
                 continue;
             }
             // A daemon that is up holds its own port, and a sibling's failure
@@ -827,7 +895,7 @@ impl Runtime {
                 )
             });
             if !running {
-                taken.push((name.to_string(), *claim));
+                taken.extend(held.into_iter().map(|(key, claim)| (key.clone(), *claim)));
             }
         }
         taken
@@ -977,7 +1045,9 @@ pub fn namespace(root: &Path) -> Result<String> {
     Ok(format!("{base}-{}", mise_util::hash::hash_to_str(&root)))
 }
 
-pub fn render(set: &DaemonSet, state: &State) -> Result<String> {
+/// `named_depends` says whether the pitchfork that reads the file accepts
+/// `{ id, as }` entries in `depends`; when it does not they are written as IDs.
+pub fn render(set: &DaemonSet, state: &State, named_depends: bool) -> Result<String> {
     let mut daemons = toml::Table::new();
     let mut header =
         String::from("# Generated by mise; edit [daemons] in the source configuration.\n");
@@ -1001,6 +1071,9 @@ pub fn render(set: &DaemonSet, state: &State) -> Result<String> {
             daemon.source.to_string_lossy().replace(['\r', '\n'], " ")
         ));
         let mut table = daemon.table.clone();
+        if !named_depends {
+            crate::plain_depends(&mut table);
+        }
         if let Some(binding) = &daemon.provider {
             table.insert(
                 "depends".into(),
@@ -1090,6 +1163,12 @@ fn pitchfork_identity(bin: &Path) -> String {
         .unwrap_or_default();
     let len = meta.map(|m| m.len()).unwrap_or_default();
     format!("{}:{len}:{stamp}", bin.display())
+}
+
+/// Whether a `pitchfork schema` defines the `depends` entry that carries `as`.
+/// pitchfork 2.36.0 added `DependencySchema`; before, `depends` held IDs only.
+fn schema_accepts_named_depends(schema: &serde_json::Value) -> bool {
+    schema["$defs"]["DependencySchema"].is_object()
 }
 
 /// Whether a `pitchfork schema` lets a daemon's `run` be an array. pitchfork
@@ -1430,6 +1509,11 @@ cmd config help="Attach externally generated configuration to a project." {
         assert!(!schema_accepts_argv_run(&before));
         assert!(schema_accepts_argv_run(&after));
         assert!(!schema_accepts_argv_run(&serde_json::json!({})));
+        // pitchfork 2.36.0 describes a `depends` entry that may carry `as`.
+        assert!(schema_accepts_named_depends(&serde_json::json!({
+            "$defs": { "DependencySchema": { "anyOf": [] } }
+        })));
+        assert!(!schema_accepts_named_depends(&serde_json::json!({})));
     }
 
     #[test]
@@ -1731,6 +1815,30 @@ cmd config help="Attach externally generated configuration to a project." {
         let dropped = carry_port_claims(&previous, &set(vec![bare]));
         assert!(!dropped.contains_key("redis"));
         assert_eq!(dropped["postgres"].port, 5432);
+
+        // Named ports are recorded under the daemon, so another checkout's
+        // collision message can name them.
+        let mut stack = with_port("stack", 0);
+        stack.port = None;
+        stack.named_ports = indexmap::IndexMap::from([
+            ("app".to_string(), PortClaim::fixed(5174)),
+            ("db".to_string(), PortClaim::fixed(5433)),
+        ]);
+        let claims = carry_port_claims(&BTreeMap::new(), &set(vec![stack.clone()]));
+        assert_eq!(claims["stack/app"].port, 5174);
+        assert_eq!(claims["stack/db"].port, 5433);
+        assert_eq!(describe_claim("stack/db"), "stack (ports.db)");
+        assert_eq!(describe_claim("stack"), "stack");
+
+        // A named port dropped from a daemon that is still declared is not carried.
+        stack.named_ports.shift_remove("db");
+        let kept = carry_port_claims(&claims, &set(vec![stack]));
+        assert!(kept.contains_key("stack/app") && !kept.contains_key("stack/db"));
+
+        // Starting the daemon checks all of its ports, and only its ports.
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(ports_being_started(&claims, &names(&["stack"])).len(), 2);
+        assert!(ports_being_started(&claims, &names(&["other"])).is_empty());
     }
 
     #[test]
@@ -1874,7 +1982,7 @@ cmd config help="Attach externally generated configuration to a project." {
             root: root.clone(),
             ..State::default()
         };
-        let rendered = render(&set, &state).unwrap();
+        let rendered = render(&set, &state, false).unwrap();
         // Both keys reach pitchfork verbatim, so it routes each daemon and
         // handles TLS the way the declaration asked. The hostname itself is
         // pitchfork's to derive; mise only supplies the label.
@@ -1901,7 +2009,7 @@ cmd config help="Attach externally generated configuration to a project." {
                 worktree: None,
             },
         );
-        let rendered = render(&unrouted, &state).unwrap();
+        let rendered = render(&unrouted, &state, false).unwrap();
         assert!(!rendered.contains("needs pitchfork"), "{rendered}");
     }
 
@@ -1944,7 +2052,7 @@ cmd config help="Attach externally generated configuration to a project." {
             namespace: "proj".into(),
             ..State::default()
         };
-        let rendered = render(&set, &state).unwrap();
+        let rendered = render(&set, &state, false).unwrap();
         assert!(rendered.contains("[groups.web]"), "{rendered}");
         assert!(rendered.contains("\"proj/api\""), "{rendered}");
         assert!(rendered.contains("\"proj/worker\""), "{rendered}");
@@ -1953,19 +2061,19 @@ cmd config help="Attach externally generated configuration to a project." {
         // an ID pitchfork cannot resolve.
         let mut overridden = set.clone();
         overridden.groups[0].daemons.push("elsewhere".into());
-        let rendered = render(&overridden, &state).unwrap();
+        let rendered = render(&overridden, &state, false).unwrap();
         assert!(rendered.contains("[groups.web]"), "{rendered}");
         assert!(!rendered.contains("elsewhere"), "{rendered}");
         // A group left with no members of its own is dropped entirely.
         let mut empty = set.clone();
         empty.groups[0].daemons = vec!["elsewhere".into()];
-        assert!(!render(&empty, &state).unwrap().contains("[groups"));
+        assert!(!render(&empty, &state, false).unwrap().contains("[groups"));
         // Without groups the section is omitted entirely.
         let bare = DaemonSet {
             groups: Vec::new(),
             ..set
         };
-        assert!(!render(&bare, &state).unwrap().contains("[groups"));
+        assert!(!render(&bare, &state, false).unwrap().contains("[groups"));
     }
 
     #[test]
@@ -2000,6 +2108,7 @@ cmd config help="Attach externally generated configuration to a project." {
                     ..Default::default()
                 },
                 &state,
+                false,
             )
             .unwrap()
         };

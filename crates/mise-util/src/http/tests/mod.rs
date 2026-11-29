@@ -135,6 +135,99 @@ async fn test_generation_shares_concurrent_artifact_downloads() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn test_generation_downloads_again_when_staging_was_pruned() {
+    let lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let mut settings = mise_settings::SettingsPartial::empty();
+    settings.lockfile_mode = Some("generate".into());
+    crate::testing::reset_settings(Some(settings));
+    let _settings = SettingsGuard { _lock: lock };
+    let _downloads = InvocationDownloads;
+    let (port, count) = spawn_canned_server(vec![ok_response(), ok_response()]).await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    client.download_file(&url, &first, None).await.unwrap();
+
+    // What cache pruning does to a long-running process's staging folder.
+    let staging = INVOCATION_SCRATCH
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .dir
+        .clone();
+    std::fs::remove_dir_all(&staging).unwrap();
+
+    client.download_file(&url, &second, None).await.unwrap();
+    assert_eq!(
+        std::fs::read(&first).unwrap(),
+        std::fs::read(&second).unwrap()
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn sweep_removes_staging_of_dead_processes_and_keeps_live_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    // A live process: its lock is held, so its folder must survive.
+    let live = InvocationScratch::claim(root, Duration::from_secs(3600)).unwrap();
+    std::fs::write(live.dir.join("artifact"), b"live").unwrap();
+    // A process that was killed or replaced by `exec()`: its lock file and folder
+    // remain, but nothing holds the lock.
+    let dead_lock = root.join("pdead.lock");
+    std::fs::write(&dead_lock, b"").unwrap();
+    std::fs::create_dir(root.join("pdead")).unwrap();
+    std::fs::write(root.join("pdead/artifact"), b"dead").unwrap();
+    // What an older mise left: a folder with no lock file at all.
+    std::fs::create_dir_all(root.join(".tmpold/.tmpinner")).unwrap();
+
+    sweep_abandoned_scratch(root, &live.lock_path, Duration::from_secs(3600));
+    assert!(live.dir.join("artifact").exists());
+    assert!(!root.join("pdead").exists());
+    assert!(!dead_lock.exists());
+    // Too recent: an older mise may still be downloading into it.
+    assert!(root.join(".tmpold").exists());
+
+    sweep_abandoned_scratch(root, &live.lock_path, Duration::ZERO);
+    assert!(!root.join(".tmpold").exists());
+    assert!(live.dir.join("artifact").exists());
+
+    let (dir, lock_path) = (live.dir.clone(), live.lock_path.clone());
+    live.remove();
+    assert!(!dir.exists());
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn concurrent_claims_never_sweep_a_live_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().to_path_buf();
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    // Each claim sweeps. Without claims and sweeps taking turns, one
+                    // could take another's lock file before its owner locked it and
+                    // delete the folder the owner then made.
+                    let scratch = InvocationScratch::claim(&root, Duration::ZERO).unwrap();
+                    std::fs::write(scratch.dir.join("artifact"), b"x").unwrap();
+                    std::thread::yield_now();
+                    assert!(scratch.dir.join("artifact").exists());
+                    scratch.remove();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
 #[test]
 fn shared_download_retention_evicts_idle_bytes_but_never_active_callers() {
     let make_entry = || {
@@ -405,6 +498,31 @@ fn resumed_last_modified_download_response() -> &'static str {
         "world"
     )
 }
+fn truncated_last_modified_unquoted_etag_download_response() -> &'static str {
+    concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Length: 10\r\n",
+        "ETag: artifact-v1\r\n",
+        "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+        "Date: Wed, 21 Oct 2015 07:29:00 GMT\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "hello"
+    )
+}
+fn resumed_last_modified_unquoted_etag_download_response() -> &'static str {
+    concat!(
+        "HTTP/1.1 206 Partial Content\r\n",
+        "Content-Length: 5\r\n",
+        "Content-Range: bytes 5-9/10\r\n",
+        "ETag: artifact-v1\r\n",
+        "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+        "Date: Wed, 21 Oct 2015 07:30:00 GMT\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "world"
+    )
+}
 fn invalid_resumed_download_response() -> &'static str {
     concat!(
         "HTTP/1.1 206 Partial Content\r\n",
@@ -425,6 +543,40 @@ fn changed_validator_download_response() -> &'static str {
         "Connection: close\r\n",
         "\r\n",
         "world"
+    )
+}
+fn empty_validator_download_response() -> &'static str {
+    concat!(
+        "HTTP/1.1 206 Partial Content\r\n",
+        "Content-Length: 5\r\n",
+        "Content-Range: bytes 5-9/10\r\n",
+        "ETag: \r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "WORLD"
+    )
+}
+fn unquoted_validator_download_response() -> &'static str {
+    concat!(
+        "HTTP/1.1 206 Partial Content\r\n",
+        "Content-Length: 5\r\n",
+        "Content-Range: bytes 5-9/10\r\n",
+        "ETag: artifact-v2\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "WORLD"
+    )
+}
+fn future_last_modified_download_response() -> &'static str {
+    concat!(
+        "HTTP/1.1 206 Partial Content\r\n",
+        "Content-Length: 5\r\n",
+        "Content-Range: bytes 5-9/10\r\n",
+        "Last-Modified: Fri, 01 Jan 2100 00:00:00 GMT\r\n",
+        "Date: Fri, 01 Jan 2100 00:05:00 GMT\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+        "WORLD"
     )
 }
 fn full_download_response() -> &'static str {
@@ -733,9 +885,183 @@ fn test_concurrent_pinned_keeps_record_every_url() {
             });
         }
     });
+    // Read the entry itself first, so a lost URL is told apart from a lost blob.
+    let recorded = pinned_urls(cache.path(), &pin);
+    let missing: Vec<_> = urls
+        .iter()
+        .filter(|url| !recorded.contains(&url_hash(url)))
+        .collect();
+    assert!(missing.is_empty(), "the pin entry lost {missing:?}");
     for url in &urls {
         assert!(cas::lookup_pin(&pin, url).is_some(), "{url} was lost");
     }
+
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
+/// The pin index keeps no part of a URL's login or token on disk, and still
+/// hands the download back for that URL.
+#[test]
+fn test_pinned_keep_stores_no_url_secrets() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artifact");
+    std::fs::write(&path, b"hello").unwrap();
+    let pin = format!(
+        "sha256:{}",
+        crate::hash::file_hash_prog::<sha2::Sha256>(&path, None).unwrap()
+    );
+    let url = "https://ci:hunter2-password@example.com/artifact?token=tok-secret";
+    cas::store(
+        &path,
+        cas::Keep {
+            request_hash: "secret-url",
+            url,
+            pin: Some(&pin),
+            validator: None,
+            effective_filename: Some("artifact".into()),
+        },
+    )
+    .unwrap();
+    for entry in walkdir::WalkDir::new(cache.path().join("pins")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("tok-secret"), "{text}");
+        }
+    }
+    assert!(cas::lookup_pin(&pin, url).is_some());
+    assert!(cas::lookup_pin(&pin, "https://example.com/artifact").is_none());
+
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
+/// Each URL a pinned file was downloaded from keeps the file name it gave:
+/// a later download of the same bytes under another name renames nothing
+/// for the first URL.
+#[test]
+fn test_pinned_urls_keep_their_own_file_names() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.gz");
+    std::fs::write(&path, b"hello").unwrap();
+    let pin = format!(
+        "sha256:{}",
+        crate::hash::file_hash_prog::<sha2::Sha256>(&path, None).unwrap()
+    );
+    let keep = |url: &'static str, name: &str| {
+        cas::store(
+            &path,
+            cas::Keep {
+                request_hash: url,
+                url,
+                pin: Some(&pin),
+                validator: None,
+                effective_filename: Some(name.into()),
+            },
+        )
+        .unwrap();
+    };
+    let vendor = "https://vendor.example.com/demo.gz";
+    let mirror = "https://mirror.example.com/demo.gz";
+    keep(vendor, "demo.gz");
+    keep(mirror, "git.gz");
+    let name = |url| cas::lookup_pin(&pin, url).unwrap().effective_filename;
+    assert_eq!(name(vendor).as_deref(), Some("demo.gz"));
+    assert_eq!(name(mirror).as_deref(), Some("git.gz"));
+    // A URL downloaded again replaces its own name, not another's.
+    keep(mirror, "demo.gz");
+    assert_eq!(name(mirror).as_deref(), Some("demo.gz"));
+    assert_eq!(name(vendor).as_deref(), Some("demo.gz"));
+
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
+/// The URLs the pin index records for `pin`, read from its entry on disk, as
+/// the hashes it keeps of them ([`url_hash`]).
+fn pinned_urls(cache: &std::path::Path, pin: &str) -> Vec<String> {
+    let (algo, hex) = pin.split_once(':').unwrap();
+    let entry = cache.join("pins").join(algo).join(format!("{hex}.json"));
+    let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(entry).unwrap()).unwrap();
+    entry["pinned_urls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|url| url["url_hash"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// How the pin index names `url`.
+fn url_hash(url: &str) -> String {
+    crate::hash::hash_blake3_to_str(url)
+}
+
+/// A pin entry that exists but can't be read is left as it is, not written
+/// over with only the newest URL: the URLs it already holds stay reusable, and
+/// the download is kept all the same.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_pin_entry_keeps_its_urls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let dir = tempfile::tempdir().unwrap();
+    let store = |name: &str, url: &str, pin: &str| {
+        let path = dir.path().join(name).join("artifact");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"hello").unwrap();
+        cas::store(
+            &path,
+            cas::Keep {
+                request_hash: name,
+                url,
+                pin: Some(pin),
+                validator: None,
+                effective_filename: None,
+            },
+        )
+        .unwrap()
+    };
+    let hello = dir.path().join("hello");
+    std::fs::write(&hello, b"hello").unwrap();
+    let pin = format!(
+        "sha256:{}",
+        crate::hash::file_hash_prog::<sha2::Sha256>(&hello, None).unwrap()
+    );
+    let (first, second) = (
+        "https://first.example.com/artifact",
+        "https://second.example.com/artifact",
+    );
+    store("first", first, &pin);
+    let (_, hex) = pin.split_once(':').unwrap();
+    let entry = cache.path().join("pins/sha256").join(format!("{hex}.json"));
+    // Entries stay owner-only, as the cache's other files are.
+    assert_eq!(
+        std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&entry).is_ok() {
+        // Permissions don't stop root from reading it.
+        *cas::TEST_ROOT.lock().unwrap() = None;
+        return;
+    }
+
+    assert!(
+        store("second", second, &pin).is_some(),
+        "the download was not kept"
+    );
+
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(pinned_urls(cache.path(), &pin), [url_hash(first)]);
+    assert!(cas::lookup_pin(&pin, first).is_some(), "{first} was lost");
 
     *cas::TEST_ROOT.lock().unwrap() = None;
 }
@@ -1032,4 +1358,55 @@ async fn test_locked_mode_keeps_only_pinned_downloads() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
 
     *cas::TEST_ROOT.lock().unwrap() = None;
+}
+
+// Unix only: Windows does not let anything delete a lock file this process holds open.
+#[cfg(unix)]
+#[test]
+fn a_claim_survives_its_folder_or_lock_file_being_pruned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut held = InvocationScratch::claim(root, Duration::from_secs(3600)).unwrap();
+    std::fs::write(held.dir.join("artifact"), "x").unwrap();
+
+    // The lock file is put back, so a sweep still sees the folder as live.
+    std::fs::remove_file(&held.lock_path).unwrap();
+    assert!(held.still_held(root).unwrap());
+    assert!(held.lock_path.exists());
+    let other = InvocationScratch::claim(root, Duration::ZERO).unwrap();
+    assert!(held.dir.join("artifact").exists());
+
+    // A lock file replaced by a new one at the same path is taken over too.
+    std::fs::remove_file(&held.lock_path).unwrap();
+    std::fs::write(&held.lock_path, b"").unwrap();
+    assert!(held.still_held(root).unwrap());
+    let other2 = InvocationScratch::claim(root, Duration::ZERO).unwrap();
+    assert!(held.dir.join("artifact").exists());
+    other2.remove();
+
+    // A deleted folder cannot be restored, so the claim is reported lost.
+    std::fs::remove_dir_all(&held.dir).unwrap();
+    assert!(!held.still_held(root).unwrap());
+
+    held.remove();
+    other.remove();
+}
+
+// Unix only: Windows does not let anything delete the lock file this process holds open.
+#[cfg(unix)]
+#[test]
+fn a_new_folder_is_claimed_after_the_staging_root_is_cleared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("invocation-downloads");
+    let mut slot = None;
+    let first = scratch_in(&mut slot, &root).unwrap();
+    assert_eq!(scratch_in(&mut slot, &root).unwrap(), first);
+
+    // What `mise cache clear` does while this process is still running.
+    std::fs::remove_dir_all(&root).unwrap();
+    let second = scratch_in(&mut slot, &root).unwrap();
+    assert!(second.is_dir());
+    tempfile::tempdir_in(&second).unwrap();
+
+    slot.take().unwrap().remove();
 }

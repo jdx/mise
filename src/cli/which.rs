@@ -67,7 +67,7 @@ impl Which {
                 if self.version {
                     miseprintln!("{}", tv.version);
                 } else if self.plugin {
-                    miseprintln!("{p}");
+                    miseprintln!("{}", crate::toolset::install_state::state_short(p.id()));
                 } else {
                     let path = p.which(&config, &tv, &bin_name).await?;
                     miseprintln!("{}", path.unwrap().display());
@@ -79,7 +79,7 @@ impl Which {
                     bail!(msg);
                 }
                 if let Some(msg) =
-                    crate::shims::unavailable_configured_tool_message(&config, &ts, &bin_name)
+                    crate::shims::unavailable_configured_tool_message(&config, &ts, &bin_name).await
                 {
                     bail!(msg);
                 }

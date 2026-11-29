@@ -468,7 +468,7 @@ fn homebrew_version_ignores_mise_working_directories() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let _guard = BrewPrefixGuard::set(tmp.path());
     let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
-    file::create_dir_all(token_dir.join(".metadata"))?;
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
     file::create_dir_all(token_dir.join("1.0.0"))?;
     file::create_dir_all(token_dir.join(".mise-tmp-interrupted"))?;
     file::create_dir_all(token_dir.join(".mise-backup-interrupted"))?;
@@ -487,7 +487,7 @@ fn rejects_non_utf8_homebrew_version_name() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let _guard = BrewPrefixGuard::set(tmp.path());
     let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
-    file::create_dir_all(token_dir.join(".metadata"))?;
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
     file::create_dir_all(token_dir.join("1.0.0"))?;
     file::create_dir_all(token_dir.join(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))))?;
 
@@ -567,7 +567,8 @@ fn rejects_homebrew_metadata_with_multiple_versions() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let _guard = BrewPrefixGuard::set(tmp.path());
     let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
-    file::create_dir_all(token_dir.join(".metadata"))?;
+    file::create_dir_all(token_dir.join(".metadata/2.0.0"))?;
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
     file::create_dir_all(token_dir.join("2.0.0"))?;
     file::create_dir_all(token_dir.join("1.0.0"))?;
 
@@ -581,12 +582,30 @@ fn rejects_homebrew_metadata_with_multiple_versions() -> Result<()> {
 }
 
 #[test]
+fn homebrew_version_ignores_directories_without_a_metadata_record() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    // miniconda installs its conda root to `Caskroom/miniconda/base`.
+    let token_dir = caskroom_token_dir(CaskManager::BrewCask, "miniconda");
+    file::create_dir_all(token_dir.join(".metadata/py312_25.1.1-2"))?;
+    file::create_dir_all(token_dir.join("py312_25.1.1-2"))?;
+    file::create_dir_all(token_dir.join("base"))?;
+
+    assert_eq!(
+        homebrew_installed_version("miniconda")?,
+        Some("py312_25.1.1-2".to_string())
+    );
+    Ok(())
+}
+
+#[test]
 fn externally_managed_version_precedes_artifact_parsing() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
     let tmp = tempfile::tempdir()?;
     let _guard = BrewPrefixGuard::set(tmp.path());
     let token_dir = caskroom_token_dir(CaskManager::BrewCask, "example");
-    file::create_dir_all(token_dir.join(".metadata"))?;
+    file::create_dir_all(token_dir.join(".metadata/1.0.0"))?;
     file::create_dir_all(token_dir.join("1.0.0"))?;
     let mut cask = test_cask("example", "1.0.0");
     cask.artifacts = vec![serde_json::json!({
@@ -620,6 +639,7 @@ fn both_receipt_types_satisfy_installed_state_without_mutation() -> Result<()> {
         caskroom_token_dir(CaskManager::BrewCask, &cask.token).join(".metadata/receipt.json");
     file::create_dir_all(metadata.parent().unwrap())?;
     file::write(&metadata, "homebrew")?;
+    file::create_dir_all(metadata.parent().unwrap().join(&cask.version))?;
     let mise_receipt = caskroom_version_dir(CaskManager::BrewCask, &cask.token, &cask.version)
         .join(".mise-cask.toml");
     let receipt_before = file::read_to_string(&mise_receipt)?;
@@ -644,6 +664,7 @@ fn both_receipt_types_satisfy_installed_state_without_mutation() -> Result<()> {
         &cask.token,
         "2.0.0",
     ))?;
+    file::create_dir_all(metadata.parent().unwrap().join("2.0.0"))?;
     let error = package_state(&request, &cask).unwrap_err();
     assert!(error.to_string().contains("multiple Caskroom versions"));
     assert_eq!(file::read_to_string(&mise_receipt)?, receipt_before);
@@ -668,8 +689,19 @@ fn mise_owned_state_validates_artifacts_before_receipt() -> Result<()> {
         desired: crate::PackageDesiredState::Present,
     };
 
-    let error = package_state(&request, &cask).unwrap_err();
-    assert!(error.to_string().contains("unsupported artifact type"));
+    // Linux reports the cask as unavailable rather than failing the query.
+    #[cfg(target_os = "linux")]
+    match package_state(&request, &cask)? {
+        PackageState::Unavailable { reason } => {
+            assert!(reason.contains("unsupported artifact type"));
+        }
+        state => panic!("expected unavailable, got {state:?}"),
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let error = package_state(&request, &cask).unwrap_err();
+        assert!(error.to_string().contains("unsupported artifact type"));
+    }
     Ok(())
 }
 
@@ -1042,6 +1074,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -1062,6 +1095,7 @@ fn adopts_only_an_identical_existing_app() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: true,
@@ -1100,6 +1134,7 @@ fn self_updating_cask_adopts_a_different_existing_app() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -1168,6 +1203,66 @@ fn rejects_command_wrapper_invalid_environment_name() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("invalid command_wrapper environment name 'INVALID-NAME'"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn missing_wrapper_executable_does_not_reinstall_self_updating_app() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let mut cask = test_cask("self-updating", "1.0.0");
+    cask.auto_updates = true;
+    cask.artifacts = vec![
+        serde_json::json!({
+            "app": ["Example.app"],
+            "target": "$HOMEBREW_PREFIX/Applications/Example.app"
+        }),
+        serde_json::json!({
+            "command_wrapper": ["example", {"executable": "{{staged_path}}/bin/example"}]
+        }),
+    ];
+    let artifacts = cask_artifacts(&cask)?;
+    let caskroom = caskroom_version_dir(cask.manager, &cask.token, &cask.version);
+    let appdir = cask_appdir_for(&cask, &artifacts.apps)?;
+    file::create_dir_all(appdir.join("Example.app"))?;
+    let wrapper = &artifacts.command_wrappers[0];
+    stage_command_wrapper(&caskroom, &appdir, &cask, wrapper)?;
+    link_command_wrapper(&caskroom, wrapper)?;
+    write_receipt_with_flight_targets(
+        &caskroom,
+        &cask,
+        &artifacts,
+        &[],
+        &BTreeMap::new(),
+        &[],
+        &[],
+    )?;
+
+    let request = PackageRequest {
+        name: cask.token.clone(),
+        version: None,
+        tap_url: None,
+        desired: crate::PackageDesiredState::Present,
+    };
+    assert_eq!(
+        package_state(&request, &cask)?,
+        PackageState::InstalledAutoUpdates {
+            version: cask.version.clone(),
+        }
+    );
+    let receipt = read_receipt(&caskroom)?.unwrap();
+    assert_eq!(
+        installed_skip_reason(
+            &cask,
+            &artifacts,
+            Some(&receipt),
+            Some(&cask.version),
+            InstallMode::Install
+        )?,
+        Some("already installed")
+    );
+    Ok(())
 }
 
 #[test]
@@ -1665,7 +1760,7 @@ fn parses_installer_script_sudo_and_print_stderr() -> Result<()> {
         let err = cask_artifacts(&cask).unwrap_err().to_string();
         assert_eq!(
             err,
-            format!("brew-cask: installer script {field} must be a boolean")
+            format!("brew-cask:logi-options+: installer script {field} must be a boolean")
         );
     }
     Ok(())
@@ -4451,6 +4546,78 @@ fn raw_executable_keeps_url_filename() -> Result<()> {
 }
 
 #[test]
+fn raw_opaque_url_stages_the_declared_binary() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let archive = tmp.path().join("cached-name");
+    file::write(&archive, "#!/bin/sh\necho fixture\n")?;
+    let mut cask = test_cask("example", "1.0.0");
+    cask.url = "https://example.com/download/?file=tool-arm64".to_string();
+    cask.artifacts = vec![serde_json::json!({
+        "binary": ["tool-arm64", {"target": "tool"}],
+    })];
+    let (name, executable) = raw_cask_artifact_name(&cask, &archive, "cached-name")?;
+    assert_eq!(name, "tool-arm64");
+    assert!(executable);
+    let stage = tmp.path().join("stage");
+    let caskroom = tmp.path().join("caskroom");
+    file::create_dir_all(&stage)?;
+    file::create_dir_all(&caskroom)?;
+    file::copy(&archive, stage.join(name))?;
+    let binary = cask_artifacts(&cask)?.binaries.remove(0);
+    stage_binary(&stage, &caskroom, &cask, &[], &binary)?;
+    link_binary_for(&caskroom, &cask, Path::new("/Applications"), &binary)?;
+    assert_eq!(
+        file::read_to_string(tmp.path().join("bin/tool"))?,
+        "#!/bin/sh\necho fixture\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_opaque_url_does_not_guess_ambiguous_or_unsafe_binary_names() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("cached-name");
+    file::write(&archive, "raw")?;
+    let mut cask = test_cask("example", "1.0.0");
+    cask.url = "https://example.com/download/".to_string();
+    for source in [
+        "../tool",
+        "/tool",
+        "dir/tool",
+        "dir\\tool",
+        "$APPDIR/tool",
+        ".",
+        "..",
+        ".metadata",
+        ".mise-hidden",
+    ] {
+        cask.artifacts = vec![serde_json::json!({"binary": [source]})];
+        assert_eq!(
+            raw_cask_artifact_name(&cask, &archive, "cached-name")?.0,
+            "cached-name",
+            "{source}"
+        );
+    }
+    cask.artifacts = vec![
+        serde_json::json!({"binary": ["first"]}),
+        serde_json::json!({"binary": ["second"]}),
+    ];
+    assert_eq!(
+        raw_cask_artifact_name(&cask, &archive, "cached-name")?.0,
+        "cached-name"
+    );
+    cask.url = "https://example.com/original".to_string();
+    cask.artifacts = vec![serde_json::json!({"binary": ["other"]})];
+    assert_eq!(
+        raw_cask_artifact_name(&cask, &archive, "cached-name")?.0,
+        "original"
+    );
+    Ok(())
+}
+
+#[test]
 fn detects_a_single_suffixless_nested_archive() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let archive = tmp.path().join("download");
@@ -4784,6 +4951,27 @@ fn parses_binary_artifacts_and_generated_completions() -> Result<()> {
                     CompletionShell::Zsh,
                     CompletionShell::Fish,
                 ],
+            }],
+            ..Default::default()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn accepts_empty_zap_artifact() -> Result<()> {
+    let mut cask = test_cask("widget", "1.2.3");
+    cask.artifacts = vec![
+        serde_json::json!({"binary": ["widget"]}),
+        serde_json::json!({"zap": []}),
+    ];
+
+    assert_eq!(
+        cask_artifacts(&cask)?,
+        CaskArtifacts {
+            binaries: vec![BinaryArtifact {
+                source: "widget".to_string(),
+                target: None
             }],
             ..Default::default()
         }
@@ -5187,6 +5375,47 @@ fn appdir_artifact_source_matches_app_case_insensitively() -> Result<()> {
 }
 
 #[test]
+fn stages_and_links_a_nested_appdir_bundle() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let appdir = tmp.path().join("Applications");
+    let nested = appdir.join("Parent.app/Contents/Applications/Child.app");
+    file::create_dir_all(nested.join("Contents"))?;
+    file::write(nested.join("Contents/Info.plist"), "bundle contents")?;
+    let stage = tmp.path().join("stage");
+    let caskroom = tmp.path().join("caskroom");
+    file::create_dir_all(&stage)?;
+    file::create_dir_all(&caskroom)?;
+    let mut cask = test_cask("example", "1.0.0");
+    cask.appdir = Some(appdir.clone());
+    let apps = [AppArtifact {
+        source: "Parent.app".to_string(),
+        target: None,
+    }];
+    let binary = BinaryArtifact {
+        source: "$APPDIR/Parent.app/Contents/Applications/Child.app".to_string(),
+        target: Some("$APPDIR/Child.app".to_string()),
+    };
+    stage_binary(&stage, &caskroom, &cask, &apps, &binary)?;
+    link_binary_for(&caskroom, &cask, &appdir, &binary)?;
+    let target = appdir.join("Child.app");
+    assert_eq!(target.canonicalize()?, nested.canonicalize()?);
+    assert_eq!(
+        file::read_to_string(target.join("Contents/Info.plist"))?,
+        "bundle contents"
+    );
+    // Completion lookup still requires a regular file.
+    assert!(find_completion_source(&stage, &caskroom, &cask, &apps, &binary.source)?.is_none());
+    let escape = BinaryArtifact {
+        source: "$APPDIR/Parent.app/../../outside".to_string(),
+        target: binary.target.clone(),
+    };
+    assert!(stage_binary(&stage, &caskroom, &cask, &apps, &escape).is_err());
+    Ok(())
+}
+
+#[test]
 fn generated_completion_executable_prefers_staged_prefix_binary() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
     let tmp = tempfile::tempdir()?;
@@ -5209,6 +5438,32 @@ fn generated_completion_executable_prefers_staged_prefix_binary() -> Result<()> 
     assert_eq!(
         find_generated_completion_executable(&stage, &caskroom, &cask, &[], &completion,)?,
         caskroom.join("bin/op")
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_completion_args_expand_the_homebrew_prefix() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let caskroom = tmp.path().join("staged");
+    let cask = test_cask("ngrok", "3.39.13,msmi2kd3cjc,a");
+    let args = vec![
+        "SHELL=/bin/bash".to_string(),
+        "$HOMEBREW_PREFIX/Caskroom/ngrok/3.39.13,msmi2kd3cjc,a/ngrok".to_string(),
+        "$HOMEBREW_PREFIX/bin/other".to_string(),
+        "completion".to_string(),
+    ];
+
+    assert_eq!(
+        expand_generated_completion_args(&caskroom, &cask, &args),
+        vec![
+            "SHELL=/bin/bash".to_string(),
+            caskroom.join("ngrok").to_string_lossy().into_owned(),
+            tmp.path().join("bin/other").to_string_lossy().into_owned(),
+            "completion".to_string(),
+        ]
     );
     Ok(())
 }
@@ -6462,6 +6717,26 @@ fn linux_rejects_non_font_casks() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_skips_casks_with_unparseable_artifacts() -> Result<()> {
+    let mut cask = test_cask("example-appimage", "1.0.0");
+    cask.artifacts = vec![serde_json::json!({"app_image": ["Example.AppImage"]})];
+    let req = PackageRequest {
+        name: cask.token.clone(),
+        version: None,
+        tap_url: None,
+        desired: crate::PackageDesiredState::Present,
+    };
+
+    let state = package_state(&req, &cask)?;
+    assert!(
+        matches!(&state, PackageState::Unavailable { .. }),
+        "{state:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn app_only_casks_ignore_pkgutil_ids() -> Result<()> {
     let mut cask = test_cask("example", "1.0.0");
@@ -7153,6 +7428,50 @@ fn cask_prune_force_removes_a_self_updated_cask() -> Result<()> {
         CaskManager::BrewCask,
         "updater"
     ));
+    Ok(())
+}
+
+#[test]
+fn cask_prune_force_preserves_pkg_casks() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let cask = test_cask("example", "1.0.0");
+    let version_dir = caskroom_version_dir(CaskManager::BrewCask, &cask.token, &cask.version);
+    file::create_dir_all(&version_dir)?;
+    write_receipt_with_flight_targets(
+        &version_dir,
+        &cask,
+        &CaskArtifacts {
+            pkgs: vec![PkgArtifact {
+                source: "Example.pkg".to_string(),
+                choices: Vec::new(),
+            }],
+            pkg_ids: vec!["com.example.pkg".to_string()],
+            ..Default::default()
+        },
+        &[],
+        &BTreeMap::new(),
+        &[],
+        &[],
+    )?;
+
+    for force in [false, true] {
+        let plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, force)?;
+        assert!(plan.remove.is_empty());
+        assert_eq!(plan.skipped.len(), 1);
+        let skipped = &plan.skipped[0];
+        assert_eq!(skipped.token, cask.token);
+        assert!(!skipped.forceable);
+        assert!(
+            skipped
+                .reason
+                .contains("the vendor's uninstall instructions")
+        );
+        assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 0);
+        assert!(read_receipt(&version_dir)?.is_some());
+    }
     Ok(())
 }
 
@@ -8363,6 +8682,7 @@ fn nested_app_source_installs_under_bundle_basename() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -9121,7 +9441,9 @@ fn failed_app_activation_preserves_caskroom_copy() -> Result<()> {
         std::ffi::OsStr::new("Example.mise-old-test"),
         &caskroom_app,
         &target,
-        true,
+        Replacement::Allow {
+            suggest_adopt: false,
+        },
     );
 
     assert!(result.is_err());
@@ -10121,7 +10443,8 @@ fn app_target_path_equivalence_follows_the_fixture_filesystem() -> Result<()> {
     Ok(())
 }
 
-/// Nested helpers match the bundle; sibling bundles sharing a prefix do not.
+/// Nested helpers match the bundle; app extensions and sibling bundles sharing
+/// a prefix do not.
 #[test]
 fn running_app_matches_bundle_processes_by_path_component() {
     let app = Path::new("/Applications/Google Chrome.app");
@@ -10150,6 +10473,18 @@ fn running_app_matches_bundle_processes_by_path_component() {
         (
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome\n",
             false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/ServiceExtension.appex/Contents/MacOS/ServiceExtension\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.APPEX/Contents/MacOS/Widgets\n",
+            false,
+        ),
+        (
+            "/Applications/Google Chrome.app/Contents/PlugIns/Widgets.appex/Contents/MacOS/Widgets\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n",
+            true,
         ),
         ("Google Chrome\n-/bin/zsh\n<defunct>\n", false),
         ("", false),
@@ -10194,6 +10529,40 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     Ok(())
 }
 
+/// An app extension that macOS keeps alive while the app is closed does not
+/// count as the app running; the app's own executable still does.
+#[cfg(target_os = "macos")]
+#[test]
+fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let app = tmp.path().join("Sleeper.app");
+    let extension = app.join("Contents/PlugIns/Service.appex/Contents/MacOS/Service");
+    let executable = app.join("Contents/MacOS/Sleeper");
+    file::create_dir_all(extension.parent().unwrap())?;
+    file::create_dir_all(executable.parent().unwrap())?;
+    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
+    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
+    let spawn = |path: &std::path::Path| {
+        std::process::Command::new(path)
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut service = spawn(&extension)?;
+    let extension_only = app_is_running(&app);
+    let mut main = spawn(&executable)?;
+    let with_main = app_is_running(&app);
+    for child in [&mut service, &mut main] {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert!(!extension_only);
+    assert!(with_main);
+    Ok(())
+}
+
 /// A running app defers the swap without leaving the staged copy behind, and
 /// the swap proceeds once the app has exited.
 #[cfg(target_os = "macos")]
@@ -10229,6 +10598,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::BrewCask,
             require_unowned: false,
             keep_caskroom_copy: false,
@@ -10256,6 +10626,7 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::BrewCask,
                 require_unowned: false,
                 keep_caskroom_copy: false,
@@ -10412,6 +10783,105 @@ fn declared_app_cask_populates_only_the_fields_an_app_install_reads() -> Result<
     Ok(())
 }
 
+/// An app-only cask shaped like the published Homebrew metadata for Figma.
+fn app_only_cask() -> Cask {
+    let mut cask = test_cask("figma", "126.11.11");
+    cask.url = "https://desktop.figma.com/mac-arm/Figma-126.11.11.zip".to_string();
+    cask.sha256 =
+        Some("d52d56de2bf91e5e5d6feb2215c14d49a009a2cee9a3e5708e24f54f514bc2cc".to_string());
+    cask.auto_updates = true;
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    cask.aliases = vec!["figma-desktop".to_string()];
+    cask.conflicts_with.cask = vec!["figma@beta".to_string()];
+    cask.artifacts = vec![
+        serde_json::json!({ "uninstall": [{ "quit": "com.figma.agent" }] }),
+        serde_json::json!({ "app": ["Figma.app"], "target": "/Applications/Figma.app" }),
+        serde_json::json!({ "zap": [{ "trash": ["~/Library/Application Support/Figma"] }] }),
+    ];
+    cask
+}
+
+#[test]
+fn cask_backed_app_installs_the_casks_app_as_macos_app() -> Result<()> {
+    let cask = app_cask_from_homebrew("design", app_only_cask())?;
+
+    // Recorded under the config's name and mise's own state, never the Caskroom.
+    assert_eq!(cask.token, "design");
+    assert_eq!(cask.manager, CaskManager::MacosApp);
+    assert!(!cask.manager.uses_homebrew_caskroom());
+    assert!(cask.aliases.is_empty());
+    assert!(cask.conflicts_with.cask.is_empty());
+    assert!(cask.raw_base.is_none());
+    // The download comes from the cask, verified by its checksum.
+    assert_eq!(cask.version, "126.11.11");
+    assert_eq!(
+        cask.url,
+        "https://desktop.figma.com/mac-arm/Figma-126.11.11.zip"
+    );
+    assert_eq!(
+        cask.sha256.as_deref(),
+        Some("d52d56de2bf91e5e5d6feb2215c14d49a009a2cee9a3e5708e24f54f514bc2cc")
+    );
+    // A self-updating app is treated as brew-cask treats it.
+    assert!(cask.auto_updates);
+    // Only the app is kept, so the uninstall stanza cannot block pruning.
+    assert_eq!(cask.artifacts.len(), 1);
+    let artifacts = cask_artifacts(&cask)?;
+    assert_eq!(artifacts.apps.len(), 1);
+    assert_eq!(artifacts.apps[0].source, "Figma.app");
+    assert!(cask_prune_blocker(&cask, &artifacts).is_none());
+    Ok(())
+}
+
+#[test]
+fn cask_backed_app_refuses_casks_that_install_more_than_an_app() {
+    let mut with_binary = app_only_cask();
+    with_binary.artifacts.push(serde_json::json!({
+        "binary": ["$APPDIR/Figma.app/Contents/MacOS/figma"]
+    }));
+    let err = app_cask_from_homebrew("figma", with_binary).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("installs binaries as well as an app"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("brew-cask"), "{err}");
+
+    let mut with_hook = app_only_cask();
+    with_hook
+        .artifacts
+        .push(serde_json::json!({ "postflight": null }));
+    let err = app_cask_from_homebrew("figma", with_hook).unwrap_err();
+    assert!(err.to_string().contains("install steps"), "{err}");
+
+    let mut no_app = app_only_cask();
+    no_app.artifacts = vec![serde_json::json!({ "font": ["Example.ttf"] })];
+    let err = app_cask_from_homebrew("figma", no_app).unwrap_err();
+    assert!(err.to_string().contains("fonts"), "{err}");
+}
+
+#[test]
+fn cask_backed_app_refuses_unverifiable_or_dependent_casks() {
+    let mut no_check = app_only_cask();
+    no_check.sha256 = Some("no_check".to_string());
+    let err = app_cask_from_homebrew("figma", no_check).unwrap_err();
+    assert!(err.to_string().contains("no checksum"), "{err}");
+
+    let mut missing = app_only_cask();
+    missing.sha256 = None;
+    assert!(app_cask_from_homebrew("figma", missing).is_err());
+
+    let mut dependent = app_only_cask();
+    dependent.depends_on.cask = vec!["other".to_string()];
+    let err = app_cask_from_homebrew("figma", dependent).unwrap_err();
+    assert!(err.to_string().contains("depends on"), "{err}");
+
+    let mut traversing = app_only_cask();
+    traversing.version = "../1".to_string();
+    assert!(app_cask_from_homebrew("figma", traversing).is_err());
+    assert!(app_cask_from_homebrew("../escape", app_only_cask()).is_err());
+}
+
 #[test]
 fn declared_app_cask_rejects_a_traversing_package_name() {
     let spec = crate::options::AppSpec {
@@ -10484,7 +10954,7 @@ fn macos_app_status_ignores_a_same_named_homebrew_cask() -> Result<()> {
 
     // Homebrew owns a cask called "nuvio" in its Caskroom.
     let token_dir = caskroom_token_dir(CaskManager::BrewCask, "nuvio");
-    file::create_dir_all(token_dir.join(".metadata"))?;
+    file::create_dir_all(token_dir.join(".metadata/9.9.9"))?;
     file::create_dir_all(token_dir.join("9.9.9"))?;
 
     let spec = crate::options::AppSpec {
@@ -10542,6 +11012,7 @@ fn rejects_a_target_that_appears_after_the_early_ownership_check() -> Result<()>
         target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
     };
     let opts = AppInstallOptions {
+        suggest_adopt: false,
         manager: CaskManager::MacosApp,
         require_unowned: true,
         keep_caskroom_copy: true,
@@ -10595,6 +11066,7 @@ fn macos_app_refuses_a_target_whose_content_is_not_ours() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -10641,6 +11113,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
         &caskroom,
         &app,
         AppInstallOptions {
+            suggest_adopt: false,
             manager: CaskManager::MacosApp,
             require_unowned: true,
             keep_caskroom_copy: true,
@@ -10662,6 +11135,7 @@ fn macos_app_adopts_an_identical_target_only_with_adopt() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: true,
                 keep_caskroom_copy: true,
@@ -10715,6 +11189,7 @@ fn macos_app_keeps_an_identical_owned_bundle_in_place() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -10778,6 +11253,7 @@ fn macos_app_replaces_an_owned_bundle_that_differs() -> Result<()> {
             &caskroom,
             &app,
             AppInstallOptions {
+                suggest_adopt: false,
                 manager: CaskManager::MacosApp,
                 require_unowned: false,
                 keep_caskroom_copy: true,
@@ -11290,16 +11766,17 @@ fn activation_refuses_an_app_that_appeared_during_staging() -> Result<()> {
         "an empty placeholder was left at the target"
     );
 
-    // With ownership, replacement is still what happens.
+    // With ownership, replacement is still what happens, and the swap reports
+    // it so the caller warns about the lost Privacy & Security grants.
     file::create_dir_all(target.join("Contents"))?;
     mise_util::file::write(target.join("Contents/marker"), "theirs")?;
-    swap_app_at(
+    assert!(swap_app_at(
         &parent,
         std::ffi::OsStr::new("Example.app"),
         &stage,
         std::ffi::OsStr::new("Example.mise-old-test"),
         true,
-    )?;
+    )?);
     assert_eq!(
         mise_util::file::read_to_string(target.join("Contents/marker"))?,
         "ours"
@@ -11336,4 +11813,219 @@ fn requested_tokens_use_the_last_segment_of_a_tapped_name() {
     let tokens = requested_tokens(&requests);
     assert!(tokens.contains("foo") && tokens.contains("bar"));
     assert_eq!(tokens.len(), 2);
+}
+
+#[test]
+fn parses_tap_cask_installer_object() -> Result<()> {
+    let mut cask = test_cask("flux-markdown", "1.0.0");
+    cask.artifacts = vec![serde_json::json!({
+        "installer": {"script": {
+            "executable": "install-flux-markdown.sh",
+            "args": ["--appdir", "/Applications"],
+            "sudo": false
+        }}
+    })];
+
+    assert_eq!(
+        cask_artifacts(&cask)?.installers,
+        [InstallerArtifact {
+            executable: "install-flux-markdown.sh".to_string(),
+            args: vec!["--appdir".to_string(), "/Applications".to_string()],
+            sudo: false,
+        }]
+    );
+
+    cask.artifacts = vec![serde_json::json!({"installer": "oops"})];
+    let err = cask_artifacts(&cask).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "brew-cask:flux-markdown: installer metadata must be an array or object"
+    );
+    Ok(())
+}
+
+/// Extracted entries lose group and other write bits, so a vendor archive
+/// with 777 directories is not installed writable by everyone. Symlinks are
+/// left alone.
+#[cfg(unix)]
+#[test]
+fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("cask-extract");
+    let contents = root.join("WhatsApp.app/Contents");
+    file::create_dir_all(contents.join("MacOS"))?;
+    std::fs::write(contents.join("MacOS/WhatsApp"), "")?;
+    std::fs::write(contents.join("Info.plist"), "")?;
+    std::os::unix::fs::symlink("MacOS/WhatsApp", contents.join("link"))?;
+    // A link out of the tree must not carry the chmod to its target.
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, "")?;
+    std::os::unix::fs::symlink(&outside, contents.join("escape"))?;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    for dir in [
+        &root,
+        &root.join("WhatsApp.app"),
+        &contents,
+        &contents.join("MacOS"),
+    ] {
+        set(dir, 0o777)?;
+    }
+    set(&contents.join("MacOS/WhatsApp"), 0o777)?;
+    set(&contents.join("Info.plist"), 0o664)?;
+    set(&outside, 0o666)?;
+
+    clear_shared_write_bits(&root)?;
+
+    for entry in walkdir::WalkDir::new(&root) {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        assert_eq!(
+            metadata.permissions().mode() & 0o022,
+            0,
+            "{}",
+            entry.path().display()
+        );
+    }
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(path.symlink_metadata()?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&contents)?, 0o755);
+    assert_eq!(mode(&contents.join("MacOS/WhatsApp"))?, 0o755);
+    assert_eq!(mode(&contents.join("Info.plist"))?, 0o644);
+    assert_eq!(mode(&outside)?, 0o666);
+    Ok(())
+}
+
+/// A bundle anyone can write to cannot be read, and the skip reason says so.
+#[cfg(unix)]
+#[test]
+fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let app = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(app.join("Contents"))?;
+    // Fixed modes, so the result does not depend on the process umask.
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    // A group the current user is in may write, as `open_trusted_directory`
+    // allows; a file is not a directory the reader walks through.
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o775))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    let file_app = tmp.path().join("File.app");
+    std::fs::write(&file_app, "")?;
+    std::fs::set_permissions(&file_app, std::fs::Permissions::from_mode(0o666))?;
+    assert_eq!(
+        unreadable_app_version_reason(&file_app),
+        "skipped: installed app version is unreadable"
+    );
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o777))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
+    );
+    Ok(())
+}
+
+/// The replacement warning only suggests `adopt` when it would have kept the
+/// existing bundle: never for an upgrade, an owned app, or an opt-in already on.
+#[cfg(unix)]
+#[test]
+fn replacing_app_warning_suggests_adopt_only_when_it_helps() {
+    let target = Path::new("/Applications/WhatsApp.app");
+    let plain = replacing_app_warning(target, false);
+    assert!(plain.starts_with("brew-cask: replacing /Applications/WhatsApp.app"));
+    assert!(plain.ends_with("re-grant them in System Settings if prompted."));
+    assert!(!plain.contains("adopt"));
+    let hinted = replacing_app_warning(target, true);
+    assert!(hinted.starts_with(&plain));
+    assert!(hinted.ends_with("set adopt = true or [bootstrap.brew] adopt = true"));
+}
+
+/// The decision behind the hint: only a first brew-cask install over an app
+/// mise does not own, with `adopt` off, would have kept the app with `adopt`.
+#[test]
+fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<()> {
+    // Ownership is checked against the filesystem, so use a real bundle in a
+    // temporary directory rather than whatever the host has installed.
+    let tmp = trusted_tempdir()?;
+    let target_buf = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(&target_buf)?;
+    let target = target_buf.as_path();
+    let receipt = |apps: Vec<PathBuf>| CaskReceipt {
+        schema_version: 3,
+        version: "26.43.27".to_string(),
+        auto_updates: true,
+        metadata_only_apps: Vec::new(),
+        apps,
+        binaries: Vec::new(),
+        fonts: Vec::new(),
+        completions: Vec::new(),
+        flight_directories: Vec::new(),
+        generic: Vec::new(),
+        pkg_ids: Vec::new(),
+        targets: Vec::new(),
+        prune_safe: false,
+        prune_blocker: None,
+    };
+    let owned = receipt(vec![target.to_path_buf()]);
+    let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
+    let brew = CaskManager::BrewCask;
+
+    // First install over an app mise does not own, adopt off: the hint helps.
+    assert!(adopt_would_keep_app(brew, false, false, None, target));
+    assert!(adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&elsewhere),
+        target
+    ));
+    // Upgrade of an installed cask (#16206), with adopt off or on.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        true,
+        Some(&owned),
+        target
+    ));
+    assert!(!adopt_would_keep_app(
+        brew,
+        true,
+        true,
+        Some(&owned),
+        target
+    ));
+    // A target mise already owns, even with no installed version recorded.
+    assert!(!adopt_would_keep_app(
+        brew,
+        false,
+        false,
+        Some(&owned),
+        target
+    ));
+    // adopt already on.
+    assert!(!adopt_would_keep_app(brew, true, false, None, target));
+    // macos-app refuses an unowned target before the swap.
+    assert!(!adopt_would_keep_app(
+        CaskManager::MacosApp,
+        false,
+        false,
+        None,
+        target
+    ));
+    Ok(())
 }

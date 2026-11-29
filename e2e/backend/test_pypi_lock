@@ -22,7 +22,7 @@ EOF_CONFIG
 mise trust
 cp mise.toml original.toml
 mise lock
-assert_contains "cat mise.lock" 'lockfile_version = 3'
+assert_contains "cat mise.lock" 'lockfile_version = 5'
 assert_contains "cat mise.lock" 'tools."pipx:mise-lock-cli"'
 assert_contains "cat mise.lock" 'path = ".mise/locks/pipx-mise-lock-cli/1.0.0"'
 assert_contains "cat .mise/locks/pipx-mise-lock-cli/1.0.0/uv.lock" 'mise-lock-marker'
@@ -206,7 +206,7 @@ source_path=$(mise where pipx:mise-source-cli)
 assert "realpath '$MISE_DATA_DIR/installs/pipx-mise-source-cli/1.0.0'" "$(realpath "$source_path")"
 assert_contains 'mise install 2>&1' 'already installed'
 assert "mise where pipx:mise-source-cli" "$source_path"
-assert_contains 'mise lock --bump pipx:mise-source-cli 2>&1' 'keeping a version-only lock entry'
+assert_contains 'mise lock --bump pipx:mise-source-cli 2>&1' 'leaving the lock entry as it is'
 
 cp original.toml mise.toml
 cp first.lock mise.lock

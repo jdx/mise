@@ -26,7 +26,7 @@ use packslip::sigstore::{GITHUB_ISSUER, Policy, Trust};
 use serde::{Deserialize, Serialize};
 
 use crate::args::BackendArg;
-use crate::backend::options::VersionOrder;
+use crate::backend::options::{BackendOptions, VersionOrder};
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{ArchiveLayout, install_artifact};
 use crate::backend::{
@@ -35,7 +35,6 @@ use crate::backend::{
 };
 use crate::cache::CacheManagerBuilder;
 use crate::config::{Config, Settings, SettingsExt};
-use crate::dirs;
 use crate::file;
 use crate::github;
 use crate::http::HTTP_FETCH;
@@ -79,6 +78,16 @@ impl<'a> PackslipOptions<'a> {
     /// Which build to take when the release has several for this platform.
     fn variant(&self) -> Option<String> {
         self.raw.get_string("variant")
+    }
+
+    /// The per-tool `libc` option, normalized to `gnu` or `musl`.
+    fn libc(&self) -> Result<Option<&'static str>> {
+        BackendOptions::new(self.raw).libc("packslip")
+    }
+
+    /// This host for this tool: the platform with the tool's `libc` option applied.
+    fn host(&self, platform: &Platform) -> Result<HostPlatform> {
+        Ok(HostPlatform::for_tool(platform, self.libc()?))
     }
 
     /// A minisign-format public key line, or the path of a `.pub` file.
@@ -134,6 +143,7 @@ impl<'a> PackslipOptions<'a> {
 pub(crate) fn install_time_option_keys() -> Vec<String> {
     [
         "variant",
+        "libc",
         "pubkey",
         "identity",
         "identity_prefix",
@@ -184,6 +194,12 @@ fn release_url_tag(url: &str) -> Option<String> {
     (!tag.is_empty()).then(|| tag.into_owned())
 }
 
+/// Most bytes a signed release list may hold. Like a manifest (see
+/// [`crate::packslip::MAX_MANIFEST_BYTES`]) it is read whole into memory and
+/// parsed before anything has verified it; a release takes a few hundred bytes
+/// of it.
+const MAX_RELEASE_LIST_BYTES: usize = 4 * 1024 * 1024;
+
 /// The text of a signed release list at `url` (a vendor's or a stamper's), or
 /// `None` when there is none. A resolution reads the list for every release it
 /// looks at, so one command would otherwise fetch the same file over and over,
@@ -191,10 +207,8 @@ fn release_url_tag(url: &str) -> Option<String> {
 /// covers a command and no more: a long-running process (`mise mcp`, `mise
 /// watch`) reads the list again, so a withdrawal is still noticed.
 ///
-/// Every command still asks the host. What it saves across commands is the
-/// body: the last copy is kept with its validator, and a `304 Not Modified`
-/// answer reuses it. The text is verified by the caller either way, exactly
-/// as a fresh download would be.
+/// Every command asks the host and reads the whole answer: nothing is kept
+/// across commands, see [`request_policy_text`].
 pub(crate) async fn fetch_policy_text(url: &str) -> Result<Option<String>> {
     fetch_policy_text_via(url, None).await
 }
@@ -223,7 +237,21 @@ async fn mirrored_policy_text(url: &str, repo: &str, sub: Option<&str>) -> Optio
         return None;
     }
     match crate::versions_host::github_packslip_list(repo, sub).await {
+        Ok(Some(crate::versions_host::PackslipList::Present(text)))
+            if text.len() > MAX_RELEASE_LIST_BYTES =>
+        {
+            // GitHub is asked, and the same limit refuses it there.
+            debug!("mise-versions answered with an oversized release list of {repo}");
+            None
+        }
         Ok(Some(crate::versions_host::PackslipList::Present(text))) => Some(Some(text)),
+        // Nothing signs "no list", and a list is what withdraws a release, so
+        // paranoid mode has GitHub answer that, failing when it cannot.
+        Ok(Some(crate::versions_host::PackslipList::Absent))
+            if Settings::get().paranoid.provenance() =>
+        {
+            None
+        }
         Ok(Some(crate::versions_host::PackslipList::Absent)) => Some(None),
         Ok(None) => None,
         Err(err) => {
@@ -262,10 +290,7 @@ async fn fetch_policy_text_via(
             };
             let text = match mirrored {
                 Some(text) => text,
-                None => {
-                    let store = dirs::CACHE.join("packslip").join("policy");
-                    revalidate_policy_text(url, &store).await?
-                }
+                None => request_policy_text(url).await?,
             };
             Ok::<_, eyre::Report>((std::time::Instant::now(), text))
         })
@@ -273,85 +298,40 @@ async fn fetch_policy_text_via(
     Ok(text.clone())
 }
 
-/// The last copy of a policy file and the validator its host sent with it.
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredPolicy {
-    url: String,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    text: String,
-}
-
-fn stored_policy_path(store: &Path, url: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    store.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(url.as_bytes()))
+/// One request for the policy file at `url`, with no reuse within the
+/// process. It is never conditional, and no copy is kept to make it so: a
+/// `304 Not Modified` confirms a validator, and which text a validator belongs
+/// to is only what one earlier answer said. An older list of the vendor's,
+/// answered once under the current list's `ETag`, would be confirmed by the
+/// vendor's own host from then on, and signature, expiry and sequence hold for
+/// it as they did when it was current, so a withdrawal would stay unseen.
+async fn request_policy_text(url: &str) -> Result<Option<String>> {
+    let headers = crate::http::host_auth_headers(&url.parse()?)?;
+    let resp = match HTTP_FETCH.get_async_with_headers(url, &headers).await {
+        Ok(resp) => resp,
+        Err(err) if answered_not_found(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        bail!("{url} answered 304 Not Modified to an unconditional request");
+    }
+    Ok(Some(
+        crate::http::buffer_body_with_limit(resp, MAX_RELEASE_LIST_BYTES)
+            .await?
+            .text()
+            .await?,
     ))
 }
 
-/// One conditional request for the policy file at `url`, with no reuse
-/// within the process.
-async fn revalidate_policy_text(url: &str, store: &Path) -> Result<Option<String>> {
-    use reqwest::StatusCode;
-    use reqwest::header::{ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
-
-    let path = stored_policy_path(store, url);
-    let stored = file::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<StoredPolicy>(&text).ok())
-        .filter(|stored| stored.url == url);
-    let mut headers = crate::http::host_auth_headers(&url.parse()?)?;
-    if let Some(stored) = &stored {
-        if let Some(etag) = stored.etag.as_deref() {
-            headers.insert(IF_NONE_MATCH, HeaderValue::from_str(etag)?);
-        } else if let Some(last_modified) = stored.last_modified.as_deref() {
-            headers.insert(IF_MODIFIED_SINCE, HeaderValue::from_str(last_modified)?);
-        }
-    }
-    let resp = match HTTP_FETCH.get_async_with_headers(url, &headers).await {
-        Ok(resp) => resp,
-        Err(err) if crate::http::error_code(&err) == Some(404) => {
-            // Nothing to revalidate next time.
-            let _ = std::fs::remove_file(&path);
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
-    };
-    if resp.status() == StatusCode::NOT_MODIFIED {
-        // A host only says this to the validator sent, which came with this text.
-        return match stored {
-            Some(stored) => Ok(Some(stored.text)),
-            None => bail!("{url} answered 304 Not Modified to an unconditional request"),
-        };
-    }
-    let header = |name| {
-        resp.headers()
-            .get(name)
-            .and_then(|value: &HeaderValue| value.to_str().ok())
-            .map(str::to_string)
-    };
-    // A weak ETag is enough: reused text is verified again, signature,
-    // expiry and sequence, before anything trusts it.
-    let etag = header(ETAG);
-    let last_modified = header(LAST_MODIFIED);
-    let text = crate::http::buffer_body(resp).await?.text().await?;
-    if etag.is_some() || last_modified.is_some() {
-        let stored = StoredPolicy {
-            url: url.to_string(),
-            etag,
-            last_modified,
-            text: text.clone(),
-        };
-        let written = file::create_dir_all(store)
-            .and_then(|()| file::write_atomic(&path, serde_json::to_vec(&stored)?));
-        if let Err(err) = written {
-            debug!("could not keep {url} for revalidation: {err:#}");
-        }
-    } else {
-        let _ = std::fs::remove_file(&path);
-    }
-    Ok(Some(text))
+/// Whether the host answered `err` with 404, read from the response status
+/// alone. A 404 is the one answer that says there is no list, so a timeout or
+/// a refused connection, whose message names the URL and so holds `404` for a
+/// repository called that, is never taken for one.
+fn answered_not_found(err: &eyre::Report) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .find_map(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND)
 }
 
 /// The signed release list of a project on its own domain.
@@ -502,11 +482,30 @@ pub(crate) struct HostPlatform {
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) libc: Option<String>,
+    /// Set when the tool's `libc` option chose `libc`: no build for the other
+    /// libc is taken in its place.
+    pub(crate) strict_libc: bool,
 }
 
 impl HostPlatform {
     pub(crate) fn current() -> Self {
         Self::from_platform(&Platform::current())
+    }
+
+    /// The host for a tool whose `libc` option is `tool_libc`. A libc the platform
+    /// names wins, as it does for aqua: a lockfile entry is keyed by the platform,
+    /// so `libc = "glibc"` must not put a gnu build under `linux-x64-musl`, and a
+    /// musl host (Alpine, or `libc = "musl"` in settings) stays musl.
+    pub(crate) fn for_tool(platform: &Platform, tool_libc: Option<&str>) -> Self {
+        let mut host = Self::from_platform(platform);
+        if let Some(libc) = tool_libc
+            && host.os == "linux"
+            && platform.libc().is_none()
+        {
+            host.libc = Some(libc.to_string());
+        }
+        host.strict_libc = tool_libc.is_some() && host.libc.as_deref() == tool_libc;
+        host
     }
 
     fn as_host(&self) -> Host<'_> {
@@ -534,6 +533,7 @@ impl HostPlatform {
             os: os.to_string(),
             arch: arch.to_string(),
             libc,
+            strict_libc: false,
         }
     }
 }
@@ -588,7 +588,7 @@ pub(crate) fn select_artifact<'a>(
         ),
         Err(Selection::NoMatch) => {}
     }
-    if host.libc.as_deref() == Some("gnu") {
+    if host.libc.as_deref() == Some("gnu") && !host.strict_libc {
         let musl = Host {
             libc: Some("musl"),
             ..strict
@@ -608,8 +608,13 @@ pub(crate) fn select_artifact<'a>(
         }
     }
     let available = artifacts.iter().map(describe).join(", ");
+    let libc_note = if host.strict_libc {
+        " (set by the tool's `libc` option)"
+    } else {
+        ""
+    };
     Err(NoHostArtifact(format!(
-        "no artifact for {}/{}{}{hint}. The release has: {available}",
+        "no artifact for {}/{}{}{libc_note}{hint}. The release has: {available}",
         host.os,
         host.arch,
         host.libc
@@ -636,7 +641,7 @@ async fn select_compatible_artifact<'a>(
     ignore_requirements: bool,
 ) -> Result<&'a Artifact> {
     let artifact = select_artifact(artifacts, host, variant)?;
-    if ignore_requirements || host.libc.as_deref() != Some("gnu") {
+    if ignore_requirements || host.strict_libc || host.libc.as_deref() != Some("gnu") {
         return Ok(artifact);
     }
     let Some(min) = artifact
@@ -951,6 +956,17 @@ impl Pin {
             .collect()
     }
 
+    /// The fingerprint of the key a release verified under this pin was
+    /// signed with, for the signer pin to hold to. A verified release names
+    /// its key by the ID in the key line alone, which a line for any other
+    /// key can carry.
+    fn key_fingerprint(&self) -> Option<String> {
+        match self {
+            Pin::Key(key) => Some(key.fingerprint()),
+            Pin::Forge(_) | Pin::Identity(_) | Pin::Workflows(_) => None,
+        }
+    }
+
     /// What may have signed: one trust, or one per accepted identity.
     fn trusts(&self) -> Vec<Trust<'_>> {
         match self {
@@ -1188,7 +1204,7 @@ async fn verify_project_release_list_uncached(
 }
 
 fn check_list_current(list: &ReleaseListStatement) -> Result<()> {
-    if !list.is_current(jiff::Timestamp::now()) {
+    if !list.is_current(jiff_0_2::Timestamp::now()) {
         bail!(
             "the release list expired at {}; the vendor has not published a fresh one",
             list.predicate.expires_at
@@ -1546,11 +1562,12 @@ impl PackslipBackend {
         refresh: bool,
     ) -> Result<Vec<VersionInfo>> {
         // A listing from the versions host lags GitHub, so it is not reused
-        // once the host is turned off.
+        // once the host is turned off. Do not reuse the old contexts either:
+        // their API fallback could stop at an unrelated stable release.
         let context = if self.versions_host_tool().is_some() {
-            "packslip-vendor-listing"
+            "packslip-vendor-listing-paged"
         } else {
-            "packslip-vendor-listing-direct"
+            "packslip-vendor-listing-direct-paged"
         };
         let cache = self.get_remote_version_cache_with_context(Some(context));
         let mut cache = cache.lock().await;
@@ -1559,7 +1576,7 @@ impl PackslipBackend {
                 &self.ba, &cache,
             ));
         }
-        let fetch = || self.fetch_vendor_listing(project, repo);
+        let fetch = || self.fetch_vendor_listing(project, repo, refresh);
         if refresh {
             cache.refresh_async(fetch).await
         } else {
@@ -1567,27 +1584,37 @@ impl PackslipBackend {
         }
     }
 
-    async fn fetch_vendor_listing(&self, project: &str, repo: &str) -> Result<Vec<VersionInfo>> {
-        if let Some(versions) = self.mirrored_versions().await? {
+    async fn fetch_vendor_listing(
+        &self,
+        project: &str,
+        repo: &str,
+        refresh: bool,
+    ) -> Result<Vec<VersionInfo>> {
+        // A refresh is asked for because the registry catalog lacked a
+        // release, so it reads the asset listing instead.
+        if !refresh && let Some(versions) = self.mirrored_versions().await? {
             return Ok(versions);
         }
         let asset_name = bundle_name(project);
         // GitHub's prerelease flag is not consulted: the version says.
-        let mut versions: Vec<VersionInfo> =
-            github::list_release_versions_with_asset(repo, &asset_name)
-                .await?
-                .into_iter()
-                .filter_map(|r| {
-                    version_info(
-                        tag_version(&r.tag_name, project),
-                        r.released_at,
-                        Some(format!(
-                            "https://github.com/{repo}/releases/tag/{}",
-                            r.tag_name
-                        )),
-                    )
-                })
-                .collect();
+        let releases = if refresh {
+            github::refresh_release_versions_with_asset(repo, &asset_name).await?
+        } else {
+            github::list_release_versions_with_asset(repo, &asset_name).await?
+        };
+        let mut versions: Vec<VersionInfo> = releases
+            .into_iter()
+            .filter_map(|r| {
+                version_info(
+                    tag_version(&r.tag_name, project),
+                    r.released_at,
+                    Some(format!(
+                        "https://github.com/{repo}/releases/tag/{}",
+                        r.tag_name
+                    )),
+                )
+            })
+            .collect();
         versions.reverse();
         Ok(versions)
     }
@@ -1750,24 +1777,98 @@ impl PackslipBackend {
         let repo = Self::repo(project)
             .ok_or_else(|| eyre!("packslip:{project} publishes no signed release list"))?;
         let find = |releases: &[github::GithubRelease]| {
-            releases.iter().find_map(|r| {
+            releases.iter().filter(|r| !r.draft).find_map(|r| {
                 let asset = r.assets.iter().find(|a| a.name == asset_name)?;
                 (tag_version(&r.tag_name, project).as_deref() == Some(tv.version.as_str()))
                     .then(|| asset.clone())
             })
         };
         let mut found = None;
-        if let Some(tag) = self.mirrored_tag(project, &tv.version).await? {
-            let release = github::get_release_with_versions_host(&repo, &tag, true).await?;
-            found = find(std::slice::from_ref(&release));
-            if found.is_none() {
-                // A mirrored release fetched before the packslip was uploaded
-                // must not stand in for the release as it is now.
-                debug!("packslip:{project}: the mirrored {tag} carries no {asset_name}");
+        let mut probe_error = None;
+        // A failed lookup here defers to the standard tag probes and the
+        // catalog below, and is reported only if they find nothing either.
+        match self.mirrored_tag(project, &tv.version).await {
+            Ok(Some(tag)) => {
+                match github::get_release_with_versions_host(&repo, &tag, true).await {
+                    Ok(release) => {
+                        found = find(std::slice::from_ref(&release));
+                        if found.is_none() {
+                            // A mirrored release fetched before the packslip was uploaded
+                            // must not stand in for the release as it is now.
+                            debug!(
+                                "packslip:{project}: the mirrored {tag} carries no {asset_name}"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        probe_error.get_or_insert(err);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                probe_error.get_or_insert(err);
             }
         }
         if found.is_none() {
-            found = find(&github::list_releases_including_prereleases(&repo).await?);
+            // An exact version need not appear in a busy repository's recent
+            // release listing. Ask for the common tag forms directly; the
+            // signed manifest still has to name this project and version.
+            for tag in [tv.version.clone(), format!("v{}", tv.version)] {
+                match github::get_release_with_versions_host(&repo, &tag, true).await {
+                    Ok(release) => found = find(std::slice::from_ref(&release)),
+                    // A missing tag is the common case; any other failure
+                    // still lets the catalog try, and is reported if it
+                    // cannot find the release either.
+                    Err(err) if crate::versions_host::is_not_found(&err) => continue,
+                    Err(err) => {
+                        probe_error.get_or_insert(err);
+                        continue;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            // Nonstandard tag prefixes come from the asset-filtered catalog,
+            // not the generic listing that may stop at an unrelated release.
+            // A cached listing from before the release was published lacks
+            // it, so a miss refreshes the listing once.
+            let tag_of = |versions: &[VersionInfo]| {
+                versions
+                    .iter()
+                    .find(|v| v.version == tv.version)
+                    .and_then(|v| v.release_url.as_deref())
+                    .and_then(release_url_tag)
+            };
+            let looked_up: Result<Option<github::GithubRelease>> = async {
+                let mut tag = tag_of(&self.vendor_listing(project, &repo, false).await?);
+                if tag.is_none() && !Settings::get().offline() {
+                    tag = tag_of(&self.vendor_listing(project, &repo, true).await?);
+                }
+                match tag {
+                    Some(tag) => Ok(Some(
+                        github::get_release_with_versions_host(&repo, &tag, true).await?,
+                    )),
+                    None => Ok(None),
+                }
+            }
+            .await;
+            match looked_up {
+                Ok(release) => {
+                    found = release.and_then(|release| find(std::slice::from_ref(&release)));
+                }
+                // The probe's failure explains a miss better than the
+                // catalog's.
+                Err(err) => return Err(probe_error.take().unwrap_or(err)),
+            }
+        }
+        if found.is_none()
+            && let Some(err) = probe_error
+        {
+            return Err(err);
         }
         let Some(asset) = found else {
             bail!(
@@ -1869,11 +1970,13 @@ impl PackslipBackend {
         let scheme = verified.scheme.to_string();
         let attested_by = verified.attested_by.to_string();
         let listed = pin.listed_signers();
+        let key_fingerprint = pin.key_fingerprint();
         packslip_pins::check(
             project,
             Observed {
                 scheme: &scheme,
                 key_id: &verified.key_id,
+                key_fingerprint: key_fingerprint.as_deref(),
                 issuer: verified.issuer.as_deref(),
                 attested_by: &attested_by,
                 provenance: verified.provenance_linked,
@@ -1956,7 +2059,7 @@ impl PackslipBackend {
         }
         let artifact = match select_compatible_artifact(
             &statement.predicate.artifacts,
-            &HostPlatform::current(),
+            &opts.host(&Platform::current())?,
             opts.variant().as_deref(),
             opts.raw.get("ignore_requirements") == Some("true"),
         )
@@ -2169,6 +2272,7 @@ pub(crate) struct PendingPin {
     project: String,
     scheme: String,
     key_id: String,
+    key_fingerprint: Option<String>,
     issuer: Option<String>,
     attested_by: String,
     provenance: bool,
@@ -2184,6 +2288,7 @@ impl PendingPin {
             Observed {
                 scheme: &self.scheme,
                 key_id: &self.key_id,
+                key_fingerprint: self.key_fingerprint.as_deref(),
                 issuer: self.issuer.as_deref(),
                 attested_by: &self.attested_by,
                 provenance: self.provenance,
@@ -2237,7 +2342,7 @@ impl PackslipBackend {
         vfox_plugin: bool,
     ) -> Result<(ToolVersion, PendingPin)> {
         let project = self.project()?;
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let pin = pin(&project, &opts)?;
         let require_log = !opts.allow_unlogged();
@@ -2379,9 +2484,11 @@ impl PackslipBackend {
         // Nothing is recorded until the release is accepted in full, so a
         // refused install leaves no pin behind.
         let listed = pin.listed_signers();
+        let key_fingerprint = pin.key_fingerprint();
         let observed = Observed {
             scheme: &scheme,
             key_id: &verified.key_id,
+            key_fingerprint: key_fingerprint.as_deref(),
             issuer: verified.issuer.as_deref(),
             attested_by: &attested_by,
             provenance: verified.provenance_linked,
@@ -2428,7 +2535,7 @@ impl PackslipBackend {
                 None => {
                     select_compatible_artifact(
                         &statement.predicate.artifacts,
-                        &HostPlatform::current(),
+                        &opts.host(&Platform::current())?,
                         opts.variant().as_deref(),
                         raw_opts.get("ignore_requirements") == Some("true"),
                     )
@@ -2505,21 +2612,17 @@ impl PackslipBackend {
 
         // Unpack as the manifest describes the file, not as its name suggests.
         ctx.pr.next_operation();
-        let mut install_opts = tv.request.options();
-        if let Some(format) = &artifact.format {
-            install_opts
-                .insert_option("format".into(), toml::Value::String(format.clone()))
-                .map_err(|e| eyre!(e))?;
-        }
         // A bare executable, compressed or not, lands at the path its bin
         // entry names: the artifact's own name minus any compression suffix.
-        if artifact.format.as_deref().is_some_and(is_bare_format)
-            && let Some(bin) = artifact.bin.first()
-        {
-            install_opts
-                .insert_option("bin".into(), toml::Value::String(bin.path.clone()))
-                .map_err(|e| eyre!(e))?;
-        }
+        let bare_bin = artifact
+            .format
+            .as_deref()
+            .is_some_and(is_bare_format)
+            .then(|| artifact.bin.first())
+            .flatten()
+            .map(|bin| bin.path.as_str());
+        let install_opts =
+            install_options(tv.request.options(), artifact.format.as_deref(), bare_bin)?;
         // The statement names every executable by path, so nothing here may
         // rename one: a tidied platform suffix would put the file somewhere the
         // statement does not point, and `link_bins` would not find it.
@@ -2559,6 +2662,7 @@ impl PackslipBackend {
                 project,
                 scheme: observed.scheme.to_owned(),
                 key_id: observed.key_id.to_owned(),
+                key_fingerprint: observed.key_fingerprint.map(str::to_owned),
                 issuer: observed.issuer.map(str::to_owned),
                 attested_by: observed.attested_by.to_owned(),
                 provenance: observed.provenance,
@@ -2614,7 +2718,10 @@ impl Backend for PackslipBackend {
     }
 
     async fn _list_remote_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        let opts = config.get_tool_opts_with_overrides(&self.ba).await?;
+        let opts = config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal();
         self.policy_versions(&opts, false).await
     }
 
@@ -2642,7 +2749,9 @@ impl Backend for PackslipBackend {
             // Written back so that a later offline command has something to
             // serve. Like the shared path, the cache holds the prerelease
             // superset and the filter below is applied on the way out.
-            let versions = self.policy_versions(selection_opts, refresh).await?;
+            let versions = self
+                .policy_versions(&selection_opts.literal(), refresh)
+                .await?;
             if versions.is_empty() {
                 cache.clear()?;
             } else if let Err(err) = cache.write(&versions) {
@@ -2705,11 +2814,14 @@ impl Backend for PackslipBackend {
         // but new yanks, changed stampers, or a missing previously accepted
         // signed list must not be hidden by it.
         let project = self.project()?;
-        let opts = PackslipOptions::new(selection_opts);
+        // Policy reads the options as written; the trait methods above take
+        // them as stored.
+        let literal_opts = selection_opts.literal();
+        let opts = PackslipOptions::new(&literal_opts);
         let pin = pin(&project, &opts)?;
         let recommendation = self.recommendation(&project, &opts, &pin).await?;
-        let versions = self.vendor_versions(selection_opts, refresh).await?;
-        let stamps = crate::packslip_stamps::fetch(&project, selection_opts).await?;
+        let versions = self.vendor_versions(&literal_opts, refresh).await?;
+        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
         let candidates = latest_candidates(
             versions,
             recommendation.as_deref(),
@@ -2770,9 +2882,10 @@ impl Backend for PackslipBackend {
         let before =
             crate::backend::effective_latest_before_date(self, selection_opts, before_date)?;
         let project = self.project()?;
-        let opts = PackslipOptions::new(selection_opts);
+        let literal_opts = selection_opts.literal();
+        let opts = PackslipOptions::new(&literal_opts);
         let pin = pin(&project, &opts)?;
-        let stamps = crate::packslip_stamps::fetch(&project, selection_opts).await?;
+        let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
         let stamps = stamps.as_ref();
         eligible_matches(&project, query, versions, |version| {
             self.admits(&project, version, &opts, &pin, before, stamps)
@@ -2810,7 +2923,7 @@ impl Backend for PackslipBackend {
         let artifact = selected_artifact(
             &statement,
             &install_path,
-            PackslipOptions::new(&tv.request.options())
+            PackslipOptions::new(&tv.request.options().literal())
                 .variant()
                 .as_deref(),
         );
@@ -2832,7 +2945,7 @@ impl Backend for PackslipBackend {
         let artifact = selected_artifact(
             &statement,
             &install_path,
-            PackslipOptions::new(&tv.request.options())
+            PackslipOptions::new(&tv.request.options().literal())
                 .variant()
                 .as_deref(),
         );
@@ -2866,7 +2979,7 @@ impl Backend for PackslipBackend {
         let artifact = selected_artifact(
             &statement,
             &install_path,
-            PackslipOptions::new(&tv.request.options())
+            PackslipOptions::new(&tv.request.options().literal())
                 .variant()
                 .as_deref(),
         );
@@ -2892,7 +3005,7 @@ impl Backend for PackslipBackend {
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
         let project = self.project()?;
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let pin = pin(&project, &opts)?;
         let stamps = crate::packslip_stamps::fetch(&project, &raw_opts).await?;
@@ -2924,7 +3037,7 @@ impl Backend for PackslipBackend {
             opts.allow_unlogged(),
             before,
         )?;
-        let host = HostPlatform::from_platform(&target.platform);
+        let host = opts.host(&target.platform)?;
         let artifact = if target.is_current() {
             select_compatible_artifact(
                 &statement.predicate.artifacts,
@@ -2966,7 +3079,7 @@ impl Backend for PackslipBackend {
         Ok(info)
     }
 
-    /// `variant` and `ignore_requirements` can decide which artifact is
+    /// `variant`, `libc` and `ignore_requirements` can decide which artifact is
     /// downloaded, so distinct choices need distinct lock entries. `trust` is
     /// kept so an install from the lock does not quietly relax to the vendor.
     fn resolve_lockfile_options(
@@ -2974,11 +3087,14 @@ impl Backend for PackslipBackend {
         request: &ToolRequest,
         _target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let raw_opts = request.options();
+        let raw_opts = request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let mut options = BTreeMap::new();
         if let Some(variant) = opts.variant() {
             options.insert("variant".to_string(), variant);
+        }
+        if let Some(libc) = opts.libc()? {
+            options.insert("libc".to_string(), libc.to_string());
         }
         if raw_opts.get("ignore_requirements") == Some("true") {
             options.insert("ignore_requirements".to_string(), "true".to_string());
@@ -3015,6 +3131,28 @@ fn bin_link_path(bins_dir: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// The options `install_artifact` unpacks a payload with: the tool's, as stored
+/// (escaped, since the helper renders `bin_path` and decodes the rest itself),
+/// plus the manifest's `format` and, for a bare executable, its `bin` path,
+/// escaped the same way so that they reach the helper as the text they are.
+fn install_options(
+    stored: ToolVersionOptions,
+    format: Option<&str>,
+    bare_bin: Option<&str>,
+) -> Result<ToolVersionOptions> {
+    let mut opts = stored;
+    for (key, value) in [("format", format), ("bin", bare_bin)] {
+        if let Some(value) = value {
+            opts.insert_option(
+                key.into(),
+                toml::Value::String(crate::tera::escape_template_syntax(value)),
+            )
+            .map_err(|e| eyre!(e))?;
+        }
+    }
+    Ok(opts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3029,6 +3167,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::OnceCell;
+
+    #[test]
+    fn install_options_keep_substituted_text_literal() {
+        // what config load stores when a template substituted `{{ version }}/bin`
+        // into `bin_path`, and `tool{` into `rename_exe`
+        let escaped = crate::tera::escape_template_syntax;
+        let stored: ToolVersionOptions = toml::from_str(&format!(
+            "bin_path = '{}'\nrename_exe = '{}'\n",
+            escaped("{{ version }}/bin"),
+            escaped("tool{"),
+        ))
+        .unwrap();
+        let opts = install_options(stored.clone(), Some("raw"), Some("bin/{{x}}")).unwrap();
+        // the stored options go to `install_artifact` as they are, still escaped,
+        // so a render of `bin_path` outputs the substituted text
+        assert_eq!(opts.get("bin_path"), stored.get("bin_path"));
+        assert_eq!(opts.get("rename_exe"), stored.get("rename_exe"));
+        // and the helper's one decoding gives the text, the manifest's included
+        let literal = opts.literal();
+        assert_eq!(literal.get("rename_exe"), Some("tool{"));
+        assert_eq!(literal.get("format"), Some("raw"));
+        assert_eq!(literal.get("bin"), Some("bin/{{x}}"));
+        let mut tera = crate::tera::get_tera(None);
+        let rendered = crate::tera::render_str(
+            &mut tera,
+            opts.get("bin_path").unwrap(),
+            &tera::Context::new(),
+        )
+        .unwrap();
+        assert_eq!(rendered, "{{ version }}/bin");
+    }
 
     #[derive(Debug)]
     struct RetryLifecycleBackend {
@@ -3221,6 +3390,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pinned_release_need_not_be_in_the_recent_listing() {
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let _config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let mut settings = mise_settings::SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::IndexMap::from([(
+            "https://api.github.com".to_string(),
+            server.url(),
+        )]));
+        settings.use_versions_host = Some(false);
+        settings.http_retries = Some(0);
+        Settings::reset(Some(settings));
+
+        let suffix = server.socket_address().port();
+        for (repo, tag) in [
+            (format!("o/pinned-bare-version-{suffix}"), "4.215.0".into()),
+            (format!("o/pinned-v-prefix-{suffix}"), "v4.215.0".into()),
+            (
+                format!("o/pinned-prefixed-{suffix}"),
+                format!("pinned-prefixed-{suffix}@4.215.0"),
+            ),
+        ] {
+            let url = format!(
+                "{}/{repo}/releases/download/{tag}/packslip.sigstore.json",
+                server.url()
+            );
+            server
+                .mock(
+                    "HEAD",
+                    format!("/{repo}/releases/download/{tag}/packslip.sigstore.json").as_str(),
+                )
+                .with_header("content-type", "application/octet-stream")
+                .create_async()
+                .await;
+            let release = serde_json::json!({
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": false,
+                "created_at": "2026-11-03T00:00:00Z",
+                "assets": [{
+                    "name": "packslip.sigstore.json",
+                    "browser_download_url": url,
+                    "url": format!("https://api.github.com/repos/{repo}/releases/assets/1")
+                }]
+            });
+            let exact = server
+                .mock(
+                    "GET",
+                    format!("/repos/{repo}/releases/tags/{}", urlencoding::encode(&tag)).as_str(),
+                )
+                .with_header("content-type", "application/json")
+                .with_body(release.to_string())
+                .create_async()
+                .await;
+            for absent in ["4.215.0", "v4.215.0"] {
+                if absent != tag {
+                    server
+                        .mock(
+                            "GET",
+                            format!("/repos/{repo}/releases/tags/{absent}").as_str(),
+                        )
+                        .with_status(404)
+                        .create_async()
+                        .await;
+                }
+            }
+            // Standard tags need no listing; nonstandard prefixes still work
+            // through the asset-filtered catalog.
+            server
+                .mock(
+                    "GET",
+                    format!("/repos/{repo}/releases?per_page=100").as_str(),
+                )
+                .with_header("content-type", "application/json")
+                .with_body(if tag.starts_with("pinned-") {
+                    serde_json::json!([release]).to_string()
+                } else {
+                    "[]".into()
+                })
+                .create_async()
+                .await;
+            let project = format!("github.com/{repo}");
+            let ba = Arc::new(BackendArg::new_raw(
+                format!("packslip:{project}"),
+                Some(format!("packslip:{project}")),
+                project.clone(),
+                None,
+                BackendResolution::new(true),
+            ));
+            let tv = ToolVersion::new(
+                ToolRequest::new(ba.clone(), "4.215.0", ToolSource::Argument).unwrap(),
+                "4.215.0".into(),
+            );
+            let backend = PackslipBackend::from_arg((*ba).clone());
+            let located = backend
+                .locate_vendor_bundle(&project, &tv, Vendor::NoList)
+                .await
+                .unwrap();
+            assert_eq!(located.url, url);
+            assert!(located.list_missing);
+            exact.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
     async fn the_mirror_answers_for_a_repository_before_raw_is_asked() {
         let _settings = crate::test::SettingsGuard::lock();
         let _config = Config::get().await.unwrap();
@@ -3307,6 +3583,63 @@ mod tests {
         }
     }
 
+    /// Nothing signs the mirror's "no list", so the `provenance` category has
+    /// GitHub answer it: a list there counts, and a GitHub that cannot be
+    /// read fails the fetch.
+    #[tokio::test]
+    async fn paranoid_provenance_has_github_confirm_there_is_no_list() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let _config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        {
+            use confique::Layer;
+            let mut replacements = indexmap::IndexMap::new();
+            replacements.insert("https://mise-versions.jdx.dev".to_string(), server.url());
+            let mut settings = mise_settings::SettingsPartial::empty();
+            settings.url_replacements = Some(replacements);
+            settings.http_retries = Some(0);
+            settings.paranoid = Some(mise_settings::Paranoid::only([
+                mise_settings::ParanoidCategory::Provenance,
+            ]));
+            Settings::reset(Some(settings));
+        }
+        let base = server.url();
+        let raw = |name: &str| format!("{base}/{name}/HEAD/.well-known/packslip.json");
+        for (name, status, expected) in [
+            ("paranoid-denied", 200, Some(Some("{}"))),
+            ("paranoid-absent", 404, Some(None)),
+            ("paranoid-limited", 429, None),
+        ] {
+            let mirror = server
+                .mock(
+                    "GET",
+                    format!("/api/github/repos/o/{name}/packslip-list").as_str(),
+                )
+                .with_body(r#"{"present":false,"fetched_at":"2026-10-26T12:00:00Z"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let github = server
+                .mock(
+                    "GET",
+                    format!("/{name}/HEAD/.well-known/packslip.json").as_str(),
+                )
+                .with_status(status)
+                .with_body("{}")
+                .expect(1)
+                .create_async()
+                .await;
+            let fetched = fetch_github_policy_text(&format!("o/{name}"), None, &raw(name)).await;
+            assert_eq!(
+                fetched.ok(),
+                expected.map(|text| text.map(str::to_string)),
+                "{name}"
+            );
+            mirror.assert_async().await;
+            github.assert_async().await;
+        }
+    }
+
     #[tokio::test]
     async fn a_url_replacement_for_the_list_keeps_the_mirror_out_of_it() {
         let _settings = crate::test::SettingsGuard::lock();
@@ -3388,100 +3721,169 @@ mod tests {
         );
     }
 
-    /// Each command asks again, but a list the host says is unchanged is
-    /// not downloaded again.
+    /// Only the host's 404 says there is no list: a request that timed out
+    /// fails, though its message names a URL holding `404`.
     #[tokio::test]
-    async fn an_unchanged_release_list_is_revalidated_not_downloaded() {
+    async fn a_release_list_request_without_an_answer_is_no_404() {
+        let _settings = crate::test::SettingsGuard::lock();
         let _config = Config::get().await.unwrap();
-        let store = tempfile::tempdir().unwrap();
         let mut server = mockito::Server::new_async().await;
-        let path = "/revalidated/HEAD/.well-known/packslip.json";
-        let url = format!("{}{path}", server.url());
-        let first = server
+        mirror_at(&server);
+        // How the client reports a request that timed out.
+        let timed_out = eyre!(
+            "HTTP timed out after 3s for https://raw.githubusercontent.com/o/repo404/HEAD/.well-known/packslip.json"
+        );
+        assert!(!answered_not_found(&timed_out), "{timed_out:#}");
+
+        let path = "/o/repo404/HEAD/.well-known/packslip.json";
+        let _gone = server
             .mock("GET", path)
-            .match_header("if-none-match", mockito::Matcher::Missing)
-            .with_header("etag", "\"v1\"")
+            .with_status(404)
+            .create_async()
+            .await;
+        let _failing = server
+            .mock("GET", "/o/repo404/HEAD/failing.json")
+            .with_status(500)
+            .create_async()
+            .await;
+        let headers = reqwest::header::HeaderMap::new();
+        let not_found = HTTP_FETCH
+            .get_async_with_headers(format!("{}{path}", server.url()), &headers)
+            .await
+            .unwrap_err()
+            .wrap_err("fetching the list");
+        assert!(answered_not_found(&not_found), "{not_found:#}");
+        let failed = HTTP_FETCH
+            .get_async_with_headers(
+                format!("{}/o/repo404/HEAD/failing.json", server.url()),
+                &headers,
+            )
+            .await
+            .unwrap_err();
+        assert!(!answered_not_found(&failed), "{failed:#}");
+    }
+
+    /// Each command downloads the list again, whatever validator came with
+    /// the last one: an answer that pairs an older list with the current
+    /// list's `ETag` must not have the host confirm the older list afterwards.
+    #[tokio::test]
+    async fn a_release_list_is_never_revalidated() {
+        let _config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let path = "/replayed/HEAD/.well-known/packslip.json";
+        let url = format!("{}{path}", server.url());
+        let replayed = server
+            .mock("GET", path)
+            .with_header("etag", "\"v2\"")
+            .with_header("last-modified", "Thu, 12 Nov 2026 00:00:00 GMT")
             .with_body("{\"v\":1}")
             .expect(1)
             .create_async()
             .await;
         assert_eq!(
-            revalidate_policy_text(&url, store.path()).await.unwrap(),
+            request_policy_text(&url).await.unwrap(),
             Some("{\"v\":1}".to_string())
         );
-        first.assert_async().await;
+        replayed.assert_async().await;
+        replayed.remove_async().await;
 
-        let unchanged = server
+        // The host now: it would confirm its own validators.
+        let confirmed_by_etag = server
             .mock("GET", path)
-            .match_header("if-none-match", "\"v1\"")
+            .match_header("if-none-match", mockito::Matcher::Any)
             .with_status(304)
-            .expect(1)
+            .expect(0)
             .create_async()
             .await;
-        assert_eq!(
-            revalidate_policy_text(&url, store.path()).await.unwrap(),
-            Some("{\"v\":1}".to_string())
-        );
-        unchanged.assert_async().await;
-        unchanged.remove_async().await;
-
-        // A changed list replaces the copy and its validator.
-        let changed = server
+        let confirmed_by_date = server
             .mock("GET", path)
-            .match_header("if-none-match", "\"v1\"")
+            .match_header("if-modified-since", mockito::Matcher::Any)
+            .with_status(304)
+            .expect(0)
+            .create_async()
+            .await;
+        let current = server
+            .mock("GET", path)
+            .match_header("if-none-match", mockito::Matcher::Missing)
+            .match_header("if-modified-since", mockito::Matcher::Missing)
             .with_header("etag", "\"v2\"")
             .with_body("{\"v\":2}")
-            .expect(1)
+            .expect(2)
             .create_async()
             .await;
-        assert_eq!(
-            revalidate_policy_text(&url, store.path()).await.unwrap(),
-            Some("{\"v\":2}".to_string())
-        );
-        changed.assert_async().await;
-        changed.remove_async().await;
+        for _ in 0..2 {
+            assert_eq!(
+                request_policy_text(&url).await.unwrap(),
+                Some("{\"v\":2}".to_string())
+            );
+        }
+        current.assert_async().await;
+        confirmed_by_etag.assert_async().await;
+        confirmed_by_date.assert_async().await;
 
-        // A list that is gone is gone: nothing is served from the copy, and
-        // the next request is unconditional.
+        // A list that is gone is gone.
+        current.remove_async().await;
         let gone = server
             .mock("GET", path)
             .with_status(404)
             .expect(1)
             .create_async()
             .await;
-        assert_eq!(
-            revalidate_policy_text(&url, store.path()).await.unwrap(),
-            None
-        );
+        assert_eq!(request_policy_text(&url).await.unwrap(), None);
         gone.assert_async().await;
-        assert!(!stored_policy_path(store.path(), &url).exists());
     }
 
-    /// Without a validator there is nothing to revalidate against, so nothing
-    /// is kept.
+    /// The list is parsed before its signature is checked, so its size is
+    /// bounded where it is read: from its host and from the mirror.
     #[tokio::test]
-    async fn a_release_list_without_a_validator_is_not_kept() {
+    async fn an_oversized_release_list_is_refused() {
+        let _settings = crate::test::SettingsGuard::lock();
         let _config = Config::get().await.unwrap();
-        let store = tempfile::tempdir().unwrap();
         let mut server = mockito::Server::new_async().await;
-        let path = "/unvalidated/HEAD/.well-known/packslip.json";
+        let oversized = " ".repeat(MAX_RELEASE_LIST_BYTES + 1);
+        let path = "/oversized/HEAD/.well-known/packslip.json";
         let url = format!("{}{path}", server.url());
         let list = server
             .mock("GET", path)
-            .match_header("if-none-match", mockito::Matcher::Missing)
-            .match_header("if-modified-since", mockito::Matcher::Missing)
-            .with_body("{}")
-            .expect(2)
+            .with_body(&oversized)
+            .expect(1)
             .create_async()
             .await;
-        for _ in 0..2 {
-            assert_eq!(
-                revalidate_policy_text(&url, store.path()).await.unwrap(),
-                Some("{}".to_string())
-            );
-        }
+        let err = request_policy_text(&url).await.unwrap_err();
+        assert!(
+            err.to_string().contains("is larger than 4.0 MiB"),
+            "{err:#}"
+        );
         list.assert_async().await;
-        assert!(!stored_policy_path(store.path(), &url).exists());
+
+        // The mirror's copy is no answer: GitHub is asked.
+        mirror_at(&server);
+        let answer = serde_json::json!({"present": true, "text": oversized});
+        let mirror = server
+            .mock("GET", "/api/github/repos/o/mirror-oversized/packslip-list")
+            .with_body(answer.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let raw = server
+            .mock("GET", "/mirror-oversized/HEAD/.well-known/packslip.json")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let url = format!(
+            "{}/mirror-oversized/HEAD/.well-known/packslip.json",
+            server.url()
+        );
+        assert_eq!(
+            fetch_github_policy_text("o/mirror-oversized", None, &url)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{}")
+        );
+        mirror.assert_async().await;
+        raw.assert_async().await;
     }
 
     /// A verification is reused only for the same signer options, stamp, and
@@ -4140,7 +4542,7 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             )]),
             base
         );
-        for (key, value) in [("variant", "gpu"), ("trust", "vendor")] {
+        for (key, value) in [("variant", "gpu"), ("libc", "musl"), ("trust", "vendor")] {
             assert_ne!(
                 identity(&[(key, value)]),
                 base,
@@ -4217,6 +4619,7 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             os: "linux".into(),
             arch: "x86_64".into(),
             libc: Some("gnu".into()),
+            strict_libc: false,
         }
     }
 
@@ -4436,6 +4839,99 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
     }
 
     #[test]
+    fn tool_libc_option_chooses_the_linux_build() {
+        let platform = |key: &str| Platform::parse(key).unwrap();
+        let musl_on_gnu = HostPlatform::for_tool(&platform("linux-x64"), Some("musl"));
+        assert_eq!(musl_on_gnu.libc.as_deref(), Some("musl"));
+        assert!(musl_on_gnu.strict_libc);
+        let gnu = HostPlatform::for_tool(&platform("linux-x64"), Some("gnu"));
+        assert_eq!(gnu.libc.as_deref(), Some("gnu"));
+        assert!(gnu.strict_libc);
+        // No option keeps the host as it was, fallbacks included.
+        assert_eq!(
+            HostPlatform::for_tool(&platform("linux-x64"), None),
+            HostPlatform::from_platform(&platform("linux-x64"))
+        );
+        // A musl platform stays musl, and macOS has no libc to choose.
+        let gnu_on_musl = HostPlatform::for_tool(&platform("linux-x64-musl"), Some("gnu"));
+        assert_eq!(gnu_on_musl.libc.as_deref(), Some("musl"));
+        assert!(!gnu_on_musl.strict_libc);
+        let mac = HostPlatform::for_tool(&platform("macos-arm64"), Some("musl"));
+        assert_eq!(mac.libc, None);
+        assert!(!mac.strict_libc);
+
+        let gnu_build = artifact("t-gnu.tar.xz", "linux", "x86_64", Some("gnu"), "tar.xz");
+        let musl_build = artifact("t-musl.tar.xz", "linux", "x86_64", Some("musl"), "tar.xz");
+        let both = vec![gnu_build.clone(), musl_build.clone()];
+        assert_eq!(
+            select_artifact(&both, &musl_on_gnu, None).unwrap().name,
+            "t-musl.tar.xz"
+        );
+        assert_eq!(
+            select_artifact(&both, &linux(), None).unwrap().name,
+            "t-gnu.tar.xz",
+            "without the option a gnu host keeps the gnu build"
+        );
+        // With `libc = "glibc"`, a release with only a musl build is refused
+        // instead of falling back to it.
+        let musl_only = vec![musl_build];
+        let err = select_artifact(&musl_only, &gnu, None).unwrap_err();
+        assert!(err.to_string().contains("`libc` option"), "{err}");
+        assert!(err.is::<NoHostArtifact>());
+        let gnu_only = vec![gnu_build];
+        assert!(select_artifact(&gnu_only, &musl_on_gnu, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn tool_libc_option_skips_the_glibc_floor_fallback() {
+        let mut gnu_with_floor = artifact("t-gnu.tar.xz", "linux", "x86_64", Some("gnu"), "tar.xz");
+        gnu_with_floor.requires = Some(packslip::model::Requires {
+            // No glibc meets this, so only the option keeps the gnu build.
+            glibc_min: Some("999.0".into()),
+            ..Default::default()
+        });
+        let artifacts = vec![
+            gnu_with_floor,
+            artifact("t-musl.tar.xz", "linux", "x86_64", Some("musl"), "tar.xz"),
+        ];
+        let gnu = HostPlatform::for_tool(&Platform::parse("linux-x64").unwrap(), Some("gnu"));
+        assert_eq!(
+            select_compatible_artifact(&artifacts, &gnu, None, false)
+                .await
+                .unwrap()
+                .name,
+            "t-gnu.tar.xz"
+        );
+    }
+
+    #[test]
+    fn tool_libc_option_is_validated_and_locked() {
+        let backend = PackslipBackend::from_arg(BackendArg::from("packslip:packslip.dev/tool"));
+        let request = |libc: &str| {
+            let raw: ToolVersionOptions = toml::from_str(&format!("libc = {libc}")).unwrap();
+            ToolRequest::new_with_options(
+                backend.ba.clone(),
+                "1.0.0",
+                raw,
+                crate::toolset::ToolSource::Unknown,
+            )
+            .unwrap()
+        };
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let options = backend
+            .resolve_lockfile_options(&request("\"glibc\""), &target)
+            .unwrap();
+        assert_eq!(options.get("libc").map(String::as_str), Some("gnu"));
+        let err = backend
+            .resolve_lockfile_options(&request("\"uclibc\""), &target)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid packslip `libc` option"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn selects_the_one_artifact_for_the_host() {
         let artifacts = vec![
             artifact("t-darwin-arm64.tar.xz", "darwin", "aarch64", None, "tar.xz"),
@@ -4476,6 +4972,7 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             os: "darwin".into(),
             arch: "aarch64".into(),
             libc: None,
+            strict_libc: false,
         };
         assert_eq!(
             select_artifact(&artifacts, &mac, None).unwrap().name,
@@ -4485,6 +4982,7 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             os: "windows".into(),
             arch: "x86_64".into(),
             libc: None,
+            strict_libc: false,
         };
         let err = select_artifact(&artifacts, &windows, None).unwrap_err();
         assert!(

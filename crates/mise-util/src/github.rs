@@ -323,7 +323,9 @@ const RELEASE_LIST_CACHE_VERSION: &str = "2";
 /// data cached before it.
 fn mirror_source(repo: &str) -> bool {
     // Not `prefer_offline`: offline runs should keep reading what was cached.
-    Settings::get().use_versions_host && !crate::versions_host::github_is_url_replaced(Some(repo))
+    Settings::get().use_versions_host
+        && !crate::versions_host::github_is_url_replaced(Some(repo))
+        && !crate::versions_host::github_repo_excluded(repo)
 }
 
 /// Whether the bounded prerelease fallback has found what it went looking for:
@@ -549,6 +551,11 @@ fn tags_cache_key(api_url: &str, repo: &str) -> String {
     )
 }
 
+fn api_tags_cache_key(repo: &str, list_all: bool) -> String {
+    let key = tags_cache_key(API_URL, repo);
+    if list_all { format!("{key}-all") } else { key }
+}
+
 /// `repo`'s whole release or tag list from mise-versions, one request for
 /// any number of entries. `None` sends the caller to the paged mirror
 /// endpoints, not straight to GitHub: they decide what a 404 means (a private
@@ -643,16 +650,81 @@ pub async fn list_release_versions(
     .await
 }
 
+/// Every release `repo` has within the release mirror's page budget, from the
+/// paged mirror first and GitHub only when the mirror cannot answer. Unlike
+/// [`list_releases_`] it does not stop at the first stable release, which in a
+/// monorepo may belong to an unrelated component.
+async fn list_releases_page_budget(repo: &str) -> Result<Vec<GithubRelease>> {
+    if mirrors_github_metadata(API_URL, repo) {
+        let mirrored = paginate_mirrored_releases(false, true, |page| {
+            crate::versions_host::github_releases(repo, page)
+        })
+        .await;
+        let listed = mirror_or_github(
+            &format!("GitHub releases of {repo}"),
+            mirrored,
+            async || list_release_pages_from_api(repo).await.map(Some),
+        )
+        .await?;
+        match listed {
+            Some(releases) => return Ok(releases),
+            None => ensure_private_repo_lookup(repo, &format!("GitHub repository {repo}"))?,
+        }
+    }
+    list_release_pages_from_api(repo).await
+}
+
+/// [`list_releases_page_budget`] from the GitHub API itself. GitHub's
+/// anonymous API rejects results beyond the first 1000 even when it supplies a
+/// next-page link, so the page count is always bounded, as the mirror's is.
+async fn list_release_pages_from_api(repo: &str) -> Result<Vec<GithubRelease>> {
+    let (mut url, mut releases, mut headers) = fetch_first_release_page(API_URL, repo).await?;
+    let mut pages_fetched = 1;
+    while let Some(next) = next_page(&headers) {
+        if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
+            break;
+        }
+        url = crate::http::resolve_pagination_url(&url, &next)?;
+        let request_headers = get_headers(&url, API_URL)?;
+        let (more, h) = crate::http::HTTP_FETCH
+            .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &request_headers)
+            .await?;
+        releases.extend(more);
+        headers = h;
+        pages_fetched += 1;
+    }
+    Ok(releases)
+}
+
 /// [`list_release_versions`] limited to the releases carrying an asset named
-/// `asset`, which mise-versions filters for itself.
+/// `asset`, which mise-versions filters for itself. The API fallback normally
+/// reads up to ten pages: unrelated stable releases must not stop discovery,
+/// nor may a recent match hide older candidates for release-age filtering.
 pub async fn list_release_versions_with_asset(
     repo: &str,
     asset: &str,
 ) -> Result<Vec<ReleaseVersion>> {
+    release_versions_with_asset(repo, asset, false).await
+}
+
+/// [`list_release_versions_with_asset`] fetched afresh, replacing the cached
+/// copy, for a caller whose release is missing from the listing it has.
+pub async fn refresh_release_versions_with_asset(
+    repo: &str,
+    asset: &str,
+) -> Result<Vec<ReleaseVersion>> {
+    release_versions_with_asset(repo, asset, true).await
+}
+
+async fn release_versions_with_asset(
+    repo: &str,
+    asset: &str,
+    refresh: bool,
+) -> Result<Vec<ReleaseVersion>> {
     // Cached like the unfiltered list, so a copy saved earlier can stand in
     // while mise-versions is temporarily unavailable.
     let key = format!(
-        "{}-versions-with-asset-{}",
+        "{}-versions-with-asset-paged-{}",
         repo.to_kebab_case(),
         crate::hash::hash_to_str(&(repo, asset, RELEASE_LIST_CACHE_VERSION, mirror_source(repo)))
     );
@@ -665,27 +737,47 @@ pub async fn list_release_versions_with_asset(
                 .with_fresh_duration(crate::network::fetch_remote_versions_cache(&Settings::get()))
                 .build()
         });
+    if refresh {
+        // Fetch before taking the lock: paging and retries are slow, and the
+        // cache map is shared by every repository.
+        let fetched = fetch_release_versions_with_asset(repo, asset).await;
+        let mut caches = RELEASE_VERSIONS_CACHE.write().await;
+        let cache = caches.get_mut(&key).unwrap();
+        return match fetched {
+            Ok(versions) => cache.refresh_async(|| async { Ok(versions) }).await,
+            Err(err) => stale_on_temporary_failure(cache, err),
+        };
+    }
     let caches = RELEASE_VERSIONS_CACHE.read().await;
     let cache = caches.get(&key).unwrap();
     cached_or_stale(cache, async || {
-        if mirrors_github_metadata(API_URL, repo)
-            && let Some(list) = whole_list(
-                repo,
-                crate::versions_host::GithubList::ReleasesWithAsset(asset),
-            )
-            .await
-            .filter(all_releases_dated)
-        {
-            return Ok(list.releases.into_iter().map(Into::into).collect());
-        }
-        Ok(list_releases_including_prereleases(repo)
-            .await?
-            .into_iter()
-            .filter(|r| r.assets.iter().any(|a| a.name == asset))
-            .map(Into::into)
-            .collect())
+        fetch_release_versions_with_asset(repo, asset).await
     })
     .await
+}
+
+async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Vec<ReleaseVersion>> {
+    if mirrors_github_metadata(API_URL, repo)
+        && let Some(list) = whole_list(
+            repo,
+            crate::versions_host::GithubList::ReleasesWithAsset(asset),
+        )
+        .await
+        .filter(all_releases_dated)
+    {
+        return Ok(list.releases.into_iter().map(Into::into).collect());
+    }
+
+    // Same page budget as the release mirror, rather than the generic
+    // listing's bounded search for any stable release. Kept separate from
+    // that listing and its cache, which may hold only the first page of a
+    // busy monorepo.
+    let releases = list_releases_page_budget(repo).await?;
+    Ok(releases
+        .into_iter()
+        .filter(|r| !r.draft && r.assets.iter().any(|a| a.name == asset))
+        .map(Into::into)
+        .collect())
 }
 
 /// The newest stable release in mise-versions' whole list of `repo`'s
@@ -960,14 +1052,12 @@ pub async fn attested_by_repository(owner: &str, repo: &str, attested: &[String]
     false
 }
 
-pub async fn list_tags(repo: &str) -> Result<Vec<String>> {
-    let key = tags_cache_key(API_URL, repo);
+pub async fn list_tags(repo: &str, list_all: bool) -> Result<Vec<String>> {
+    let list_all = list_all || *env::MISE_LIST_ALL_VERSIONS;
+    let key = api_tags_cache_key(repo, list_all);
     let cache = get_tags_cache(&key).await;
     let cache = cache.get(&key).unwrap();
-    cached_or_stale(cache, async || {
-        list_tags_(API_URL, repo, *env::MISE_LIST_ALL_VERSIONS).await
-    })
-    .await
+    cached_or_stale(cache, || list_tags_(API_URL, repo, list_all)).await
 }
 
 pub async fn list_tags_from_url(api_url: &str, repo: &str) -> Result<Vec<String>> {
@@ -1034,12 +1124,16 @@ async fn list_tags_from_api(api_url: &str, repo: &str, list_all: bool) -> Result
 /// mise-versions has no date for, and every tag when mise-versions is not the
 /// source, comes back with `date: None`; date those one at a time with
 /// [`tag_commit_date`], for the few versions a release-age cutoff decides on.
-pub async fn list_tags_with_known_dates(repo: &str) -> Result<Vec<GithubTagWithDate>> {
-    let key = tags_cache_key(API_URL, repo);
+pub async fn list_tags_with_known_dates(
+    repo: &str,
+    list_all: bool,
+) -> Result<Vec<GithubTagWithDate>> {
+    let list_all = list_all || *env::MISE_LIST_ALL_VERSIONS;
+    let key = api_tags_cache_key(repo, list_all);
     let cache = get_dated_tags_cache(&key).await;
     let cache = cache.get(&key).unwrap();
-    cached_or_stale(cache, async || {
-        list_tags_with_known_dates_(API_URL, repo, *env::MISE_LIST_ALL_VERSIONS).await
+    cached_or_stale(cache, || {
+        list_tags_with_known_dates_(API_URL, repo, list_all)
     })
     .await
 }
@@ -1419,6 +1513,7 @@ pub async fn get_release_with_versions_host(
         )
         .await
         .or_else(|err| stale_on_temporary_failure(cache, err))?;
+    ensure_release_tag(&release, repo, tag)?;
     remember_mirrored_assets([&release]);
     Ok(release)
 }
@@ -1447,6 +1542,7 @@ pub async fn get_release_for_url_with_versions_host(
         )
         .await
         .or_else(|err| stale_on_temporary_failure(cache, err))?;
+    ensure_release_tag(&release, repo, tag)?;
     remember_mirrored_assets([&release]);
     Ok(release)
 }
@@ -1493,9 +1589,10 @@ fn should_cache_release(release: &GithubRelease) -> bool {
 /// This is used by precompiled binary repos (e.g., jdx/ruby) where binaries may be
 /// rebuilt with different checksums while keeping the same upstream version.
 ///
-/// Note: this relies on `list_releases` which may only return the first page of results
-/// when `MISE_LIST_ALL_VERSIONS` is not set. For repos with many releases, older versions
-/// may not be found, falling back to the exact version tag via `get_release`.
+/// The release listing may hold only the first page of a busy repository, so a
+/// version whose build revisions are all older than that page is looked up in
+/// the whole release list (see [`find_unlisted_build_revision`]) before falling
+/// back to the exact version tag.
 #[cfg_attr(windows, allow(dead_code))]
 pub async fn get_release_with_build_revision_status(
     repo: &str,
@@ -1503,16 +1600,102 @@ pub async fn get_release_with_build_revision_status(
     use_versions_host: bool,
 ) -> Result<(GithubRelease, bool)> {
     let releases = list_releases(repo).await?;
-    match pick_best_numeric_build_revision(releases.clone(), version) {
-        Some(release) => Ok((release, true)),
-        None => match pick_best_build_revision(releases, version) {
-            Some(release) => Ok((release, false)),
-            None => Ok((
-                get_release_with_versions_host(repo, version, use_versions_host).await?,
-                false,
-            )),
-        },
+    pick_release_with_build_revision_status(releases, repo, version, use_versions_host, false).await
+}
+
+/// Like [`get_release_with_build_revision_status`] but also considers releases
+/// flagged `prerelease: true`, for repos that publish previews that way.
+#[cfg_attr(windows, allow(dead_code))]
+pub async fn get_release_including_prereleases_with_build_revision_status(
+    repo: &str,
+    version: &str,
+    use_versions_host: bool,
+) -> Result<(GithubRelease, bool)> {
+    let releases = list_releases_including_prereleases(repo).await?;
+    pick_release_with_build_revision_status(releases, repo, version, use_versions_host, true).await
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+async fn pick_release_with_build_revision_status(
+    releases: Vec<GithubRelease>,
+    repo: &str,
+    version: &str,
+    use_versions_host: bool,
+    include_prereleases: bool,
+) -> Result<(GithubRelease, bool)> {
+    if let Some(release) = pick_best_numeric_build_revision(releases.clone(), version) {
+        return Ok((release, true));
     }
+    if let Some(release) =
+        find_unlisted_build_revision(repo, version, use_versions_host, include_prereleases).await
+    {
+        return Ok((release, true));
+    }
+    match pick_best_build_revision(releases, version) {
+        Some(release) => Ok((release, false)),
+        None => Ok((
+            get_release_with_versions_host(repo, version, use_versions_host).await?,
+            false,
+        )),
+    }
+}
+
+/// The highest `{version}-N` build revision of `repo` when the release listing
+/// has none: that listing stops after the first page, and a version whose
+/// build revisions are all older than it would otherwise fall back to the bare
+/// version tag (jdx/ruby's `3.3.0-6` is its 103rd release). mise-versions'
+/// whole release list answers in one request; without it, up to the release
+/// mirror's page budget is read. A failure is logged and reported as `None`,
+/// leaving the caller where it was before this search.
+#[cfg_attr(windows, allow(dead_code))]
+async fn find_unlisted_build_revision(
+    repo: &str,
+    version: &str,
+    use_versions_host: bool,
+    include_prereleases: bool,
+) -> Option<GithubRelease> {
+    if use_versions_host
+        && mirrors_github_metadata(API_URL, repo)
+        && let Some(list) = whole_list(repo, crate::versions_host::GithubList::Releases).await
+    {
+        let tags = list
+            .releases
+            .iter()
+            .filter(|r| include_prereleases || !r.prerelease)
+            .map(|r| r.tag.as_str());
+        let tag = best_numeric_build_revision_tag(tags, version)?;
+        debug!("found build revision {tag} of {version} in the whole release list of {repo}");
+        return get_release_with_versions_host(repo, tag, use_versions_host)
+            .await
+            .inspect_err(|err| debug!("failed to fetch release {tag} of {repo}: {err:#}"))
+            .ok();
+    }
+    let releases = list_releases_page_budget(repo)
+        .await
+        .inspect_err(|err| debug!("failed to list the releases of {repo}: {err:#}"))
+        .ok()?;
+    let releases = releases
+        .into_iter()
+        .filter(|r| !r.draft && (include_prereleases || !r.prerelease))
+        .collect();
+    pick_best_numeric_build_revision(releases, version)
+}
+
+/// The `N` of a `{version}-N` build revision tag.
+#[cfg_attr(windows, allow(dead_code))]
+fn numeric_build_revision(tag: &str, version: &str) -> Option<u32> {
+    tag.strip_prefix(version)?.strip_prefix('-')?.parse().ok()
+}
+
+/// The tag with the highest numeric build revision of `version` among `tags`.
+#[cfg_attr(windows, allow(dead_code))]
+fn best_numeric_build_revision_tag<'a>(
+    tags: impl Iterator<Item = &'a str>,
+    version: &str,
+) -> Option<&'a str> {
+    tags.filter_map(|tag| Some((numeric_build_revision(tag, version)?, tag)))
+        .max_by_key(|(revision, _)| *revision)
+        .map(|(_, tag)| tag)
 }
 
 /// Select the highest numeric build revision for a given version.
@@ -1524,16 +1707,9 @@ fn pick_best_numeric_build_revision(
     releases: Vec<GithubRelease>,
     version: &str,
 ) -> Option<GithubRelease> {
-    let prefix = format!("{version}-");
     releases
         .into_iter()
-        .filter_map(|r| {
-            let revision = r
-                .tag_name
-                .strip_prefix(&prefix)
-                .and_then(|suffix| suffix.parse::<u32>().ok())?;
-            Some((revision, r))
-        })
+        .filter_map(|r| Some((numeric_build_revision(&r.tag_name, version)?, r)))
         .max_by_key(|(revision, _)| *revision)
         .map(|(_, release)| release)
 }
@@ -1603,9 +1779,28 @@ async fn get_release_from_api(api_url: &str, repo: &str, tag: &str) -> Result<Gi
         )
     };
     let headers = get_headers(&url, api_url)?;
-    crate::http::HTTP_FETCH
+    let release: GithubRelease = crate::http::HTTP_FETCH
         .json_with_headers(url, &headers)
-        .await
+        .await?;
+    ensure_release_tag(&release, repo, tag)?;
+    Ok(release)
+}
+
+/// The version installed, and what is verified for it (the registry's
+/// `attestations_since`, the SLSA source tag), follow the release's tag. The
+/// host answering can be a `url_replacements` mirror, so an answer for another
+/// tag is refused before anything caches it, as mise-versions' answers are in
+/// `versions_host::github_release`, and again when it is read from the cache,
+/// which a release written before this check may be in.
+fn ensure_release_tag(release: &GithubRelease, repo: &str, tag: &str) -> Result<()> {
+    if !crate::versions_host::valid_github_release_tag(release, tag) {
+        bail!(
+            "refusing GitHub release {}: the API was asked for {repo}@{tag}; \
+             check the host `url_replacements` sends api.github.com to",
+            release.tag_name
+        );
+    }
+    Ok(())
 }
 
 fn is_public_github_api_base(api_url: &str) -> bool {
@@ -1777,6 +1972,9 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
     }
 }
 
+/// Max retries a browser asset request gets before switching to the API endpoint.
+pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
+
 /// Pick which URL to use for a GitHub download.
 ///
 /// Public repositories serve release assets, archives, and raw content at their browser-facing
@@ -1786,10 +1984,55 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
 /// required by release assets or repository content. Shared by GitHub-backed installers so they
 /// resolve private downloads consistently.
 pub async fn pick_reachable_asset_url(browser_url: &str, api_url: &str) -> String {
+    pick_reachable_url(browser_url, api_url, async {
+        crate::http::HTTP
+            .head_without_netrc(browser_url, BROWSER_ASSET_MAX_RETRIES)
+            .await
+    })
+    .await
+}
+
+/// [`pick_reachable_asset_url`] for a file a release links to, which a third
+/// party chose: the probe carries `headers(browser_url)`, the forge credentials
+/// the request for the file is meant to carry, and none of the credentials the
+/// HTTP client adds by host alone, as the request itself does. They are built
+/// only for a probe, and a browser URL they cannot be built for, such as an
+/// empty or malformed one, falls back to the API URL as a failed probe does.
+/// Offline, they are not built at all: finding a token can refresh it over the
+/// network, and the probe would be refused anyway.
+pub async fn pick_reachable_release_link_url(
+    browser_url: &str,
+    api_url: &str,
+    headers: impl FnOnce(&str) -> Result<HeaderMap>,
+) -> String {
+    pick_reachable_url(browser_url, api_url, async {
+        eyre::ensure!(
+            !crate::network::offline(&Settings::get()),
+            "offline mode is enabled"
+        );
+        let headers = headers(browser_url)?;
+        crate::http::HTTP
+            .head_without_netrc_or_host_auth(browser_url, &headers, BROWSER_ASSET_MAX_RETRIES)
+            .await
+    })
+    .await
+}
+
+/// Runs `probe`, a HEAD of `browser_url`, unless the two URLs are the same.
+async fn pick_reachable_url(
+    browser_url: &str,
+    api_url: &str,
+    probe: impl Future<Output = Result<reqwest::Response>>,
+) -> String {
     if browser_url == api_url {
         return browser_url.to_string();
     }
-    match crate::http::HTTP.head_without_netrc(browser_url).await {
+    // The API asset endpoint is the alternative, so one retry is all a flaky
+    // browser URL gets. The full `http_retries` budget (minutes at high
+    // settings) is for the download itself. When github.com's edge answers 5xx
+    // for a URL, it tends to keep doing so while the API endpoint still serves
+    // the file.
+    match probe.await {
         Ok(resp) => {
             let is_html = resp
                 .headers()
@@ -2136,23 +2379,33 @@ pub fn token_source_for_token(host: &str, token: &str) -> Option<TokenSource> {
 /// 6. gh CLI token (from `hosts.yml`)
 /// 7. `git credential fill` (if enabled)
 pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
-    resolve_token_inner(host, true)
+    resolve_token_inner(host, true, None)
 }
 
 /// Git already runs its configured helpers; do not recursively invoke them.
 pub fn resolve_token_for_git(host: &str) -> Option<(String, TokenSource)> {
-    resolve_token_inner(host, false)
+    resolve_token_inner(host, false, None)
 }
 
-fn resolve_token_inner(host: &str, use_git_credentials: bool) -> Option<(String, TokenSource)> {
+/// `url` is the request the token is for, when the caller has one; safe mode then
+/// withholds the token by that request's origin rather than by `host` alone.
+fn resolve_token_inner(
+    host: &str,
+    use_git_credentials: bool,
+    url: Option<&url::Url>,
+) -> Option<(String, TokenSource)> {
     let settings = Settings::get();
 
     if is_github_release_asset_host(host) {
         return None;
     }
 
-    // A host that project config named in safe mode; see `untrusted_hosts`.
-    if crate::untrusted_hosts::forge_token_denied(host) {
+    // An origin that project config named in safe mode; see `untrusted_hosts`.
+    let forge = crate::untrusted_hosts::Forge::GitHub;
+    if match url {
+        Some(url) => crate::untrusted_hosts::forge_token_denied_at(forge, url),
+        None => crate::untrusted_hosts::forge_token_denied(forge, host),
+    } {
         return None;
     }
 
@@ -2227,7 +2480,7 @@ fn resolve_token_inner(host: &str, use_git_credentials: bool) -> Option<(String,
     // 7. git credential fill
     if use_git_credentials && settings.github.use_git_credentials {
         for lookup_host in &lookup_hosts {
-            if let Some(token) = tokens::get_git_credential_token("github", lookup_host) {
+            if let Some(token) = tokens::get_git_credential_token("github", lookup_host, url) {
                 return Some((token, TokenSource::GitCredential));
             }
         }
@@ -2244,7 +2497,7 @@ pub fn resolve_token_for_api_url(api_url: &str) -> Option<String> {
         .as_ref()
         .and_then(|u| u.host_str())
         .unwrap_or("api.github.com");
-    resolve_token(host).map(|(t, _)| t)
+    resolve_token_inner(host, true, parsed.as_ref()).map(|(t, _)| t)
 }
 
 /// Headers for a GitHub request to `url`. `api_url` is the API base URL the
@@ -2258,7 +2511,7 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
 
     if may_send_token(&url, api_url) {
         let host = url.host_str().unwrap_or("github.com");
-        if let Some((token, source)) = resolve_token(host) {
+        if let Some((token, source)) = resolve_token_inner(host, true, Some(&url)) {
             remember_token_source(host, &token, source);
             headers.insert(
                 reqwest::header::AUTHORIZATION,
@@ -2274,10 +2527,12 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
     }
 
     // Not an API URL, so the block above skipped it, but a private repository's
-    // raw file still needs the token.
+    // raw file still needs the token. The lookup is by GitHub's own host, and
+    // the request's scheme and port go to the credential helpers.
     if !is_github_api_url(&url)
         && is_github_raw_content_url(&url)
-        && let Some((token, source)) = resolve_token("raw.githubusercontent.com")
+        && let Some((token, source)) =
+            resolve_token_inner("raw.githubusercontent.com", true, Some(&url))
     {
         remember_token_source("raw.githubusercontent.com", &token, source);
         headers.insert(
@@ -2286,20 +2541,27 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
         );
     }
 
-    if is_github_api_url(&url) && url.path().contains("/releases/assets/") {
+    headers.extend(media_type_headers(&url));
+    Ok(headers)
+}
+
+/// The headers [`get_headers`] sends that carry no credential: the media type a
+/// release asset or a file's contents is asked for in.
+pub fn media_type_headers(url: &url::Url) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if is_github_api_url(url) && url.path().contains("/releases/assets/") {
         headers.insert(
             "accept",
             HeaderValue::from_static("application/octet-stream"),
         );
-    } else if is_github_api_url(&url) && url.path().contains("/contents/") {
+    } else if is_github_api_url(url) && url.path().contains("/contents/") {
         // https://docs.github.com/en/rest/repos/contents#custom-media-types-for-repository-contents
         headers.insert(
             "accept",
             HeaderValue::from_static("application/vnd.github.raw"),
         );
     }
-
-    Ok(headers)
+    headers
 }
 
 // ── github_tokens.toml ──────────────────────────────────────────────
@@ -2396,7 +2658,7 @@ fn gh_native_hosts_paths() -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn read_gh_hosts() -> Option<HashMap<String, String>> {
+fn read_gh_host_entries() -> Option<HashMap<String, GhHostEntry>> {
     let hosts_path = gh_hosts_path()?;
     let contents = match std::fs::read_to_string(&hosts_path) {
         Ok(c) => c,
@@ -2405,27 +2667,77 @@ fn read_gh_hosts() -> Option<HashMap<String, String>> {
             return None;
         }
     };
-    let hosts: HashMap<String, GhHostEntry> = match crate::yaml::from_str(&contents) {
-        Ok(h) => h,
+    match crate::yaml::from_str(&contents) {
+        Ok(h) => Some(h),
         Err(e) => {
             debug!(
                 "failed to parse gh hosts.yml at {}: {e}",
                 hosts_path.display()
             );
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn read_gh_hosts() -> Option<HashMap<String, String>> {
     Some(
-        hosts
+        read_gh_host_entries()?
             .into_iter()
-            .filter_map(|(host, entry)| entry.oauth_token.map(|token| (host, token)))
+            .filter_map(|(host, entry)| {
+                entry
+                    .oauth_token
+                    .filter(|token| !token.trim().is_empty())
+                    .map(|token| (host, token))
+            })
             .collect(),
     )
+}
+
+/// Whether gh is logged in to `host` but keeps the token out of `hosts.yml`.
+///
+/// `gh auth login` stores the token in the system keyring (macOS Keychain, Windows Credential
+/// Manager) when one is available, leaving only the user in `hosts.yml`. mise does not run
+/// `gh auth token` on its own, so it finds no token. Callers use this to explain an empty
+/// result; it never runs gh.
+pub fn gh_token_in_keyring(host: &str) -> bool {
+    // Hosts `resolve_token` never looks a token up for: a hint could not change the result.
+    if !Settings::get().github.gh_cli_tokens
+        || is_github_release_asset_host(host)
+        || crate::untrusted_hosts::forge_token_denied(crate::untrusted_hosts::Forge::GitHub, host)
+    {
+        return false;
+    }
+    let Some(hosts) = read_gh_host_entries() else {
+        return false;
+    };
+    // The same hosts `resolve_token` reads, so an alias like `api.github.com` gets the hint too.
+    token_lookup_hosts(host)
+        .into_iter()
+        .filter_map(|lookup_host| hosts.get(lookup_host))
+        .any(GhHostEntry::has_user_without_token)
 }
 
 #[derive(Deserialize)]
 struct GhHostEntry {
     oauth_token: Option<String>,
+    // Any YAML value, so an unexpected type here cannot make the whole file fail to parse and
+    // hide the tokens of other hosts.
+    user: Option<crate::yaml::Value>,
+}
+
+impl GhHostEntry {
+    fn has_user_without_token(&self) -> bool {
+        let has_user = self
+            .user
+            .as_ref()
+            .and_then(crate::yaml::Value::as_str)
+            .is_some_and(|user| !user.trim().is_empty());
+        let has_token = self
+            .oauth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        has_user && !has_token
+    }
 }
 
 /// Serializes env-var mutations across every test module that touches GitHub token

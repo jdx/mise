@@ -4,6 +4,8 @@ use crate::file::display_path;
 use crate::git::Git;
 use crate::lock_file::LockFile;
 use crate::plugins::PluginType;
+use crate::semver::version_sort_key;
+
 use crate::toolset::tool_version_options::strip_options_credentials;
 use crate::toolset::{EPHEMERAL_OPT_KEYS, parse_tool_options};
 use crate::{dirs, env, file, runtime_symlinks};
@@ -13,7 +15,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
-use versions::Versioning;
 
 /// Normalize a version string for sorting by stripping leading 'v' or 'V' prefix.
 /// This ensures "v1.0.0" and "1.0.0" are sorted together correctly.
@@ -29,28 +30,8 @@ fn normalize_version_for_sort(v: &str) -> &str {
 pub(crate) fn sort_versions(versions: &mut [String]) {
     versions.sort_by_cached_key(|v| {
         let normalized = normalize_version_for_sort(v);
-        (
-            Versioning::new(normalized),
-            build_metadata_key(normalized),
-            v.to_string(),
-        )
+        (version_sort_key(normalized), v.to_string())
     });
-}
-
-/// Orders versions that `Versioning` treats as equal because they differ only
-/// in the build metadata after a `+`, such as Java's `temurin-25.0.4+7.0.LTS`
-/// and `temurin-25.0.4+101.0.LTS`. Numeric segments compare as numbers, so
-/// build 101 follows build 7 instead of preceding it as text.
-fn build_metadata_key(v: &str) -> Vec<(bool, u64, String)> {
-    let Some((_, meta)) = v.split_once('+') else {
-        return vec![];
-    };
-    meta.split('.')
-        .map(|seg| match seg.parse::<u64>().ok() {
-            Some(n) => (false, n, String::new()),
-            None => (true, 0, seg.to_string()),
-        })
-        .collect()
 }
 
 type InstallStatePlugins = BTreeMap<String, PluginType>;
@@ -129,11 +110,83 @@ static INSTALL_STATE_TOOLS: Mutex<Option<Arc<InstallStateTools>>> = Mutex::new(N
 /// Per-tool results loaded without a full installs scan. `None` records a
 /// known-absent tool so repeated lookups of uninstalled tools stay cheap.
 /// Superseded by INSTALL_STATE_TOOLS once a full scan has run.
+/// What one check of an install path depends on: the path, the tool, the
+/// version's state key (which names its incomplete marker) and whether a
+/// runtime symlink counts.
+pub(crate) type InstalledCheck = (PathBuf, Arc<BackendArg>, String, bool);
+
+/// Whether each install path checked so far holds a complete installation.
+/// Building an environment asks this of every tool several times, and each
+/// answer costs a handful of file checks.
+static INSTALLED_CHECKS: InstalledChecks = InstalledChecks::new();
+
+struct InstalledChecks(Mutex<InstalledAnswers>);
+
+struct InstalledAnswers {
+    /// How many times the answers were forgotten.
+    forgotten: u64,
+    answers: Option<HashMap<InstalledCheck, bool>>,
+}
+
+impl InstalledChecks {
+    const fn new() -> Self {
+        Self(Mutex::new(InstalledAnswers {
+            forgotten: 0,
+            answers: None,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InstalledAnswers> {
+        self.0.lock().expect("INSTALLED_CHECKS lock failed")
+    }
+
+    fn check(&self, key: InstalledCheck, check: impl FnOnce() -> bool) -> bool {
+        let forgotten = {
+            let remembered = self.lock();
+            if let Some(installed) = remembered.answers.as_ref().and_then(|a| a.get(&key)) {
+                return *installed;
+            }
+            remembered.forgotten
+        };
+        let installed = check();
+        let mut remembered = self.lock();
+        // A change that landed while `check` ran forgot the answers, and this
+        // one may predate it.
+        if remembered.forgotten == forgotten {
+            remembered
+                .answers
+                .get_or_insert_default()
+                .insert(key, installed);
+        }
+        installed
+    }
+
+    fn forget(&self) {
+        let mut remembered = self.lock();
+        remembered.forgotten += 1;
+        remembered.answers = None;
+    }
+}
+
+/// The remembered answer for `key`, or the one `check` gives.
+pub(crate) fn installed_check(key: InstalledCheck, check: impl FnOnce() -> bool) -> bool {
+    INSTALLED_CHECKS.check(key, check)
+}
+
+/// Forgets every remembered install check. Anything that installs, removes or
+/// marks a version calls this, so the next check reads the disk again.
+pub(crate) fn forget_installed_checks() {
+    INSTALLED_CHECKS.forget();
+}
+
 static INSTALL_STATE_TOOL_MEMO: Mutex<Option<HashMap<String, Option<InstallStateTool>>>> =
     Mutex::new(None);
 /// Memoized read of the consolidated root manifest, for per-tool lookups.
 static ROOT_MANIFEST_MEMO: Mutex<Option<Arc<Manifest>>> = Mutex::new(None);
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
+/// Bumped by every reset. A per-tool scan that began before a reset read the disk
+/// before whatever made the reset necessary, so it must not repopulate the memo.
+static RESET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn shared_install_dirs_for_scan() -> Vec<PathBuf> {
     if crate::config::settings::is_loaded() {
@@ -207,7 +260,10 @@ fn clean_root_manifest(raw: &Manifest) -> (Manifest, bool) {
 }
 
 fn read_raw_manifest_from(path: &Path) -> Manifest {
-    match file::read_to_string(path) {
+    // The manifest is missing until the first install. `std::fs` builds no
+    // eyre error for that, so no backtrace is resolved for it either.
+    trace!("cat {}", display_path(path));
+    match std::fs::read_to_string(path) {
         std::result::Result::Ok(body) => match toml::from_str(&body) {
             std::result::Result::Ok(m) => m,
             Err(err) => {
@@ -241,10 +297,9 @@ fn write_manifest_to(path: &Path, manifest: &Manifest) -> Result<()> {
 /// A tool's own manifest, without credentials. A file that holds them is
 /// rewritten without them (best effort).
 fn read_tool_manifest_from(path: &Path) -> Option<ManifestTool> {
-    if !path.exists() {
-        return None;
-    }
-    match file::read_to_string(path) {
+    // Most tool directories have no manifest. The plain read fails cheaply
+    // for those, where `file::read_to_string` would build a report to drop.
+    match std::fs::read_to_string(path) {
         std::result::Result::Ok(body) if body.trim().is_empty() => None,
         std::result::Result::Ok(body) => match toml::from_str::<ManifestTool>(&body) {
             std::result::Result::Ok(m) if m.has_credentials() => {
@@ -371,15 +426,17 @@ fn load_plugins() -> MutexResult<InstallStatePlugins> {
 /// `tool_dir_name` keys the incomplete markers. Install writes them under the
 /// tool's short name, which a manifest can map to a differently named dir.
 fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
-    if !dir.exists() {
-        return Ok(vec![]);
-    }
+    let entries = match dir.read_dir() {
+        std::result::Result::Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(err) => return Err(err.into()),
+    };
     // One pass, deciding from the entry's own file type so a plain version
     // directory costs no syscalls beyond the incomplete-marker check. Only links
     // are resolved: a runtime symlink (`latest` -> `./1.2.3`) names another
     // version, and on Windows those are files, which are never kept anyway.
     let mut versions = vec![];
-    for entry in dir.read_dir()? {
+    for entry in entries {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -742,30 +799,43 @@ pub(crate) fn get_tool(short: &str) -> Option<InstallStateTool> {
             return hit.clone();
         }
     }
-    let tool = load_tool(raw);
-    // The disk read above runs without the memo lock, so add_tool_version may
-    // have landed meanwhile. Neither side is authoritative: this one scanned
-    // every version on disk, that one knows about an install that may have
-    // completed after the scan. Picking either loses versions, so merge.
-    let mut memo = INSTALL_STATE_TOOL_MEMO
-        .lock()
-        .expect("INSTALL_STATE_TOOL_MEMO lock failed");
-    match memo
-        .get_or_insert_with(Default::default)
-        .entry(short.to_string())
-    {
-        std::collections::hash_map::Entry::Vacant(v) => v.insert(tool).clone(),
-        std::collections::hash_map::Entry::Occupied(mut o) => {
-            match (o.get_mut(), tool) {
-                (Some(recorded), Some(scanned)) => merge_scanned_into(recorded, scanned),
-                (slot, Some(scanned)) if slot.is_none() => *slot = Some(scanned),
-                // A scan that found nothing does not disprove an install that
-                // was just recorded.
-                _ => {}
+    // A reset during the scan means it may predate whatever made the reset necessary, so
+    // scan again rather than cache or return it. Resets are rare; give up after a few.
+    for attempt in 0.. {
+        let generation = RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let tool = load_tool(raw);
+        // The disk read above runs without the memo lock, so add_tool_version may
+        // have landed meanwhile. Neither side is authoritative: this one scanned
+        // every version on disk, that one knows about an install that may have
+        // completed after the scan. Picking either loses versions, so merge.
+        let mut memo = INSTALL_STATE_TOOL_MEMO
+            .lock()
+            .expect("INSTALL_STATE_TOOL_MEMO lock failed");
+        if RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            if attempt < 3 {
+                continue;
             }
-            o.get().clone()
+            // Still resetting: hand the scan to this caller, but do not cache it.
+            return tool;
         }
+        return match memo
+            .get_or_insert_with(Default::default)
+            .entry(short.to_string())
+        {
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(tool).clone(),
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                match (o.get_mut(), tool) {
+                    (Some(recorded), Some(scanned)) => merge_scanned_into(recorded, scanned),
+                    (slot, Some(scanned)) if slot.is_none() => *slot = Some(scanned),
+                    // A scan that found nothing does not disprove an install that
+                    // was just recorded.
+                    _ => {}
+                }
+                o.get().clone()
+            }
+        };
     }
+    unreachable!("the retry loop returns")
 }
 
 /// Add the scan of directory `dir_name` to `tools`. Two directories can record
@@ -878,7 +948,7 @@ fn merge_plugin_tools(tools: &mut InstallStateTools, plugins: &InstallStatePlugi
             PluginType::Asdf => format!("asdf:{short}"),
             PluginType::Vfox => format!("vfox:{short}"),
             PluginType::VfoxBackend => short.clone(),
-            PluginType::Package => continue,
+            PluginType::Package | PluginType::BootstrapSettings => continue,
         };
         let tool = tools
             .entry(short.clone())
@@ -1127,16 +1197,50 @@ pub(crate) fn add_tool_version(ba: &BackendArg, install_path: &Path, version: &s
             *tools = Some(Arc::new(next_tools));
         }
     }
-    let mut memo = INSTALL_STATE_TOOL_MEMO
-        .lock()
-        .expect("INSTALL_STATE_TOOL_MEMO lock failed");
-    let entry = memo
-        .get_or_insert_with(Default::default)
-        .entry(short.clone())
-        .or_insert(None);
-    match entry {
-        Some(tool) => update(tool),
-        None => *entry = Some(new_tool()),
+    // A memo entry created here from the new version alone would shadow the versions
+    // already installed, which a reset leaves nobody to have read. Scan for them first,
+    // outside the memo lock like `get_tool`; the new install is on disk by now. A reset
+    // between the check, the scan and the insert makes both stale, so start over.
+    for attempt in 0.. {
+        let generation = RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let has_entry = INSTALL_STATE_TOOL_MEMO
+            .lock()
+            .expect("INSTALL_STATE_TOOL_MEMO lock failed")
+            .as_ref()
+            .is_some_and(|memo| memo.get(&short).is_some_and(Option::is_some));
+        let scanned = if has_entry {
+            None
+        } else {
+            load_tool(&ba.short)
+        };
+        let mut memo = INSTALL_STATE_TOOL_MEMO
+            .lock()
+            .expect("INSTALL_STATE_TOOL_MEMO lock failed");
+        if RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            if attempt < 3 {
+                continue;
+            }
+            // Still resetting: leave the memo empty. The install is on disk, so the
+            // next `get_tool` scans it, rather than finding an entry of this version alone.
+            return;
+        }
+        let entry = memo
+            .get_or_insert_with(Default::default)
+            .entry(short.clone())
+            .or_insert(None);
+        match entry {
+            Some(tool) => update(tool),
+            None => {
+                *entry = Some(match scanned {
+                    Some(mut tool) => {
+                        update(&mut tool);
+                        tool
+                    }
+                    None => new_tool(),
+                })
+            }
+        }
+        return;
     }
 }
 
@@ -1230,10 +1334,18 @@ fn credential_named_dir(short: &str) -> Option<String> {
 /// Only that one directory directly under the installs directory is touched,
 /// symlinks are removed rather than followed, and a removal that fails is a
 /// warning: the install under the tool's own directory is what gets used.
+///
+/// `short` can come from a config file that is not trusted, and a directory
+/// name drops every separator of the name it was made from, so the name alone
+/// can just as well be the directory of another tool. Nothing is removed
+/// unless install state records the directory as this tool.
 pub(crate) fn remove_credential_named_installs(short: &str) {
     let Some(named) = credential_named_dir(short) else {
         return;
     };
+    if !dir_is_recorded_as(&dirs::INSTALLS, &named, short) {
+        return;
+    }
     let clean = crate::backend::tool_directory_name(short);
     let clean_dir = dirs::INSTALLS.join(&clean);
     remove_credential_named_installs_in(
@@ -1243,6 +1355,28 @@ pub(crate) fn remove_credential_named_installs(short: &str) {
         &[mise_util::dirs::shims(), mise_util::dirs::system_shims()],
         &|version| claim_complete_install(&clean, &clean_dir.join(version), version),
     );
+}
+
+/// Whether install state records the directory `dir_name` under `installs` as
+/// an install of `short`, in whichever spelling: by its own manifest, then the
+/// consolidated one, then legacy metadata, as a scan identifies a directory.
+/// One that nothing records is the tool its name says, so it never matches.
+fn dir_is_recorded_as(installs: &Path, dir_name: &str, short: &str) -> bool {
+    let dir = installs.join(dir_name);
+    // Usually there is no such directory, and then nothing is read.
+    if !dir.is_dir() {
+        return false;
+    }
+    let recorded = read_tool_manifest_from(&dir.join(".mise.backend.toml"))
+        .or_else(|| read_manifest_from(&installs.join(".mise-installs.toml")).remove(dir_name))
+        .map(|mt| mt.short)
+        .or_else(|| {
+            (installs == &**dirs::INSTALLS)
+                .then(|| read_legacy_backend_meta(dir_name))
+                .flatten()
+                .map(|(short, ..)| short)
+        });
+    recorded.is_some_and(|recorded| state_short(&recorded) == state_short(short))
 }
 
 /// Locks for the install of `version` under the tool's own directory, held
@@ -1371,10 +1505,11 @@ fn persistent_opts(ba: &BackendArg) -> BTreeMap<String, toml::Value> {
     // up, synced between machines and left group-readable, so a live credential
     // must not reach them. It can: a registry URL authenticates as basic-auth
     // userinfo (mise's gem `source` option, for one), the http backend's
-    // `headers` carry a bearer token, and templating the token in from the
-    // environment does not help, because rendering happens before the value is
-    // stored. The rest of a URL is kept, since it is genuine identity: which
-    // registry a tool came from is worth recording.
+    // `headers` carry a bearer token, `npm_args` can set a registry's
+    // `_authToken`, and templating the token in from the environment does not
+    // help, because rendering happens before the value is stored. The rest of
+    // a URL is kept, since it is genuine identity: which registry a tool came
+    // from is worth recording.
     match ba.opts.as_ref() {
         Some(o) => strip_options_credentials(
             o.opts
@@ -1499,6 +1634,7 @@ pub(crate) fn mark_incomplete(ba: &BackendArg, v: &str) -> Result<()> {
     // one ending in `nul`. Unwrapped it was a bare `The system cannot find the
     // path specified. (os error 3)` naming neither the file nor the operation.
     file::create(&path)?;
+    forget_installed_checks();
     Ok(())
 }
 
@@ -1593,6 +1729,14 @@ pub(crate) fn lock_tool_version_with_notice(
 }
 
 pub fn clear_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
+    let cleared = remove_incomplete_marker(ba, v);
+    // After the removal, failed or not: a check made while the marker was
+    // still there must not be remembered past it.
+    forget_installed_checks();
+    cleared
+}
+
+fn remove_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
     let tool_dir_name = marker_dir_name(ba);
     let marker = incomplete_marker(tool_dir_name, v);
     remove_marker(&marker)?;
@@ -1605,7 +1749,9 @@ pub fn clear_incomplete_marker(ba: &BackendArg, v: &str) -> Result<()> {
 
 /// Drops every incomplete marker of `ba`, for a purge that removes all its versions.
 pub(crate) fn clear_incomplete_markers(ba: &BackendArg) -> Result<()> {
-    file::remove_all(incomplete_markers_dir(marker_dir_name(ba)))
+    let cleared = file::remove_all(incomplete_markers_dir(marker_dir_name(ba)));
+    forget_installed_checks();
+    cleared
 }
 
 fn remove_marker(path: &Path) -> Result<()> {
@@ -1658,16 +1804,25 @@ pub(crate) fn read_checksum(install_path: &Path) -> Option<String> {
     }
 }
 
+/// Clear the per-tool memo and bump the generation in one critical section, after the
+/// manifest memos a scan reads are gone. A scan that inserted before this is cleared;
+/// one that checks the generation after it is not cached.
+fn clear_tool_memo() {
+    let mut memo = INSTALL_STATE_TOOL_MEMO
+        .lock()
+        .expect("INSTALL_STATE_TOOL_MEMO lock failed");
+    *memo = None;
+    RESET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn reset() {
+    RESET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *INSTALL_STATE_PLUGINS
         .lock()
         .expect("INSTALL_STATE_PLUGINS lock failed") = None;
     *INSTALL_STATE_TOOLS
         .lock()
         .expect("INSTALL_STATE_TOOLS lock failed") = None;
-    *INSTALL_STATE_TOOL_MEMO
-        .lock()
-        .expect("INSTALL_STATE_TOOL_MEMO lock failed") = None;
     *ROOT_MANIFEST_MEMO
         .lock()
         .expect("ROOT_MANIFEST_MEMO lock failed") = None;
@@ -1677,16 +1832,16 @@ pub(crate) fn reset() {
     *SHARED_MANIFEST_MEMO
         .lock()
         .expect("SHARED_MANIFEST_MEMO lock failed") = None;
+    clear_tool_memo();
     super::tool_version::reset_install_path_cache();
+    forget_installed_checks();
 }
 
 pub fn reset_tools() {
+    RESET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *INSTALL_STATE_TOOLS
         .lock()
         .expect("INSTALL_STATE_TOOLS lock failed") = None;
-    *INSTALL_STATE_TOOL_MEMO
-        .lock()
-        .expect("INSTALL_STATE_TOOL_MEMO lock failed") = None;
     *ROOT_MANIFEST_MEMO
         .lock()
         .expect("ROOT_MANIFEST_MEMO lock failed") = None;
@@ -1696,7 +1851,9 @@ pub fn reset_tools() {
     *SHARED_MANIFEST_MEMO
         .lock()
         .expect("SHARED_MANIFEST_MEMO lock failed") = None;
+    clear_tool_memo();
     super::tool_version::reset_install_path_cache();
+    forget_installed_checks();
 }
 
 #[cfg(test)]
@@ -1714,6 +1871,60 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use versions::Versioning;
+
+    fn installed_check_key(path: &str) -> super::InstalledCheck {
+        (
+            path.into(),
+            std::sync::Arc::new(BackendArg::from("tiny")),
+            "1.0.0".to_string(),
+            true,
+        )
+    }
+
+    #[test]
+    fn an_install_check_is_made_once_until_it_is_forgotten() {
+        let checks = super::InstalledChecks::new();
+        let made = std::cell::Cell::new(0);
+        let check = |installed| {
+            checks.check(installed_check_key("/installs/tiny/1.0.0"), || {
+                made.set(made.get() + 1);
+                installed
+            })
+        };
+
+        assert!(check(true));
+        // The remembered answer, not the new one.
+        assert!(check(false));
+        assert_eq!(made.get(), 1);
+
+        checks.forget();
+        assert!(!check(false));
+        assert_eq!(made.get(), 2);
+    }
+
+    #[test]
+    fn an_install_check_is_remembered_per_path_and_symlink_rule() {
+        let checks = super::InstalledChecks::new();
+        let mut through_links = installed_check_key("/installs/tiny/1.0.0");
+        through_links.3 = false;
+
+        assert!(checks.check(installed_check_key("/installs/tiny/1.0.0"), || true));
+        assert!(!checks.check(installed_check_key("/installs/tiny/1"), || false));
+        assert!(!checks.check(through_links, || false));
+    }
+
+    #[test]
+    fn an_install_check_overtaken_by_a_change_is_not_remembered() {
+        let checks = super::InstalledChecks::new();
+        let key = || installed_check_key("/installs/tiny/1.0.0");
+
+        // The version is removed while the check that found it is running.
+        assert!(checks.check(key(), || {
+            checks.forget();
+            true
+        }));
+        assert!(!checks.check(key(), || false));
+    }
 
     #[test]
     fn sort_versions_orders_build_metadata_numerically() {
@@ -2206,7 +2417,7 @@ explicit_backend = true
 
 #[cfg(test)]
 mod credential_tests {
-    use super::{credential_named_dir, persistent_opts};
+    use super::{BTreeMap, credential_named_dir, persistent_opts, strip_options_credentials};
     use crate::args::BackendArg;
     use crate::toolset::ToolVersionOptions;
     use crate::toolset::tool_version_options::strip_option_credentials as strip_url_credentials;
@@ -2432,6 +2643,58 @@ mod credential_tests {
         assert!(elsewhere.join("1.0.0").is_dir());
     }
 
+    /// A directory is the credential-named copy of a tool only when install
+    /// state records it as that tool. The name alone says nothing: a key from
+    /// any config file can be written so that it names the directory of
+    /// another tool (`://github@docker-compose` names `github-docker-compose`,
+    /// next to `docker-compose`).
+    #[test]
+    fn a_directory_recorded_as_another_tool_is_not_a_credential_named_copy() {
+        use super::dir_is_recorded_as;
+        let tmp = tempfile::tempdir().unwrap();
+        let installs = tmp.path();
+        let root = installs.join(".mise-installs.toml");
+
+        let key = "://github@docker-compose";
+        let named = credential_named_dir(key).unwrap();
+        assert_eq!(named, "github-docker-compose");
+        assert_eq!(crate::backend::tool_directory_name(key), "docker-compose");
+        assert!(!dir_is_recorded_as(installs, &named, key), "no directory");
+        std::fs::create_dir_all(installs.join(&named).join("2.29.1")).unwrap();
+        assert!(!dir_is_recorded_as(installs, &named, key), "no record");
+        std::fs::write(
+            &root,
+            format!("[{named}]\nshort = \"github:docker/compose\"\n"),
+        )
+        .unwrap();
+        assert!(!dir_is_recorded_as(installs, &named, key));
+        std::fs::write(
+            installs.join(&named).join(".mise.backend.toml"),
+            "short = \"github:docker/compose\"\n",
+        )
+        .unwrap();
+        assert!(!dir_is_recorded_as(installs, &named, key));
+
+        // What an older mise left behind for a tool it named with credentials,
+        // whether or not the record has been rewritten without them since.
+        let short = "cargo:https://bot:t0ken@host/acme/tool.git";
+        let other = "cargo:https://bot:t0ken@host/acme/other.git";
+        let named = credential_named_dir(short).unwrap();
+        std::fs::create_dir_all(installs.join(&named).join("1.0.0")).unwrap();
+        for recorded in [short, "cargo:https://host/acme/tool.git"] {
+            std::fs::write(&root, format!("[{named}]\nshort = \"{recorded}\"\n")).unwrap();
+            assert!(dir_is_recorded_as(installs, &named, short), "{recorded}");
+            assert!(!dir_is_recorded_as(installs, &named, other), "{recorded}");
+        }
+        std::fs::write(&root, "").unwrap();
+        std::fs::write(
+            installs.join(&named).join(".mise.backend.toml"),
+            format!("short = \"{short}\"\n"),
+        )
+        .unwrap();
+        assert!(dir_is_recorded_as(installs, &named, short));
+    }
+
     /// These manifests live under the data directory, which is backed up and
     /// synced, so a registry URL must not carry its token onto disk. Templating
     /// the token in from the environment does not help: rendering happens
@@ -2467,6 +2730,46 @@ mod credential_tests {
         assert_eq!(
             strip_url_credentials(&toml::Value::Integer(7)),
             toml::Value::Integer(7)
+        );
+    }
+
+    /// An npm credential setting is not part of a URL, so it is masked as a
+    /// lockfile masks it; the other arguments are kept.
+    #[test]
+    fn npm_credential_settings_are_masked_before_a_manifest_is_written() {
+        let mut ba = BackendArg::from("npm:mytool");
+        ba.set_opts(Some(ToolVersionOptions {
+            opts: toml::from_str(
+                r#"
+                npm_args = "--//npm.example.com/:_authToken=s3cret --registry=https://ci:s3cret@npm.example.com/"
+                pnpm_args = "--_auth s3cret --save-exact"
+                bun_args = "--_password=\"s3cret second\" --verbose"
+                aube_args = "--verbose"
+                "#,
+            )
+            .unwrap(),
+            ..Default::default()
+        }));
+
+        let opts = persistent_opts(&ba);
+        let words = |key: &str| shell_words::split(opts[key].as_str().unwrap()).unwrap();
+        assert_eq!(
+            words("npm_args"),
+            [
+                "--//npm.example.com/:_authToken=[redacted]",
+                "--registry=https://npm.example.com/",
+            ]
+        );
+        assert_eq!(
+            words("pnpm_args"),
+            ["--_auth", "[redacted]", "--save-exact"]
+        );
+        assert_eq!(words("bun_args"), ["--_password=[redacted]", "--verbose"]);
+        assert_eq!(opts["aube_args"].as_str(), Some("--verbose"));
+        // Masking again changes nothing, so a stored entry is not rewritten.
+        assert_eq!(
+            strip_options_credentials(&opts).collect::<BTreeMap<_, _>>(),
+            opts
         );
     }
 

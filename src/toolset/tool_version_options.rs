@@ -17,6 +17,7 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "minimum_release_age",
     "version_order",
     "auto_update",
+    "bump",
 ];
 
 /// Options that hold nothing but credentials: the http backend's `headers`
@@ -41,7 +42,9 @@ fn is_flat_platform_opt(key: &str, name: &str) -> bool {
 
 /// An option value as it may be stored in a file: the credentials of every URL
 /// in it are removed at any depth (`platforms.<platform>` tables hold the same
-/// options one level down), and [`CREDENTIAL_OPT_KEYS`] are dropped.
+/// options one level down), the value of an npm credential setting
+/// (`npm_args = "--//host/:_authToken=..."`) is masked the way a lockfile masks
+/// it, and [`CREDENTIAL_OPT_KEYS`] are dropped.
 ///
 /// Options are rendered before they are stored, so a token templated in from
 /// the environment is in the value by then. A consumer that needs the
@@ -49,9 +52,9 @@ fn is_flat_platform_opt(key: &str, name: &str) -> bool {
 pub(crate) fn strip_option_credentials(value: &toml::Value) -> toml::Value {
     match value {
         toml::Value::String(raw) => {
-            let raw = mise_util::redactions::strip_url_credentials_in_value(raw);
+            let raw = crate::lockfile::strip_lock_option_credentials(raw);
             toml::Value::String(
-                mise_util::redactions::strip_credential_query_params(&raw).into_owned(),
+                mise_util::redactions::strip_credentials_in_value(&raw).into_owned(),
             )
         }
         toml::Value::Array(values) => {
@@ -65,6 +68,18 @@ pub(crate) fn strip_option_credentials(value: &toml::Value) -> toml::Value {
                 .collect(),
         ),
         _ => value.clone(),
+    }
+}
+
+/// Removes [`CREDENTIAL_OPT_KEYS`] from the tables in `value`, at any depth.
+fn remove_credential_opts(value: &mut toml::Value) {
+    match value {
+        toml::Value::Array(values) => values.iter_mut().for_each(remove_credential_opts),
+        toml::Value::Table(table) => table.retain(|key, value| {
+            remove_credential_opts(value);
+            !is_credential_opt(key)
+        }),
+        _ => {}
     }
 }
 
@@ -308,6 +323,24 @@ impl ResolvedToolOptions {
             ToolOptionSource::InlineBackendArg,
         ] {
             target.apply_overrides(&self.options_from_sources(&[source]), source);
+        }
+    }
+
+    /// Removes the [`CREDENTIAL_OPT_KEYS`] that are still the ones in `beneath`,
+    /// the options as they stood before later layers were applied: its
+    /// `headers`, and those inside a table of it (`platforms.<platform>`) that
+    /// no later layer replaced. Credentials a later layer set itself are kept.
+    pub(crate) fn withhold_credentials_from(&mut self, beneath: &IndexMap<String, toml::Value>) {
+        for (key, value) in beneath {
+            if self.options.opts.get(key) != Some(value) {
+                continue;
+            }
+            if is_credential_opt(key) {
+                self.options.opts.shift_remove(key);
+                self.sources.shift_remove(key);
+            } else if let Some(value) = self.options.opts.get_mut(key) {
+                remove_credential_opts(value);
+            }
         }
     }
 
@@ -555,6 +588,31 @@ impl ToolOptions {
         self.opts
     }
 
+    /// These options as plain text. Config load escapes the template syntax in what a template
+    /// substituted into an option (`{{ "{{" }}` for `{{`), so that a backend that renders the
+    /// option again reads it as text. Code that uses an option as written and never renders it,
+    /// such as a file name, `rename_exe` or an argument, reads it from this copy, which has
+    /// those escapes undone; code that renders an option keeps reading the escaped value.
+    pub(crate) fn literal(&self) -> Self {
+        fn unescape(value: &mut toml::Value) {
+            match value {
+                toml::Value::String(s) => {
+                    if let std::borrow::Cow::Owned(literal) =
+                        crate::tera::unescape_template_syntax(s)
+                    {
+                        *s = literal;
+                    }
+                }
+                toml::Value::Array(values) => values.iter_mut().for_each(unescape),
+                toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| unescape(v)),
+                _ => {}
+            }
+        }
+        let mut literal = self.clone();
+        literal.opts.values_mut().for_each(unescape);
+        literal
+    }
+
     pub fn is_empty(&self) -> bool {
         self.os.as_ref().is_none_or(|os| os.is_empty())
             && self.depends.as_ref().is_none_or(|d| d.is_empty())
@@ -572,6 +630,13 @@ impl ToolOptions {
             return self.auto_update.as_deref();
         }
         self.opts.get(key).and_then(|v| v.as_str())
+    }
+
+    /// False when the tool sets `bump = false`, which keeps it out of `--bump`.
+    pub fn bump_enabled(&self) -> bool {
+        self.opts
+            .get("bump")
+            .is_none_or(|v| crate::backend::options::bool_value_or_default("bump", v, true))
     }
 
     pub fn minimum_release_age(&self) -> Option<&str> {
@@ -645,6 +710,16 @@ impl ToolOptions {
         if overrides.auto_update.is_some() {
             self.auto_update.clone_from(&overrides.auto_update);
         }
+    }
+
+    /// Whether [`Self::insert_option`] parses `key` into one of the typed core options (`os`,
+    /// `depends`, `install_env`, `lazy`, `lazy_bins`, `auto_update`). mise reads those as plain
+    /// text, and no backend renders them again.
+    pub(crate) fn is_typed_core_option(key: &str) -> bool {
+        matches!(
+            key,
+            "os" | "depends" | "install_env" | "lazy" | "lazy_bins" | "auto_update"
+        ) || key.starts_with("install_env.")
     }
 
     pub fn insert_option(&mut self, key: String, value: toml::Value) -> Result<(), String> {
@@ -1010,8 +1085,7 @@ fn split_tool_option_segments(s: &str) -> Vec<String> {
             '"' if !escaped && !in_single_quotes => in_double_quotes = !in_double_quotes,
             '\'' if !in_double_quotes => in_single_quotes = !in_single_quotes,
             ',' if !in_double_quotes && !in_single_quotes => {
-                segments.push(current);
-                current = String::new();
+                segments.push(std::mem::take(&mut current));
                 escaped = false;
                 continue;
             }
@@ -1088,6 +1162,120 @@ mod tests {
         .unwrap();
         let redact = |s: &str| mise_util::redactions::redact_url_userinfo_in_arg(s).into_owned();
         assert_eq!(redact_tool_options(options, &redact), expected);
+    }
+
+    #[test]
+    fn literal_options_undo_the_escapes_of_substituted_text() {
+        // what config load stores when a template substituted `tool{` and `a{{b`
+        let escaped = |text: &str| crate::tera::escape_template_syntax(text);
+        let options: ToolVersionOptions = toml::from_str(&format!(
+            r#"
+            rename_exe = '{rename}'
+            filter_bins = ['{bin}', 'plain']
+            url = 'https://example.com/{bin}/tool-{{{{ version }}}}'
+
+            [platforms.linux-x64]
+            rename_exe = '{rename}'
+            "#,
+            rename = escaped("tool{"),
+            bin = escaped("a{{b"),
+        ))
+        .unwrap();
+        let literal = options.literal();
+        assert_eq!(literal.get("rename_exe"), Some("tool{"));
+        assert_eq!(
+            literal.get_nested_string("platforms.linux-x64.rename_exe"),
+            Some("tool{".to_string())
+        );
+        assert_eq!(
+            literal.opts.get("filter_bins"),
+            Some(&toml::Value::Array(vec![s("a{{b"), s("plain")]))
+        );
+        // template code the user wrote is not an escape, and stays as it is
+        assert_eq!(
+            literal.get("url"),
+            Some("https://example.com/a{{b/tool-{{ version }}")
+        );
+        // the stored options keep the escaped text, for a backend that renders them
+        assert_eq!(options.get("rename_exe"), Some(r#"tool{{ "{" }}"#));
+    }
+
+    /// The keys `is_typed_core_option` names are those `insert_option` keeps out of the backend
+    /// options, so a template render that escapes backend options leaves them alone.
+    #[test]
+    fn typed_core_options_are_the_ones_kept_out_of_backend_options() {
+        let typed = [
+            ("os", s("linux")),
+            ("depends", s("node")),
+            ("install_env", toml::Value::Table(toml::map::Map::new())),
+            ("install_env.FOO", s("x")),
+            ("lazy", toml::Value::Boolean(true)),
+            ("lazy_bins", s("helper")),
+            ("auto_update", toml::Value::Boolean(true)),
+        ];
+        for (key, value) in typed {
+            assert!(ToolVersionOptions::is_typed_core_option(key), "{key}");
+            let mut options = ToolVersionOptions::default();
+            options.insert_option(key.to_string(), value).unwrap();
+            assert!(options.opts.is_empty(), "{key}");
+        }
+        // core options stored with the backend options, and backend options, are not typed
+        for key in [
+            "postinstall",
+            "minimum_release_age",
+            "install_before",
+            "url",
+        ] {
+            assert!(!ToolVersionOptions::is_typed_core_option(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn withheld_credentials_are_those_of_the_layer_beneath() {
+        let alias: ToolVersionOptions = toml::from_str(
+            r#"
+            url = "https://dl.example.com/tool-{{ version }}.tar.gz"
+            headers = { X-Api-Key = "tok3n" }
+            headers_forward = { X-Api-Key = ["cdn.example.com"] }
+            platforms_macos_arm64_headers = { X-Api-Key = "tok3n" }
+            platforms_macos_x64_headers = { X-Api-Key = "tok3n" }
+
+            [platforms.linux-x64]
+            url = "https://dl.example.com/tool-linux.tar.gz"
+            headers = { X-Api-Key = "tok3n" }
+            "#,
+        )
+        .unwrap();
+        let entry: ToolVersionOptions = toml::from_str(
+            r#"
+            version_list_url = "https://project.example.com/versions"
+            platforms_macos_x64_headers = { Accept = "text/plain" }
+            "#,
+        )
+        .unwrap();
+        let mut resolved = ResolvedToolOptions::default();
+        resolved.apply_overrides(&alias, ToolOptionSource::BackendAlias);
+        let beneath = resolved.effective().opts.clone();
+        resolved.apply_overrides(&entry, ToolOptionSource::Request);
+        resolved.withhold_credentials_from(&beneath);
+
+        let expected: ToolVersionOptions = toml::from_str(
+            r#"
+            url = "https://dl.example.com/tool-{{ version }}.tar.gz"
+            platforms_macos_x64_headers = { Accept = "text/plain" }
+            version_list_url = "https://project.example.com/versions"
+
+            [platforms.linux-x64]
+            url = "https://dl.example.com/tool-linux.tar.gz"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(resolved.effective(), &expected);
+        assert_eq!(resolved.source_for_key("headers"), None);
+        assert_eq!(
+            resolved.source_for_key("platforms_macos_x64_headers"),
+            Some(ToolOptionSource::Request)
+        );
     }
 
     fn s(v: &str) -> toml::Value {

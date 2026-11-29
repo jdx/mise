@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use eyre::{Result, bail, eyre};
 use toml_edit::DocumentMut;
 
@@ -71,6 +73,14 @@ pub(super) fn set(
     override_file: bool,
 ) -> Result<()> {
     key = super::canonical_setting(key);
+    // `task.lock_pools.cpu` is one entry of the `task.lock_pools` map.
+    let mut entry = None;
+    if !SETTINGS_META.contains_key(key)
+        && let Some((map_key, name)) = super::map_entry(key)
+    {
+        key = map_key;
+        entry = Some(name);
+    }
     let meta = match SETTINGS_META.get(key) {
         Some(meta) => meta,
         None => {
@@ -106,6 +116,7 @@ pub(super) fn set(
     validate_setting_choice(key, value)?;
 
     let value = match meta.type_ {
+        _ if entry.is_some() => value.into(),
         SettingsType::Bool => parse_bool(value)?,
         SettingsType::Integer => parse_i64(value)?,
         SettingsType::Duration => parse_duration(value)?,
@@ -116,6 +127,11 @@ pub(super) fn set(
         SettingsType::IndexMap => parse_indexmap_by_json(value)?,
         SettingsType::BoolOrString => parse_bool(value).unwrap_or_else(|_| value.into()),
         SettingsType::BoolOrList => parse_bool_or_list(key, value)?,
+    };
+    let value = if key == "trusted_config_paths" && entry.is_none() {
+        absolutize_paths(value)?
+    } else {
+        value
     };
 
     let path = if override_file {
@@ -190,12 +206,24 @@ pub(super) fn set(
             }
             _ => value,
         };
-        settings.insert(key, value.into());
+        if let Some(entry) = entry {
+            // Keep the map's other entries: write into it, creating it when absent.
+            let map = settings
+                .entry(key)
+                .or_insert(toml_edit::Item::Value(toml_edit::Value::InlineTable(
+                    toml_edit::InlineTable::new(),
+                )))
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("Setting {key} is not a table"))?;
+            map.insert(entry, value.into());
+        } else {
+            settings.insert(key, value.into());
+        }
 
         // validate
         let _: SettingsFile = toml::from_str(&config.to_string())?;
 
-        file::write(path, config.to_string())?;
+        super::write_settings_file(&path, &config.to_string())?;
     }
     Ok(())
 }
@@ -227,6 +255,32 @@ fn parse_list_by_os_path_separator(value: &str) -> Result<toml_edit::Value> {
         .map(|p| p.to_string_lossy().trim().to_string())
         .filter(|s| !s.is_empty())
         .collect())
+}
+
+/// Writes each relative entry as the directory it was typed in, since mise ignores a relative
+/// `trusted_config_paths` entry. Entries starting with `~` are kept as written.
+fn absolutize_paths(value: toml_edit::Value) -> Result<toml_edit::Value> {
+    let Some(array) = value.as_array() else {
+        return Ok(value);
+    };
+    let cwd = std::env::current_dir()?;
+    Ok(array
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| {
+            if file::replace_path(Path::new(s)).is_absolute() {
+                s.to_string()
+            } else {
+                cwd.join(s)
+                    .components()
+                    .filter(|c| !matches!(c, Component::CurDir))
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .to_string()
+            }
+        })
+        .collect::<toml_edit::Array>()
+        .into())
 }
 
 fn parse_set_by_comma(value: &str) -> Result<toml_edit::Value> {

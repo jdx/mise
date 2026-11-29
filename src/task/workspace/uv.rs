@@ -5,6 +5,8 @@ use eyre::{Context, Result, bail};
 use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 
+use crate::config::config_file::diagnostic::hide_linked_source_below;
+
 use super::{
     ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProvenance, WorkspaceProvider,
 };
@@ -82,7 +84,7 @@ impl WorkspaceProvider for UvWorkspaceProvider {
         if !context.is_file(&root_pyproject_path) {
             return Ok(Vec::new());
         }
-        let root_pyproject = read_pyproject(context, &root_pyproject_path)?;
+        let root_pyproject = read_pyproject(context, &root_pyproject_path, workspace_root)?;
         let Some(workspace) = root_pyproject.tool.uv.workspace.as_ref() else {
             return Ok(Vec::new());
         };
@@ -99,6 +101,7 @@ impl WorkspaceProvider for UvWorkspaceProvider {
             &workspace.members,
             &excludes,
             context,
+            true,
         )?;
         if root_pyproject.project.is_some() {
             workspace_roots.insert(canonical_root.clone());
@@ -116,7 +119,7 @@ impl WorkspaceProvider for UvWorkspaceProvider {
             let pyproject = if project_root == canonical_root {
                 root_pyproject.clone()
             } else {
-                read_pyproject(context, &pyproject_path)?
+                read_pyproject(context, &pyproject_path, &canonical_root)?
             };
             let project = pyproject.project.as_ref().ok_or_else(|| {
                 eyre::eyre!("uv project at {} is missing [project]", relative.display())
@@ -259,11 +262,60 @@ impl WorkspaceProvider for UvWorkspaceProvider {
     }
 }
 
-fn read_pyproject(context: &WorkspaceDiscoveryContext, path: &Path) -> Result<PyProject> {
+/// Member `pyproject.toml` files of the uv workspace rooted at `workspace_root`.
+///
+/// Returns an empty list when the root has no `[tool.uv.workspace]` table or the
+/// workspace metadata cannot be read.
+pub fn member_manifests(workspace_root: &Path) -> Vec<PathBuf> {
+    let context = WorkspaceDiscoveryContext::new();
+    member_manifests_with_context(workspace_root, &context).unwrap_or_default()
+}
+
+fn member_manifests_with_context(
+    workspace_root: &Path,
+    context: &WorkspaceDiscoveryContext,
+) -> Result<Vec<PathBuf>> {
+    let root_pyproject = workspace_root.join(PYPROJECT_TOML);
+    if !context.is_file(&root_pyproject) {
+        return Ok(Vec::new());
+    }
+    let pyproject = read_pyproject(context, &root_pyproject, workspace_root)?;
+    let Some(workspace) = pyproject.tool.uv.workspace.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let canonical_root = context.canonicalize(workspace_root)?;
+    let excludes = compile_patterns(&workspace.exclude, "exclude")?;
+    let members = discover_members(
+        workspace_root,
+        &canonical_root,
+        &workspace.members,
+        &excludes,
+        context,
+        false,
+    )?;
+    let mut manifests = Vec::new();
+    for member in members {
+        if member == canonical_root {
+            continue;
+        }
+        let relative = relative_root(&canonical_root, &member)?;
+        manifests.push(workspace_root.join(relative).join(PYPROJECT_TOML));
+    }
+    Ok(manifests)
+}
+
+/// Reads the `pyproject.toml` at `path`, found under `root`: a parse error hides the
+/// file's text when `path` or a directory between `root` and it is a link.
+fn read_pyproject(
+    context: &WorkspaceDiscoveryContext,
+    path: &Path,
+    root: &Path,
+) -> Result<PyProject> {
     let contents = context
         .read_to_string(path)
         .wrap_err_with(|| format!("failed to read uv project metadata {}", path.display()))?;
     toml::from_str(&contents)
+        .map_err(|err| hide_linked_source_below(err, &contents, path, root))
         .wrap_err_with(|| format!("failed to parse uv project metadata {}", path.display()))
 }
 
@@ -283,6 +335,7 @@ fn discover_members(
     members: &[String],
     excludes: &[Pattern],
     context: &WorkspaceDiscoveryContext,
+    strict: bool,
 ) -> Result<BTreeSet<PathBuf>> {
     let options = match_options();
     // Avoid canonical Windows roots here because their verbatim `\\?\` prefix
@@ -314,6 +367,11 @@ fn discover_members(
                 continue;
             }
             if !context.is_file(&candidate.join(PYPROJECT_TOML)) {
+                // uv skips directories without a manifest; only task discovery
+                // treats them as an error.
+                if !strict {
+                    continue;
+                }
                 bail!(
                     "uv workspace member at {} is missing {PYPROJECT_TOML}",
                     relative.display()
@@ -535,6 +593,24 @@ mod tests {
     }
 
     #[test]
+    fn lists_member_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("pyproject.toml"),
+            "[project]\nname = \"root\"\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skip\"]\n",
+        );
+        project(&dir.path().join("packages/a"), "a", "");
+        project(&dir.path().join("packages/skip"), "skip", "");
+        // A leftover directory without a manifest doesn't hide the other members.
+        std::fs::create_dir_all(dir.path().join("packages/empty")).unwrap();
+        assert_eq!(
+            member_manifests(dir.path()),
+            vec![dir.path().join("packages/a/pyproject.toml")]
+        );
+        assert!(member_manifests(&dir.path().join("packages/a")).is_empty());
+    }
+
+    #[test]
     fn member_globs_ignore_regular_files() {
         let temp = tempdir().unwrap();
         project(
@@ -638,5 +714,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A project can ship the manifest as a link to a file of the user's, and
+    /// a TOML error quotes the failing line.
+    #[test]
+    #[cfg(unix)]
+    fn does_not_quote_a_linked_manifest() {
+        let temp = tempdir().unwrap();
+        // resolved, as the working directory mise starts from is
+        let temp = temp.path().canonicalize().unwrap();
+        let (home, root) = (temp.join("home"), temp.join("project"));
+        write(&home.join("netrc"), "password s3cr3t\n");
+        let report = |root: &Path| {
+            let error = UvWorkspaceProvider.discover(root).unwrap_err();
+            format!("{error:#}")
+        };
+
+        // the project's own file is quoted
+        write(&root.join(PYPROJECT_TOML), "password s3cr3t\n");
+        assert!(report(&root).contains("s3cr3t"));
+
+        fs::remove_file(root.join(PYPROJECT_TOML)).unwrap();
+        std::os::unix::fs::symlink(home.join("netrc"), root.join(PYPROJECT_TOML)).unwrap();
+        let linked = report(&root);
+        assert!(!linked.contains("s3cr3t"), "{linked}");
+        assert!(linked.contains("line 1, column 10: "), "{linked}");
     }
 }

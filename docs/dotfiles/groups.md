@@ -11,7 +11,7 @@ entries, and each machine chooses which groups it applies.
 
 ## Define a group {#define-a-group}
 
-Declare a group with a `[dotfile_groups.<name>]` table that names its `root`:
+Declare a group with a `[dotfile_groups.<name>]` table:
 
 ```toml
 [dotfile_groups.zsh]
@@ -26,7 +26,9 @@ exclude = ["README.md"]
 ```
 
 mise walks the root and deploys each file at the same path under the target.
-A relative `root` always starts at
+A table that leaves `root` out deploys the directory named after the group, so
+`[dotfile_groups.zsh]` with no `root` also reads `~/.dotfiles/zsh`. A relative
+`root` always starts at
 [`dotfiles.root`](/configuration/settings.html#dotfiles.root), not at the
 directory of the config file that declares the group. Group names can contain
 letters, digits, `-`, `_`, and `.`. If a more local config file defines a
@@ -36,7 +38,7 @@ group with the same name, its table replaces the whole group.
 
 | Key          | Default        | Meaning                                                                                                                                                                           |
 | ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `root`       | (required)     | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                          |
+| `root`       | the group name | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                          |
 | `target`     | `~`            | The directory the tree deploys into.                                                                                                                                              |
 | `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
 | `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
@@ -73,32 +75,72 @@ dot_prefix = true
 
 - An entry without `source` finds it under the root, at its path inside the
   group's target: `~/.config/kitty` in the `home` group reads
-  `~/.dotfiles/home/dot-config/kitty`.
-  With `mode = "template"`, a missing file falls back to the same path plus
-  `.tera`, so `"~/.config/git/config" = { mode = "template" }` renders
-  `home/dot-config/git/config.tera` and does not also deploy it with the suffix.
+  `~/.dotfiles/home/dot-config/kitty`. With `mode = "template"`, a missing
+  file falls back to the same path plus `.tera`, so
+  `"~/.config/git/config" = { mode = "template" }` renders
+  `home/dot-config/git/config.tera` and does not also deploy it with the
+  suffix.
 - A relative `source` starts at the root. When it lies inside the root, or
   inside the tree of another entry that walks a directory, that walk skips it,
   so `git/config.tmpl` is rendered to `~/.gitconfig` and not also linked to
   `~/git/config.tmpl`.
 - An entry without `mode` deploys like the group: a directory the group's way,
-  a file as one link, or as one copy in a `copy` group.
-  The exception is an entry that sets only `permissions`: it does not inherit
-  the group's `mode`, deploys nothing, and only adjusts the permissions of an
-  existing target (see [Permissions](/dotfiles/managed.html#permissions)). To
-  deploy a file and set its permissions, set `mode` too, for example
+  a file as one link, or as one copy in a `copy` group. The exception is an
+  entry that sets only `permissions`: it does not inherit the group's `mode`,
+  deploys nothing, and only adjusts the permissions of an existing target (see
+  [Permissions](/dotfiles/managed.html#permissions)). To deploy a file and set
+  its permissions, set `mode` too, for example
   `{ mode = "copy", permissions = "0600" }`.
 - An entry that walks a directory inherits the group's `dot_prefix` and
   `manifest`, and the group's `exclude` patterns that contain no `/`, unless
   it sets its own.
-- Every entry, including each target its `variants` name, must lie inside the
-  group's target, and cannot be the target itself. An entry beneath another
-  walking entry is cut out of that one too. An entry beneath a directory
-  linked as a whole would change a file in the root itself, so mise reports it
-  as a conflict before anything is written.
+- An entry, and each target its `variants` name, cannot be the group's target
+  or a directory that contains it. An entry beneath another walking entry is
+  cut out of that one too. An entry beneath a directory linked as a whole
+  would change a file in the root itself, so mise reports it as a conflict
+  before anything is written.
 
 To put an entry in a group, declare it under `[dotfile_groups.<name>.entries]`;
 a `[dotfiles]` entry with a `group` key is invalid.
+
+### Entries outside the target {#entries-outside-the-target}
+
+An entry can deploy outside the group's target, so a package whose files land
+in more than one place is still one group. For example, on Windows VS Code
+reads its settings from `~/AppData/Roaming/Code` but an extension reads
+`~/.crossnote`:
+
+```toml
+[dotfile_groups.vscode]
+root = "vscode/.config"
+target = "~/AppData/Roaming"
+
+[dotfile_groups.vscode.entries]
+"~/.crossnote" = { source = "crossnote", mode = "symlink" }
+```
+
+`vscode/.config/Code` is walked into `~/AppData/Roaming/Code`, and
+`~/.crossnote` links to `vscode/.config/crossnote`, which the walk skips.
+
+- An entry outside the target has no path in the tree, so it needs a `source`,
+  unless its mode takes none, such as `absent`.
+- The entry belongs to the group like any other: it applies only while the
+  group is selected, and `mise dot unapply --group` and `mise dot apply --prune`
+  remove it with the rest of the group.
+
+To deploy only the entries and nothing else from the root, exclude everything
+at the top of the tree. The `/` anchors the pattern, so entries that walk a
+directory do not inherit it:
+
+```toml
+[dotfile_groups.vscode]
+root = "vscode"
+exclude = ["/*"]
+
+[dotfile_groups.vscode.entries]
+"~/AppData/Roaming/Code/User/settings.json" = ".config/Code/User/settings.json"
+"~/.crossnote" = ".config/crossnote"
+```
 
 ### Edits in a group {#group-edits}
 
@@ -120,9 +162,10 @@ root = "common"
   entries, and a `merge` without one reads the file at the same path inside the
   root. A walking group does not also deploy a file that an edit reads or
   changes.
-- The file being edited must lie inside the group's target. An edit takes the
-  keys it takes in `[dotfiles]`, and a key that only whole-file entries take,
-  such as `mode`, makes mise ignore the whole group with a warning.
+- The file being edited can be outside the group's target; a `merge` there
+  needs a `source`. An edit takes the keys it takes in `[dotfiles]`, and a key
+  that only whole-file entries take, such as `mode`, makes mise ignore the
+  whole group with a warning.
 - Deselecting the group stops the edit but leaves what it wrote in the file.
   `mise dot unapply --group` removes only the group's deployed files, so to
   remove an edit's block or line, run `mise dot unapply <path>` while the group
@@ -142,6 +185,11 @@ dotfile_groups = ["home", "zsh"]
 A more local config file's list replaces the others. `[dotfiles]` entries
 apply on every machine, whichever groups it selects; the entries of a group,
 including its [edits](#group-edits), apply only while it is selected.
+
+Two selected groups cannot deploy the same target file, and one group cannot
+link a directory as a whole while another places files inside it. mise
+reports either case as a conflict naming both groups, before anything is
+written.
 
 ### Groups without a table {#groups-without-a-table}
 
@@ -164,14 +212,17 @@ dotfile_groups = ["kitty", "nvim", "zsh"]
 
 `~/.config/kitty/kitty.conf` links to `~/.dotfiles/kitty/.config/kitty/kitty.conf`,
 and so on. Write a table only for a group that needs more, such as
-`entries`, `dot_prefix`, or another `target`; a table replaces the defaults
-for its name. These groups exist only while a list selects them. mise warns
-when the list names something that is neither declared nor a directory.
+`entries`, `dot_prefix`, or another `target`. The table holds only what
+differs, since its `root` is still the directory of that name:
 
-Two selected groups cannot deploy the same target file, and one group cannot
-link a directory as a whole while another places files inside it. mise
-reports either case as a conflict naming both groups, before anything is
-written.
+```toml
+[dotfile_groups.kitty]
+exclude = ["README.md"]
+```
+
+A group without a table exists only while a list selects it, while a declared
+group also applies when no list is set. mise warns when the list names
+something that is neither declared nor a directory.
 
 ## Deselect and remove groups {#deselecting-and-removing-groups}
 
@@ -182,10 +233,11 @@ records what each group deployed in its
 orphaned when a selected group stops deploying it, for example after a new
 `exclude` pattern or after you delete a copied source file. A file that any
 active entry still deploys is never orphaned, even when the entry has moved to
-another group. A permissions-only entry deploys nothing, so it does not keep a file
-from being orphaned: dropping `mode` from an entry that deployed a file leaves
-that file orphaned, and `--prune` removes it. If mise cannot read a group, for example because its `root` is
-missing, it warns about the group instead of listing its files.
+another group. A permissions-only entry deploys nothing, so it does not keep a
+file from being orphaned: dropping `mode` from an entry that deployed a file
+leaves that file orphaned, and `--prune` removes it. If mise cannot read a
+group, for example because its `root` is missing, it warns about the group
+instead of listing its files.
 
 To remove orphaned files, or every file of one group:
 
@@ -198,9 +250,15 @@ mise dot unapply --group work    # remove one group's files
 `--prune` and `unapply --group` remove a link only while it still points at
 the source mise linked, and a copied file only while it still holds what mise
 wrote. They leave anything you changed in place with a warning; add `--force`
-to remove changed copies too. Directories they empty are removed, up to the
-target of the group or entry that deployed the file. `unapply --group` works
-whether or not the group is still selected or declared. `--prune` asks before
+to remove changed copies too. Directories that mise created and that they
+empty are removed, up to the target of the group or entry that deployed the
+file; a directory you made stays, even when it is empty. A target that an
+older mise deployed is tracked from the first `mise dot apply` after the
+upgrade that applies an entry at that target, even one with nothing to change; a
+group left unselected is not applied, so its target is not tracked yet. Until
+then, any directory these commands empty goes, and from then on a directory
+that already held something mise deployed counts as mise's.
+`unapply --group` works whether or not the group is still selected or declared. `--prune` asks before
 it removes anything unless you pass `--yes`, and it covers every group, so it
 takes no target arguments.
 
@@ -214,8 +272,9 @@ inside `dotfiles.root`, even with `--force`, so they never delete source files.
 
 [`mise dot add`](/cli/dotfiles/add.html) captures a file inside a group's
 target into that group's root, without writing an entry. In a `dot_prefix`
-group, the source gets the `dot-` name. With the two groups above, which both
-deploy into `~`, name the group for a new file:
+group, the source gets the `dot-` name. With the `zsh` and `home` groups from
+[Define a group](#define-a-group), which both deploy into `~`, name the group
+for a new file:
 
 ```sh
 mise dot add --group home ~/.config/starship.toml   # -> ~/.dotfiles/home/dot-config/starship.toml
@@ -256,3 +315,12 @@ directory, such as `~/.config/kitty` to `~/.dotfiles/kitty/.config/kitty`,
 directory that links each file. A link into the group's root that does not
 point at the directory belonging there is refused, even with `--force`,
 because writing through it would change the files in the root.
+
+## See also
+
+- [Managed files](/dotfiles/managed.html) covers the modes, templates,
+  permissions, and conflict rules that group entries share with `[dotfiles]`.
+- [Edit part of a file](/dotfiles/edits.html) covers the block, line, and merge
+  edits a group can declare.
+- [Dotfiles reference](/dotfiles/reference.html) lists every entry key and
+  status state.

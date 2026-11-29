@@ -33,6 +33,20 @@ directory, or to an inventory host's `source`. A remote dry run still connects,
 sends the project, stages mise, and inspects the host. It skips only the
 bootstrap's changes, so it is not an offline plan.
 
+mise prints one line per step it takes on the host, then everything the host's
+`mise bootstrap` prints, including its prompts:
+
+```text
+mise bootstrap remote devbox (you@devbox)
+mise devbox: uploading /home/you/project/.
+mise devbox: staging mise
+mise devbox: using mise 2026.11.0 linux-x64 (2026-11-20)
+mise devbox: running mise bootstrap
+```
+
+Add `-v` (or set `MISE_VERBOSE=1`) to also see each internal `ssh` command mise
+runs. When one of them fails, the error names the command and what it printed.
+
 ::: warning The host does not keep mise
 By default, mise runs from a temporary staging directory and removes it
 afterwards. The host keeps the tools it installed under `~/.local/share/mise`,
@@ -70,6 +84,7 @@ mise_env = ["linux", "cache"]
 | `identity_file`     | A host                         | SSH private key                                                             |
 | `ssh_options`       | A host                         | OpenSSH `-o` options, such as `ServerAliveInterval=30`                      |
 | `tags`              | A host                         | Labels that `--tag` selects                                                 |
+| `vars`              | `[bootstrap.remote]` or a host | Values for the host's templates; see [Per-host values](#per-host-values)    |
 | `source`            | `[bootstrap.remote]` or a host | Local project directory to send                                             |
 | `exclude`           | `[bootstrap.remote]` or a host | Patterns to leave out of what is sent                                       |
 | `copy_link`         | `[bootstrap.remote]` or a host | Symbolic links to send as their targets                                     |
@@ -88,12 +103,18 @@ These rules decide each host's final settings:
   are defaults for the hosts declared in the same config file. A host's own
   value replaces the default, except `copy_link`, which adds to it.
   `install_mise = false` opts one host out of a default.
+- Top-level `vars` are defaults for the hosts declared in the same config
+  file. A host's `vars` replace them key by key.
 - Top-level `exclude` patterns from every loaded config file apply to every
   host, including `--host` targets, so a project can add secret patterns to an
   inventory that lives in global config. A host's `exclude` adds to them.
 - When two config files declare the same host name, the more local one wins.
 - `mise_env` is passed to the host's `mise bootstrap` as `MISE_ENV`.
-  `--remote-env <ENV>` replaces it for every selected host.
+  `--remote-env <ENV>` replaces it for every selected host. When neither is
+  set, mise clears any inherited `MISE_ENV`, `MISE_PROFILE`, and
+  `MISE_ENVIRONMENT` on the host and the host's own
+  [miserc](/configuration/environments.html) chooses the environments. An
+  explicit `mise_env = []` selects no environments instead.
 - mise checks only the hosts you select, and it checks all of them, with
   command-line overrides applied, before it opens any connection. A stale entry
   you did not select does not block a run, and an invalid selected one cannot
@@ -101,6 +122,66 @@ These rules decide each host's final settings:
 
 The `mise bootstrap` that runs on a host ignores `[bootstrap.remote]`, so a host
 never bootstraps other hosts.
+
+## Per-host values
+
+Bootstrap templates on a host can read the inventory entry the run was started
+for as <code v-pre>{{ bootstrap.host }}</code>, so one configuration can differ
+per machine where it must. Here two Mac minis log in as different users, and the
+SSH daemon allows only that user:
+
+```toml
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.lan"
+user = "admin"
+tags = ["ci"]
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.lan"
+user = "jdx"
+tags = ["ci"]
+vars = { ssh_port = 2222 }
+
+[bootstrap.files."/etc/ssh/sshd_config.d/100-ci.conf"]
+template = true
+mode = "0644"
+owner = "root"
+content = """
+AllowUsers {{ bootstrap.host.user }}
+{% if bootstrap.host.vars.ssh_port is defined %}Port {{ bootstrap.host.vars.ssh_port }}
+{% endif %}"""
+```
+
+| Value                                                     | On a remote host                                | On a local `mise bootstrap` |
+| --------------------------------------------------------- | ----------------------------------------------- | --------------------------- |
+| <code v-pre>{{ bootstrap.host.name }}</code>              | The inventory name, or the `--host` destination | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.host }}</code>              | The inventory `host`                            | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.hostname }}</code>          | The host's own hostname                         | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.user }}</code>              | The inventory `user`, or the user mise runs as  | The user mise runs as       |
+| <code v-pre>{{ bootstrap.host.port }}</code>              | The SSH port, when one is set                   | Not set                     |
+| <code v-pre>{{ bootstrap.host.tags }}</code>              | The inventory `tags`                            | An empty list               |
+| <code v-pre>{{ bootstrap.host.vars.&lt;name&gt; }}</code> | The host's `vars` over the top-level `vars`     | Not set                     |
+| <code v-pre>{{ bootstrap.host.remote }}</code>            | `true`                                          | `false`                     |
+
+A `--port` on the command line replaces the inventory port here too, and a
+`--host` destination has no tags or `vars`. `vars` can hold any TOML value. A template that reads a var the host lacks fails to
+render, so a configuration that also runs locally, or on hosts without that
+var, should test it with `is defined` or give a `default(value=...)`.
+
+`bootstrap.host` works in every [bootstrap template](/bootstrap.html#templates):
+file content with `template = true`, hooks, units, agents, Compose projects,
+repository paths, and dotfile templates. Dotfiles built into
+[OCI image](/dev-tools/mise-oci.html) layers are the exception: an image runs on machines
+other than the one that builds it, so it has no `bootstrap.host`. The
+`mise bootstrap` on the host also
+receives the entry as JSON in the `MISE_BOOTSTRAP_HOST` environment variable,
+so hooks and the `bootstrap` task can read it from the environment, for example
+with `jq -r .user`.
+
+mise sends the entry to the host as one quoted word of the remote command, so
+the host's shell never interprets a value. The values are not secret: they are
+visible in the host's process list while the bootstrap runs. Use
+[secret inputs](/bootstrap/secrets.html) for credentials.
 
 ## Select hosts {#selecting-hosts}
 
@@ -121,11 +202,11 @@ mise bootstrap remote --host ubuntu@cache.example.com \
   --source ./infra/mise-cache
 ```
 
-You can combine these. mise bootstraps one host at a time: named hosts first,
-in command-line order, then the other hosts that `--all` or `--tag` select, in
-inventory order, then `--host` destinations in command-line order. After a
-failed host, mise continues and reports every failure at the end;
-`--fail-fast` stops at the first one.
+You can combine these. Hosts start in this order: named hosts first, in
+command-line order, then the other hosts that `--all` or `--tag` select, in
+inventory order, then `--host` destinations in command-line order.
+[Several hosts](#several-hosts) describes running them in parallel, stopping
+after failures, and sudo across hosts.
 
 Command-line options apply to every selected host. `--port` and `-i` replace
 the host's inventory value. `--ssh-option` adds to the host's `ssh_options` and
@@ -145,12 +226,145 @@ mise passes its own `ConnectTimeout` before any of these options, so a
 
 mise also reads your normal `~/.ssh/config` and keeps OpenSSH's host-key checks.
 
+## Several hosts {#several-hosts}
+
+By default mise bootstraps one host at a time. After a failed host, it carries
+on with the rest and reports every failure at the end. The hosts are separate
+machines, so a failure on one does not make the next one less safe to change,
+and one unreachable host does not hold up the others. To try a change on a few
+hosts first, give those hosts a tag and run `--tag canary` before `--all`.
+
+| Option                 | Effect                                                               |
+| ---------------------- | -------------------------------------------------------------------- |
+| `--parallel <N>`       | Run up to N hosts at the same time, starting them in the order above |
+| `--max-failures <N>`   | Start no more hosts once N have failed; hosts already running finish |
+| `--fail-fast`          | The same as `--max-failures 1`                                       |
+| `--ask-sudo-password`  | Ask each host's sudo password once, up front ([Sudo](#sudo))         |
+| `--sudo-askpass <CMD>` | Get each host's sudo password from a local command ([Sudo](#sudo))   |
+
+```sh
+mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
+```
+
+With more than one host, each line a host writes starts with its name, padded
+so the lines of every host line up (`mac-mini-1 | ...`), and mise prints a
+table when they are done with each host's result (`ok`, `failed`, or
+`skipped`), how long it took, and a `Changes` column. `skipped` hosts were
+never started because `--max-failures` was reached. `Changes` is how many
+resources the run set out to create, update, or remove, as the host's
+last-applied record counts them, which `mise bootstrap status` reads. It
+counts the resources in the bootstrap plan, not dotfiles, tools, or the
+`bootstrap` task. It shows `-` for a failed host, a dry run, or a host whose
+mise keeps no such record.
+
+With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
+connections never ask for a key passphrase or a new host key on your terminal
+at once: use `ssh-agent`, and connect to each host once beforehand (a run
+without `--parallel` will do) so its host key is known.
+
+Prefixed output means the hosts do not get your terminal. That is the case
+whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
+`--sudo-askpass`, or with nobody at the terminal. Then no prompt can appear on a
+host: sudo uses the password mise collected, or fails at once, and
+`--prompt-secrets` is refused. A sequential run of several hosts in a terminal
+without those options gives each host the terminal in turn, as a single host
+gets it, with no prefixes.
+
+### Sudo {#sudo}
+
+On a host whose sudo needs a password, an attended run used to ask for it many
+times: at a hook, at the files step, and again at each task command. sudo
+remembers a password for one terminal session, and mise runs each hook and
+task command in a session of its own, so the earlier answer does not count.
+
+`--ask-sudo-password` asks once per host, before anything changes there:
+
+1. Before any host starts, mise connects to each host in turn and runs
+   `sudo -k -n -v`. A host whose sudo needs no password (every rule for the
+   account is `NOPASSWD`, or there is no sudo at all) is not asked. On a host
+   whose sudoers sets `verifypw` to `any` or `never`, this check passes when any
+   one rule is `NOPASSWD`, and a sudo that needs a password then fails in the
+   run.
+2. For each other host, one at a time, mise asks `sudo password on <host>`,
+   sends the answer over SSH to `sudo -k -S -v` on the host to check it, and
+   asks again up to three times if sudo rejects it. Prompts never interleave,
+   even with `--parallel`.
+3. The hosts then run, in parallel if you asked for it. On each one, the
+   bootstrap finds a small `sudo` wrapper first on `PATH` that adds `-A` and
+   drops sudo's own `-n` (which would refuse the answer); a call that passes
+   `-S` keeps answering on its own standard input. `SUDO_ASKPASS` names a
+   helper that reads the password from a socket that SSH forwards back to mise
+   on this machine. Every sudo of the run gets its answer there, whether a hook,
+   a step, or a task command calls it.
+
+The answers start once mise is on the host, so they cover adopting a
+repository with `--adopt` and everything `mise bootstrap` runs, but not
+[`bootstrap_command`](#provisioning-mise-itself), which runs earlier to put mise
+there. In a run without a terminal on the host, a `bootstrap_command` that
+needs sudo must be allowed without a password (`NOPASSWD`); a single attended
+host still gets the terminal for it.
+
+A host that cannot be checked, or rejects every answer, fails before anything
+changes on it. It counts towards `--max-failures` at once: when the check
+failures reach the limit, mise asks no further host. The hosts checked before
+then still run, as they come first, and mise starts no more of them after the
+first one fails. `--dry-run` changes nothing,
+so it does not ask. Each host is asked separately; mise never tries one host's
+password on another.
+
+For runs without a terminal, such as a scheduled job, `--sudo-askpass <CMD>`
+takes the password from a command on this machine instead of a prompt. mise runs
+it with `sh -c` once for each host whose sudo needs a password, with
+`MISE_REMOTE_HOST` set to the inventory name and `MISE_REMOTE_DESTINATION` to
+`[user@]host`, and uses the first line it prints:
+
+```sh
+mise bootstrap remote --tag ci --yes \
+  --sudo-askpass 'op read "op://ci/$MISE_REMOTE_HOST/sudo-password"'
+```
+
+Without either option, a run with no terminal still never hangs on sudo: SSH
+gets `BatchMode=yes`, the host has no terminal, and sudo fails at once with
+`a terminal is required` or `a password is required`. mise's own steps stop
+earlier, at their `sudo -n true` check, with the command to run by hand.
+
+#### What the password is exposed to
+
+The password stays in mise's memory on this machine for the run (mise zeroes its
+own copies when it is done), and is never put in a command line, the environment, a log, or a file on
+the host. It reaches the host in two ways: once on the standard input of
+`sudo -k -S -v`, and once for each sudo prompt, read from the forwarded
+socket. That socket is in the host's private staging directory, so only the
+account mise logs in as, and root, can connect to it, and it closes with the
+run.
+
+The trade-off: while the run lasts, any process running as that account on the
+host can read the password from the socket, not only sudo. A task command or a
+tool installed by the run could. A sudo prompt on a terminal is harder to read
+from another process, but code running as that account during the run can
+already run sudo through the same answers, and could also replace `sudo` on
+`PATH` for a later interactive login. So the extra exposure is the password
+itself, which matters when it is shared with other hosts or services. Use a
+password that only that host's account uses, or `NOPASSWD` rules for the
+commands the bootstrap runs, if that is not acceptable.
+
+`--sudo-askpass` adds the command's own exposure: its output is the password, so
+keep it in a password manager or a file only you can read, and never echo it.
+Because the helper on the host is the staged mise (`mise ssh --sudo-askpass`),
+answering sudo needs a mise of this version or newer on the host; that is the
+case unless you set `remote_mise` or `bootstrap_command` to an older one.
+
 ## What gets sent
 
 mise archives the source directory and sends it to each host, leaving out
 `.git`, `target`, and `node_modules`. Add `exclude` entries or `--exclude`
 flags for local secrets and generated files. `--keep-staging` keeps the staging
 directory on the host for debugging and prints its path.
+
+mise refuses a source that is your home directory or `/`, and stops when the
+source holds more than 512 MiB or 100,000 files after the excludes apply, naming
+the largest entries so you can exclude them or pick a narrower `--source`. Pass
+`--yes` to send such a directory anyway.
 
 Symbolic links are sent as links. To send a link's target instead, list the
 link, relative to the source, in `copy_link` or pass `--copy-link <PATH>`. A
@@ -259,7 +473,8 @@ package manager.
 mise installs the executable it would otherwise have staged, then runs the
 bootstrap with it, so the host ends on the version you ran. Replacing a mise
 that is running is safe, and an identical executable is not uploaded again. A
-dry run reports the install path but uses a temporary copy.
+dry run reports whether mise is already installed at the install path; if it
+would install it, the dry run uses a temporary copy.
 
 ::: warning Protect the install directory
 mise does not use sudo to install itself, so the SSH user must be able to write
@@ -271,13 +486,35 @@ later changes. Without `install_mise`, mise stages into a private `mktemp -d`
 directory instead.
 :::
 
-Installing mise does not put its directory on the host's `PATH`, and mise warns
-when the login `PATH` lacks it. `~/.local/bin` is on `PATH` by default on many
-Linux distributions, but not on macOS. Add the directory in the host's shell
-startup files, for example with a
-[`[dotfiles]` line entry](/bootstrap/shell.html#put-mise-on-path-first), before
-you rely on [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html): its
-blocks call `mise` by name.
+Installing mise does not put its directory on the host's `PATH`. The run
+itself does not need it, because mise calls the installed executable by its
+full path, but `mise` by name in a new terminal or over `ssh host mise` does,
+and so do the [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)
+blocks. `~/.local/bin` is on `PATH` by default on many Linux distributions,
+but not on macOS.
+
+mise does not edit the host's shell startup files for this. After the
+bootstrap, it reads `PATH` from the SSH user's login shell. When the run
+installed or replaced mise and that `PATH` lacks the install directory, mise
+warns with a [`[dotfiles]` line entry](/dotfiles/edits.html#lines) for the
+startup file that shell reads first. On a Mac with the default zsh:
+
+```text
+WARN  /Users/admin/.local/bin/mise is not on mac-mini's login PATH, so `mise` by name does not find it there; add /Users/admin/.local/bin to PATH in the login shell's startup file, for example with this entry in the bootstrap config:
+[dotfiles]
+"~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }
+```
+
+Add the entry to the config the host bootstraps from. The next run applies it
+before the check, so the warning goes away. A run that finds the same
+executable already installed reports the missing directory only in debug
+output, so the warning appears once per install, not on every run. For bash,
+the entry names `~/.bash_profile`, `~/.bash_login`, or `~/.profile`,
+whichever the login shell reads; for fish, `~/.config/fish/config.fish`. When
+`ZDOTDIR` or `XDG_CONFIG_HOME` moves those files, or the path holds characters
+the entry cannot quote, the warning says only which directory to add. See
+[Put mise on PATH first](/bootstrap/shell.html#put-mise-on-path-first) for the
+same entries written by hand.
 
 ## Options and secrets {#bootstrap-controls-and-secrets}
 
@@ -298,7 +535,8 @@ mise bootstrap remote cache --remote-env linux,server
 
 mise does not copy your local environment to the host. A local `-E` only
 changes which local config files mise reads; the host loads the environments in
-`mise_env` or `--remote-env`. [Secret inputs](/bootstrap/secrets.html) set on
+`mise_env` or `--remote-env`, or the host's own miserc `env` when neither is
+set. [Secret inputs](/bootstrap/secrets.html) set on
 this machine are not available there either. Use `--prompt-secrets` for an
 attended run, or make the values available on the host.
 
@@ -384,6 +622,68 @@ ongoing synchronization, for example by running `gh auth login` and
 GitHub repositories with this machine's credentials for the length of the run.
 See [GitHub relay](/bootstrap/github-relay.html).
 
+## Run a command on hosts {#remote-exec}
+
+`mise bootstrap remote exec` runs one command on inventory hosts without
+bootstrapping them. It selects hosts and connects the same way as
+`mise bootstrap remote`: by name, `--tag`, `--all`, or `--host`, with each host's
+`user`, `port`, `identity_file`, and `ssh_options`, and the `--port`, `-i`,
+`--ssh-option`, and `--connect-timeout` overrides. Nothing is uploaded, and the
+host does not need mise.
+
+```sh
+# one host
+mise bootstrap remote exec mac1 -- uptime
+
+# every host tagged mac-ci, through sudo
+mise bootstrap remote exec --tag mac-ci --sudo -- \
+  launchctl print system/dev.mise.ci.actions-runner
+
+# a terminal on the host, so sudo can ask for a password
+mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all
+
+# a secret on stdin, never in the command line
+gh auth token | mise bootstrap remote exec mac1 -- \
+  sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'
+```
+
+The command goes after `--`. mise quotes each word for the remote POSIX shell,
+so an argument with spaces, quotes, or `$` arrives exactly as given; for pipes,
+redirection, or variables expanded on the host, run `sh -c '...'` yourself.
+`--sudo` runs the command as `sudo -- <command>`.
+
+Without `-t`, sudo cannot prompt for a password, and in an unattended run mise
+sets `BatchMode=yes` as it does for a bootstrap, so a prompt fails instead of
+waiting. `--parallel` with several hosts sets it too, so their SSH passphrase
+and host-key prompts cannot fight over one terminal. `-t` asks OpenSSH for a terminal (`-tt`) when stderr is a terminal.
+
+Hosts run one after another, in the order described in
+[Select hosts](#selecting-hosts). `--parallel` runs them all at once; it cannot be
+combined with `-t`. With one host, stdin, stdout, and stderr go straight to it,
+and mise exits with the command's exit status. With more than one:
+
+- each line of output starts with the host's name, unless `-t` is given;
+- piped stdin is read once and sent to every host. With `--parallel`, it is
+  read only as fast as the slowest running host takes it. mise keeps it in a
+  temporary file for hosts that start later, up to 1 GiB; a larger input fails
+  the run, so send it to one host at a time. Stdin from a terminal
+  goes to each host in turn when they run one after another, and to none of
+  them with `--parallel`;
+- every host runs even after one fails, then mise lists each host's exit status
+  and exits with status 1 if any failed. Status 255 usually means SSH itself
+  failed, for example because the host was unreachable.
+- if the input could not be kept or replayed, the hosts may have received only
+  part of it, so mise reports that and fails, after listing each host's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never bootstraps
+an inventory host named `exec`.
+
+```text
+$ mise bootstrap remote exec --tag mac-ci -- sw_vers -productVersion
+mac1 | 15.1
+mac2 | 15.1
+```
+
 ## How a remote run works {#transport-and-staging}
 
 For each host, mise:
@@ -394,11 +694,61 @@ For each host, mise:
    directory, or sends the repository bundle for `--adopt`.
 4. Provides mise, staged or installed as described above.
 5. Runs `mise bootstrap` from the staged project or the adopted configuration.
+   From the staged project, config search stops at the staging directory, so
+   a `mise.toml` that another user left in the target's `/tmp` is not loaded.
+   Hooks and tasks start in the staged project, which only the SSH user can
+   read; see [Run commands as another account](#run-commands-as-another-account).
+   With `--adopt`, a real run starts them in the host's global configuration
+   directory instead.
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails
-instead of hanging. In an attended terminal, the bootstrap gets a TTY, so SSH,
-sudo, confirmation, and `--prompt-secrets` prompts work. mise never relaxes
+instead of hanging. In an attended terminal, the bootstrap of a single host, or
+of each host of a sequential run without sudo options, gets a TTY, so SSH,
+sudo, confirmation, and `--prompt-secrets` prompts work; see
+[Several hosts](#several-hosts) for the other cases. mise never relaxes
 OpenSSH's host-key checks.
+
+### Run commands as another account
+
+The staging directory is private to the SSH user (mode `0700`). Without
+`--adopt`, hooks and the `bootstrap` task start in the staged project inside
+it. With `--adopt`, a real run starts them in the host's global configuration
+directory, which is usually private to the SSH user as well. A command that a
+hook or task runs as another account, such as `sudo -u mise-ci ...`, starts in
+a directory that account cannot read. Many programs fail there. On macOS,
+`rustup-init` stops with:
+
+```text
+error: Unable to proceed. Could not locate working directory.: Permission denied (os error 13)
+```
+
+Change to a directory the other account can read before switching. In a hook,
+`cd` first:
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "cd / && sudo -u mise-ci -H rustup-init -y"
+```
+
+A task can set [`dir`](/tasks/task-configuration.html#dir) instead:
+
+```toml
+[tasks.bootstrap]
+dir = "/"
+run = "sudo -u mise-ci -H rustup-init -y"
+```
+
+A command that needs files from the project, such as a script the task runs,
+cannot read them as the other account either. Copy what it needs to a place
+that account can read, or run it as the SSH user.
+
+mise keeps the staging directory private on purpose. It sits in the host's
+shared `/tmp` and holds the staged configuration, the files it uses, a setup
+preview that can hold decrypted configuration, and whatever hooks and tasks
+write into the project while they run. Opening it to other accounts would
+open all of that to every account on the host, not only the one a command
+switches to. `--exclude` keeps files out of the archive, but it cannot cover
+what the bootstrap writes there.

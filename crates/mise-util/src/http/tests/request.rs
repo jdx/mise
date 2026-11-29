@@ -452,6 +452,44 @@ fn log_url_hides_query_values() {
     );
 }
 
+#[test]
+fn log_url_hides_path_token() {
+    let url =
+        Url::parse("https://conda.example.com/t/s3cret-tok/acme/linux-64/zlib-1.conda").unwrap();
+    assert_eq!(
+        log_url(&url),
+        "https://conda.example.com/t/[redacted]/acme/linux-64/zlib-1.conda"
+    );
+    let url = Url::parse("https://conda.example.com/acme/t").unwrap();
+    assert_eq!(log_url(&url), "https://conda.example.com/acme/t");
+}
+
+/// A conda channel can take its token in the path, as `/t/<token>/`, and a download
+/// error for one names its URL.
+#[tokio::test]
+async fn download_error_hides_url_path_token() {
+    let mut server = mockito::Server::new_async().await;
+    let _missing = server
+        .mock("GET", "/t/s3cret-tok/acme/noarch/zlib-1.conda")
+        .with_status(404)
+        .create_async()
+        .await;
+    let client = Client::new(Duration::from_secs(3), ClientKind::Http).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let err = client
+        .download_file_pinned(
+            format!("{}/t/s3cret-tok/acme/noarch/zlib-1.conda", server.url()),
+            &dir.path().join("zlib-1.conda"),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{err:#} {err:?}");
+    assert!(message.contains("404"), "{message}");
+    assert!(!message.contains("s3cret-tok"), "{message}");
+}
+
 /// A status error names the URL it was for. The query there can hold a
 /// token, and the error reaches warnings, progress lines and the final report.
 #[tokio::test]
@@ -542,6 +580,78 @@ async fn test_buffered_bodies_are_bounded_after_decompression() {
     mock.assert_async().await;
 }
 
+#[test]
+fn test_json_value_count_is_an_upper_bound_outside_strings() {
+    assert_eq!(json_value_count(b"0"), 1);
+    assert_eq!(json_value_count(b"[[0],[0]]"), 5);
+    assert_eq!(json_value_count(br#"{"a":{"b":null},"c":[true,1.5]}"#), 6);
+    // Punctuation inside a string, after an escaped quote or backslash, is text.
+    assert_eq!(json_value_count(br#"["[,{\"[,{\\",0]"#), 3);
+}
+
+#[tokio::test]
+async fn test_json_is_bounded_in_values_as_well_as_bytes() {
+    // Well within `MAX_BODY_BYTES`, and about 100 times larger once parsed.
+    let body = format!("[{}[0]]", "[0],".repeat(MAX_JSON_VALUES / 2));
+    assert!(body.len() < MAX_BODY_BYTES / 8);
+    serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    let at_the_limit = format!("[{}0]", "0,".repeat(MAX_JSON_VALUES - 2));
+    assert!(parse_json::<serde_json::Value>(at_the_limit.as_bytes()).is_ok());
+    assert!(ensure_json_values_bounded(body.as_bytes()).is_err());
+
+    // Not a transport failure, and the answer would be the same: no retry.
+    let _settings = set_test_http_retries(1);
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("GET", "/values")
+        .with_status(200)
+        .with_body(body)
+        .expect(2)
+        .create_async()
+        .await;
+    let url = format!("{}/values", server.url());
+
+    let client = Client::new(Duration::from_secs(30), ClientKind::Http).unwrap();
+    for err in [
+        client.json::<serde_json::Value, _>(&url).await.unwrap_err(),
+        client
+            .json_cached::<serde_json::Value, _>(&url)
+            .await
+            .unwrap_err(),
+    ] {
+        let message = format!("{err:#}");
+        assert!(message.contains("holds more than 10000 values"), "{err:#}");
+        assert!(!is_transient(&err));
+    }
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn test_text_request_max_bytes_lowers_the_body_limit() {
+    let _settings = set_test_http_retries(1);
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("GET", "/text")
+        .with_body("123456789")
+        .expect(2)
+        .create_async()
+        .await;
+    let url = format!("{}/text", server.url());
+
+    let client = Client::new(Duration::from_secs(30), ClientKind::Http).unwrap();
+    let err = client
+        .get_text_request(&url)
+        .max_bytes(8)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is larger than 8 B"), "{err}");
+    assert!(!is_transient(&err));
+    let text = client.get_text_request(&url).max_bytes(9).send().await;
+    assert_eq!(text.unwrap(), "123456789");
+    mock.assert_async().await;
+}
+
 #[tokio::test]
 async fn test_buffer_body_refuses_a_declared_length_over_the_limit() {
     let resp = Response::from(
@@ -552,6 +662,11 @@ async fn test_buffer_body_refuses_a_declared_length_over_the_limit() {
     );
     let err = buffer_body_with_limit(resp, 8).await.unwrap_err();
     assert!(err.to_string().contains("is larger than 8 B"), "{err}");
+    assert!(BodyTooLarge::is_cause_of(&err));
+    assert!(BodyTooLarge::is_cause_of(&err.wrap_err("while asking")));
+    assert!(!BodyTooLarge::is_cause_of(&eyre::eyre!(
+        "is larger than 8 B"
+    )));
 }
 
 #[tokio::test]

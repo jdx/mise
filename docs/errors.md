@@ -50,11 +50,17 @@ real problem.
 
 A project file that is a symlink, or that mise reaches through a linked config
 directory such as `.config`, is not quoted, because the text belongs to
-whatever the link points at rather than to the project. mise prints the
-position and the parser's message on their own:
-`Invalid TOML in config file <path>:<line>:<column>: <message>`. Links inside
-the global and system config directories are the user's own and keep the
-excerpt.
+whatever the link points at rather than to the project. mise prints only the
+position, `Invalid TOML in config file <path>:<line>:<column>:`, followed by
+`details hidden because the file is reached through a link out of the project`.
+Links inside the global and system config directories are the user's own and
+keep the excerpt.
+
+The excerpt is kept short. When the problem is a value that spans more than 20
+lines, the marker is under its first line only. When the marked lines and the
+lines next to them are longer than 4 KiB together, mise prints the same
+one-line form with the position and the parser's message. A parser's message
+longer than 4096 characters or 20 lines is cut.
 
 ### `Config files in <path> are not trusted` {#untrusted-config}
 
@@ -67,17 +73,22 @@ line. Read the file, then trust it:
 mise trust ~/src/app/mise.toml
 ```
 
-mise asks before it fails when it can. This error appears where it cannot ask,
-such as in a script, an editor extension, or a command without a terminal, and
-after you answer No. Once you answer No, or run `mise trust --ignore`, later
+A command you type in a terminal trusts the project for you, as described in
+[Typed in a terminal](/security.html#typed-in-a-terminal). Where that does not
+apply, mise asks before it fails when it can. This error appears where it cannot
+ask, such as in a script, an editor extension, or a command without a terminal,
+and after you answer No. Once you answer No, or run `mise trust --ignore`, later
 commands skip that config without an error until you run `mise trust` on it.
 
 When `mise run` finds no tasks because a config in the current directory is
 untrusted or was declined, it prints
-`Config file(s) in <dir> are not trusted: <files>` instead. `mise doctor` reports an untrusted file only as
+`Config file(s) in <dir> are not trusted: <files>` instead. `mise doctor`
+reports an untrusted file only as
 `failed to load config: error parsing config file: <path>`; run
 `mise trust --show` to see the trust status of each config directory from the
 current one up.
+
+<!-- errors: unchecked `failed to load config: error parsing config file: <path>`: mise doctor puts its own prefix before the error -->
 
 Paths under
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)
@@ -89,6 +100,20 @@ your global config. In [paranoid mode](/paranoid.html), every project config
 needs trust, again each time it changes. See
 [Configuration trust](/security.html#configuration-trust) for which files need
 trust and which commands trust config for you.
+
+### `The environment file or script <path> is not trusted` {#untrusted-env-file}
+
+The `env_files` category of [paranoid mode](/paranoid.html#environment-files)
+is on, and config loads a dotenv file or sources a script that you have not
+approved, or that changed since you approved it. Read the file, then trust it by
+path. `mise trust` with no path also trusts the environment files that trusted
+configs read:
+
+```sh
+mise trust .env
+```
+
+<!-- cli: skip -->
 
 ### `mise version <X> is required, but you are using <Y>` {#min-version}
 
@@ -102,8 +127,8 @@ version is newer than that, name it:
 mise self-update 2026.10.4
 ```
 
-`mise version <X> is recommended, but you are using <Y>` is the same check as a
-warning, from a `soft` minimum. mise keeps working.
+`mise version <X> is recommended, but you are using <Y>`<!-- cli: skip --> is
+the same check as a warning, from a `soft` minimum. mise keeps working.
 
 ### `<feature> is experimental` {#experimental}
 
@@ -131,6 +156,8 @@ versions, such as `mise ls` or `mise lock`.
 ## Finding and installing tools {#installing-tools}
 
 ### `<tool> not found in mise tool registry` {#not-in-registry}
+
+<!-- errors: unchecked `Failed to install <tool>@<version>: <tool> not found in mise tool registry`: two messages, joined when the install fails -->
 
 There is no [registry](/registry.html) entry with that name. `mise install` and
 `mise use` report it as
@@ -168,6 +195,8 @@ mise install node@24 --raw
 
 ### `HTTP status client error (404 Not Found)` {#http-404}
 
+<!-- errors: unchecked `HTTP status client error (404 Not Found)`: worded by the reqwest crate -->
+
 The URL in the message does not exist. Common causes:
 
 - The version does not exist. When a request matches no listed version, mise
@@ -186,6 +215,9 @@ The URL in the message does not exist. Common causes:
   [GitHub, GitLab, and Forgejo tokens](/dev-tools/github-tokens.html).
 
 ### `[<config file>] <tool>@<version>: <cause>` {#failed-to-resolve-version}
+
+<!-- errors: unchecked `[<config file>] <tool>@<version>: <cause>`: every fixed part is punctuation -->
+<!-- errors: unchecked `[~/src/app/mise.toml] node@24: <cause>`: an example of the message above -->
 
 mise could not resolve the version that the named config file requests, for
 example `[~/src/app/mise.toml] node@24: <cause>`. The text after
@@ -210,6 +242,8 @@ versions at all; the cause says why.
 
 ### `HTTP status client error (401 Unauthorized)` {#http-401}
 
+<!-- errors: unchecked `HTTP status client error (401 Unauthorized)`: worded by the reqwest crate -->
+
 The server rejected the credential that mise sent. For GitHub, the token is
 invalid, expired, meant for another host, or missing a scope. The message
 includes a `github auth:` line:
@@ -225,6 +259,8 @@ mise uses and where it came from. See
 hosts, check that backend's authentication settings.
 
 ### `HTTP status client error (403 Forbidden)` / `GitHub rate limit exceeded` {#http-403}
+
+<!-- errors: unchecked `HTTP status client error (403 Forbidden)`: worded by the reqwest crate -->
 
 A 403 (or 429) from GitHub usually means you hit the API rate limit, which is
 common in CI. It can also mean that the token has no access to the repository,
@@ -287,6 +323,28 @@ updated `mise.lock`. To add entries for other platforms, such as your CI
 runners, see
 [Preparing platform entries](/dev-tools/mise-lock.html#preparing-platform-entries).
 
+### `Paranoid mode is enabled, refusing to install community-developed plugin` {#paranoid-plugin}
+
+The `plugins` category of [paranoid mode](/paranoid.html#plugins) is on, and
+mise had to install an asdf or vfox plugin from a short name. It refuses when
+the repository that name resolves to is not a plugin in mise's
+[registry](/registry.html) and is not in the `mise-plugins` GitHub
+organization. The warning above the error names the plugin and its repository.
+When a tool needs the plugin, `mise install` reports the error after
+`Plugin '<name>' installation failed:`.
+
+Read the plugin's source, then install it by its Git URL. Naming the URL is
+your decision to trust that repository:
+
+```sh
+mise plugins install example https://github.com/example/asdf-example
+```
+
+To share that choice with a project, list the plugin under
+[`[plugins]`](/configuration.html#plugins) and run `mise install`. The check
+also does not run with `--yes`, `MISE_YES=1`, in CI, or with
+`mise plugins install --force`.
+
 ## Running tools {#running-tools}
 
 ### `missing: <tool>@<version>` {#missing}
@@ -300,8 +358,11 @@ appears, set
 
 You ran a [shim](/dev-tools/shims.html) in a directory where no config selects
 a version of its tool. Add one with `mise use <tool>@<version>`, or set a
-default for every directory with `mise use -g <tool>@<version>`; the message
-lists the installed versions to choose from.
+default for every directory with `mise use -g <tool>@<version>`. The message
+names an installed version in both commands, and `mise x <tool>@<version> -- <command>`
+runs it once; `--verbose` lists every installed version. To run the latest
+installed version instead of failing, set
+[`shims.fallback_to_installed`](/configuration/settings.html#shims.fallback_to_installed).
 
 `Tool not installed for shim` means a config selects a version that is not
 installed, and automatic installation did not run. Run `mise install`.
@@ -344,7 +405,27 @@ current directory is untrusted or was declined, mise reports
 A dependency that names a missing task fails with `task not found: <name>`
 instead; see [Dependencies and execution order](/tasks/architecture.html).
 
+### `task <name> has sources defined but no matching files found` {#sources-no-match}
+
+This is a warning. The task lists
+[`sources`](/tasks/task-configuration.html#sources), and its patterns match no
+file, which usually means a pattern has a typo or resolves from another
+directory than you expect. Relative patterns resolve from the task's
+[`dir`](/tasks/task-configuration.html#dir), or from the project root when it
+has none. Fix the patterns, or remove `sources` if the task should run every
+time.
+
+The file that defines the task always counts as a source,
+so [freshness checks](/tasks/caching.html#skip-up-to-date-tasks) and the
+[artifact cache](/tasks/caching.html#enable-artifact-caching) keep working, but
+they only notice changes to that file. When mise finds no file that defines the
+task either, the warning reads
+`task <name> has sources defined but no matching files found; artifact caching disabled`,
+and the task runs without the artifact cache.
+
 ### `[<task>] ERROR task failed` / `<command> exited with non-zero status` {#command-failed}
+
+<!-- errors: unchecked `[<task>] ERROR task failed`: the task prefix and the colored ERROR are added separately -->
 
 A task, plugin script, hook, or installer that mise ran exited with an error.
 For a task, mise prints `[<task>] ERROR task failed` and exits with the task's

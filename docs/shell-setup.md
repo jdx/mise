@@ -107,6 +107,11 @@ Restart Nushell after saving both files. If `mise` is not on `PATH`, use its
 absolute path in `env.nu`. `env.nu` regenerates the module at every startup, so
 it follows mise upgrades.
 
+The `mise` command this module defines completes subcommands and arguments by
+itself, so activation alone gives you tab completion. Before Nushell 0.116, a
+wrapped command offers no flags; `^mise --<Tab>` completes them through the
+[completion script](#autocompletion).
+
 ## Xonsh {#xonsh}
 
 Add this to `~/.xonshrc`, or to the Xonsh config file you use:
@@ -165,9 +170,7 @@ Shims do not set `[env]` variables in the shell itself; see
 
 To request support for another shell, open an
 [idea discussion](https://github.com/jdx/mise/discussions/categories/ideas).
-Each integration is a small module in
-[`src/shell/`](https://github.com/jdx/mise/tree/main/src/shell) if you want to
-contribute one.
+Until then, [shims](/dev-tools/shims.html) work in any shell.
 
 ## Shell feature support {#shell-feature-compatibility}
 
@@ -192,9 +195,9 @@ it.
 complete mise's commands, flags, tools, versions and task names. The scripts are
 self-contained and do not need the separate `usage` CLI.
 
-The Homebrew, Arch Linux (pacman), Ubuntu PPA and COPR (dnf) packages install
-bash, zsh and fish completions for you. The extrepo apt repository, the yum and
-zypper repository, and the mise.run installer do not.
+The Homebrew, Arch Linux (pacman), apt (extrepo and Ubuntu PPA) and COPR (dnf)
+packages install bash, zsh and fish completions for you. The yum and zypper
+repository and the mise.run installer do not.
 
 `--install` writes the script where your shell looks for it. It does not edit
 your startup files; for zsh, Nushell and PowerShell it prints a line to add once:
@@ -233,6 +236,11 @@ mise completion powershell --install
 
 Bash loads the script through the bash-completion package, which must be
 installed and enabled in your shell.
+
+fish 4.9.3 ships a built-in loader that runs `mise completion fish | source`,
+so there you can skip `mise completion fish --install`. Earlier fish versions
+may not have it, and other shells or distributions may provide their own loader.
+If completions already work for you, you do not need to install them yourself.
 
 To choose the location yourself, print the script with
 `mise completion <shell>` and save it. For zsh, for example:

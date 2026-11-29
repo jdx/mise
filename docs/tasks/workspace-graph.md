@@ -168,8 +168,9 @@ mise finds npm, pnpm, Yarn, and Bun workspace packages from:
 - the single-pattern string form of `workspaces`
 - the Yarn Classic object form, `workspaces.packages`
 
-When both files exist, `pnpm-workspace.yaml` defines membership. For pnpm and
-Yarn workspaces, a root `package.json` that has a `name` is also a project.
+When both files exist, `pnpm-workspace.yaml` defines membership. A root
+`package.json` that has a `name` is also a project for every package manager, so
+its `scripts` can be run like any other package's.
 Positive and negative patterns, recursive `**` globs, and brace patterns such as
 `packages/{web,api}` are supported. Discovery skips `.git` and `node_modules`
 but does not read `.gitignore` or `.ignore` files.
@@ -211,11 +212,11 @@ mise run --affected --affected-base origin/main --affected-head HEAD test
 A bare task name such as `build` means `//...:build`, the task of that name in
 every project. mise combines three sources of change:
 
-- **committed**: the changes on the head side of `<base>...<head>` since the
-  merge base;
-- **uncommitted**: staged and unstaged edits to tracked files, compared with
-  `HEAD`;
-- **untracked**: new files that your `.gitignore` does not exclude.
+- committed changes, on the head side of `<base>...<head>` since the merge
+  base;
+- uncommitted changes, the staged and unstaged edits to tracked files compared
+  with `HEAD`;
+- untracked files, the new files that your `.gitignore` does not exclude.
 
 The working tree only counts when the head revision is the commit you have
 checked out. With a different `--affected-head`, mise compares just the
@@ -248,6 +249,10 @@ mise selects:
 
 Then mise runs the matching tasks in those projects. Their dependencies run as
 usual, so a selected task can still run a prerequisite in an unchanged project.
+
+Outside a monorepo root, `--affected` has no projects to select, so it selects
+tasks by their `sources` instead. See
+[Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
 selected (`changed path`, `workspace-global path`, `lockfile change`, or

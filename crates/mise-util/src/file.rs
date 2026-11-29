@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
@@ -12,12 +12,11 @@ use std::os::unix::prelude::*;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bzip2::read::BzDecoder;
 use eyre::bail;
 use eyre::{Context, Result};
-use filetime::{FileTime, set_file_times};
 use flate2::read::GzDecoder;
 use itertools::Itertools;
 use jdx_tar::{Archive, EntryType, UnpackOptions};
@@ -547,7 +546,7 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[])
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
@@ -556,6 +555,7 @@ fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -578,6 +578,15 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let dest = to.join(relative);
         if entry.file_type().is_dir() {
             create_dir_all(&dest)?;
+            #[cfg(target_os = "macos")]
+            if preserve_directory_xattrs {
+                copy_directory_xattrs(entry.path(), &dest).wrap_err_with(|| {
+                    format!(
+                        "failed to copy extended attributes for {}",
+                        display_path(entry.path())
+                    )
+                })?;
+            }
             directory_permissions.push((dest, entry.metadata()?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
@@ -761,6 +770,24 @@ pub fn persist_atomic(mut temporary: tempfile::NamedTempFile, path: &Path) -> Re
     unreachable!("atomic persist retry loop should always return");
 }
 
+/// Runs `op`, retrying for about a second while Windows refuses the path as
+/// locked (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`), as it does
+/// while antivirus scans a file or another writer is replacing it. Elsewhere
+/// `op` runs once.
+pub fn retry_transient_lock<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const RETRIES: u32 = 20;
+
+    for attempt in 0..RETRIES {
+        match op() {
+            Err(err) if should_retry_atomic_persist(&err) => {
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt + 1)));
+            }
+            result => return result,
+        }
+    }
+    op()
+}
+
 #[cfg(windows)]
 fn should_retry_atomic_persist(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
@@ -825,14 +852,53 @@ pub fn open_regular_file<P: AsRef<Path>>(path: P) -> std::io::Result<File> {
 pub fn read_config_to_string<P: AsRef<Path>>(path: P) -> Result<String> {
     let path = path.as_ref();
     trace!("cat {}", path.display_user());
-    let mut body = String::new();
-    open_regular_file(path)
-        .and_then(|file| file.take(CONFIG_FILE_LIMIT + 1).read_to_string(&mut body))
-        .wrap_err_with(|| format!("failed read_to_string: {}", path.display_user()))?;
+    let file = open_regular_file(path).wrap_err_with(|| read_failed(path))?;
+    read_config_body(path, file)
+}
+
+/// [`read_config_to_string`] for a file that may not exist: `None` when it
+/// does not. mise looks for several such files on every run, and builds no
+/// error for the missing ones: with `RUST_BACKTRACE` set, every error resolves
+/// a backtrace from the binary's symbols, which costs milliseconds.
+pub fn read_config_to_string_if_exists<P: AsRef<Path>>(path: P) -> Result<Option<String>> {
+    let path = path.as_ref();
+    trace!("cat {}", path.display_user());
+    match open_regular_file(path) {
+        Ok(file) => read_config_body(path, file).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).wrap_err_with(|| read_failed(path)),
+    }
+}
+
+fn read_failed(path: &Path) -> String {
+    format!("failed read_to_string: {}", path.display_user())
+}
+
+fn read_config_body(path: &Path, file: File) -> Result<String> {
+    read_config_from(path, file)
+}
+
+/// The text of the config file at `path` that `reader` yields, refused when it is
+/// longer than [`CONFIG_FILE_LIMIT`]. The limit is judged on the bytes before they
+/// are decoded, so a cutoff that splits a character reports the size, not invalid
+/// UTF-8.
+pub fn read_config_from<R: Read>(path: &Path, reader: R) -> Result<String> {
+    let mut body = Vec::new();
+    reader
+        .take(CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut body)
+        .wrap_err_with(|| read_failed(path))?;
     if body.len() as u64 > CONFIG_FILE_LIMIT {
         return Err(config_file_too_large(path));
     }
-    Ok(body)
+    String::from_utf8(body)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+        .wrap_err_with(|| read_failed(path))
 }
 
 /// Fails when `path` is a config file larger than [`CONFIG_FILE_LIMIT`], for
@@ -1098,16 +1164,99 @@ pub fn touch_file(file: &Path) -> Result<()> {
         return Ok(());
     }
     trace!("touch_file {}", file.display());
-    let now = FileTime::now();
-    set_file_times(file, now, now)
+    let now = SystemTime::now();
+    set_times(file, Some(now), Some(now))
         .wrap_err_with(|| format!("failed to touch file: {}", display_path(file)))
 }
 
 pub fn touch_dir(dir: &Path) -> Result<()> {
     trace!("touch {}", dir.display());
-    let now = FileTime::now();
-    set_file_times(dir, now, now)
+    let now = SystemTime::now();
+    set_times(dir, Some(now), Some(now))
         .wrap_err_with(|| format!("failed to touch dir: {}", display_path(dir)))
+}
+
+/// Sets `path`'s access and modification times, following symlinks. A `None` time is left as
+/// it is. Only the right to write attributes is needed, so on Windows this works on a directory
+/// and on a read-only file (git's `.git/objects` files in a zipped checkout, for one), which a
+/// write handle would refuse with "Access is denied".
+pub fn set_times(
+    path: &Path,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+) -> std::io::Result<()> {
+    set_path_times(path, accessed, modified, true)
+}
+
+/// Like [`set_times`], but sets a symlink's own times and leaves its target alone.
+pub fn set_symlink_times(
+    path: &Path,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+) -> std::io::Result<()> {
+    set_path_times(path, accessed, modified, false)
+}
+
+#[cfg(unix)]
+fn set_path_times(
+    path: &Path,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    follow: bool,
+) -> std::io::Result<()> {
+    use nix::sys::stat::{UtimensatFlags, utimensat};
+    use nix::sys::time::TimeSpec;
+
+    fn spec(time: Option<SystemTime>) -> TimeSpec {
+        match time.map(|time| time.duration_since(SystemTime::UNIX_EPOCH)) {
+            None => TimeSpec::UTIME_OMIT,
+            Some(Ok(after)) => TimeSpec::from_duration(after),
+            Some(Err(before)) => -TimeSpec::from_duration(before.duration()),
+        }
+    }
+    let flag = if follow {
+        UtimensatFlags::FollowSymlink
+    } else {
+        UtimensatFlags::NoFollowSymlink
+    };
+    utimensat(
+        nix::fcntl::AT_FDCWD,
+        path,
+        &spec(accessed),
+        &spec(modified),
+        flag,
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_path_times(
+    path: &Path,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    follow: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    };
+
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)?;
+    let mut times = fs::FileTimes::new();
+    if let Some(accessed) = accessed {
+        times = times.set_accessed(accessed);
+    }
+    if let Some(modified) = modified {
+        times = times.set_modified(modified);
+    }
+    file.set_times(times)
 }
 
 /// Synchronizes a directory to disk, ensuring that filesystem metadata changes
@@ -1179,7 +1328,10 @@ pub fn dir_subdirs(dir: &Path) -> Result<BTreeSet<String>> {
         // `entry.file_type()` describes the entry itself; `entry.path().is_dir()` resolves it.
         let ft = entry.file_type()?;
         if ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()) {
-            output.insert(entry.file_name().into_string().unwrap());
+            // A name that is not UTF-8 cannot name a plugin, tool or version, so skip it.
+            if let Ok(name) = entry.file_name().into_string() {
+                output.insert(name);
+            }
         }
     }
 
@@ -1325,11 +1477,14 @@ pub fn make_symlink_or_file(target: &Path, link: &Path) -> Result<()> {
 pub fn resolve_symlink(link: &Path) -> Result<Option<PathBuf>> {
     // Windows aliases created before runtime links became junctions are plain
     // files holding the target path, so both forms are read here.
-    if link.is_symlink() {
+    // One look at the path answers both questions: what is not a link is
+    // what following it would find.
+    let file_type = link.symlink_metadata().ok().map(|m| m.file_type());
+    if file_type.is_some_and(|t| t.is_symlink()) {
         Ok(Some(fs::read_link(link)?))
     } else if let Some(target) = junction_target(link) {
         Ok(Some(target))
-    } else if link.is_file() {
+    } else if file_type.is_some_and(|t| t.is_file()) {
         Ok(Some(fs::read_to_string(link)?.into()))
     } else {
         Ok(None)
@@ -1959,6 +2114,18 @@ pub async fn make_executable_async<P: AsRef<Path>>(_path: P) -> Result<()> {
     Ok(())
 }
 
+/// A ceiling path as given, with `~` expanded, and its target when it goes
+/// through a symlink. The directories `all_dirs` walks come from the current
+/// directory, which the kernel reports with symlinks resolved, so a ceiling
+/// written through a symlink would never match one of them.
+pub fn ceiling_path_forms(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let path = replace_path(path);
+    // dunce leaves out the `\\?\` prefix std adds on Windows, which the ancestors
+    // of the current directory never have.
+    let resolved = dunce::canonicalize(&path).ok().filter(|p| *p != path);
+    std::iter::once(path).chain(resolved)
+}
+
 pub fn all_dirs<P: AsRef<Path>>(
     start_dir: P,
     ceiling_dirs: &HashSet<PathBuf>,
@@ -1972,7 +2139,9 @@ pub fn all_dirs<P: AsRef<Path>>(
         .as_ref()
         .ancestors()
         .map_while(|p| {
-            if ceiling_dirs.contains(p) {
+            // A start directory std canonicalized on Windows begins with `\\?\`, which
+            // `ceiling_path_forms` leaves out.
+            if ceiling_dirs.contains(p) || ceiling_dirs.contains(dunce::simplified(p)) {
                 debug!(
                     "file::all_dirs Reached ceiling directory: {}",
                     display_path(p)
@@ -2110,11 +2279,65 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
         return Some(path);
     }
     let canonicalized = path.canonicalize().ok()?;
-    CACHE
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), canonicalized.clone());
+    let mut cache = CACHE.lock().unwrap();
+    // No component of a resolved path is a symlink, so each of its ancestors is
+    // its own canonical form. Remembering them means a walk up from the cwd
+    // (config discovery asks about every ancestor) resolves one path, not one
+    // per level with a link lookup per component.
+    for ancestor in canonicalized.ancestors().skip(1) {
+        if cache.contains_key(ancestor) {
+            break;
+        }
+        cache.insert(ancestor.to_path_buf(), ancestor.to_path_buf());
+    }
+    cache.insert(path.to_path_buf(), canonicalized.clone());
     Some(canonicalized)
+}
+
+/// Canonicalize a PATH entry for comparison against mise-managed directories.
+///
+/// Under WSL the default Windows PATH interop appends folders on `/mnt/<drive>`
+/// (a 9p mount where every path component costs a round trip to Windows), and
+/// resolving each of them added roughly half a second to every `mise activate`
+/// and `hook-env`. Those folders are never symlinks to a mise-managed directory,
+/// so their literal path is returned as the comparison key instead of resolving
+/// them. The literal path still matches a mise directory that itself lives on a
+/// drive mount (e.g. an install root symlinked to `/mnt/c`).
+pub fn canonicalize_path_entry(path: &Path) -> Option<PathBuf> {
+    if in_wsl() && is_windows_drive_mount(path) {
+        return Some(path.to_path_buf());
+    }
+    canonicalize_cached(path)
+}
+
+/// Like [`canonicalize_path_entry`], falling back to the original path.
+pub fn canonicalize_path_entry_or_self(path: &Path) -> PathBuf {
+    canonicalize_path_entry(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+fn in_wsl() -> bool {
+    static WSL: Lazy<bool> = Lazy::new(|| {
+        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some()
+    });
+    *WSL
+}
+
+/// True for `/mnt/<drive letter>/...` without `..` components, which could
+/// lead out of the mount and so still need resolving.
+fn is_windows_drive_mount(path: &Path) -> bool {
+    use std::path::Component;
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if components.next() != Some(Component::Normal("mnt".as_ref())) {
+        return false;
+    }
+    matches!(
+        components.next(),
+        Some(Component::Normal(drive))
+            if drive.len() == 1 && drive.as_encoded_bytes()[0].is_ascii_alphabetic()
+    ) && components.all(|c| c != Component::ParentDir)
 }
 
 /// Canonicalize a path using the process cache, falling back to the original
@@ -2141,10 +2364,21 @@ pub fn is_mise_shims_dir(path: &Path) -> bool {
     if paths_eq(&resolved, &user_shims) || paths_eq(&resolved, &sys_shims) {
         return true;
     }
-    let canon_input = canonicalize_or_self(&resolved);
-    let canon_user = canonicalize_or_self(&user_shims);
-    let canon_sys = canonicalize_or_self(&sys_shims);
-    paths_eq(&canon_input, &canon_user) || paths_eq(&canon_input, &canon_sys)
+    // A shims directory that does not exist has no other spelling, and the
+    // comparison above already covered its own. Asking for its canonical form
+    // would walk every parent only to fail, once for each `PATH` entry.
+    let canon_shims = [user_shims, sys_shims]
+        .into_iter()
+        .filter(|shims| shims.symlink_metadata().is_ok())
+        .map(|shims| canonicalize_or_self(&shims))
+        .collect::<Vec<_>>();
+    if canon_shims.is_empty() {
+        return false;
+    }
+    let canon_input = canonicalize_path_entry_or_self(&resolved);
+    canon_shims
+        .iter()
+        .any(|shims| paths_eq(&canon_input, shims))
 }
 
 /// Returns true if `path` resolves to the shim that delegated to this mise
@@ -2213,7 +2447,7 @@ pub fn is_command_wrapper_dir(path: &Path) -> bool {
     let resolved = replace_path(path);
     paths_eq(&resolved, &dirs::COMMAND_WRAPPERS)
         || paths_eq(
-            &canonicalize_or_self(&resolved),
+            &canonicalize_path_entry_or_self(&resolved),
             &canonicalize_or_self(&dirs::COMMAND_WRAPPERS),
         )
 }
@@ -2275,19 +2509,52 @@ const EXTRACT_MIN_LIMIT: u64 = if cfg!(test) {
 };
 
 /// The most bytes unpacking `input` may produce: `extract_max_ratio` times its
-/// size, and at least [`EXTRACT_MIN_LIMIT`]. Release archives rarely unpack to
+/// size, and at least `EXTRACT_MIN_LIMIT`. Release archives rarely unpack to
 /// more than 10 times their size, while 1 GiB of zeroes is under 1 KiB of
 /// bzip2, so without a bound a small download could fill the disk.
-fn extract_limit(input: &Path) -> Result<u64> {
-    let ratio = Settings::get().extract_max_ratio;
-    if ratio <= 0 {
-        return Ok(u64::MAX);
-    }
-    let size = input.metadata()?.len();
-    Ok(size.saturating_mul(ratio as u64).max(EXTRACT_MIN_LIMIT))
+pub fn extract_limit(input: &Path) -> Result<u64> {
+    Ok(extract_limit_for_size(input.metadata()?.len()))
 }
 
-fn extract_limit_error(limit: u64) -> std::io::Error {
+/// [`extract_limit`] for `size` bytes of input.
+fn extract_limit_for_size(size: u64) -> u64 {
+    let ratio = Settings::get().extract_max_ratio;
+    if ratio <= 0 {
+        return u64::MAX;
+    }
+    size.saturating_mul(ratio as u64).max(EXTRACT_MIN_LIMIT)
+}
+
+/// One [`extract_limit`] for all the archives of an install whose number its
+/// input chooses, such as one per binary a crate names. Each archive is
+/// already held to its own limit while it is unpacked; the budget holds them
+/// together to the limit of a single archive of their combined size.
+#[derive(Debug, Default)]
+pub struct ExtractBudget {
+    archives: u64,
+    unpacked: u64,
+}
+
+impl ExtractBudget {
+    /// Counts `archive` and the tree it was just unpacked to, and fails once
+    /// the archives counted so far have unpacked to more than their limit.
+    pub fn add(&mut self, archive: &Path, unpacked: &Path) -> Result<()> {
+        self.archives = self.archives.saturating_add(archive.metadata()?.len());
+        for entry in WalkDir::new(unpacked) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                self.unpacked = self.unpacked.saturating_add(entry.metadata()?.len());
+            }
+        }
+        let limit = extract_limit_for_size(self.archives);
+        if self.unpacked > limit {
+            return Err(extract_limit_error(limit).into());
+        }
+        Ok(())
+    }
+}
+
+pub fn extract_limit_error(limit: u64) -> std::io::Error {
     std::io::Error::other(format!(
         "unpacked size exceeds {limit} bytes, the limit set by the extract_max_ratio setting"
     ))
@@ -2762,34 +3029,14 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
 }
 
 fn reset_dir_mtime_to_now(dir: &Path) -> Result<()> {
-    let now = FileTime::now();
+    let now = SystemTime::now();
     for entry in WalkDir::new(dir) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            set_times_through_readonly(entry.path(), now)?;
+            set_times(entry.path(), Some(now), Some(now))?;
         }
     }
     Ok(())
-}
-
-/// Sets a file's times, even when it is read-only. `set_file_times` opens a write handle on
-/// Windows, which a read-only file (git's `.git/objects` files in a zipped checkout, for one)
-/// refuses with "Access is denied". Setting times only needs the right to write attributes.
-#[cfg(windows)]
-fn set_times_through_readonly(path: &Path, time: FileTime) -> Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    let time = std::time::SystemTime::from(time);
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .open(path)?;
-    file.set_times(fs::FileTimes::new().set_accessed(time).set_modified(time))?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn set_times_through_readonly(path: &Path, time: FileTime) -> Result<()> {
-    Ok(set_file_times(path, time, time)?)
 }
 
 fn strip_archive_path_components(dir: &Path, strip_depth: usize) -> Result<()> {
@@ -2887,7 +3134,24 @@ const DMG_VOLUME_METADATA: &[&str] = &[
 ];
 
 fn copy_dmg_volume(volume: &Path, dest: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA)
+    // App bundles are directories and cask preflight can rely on their xattrs.
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_directory_xattrs(from: &Path, to: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let flags = nix::libc::COPYFILE_XATTR | nix::libc::COPYFILE_NOFOLLOW;
+    // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+    let result =
+        unsafe { nix::libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// Whole-disk devices that `hdiutil info` reports as still attached from `archive`.
@@ -2992,6 +3256,206 @@ pub fn un_pkg(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Roughly what sevenz-rust2 allocates for each byte of a 7z header: it holds
+/// the whole header in memory and sizes its tables of entries by the header's
+/// length.
+const SEVENZ_HEADER_MEMORY_RATIO: u64 = 100;
+
+/// Fails when reading the header of the 7z file `archive` could take more
+/// memory than [`extract_limit`] lets the archive unpack to. A 7z header may be
+/// stored packed, and sevenz-rust2 unpacks it into memory, up to the size the
+/// archive declares for it, before it yields the first entry, so those bytes
+/// never pass through a [`LimitedReader`]. A header that is not packed needs no
+/// check: it is part of the download.
+fn ensure_7z_header_within_limit(archive: &Path) -> Result<()> {
+    const SIGNATURE_HEADER_LEN: u64 = 32;
+    const ENCODED_HEADER: u8 = 0x17;
+
+    let limit = extract_limit(archive)?;
+    if limit == u64::MAX {
+        return Ok(());
+    }
+    let mut file = File::open(archive)?;
+    let len = file.metadata()?.len();
+    if len < SIGNATURE_HEADER_LEN {
+        return Ok(()); // not a 7z archive, which sevenz-rust2 reports
+    }
+    // Signature, version and a CRC, then the start header: the offset (from
+    // here), length and CRC of the header.
+    let mut start = [0; SIGNATURE_HEADER_LEN as usize];
+    file.read_exact(&mut start)?;
+    if start[8..].iter().all(|b| *b == 0) {
+        // sevenz-rust2 would search the end of the file for something that
+        // looks like a header and unpack that.
+        bail!("7z archive has no start header");
+    }
+    let offset = u64::from_le_bytes(start[12..20].try_into().unwrap());
+    let size = u64::from_le_bytes(start[20..28].try_into().unwrap());
+    let pos = SIGNATURE_HEADER_LEN.saturating_add(offset);
+    if size == 0 || pos.saturating_add(size) > len {
+        return Ok(()); // no header inside the file, which sevenz-rust2 reports
+    }
+    let mut id = [0];
+    file.seek(SeekFrom::Start(pos))?;
+    file.read_exact(&mut id)?;
+    if id[0] != ENCODED_HEADER {
+        return Ok(());
+    }
+    // All that a packed header leaves in the file is where its packed bytes
+    // are and how to unpack them.
+    let mut streams_info = Vec::new();
+    file.take(size - 1).read_to_end(&mut streams_info)?;
+    let Some(unpacked) = sevenz_packed_header_unpack_size(&streams_info) else {
+        bail!("7z archive has a malformed packed header");
+    };
+    let max = limit / SEVENZ_HEADER_MEMORY_RATIO;
+    if unpacked > max {
+        bail!(
+            "7z header unpacks to {unpacked} bytes, over the {max} that the extract_max_ratio setting allows"
+        );
+    }
+    Ok(())
+}
+
+/// The most bytes that `streams_info`, which is what a packed 7z header leaves
+/// in place of itself, says a coder of its first folder produces. That folder
+/// is the one sevenz-rust2 unpacks to get the header. `None` if the streams
+/// info is malformed; this reads what sevenz-rust2 reads, in the same order,
+/// and rejects nothing that it accepts.
+fn sevenz_packed_header_unpack_size(streams_info: &[u8]) -> Option<u64> {
+    const END: u8 = 0x00;
+    const PACK_INFO: u8 = 0x06;
+    const UNPACK_INFO: u8 = 0x07;
+    const SIZE: u8 = 0x09;
+    const CRC: u8 = 0x0a;
+    const FOLDER: u8 = 0x0b;
+    const CODERS_UNPACK_SIZE: u8 = 0x0c;
+    // sevenz-rust2, like 7-Zip, accepts this many coders and this many input
+    // streams in a folder.
+    const MAX_FOLDER_STREAMS: u64 = 64;
+
+    struct Reader<'a>(&'a [u8]);
+    impl Reader<'_> {
+        fn skip(&mut self, n: u64) -> Option<()> {
+            self.0 = self.0.get(usize::try_from(n).ok()?..)?;
+            Some(())
+        }
+        fn byte(&mut self) -> Option<u8> {
+            let (byte, rest) = self.0.split_first()?;
+            self.0 = rest;
+            Some(*byte)
+        }
+        /// A 7z number: as many bytes follow the first, least significant
+        /// first, as it has leading one bits, and its other bits are the most
+        /// significant ones.
+        fn number(&mut self) -> Option<u64> {
+            let first = u64::from(self.byte()?);
+            let mut value = 0;
+            for i in 0..8 {
+                let mask = 0x80 >> i;
+                if first & mask == 0 {
+                    return Some(value | ((first & (mask - 1)) << (8 * i)));
+                }
+                value |= u64::from(self.byte()?) << (8 * i);
+            }
+            Some(value)
+        }
+    }
+
+    let mut r = Reader(streams_info);
+    let mut id = r.byte()?;
+    if id == PACK_INFO {
+        r.number()?; // where the packed streams start
+        let streams = r.number()?;
+        id = r.byte()?;
+        if id == SIZE {
+            for _ in 0..streams {
+                r.number()?;
+            }
+            id = r.byte()?;
+        }
+        if id == CRC {
+            // Every stream has a CRC, or a bit for each stream says whether it has.
+            let mut crcs = streams;
+            if r.byte()? == 0 {
+                crcs = 0;
+                let mut bits = 0;
+                for i in 0..streams {
+                    if i % 8 == 0 {
+                        bits = r.byte()?;
+                    }
+                    crcs += u64::from((bits >> (7 - i % 8)) & 1);
+                }
+            }
+            r.skip(crcs.checked_mul(4)?)?;
+            id = r.byte()?;
+        }
+        if id != END {
+            return None;
+        }
+        id = r.byte()?;
+    }
+    if id != UNPACK_INFO || r.byte()? != FOLDER {
+        return None;
+    }
+    let folders = r.number()?;
+    if r.byte()? != 0 {
+        return None; // folders stored outside the header
+    }
+    let mut first_folder_coders = None;
+    for _ in 0..folders {
+        let coders = r.number()?;
+        if coders == 0 || coders > MAX_FOLDER_STREAMS {
+            return None;
+        }
+        let mut in_streams = 0u64;
+        for _ in 0..coders {
+            let flags = r.byte()?;
+            r.skip((flags & 0x0f).into())?; // the method's id
+            if flags & 0x10 == 0 {
+                in_streams += 1;
+            } else {
+                in_streams = in_streams.checked_add(r.number()?)?;
+                if r.number()? != 1 {
+                    return None; // a coder has one output stream
+                }
+            }
+            if in_streams > MAX_FOLDER_STREAMS {
+                return None;
+            }
+            if flags & 0x20 != 0 {
+                let properties = r.number()?;
+                r.skip(properties)?;
+            }
+            if flags & 0x80 != 0 {
+                return None; // alternative methods
+            }
+        }
+        // All coders but the last feed another one, through a bind pair of two
+        // stream indexes. The input streams that are left are packed streams,
+        // and are listed when there are several.
+        let bind_pairs = coders - 1;
+        for _ in 0..bind_pairs * 2 {
+            r.number()?;
+        }
+        let packed_streams = in_streams.checked_sub(bind_pairs).filter(|n| *n > 0)?;
+        if packed_streams > 1 {
+            for _ in 0..packed_streams {
+                r.number()?;
+            }
+        }
+        first_folder_coders.get_or_insert(coders);
+    }
+    if r.byte()? != CODERS_UNPACK_SIZE {
+        return None;
+    }
+    let mut unpack_size = 0;
+    for _ in 0..first_folder_coders? {
+        unpack_size = unpack_size.max(r.number()?);
+    }
+    Some(unpack_size)
+}
+
 pub fn un7z(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result<()> {
     if let Some(pr) = &opts.pr {
         pr.set_message(format!(
@@ -3016,6 +3480,7 @@ pub fn un7z(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result<()
         dest
     };
     run_blocking(|| {
+        ensure_7z_header_within_limit(archive)?;
         let limit = extract_limit(archive)?;
         let mut remaining = limit;
         sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, _| {
@@ -3095,33 +3560,158 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 /// Each target is resolved component by component, following every link on the
 /// way, so chains and links through linked directories are checked; components
 /// that do not exist are taken as written.
+///
+/// On Unix, an absolute link whose target (read as a path below `root`) exists
+/// inside the tree is first rewritten to a relative link, because packages that
+/// ship an `/opt/<name>` tree link into it with absolute paths. The rewritten
+/// link is checked like any other, and an absolute link to a path that is not in
+/// the tree is left as it is and refused.
+///
+/// A link that needs more than 40 links to resolve is refused, like the kernel
+/// refuses to open it. The work for the whole tree is bounded by
+/// [`LINK_CHECK_STEPS`]; a tree that needs more is refused.
 pub fn ensure_symlinks_stay_within(root: &Path) -> Result<()> {
+    ensure_symlinks_stay_within_steps(root, LINK_CHECK_STEPS)
+}
+
+/// The work one [`ensure_symlinks_stay_within`] call may do, counted in path
+/// components walked, queued or looked up and directory entries visited. An
+/// ordinary link costs a few dozen, so a tree with hundreds of thousands of
+/// links fits; a crafted one whose links make every check walk thousands of
+/// components does not.
+const LINK_CHECK_STEPS: u64 = 20_000_000;
+
+fn ensure_symlinks_stay_within_steps(root: &Path, mut steps: u64) -> Result<()> {
     if fs::symlink_metadata(root)?.file_type().is_symlink() {
         bail!("{} is a symlink", display_path(root));
     }
+    let over_budget = || link_check_over_budget(root);
+    #[cfg(unix)]
+    rebase_absolute_symlinks_into_tree(root, &mut steps)?;
     let real_root = root.canonicalize()?;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
+            if !spend_link_check_steps(&mut steps, 1) {
+                return Err(over_budget());
+            }
             let kind = fs::symlink_metadata(&path)?.file_type();
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_symlink() {
                 let target = fs::read_link(&path)?;
-                let base = path.parent().unwrap_or(root).canonicalize()?;
-                if !link_target_stays_within(&real_root, root, &base, &target) {
-                    bail!(
+                let parent = path.parent().unwrap_or(root);
+                if !spend_link_check_steps(&mut steps, parent.components().count()) {
+                    return Err(over_budget());
+                }
+                let base = parent.canonicalize()?;
+                match link_target_stays_within(&real_root, root, &base, &target, &mut steps) {
+                    LinkCheck::Inside => {}
+                    LinkCheck::Outside => bail!(
                         "symlink {} points outside of {}: {}",
                         display_path(&path),
                         display_path(root),
                         target.display()
-                    );
+                    ),
+                    LinkCheck::TooManyLinks => bail!(
+                        "symlink {} in {} resolves through more than 40 links: {}",
+                        display_path(&path),
+                        display_path(root),
+                        target.display()
+                    ),
+                    LinkCheck::OverBudget => return Err(over_budget()),
                 }
             }
         }
     }
     Ok(())
+}
+
+fn link_check_over_budget(root: &Path) -> eyre::Report {
+    eyre::eyre!(
+        "the symlinks in {} take too long to check (more than {LINK_CHECK_STEPS} steps), so the archive is refused",
+        display_path(root)
+    )
+}
+
+/// Takes `n` steps from the budget of [`ensure_symlinks_stay_within`], and
+/// reports whether there were enough.
+fn spend_link_check_steps(steps: &mut u64, n: usize) -> bool {
+    match steps.checked_sub(n as u64) {
+        Some(left) => {
+            *steps = left;
+            true
+        }
+        None => {
+            *steps = 0;
+            false
+        }
+    }
+}
+
+/// Rewrites absolute symlinks whose target exists inside `root` (as `root` plus
+/// the target) to relative links, so an archive that links `usr/bin/tool` to
+/// `/opt/pkg/bin/tool` installs with a link into its own tree. Links to paths
+/// that are not in the tree, contain `..`, or would still leave `root` once
+/// rewritten are left untouched for [`ensure_symlinks_stay_within`] to refuse.
+#[cfg(unix)]
+fn rebase_absolute_symlinks_into_tree(root: &Path, steps: &mut u64) -> Result<()> {
+    let real_root = root.canonicalize()?;
+    let over_budget = || link_check_over_budget(root);
+    // A link can depend on another absolute link that is rewritten later in the
+    // walk, so repeat until a pass rewrites nothing. Each rewrite turns an
+    // absolute link relative, so this ends, and every pass is charged to the
+    // budget.
+    loop {
+        let mut rewrote = false;
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if !spend_link_check_steps(steps, 1) {
+                    return Err(over_budget());
+                }
+                let kind = fs::symlink_metadata(&path)?.file_type();
+                if kind.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if !kind.is_symlink() {
+                    continue;
+                }
+                let target = fs::read_link(&path)?;
+                let Ok(inner) = target.strip_prefix("/") else {
+                    continue;
+                };
+                let Some(inner) = inner.to_str().filter(|inner| is_safe_relative_path(inner))
+                else {
+                    continue;
+                };
+                let candidate = root.join(inner);
+                if fs::symlink_metadata(&candidate).is_err() {
+                    continue;
+                }
+                let parent = path.parent().unwrap_or(root);
+                let replacement = relative_path(parent, &candidate);
+                if !spend_link_check_steps(steps, parent.components().count()) {
+                    return Err(over_budget());
+                }
+                let base = parent.canonicalize()?;
+                match link_target_stays_within(&real_root, root, &base, &replacement, steps) {
+                    LinkCheck::Inside => {
+                        make_symlink(&replacement, &path)?;
+                        rewrote = true;
+                    }
+                    LinkCheck::Outside | LinkCheck::TooManyLinks => {}
+                    LinkCheck::OverBudget => return Err(over_budget()),
+                }
+            }
+        }
+        if !rewrote {
+            return Ok(());
+        }
+    }
 }
 
 /// Rewrites absolute symlinks in a guest root filesystem to relative links.
@@ -3195,13 +3785,35 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
     }
 }
 
+/// The outcome of [`link_target_stays_within`].
+enum LinkCheck {
+    Inside,
+    Outside,
+    /// Resolving the target follows more than 40 different links.
+    TooManyLinks,
+    /// The step budget of [`ensure_symlinks_stay_within`] ran out.
+    OverBudget,
+}
+
 /// Resolves `target` as seen from the directory `base` (already real), following
 /// every link on the way, and reports whether each step stays under `root` (the
 /// real path of the tree, which is `given_root` as the caller spelled it).
-/// Components that do not exist are taken as written. A chain of links that loops
-/// without leaving `root` is harmless, so the walk stops after `MAX_LINKS` links
-/// and accepts it.
-fn link_target_stays_within(root: &Path, given_root: &Path, base: &Path, target: &Path) -> bool {
+/// Components that do not exist are taken as written.
+///
+/// A link met again with the same rest of the path still to walk is a loop: the
+/// walk would repeat forever, and the kernel refuses such a path. Its name is
+/// then taken as written and the rest of the path is still checked, because
+/// resolvers that look up one component at a time end up there. `target` is
+/// the target of a link, which counts as the first link followed: more than 40
+/// different links in all is [`LinkCheck::TooManyLinks`], as the kernel refuses
+/// to open a path that follows more than 40. The work is charged to `steps`.
+fn link_target_stays_within(
+    root: &Path,
+    given_root: &Path,
+    base: &Path,
+    target: &Path,
+    steps: &mut u64,
+) -> LinkCheck {
     use std::collections::VecDeque;
     use std::path::Component;
     const MAX_LINKS: usize = 40;
@@ -3212,8 +3824,15 @@ fn link_target_stays_within(root: &Path, given_root: &Path, base: &Path, target:
     };
     let mut current = base.to_path_buf();
     let mut pending = parts(target);
-    let mut followed = 0;
+    if !spend_link_check_steps(steps, pending.len()) {
+        return LinkCheck::OverBudget;
+    }
+    // Each link followed, with what was left to walk after it.
+    let mut followed: Vec<(PathBuf, VecDeque<PathBuf>)> = vec![];
     while let Some(part) = pending.pop_front() {
+        if !spend_link_check_steps(steps, 1) {
+            return LinkCheck::OverBudget;
+        }
         let Some(component) = part.components().next() else {
             continue;
         };
@@ -3227,9 +3846,12 @@ fn link_target_stays_within(root: &Path, given_root: &Path, base: &Path, target:
                     .into_iter()
                     .find_map(|root| absolute.strip_prefix(root).ok())
                 else {
-                    return false;
+                    return LinkCheck::Outside;
                 };
                 pending = parts(rest);
+                if !spend_link_check_steps(steps, pending.len()) {
+                    return LinkCheck::OverBudget;
+                }
                 current = root.to_path_buf();
             }
             Component::CurDir => {}
@@ -3238,14 +3860,32 @@ fn link_target_stays_within(root: &Path, given_root: &Path, base: &Path, target:
             }
             Component::Normal(name) => {
                 let candidate = current.join(name);
+                // The lookup walks every component of the path.
+                if !spend_link_check_steps(steps, candidate.components().count()) {
+                    return LinkCheck::OverBudget;
+                }
                 match fs::read_link(&candidate) {
                     Ok(link) => {
-                        followed += 1;
-                        if followed > MAX_LINKS {
-                            return true;
+                        // Comparing against the links followed so far.
+                        if !spend_link_check_steps(steps, (followed.len() + 1) * pending.len()) {
+                            return LinkCheck::OverBudget;
                         }
-                        for part in link.components().rev() {
-                            pending.push_front(PathBuf::from(part.as_os_str()));
+                        if followed
+                            .iter()
+                            .any(|(seen, rest)| *seen == candidate && *rest == pending)
+                        {
+                            current = candidate;
+                        } else if followed.len() + 1 == MAX_LINKS {
+                            return LinkCheck::TooManyLinks;
+                        } else {
+                            let link_parts = link.components().count();
+                            if !spend_link_check_steps(steps, pending.len() + link_parts) {
+                                return LinkCheck::OverBudget;
+                            }
+                            followed.push((candidate, pending.clone()));
+                            for part in link.components().rev() {
+                                pending.push_front(PathBuf::from(part.as_os_str()));
+                            }
                         }
                     }
                     Err(_) => current = candidate,
@@ -3253,10 +3893,10 @@ fn link_target_stays_within(root: &Path, given_root: &Path, base: &Path, target:
             }
         }
         if !current.starts_with(root) {
-            return false;
+            return LinkCheck::Outside;
         }
     }
-    true
+    LinkCheck::Inside
 }
 
 fn sanitize_7z_entry_path(path: &str) -> Result<PathBuf> {
@@ -3290,10 +3930,26 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || desymlink_path(a) == desymlink_path(b)
 }
 
+/// Whether `path`, as written, is `dir` or a path below it. `Path::starts_with`
+/// alone compares components, so it also accepts `dir/../elsewhere`: a `..`
+/// behind the prefix can lead anywhere, and such a path is not within `dir`.
+pub fn path_stays_within(path: &Path, dir: &Path) -> bool {
+    path.strip_prefix(dir).is_ok_and(|rest| {
+        !rest
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    })
+}
+
 /// Returns whether `path` starts with `prefix` either lexically or after
-/// resolving symlinks and the existing path prefix.
+/// resolving symlinks and the existing path prefix. A path with a `..` behind
+/// the prefix is only compared resolved, see [`path_stays_within`]. Resolving
+/// stops at the first component that does not exist and keeps the rest as
+/// written, so a `..` left there is not within `prefix` either: Windows, for
+/// one, resolves `missing\..` without looking for `missing`.
 pub fn path_starts_with_resolved(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix) || desymlink_path(path).starts_with(desymlink_path(prefix))
+    path_stays_within(path, prefix)
+        || path_stays_within(&desymlink_path(path), &desymlink_path(prefix))
 }
 
 fn resolve_path_with_existing_prefix(path: &Path) -> PathBuf {
@@ -3409,7 +4065,13 @@ pub fn clone_dir(from: &PathBuf, to: &PathBuf) -> Result<()> {
     if cfg!(target_os = "macos") {
         cmd!("/bin/cp", "-cR", from, to).run()?;
     } else if cfg!(windows) {
-        cmd!("robocopy", from, to, "/MIR").run()?;
+        // robocopy exits 0-7 when the copy succeeded (1 means files were copied) and 8 or
+        // more on failure, so a nonzero exit is not an error by itself. Only 0-7 is success.
+        let output = cmd!("robocopy", from, to, "/MIR").unchecked().run()?;
+        // A negative code is a crash such as an access violation, not a copy result.
+        if !matches!(output.status.code(), Some(0..=7)) {
+            eyre::bail!("robocopy failed with {}", output.status);
+        }
     } else {
         cmd!("cp", "--reflink=auto", "-r", from, to).run()?;
     }
@@ -3421,6 +4083,25 @@ pub fn clone_dir(from: &PathBuf, to: &PathBuf) -> Result<()> {
 fn skip_curdir_components(path: &Path) -> impl Iterator<Item = std::path::Component<'_>> {
     path.components()
         .skip_while(|c| matches!(c, std::path::Component::CurDir))
+}
+
+/// The top-level directory or file that the first entry of a tar archive unpacks to, skipping
+/// leading `.` components. Reads only as far as that entry, so a large archive is not
+/// decompressed in full. `None` for an archive with no such entry.
+pub fn first_tar_entry_top_level(
+    archive: &Path,
+    format: ExtractionFormat,
+) -> Result<Option<String>> {
+    let tar = open_tar(format, archive)?;
+    let mut archive = Archive::new(tar);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let path = entry.path()?;
+        if let Some(first) = skip_curdir_components(&path).next() {
+            return Ok(Some(first.as_os_str().to_string_lossy().to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Inspects the top-level contents of a tar archive without extracting it.
@@ -3502,6 +4183,7 @@ pub fn inspect_zip_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 /// Adapted from inspect_tar_contents for 7z archives, and like it stops at the
 /// second distinct top-level entry.
 pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
+    ensure_7z_header_within_limit(archive)?;
     let sevenz = sevenz_rust2::Archive::open(archive)?;
     let mut top_level_components = std::collections::HashMap::new();
 

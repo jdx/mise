@@ -4,12 +4,16 @@ use crate::backend::VersionInfo;
 use crate::backend::backend_type::BackendType;
 use crate::backend::options::{BackendOptions, is_falsey, is_truthy};
 use crate::backend::platform_target::PlatformTarget;
-use crate::backend::static_helpers::{ensure_plain_asset_name, ensure_plain_bin_name};
+use crate::backend::static_helpers::{
+    ensure_plain_asset_name, ensure_plain_bin_name, lookup_platform_key, read_archive_metadata,
+};
 use crate::cmd::CmdLineRunner;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::git::{CloneOptions, Git};
+use crate::hash::hash_to_str;
 use crate::http::HTTP;
 use crate::install_context::InstallContext;
+use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions};
 use crate::{dirs, file, github, gitlab};
 use async_trait::async_trait;
@@ -18,7 +22,7 @@ use eyre::{Result, WrapErr, bail};
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::{MapAccess, Visitor};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{
     fmt::{self, Debug},
@@ -183,14 +187,111 @@ impl Backend for SPMBackend {
         true
     }
 
-    /// Packages are usually built from source, so `mise lock` has no download
-    /// URL to record. Return false so --locked mode doesn't error for spm tools.
+    /// A release's artifact bundle is a single download for every platform, so
+    /// `mise lock` records its URL and checksum. A package built from source has
+    /// none; see [`Backend::requires_lockfile_url`].
     fn supports_lockfile_url(&self) -> bool {
-        false
+        true
+    }
+
+    /// Only a release with an artifact bundle has a URL to lock. Whether it has one
+    /// is not known offline, so locked mode asks for a URL only once the lockfile
+    /// holds a URL or checksum for another platform; a lockfile without any belongs to a package
+    /// built from source.
+    fn requires_lockfile_url(&self, tv: &ToolVersion) -> bool {
+        let raw_opts = tv.request.options().literal();
+        let opts = SpmOptions::new(&raw_opts);
+        // A platform that opts out of bundles builds from source and has no URL to lock
+        // Install reads the options of the host it runs on, so this does too
+        if matches!(
+            opts.artifactbundle_mode(None),
+            Ok(ArtifactBundleMode::SourceOnly)
+        ) {
+            return false;
+        }
+        asks_for_bundle(&opts, package_revision(tv).as_ref())
+            || tv
+                .lock_platforms
+                .values()
+                .any(|p| p.url.is_some() || p.checksum.is_some())
+    }
+
+    async fn resolve_lock_info(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Result<PlatformInfo> {
+        let raw_opts = tv.request.options().literal();
+        let opts = SpmOptions::new(&raw_opts);
+        let mode = opts.artifactbundle_mode(Some(target))?;
+        let revision =
+            package_revision(tv).unwrap_or_else(|| PackageRevision::Release(tv.version.clone()));
+        if revision.is_git_revision() || mode == ArtifactBundleMode::SourceOnly {
+            return Ok(PlatformInfo::default());
+        }
+        let provider = GitProvider::from_ba_with_opts_for_target(&self.ba, &opts, Some(target))?;
+        let repo = SwiftPackageRepo::new(&self.tool_name(), &provider)?;
+        let Some(asset) =
+            resolve_artifactbundle_asset(&provider, &repo, revision.as_str(), &opts, Some(target))
+                .await?
+        else {
+            return Ok(PlatformInfo::default());
+        };
+        ensure_plain_asset_name(&asset.name)?;
+        // A bundle with no binary for this target is not what gets installed there, and
+        // a locked checksum would stop install from building it from source instead.
+        let (bundle_url, bundle_headers) = artifactbundle_download(&provider, &asset).await?;
+        let tmp = tempfile::tempdir()?;
+        let download_path = tmp.path().join(&asset.name);
+        HTTP.download_file_with_headers(&bundle_url, &download_path, &bundle_headers, None)
+            .await?;
+        let extract_dir = tmp.path().join("bundle");
+        file::create_dir_all(&extract_dir)?;
+        file::unzip(&download_path, &extract_dir, &Default::default())?;
+        if !artifactbundle_supports_target(&extract_dir, target)? {
+            return Ok(PlatformInfo::default());
+        }
+        // The downloaded file is what install is checked against, so its hash is the
+        // checksum; a digest the release served must agree with it.
+        let checksum = format!(
+            "sha256:{}",
+            crate::hash::file_hash_sha256(&download_path, None)?
+        );
+        if let Some(digest) = &asset.digest
+            && digest != &checksum
+        {
+            bail!(
+                "checksum mismatch for {}: the release lists {digest}, but the download is {checksum}",
+                asset.name
+            );
+        }
+        Ok(PlatformInfo {
+            checksum: Some(checksum),
+            url: Some(asset.url),
+            url_api: asset.url_api,
+            ..Default::default()
+        })
     }
 
     fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
         &["provider", "api_url", "artifactbundle_asset"]
+    }
+
+    /// The listing options set for this platform, as in
+    /// `platforms.<os>-<arch>.api_url`. The shared cache key covers only the
+    /// top-level keys, while listing reads the platform's value first, so a
+    /// list from another host gets its own entry.
+    async fn remote_version_cache_context(&self, config: &Arc<Config>) -> Result<Option<String>> {
+        let raw_opts = config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal();
+        let platform_values: BTreeMap<&str, String> = self
+            .remote_version_listing_tool_option_keys()
+            .iter()
+            .filter_map(|key| lookup_platform_key(&raw_opts, key).map(|value| (*key, value)))
+            .collect();
+        Ok((!platform_values.is_empty()).then(|| hash_to_str(&platform_values)))
     }
 
     fn resolve_lockfile_options(
@@ -198,12 +299,15 @@ impl Backend for SPMBackend {
         request: &crate::toolset::ToolRequest,
         target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let raw_opts = request.options();
+        let raw_opts = request.options().literal();
         Ok(SpmOptions::new(&raw_opts).lockfile_options(target))
     }
 
     async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
-        let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
+        let raw_opts = config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal();
         let opts = SpmOptions::new(&raw_opts);
         let provider = GitProvider::from_ba_with_opts(&self.ba, &opts)?;
         let repo = SwiftPackageRepo::new(&self.tool_name(), &provider)?;
@@ -254,7 +358,7 @@ impl Backend for SPMBackend {
         )
         .await;
         let mut tv = tv;
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = SpmOptions::new(&raw_opts);
         let install_command = opts.source_install_command()?;
         let provider = GitProvider::from_ba_with_opts(&self.ba, &opts)?;
@@ -486,7 +590,7 @@ impl SPMBackend {
         tv: &ToolVersion,
         executables: Vec<String>,
     ) -> eyre::Result<Vec<String>> {
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = SpmOptions::new(&raw_opts);
         filter_executables(&opts, executables)
     }
@@ -593,7 +697,8 @@ impl SPMBackend {
         revision: &str,
         opts: &SpmOptions<'_>,
     ) -> eyre::Result<bool> {
-        let Some(asset) = resolve_artifactbundle_asset(provider, repo, revision, opts).await?
+        let Some(asset) =
+            resolve_artifactbundle_asset(provider, repo, revision, opts, None).await?
         else {
             if let Some(checksum) = self.locked_artifactbundle_checksum(tv) {
                 bail!(
@@ -610,63 +715,80 @@ impl SPMBackend {
         file::remove_all(&bundle_dir)?;
         file::create_dir_all(&bundle_dir)?;
         let download_path = tv.download_path().join(&asset.name);
-        let headers = match provider.kind {
-            GitProviderKind::GitLab => gitlab::get_headers(&asset.url, &provider.api_url)?,
-            GitProviderKind::GitHub => github::get_headers(&asset.url, &provider.api_url)?,
-        };
+        let (download_url, headers) = artifactbundle_download(provider, &asset).await?;
         ctx.pr.set_message(format!("download {}", asset.name));
         HTTP.download_file_with_headers(
-            &asset.url,
+            &download_url,
             &download_path,
             &headers,
             Some(ctx.pr.as_ref()),
         )
         .await?;
 
-        let platform_key = self.get_platform_key();
-        // A bundle with no binary for this target is not what gets installed, so its
-        // URL and checksum must not end up in the lock entry of a source build.
-        let previous_lock_entry = tv.lock_platforms.get(&platform_key).cloned();
-        let platform_info = tv.lock_platforms.entry(platform_key.clone()).or_default();
-        platform_info.url = Some(asset.url.clone());
-        platform_info.url_api = asset.url_api.clone();
-        if platform_info.checksum.is_none() {
-            platform_info.checksum = asset.digest.clone();
-        }
-        self.verify_checksum(ctx, tv, &download_path)?;
-
-        ctx.pr.set_message(format!("extract {}", asset.name));
-        file::unzip(&download_path, &bundle_dir, &Default::default())?;
-
         let triples = swift_target_triples(ctx, self, tv).await?;
-        let binaries = artifactbundle_binaries(&bundle_dir, &triples)?;
-        let binaries = if binaries.is_empty() {
-            binaries
-        } else {
-            filter_artifactbundle_binaries(opts, binaries)?
-        };
-        if binaries.is_empty() {
-            file::remove_all(tv.cache_path())?;
-            match previous_lock_entry {
-                Some(entry) => tv.lock_platforms.insert(platform_key, entry),
-                None => tv.lock_platforms.remove(&platform_key),
-            };
-            return Ok(false);
-        }
+        let platform_key = self.get_platform_key();
+        let installed = with_artifactbundle_lock_entry(tv, &platform_key, &asset, |tv| {
+            self.verify_checksum(ctx, tv, &download_path)?;
 
-        let bin_path = tv.install_path().join("bin");
-        let artifact_bin_path = tv.install_path().join("artifactbundle").join("bin");
-        file::create_dir_all(&bin_path)?;
-        file::create_dir_all(&artifact_bin_path)?;
-        for binary in binaries {
-            let installed_binary = artifact_bin_path.join(&binary.name);
-            file::copy(&binary.path, &installed_binary)?;
-            file::make_executable(&installed_binary)?;
-            file::make_symlink(&installed_binary, &bin_path.join(&binary.name))?;
+            ctx.pr.set_message(format!("extract {}", asset.name));
+            file::unzip(&download_path, &bundle_dir, &Default::default())?;
+
+            let binaries = artifactbundle_binaries(&bundle_dir, &triples)?;
+            let binaries = if binaries.is_empty() {
+                binaries
+            } else {
+                filter_artifactbundle_binaries(opts, binaries)?
+            };
+            if binaries.is_empty() {
+                return Ok(false);
+            }
+            install_artifactbundle_binaries(&tv.install_path(), binaries)?;
+            Ok(true)
+        })?;
+        // The bundle is installed and its lock entry kept by now, so failing to
+        // clear the cache must not send the caller to a source build that would
+        // leave the bundle's URL and checksum in mise.lock.
+        if let Err(err) = file::remove_all(tv.cache_path()) {
+            warn!(
+                "failed to remove {}: {err:#}",
+                file::display_path(tv.cache_path())
+            );
         }
-        file::remove_all(tv.cache_path())?;
-        Ok(true)
+        Ok(installed)
     }
+}
+
+/// Records `asset` as the lock entry of `platform_key` while `install` runs,
+/// so the checksum check sees the bundle's URL and digest.
+///
+/// The entry stays only when `install` returns `Ok(true)`. On `Ok(false)` or an
+/// error the bundle is not what gets installed, and the caller builds from
+/// source or refuses. The entry from before, or no entry, is put back, so
+/// mise.lock never pins a bundle mise did not install.
+fn with_artifactbundle_lock_entry(
+    tv: &mut ToolVersion,
+    platform_key: &str,
+    asset: &ArtifactBundleReleaseAsset,
+    install: impl FnOnce(&mut ToolVersion) -> Result<bool>,
+) -> Result<bool> {
+    let previous_lock_entry = tv.lock_platforms.get(platform_key).cloned();
+    let platform_info = tv
+        .lock_platforms
+        .entry(platform_key.to_string())
+        .or_default();
+    platform_info.url = Some(asset.url.clone());
+    platform_info.url_api = asset.url_api.clone();
+    if platform_info.checksum.is_none() {
+        platform_info.checksum = asset.digest.clone();
+    }
+    let installed = install(tv);
+    if !matches!(installed, Ok(true)) {
+        match previous_lock_entry {
+            Some(entry) => tv.lock_platforms.insert(platform_key.to_string(), entry),
+            None => tv.lock_platforms.remove(platform_key),
+        };
+    }
+    installed
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -735,10 +857,13 @@ fn filter_executables(
     let Some(filter) = opts.filter_bins() else {
         return Ok(executables);
     };
+    // The package decides how many executables there are, so membership is
+    // checked in sets; the lists keep the order and the error text.
+    let available: HashSet<&str> = executables.iter().map(String::as_str).collect();
     let missing: Vec<&str> = filter
         .iter()
-        .filter(|b| !executables.contains(b))
-        .map(|s| s.as_str())
+        .map(String::as_str)
+        .filter(|b| !available.contains(b))
         .collect();
     if !missing.is_empty() {
         return Err(eyre::eyre!(
@@ -747,9 +872,10 @@ fn filter_executables(
             executables.join(", ")
         ));
     }
+    let selected: HashSet<&str> = filter.iter().map(String::as_str).collect();
     Ok(executables
         .into_iter()
-        .filter(|e| filter.contains(e))
+        .filter(|e| selected.contains(e.as_str()))
         .collect())
 }
 
@@ -798,18 +924,33 @@ pub(crate) enum GitProviderKind {
 impl GitProvider {
     #[cfg(test)]
     fn from_ba(ba: &BackendArg) -> Self {
-        let raw_opts = ba.opts();
+        let raw_opts = ba.opts().literal();
         let opts = SpmOptions::new(&raw_opts);
-        Self::for_mode(ba, &opts, false).unwrap()
+        Self::for_mode(ba, &opts, false, None).unwrap()
     }
 
     fn from_ba_with_opts(ba: &BackendArg, opts: &SpmOptions<'_>) -> Result<Self> {
-        Self::for_mode(ba, opts, Settings::safe_mode())
+        Self::from_ba_with_opts_for_target(ba, opts, None)
     }
 
-    fn for_mode(ba: &BackendArg, opts: &SpmOptions<'_>, safe_mode: bool) -> Result<Self> {
-        let provider = opts.provider(None);
-        let kind = if ba.tool_name.contains("gitlab.com") {
+    /// The provider for a lockfile `target`, whose platform tables may name another
+    /// forge than the host's; `None` is the host, as at install time.
+    fn from_ba_with_opts_for_target(
+        ba: &BackendArg,
+        opts: &SpmOptions<'_>,
+        target: Option<&PlatformTarget>,
+    ) -> Result<Self> {
+        Self::for_mode(ba, opts, Settings::safe_mode(), target)
+    }
+
+    fn for_mode(
+        ba: &BackendArg,
+        opts: &SpmOptions<'_>,
+        safe_mode: bool,
+        target: Option<&PlatformTarget>,
+    ) -> Result<Self> {
+        let provider = opts.provider(target);
+        let kind = if Self::is_gitlab_com_url(&ba.tool_name) {
             GitProviderKind::GitLab
         } else {
             match provider.to_lowercase().as_str() {
@@ -818,7 +959,7 @@ impl GitProvider {
             }
         };
 
-        let api_url = match opts.api_url(None) {
+        let api_url = match opts.api_url(target) {
             Some(api_url) => api_url,
             None => match Self::derive_api_url_from_tool_name(&ba.tool_name, &kind) {
                 // The derived host gets the user's forge token. A config naming one
@@ -894,6 +1035,14 @@ impl GitProvider {
         url.set_username("").ok()?;
         url.set_password(None).ok()?;
         Some(url)
+    }
+
+    /// Whether the tool name is the URL of a repository on gitlab.com. Only the
+    /// host counts: a package on another forge can have `gitlab.com` in its
+    /// owner or repository name, and is not the gitlab.com project of that name.
+    fn is_gitlab_com_url(tool_name: &str) -> bool {
+        let name = tool_name.strip_prefix("spm:").unwrap_or(tool_name);
+        Url::parse(name).is_ok_and(|url| url.host_str() == Some("gitlab.com"))
     }
 
     /// When the tool name is a full URL pointing to a self-hosted instance,
@@ -1003,11 +1152,39 @@ struct ArtifactBundleReleaseAsset {
     digest: Option<String>,
 }
 
+/// Whether the request itself requires an artifact bundle, which a Git revision never has.
+fn asks_for_bundle(opts: &SpmOptions<'_>, revision: Option<&PackageRevision>) -> bool {
+    !revision.is_some_and(PackageRevision::is_git_revision)
+        && opts.artifactbundle_mode(None).is_ok_and(|mode| {
+            mode != ArtifactBundleMode::SourceOnly && opts.requires_artifactbundle(mode)
+        })
+}
+
+/// Where to download a bundle from, and the headers that URL needs. A private GitHub
+/// repository serves its assets only from the API endpoint.
+async fn artifactbundle_download(
+    provider: &GitProvider,
+    asset: &ArtifactBundleReleaseAsset,
+) -> eyre::Result<(String, reqwest::header::HeaderMap)> {
+    let url = match (&asset.url_api, &provider.kind) {
+        (Some(url_api), GitProviderKind::GitHub) => {
+            github::pick_reachable_asset_url(&asset.url, url_api).await
+        }
+        _ => asset.url.clone(),
+    };
+    let headers = match provider.kind {
+        GitProviderKind::GitLab => gitlab::get_headers(&url, &provider.api_url)?,
+        GitProviderKind::GitHub => github::get_headers(&url, &provider.api_url)?,
+    };
+    Ok((url, headers))
+}
+
 async fn resolve_artifactbundle_asset(
     provider: &GitProvider,
     repo: &SwiftPackageRepo,
     revision: &str,
     opts: &SpmOptions<'_>,
+    target: Option<&PlatformTarget>,
 ) -> eyre::Result<Option<ArtifactBundleReleaseAsset>> {
     let assets = match provider.kind {
         GitProviderKind::GitLab => {
@@ -1049,14 +1226,15 @@ async fn resolve_artifactbundle_asset(
     let Some(assets) = assets else {
         return Ok(None);
     };
-    select_artifactbundle_asset(assets, opts)
+    select_artifactbundle_asset(assets, opts, target)
 }
 
 fn select_artifactbundle_asset(
     assets: Vec<ArtifactBundleReleaseAsset>,
     opts: &SpmOptions<'_>,
+    target: Option<&PlatformTarget>,
 ) -> eyre::Result<Option<ArtifactBundleReleaseAsset>> {
-    let artifactbundle_asset = opts.artifactbundle_asset(None);
+    let artifactbundle_asset = opts.artifactbundle_asset(target);
     if let Some(name) = artifactbundle_asset {
         if !is_artifactbundle_zip(&name) {
             bail!("artifactbundle_asset must end with .artifactbundle.zip, got {name}");
@@ -1133,7 +1311,7 @@ fn artifactbundle_binaries(
     let mut binaries = vec![];
     let root = extract_dir.canonicalize()?;
     for bundle in artifactbundle_dirs(extract_dir)? {
-        let info = file::read_to_string(bundle.join("info.json"))?;
+        let info = read_archive_metadata(&bundle.join("info.json"))?;
         let manifest = serde_json::from_str::<ArtifactBundleInfo>(&info)
             .wrap_err("Failed to parse artifact bundle info.json")?;
         for (name, artifact) in manifest.artifacts {
@@ -1174,6 +1352,52 @@ fn artifactbundle_binaries(
         }
     }
     Ok(binaries)
+}
+
+/// Whether an extracted bundle has an executable for `target`'s OS and architecture.
+/// The Swift triples of a platform other than the host are not known, so a variant's
+/// triples are matched by OS and architecture name.
+fn artifactbundle_supports_target(
+    extract_dir: &Path,
+    target: &PlatformTarget,
+) -> eyre::Result<bool> {
+    let (os_names, arch_names): (&[&str], &[&str]) = (
+        match target.os_name() {
+            "macos" => &["macos", "darwin"],
+            "linux" => &["linux"],
+            "windows" => &["windows"],
+            _ => return Ok(false),
+        },
+        match target.arch_name() {
+            "x64" => &["x86_64", "amd64"],
+            "arm64" => &["arm64", "aarch64"],
+            _ => return Ok(false),
+        },
+    );
+    let musl = target.libc() == Some("musl");
+    for bundle in artifactbundle_dirs(extract_dir)? {
+        let info = read_archive_metadata(&bundle.join("info.json"))?;
+        let manifest = serde_json::from_str::<ArtifactBundleInfo>(&info)
+            .wrap_err("Failed to parse artifact bundle info.json")?;
+        let supported = manifest
+            .artifacts
+            .values()
+            .filter(|artifact| artifact.r#type == "executable")
+            .flat_map(|artifact| &artifact.variants)
+            .flat_map(|variant| &variant.supported_triples)
+            .any(|triple| {
+                let triple = triple.to_lowercase();
+                // A musl target needs a musl variant, and a glibc one must not take it.
+                (target.os_name() != "linux"
+                    || (triple.contains("musl") == musl && !triple.contains("android")))
+                    && os_names.iter().any(|os| triple.contains(os))
+                    && arch_names.iter().any(|arch| triple.starts_with(arch))
+            });
+        if supported {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn artifactbundle_dirs(extract_dir: &Path) -> eyre::Result<Vec<PathBuf>> {
@@ -1222,11 +1446,181 @@ fn filter_artifactbundle_binaries(
     binaries: Vec<ArtifactBundleBinary>,
 ) -> eyre::Result<Vec<ArtifactBundleBinary>> {
     let names = binaries.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
-    let filtered = filter_executables(opts, names)?;
+    // Without `filter_bins` this is every name the bundle lists, so each
+    // binary is looked up in a set, not in a scan of the list.
+    let filtered = filter_executables(opts, names)?
+        .into_iter()
+        .collect::<HashSet<_>>();
     Ok(binaries
         .into_iter()
         .filter(|b| filtered.contains(&b.name))
         .collect())
+}
+
+/// https://developer.apple.com/documentation/packagedescription
+#[derive(Deserialize)]
+struct PackageDescription {
+    products: Vec<PackageDescriptionProduct>,
+}
+
+#[derive(Deserialize)]
+struct PackageDescriptionProduct {
+    name: String,
+    #[serde(deserialize_with = "PackageDescriptionProductType::deserialize_product_type_field")]
+    r#type: PackageDescriptionProductType,
+}
+
+#[derive(Deserialize)]
+enum PackageDescriptionProductType {
+    Executable,
+    Other,
+}
+
+impl PackageDescriptionProductType {
+    fn is_executable(&self) -> bool {
+        matches!(self, Self::Executable)
+    }
+
+    /// Swift determines the toolchain to use with a given package using a comment in the Package.swift file at the top.
+    /// For example:
+    ///   // swift-tools-version: 6.0
+    ///
+    /// The version of the toolchain can be older than the Swift version used to build the package. This versioning gives
+    /// Apple the flexibility to introduce and flag breaking changes in the toolchain.
+    ///
+    /// How to determine the product type is something that might change across different versions of Swift.
+    ///
+    /// ## Swift 5.x
+    ///
+    /// Product type is a key in the map with an undocumented value that we are not interested in and can be easily skipped.
+    ///
+    /// Example:
+    /// ```json
+    /// "type" : {
+    ///     "executable" : null
+    /// }
+    /// ```
+    /// or
+    /// ```json
+    /// "type" : {
+    ///     "library" : [
+    ///       "automatic"
+    ///     ]
+    /// }
+    /// ```
+    ///
+    /// ## Swift 6.x
+    ///
+    /// The product type is directly the value under the key "type"
+    ///
+    /// Example:
+    ///
+    /// ```json
+    /// "type": "executable"
+    /// ```
+    ///
+    fn deserialize_product_type_field<'de, D>(
+        deserializer: D,
+    ) -> Result<PackageDescriptionProductType, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TypeFieldVisitor;
+
+        impl<'de> Visitor<'de> for TypeFieldVisitor {
+            type Value = PackageDescriptionProductType;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a map with a key 'executable' or other types")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
+            where
+                V: MapAccess<'de>,
+            {
+                if let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => {
+                            let value: String = map.next_value()?;
+                            if value == "executable" {
+                                Ok(PackageDescriptionProductType::Executable)
+                            } else {
+                                Ok(PackageDescriptionProductType::Other)
+                            }
+                        }
+                        "executable" => {
+                            // Skip the value by reading it into a dummy serde_json::Value
+                            let _value: serde_json::Value = map.next_value()?;
+                            Ok(PackageDescriptionProductType::Executable)
+                        }
+                        _ => {
+                            let _value: serde_json::Value = map.next_value()?;
+                            Ok(PackageDescriptionProductType::Other)
+                        }
+                    }
+                } else {
+                    Err(serde::de::Error::custom("missing key"))
+                }
+            }
+        }
+
+        deserializer.deserialize_map(TypeFieldVisitor)
+    }
+}
+
+/// https://github.com/swiftlang/swift-evolution/blob/main/proposals/0305-swiftpm-binary-target-improvements.md
+#[derive(Deserialize)]
+struct ArtifactBundleInfo {
+    artifacts: std::collections::BTreeMap<String, ArtifactBundleArtifact>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactBundleArtifact {
+    r#type: String,
+    variants: Vec<ArtifactBundleVariant>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactBundleVariant {
+    path: String,
+    supported_triples: Vec<String>,
+}
+
+/// Copies the bundle's executables into `artifactbundle/bin` and links each
+/// name into `bin`.
+///
+/// info.json can list one file under any number of names. Each file is copied
+/// once and its other names link to that copy, so the install takes no more
+/// space than the unpacked bundle, which `extract_max_ratio` bounds.
+fn install_artifactbundle_binaries(
+    install_path: &Path,
+    binaries: Vec<ArtifactBundleBinary>,
+) -> Result<()> {
+    let bin_path = install_path.join("bin");
+    let artifact_bin_path = install_path.join("artifactbundle").join("bin");
+    file::create_dir_all(&bin_path)?;
+    file::create_dir_all(&artifact_bin_path)?;
+    // A name that several bundles of the zip list goes to the last of them.
+    let mut sources = BTreeMap::new();
+    for binary in binaries {
+        sources.insert(binary.name, binary.path.canonicalize()?);
+    }
+    let mut copies: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (name, source) in sources {
+        let installed_binary = match copies.get(&source) {
+            Some(copy) => copy.clone(),
+            None => {
+                let copy = artifact_bin_path.join(&name);
+                file::copy(&source, &copy)?;
+                file::make_executable(&copy)?;
+                copies.insert(source, copy.clone());
+                copy
+            }
+        };
+        file::make_symlink(&installed_binary, &bin_path.join(&name))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1257,7 +1651,7 @@ mod tests {
         };
         let provider = |ba: &BackendArg| {
             let raw_opts = ba.opts();
-            GitProvider::for_mode(ba, &SpmOptions::new(&raw_opts), true)
+            GitProvider::for_mode(ba, &SpmOptions::new(&raw_opts), true, None)
         };
         let err = provider(&ba("https://github.acme.com/org/Tool.git", None)).unwrap_err();
         assert!(err.to_string().contains("api_url"), "{err}");
@@ -1375,6 +1769,29 @@ mod tests {
             GitProvider::from_ba(&get_ba("https://github.com/org/Tool.git".to_string(), None)),
             GitProvider {
                 api_url: github::API_URL.to_string(),
+                kind: GitProviderKind::GitHub
+            }
+        );
+
+        // `gitlab.com` in an owner or repository name is not the host
+        for tool in [
+            "https://github.com/acme/gitlab.com-sync.git",
+            "https://github.com/gitlab.com/Tool.git",
+            "acme/gitlab.com-sync",
+        ] {
+            assert_eq!(
+                GitProvider::from_ba(&get_ba(tool.to_string(), None)),
+                GitProvider::default(),
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            GitProvider::from_ba(&get_ba(
+                "https://github.acme.com/org/gitlab.com-sync.git".to_string(),
+                None
+            )),
+            GitProvider {
+                api_url: "https://github.acme.com/api/v3".to_string(),
                 kind: GitProviderKind::GitHub
             }
         );
@@ -1557,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn test_spm_does_not_require_lockfile_urls() {
+    fn test_spm_requires_lockfile_urls_only_for_bundled_releases() {
         let backend = SPMBackend::from_arg(BackendArg::new_raw(
             "spm".to_string(),
             Some("spm:acme/SwiftTool".to_string()),
@@ -1565,7 +1982,83 @@ mod tests {
             None,
             BackendResolution::new(true),
         ));
-        assert!(!backend.supports_lockfile_url());
+        assert!(backend.supports_lockfile_url());
+
+        let mut tv = tool_version("1.2.3");
+        assert!(!backend.requires_lockfile_url(&tv));
+        tv.lock_platforms.insert(
+            "linux-x64".to_string(),
+            PlatformInfo {
+                url: Some("https://example.com/tool.artifactbundle.zip".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(backend.requires_lockfile_url(&tv));
+
+        // A platform that opts out of bundles has no URL to lock, even when another does
+        let current = crate::platform::Platform::current();
+        let mut tv = tool_version("1.2.3");
+        let mut own = toml::Table::new();
+        own.insert("artifactbundle".to_string(), toml::Value::Boolean(false));
+        let mut platforms = toml::Table::new();
+        platforms.insert(current.to_key(), toml::Value::Table(own));
+        let mut options = ToolVersionOptions::default();
+        options
+            .opts
+            .insert("platforms".to_string(), toml::Value::Table(platforms));
+        tv.request = ToolRequest::new_with_options(
+            Arc::new(tv.ba().clone()),
+            "1.2.3",
+            options,
+            ToolSource::Argument,
+        )
+        .unwrap();
+        tv.lock_platforms.insert(
+            "other-platform".to_string(),
+            PlatformInfo {
+                url: Some("https://example.com/tool.artifactbundle.zip".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(!backend.requires_lockfile_url(&tv));
+
+        // A request for a bundle has one to lock, even before any entry exists
+        let required = opts_with("artifactbundle", toml::Value::Boolean(true));
+        assert!(asks_for_bundle(&SpmOptions::new(&required), None));
+        let asset = opts_with(
+            "artifactbundle_asset",
+            toml::Value::String("tool.artifactbundle.zip".to_string()),
+        );
+        assert!(asks_for_bundle(&SpmOptions::new(&asset), None));
+        let git = PackageRevision::Git("0123456789abcdef".to_string());
+        assert!(!asks_for_bundle(&SpmOptions::new(&required), Some(&git)));
+        let source_only = opts_with("artifactbundle", toml::Value::Boolean(false));
+        assert!(!asks_for_bundle(&SpmOptions::new(&source_only), None));
+        // A named asset does not override an explicit source-only request
+        let source_only_asset = ToolVersionOptions {
+            opts: indexmap![
+                "artifactbundle".to_string() => toml::Value::Boolean(false),
+                "artifactbundle_asset".to_string() => toml::Value::String("tool.artifactbundle.zip".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(!asks_for_bundle(&SpmOptions::new(&source_only_asset), None));
+        assert!(!asks_for_bundle(
+            &SpmOptions::new(&ToolVersionOptions::default()),
+            None
+        ));
+
+        // Safe mode drops lockfile URLs but keeps checksums, which also mark a bundle
+        let mut tv = tool_version("1.2.3");
+        tv.lock_platforms.insert(
+            "linux-x64".to_string(),
+            PlatformInfo {
+                checksum: Some("sha256:abc".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(backend.requires_lockfile_url(&tv));
     }
 
     fn opts_with_filter_bins(value: toml::Value) -> ToolVersionOptions {
@@ -2002,10 +2495,13 @@ mod tests {
     fn test_select_artifactbundle_asset() {
         let default_opts = ToolVersionOptions::default();
         let opts = SpmOptions::new(&default_opts);
-        let selected =
-            select_artifactbundle_asset(vec![release_asset("tool.artifactbundle.zip")], &opts)
-                .unwrap()
-                .unwrap();
+        let selected = select_artifactbundle_asset(
+            vec![release_asset("tool.artifactbundle.zip")],
+            &opts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(selected.name, "tool.artifactbundle.zip");
 
         let selected_opts = opts_with(
@@ -2019,6 +2515,7 @@ mod tests {
                 release_asset("tool.tar.gz"),
             ],
             &opts,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -2029,15 +2526,21 @@ mod tests {
             toml::Value::String("tool.tar.gz".to_string()),
         );
         let opts = SpmOptions::new(&non_bundle_opts);
-        assert!(select_artifactbundle_asset(vec![release_asset("tool.tar.gz")], &opts).is_err());
+        assert!(
+            select_artifactbundle_asset(vec![release_asset("tool.tar.gz")], &opts, None).is_err()
+        );
         let missing_opts = opts_with(
             "artifactbundle_asset",
             toml::Value::String("missing.artifactbundle.zip".to_string()),
         );
         let opts = SpmOptions::new(&missing_opts);
         assert!(
-            select_artifactbundle_asset(vec![release_asset("tool.artifactbundle.zip")], &opts,)
-                .is_err()
+            select_artifactbundle_asset(
+                vec![release_asset("tool.artifactbundle.zip")],
+                &opts,
+                None
+            )
+            .is_err()
         );
         let opts = SpmOptions::new(&default_opts);
         assert!(
@@ -2047,11 +2550,12 @@ mod tests {
                     release_asset("b.artifactbundle.zip"),
                 ],
                 &opts,
+                None,
             )
             .is_err()
         );
         assert!(
-            select_artifactbundle_asset(vec![release_asset("tool.tar.gz")], &opts,)
+            select_artifactbundle_asset(vec![release_asset("tool.tar.gz")], &opts, None)
                 .unwrap()
                 .is_none()
         );
@@ -2148,6 +2652,109 @@ mod tests {
         assert!(binaries.is_empty());
     }
 
+    #[test]
+    fn artifactbundle_info_json_is_read_up_to_a_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("tool.artifactbundle");
+        file::create_dir_all(bundle.join("bin")).unwrap();
+        file::write(bundle.join("bin/tool"), "").unwrap();
+        let info = r#"{"schemaVersion": "1.0", "artifacts": {"tool": {"version": "1.0.0",
+            "type": "executable", "variants": [{"path": "bin/tool",
+            "supportedTriples": ["arm64-apple-macosx"]}]}}}"#;
+        let limit = crate::backend::static_helpers::ARCHIVE_METADATA_LIMIT as usize;
+        let triples = ["arm64-apple-macosx".to_string()];
+
+        file::write(
+            bundle.join("info.json"),
+            format!("{info}{}", " ".repeat(limit - info.len())),
+        )
+        .unwrap();
+        assert_eq!(
+            artifactbundle_binaries(tmp.path(), &triples).unwrap().len(),
+            1
+        );
+
+        file::write(
+            bundle.join("info.json"),
+            format!("{info}{}", " ".repeat(limit + 1 - info.len())),
+        )
+        .unwrap();
+        let err = artifactbundle_binaries(tmp.path(), &triples).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("larger than 1 MiB"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn artifactbundle_lock_entry_stays_only_for_an_installed_bundle() {
+        let asset = ArtifactBundleReleaseAsset {
+            name: "tool.artifactbundle.zip".to_string(),
+            url: "https://example.com/tool.artifactbundle.zip".to_string(),
+            url_api: None,
+            digest: Some("sha256:bundle".to_string()),
+        };
+        let earlier = PlatformInfo {
+            url: Some("https://example.com/earlier.artifactbundle.zip".to_string()),
+            checksum: Some("sha256:earlier".to_string()),
+            ..Default::default()
+        };
+        // An info.json over the metadata limit is one of the errors the caller
+        // answers with a source build.
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("tool.artifactbundle");
+        file::create_dir_all(&bundle).unwrap();
+        let limit = crate::backend::static_helpers::ARCHIVE_METADATA_LIMIT as usize;
+        file::write(bundle.join("info.json"), " ".repeat(limit + 1)).unwrap();
+        let oversized =
+            || artifactbundle_binaries(tmp.path(), &["x86_64-unknown-linux-gnu".to_string()]);
+
+        type Outcome<'a> = Box<dyn Fn() -> Result<bool> + 'a>;
+        let cases: Vec<(
+            &str,
+            Option<PlatformInfo>,
+            Outcome<'_>,
+            Option<PlatformInfo>,
+        )> = vec![
+            (
+                "error keeps the earlier entry",
+                Some(earlier.clone()),
+                Box::new(|| oversized().map(|_| true)),
+                Some(earlier.clone()),
+            ),
+            (
+                "error leaves no entry",
+                None,
+                Box::new(|| oversized().map(|_| true)),
+                None,
+            ),
+            (
+                "no binary keeps the earlier entry",
+                Some(earlier.clone()),
+                Box::new(|| Ok(false)),
+                Some(earlier.clone()),
+            ),
+            (
+                "installed bundle is recorded",
+                None,
+                Box::new(|| Ok(true)),
+                Some(PlatformInfo {
+                    url: Some(asset.url.clone()),
+                    checksum: asset.digest.clone(),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (name, before, outcome, after) in cases {
+            let mut tv = tool_version("1.2.3");
+            if let Some(before) = before {
+                tv.lock_platforms.insert("linux-x64".to_string(), before);
+            }
+            let _ = with_artifactbundle_lock_entry(&mut tv, "linux-x64", &asset, |_| outcome());
+            assert_eq!(tv.lock_platforms.get("linux-x64"), after.as_ref(), "{name}");
+        }
+    }
+
     fn executable_bundle_info(name: &str, path: &str) -> String {
         serde_json::json!({
             "schemaVersion": "1.0",
@@ -2162,6 +2769,49 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn artifactbundle_supports_target_matches_os_and_arch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("tool.artifactbundle");
+        file::create_dir_all(&bundle).unwrap();
+        file::write(
+            bundle.join("info.json"),
+            serde_json::json!({
+                "schemaVersion": "1.0",
+                "artifacts": {"tool": {"type": "executable", "version": "1", "variants": [
+                    {"path": "bin/tool", "supportedTriples": ["x86_64-unknown-linux-gnu", "arm64-apple-macosx"]}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let target =
+            |key: &str| PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+        assert!(artifactbundle_supports_target(tmp.path(), &target("linux-x64")).unwrap());
+        assert!(artifactbundle_supports_target(tmp.path(), &target("macos-arm64")).unwrap());
+        assert!(!artifactbundle_supports_target(tmp.path(), &target("linux-arm64")).unwrap());
+        assert!(!artifactbundle_supports_target(tmp.path(), &target("macos-x64")).unwrap());
+        assert!(!artifactbundle_supports_target(tmp.path(), &target("windows-x64")).unwrap());
+        // Android is not Linux for Swift's purposes
+        let android = tempfile::tempdir().unwrap();
+        let bundle = android.path().join("tool.artifactbundle");
+        file::create_dir_all(&bundle).unwrap();
+        file::write(
+            bundle.join("info.json"),
+            serde_json::json!({
+                "schemaVersion": "1.0",
+                "artifacts": {"tool": {"type": "executable", "version": "1", "variants": [
+                    {"path": "bin/tool", "supportedTriples": ["x86_64-unknown-linux-android"]}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!artifactbundle_supports_target(android.path(), &target("linux-x64")).unwrap());
+        // The first bundle is glibc-only
+        assert!(!artifactbundle_supports_target(tmp.path(), &target("linux-x64-musl")).unwrap());
     }
 
     #[test]
@@ -2226,6 +2876,50 @@ mod tests {
         let binaries = artifactbundle_binaries(&extract, &triples).unwrap();
         assert_eq!(binaries.len(), 1);
         assert_eq!(binaries[0].name, "tool");
+    }
+
+    /// One file listed under many names is installed once, so the names in
+    /// info.json cannot multiply the space the unpacked bundle takes.
+    #[cfg(unix)]
+    #[test]
+    fn test_install_artifactbundle_binaries_copies_each_file_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("extract/tool.artifactbundle");
+        file::create_dir_all(bundle.join("bin")).unwrap();
+        file::write(bundle.join("bin/tool"), "tool").unwrap();
+        file::write(bundle.join("bin/other"), "other").unwrap();
+        let binary = |name: &str, path: &str| ArtifactBundleBinary {
+            name: name.to_string(),
+            path: bundle.join(path),
+        };
+        let install = tmp.path().join("install");
+
+        install_artifactbundle_binaries(
+            &install,
+            vec![
+                binary("tool", "bin/tool"),
+                binary("alias", "bin/tool"),
+                binary("respelled", "bin/../bin/tool"),
+                binary("other", "bin/other"),
+                // a name that a later bundle lists again is that bundle's
+                binary("alias", "bin/other"),
+            ],
+        )
+        .unwrap();
+
+        let copies = std::fs::read_dir(install.join("artifactbundle/bin")).unwrap();
+        assert_eq!(copies.count(), 2);
+        for (name, content) in [
+            ("tool", "tool"),
+            ("respelled", "tool"),
+            ("alias", "other"),
+            ("other", "other"),
+        ] {
+            let link = install.join("bin").join(name);
+            assert!(link.is_symlink(), "{name}");
+            assert_eq!(file::read_to_string(&link).unwrap(), content, "{name}");
+            assert!(file::is_executable(&link), "{name}");
+        }
     }
 
     #[test]
@@ -2323,6 +3017,21 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_artifactbundle_binaries_keeps_all_without_filter_bins() {
+        let binaries = ["b", "a", "b"]
+            .into_iter()
+            .map(|name| ArtifactBundleBinary {
+                name: name.to_string(),
+                path: PathBuf::from("/tmp").join(name),
+            })
+            .collect::<Vec<_>>();
+        let opts = ToolVersionOptions::default();
+        let opts = SpmOptions::new(&opts);
+        let filtered = filter_artifactbundle_binaries(&opts, binaries.clone()).unwrap();
+        assert_eq!(filtered, binaries);
+    }
+
+    #[test]
     fn test_parse_filter_bins() {
         assert_eq!(filter_bins(&ToolVersionOptions::default()), None);
 
@@ -2391,134 +3100,46 @@ mod tests {
         assert!(msg.contains("does-not-exist"), "got: {msg}");
         assert!(msg.contains("swiftly"), "got: {msg}");
     }
-}
 
-/// https://developer.apple.com/documentation/packagedescription
-#[derive(Deserialize)]
-struct PackageDescription {
-    products: Vec<PackageDescriptionProduct>,
-}
+    /// A per-platform listing option selects its own cache entry, since
+    /// listing reads it before the top-level value the shared key covers.
+    #[tokio::test]
+    async fn per_platform_listing_options_key_the_version_cache() {
+        let config = Config::get().await.unwrap();
+        let (os, arch) = crate::backend::static_helpers::platform_aliases().remove(0);
+        let backend = |opts: Option<ToolVersionOptions>| {
+            SPMBackend::from_arg(BackendArg::new_raw(
+                "spm".to_string(),
+                Some("acme/tool".to_string()),
+                "acme/tool".to_string(),
+                opts,
+                BackendResolution::new(true),
+            ))
+        };
+        let nested = |api_url: &str| {
+            let mut platform = toml::Table::new();
+            platform.insert("api_url".into(), api_url.into());
+            let mut platforms = toml::Table::new();
+            platforms.insert(format!("{os}-{arch}"), platform.into());
+            opts_with("platforms", platforms.into())
+        };
+        let context = async |opts| {
+            backend(opts)
+                .remote_version_cache_context(&config)
+                .await
+                .unwrap()
+        };
 
-#[derive(Deserialize)]
-struct PackageDescriptionProduct {
-    name: String,
-    #[serde(deserialize_with = "PackageDescriptionProductType::deserialize_product_type_field")]
-    r#type: PackageDescriptionProductType,
-}
-
-#[derive(Deserialize)]
-enum PackageDescriptionProductType {
-    Executable,
-    Other,
-}
-
-impl PackageDescriptionProductType {
-    fn is_executable(&self) -> bool {
-        matches!(self, Self::Executable)
+        assert_eq!(context(None).await, None);
+        let acme = context(Some(nested("https://github.acme.com/api/v3"))).await;
+        let other = context(Some(nested("https://github.other.com/api/v3"))).await;
+        assert!(acme.is_some());
+        assert_ne!(acme, other);
+        let flat = context(Some(opts_with(
+            &format!("platforms_{os}_{arch}_api_url"),
+            "https://github.acme.com/api/v3".into(),
+        )))
+        .await;
+        assert_eq!(flat, acme);
     }
-
-    /// Swift determines the toolchain to use with a given package using a comment in the Package.swift file at the top.
-    /// For example:
-    ///   // swift-tools-version: 6.0
-    ///
-    /// The version of the toolchain can be older than the Swift version used to build the package. This versioning gives
-    /// Apple the flexibility to introduce and flag breaking changes in the toolchain.
-    ///
-    /// How to determine the product type is something that might change across different versions of Swift.
-    ///
-    /// ## Swift 5.x
-    ///
-    /// Product type is a key in the map with an undocumented value that we are not interested in and can be easily skipped.
-    ///
-    /// Example:
-    /// ```json
-    /// "type" : {
-    ///     "executable" : null
-    /// }
-    /// ```
-    /// or
-    /// ```json
-    /// "type" : {
-    ///     "library" : [
-    ///       "automatic"
-    ///     ]
-    /// }
-    /// ```
-    ///
-    /// ## Swift 6.x
-    ///
-    /// The product type is directly the value under the key "type"
-    ///
-    /// Example:
-    ///
-    /// ```json
-    /// "type": "executable"
-    /// ```
-    ///
-    fn deserialize_product_type_field<'de, D>(
-        deserializer: D,
-    ) -> Result<PackageDescriptionProductType, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct TypeFieldVisitor;
-
-        impl<'de> Visitor<'de> for TypeFieldVisitor {
-            type Value = PackageDescriptionProductType;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a map with a key 'executable' or other types")
-            }
-
-            fn visit_map<V>(self, mut map: V) -> Result<Self::Value, V::Error>
-            where
-                V: MapAccess<'de>,
-            {
-                if let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => {
-                            let value: String = map.next_value()?;
-                            if value == "executable" {
-                                Ok(PackageDescriptionProductType::Executable)
-                            } else {
-                                Ok(PackageDescriptionProductType::Other)
-                            }
-                        }
-                        "executable" => {
-                            // Skip the value by reading it into a dummy serde_json::Value
-                            let _value: serde_json::Value = map.next_value()?;
-                            Ok(PackageDescriptionProductType::Executable)
-                        }
-                        _ => {
-                            let _value: serde_json::Value = map.next_value()?;
-                            Ok(PackageDescriptionProductType::Other)
-                        }
-                    }
-                } else {
-                    Err(serde::de::Error::custom("missing key"))
-                }
-            }
-        }
-
-        deserializer.deserialize_map(TypeFieldVisitor)
-    }
-}
-
-/// https://github.com/swiftlang/swift-evolution/blob/main/proposals/0305-swiftpm-binary-target-improvements.md
-#[derive(Deserialize)]
-struct ArtifactBundleInfo {
-    artifacts: std::collections::BTreeMap<String, ArtifactBundleArtifact>,
-}
-
-#[derive(Deserialize)]
-struct ArtifactBundleArtifact {
-    r#type: String,
-    variants: Vec<ArtifactBundleVariant>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ArtifactBundleVariant {
-    path: String,
-    supported_triples: Vec<String>,
 }

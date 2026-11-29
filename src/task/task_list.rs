@@ -8,7 +8,7 @@ use crate::ui::ctrlc;
 use crate::ui::{prompt, style};
 use crate::{dirs, file};
 use console::Term;
-use demand::{DemandOption, Select};
+use demand::{DemandOption, MultiSelect, Select};
 use eyre::{Result, bail, ensure, eyre};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
@@ -66,12 +66,12 @@ fn validate_monorepo_setup(config: &Arc<Config>) -> Result<()> {
             To set up monorepo support, add this to your root mise.toml:\n\
             {}\n\
             \n\
-            Then create task files in subdirectories that will be automatically discovered.\n\
+            mise then loads the tasks of each directory `config_roots` lists.\n\
             See {} for more information.",
-            style::eyellow("  monorepo_root = true"),
-            style::eunderline(
-                "https://mise.jdx.dev/tasks/task-configuration.html#monorepo-support"
-            )
+            style::eyellow(
+                "  monorepo_root = true\n\n  [monorepo]\n  config_roots = [\"packages/*\"]"
+            ),
+            style::eunderline("https://mise.jdx.dev/tasks/monorepo.html")
         );
     }
 
@@ -283,7 +283,7 @@ async fn err_no_task(
         // Check if there are any untrusted config files in the current directory
         // that might contain tasks.
         if let Some(cwd) = &*dirs::CWD {
-            use crate::config::config_file::{config_trust_root, is_trusted};
+            use crate::config::config_file::is_path_trusted;
             use crate::config::{config_files_in_dir, is_tool_versions_file};
 
             // In safe mode, config is inert and trust is not required, so there
@@ -292,12 +292,7 @@ async fn err_no_task(
             let config_files = config_files_in_dir(cwd);
             let untrusted_configs: Vec<_> = config_files
                 .iter()
-                .filter(|p| {
-                    !safe_mode
-                        && !is_tool_versions_file(p)
-                        && !is_trusted(&config_trust_root(p))
-                        && !is_trusted(p)
-                })
+                .filter(|p| !safe_mode && !is_tool_versions_file(p) && !is_path_trusted(p))
                 .collect();
 
             if !untrusted_configs.is_empty() {
@@ -388,15 +383,110 @@ async fn err_no_task(
     bail!(err_msg);
 }
 
-/// Prompt the user to select a task interactively
-async fn prompt_for_task(config: &Arc<Config>, load_all: bool) -> Result<Task> {
-    let ctx = load_all.then(TaskLoadContext::all);
+/// Which global tasks (from `~/.config/mise/config.toml` and the like) a task picker lists
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlobalTasks {
+    #[default]
+    Include,
+    Only,
+    Exclude,
+}
+
+/// How `mise run` opens its task picker
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Picker {
+    /// List the tasks from every project in the monorepo
+    pub all: bool,
+    /// Let the user check several tasks instead of choosing one
+    pub multi: bool,
+    pub globals: GlobalTasks,
+}
+
+/// Load the tasks a picker offers, leaving out the ones `globals` filters out
+async fn picker_tasks(config: &Arc<Config>, picker: Picker) -> Result<Arc<BTreeMap<String, Task>>> {
+    let ctx = picker.all.then(TaskLoadContext::all);
     let tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let tasks = match picker.globals {
+        GlobalTasks::Include => tasks,
+        GlobalTasks::Only => Arc::new(
+            tasks
+                .iter()
+                .filter(|(_, t)| t.global)
+                .map(|(k, t)| (k.clone(), t.clone()))
+                .collect(),
+        ),
+        GlobalTasks::Exclude => Arc::new(
+            tasks
+                .iter()
+                .filter(|(_, t)| !t.global)
+                .map(|(k, t)| (k.clone(), t.clone()))
+                .collect(),
+        ),
+    };
+    let which = match picker.globals {
+        GlobalTasks::Include => "",
+        GlobalTasks::Only => "global ",
+        GlobalTasks::Exclude => "non-global ",
+    };
     ensure!(
         !tasks.is_empty(),
-        "no tasks defined. see {url}",
+        "no {which}tasks defined. see {url}",
         url = style::eunderline("https://mise.jdx.dev/tasks/")
     );
+    ensure!(
+        tasks.values().any(|t| !t.hide),
+        "no {which}tasks to pick from; every task is hidden"
+    );
+    Ok(tasks)
+}
+
+/// Prompt the user to check several tasks to run, for `mise run --multi`
+async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Task>> {
+    ensure!(
+        console::user_attended_stderr() && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        "--multi requires an interactive terminal"
+    );
+    let tasks = picker_tasks(config, picker).await?;
+    let theme = crate::ui::theme::get_theme();
+    let visible = tasks.values().filter(|t| !t.hide).collect_vec();
+    let mut s = MultiSelect::new("Tasks")
+        .description("Select the tasks to run")
+        .min(1)
+        .filtering(true)
+        .filterable(true)
+        .theme(&theme);
+    // Two tasks can share a display name (`hello.sh` and `hello.js`); the checklist shows their
+    // full names then, so what you check is what runs.
+    let display_counts = visible.iter().map(|t| &t.display_name).counts();
+    for t in visible {
+        // Truncate description to first line only, like tasks ls does
+        let desc = t.description.lines().next().unwrap_or_default();
+        let label = if display_counts[&t.display_name] > 1 {
+            &t.name
+        } else {
+            &t.display_name
+        };
+        s = s.option(DemandOption::new(&t.name).label(label).description(desc));
+    }
+    ctrlc::show_cursor_after_ctrl_c();
+    match s.run() {
+        Ok(names) => names
+            .into_iter()
+            .map(|name| match tasks.get(name) {
+                Some(task) => Ok(task.clone()),
+                None => bail!("no tasks {} found", style::ered(name)),
+            })
+            .collect(),
+        Err(err) => {
+            Term::stderr().show_cursor()?;
+            Err(eyre!(err))
+        }
+    }
+}
+
+/// Prompt the user to select a task interactively
+async fn prompt_for_task(config: &Arc<Config>, picker: Picker) -> Result<Task> {
+    let tasks = picker_tasks(config, picker).await?;
     let theme = crate::ui::theme::get_theme();
     let mut s = Select::new("Tasks")
         .description("Select a task to run")
@@ -454,16 +544,22 @@ pub async fn get_task_lists(
     args: &[String],
     prompt: bool,
     only: bool,
-    prompt_all: bool,
+    picker: Option<Picker>,
 ) -> Result<Vec<Task>> {
-    if prompt_all {
-        let mut task = prompt_for_task(config, true).await?;
+    if let Some(picker) = picker {
+        let mut tasks = if picker.multi {
+            prompt_for_tasks(config, picker).await?
+        } else {
+            vec![prompt_for_task(config, picker).await?]
+        };
         if only {
-            task.depends.clear();
-            task.depends_post.clear();
-            task.wait_for.clear();
+            for task in &mut tasks {
+                task.depends.clear();
+                task.depends_post.clear();
+                task.wait_for.clear();
+            }
         }
-        return Ok(vec![task]);
+        return Ok(tasks);
     }
 
     let args = args
@@ -591,7 +687,7 @@ pub async fn get_task_lists(
                 tasks.push(task.with_args(args));
                 continue;
             }
-            tasks.push(prompt_for_task(config, false).await?);
+            tasks.push(prompt_for_task(config, Picker::default()).await?);
         } else {
             cur_tasks
                 .into_iter()
@@ -699,7 +795,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_task_is_an_error() {
         let config = Config::get().await.unwrap();
-        let err = get_task_lists(&config, &["no-such-task".to_string()], false, false, false)
+        let err = get_task_lists(&config, &["no-such-task".to_string()], false, false, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no-such-task"), "{err}");

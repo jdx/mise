@@ -17,10 +17,11 @@
 //! ```
 //!
 //! An entry without a source finds it under the group root at its path
-//! inside the group target, and a relative source starts at the root. A
-//! group expands into ordinary [`FileRequest`]s tagged with its name, so
-//! apply, status, and unapply treat its files like any other entry. Each
-//! apply also records what a group deployed under
+//! inside the group target, and a relative source starts at the root. An
+//! entry may deploy outside the group target, where it has no such path and
+//! names its source. A group expands into ordinary [`FileRequest`]s tagged
+//! with its name, so apply, status, and unapply treat its files like any
+//! other entry. Each apply also records what a group deployed under
 //! `$MISE_STATE_DIR/dotfiles/groups/`, so its files can still be found once
 //! the group stops deploying them: `mise dot status` reports them as
 //! orphaned, `mise dot apply --prune` removes them, and
@@ -34,6 +35,7 @@ use eyre::{Result, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::created_dirs::CreatedDirs;
 use crate::edits::{self, EditRequest};
 use crate::files::{self, FileMode, FileRequest, FileTomlEntry, FileTomlTable};
 use crate::history::journal;
@@ -48,8 +50,8 @@ pub use mise_config::dotfiles::DotfileGroupsTomlConfig;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupToml {
-    /// the group's directory tree (required); relative paths resolve
-    /// against `dotfiles.root`
+    /// the group's directory tree, named after the group when omitted;
+    /// relative paths resolve against `dotfiles.root`
     #[serde(default)]
     root: Option<String>,
     /// target directory, `~` by default
@@ -117,14 +119,23 @@ pub(crate) fn group_selected(group: Option<&str>, selection: Option<&[String]>) 
 }
 
 /// Warn about selected names nothing declares: a typo there would otherwise
-/// silently deselect every group.
-pub(crate) fn warn_unknown_selection(selection: &[String], requests: &[FileRequest]) {
+/// silently deselect every group. `declared` holds the names the tables
+/// declare. A group that could not be expanded has already been reported
+/// with the reason, so it is not also reported as unknown.
+pub(crate) fn warn_unknown_selection(
+    selection: &[String],
+    requests: &[FileRequest],
+    declared: &HashSet<String>,
+) {
     let known = requests
         .iter()
         .filter_map(|req| req.group.as_deref())
         .collect::<HashSet<_>>();
     for name in selection {
-        if !known.contains(name.as_str()) {
+        if !known.contains(name.as_str())
+            && !declared.contains(name)
+            && !unexpanded().contains(name)
+        {
             warn_once!(
                 "[bootstrap] dotfile_groups selects {name:?}, but no [dotfile_groups] table declares it and {} has no directory of that name",
                 file::display_path(files::dotfiles_root())
@@ -134,7 +145,7 @@ pub(crate) fn warn_unknown_selection(selection: &[String], requests: &[FileReque
 }
 
 /// Groups declared in config that could not be expanded, such as one
-/// missing its `root`. Their recorded files are still the group's, so they
+/// with an unknown `mode`. Their recorded files are still the group's, so they
 /// are never orphaned and pruned for a configuration mistake.
 fn unexpanded() -> std::sync::MutexGuard<'static, HashSet<String>> {
     static UNEXPANDED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
@@ -252,11 +263,7 @@ pub(crate) fn implicit_group_requests(
         {
             continue;
         }
-        let group = GroupToml {
-            root: Some(name.clone()),
-            ..Default::default()
-        };
-        match expand_group(name, group, &base, &origin) {
+        match expand_group(name, GroupToml::default(), &base, &origin) {
             Ok((requests, _)) => out.extend(requests),
             Err(err) => {
                 unexpanded().insert(name.clone());
@@ -267,6 +274,9 @@ pub(crate) fn implicit_group_requests(
     out
 }
 
+/// The modes a group's `mode` key may name.
+pub(crate) const GROUP_MODES: [&str; 3] = ["symlink-each", "copy", "symlink"];
+
 fn expand_group(
     name: &str,
     group: GroupToml,
@@ -274,17 +284,16 @@ fn expand_group(
     origin: &ResourceOrigin,
 ) -> Result<(Vec<FileRequest>, Vec<EditRequest>)> {
     let mode = group.mode.as_deref().unwrap_or("symlink-each");
-    if !matches!(mode, "symlink-each" | "copy" | "symlink") {
+    if !GROUP_MODES.contains(&mode) {
         bail!("mode must be \"symlink-each\", \"copy\", or \"symlink\", not {mode:?}");
     }
     let mode = FileMode::parse(mode).expect("validated group mode");
     if group.depends.iter().any(|dep| dep == name) {
         bail!("depends: a group cannot depend on itself");
     }
-    let Some(root) = group.root.as_deref() else {
-        bail!("root is required: the directory tree the group deploys");
-    };
-    let root = group_root(root);
+    // a table that leaves `root` out deploys the directory named after the
+    // group, as a selected name with no table does
+    let root = group_root(group.root.as_deref().unwrap_or(name));
     let target_raw = group.target.unwrap_or_else(|| "~".to_string());
     let target = files::resolve_target_arg(&target_raw);
     if mode == FileMode::Symlink && !group.entries.is_empty() {
@@ -310,6 +319,7 @@ fn expand_group(
     let mut entries = vec![];
     let mut edits = vec![];
     for (key, value) in group.entries {
+        files::warn_unknown_entry_keys(&format!("[dotfile_groups.{name}.entries]"), &key, &value);
         if is_edit_entry(&value) {
             edits.push(group_edit_entry(&defaults, &key, value, &origin.config)?);
         } else {
@@ -324,8 +334,12 @@ fn expand_group(
     // deploy a file the edit changes.
     let claims = entries
         .iter()
-        .map(|entry| (&entry.target, &entry.source))
-        .chain(edits.iter().map(|edit| (&edit.target, &edit.source)))
+        .map(|entry| (entry.target.clone(), entry.source.clone()))
+        .chain(
+            edits
+                .iter()
+                .map(|edit| (edit.target.clone(), edit.source.clone())),
+        )
         .collect::<Vec<_>>();
     let nested = entries
         .iter()
@@ -335,7 +349,7 @@ fn expand_group(
                 return cut;
             }
             for (inner_target, inner_source) in
-                claims.iter().filter(|(target, _)| **target != outer.target)
+                claims.iter().filter(|(target, _)| *target != outer.target)
             {
                 // the nested entry's target, and its source when that lies
                 // in this entry's tree, are the nested entry's to deploy
@@ -355,54 +369,10 @@ fn expand_group(
         })
         .collect::<Vec<_>>();
 
-    let mut merged = IndexMap::new();
-    // the tree itself, minus every path an entry describes, and minus a
-    // source inside the tree that an entry deploys somewhere else
-    let mut exclude = group.exclude.clone();
-    // the sources are normalized, so the root they are compared with is too
-    let normalized_root = files::lexical_normalize(&root);
-    for (entry_target, entry_source) in &claims {
-        let rel = entry_target
-            .strip_prefix(&target)
-            .expect("entry inside target");
-        exclude.push(format!(
-            "/{}",
-            glob_escape_rel(&source_rel_for(&root, rel, group.dot_prefix))
-        ));
-        if let Ok(source_rel) = entry_source.strip_prefix(&normalized_root)
-            && !source_rel.as_os_str().is_empty()
-        {
-            exclude.push(format!("/{}", glob_escape_rel(source_rel)));
-        }
-    }
-    let walks = mode != FileMode::Symlink;
-    files::merge_group_entry(
-        target_raw.clone(),
-        FileTomlEntry::Table(Box::new(FileTomlTable {
-            source: Some(root.to_string_lossy().to_string()),
-            content: None,
-            mode: Some(mode.name().to_string()),
-            exclude: (!exclude.is_empty()).then_some(exclude),
-            include: None,
-            manifest: if walks { group.manifest.clone() } else { None },
-            permissions: None,
-            autosave: None,
-            encrypt: None,
-            allow_plaintext: None,
-            variants: None,
-            enabled: None,
-            remove_empty: None,
-            create_if_missing: None,
-            dot_prefix: (group.dot_prefix && walks).then_some(true),
-            relative: group.relative,
-            group: Some(name.to_string()),
-            depends: (!group.depends.is_empty()).then(|| group.depends.clone()),
-        })),
-        base,
-        origin,
-        &mut merged,
-    );
+    // the entries resolve apart from the tree, so that none can take its place
+    let mut entry_requests = IndexMap::new();
     for (entry, cut) in entries.into_iter().zip(nested) {
+        let key = entry.key.clone();
         let mut table = entry.table;
         if !cut.is_empty() {
             let mut exclude = table
@@ -431,11 +401,136 @@ fn expand_group(
         files::merge_group_toml_entry(
             entry.key,
             toml::Value::Table(table),
+            &target,
             base,
             origin,
-            &mut merged,
+            &mut entry_requests,
         )?;
+        // the destinations as they deploy: a wildcard is expanded by now and
+        // a variant selected, and an earlier entry's were checked with it
+        if let Some((deployed, _)) = entry_requests
+            .keys()
+            .find(|(deployed, _)| target.starts_with(deployed))
+        {
+            bail!(
+                "entries.{key:?}: deploys to {}, which must not be the group's target or a directory that contains it",
+                deployed.display()
+            );
+        }
     }
+
+    // the same cut once more, between the destinations as they deploy: a
+    // wildcard's matches and a selected variant's target are not in the keys.
+    // An edit is claimed here too, since the entry that walks over its file
+    // may be one of those.
+    let resolved = entry_requests
+        .values()
+        .map(|request| (request.target.clone(), request.source.clone()))
+        .chain(
+            edits
+                .iter()
+                .map(|edit| (edit.target.clone(), edit.source.clone())),
+        )
+        .map(|(target, source)| (target, files::lexical_normalize(&source)))
+        .collect::<Vec<_>>();
+    for outer in entry_requests.values_mut() {
+        if !matches!(outer.mode, FileMode::SymlinkEach | FileMode::Copy) || !outer.source.is_dir() {
+            continue;
+        }
+        let outer_source = files::lexical_normalize(&outer.source);
+        for (inner_target, inner_source) in resolved
+            .iter()
+            .filter(|(target, _)| *target != outer.target)
+        {
+            let mut cuts = vec![];
+            if let Ok(rel) = inner_target.strip_prefix(&outer.target) {
+                cuts.push(source_rel_for(&outer.source, rel, outer.dot_prefix));
+            }
+            if let Ok(rel) = inner_source.strip_prefix(&outer_source)
+                && !rel.as_os_str().is_empty()
+            {
+                cuts.push(rel.to_path_buf());
+            }
+            for cut in cuts {
+                if let Ok(cut) = glob::Pattern::new(&format!("/{}", glob_escape_rel(&cut)))
+                    && !outer.exclude.contains(&cut)
+                {
+                    outer.exclude.push(cut);
+                }
+            }
+        }
+    }
+
+    let mut merged = IndexMap::new();
+    // the tree itself, minus every path an entry describes, and minus a
+    // source inside the tree that an entry deploys somewhere else
+    let mut exclude = group.exclude.clone();
+    // the sources are normalized, so the root they are compared with is too
+    let normalized_root = files::lexical_normalize(&root);
+    for (entry_target, entry_source) in &claims {
+        // an entry outside the target takes no path out of the tree
+        if let Ok(rel) = entry_target.strip_prefix(&target) {
+            exclude.push(format!(
+                "/{}",
+                glob_escape_rel(&source_rel_for(&root, rel, group.dot_prefix))
+            ));
+        }
+        if let Ok(source_rel) = entry_source.strip_prefix(&normalized_root)
+            && !source_rel.as_os_str().is_empty()
+        {
+            exclude.push(format!("/{}", glob_escape_rel(source_rel)));
+        }
+    }
+    // a wildcard entry, or a variant's target, deploys somewhere its key does
+    // not name, from a source its table does not name. Inside the target and
+    // the tree, those paths are the entry's too.
+    for ((deployed, _), request) in &entry_requests {
+        let mut cuts = vec![];
+        if let Ok(rel) = deployed.strip_prefix(&target) {
+            cuts.push(source_rel_for(&root, rel, group.dot_prefix));
+        }
+        if let Ok(source_rel) =
+            files::lexical_normalize(&request.source).strip_prefix(&normalized_root)
+            && !source_rel.as_os_str().is_empty()
+        {
+            cuts.push(source_rel.to_path_buf());
+        }
+        for cut in cuts {
+            let cut = format!("/{}", glob_escape_rel(&cut));
+            if !exclude.contains(&cut) {
+                exclude.push(cut);
+            }
+        }
+    }
+    let walks = mode != FileMode::Symlink;
+    files::merge_group_entry(
+        target_raw.clone(),
+        FileTomlEntry::Table(Box::new(FileTomlTable {
+            source: Some(root.to_string_lossy().to_string()),
+            content: None,
+            mode: Some(mode.name().to_string()),
+            exclude: (!exclude.is_empty()).then_some(exclude),
+            include: None,
+            manifest: if walks { group.manifest.clone() } else { None },
+            permissions: None,
+            autosave: None,
+            encrypt: None,
+            allow_plaintext: None,
+            variants: None,
+            enabled: None,
+            remove_empty: None,
+            create_if_missing: None,
+            dot_prefix: (group.dot_prefix && walks).then_some(true),
+            relative: group.relative,
+            main_checkout: None,
+            group: Some(name.to_string()),
+            depends: (!group.depends.is_empty()).then(|| group.depends.clone()),
+        })),
+        base,
+        origin,
+        &mut merged,
+    );
+    merged.extend(entry_requests);
     Ok((
         merged.into_values().collect(),
         edits.into_iter().map(|edit| edit.request).collect(),
@@ -502,17 +597,22 @@ fn group_edit_entry(
         bail!("entries.{key:?}: the file being edited must not contain \"..\"");
     }
     let target = files::resolve_target_arg(&path_raw);
-    let Ok(rel) = target.strip_prefix(group_target) else {
-        bail!("entries.{key:?}: the file being edited must be inside the group's target");
-    };
-    if rel.as_os_str().is_empty() {
-        bail!("entries.{key:?}: the file being edited must be a path inside the group's target");
+    if group_target.starts_with(&target) {
+        bail!(
+            "entries.{key:?}: the file being edited must not be the group's target or a directory that contains it"
+        );
     }
     let mut value = value;
     if let toml::Value::Table(table) = &mut value
         && table.contains_key("merge")
         && !table.contains_key("source")
     {
+        // a file outside the group's target has no path in the tree
+        let Ok(rel) = target.strip_prefix(group_target) else {
+            bail!(
+                "entries.{key:?}: needs a source, because the file being edited is outside the group's target and has no path in the tree"
+            );
+        };
         let source = root.join(source_rel_for(root, rel, dot_prefix));
         table.insert(
             "source".into(),
@@ -572,30 +672,15 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
     }
     table.insert("group".into(), toml::Value::String(name.to_string()));
     let target = files::resolve_target_arg(key);
-    let Ok(rel) = target.strip_prefix(group_target) else {
-        bail!("entries.{key:?}: must be inside the group's target");
-    };
-    if rel.as_os_str().is_empty() {
-        bail!("entries.{key:?}: must be a path inside the group's target, not the target itself");
+    if group_target.starts_with(&target) {
+        bail!("entries.{key:?}: must not be the group's target or a directory that contains it");
     }
-    let rel = rel.to_path_buf();
-    // a variant may deploy elsewhere; every destination stays in the group
-    for variant in table
-        .get("variants")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(variant_target) = variant.get("target").and_then(toml::Value::as_str)
-            && !files::resolve_target_arg(variant_target)
-                .strip_prefix(group_target)
-                .is_ok_and(|rel| !rel.as_os_str().is_empty())
-        {
-            bail!(
-                "entries.{key:?}: variant target {variant_target:?} must be inside the group's target"
-            );
-        }
-    }
+    // the entry's place in the tree, when it deploys inside the group's
+    // target; an entry anywhere else names its own source
+    let rel = target
+        .strip_prefix(group_target)
+        .ok()
+        .map(Path::to_path_buf);
     let mode = table
         .get("mode")
         .and_then(toml::Value::as_str)
@@ -614,12 +699,17 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
             source
         })
     } else if needs_source {
-        let source = root.join(source_rel_for(root, &rel, dot_prefix));
+        let Some(rel) = &rel else {
+            bail!(
+                "entries.{key:?}: needs a source, because it is outside the group's target and has no path in the tree"
+            );
+        };
+        let source = root.join(source_rel_for(root, rel, dot_prefix));
         Some(if mode.as_deref() == Some("template") {
             // the leaf spelled literally in the chosen parent, or every
             // component spelled literally
             let leaf = source.with_file_name(rel.file_name().unwrap_or_default());
-            template_source(source, &[leaf, root.join(&rel)])
+            template_source(source, &[leaf, root.join(rel)])
         } else {
             source
         })
@@ -896,9 +986,13 @@ impl RecordedPath {
     /// was deployed under, makes the path resolve somewhere else, such as
     /// into a dotfiles source after a tree was folded into one directory
     /// link. A path that physically lies inside `dotfiles.root` is a source
-    /// file, whatever it was recorded as.
+    /// file, whatever it was recorded as. As root, neither is a path reached
+    /// through a link another user could have made above the entry target.
     fn safe_to_remove(&self) -> bool {
-        !behind_symlink(&self.target, &self.root) && !inside_dotfiles_root(&self.target)
+        !behind_symlink(&self.target, &self.root)
+            && !inside_dotfiles_root(&self.target)
+            && crate::managed_files::untrusted_parent_as_root(&self.target)
+                .is_ok_and(|reason| reason.is_none())
     }
 }
 
@@ -1189,6 +1283,7 @@ pub struct RemoveOpts {
 pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<PathBuf>> {
     let mut removed = vec![];
     let mut kept = vec![];
+    let created = crate::created_dirs::CreatedDirs::load();
     for path in &record.paths {
         if !path.exists() {
             continue;
@@ -1243,7 +1338,7 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
         );
         removed.push(path.target.clone());
         if let Some(parent) = path.target.parent() {
-            remove_empty_dirs(parent, &path.root)?;
+            remove_empty_dirs(parent, &path.root, &created)?;
         }
     }
     // `record` may be only part of what the group deployed (see
@@ -1259,6 +1354,9 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
             .collect::<HashSet<_>>();
         stored.paths.retain(|path| !handled.contains(&path.target));
         save_record(&stored);
+    }
+    if !opts.dry_run {
+        files::forget_group_symlink_each_states(&record.group);
     }
     Ok(removed)
 }
@@ -1319,21 +1417,26 @@ fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
 }
 
 /// Remove empty directories from `dir` up to, but not including, `root`,
-/// and never the home directory.
-fn remove_empty_dirs(dir: &Path, root: &Path) -> Result<()> {
+/// and never the home directory. Under a root that records the directories
+/// mise created there, only those go: an empty one of the user's stays.
+fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<()> {
+    let mut removed = vec![];
     let mut dir = Some(dir);
     while let Some(d) = dir {
         if d == root
             || !d.starts_with(root)
             || d == *dirs::HOME
+            || !created.may_remove(root, d)
             || !d.is_dir()
             || d.read_dir()?.next().is_some()
         {
             break;
         }
         file::remove_dir(d)?;
+        removed.push(d.to_path_buf());
         dir = d.parent();
     }
+    crate::created_dirs::forget(&removed);
     Ok(())
 }
 
@@ -1367,6 +1470,191 @@ mod tests {
             source: None,
         };
         expand_group("common", group, dir, &origin)
+    }
+
+    #[test]
+    fn a_group_without_a_root_deploys_the_directory_named_after_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let group: GroupToml = toml::from_str(&format!(
+            "target = {:?}\nexclude = [\"*.md\"]",
+            dir.path().join("home")
+        ))?;
+        let origin = ResourceOrigin {
+            config: dir.path().join("mise.toml"),
+            config_root: dir.path().to_path_buf(),
+            environment: vec![],
+            source: None,
+        };
+        let (files, _) = expand_group("pkg", group, dir.path(), &origin)?;
+        let [tree] = files.as_slice() else {
+            panic!("expected the tree only, got {files:?}");
+        };
+        assert_eq!(tree.group.as_deref(), Some("pkg"));
+        assert_eq!(tree.source, group_root("pkg"));
+        assert!(tree.exclude.iter().any(|p| p.as_str() == "*.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_outside_the_target_deploys_its_own_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let elsewhere = dir.path().join("elsewhere");
+        let (files, edits) = expand(
+            dir.path(),
+            &format!(
+                "{:?} = {{ source = \"app\", mode = \"symlink\" }}\n{:?} = {{ source = \"env.toml\", merge = true }}",
+                elsewhere.join(".app"),
+                elsewhere.join("env.toml/defaults"),
+            ),
+        )?;
+        let [tree, entry] = files.as_slice() else {
+            panic!("expected the tree and one entry, got {files:?}");
+        };
+        assert_eq!(entry.target, elsewhere.join(".app"));
+        assert_eq!(entry.source, dir.path().join("root/app"));
+        assert_eq!(entry.group.as_deref(), Some("common"));
+        let [edit] = edits.as_slice() else {
+            panic!("expected one edit, got {edits:?}");
+        };
+        assert_eq!(edit.path, elsewhere.join("env.toml"));
+        // the walk skips the sources deployed elsewhere, and nothing else
+        let mut skipped = tree.exclude.iter().map(|p| p.as_str()).collect::<Vec<_>>();
+        skipped.sort();
+        assert_eq!(skipped, ["/app", "/env.toml"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wildcard_entry_takes_its_matches_out_of_the_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        file::create_dir_all(dir.path().join("root/extras"))?;
+        file::write(dir.path().join("root/extras/home"), "")?;
+        file::write(dir.path().join("root/config"), "")?;
+        // the key names no path in the target, and its one match deploys there
+        let (files, _) = expand(
+            dir.path(),
+            &format!(
+                "{:?} = {{ source = \"extras/*\", mode = \"copy\" }}",
+                dir.path().join("*/config")
+            ),
+        )?;
+        let [tree, entry] = files.as_slice() else {
+            panic!("expected the tree and one entry, got {files:?}");
+        };
+        assert_eq!(entry.target, dir.path().join("home/config"));
+        // the walk skips where the match deploys and where it comes from
+        for cut in ["/config", "/extras/home"] {
+            assert!(tree.exclude.iter().any(|p| p.as_str() == cut), "{tree:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wildcard_entry_takes_its_matches_out_of_a_walking_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        file::create_dir_all(dir.path().join("root/app"))?;
+        file::write(dir.path().join("root/app/settings"), "")?;
+        file::create_dir_all(dir.path().join("root/extras"))?;
+        file::write(dir.path().join("root/extras/app"), "")?;
+        // the wildcard's one match deploys inside the directory `app` walks
+        let (files, _) = expand(
+            dir.path(),
+            &format!(
+                "{:?} = {{ source = \"app\", mode = \"copy\" }}\n{:?} = {{ source = \"extras/*\", mode = \"copy\" }}",
+                dir.path().join("app"),
+                dir.path().join("*/settings"),
+            ),
+        )?;
+        let [_tree, app, settings] = files.as_slice() else {
+            panic!("expected the tree and two entries, got {files:?}");
+        };
+        assert_eq!(settings.target, dir.path().join("app/settings"));
+        assert!(
+            app.exclude.iter().any(|p| p.as_str() == "/settings"),
+            "{app:?}"
+        );
+        assert!(settings.exclude.is_empty(), "{settings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_is_cut_out_of_a_wildcard_entry_that_walks_over_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        file::create_dir_all(dir.path().join("root/extras/app"))?;
+        file::write(dir.path().join("root/extras/app/rc"), "")?;
+        // the key of the entry that walks `apps/app` does not name it
+        let (files, edits) = expand(
+            dir.path(),
+            &format!(
+                "{:?} = {{ source = \"extras/*\", mode = \"copy\" }}\n{:?} = {{ line = \"x\" }}",
+                dir.path().join("apps/*"),
+                dir.path().join("apps/app/rc/x"),
+            ),
+        )?;
+        let [_tree, app] = files.as_slice() else {
+            panic!("expected the tree and one entry, got {files:?}");
+        };
+        assert_eq!(app.target, dir.path().join("apps/app"));
+        assert_eq!(edits.len(), 1);
+        assert!(app.exclude.iter().any(|p| p.as_str() == "/rc"), "{app:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_outside_the_target_needs_its_own_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for (entry, expected) in [
+            // no path in the tree to find a source at
+            (
+                format!(
+                    "{:?} = {{ mode = \"symlink\" }}",
+                    dir.path().join("elsewhere")
+                ),
+                "needs a source",
+            ),
+            // the group's target, and a directory that contains it
+            (
+                format!("{:?} = \"app\"", dir.path().join("home")),
+                "must not be the group's target",
+            ),
+            (
+                format!("{:?} = \"app\"", dir.path()),
+                "must not be the group's target",
+            ),
+        ] {
+            let err = expand(dir.path(), &entry).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+        // a variant target is compared as it deploys, after rendering
+        for variant_target in [
+            dir.path().join("home").to_string_lossy().to_string(),
+            "{{ config_root }}/home".to_string(),
+            "{{ config_root }}".to_string(),
+        ] {
+            let entry = format!(
+                "{:?} = {{ source = \"app\", variants = [{{ default = true, target = {variant_target:?} }}] }}",
+                dir.path().join("home/app"),
+            );
+            let err = expand(dir.path(), &entry).unwrap_err().to_string();
+            assert!(err.contains("must not be the group's target"), "{err}");
+        }
+        // a wildcard is compared as it deploys too, match by match
+        file::create_dir_all(dir.path().join("root/extras")).unwrap();
+        file::write(dir.path().join("root/extras/other"), "").unwrap();
+        let wildcard = format!(
+            "{:?} = {{ source = \"extras/*\", mode = \"copy\" }}",
+            dir.path().join("*")
+        );
+        assert!(expand(dir.path(), &wildcard).is_ok());
+        file::write(dir.path().join("root/extras/home"), "").unwrap();
+        let err = expand(dir.path(), &wildcard).unwrap_err().to_string();
+        assert!(err.contains("must not be the group's target"), "{err}");
+        // an entry that takes no source needs none
+        let absent = format!(
+            "{:?} = {{ mode = \"absent\" }}",
+            dir.path().join("elsewhere")
+        );
+        assert!(expand(dir.path(), &absent).is_ok());
     }
 
     #[test]
@@ -1481,10 +1769,14 @@ mod tests {
         for (entries, expected) in [
             (
                 format!(
-                    "{:?} = {{ line = \"x\" }}",
-                    format!("{}/outside/x", dir.path().display())
+                    "{:?} = {{ merge = true }}",
+                    format!("{}/outside.toml/x", dir.path().display())
                 ),
-                "inside the group's target",
+                "needs a source",
+            ),
+            (
+                format!("{:?} = {{ line = \"x\" }}", format!("{}/x", home.display())),
+                "must not be the group's target",
             ),
             (
                 format!(

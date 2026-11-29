@@ -97,6 +97,80 @@ fn test_task_config_rust_cache_is_a_default() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_path_is_spelled_in_dir_does_not_follow_links_into_it() -> Result<()> {
+    let tmp = TempDir::new()?;
+    assert_path_spellings(tmp.path())?;
+    // A link above everything, as macOS has in `/var` -> `/private/var` for every temp
+    // directory: paths written below it still name the same files.
+    let real_root = tmp.path().join("real-root");
+    fs::create_dir_all(&real_root)?;
+    std::os::unix::fs::symlink(&real_root, tmp.path().join("linked-root"))?;
+    assert_path_spellings(&tmp.path().join("linked-root"))
+}
+
+#[cfg(unix)]
+fn assert_path_spellings(root: &Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let real_home = root.join("real-home");
+    let dotfiles = root.join("dotfiles");
+    fs::create_dir_all(real_home.join(".config"))?;
+    fs::create_dir_all(dotfiles.join("mise/tasks/setup"))?;
+    File::create(dotfiles.join("mise/tasks/build"))?;
+    symlink(dotfiles.join("mise"), real_home.join(".config/mise"))?;
+    let home = root.join("home");
+    symlink(&real_home, &home)?;
+    let tasks = home.join(".config/mise/tasks");
+
+    // the global directory under each of its spellings
+    for spelling in [
+        tasks.clone(),
+        real_home.join(".config/mise/tasks"),
+        dotfiles.join("mise/tasks"),
+    ] {
+        assert!(
+            path_is_spelled_in_dir(&spelling.join("build"), &tasks),
+            "{}",
+            spelling.display()
+        );
+    }
+
+    let project = root.join("project");
+    fs::create_dir_all(project.join("mise-tasks"))?;
+    fs::create_dir_all(project.join(".mise"))?;
+    symlink(tasks.join("build"), project.join("mise-tasks/bootstrap"))?;
+    symlink(tasks.join("setup"), project.join(".mise/tasks"))?;
+    symlink(&tasks, project.join("mise-tasks/all"))?;
+    symlink(home.join(".config/mise"), project.join("config"))?;
+    for linked in [
+        project.join("mise-tasks/bootstrap"),
+        project.join(".mise/tasks/bootstrap"),
+        project.join("mise-tasks/all/build"),
+        project.join("config/tasks/build"),
+    ] {
+        assert!(
+            !path_is_spelled_in_dir(&linked, &tasks),
+            "{}",
+            linked.display()
+        );
+    }
+
+    // A `..` that goes up from a link: the system opens it beside where the link leads, here a
+    // directory of the project's, though its components without the `..` spell the global one.
+    fs::create_dir_all(project.join("a/b"))?;
+    fs::create_dir_all(real_home.join("proj"))?;
+    symlink(project.join("a/b"), real_home.join("proj/linked"))?;
+    let through_link = home.join("proj/linked/../../.config/mise/tasks/build");
+    assert!(!path_is_spelled_in_dir(&through_link, &tasks));
+    // Without a link, `..` is resolved by name as the system resolves it.
+    assert!(path_is_spelled_in_dir(
+        &home.join("proj/../.config/mise/tasks/build"),
+        &tasks
+    ));
+    Ok(())
+}
+
 #[test]
 fn test_collect_task_files_skips_dangling_symlinks() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -1658,6 +1732,79 @@ fn test_glob_skips_patterns_under_missing_directories() -> Result<()> {
     Ok(())
 }
 
+/// `glob` starts at `dir` instead of handing `dir` to `glob::glob`, which looks
+/// up every component of it again. What it finds, and in which order, matches
+/// the glob crate.
+#[cfg(unix)]
+#[test]
+fn test_glob_finds_what_the_glob_crate_finds() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let confd = tmp.path().join(".mise/conf.d");
+    fs::create_dir_all(confd.join("node"))?;
+    fs::create_dir_all(confd.join(".hidden"))?;
+    for file in [
+        "b.toml",
+        "a.toml",
+        "a[1].toml",
+        "a.txt",
+        ".dot.toml",
+        "node/mise.toml",
+        ".hidden/mise.toml",
+    ] {
+        fs::write(confd.join(file), "")?;
+    }
+    std::os::unix::fs::symlink("missing", confd.join("c.toml"))?;
+    std::os::unix::fs::symlink("node", confd.join("linked"))?;
+
+    let escaped_dir = glob::Pattern::escape(&tmp.path().to_string_lossy());
+    for pattern in [
+        ".mise/conf.d/*",
+        ".mise/conf.d/*.toml",
+        ".mise/conf.d/*/mise.toml",
+        ".mise/conf.d/?.toml",
+        ".mise/conf.d/[ab].*",
+        ".mise/conf.d/a[[]1].toml",
+        ".mise/conf.d/a.toml/*",
+        ".mise/conf.d/node/mise.toml",
+        ".mise/conf.d/c.toml",
+        ".mise/conf.d/missing.toml",
+        ".mise/*/*/mise.toml",
+        ".mise/conf.d/*/",
+        "./.mise/conf.d/*.toml",
+        ".mise/**/mise.toml",
+    ] {
+        let expected = glob::glob(&format!("{escaped_dir}/{pattern}"))?
+            .flatten()
+            .collect_vec();
+        assert_eq!(glob(tmp.path(), pattern)?, expected, "{pattern}");
+    }
+    let names = [".dot.toml", "a.toml", "a[1].toml", "b.toml", "c.toml"];
+    assert_eq!(
+        glob(tmp.path(), ".mise/conf.d/*.toml")?,
+        names.map(|name| confd.join(name))
+    );
+    Ok(())
+}
+
+/// `dir` is used as a path, not spelled into a pattern, so a directory whose
+/// name is not UTF-8 is searched like any other.
+// Linux file systems accept any bytes in a name; APFS refuses one that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_glob_searches_a_directory_whose_name_is_not_utf8() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    let confd = dir.join(".mise/conf.d");
+    fs::create_dir_all(&confd)?;
+    fs::write(confd.join("tools.toml"), "")?;
+    assert_eq!(
+        glob(&dir, ".mise/conf.d/*.toml")?,
+        vec![confd.join("tools.toml")]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_env_config_patterns_escape_glob_characters() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -1694,6 +1841,126 @@ fn test_glob_treats_directory_as_literal() -> Result<()> {
         glob(&tmp.path().join("**"), ".mise/conf.d/*.toml")?,
         vec![tmp.path().join("**/.mise/conf.d/tools.toml")]
     );
+    Ok(())
+}
+
+/// `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=none` turns discovery off and names no file, so an
+/// env file named `none` is not config that `mise trust` would trust the directory for.
+#[test]
+fn test_user_config_filenames_skip_the_disable_value() {
+    let vars = |set: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            set.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        }
+    };
+    assert!(
+        user_config_filenames_from(vars(&[("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none")]))
+            .is_empty()
+    );
+    assert_eq!(
+        user_config_filenames_from(vars(&[
+            ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+            ("MISE_OVERRIDE_CONFIG_FILENAMES", "project.toml:none"),
+            ("MISE_DEFAULT_CONFIG_FILENAME", ""),
+        ])),
+        ["project.toml", "none"],
+        "`none` disables only `.tool-versions` discovery, as the whole value"
+    );
+    assert_eq!(
+        user_config_filenames_from(vars(&[
+            (
+                "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+                "a.versions::b.versions"
+            ),
+            ("MISE_DEFAULT_TOOL_VERSIONS_FILENAME", "c.versions"),
+            ("MISE_DEFAULT_CONFIG_FILENAME", "d.toml"),
+        ])),
+        ["a.versions", "b.versions", "c.versions", "d.toml"]
+    );
+}
+
+/// A config file for an environment `MISE_ENV` does not select is config too: trusting its
+/// root covers it, so `mise trust mise.staging.toml` with only `env_files` on trusts the
+/// project rather than approving the file as an env file.
+#[test]
+fn test_has_own_config_filename_counts_every_environment() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let dir = tmp.path().join("proj");
+    let files = [
+        "mise.staging.toml",
+        ".mise.prod.local.toml",
+        ".config/mise/config.dev.toml",
+        "mise/conf.d/web/mise.qa.toml",
+        ".mise/conf.d/base.staging.toml",
+        "mise.toml",
+        "project.toml",
+        "none",
+        ".env",
+        "env.staging.toml",
+    ];
+    for file in files {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "")?;
+    }
+    let user_names = vec!["project.toml".to_string()];
+    let is_config = |file: &str| has_own_config_filename_from(&dir.join(file), &dir, &user_names);
+    for file in &files[..7] {
+        assert!(is_config(file), "{file} is config");
+    }
+    for file in &files[7..] {
+        assert!(!is_config(file), "{file} is not config");
+    }
+    // A name the operator set counts outside the directory searched from, mise's own do not.
+    let child = |file: &str| has_own_config_filename_from(&dir.join(file), tmp.path(), &user_names);
+    assert!(child("project.toml"));
+    assert!(!child("mise.staging.toml"));
+    Ok(())
+}
+
+/// A config that another config name links to is still one of mise's own: discovery keeps one
+/// path per file and drops it.
+#[cfg(unix)]
+#[test]
+fn test_has_own_config_filename_keeps_a_config_another_name_links_to() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let app = tmp.path().canonicalize()?.join("app");
+    fs::create_dir_all(&app)?;
+    fs::write(app.join("mise.toml"), "")?;
+    std::os::unix::fs::symlink("mise.toml", app.join(".mise.toml"))?;
+    fs::write(app.join("config.toml"), "")?;
+    assert!(has_own_config_filename(&app.join("mise.toml")));
+    assert!(has_own_config_filename(&app.join(".mise.toml")));
+    assert!(!has_own_config_filename(&app.join("config.toml")));
+    Ok(())
+}
+
+/// The answer for a named file does not depend on the directory mise runs in: the search starts
+/// beside the file, so a file below the working directory is matched against its own project.
+#[test]
+fn test_has_own_config_filename_ignores_the_working_directory() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let app = tmp.path().canonicalize()?.join("app");
+    let files = [
+        ".mise/config.staging.toml",
+        ".config/mise/config.dev.toml",
+        "mise/conf.d/web/mise.qa.toml",
+        "mise.toml",
+    ];
+    for file in files {
+        let path = app.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "")?;
+    }
+    fs::write(app.join("env.staging.toml"), "")?;
+    // The test runs in the crate's directory, which is neither `app` nor above it.
+    assert!(!app.starts_with(env::current_dir()?));
+    for file in files {
+        assert!(has_own_config_filename(&app.join(file)), "{file} is config");
+    }
+    assert!(!has_own_config_filename(&app.join("env.staging.toml")));
     Ok(())
 }
 
@@ -1894,7 +2161,8 @@ async fn test_get_tool_opts_with_overrides_keeps_inline_opts_with_config_entry()
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -1910,6 +2178,7 @@ async fn test_get_tool_opts_with_overrides_keeps_inline_opts_with_config_entry()
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     config.tool_request_set.set(trs).ok();
     let config = Arc::new(config);
@@ -1974,7 +2243,8 @@ backend = "pipx:black"
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -1990,6 +2260,7 @@ backend = "pipx:black"
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     let legacy = crate::backend::get(&BackendArg::from("pipx:black")).unwrap();
     let preferred = crate::backend::get(&BackendArg::from("pypi:black")).unwrap();
@@ -2034,7 +2305,8 @@ async fn test_resolve_tool_opts_tracks_alias_config_and_inline_sources() -> Resu
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -2050,6 +2322,7 @@ async fn test_resolve_tool_opts_tracks_alias_config_and_inline_sources() -> Resu
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     config.tool_request_set.set(trs).ok();
     let config = Arc::new(config);
@@ -2125,7 +2398,8 @@ async fn test_resolve_tool_opts_prefers_config_over_install_manifest_opts() -> R
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -2141,6 +2415,7 @@ async fn test_resolve_tool_opts_prefers_config_over_install_manifest_opts() -> R
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     config.tool_request_set.set(trs).ok();
     let config = Arc::new(config);
@@ -2217,7 +2492,8 @@ async fn test_resolve_tool_opts_prefers_s3_listing_config_over_install_manifest_
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -2233,6 +2509,7 @@ async fn test_resolve_tool_opts_prefers_s3_listing_config_over_install_manifest_
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     config.tool_request_set.set(trs).ok();
     let config = Arc::new(config);
@@ -2260,9 +2537,7 @@ async fn test_resolve_tool_opts_prefers_s3_listing_config_over_install_manifest_
 
 #[tokio::test]
 async fn test_resolve_tool_opts_prefers_env_backend_override_over_alias_opts() -> Result<()> {
-    unsafe {
-        std::env::set_var("MISE_BACKENDS_ENV_OPTS_TEST", "github:env/repo[foo=env]");
-    }
+    crate::env::set_var("MISE_BACKENDS_ENV_OPTS_TEST", "github:env/repo[foo=env]");
 
     let result = async {
         let mut all_aliases = AliasMap::default();
@@ -2280,7 +2555,8 @@ async fn test_resolve_tool_opts_prefers_env_backend_override_over_alias_opts() -
             bootstrap_dry_run_unresolved_vars: Default::default(),
             env: OnceCell::new(),
             env_with_sources: OnceCell::new(),
-            shorthands: get_shorthands(&Settings::get()),
+            shorthands: Default::default(),
+            shorthands_settings: Settings::get(),
             hooks: OnceCell::new(),
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
@@ -2296,6 +2572,7 @@ async fn test_resolve_tool_opts_prefers_env_backend_override_over_alias_opts() -
             vars: Default::default(),
             vars_results: OnceCell::new(),
             lockfile_discovery: Default::default(),
+            monorepo_lockfile_root: Default::default(),
         };
         config.tool_request_set.set(ToolRequestSet::new()).ok();
         let config = Arc::new(config);
@@ -2315,9 +2592,7 @@ async fn test_resolve_tool_opts_prefers_env_backend_override_over_alias_opts() -
     }
     .await;
 
-    unsafe {
-        std::env::remove_var("MISE_BACKENDS_ENV_OPTS_TEST");
-    }
+    crate::env::remove_var("MISE_BACKENDS_ENV_OPTS_TEST");
 
     result
 }
@@ -2368,7 +2643,8 @@ config_roots = ["apps/api", "apps/web"]
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -2384,6 +2660,7 @@ config_roots = ["apps/api", "apps/web"]
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
     let config = Arc::new(config);
 
@@ -2544,7 +2821,8 @@ fn test_get_repo_url_preserves_explicit_local_paths() {
         bootstrap_dry_run_unresolved_vars: Default::default(),
         env: OnceCell::new(),
         env_with_sources: OnceCell::new(),
-        shorthands: get_shorthands(&Settings::get()),
+        shorthands: Default::default(),
+        shorthands_settings: Settings::get(),
         hooks: OnceCell::new(),
         tasks_cache: Arc::new(DashMap::new()),
         workspace_project_graph_cache: Mutex::new(None),
@@ -2560,6 +2838,7 @@ fn test_get_repo_url_preserves_explicit_local_paths() {
         vars: Default::default(),
         vars_results: OnceCell::new(),
         lockfile_discovery: Default::default(),
+        monorepo_lockfile_root: Default::default(),
     };
 
     assert_eq!(
@@ -2621,5 +2900,70 @@ vars = { target = "linux" }
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].name, "build");
     assert_eq!(tasks[0].description, "linux");
+    Ok(())
+}
+
+#[test]
+fn tracked_projects_reach_the_configs_at_and_above_a_project() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("work");
+    let paths = [
+        root.join("mise.toml"),
+        root.join("app/mise.toml"),
+        root.join("app/.config/mise/config.toml"),
+        root.join("app/.mise/conf.d/extra.toml"),
+        root.join("app/web/mise.toml"),
+        root.join("other/mise.toml"),
+        root.join("other/.tool-versions"),
+    ];
+    let mut tracked: ConfigMap = Default::default();
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap())?;
+        if path.ends_with(".tool-versions") {
+            fs::write(path, "")?;
+            tracked.insert(
+                path.clone(),
+                Arc::new(config_file::tool_versions::ToolVersions::from_file(path)?),
+            );
+        } else {
+            fs::write(path, "")?;
+            tracked.insert(
+                path.clone(),
+                Arc::new(config_file::mise_toml::MiseToml::from_file(path)?),
+            );
+        }
+    }
+    let projects = TrackedProjects::new(&tracked);
+    let around = |path: &Path| {
+        projects
+            .around(&tracked[path])
+            .keys()
+            .map(|p| p.strip_prefix(&root).unwrap().to_path_buf())
+            .collect::<Vec<_>>()
+    };
+    let rel = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    assert_eq!(
+        around(&root.join("app/mise.toml")),
+        rel(&[
+            "mise.toml",
+            "app/mise.toml",
+            "app/.config/mise/config.toml",
+            "app/.mise/conf.d/extra.toml",
+        ])
+    );
+    assert_eq!(
+        around(&root.join("app/web/mise.toml")),
+        rel(&[
+            "mise.toml",
+            "app/mise.toml",
+            "app/.config/mise/config.toml",
+            "app/.mise/conf.d/extra.toml",
+            "app/web/mise.toml",
+        ])
+    );
+    assert_eq!(
+        around(&root.join("other/.tool-versions")),
+        rel(&["mise.toml", "other/mise.toml", "other/.tool-versions"])
+    );
     Ok(())
 }

@@ -62,12 +62,18 @@ fn complete_key(
 
 impl ConfigGet {
     pub(super) fn run(self) -> eyre::Result<()> {
-        let file = super::target_file(self.file, self.global, self.system, self.override_file)?;
+        let file = super::target_file(
+            self.file,
+            self.global,
+            self.system,
+            self.override_file,
+            true,
+        )?;
         if let Some(file) = file {
             if !file.exists() {
                 bail!("config file not found: {}", display_path(&file));
             }
-            let content = std::fs::read_to_string(&file)?;
+            let content = super::read_target(&file)?;
             let config: toml::Value = toml::de::from_str(&content)?;
             let mut value = &config;
             if let Some(key) = &self.key {

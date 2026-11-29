@@ -58,15 +58,20 @@ const guides: Record<string, [string, string]> = {
   config: ["Configuration", "/configuration.html"],
   edit: ["Configuration", "/configuration.html"],
   fmt: ["Configuration", "/configuration.html"],
+  lsp: ["Language server", "/lsp.html"],
   settings: ["Settings reference", "/configuration/settings.html"],
   "tool-alias": ["Tool version aliases", "/dev-tools/aliases.html"],
   bootstrap: ["Bootstrap workflow", "/bootstrap.html"],
   "bootstrap accounts": ["Linux users and groups", "/bootstrap/accounts.html"],
   "bootstrap compose": ["Docker Compose projects", "/bootstrap/compose.html"],
   "bootstrap files": ["System files and directories", "/bootstrap/files.html"],
-  "bootstrap firewall": ["Linux firewall", "/bootstrap/firewall.html"],
+  "bootstrap firewall": ["Host firewall", "/bootstrap/firewall.html"],
   "bootstrap linux": ["systemd user units", "/bootstrap/systemd.html"],
   "bootstrap macos": ["macOS defaults", "/bootstrap/macos-defaults.html"],
+  "bootstrap macos command-line-tools": [
+    "Xcode Command Line Tools",
+    "/bootstrap/command-line-tools.html",
+  ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
   "bootstrap mise-shell-activate": [
     "Shell activation and login shell",
@@ -76,6 +81,10 @@ const guides: Record<string, [string, string]> = {
   "bootstrap packages brew": [
     "Homebrew formulae and taps",
     "/bootstrap/packages/brew.html#third-party-taps",
+  ],
+  "bootstrap settings": [
+    "Bootstrap settings plugins",
+    "/bootstrap/settings-plugins.html",
   ],
   "bootstrap plugins": [
     "Package manager plugins",
@@ -96,12 +105,16 @@ const guides: Record<string, [string, string]> = {
   "dotfiles origin": ["Sync across machines", "/dotfiles/sync.html"],
   "dotfiles conflicts": ["Sync across machines", "/dotfiles/sync.html"],
   "dotfiles watch": ["Dotfiles history", "/dotfiles/history.html"],
-  "dotfiles notify": ["Dotfiles history", "/dotfiles/history.html"],
+  "dotfiles notify": [
+    "Conflict notifications",
+    "/dotfiles/sync.html#conflict-notifications",
+  ],
   "dotfiles track": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles untrack": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles exclude": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles include": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles paths": ["Dotfiles history", "/dotfiles/history.html"],
+  "dotfiles files": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles capture": ["Dotfiles history", "/dotfiles/history.html"],
   "dotfiles recover": ["Dotfiles history", "/dotfiles/history.html"],
   secrets: ["fnox secrets", "/environments/secrets/fnox.html"],
@@ -316,7 +329,11 @@ function sourcePath(url: string): string {
   );
 }
 
-function main() {
+/**
+ * Add navigation to the generated pages in `cliDir`. `render:usage` passes the
+ * scratch directory it generates into; the default is `docs/cli`.
+ */
+function main(cliDir = resolve(docsDir, "cli")) {
   const root = JSON.parse(
     execFileSync(
       "mise",
@@ -347,8 +364,7 @@ function main() {
   let removed = 0;
   for (const name of commands.keys()) {
     const file = resolve(
-      docsDir,
-      "cli",
+      cliDir,
       name ? `${name.replaceAll(" ", "/")}.md` : "index.md",
     );
     if (!existsSync(file)) continue; // usage excludes hidden commands' own pages.
@@ -367,7 +383,7 @@ function main() {
       let parent = parts.slice(0, -1);
       while (
         parent.length &&
-        !existsSync(resolve(docsDir, "cli", parent.join("/") + ".md"))
+        !existsSync(resolve(cliDir, parent.join("/") + ".md"))
       )
         parent.pop();
       const parentUsage =
@@ -400,7 +416,7 @@ function main() {
   }
   // usage generates a page for the spec's `config` block; it has no command to
   // take a description from.
-  const configPage = resolve(docsDir, "cli", "configuration.md");
+  const configPage = resolve(cliDir, "configuration.md");
   if (existsSync(configPage)) {
     const body = readFileSync(configPage, "utf8").replace(
       /^---\r?\ndescription: [^\r\n]*\r?\n---\r?\n\r?\n/,
@@ -411,10 +427,11 @@ function main() {
       `---\ndescription: ${JSON.stringify("Settings that mise reads from CLI flags and environment variables")}\n---\n\n${body}`,
     );
   }
-  removeEmptyDirs(resolve(docsDir, "cli"));
+  removeEmptyDirs(cliDir);
   console.log(
     `Added reference navigation to ${count} CLI pages; removed ${removed} under hidden commands`,
   );
 }
 
-if (import.meta.main) main();
+if (import.meta.main)
+  main(process.argv[2] ? resolve(process.argv[2]) : undefined);

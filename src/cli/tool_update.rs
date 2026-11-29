@@ -154,6 +154,13 @@ async fn update_in_background_process(tool: ToolArg, tool_id: String) -> Result<
     // One at a time, and the clock starts after the wait: every due tool gets a
     // process, and they would otherwise spend each other's time.
     let _queue = tool_update::lock_background_update()?;
+    // The update below runs in a new process, which is the new mise when this
+    // one replaced it. A failure is also recorded for the tool, so `mise
+    // doctor` shows why it did not update.
+    if let Err(err) = super::self_update::update_before_tools().await {
+        tool_update::record_result(&tool_id, &Err(eyre::eyre!("{err:#}")));
+        return Err(err);
+    }
     let started = std::time::Instant::now();
     let mut update =
         Tick::start(update_command(&[&tool.ba.short, "--id", &tool_id])).inspect_err(|err| {
@@ -262,6 +269,21 @@ async fn update_due_tools() -> Result<()> {
         debug!("tool-update: skipped, `locked` is set");
         return Ok(());
     }
+    // Tools update with the new mise, or not at all this time. This process
+    // still runs the old code, so a pass that updated mise continues in a
+    // new one. The failure of a mise update is recorded for `mise doctor`.
+    if super::self_update::update_before_tools().await? {
+        // Not a `Tick`: that starts its own process group, which the watcher
+        // could no longer stop. This child stays in this pass's group (and job
+        // on Windows), so a timeout or shutdown of the pass reaches it too.
+        let mut command = update_command(&["--due"]);
+        command.env("MISE_TASK_PGID_MANAGED", "1");
+        let status = tokio::process::Command::from(command).status().await?;
+        if !status.success() {
+            bail!("updating due tools with the new mise failed ({status})");
+        }
+        return Ok(());
+    }
     let config = Config::get().await?;
     let global = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
@@ -336,7 +358,18 @@ const GLOBAL_SCOPE_ENV: &str = "__MISE_GLOBAL_SCOPE";
 /// The current environments (`-E`) carry over, since they choose which global
 /// files apply.
 fn global_scope_command<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Command {
-    let mut command = Command::new(&*env::MISE_BIN);
+    // A bare name is left for PATH lookup: making it absolute would resolve it
+    // against the current directory. A relative path with a directory part is
+    // resolved here, before the child starts from the filesystem root.
+    let has_dir = env::MISE_BIN
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    let bin = if has_dir {
+        std::path::absolute(&*env::MISE_BIN).unwrap_or_else(|_| env::MISE_BIN.clone())
+    } else {
+        env::MISE_BIN.clone()
+    };
+    let mut command = Command::new(bin);
     command
         .args(args)
         .env_clear()
@@ -348,8 +381,8 @@ fn global_scope_command<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Command {
         // `MISE_CD`, like `--cd`, would put it back in the directory it left.
         .env_remove("MISE_CD")
         .env(GLOBAL_SCOPE_ENV, "1")
-        .env("MISE_ENV", env::mise_env().join(","))
         .current_dir(dirs::HOME.ancestors().last().unwrap_or(*dirs::HOME));
+    command.envs(env::mise_env_for_child());
     // `--no-hooks` on the command applies to the one it starts too.
     if Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) {
         command.env("MISE_NO_HOOKS", "1");

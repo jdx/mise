@@ -5,7 +5,22 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source-path=SCRIPTDIR
 source "$SCRIPT_DIR/style.sh"
+# shellcheck source-path=SCRIPTDIR
+source "$SCRIPT_DIR/helpers.sh"
 
+# Settings (environment variables):
+#   E2E_JOBS                 how many tests run at once
+#   E2E_MAX_ATTEMPTS         how often a failing test is run (default 1)
+#   MISE_E2E_DOCKER=1        run each test in Docker. Every running test then has a
+#                            slot (0 to E2E_JOBS-1) that no other running test has,
+#                            and the slot's container, started by its first test, is
+#                            used by the slot's tests one after the other, with its
+#                            processes killed and its writable directories emptied
+#                            in between. A test that fails gets the container
+#                            removed, so its retry and the next test start fresh.
+#   MISE_E2E_DOCKER_REUSE=0  start a container per test instead. A test with an
+#                            "# e2e:writable-rootfs" marker always gets one.
+#
 # Tests named as arguments (paths relative to e2e/) run in the given order,
 # including slow ones; `mise run test:e2e` passes them when E2E_JOBS is set.
 # Without arguments, every test is discovered.
@@ -76,6 +91,11 @@ for index in "${!FILES[@]}"; do
   RUN_FILES+=("$TEST_NAME")
 done
 
+# Fail once, before any test starts, when there is no mise binary to test.
+if ((${#RUN_FILES[@]} > 0)); then
+  resolve_mise_bin >/dev/null || exit 1
+fi
+
 cpu_count() {
   if command -v getconf >/dev/null 2>&1; then
     getconf _NPROCESSORS_ONLN 2>/dev/null && return
@@ -110,6 +130,15 @@ if [[ ! $E2E_RETRY_WAIT_SECONDS =~ ^(0|[1-9][0-9]*)$ ]]; then
   err "E2E_RETRY_WAIT_SECONDS must be a non-negative integer"
   exit 1
 fi
+# run_test enforces the limits; a bad value is rejected here, once, not per test.
+for limit_var in E2E_TEST_TIMEOUT_SECONDS E2E_SLOW_TEST_TIMEOUT_SECONDS; do
+  if [[ -n ${!limit_var:-} && ! ${!limit_var} =~ ^(0|[1-9][0-9]*)$ ]]; then
+    err "$limit_var must be a non-negative integer"
+    exit 1
+  fi
+done
+# What run_test exits with when it killed a test that ran into its time limit.
+TIMED_OUT_STATUS=124
 
 PIDS=()
 LOG_FILES=()
@@ -119,20 +148,71 @@ FINISHED=()
 FAILED_TESTS=()
 ORIGINAL_GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}"
 
-SHOW_PASSING_LOGS="${E2E_SHOW_PASSING_LOGS:-}"
-if [[ -z $SHOW_PASSING_LOGS ]]; then
-  if [[ -n ${GITHUB_ACTIONS:-} ]]; then
-    SHOW_PASSING_LOGS=0
-  else
-    SHOW_PASSING_LOGS=1
+# A passing test's output is one line, locally as on CI; a failing one prints
+# all of it. E2E_SHOW_PASSING_LOGS=1 prints every test's output.
+SHOW_PASSING_LOGS="${E2E_SHOW_PASSING_LOGS:-0}"
+
+# The line a passing test gets: its time and how many assertions passed, and
+# any warning about it, such as a slow test not marked as one.
+pass_line() {
+  local name="$1" log="$2" duration count
+  duration="$(grep -m1 -E "^$name: [0-9]+s$" "$log" | sed 's/.*: //' || true)"
+  # run_test counts the checks that passed through ok(), however they print.
+  count="$(grep -m1 -E "^$name: [0-9]+ assertions$" "$log" | sed 's/.*: //; s/ assertions//' || true)"
+  local details="${duration:-}"
+  if [[ ${count:-0} -gt 0 ]]; then
+    local noun=assertions
+    [[ $count == 1 ]] && noun=assertion
+    details="${details:+$details, }$count $noun"
   fi
-fi
+  echo "PASS: $name${details:+ ($details)}" >&2
+  # The console warning, and on GitHub Actions its annotation, worded apart.
+  grep -E 'not marked as slow|Slow test not marked' "$log" >&2 || true
+}
+
+case "${MISE_E2E_DOCKER_REUSE:-1}" in
+  0 | 1) ;;
+  *)
+    err "MISE_E2E_DOCKER_REUSE must be 0 or 1"
+    exit 1
+    ;;
+esac
 
 LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mise-e2e-logs.XXXXXX")"
+
+# Docker slots: see docker_slot_container_name in helpers.sh. Killing a
+# `docker exec` client does not stop what it runs, so removing the containers is
+# what stops the tests of an interrupted run.
+DOCKER_REUSE=0
+DOCKER_SLOT_ROOT=
+if [[ ${MISE_E2E_DOCKER:-0} == 1 && ${MISE_E2E_DOCKER_REUSE:-1} == 1 ]] && ((${#RUN_FILES[@]} > 0)); then
+  DOCKER_REUSE=1
+  MISE_E2E_DOCKER_RUN_ID="$$"
+  DOCKER_SLOT_ROOT="$(mktemp -d "${MISE_E2E_HOST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}/mise-e2e-slots.XXXXXX")"
+fi
+# The slot a started test holds, by test index, and whether each slot is held.
+TEST_SLOTS=()
+SLOT_HELD=()
+
+# Prints the lowest slot that no running test holds.
+free_slot() {
+  local slot
+  for ((slot = 0; slot < E2E_JOBS; slot++)); do
+    if [[ ${SLOT_HELD[$slot]:-0} == 0 ]]; then
+      echo "$slot"
+      return
+    fi
+  done
+  return 1
+}
+
 # shellcheck disable=SC2329
 cleanup() {
   if ((${#PIDS[@]} > 0)); then
     kill "${PIDS[@]}" 2>/dev/null || true
+  fi
+  if [[ $DOCKER_REUSE == 1 ]]; then
+    docker_slots_teardown "$DOCKER_SLOT_ROOT"
   fi
   rm -rf "$LOG_DIR"
 }
@@ -156,19 +236,38 @@ start_test() {
   SUMMARY_FILES[index]="$summary_file"
   STATUS_FILES[index]="$status_file"
 
+  local slot=
+  if [[ $DOCKER_REUSE == 1 ]]; then
+    slot="$(free_slot)"
+    TEST_SLOTS[index]="$slot"
+    SLOT_HELD[slot]=1
+  fi
+
   (
+    if [[ -n $slot ]]; then
+      export MISE_E2E_DOCKER_SLOT="$slot" MISE_E2E_DOCKER_SLOT_ROOT="$DOCKER_SLOT_ROOT" MISE_E2E_DOCKER_RUN_ID
+    else
+      unset MISE_E2E_DOCKER_SLOT MISE_E2E_DOCKER_SLOT_ROOT MISE_E2E_DOCKER_RUN_ID
+    fi
     if [[ -n $ORIGINAL_GITHUB_STEP_SUMMARY ]]; then
       export GITHUB_STEP_SUMMARY="$summary_file"
     else
       unset GITHUB_STEP_SUMMARY
     fi
+    # cleanup ends this subshell with SIGTERM. run_test gets it too, because the
+    # test runs in a process group of its own, where Ctrl-C does not reach it,
+    # and only run_test knows which processes to stop.
+    run_test_pid=
+    trap '[[ -z $run_test_pid ]] || kill "$run_test_pid" 2>/dev/null; exit 143' TERM
     for ((attempt = 1; attempt <= E2E_MAX_ATTEMPTS; attempt++)); do
       # The step summary reports the final attempt; logs retain every attempt.
       if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         : >"$GITHUB_STEP_SUMMARY"
       fi
       test_status=0
-      "$ROOT/e2e/run_test" "$test_name" || test_status=$?
+      "$ROOT/e2e/run_test" "$test_name" &
+      run_test_pid=$!
+      wait "$run_test_pid" || test_status=$?
       # Setup failures and Docker runs may not produce their own summary row.
       if [[ -n ${GITHUB_STEP_SUMMARY:-} && ! -s $GITHUB_STEP_SUMMARY ]]; then
         if [[ $test_status == 0 ]]; then
@@ -177,7 +276,11 @@ start_test() {
           summary "$test_name" "-" ":x:"
         fi
       fi
-      if [[ $test_status == 0 || $attempt == "$E2E_MAX_ATTEMPTS" ]]; then
+      # A test that ran into its time limit is not retried. Retries are for
+      # failures that pass on a second try, such as a download; a hang that
+      # passed on the second try would stay hidden, and one that did not would
+      # cost the limit again for every attempt.
+      if [[ $test_status == 0 || $test_status == "$TIMED_OUT_STATUS" || $attempt == "$E2E_MAX_ATTEMPTS" ]]; then
         break
       fi
       echo "Retrying $test_name (attempt $((attempt + 1))/$E2E_MAX_ATTEMPTS) after ${E2E_RETRY_WAIT_SECONDS}s" >&2
@@ -202,6 +305,7 @@ while [[ $completed -lt $total ]]; do
     if [[ ${FINISHED[$index]:-0} == 0 && -n $status_file ]]; then
       if [[ -f $status_file ]]; then
         FINISHED[index]=1
+        [[ -z ${TEST_SLOTS[$index]:-} ]] || SLOT_HELD[${TEST_SLOTS[$index]}]=0
         active=$((active - 1))
         completed=$((completed + 1))
       elif ! kill -0 "${PIDS[$index]}" 2>/dev/null; then
@@ -210,6 +314,7 @@ while [[ $completed -lt $total ]]; do
           echo "1" >"$status_file.tmp" && mv "$status_file.tmp" "$status_file"
         fi
         FINISHED[index]=1
+        [[ -z ${TEST_SLOTS[$index]:-} ]] || SLOT_HELD[${TEST_SLOTS[$index]}]=0
         active=$((active - 1))
         completed=$((completed + 1))
       fi
@@ -221,12 +326,16 @@ while [[ $completed -lt $total ]]; do
     test_status="${test_status:-1}"
     if [[ $test_status != 0 ]]; then
       status=1
-      FAILED_TESTS+=("${RUN_FILES[$printed]}")
+      if [[ $test_status == "$TIMED_OUT_STATUS" ]]; then
+        FAILED_TESTS+=("${RUN_FILES[$printed]} (timed out)")
+      else
+        FAILED_TESTS+=("${RUN_FILES[$printed]}")
+      fi
       cat "${LOG_FILES[$printed]}"
     elif [[ $SHOW_PASSING_LOGS == 1 || -f $LOG_DIR/$printed.retried ]]; then
       cat "${LOG_FILES[$printed]}"
     else
-      echo "PASS: ${RUN_FILES[$printed]}" >&2
+      pass_line "${RUN_FILES[$printed]}" "${LOG_FILES[$printed]}"
     fi
     test_count=$((test_count + 1))
     printed=$((printed + 1))
@@ -256,7 +365,7 @@ if ((${#SUMMARY_ENTRY_TYPES[@]} > 0)); then
   done
 fi
 
-echo "E2E: ran $test_count tests, skipped $skipped_count tests" >&2
+echo "E2E: ran $test_count tests ($((test_count - ${#FAILED_TESTS[@]})) passed, ${#FAILED_TESTS[@]} failed), skipped $skipped_count tests" >&2
 
 if ((${#FAILED_TESTS[@]} > 0)); then
   echo >&2

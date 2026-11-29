@@ -3,9 +3,13 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::{cmp::Ordering, sync::LazyLock};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::args::BackendArg;
+use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, ABackend, VersionInfo};
 use crate::config::env_directive::EnvValue;
 use crate::config::{Config, Settings, SettingsExt};
@@ -38,6 +42,50 @@ pub(super) fn reset_install_path_cache() {
     crate::install_layout::resolver::reset_cache();
 }
 
+/// What mise.lock records for each platform of a [`ToolVersion`].
+///
+/// It reads and writes as the map it holds. Cloning it shares that map, and
+/// the first write through a clone copies it: listing a toolset's versions
+/// clones every `ToolVersion`, on every command, and almost nothing that
+/// receives one writes to this map.
+#[derive(Debug, Clone, Default)]
+pub struct LockPlatforms(Arc<BTreeMap<String, PlatformInfo>>);
+
+impl LockPlatforms {
+    pub fn into_map(self) -> BTreeMap<String, PlatformInfo> {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<BTreeMap<String, PlatformInfo>> for LockPlatforms {
+    fn from(platforms: BTreeMap<String, PlatformInfo>) -> Self {
+        Self(Arc::new(platforms))
+    }
+}
+
+impl std::ops::Deref for LockPlatforms {
+    type Target = BTreeMap<String, PlatformInfo>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockPlatforms {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a LockPlatforms {
+    type Item = (&'a String, &'a PlatformInfo);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, PlatformInfo>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// represents a single version of a tool for a particular plugin
 #[derive(Debug, Clone)]
 pub struct ToolVersion {
@@ -50,7 +98,11 @@ pub struct ToolVersion {
     /// A lazy request left unresolved because nothing is installed: `version` is
     /// the request itself, not a release, so nothing may record or compare it as one.
     deferred: bool,
-    pub lock_platforms: BTreeMap<String, PlatformInfo>,
+    pub lock_platforms: LockPlatforms,
+    /// `lock_platforms` as mise.lock recorded it, before this run added to it
+    lockfile_platforms: LockPlatforms,
+    /// Platforms mise.lock records this version has no build for.
+    pub lock_unsupported_platforms: BTreeSet<String>,
     pub install_path: Option<PathBuf>,
     /// The HTTP backend should treat `install_path` as the final destination
     /// rather than a `<tool>/<version>` path. Used by install-into.
@@ -64,6 +116,8 @@ pub struct ToolVersion {
     /// Portable dependency graph used by embedded aube installs.
     pub aube_lock: Option<crate::lockfile::GraphRef<AubeLock>>,
     pub uv_lock: Option<crate::lockfile::GraphRef<crate::lockfile::UvLock>>,
+    /// The source repository the lockfile pins this `npm:` tool's package to.
+    pub npm_provenance: Option<crate::lockfile::PackageProvenance>,
     pub uv_python: Option<(PathBuf, String)>,
     /// Install satisfaction computed during dry-run installs.
     pub install_satisfied: Option<bool>,
@@ -94,6 +148,7 @@ impl ToolVersion {
         before_date: Option<Timestamp>,
         minimum_release_age: Option<&str>,
         suggest_exact_pin: bool,
+        selection_opts: Option<&ToolVersionOptions>,
     ) -> eyre::Report {
         let id = backend.id();
         // The version list is also empty when fetching it failed, in which case
@@ -106,7 +161,7 @@ impl ToolVersion {
             return eyre::eyre!("no versions found for {id}");
         };
         let hidden = backend
-            .versions_hidden_by_before_date(config, query, before)
+            .versions_hidden_by_before_date(config, query, before, selection_opts)
             .await
             .unwrap_or_default();
         // The cutoff is only to blame when it actually removed a candidate.
@@ -127,7 +182,7 @@ impl ToolVersion {
         } else {
             format!(
                 " newer than the {} cutoff",
-                before.to_zoned(tz).strftime("%Y-%m-%d %H:%M %Z")
+                before.to_zoned_datetime(tz).strftime("%Y-%m-%d %H:%M %Z")
             )
         };
         let count = hidden.len();
@@ -148,11 +203,12 @@ impl ToolVersion {
                 if count == 1 { "it" } else { "them" }
             )
         };
-        eyre::eyre!(
+        // Typed, so `mise lock --bump` can tell a cutoff hold from an empty list.
+        eyre::Report::new(crate::errors::Error::ReleaseAgeHidAllVersions(format!(
             "no versions found for {id} matching minimum_release_age{age_fragment}: \
              it hid {count} release{plural}{cutoff}, the newest being {}{released}.{remedy}",
             newest.version,
-        )
+        )))
     }
 
     pub fn new(request: ToolRequest, version: String) -> Self {
@@ -165,11 +221,14 @@ impl ToolVersion {
             resolved_from_lockfile: false,
             deferred: false,
             lock_platforms: Default::default(),
+            lockfile_platforms: Default::default(),
+            lock_unsupported_platforms: Default::default(),
             install_path: None,
             install_path_is_exact: false,
             install_path_is_explicit: false,
             conda_packages: Default::default(),
             aube_lock: None,
+            npm_provenance: None,
             uv_lock: None,
             uv_python: None,
             install_satisfied: None,
@@ -181,10 +240,122 @@ impl ToolVersion {
         request: ToolRequest,
         opts: &ResolveOptions,
     ) -> Result<Self> {
+        Self::resolve_guarded(config, request, opts, false).await
+    }
+
+    /// [`Self::resolve`] for `mise lock --check`, which reads the lock entry
+    /// and installs nothing: a tool URL that safe mode does not fetch
+    /// resolves to its entry, offline, whether or not it is installed.
+    pub async fn resolve_for_lock_check(
+        config: &Arc<Config>,
+        request: ToolRequest,
+        opts: &ResolveOptions,
+    ) -> Result<Self> {
+        Self::resolve_guarded(config, request, opts, true).await
+    }
+
+    async fn resolve_guarded(
+        config: &Arc<Config>,
+        request: ToolRequest,
+        opts: &ResolveOptions,
+        lock_entry_suffices: bool,
+    ) -> Result<Self> {
+        // A tool URL that safe mode does not fetch can still be used as
+        // installed: resolve it without remote lookups, and refuse it unless
+        // that finds a version on disk, or, for a lock check, the lock entry.
+        if let Err(refused) = request.ensure_safe_url_tool_key() {
+            // An offline resolve still asks the host for `latest` here, unless
+            // it finds the lock entry before it gets that far.
+            if Self::sub_base_is_alias_for_latest(config, &request).await
+                && !(lock_entry_suffices
+                    && Self::resolves_from_lockfile_first(config, &request, opts).await)
+            {
+                return Err(refused);
+            }
+            let offline = ResolveOptions {
+                offline: true,
+                ..opts.clone()
+            };
+            return match Self::resolve_fetchable(config, request, &offline).await {
+                Ok(tv) if lock_entry_suffices && tv.resolved_from_lockfile() => Ok(tv),
+                Ok(tv)
+                    if tv
+                        .backend()
+                        .is_ok_and(|backend| backend.is_version_installed(config, &tv, true)) =>
+                {
+                    Ok(tv)
+                }
+                _ => Err(refused),
+            };
+        }
+        Self::resolve_fetchable(config, request, opts).await
+    }
+
+    /// Whether `request` is a `sub-N:` request, or an alias for one, whose base
+    /// is an alias for `latest`. [`Self::resolve_sub`] resolves that base
+    /// against the remote versions even offline, as `mise prune` relies on.
+    async fn sub_base_is_alias_for_latest(config: &Arc<Config>, request: &ToolRequest) -> bool {
+        let Ok(backend) = request.backend() else {
+            return false;
+        };
+        let base = match request {
+            ToolRequest::Sub { orig_version, .. } => orig_version.clone(),
+            ToolRequest::Version { version, .. } => {
+                let aliased = config.resolve_alias(&backend, version).await;
+                match aliased.as_deref().ok().and_then(|v| v.split_once(':')) {
+                    Some((part, base)) if part.starts_with("sub-") => base.to_string(),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        base != "latest"
+            && config
+                .resolve_alias(&backend, &base)
+                .await
+                .is_ok_and(|v| v == "latest")
+    }
+
+    /// Whether [`Self::resolve_`] takes `request`'s version from its lock
+    /// entry before any lookup of versions.
+    async fn resolves_from_lockfile_first(
+        config: &Arc<Config>,
+        request: &ToolRequest,
+        opts: &ResolveOptions,
+    ) -> bool {
+        opts.use_locked_version
+            && !has_linked_version(request.ba(), &Self::linked_query(config, request).await)
+            && request
+                .lockfile_resolve(config)
+                .is_ok_and(|entry| entry.is_some())
+    }
+
+    /// What `request` asks for with its aliases expanded (`lts` -> `24`):
+    /// a link is chosen by what the request means.
+    async fn linked_query(config: &Arc<Config>, request: &ToolRequest) -> String {
+        match request.backend() {
+            Ok(backend) => config
+                .resolve_alias(&backend, &request.version())
+                .await
+                .unwrap_or_else(|_| request.version()),
+            Err(_) => request.version(),
+        }
+    }
+
+    /// [`Self::resolve`] for a request whose tool key safe mode lets mise fetch.
+    async fn resolve_fetchable(
+        config: &Arc<Config>,
+        request: ToolRequest,
+        opts: &ResolveOptions,
+    ) -> Result<Self> {
         let install_env = request.options().core.install_env;
         let ba = request.ba().clone();
-        let resolve =
-            crate::toolset::with_safe_mode_tool_scope(&ba, Self::resolve_(config, request, opts));
+        // Boxed here, so that the scopes below are handed a pointer and not a
+        // future of several KB to hold and move.
+        let resolve = crate::toolset::with_safe_mode_tool_scope(
+            &ba,
+            Box::pin(Self::resolve_(config, request, opts)),
+        );
         let mut tv = crate::env::with_install_env(install_env, resolve).await?;
         // Only the request has been validated so far. The version it resolved to came from a
         // version list, a release tag or the lockfile, and for these requests it is what
@@ -212,14 +383,7 @@ impl ToolVersion {
         opts.apply_before_date_for_tool(request.ba(), minimum_release_age.as_deref())?;
 
         trace!("resolving {} {}", &request, opts);
-        // A link is chosen by what the request means, so expand aliases (`lts` -> `24`) first.
-        let linked_query = match request.backend() {
-            Ok(backend) => config
-                .resolve_alias(&backend, &request.version())
-                .await
-                .unwrap_or_else(|_| request.version()),
-            Err(_) => request.version(),
-        };
+        let linked_query = Self::linked_query(config, &request).await;
         if opts.use_locked_version
             && !has_linked_version(request.ba(), &linked_query)
             && let Some(lt) = request.lockfile_resolve(config)?
@@ -230,6 +394,25 @@ impl ToolVersion {
         if let Some(plugin) = backend.plugin()
             && !plugin.is_installed()
         {
+            // Without the plugin only the config's aliases expand. The
+            // lockfile may still pin what one of them means, as it would be
+            // found once the plugin is installed.
+            let (lock_query, lock_prefix_boundary) = lock_query(&linked_query);
+            if opts.use_locked_version
+                && matches!(request, ToolRequest::Version { .. })
+                && linked_query != request.version()
+                && !has_linked_version(request.ba(), lock_query)
+                && let Some(lt) = request.lockfile_resolve_with_prefix(
+                    config,
+                    lock_query,
+                    lock_prefix_boundary,
+                    opts.keep_moved_alias_pins || Self::resolution_locked(config, &request, &opts),
+                )?
+            {
+                return Ok(
+                    Self::from_lockfile(request.clone(), lt).with_before_date(opts.before_date)
+                );
+            }
             let tv = Self::new(request.clone(), request.version());
             return Ok(tv.with_before_date(opts.before_date));
         }
@@ -323,11 +506,64 @@ impl ToolVersion {
         self
     }
 
+    /// The version a locked install on `target` would take for `request`
+    /// from the lockfile, selected by that platform's lock options. `None`
+    /// when no entry matches.
+    pub async fn resolve_locked_for_target(
+        config: &Arc<Config>,
+        request: &ToolRequest,
+        target: &PlatformTarget,
+    ) -> Result<Option<Self>> {
+        Ok(Self::locked_entry_for_target(config, request, target)
+            .await?
+            .map(|lt| Self::from_lockfile(request.clone(), lt)))
+    }
+
+    /// The lockfile entry a locked install on `target` would take for
+    /// `request`, as [`Self::resolve_locked_for_target`] finds it: by its
+    /// binding, else by the version an alias in it means today (`lts` ->
+    /// `20`) or, for an alias, the tool's only entry. `None` when no entry
+    /// matches.
+    pub(crate) async fn locked_entry_for_target(
+        config: &Config,
+        request: &ToolRequest,
+        target: &PlatformTarget,
+    ) -> Result<Option<LockfileTool>> {
+        // Offline, as `mise lock --check` runs, this reads only the lockfile
+        // and fetches nothing, so a tool URL safe mode does not fetch can
+        // still be looked up.
+        if !Settings::get().offline() {
+            request.ensure_safe_url_tool_key()?;
+        }
+        let version = request.version();
+        let (query, boundary, alias_resolved) = match request {
+            ToolRequest::Prefix { prefix, .. } => (prefix.clone(), true, false),
+            _ => {
+                let resolved = match request.backend() {
+                    Ok(backend) => config
+                        .resolve_alias(&backend, &version)
+                        .await
+                        .unwrap_or_else(|_| version.clone()),
+                    Err(_) => version.clone(),
+                };
+                let (query, boundary) = lock_query(&resolved);
+                (query.to_string(), boundary, resolved != version)
+            }
+        };
+        request.lockfile_resolve_for_target(config, &query, boundary, alias_resolved, target)
+    }
+
     fn from_lockfile(mut request: ToolRequest, lt: LockfileTool) -> Self {
         if let Some(backend_full) = &lt.backend {
+            // A lock names a URL backend without its credentials. When it is
+            // the request's own backend, the request's spelling, credentials
+            // included, is what an install uses.
             let backend = Arc::new(BackendArg::new(
                 request.ba().short.clone(),
-                Some(backend_full.clone()),
+                Some(install_state::with_request_credentials(
+                    &request.ba().full(),
+                    backend_full.clone(),
+                )),
             ));
             // The registry's options are for the backend it chose; the lock's
             // backend would read them as its own settings and record them.
@@ -348,14 +584,37 @@ impl ToolVersion {
         let mut tv = Self::new(request, lt.version);
         tv.locked = true;
         tv.resolved_from_lockfile = true;
-        tv.lock_platforms = lt.platforms;
+        tv.lock_platforms = lt.platforms.into();
+        tv.lockfile_platforms = tv.lock_platforms.clone();
+        tv.lock_unsupported_platforms = lt.unsupported_platforms;
         tv.aube_lock = lt.aube;
         tv.uv_lock = lt.uv;
+        tv.npm_provenance = lt.provenance;
         tv
     }
 
     pub fn resolved_from_lockfile(&self) -> bool {
         self.resolved_from_lockfile
+    }
+
+    /// Whether mise.lock pinned `platform_key`'s artifact by `checksum`, as
+    /// opposed to this run taking it from somewhere else, such as the
+    /// release. A version read from mise.lock may have no checksum for a
+    /// platform until it is installed there.
+    pub fn checksum_is_from_lockfile(&self, platform_key: &str, checksum: &str) -> bool {
+        self.lockfile_platforms
+            .get(platform_key)
+            .and_then(|platform| platform.checksum.as_deref())
+            == Some(checksum)
+    }
+
+    /// Why each dependency graph the lockfile records for this version cannot
+    /// be read: a sidecar that is missing, unreadable, or edited since its
+    /// digest was recorded.
+    pub fn locked_graph_errors(&self) -> Vec<eyre::Report> {
+        let aube = self.aube_lock.as_ref().and_then(|g| g.load().err());
+        let uv = self.uv_lock.as_ref().and_then(|g| g.load().err());
+        aube.into_iter().chain(uv).collect()
     }
 
     /// Whether the request named this exact release, e.g. `hk = "2.0.1"` in
@@ -462,11 +721,25 @@ impl ToolVersion {
         let Some(version) = tv.install_path_identity_version().map(str::to_string) else {
             return tv;
         };
-        if crate::install_layout::resolver::applies_to(&tv) {
+        if crate::install_layout::resolver::applies_to(&tv) || tv.is_node_bound_variant() {
             return Self::new(tv.request, version);
         }
         tv.strip_install_path_identity();
         tv
+    }
+
+    /// Whether this npm version, found by scanning installs, is or would become a copy
+    /// bound to a selected Node. Such a copy belongs to the `node` value that made it,
+    /// so a request that selects another Node (or none) gets its own copy instead of
+    /// reinstalling, and rebinding, the one it found.
+    fn is_node_bound_variant(&self) -> bool {
+        if self.ba().backend_type() != crate::backend::backend_type::BackendType::Npm {
+            return false;
+        }
+        let mut stripped = self.clone();
+        stripped.strip_install_path_identity();
+        stripped.binds_a_node()
+            || crate::backend::npm::bound_node_receipt(&self.install_path()).exists()
     }
 
     pub(crate) fn aube_install_path_version(&self) -> Option<&str> {
@@ -686,6 +959,7 @@ impl ToolVersion {
             defer_missing_lazy_tools: false,
             defer_missing_lazy_online: false,
             keep_moved_alias_pins: base_opts.keep_moved_alias_pins,
+            locked: false,
         };
         let tv = self.request.resolve(config, &opts).await?;
         Ok(tv.version)
@@ -693,7 +967,9 @@ impl ToolVersion {
     pub fn style(&self) -> String {
         format!(
             "{}{}",
-            style(&self.ba().short).blue().for_stderr(),
+            style(install_state::state_short(&self.ba().short))
+                .blue()
+                .for_stderr(),
             style(&format!("@{}", self.version)).for_stderr()
         )
     }
@@ -763,11 +1039,28 @@ impl ToolVersion {
         install_state::is_incomplete(self.ba(), &key)
     }
 
-    pub(crate) fn aube_install_identity(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
+    /// Whether this is an `npm:` request whose `node` option binds its executables.
+    fn binds_a_node(&self) -> bool {
+        self.ba().backend_type() == crate::backend::backend_type::BackendType::Npm
+            // An installed directory's name already carries its identity.
+            && self.aube_install_path_version().is_none()
+            && self
+                .request
+                .options()
+                .opts_as_strings()
+                .iter()
+                .any(|(key, value)| key == "node" && !value.is_empty())
+    }
 
-        let lock = self.aube_lock.as_ref()?;
-        let graph_identity = lock.identity();
+    pub(crate) fn aube_install_identity(&self) -> Option<String> {
+        let graph_identity = match self.aube_lock.as_ref() {
+            Some(lock) => lock.identity(),
+            // A tool bound to a selected Node is its own installation of the version,
+            // as pipx's `python` option is, so two configs that pick different Nodes
+            // (or one that picks none) do not rebind one shared copy back and forth.
+            None if self.binds_a_node() => "version-only".to_string(),
+            None => return None,
+        };
         let options: BTreeMap<_, _> = self
             .request
             .options()
@@ -775,10 +1068,9 @@ impl ToolVersion {
             .into_iter()
             .collect();
         let options = toml::to_string(&options).ok()?;
-        Some(hex::encode(Sha256::digest(
-            format!("{graph_identity}\n{options}").as_bytes(),
-        )))
+        Some(aube_identity_of(&format!("{graph_identity}\n{options}")))
     }
+
     pub(crate) fn runtime_pathname(&self) -> Option<String> {
         let pathname = match &self.request {
             ToolRequest::Version { version, .. } if version != &self.version => version.clone(),
@@ -794,7 +1086,7 @@ impl ToolVersion {
     /// order, forbid resolving this request outside the lockfile.
     fn locked_by(config: &Config, request: &ToolRequest, opts: &ResolveOptions) -> (bool, bool) {
         let invocation_locked =
-            config.invocation_locked_for(request.source(), Settings::get().locked);
+            opts.locked || config.invocation_locked_for(request.source(), Settings::get().locked);
         let tool_config_locked = request.tool_config_locked(config, opts.use_locked_version);
         (invocation_locked, tool_config_locked)
     }
@@ -857,10 +1149,7 @@ impl ToolVersion {
         // concrete versions (#5781). Config-level `prefix:...` strings always
         // parse into ToolRequest::Prefix, so a Version request only carries
         // this scheme via an alias.
-        let (lock_query, lock_prefix_boundary) = match v.strip_prefix("prefix:") {
-            Some(p) => (p, true),
-            None => (v.as_str(), false),
-        };
+        let (lock_query, lock_prefix_boundary) = lock_query(&v);
         if opts.use_locked_version
             && !has_linked_version(request.ba(), lock_query)
             && let Some(lt) = request.lockfile_resolve_with_prefix(
@@ -898,26 +1187,24 @@ impl ToolVersion {
         }
 
         // An explicit release-age cutoff in the past pins a moving channel to the release it
-        // pointed at then (it may need the network, so offline, and prefer-offline for a config entry, leave it be). The built-in default and a cutoff in the future (how
-        // `--minimum-release-age 0s` turns the cooldown off) leave the channel alone.
+        // pointed at then. Offline mode skips the network lookup but still maps a channel the
+        // backend can map without it (`rust@stable` to `latest`), so an offline resolve, such as an
+        // install dependency check, finds the dated install a cutoff made. The built-in default
+        // and a cutoff in the future (how `--minimum-release-age 0s` turns the cooldown off)
+        // leave the channel alone.
         let v = match opts.before_date {
-            Some(before)
-                if !opts.before_date_from_default
-                    && before < Timestamp::now()
-                    && !Settings::get().offline()
-                    && !opts.offline =>
-            {
-                backend
-                    .channel_for_cutoff(
-                        config,
-                        &v,
-                        before,
-                        Settings::get().prefer_offline()
-                            && !matches!(request.source(), ToolSource::Argument),
-                    )
-                    .await?
-                    .unwrap_or(v)
-            }
+            Some(before) if !opts.before_date_from_default && before < Timestamp::now() => backend
+                .channel_for_cutoff(
+                    config,
+                    &v,
+                    before,
+                    opts.offline
+                        || Settings::get().offline()
+                        || (Settings::get().prefer_offline()
+                            && !matches!(request.source(), ToolSource::Argument)),
+                )
+                .await?
+                .unwrap_or(v),
             _ => v,
         };
 
@@ -1028,6 +1315,16 @@ impl ToolVersion {
                     return build(v);
                 }
             }
+            // A backend with no release list to resolve `latest` from (a
+            // github git source with no releases) installs under the literal
+            // `latest` directory, which the installed-version lookup skips.
+            // Offline, that install is the answer.
+            if is_offline
+                && let Some(unresolved) = backend.unresolved_latest_version()
+                && backend.list_installed_versions().contains(&unresolved)
+            {
+                return Ok(Self::from_installed(request, unresolved));
+            }
             // Prune-style offline (opts.offline) wants a non-erroring no-op
             // when nothing is installed — the literal "latest" can't match
             // any installed pathname so it's safe. Global MISE_OFFLINE keeps
@@ -1042,6 +1339,7 @@ impl ToolVersion {
                 opts.before_date,
                 request.options().minimum_release_age(),
                 true,
+                Some(&request.options()),
             )
             .await);
         }
@@ -1136,7 +1434,14 @@ impl ToolVersion {
         // fetching for fully-qualified versions (e.g. "2.3.2") that aren't installed.
         // Prefix versions like "2" still need remote resolution to find e.g. "2.1.0".
         // "latest" also needs remote resolution but is handled in the block above.
-        if prefer_offline && !opts.latest_versions && v.matches('.').count() >= 2 {
+        // A backend whose dotted versions can still be prefixes (java's
+        // "liberica-21.0.13.1" for "liberica-21.0.13.1+5") opts out, so these
+        // commands resolve such a version the way `mise install` does.
+        if prefer_offline
+            && !opts.latest_versions
+            && v.matches('.').count() >= 2
+            && backend.dotted_version_names_a_release(&v)
+        {
             return build(v);
         }
         // A fully-qualified version usually names itself, so prefer-offline
@@ -1233,7 +1538,7 @@ impl ToolVersion {
         }
         // If date filter is active and exact version not found, check without filter.
         // Explicit pinned versions like "22.5.0" should not be filtered by date.
-        if opts.before_date.is_some() {
+        if let Some(before) = opts.before_date {
             let all_versions = backend
                 .list_versions_matching_with_selection_options(
                     config,
@@ -1246,6 +1551,25 @@ impl ToolVersion {
             if all_versions.iter().any(|m| m == v) {
                 // Exact match exists but was filtered by date - use it anyway
                 return Ok(v.to_string());
+            }
+            // Nothing matched because the cutoff hid every candidate. Returning
+            // the request text would hand a prefix like `1` to the installer as
+            // if it were a version.
+            let hidden = backend
+                .versions_hidden_by_before_date(config, v, before, Some(selection_opts))
+                .await
+                .unwrap_or_default();
+            if !hidden.is_empty() {
+                return Err(Self::no_versions_found(
+                    config,
+                    backend,
+                    v,
+                    opts.before_date,
+                    selection_opts.minimum_release_age(),
+                    true,
+                    Some(selection_opts),
+                )
+                .await);
             }
         }
         Ok(v.to_string())
@@ -1350,6 +1674,7 @@ impl ToolVersion {
                 opts.before_date,
                 request.options().minimum_release_age(),
                 true,
+                Some(&request.options()),
             )
             .await);
         };
@@ -1410,6 +1735,7 @@ pub async fn resolve_sub_base(
                     before_date,
                     None,
                     false,
+                    None,
                 )
                 .await);
             }
@@ -1418,6 +1744,23 @@ pub async fn resolve_sub_base(
         base
     };
     tool_request::version_sub(&v, sub)
+}
+
+/// The hex SHA-256 of `input`. Comparing, hashing and locating a tool
+/// version each ask for its aube identity, hundreds of times a command for a
+/// handful of distinct inputs, so each is hashed once.
+fn aube_identity_of(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    static IDENTITIES: std::sync::Mutex<BTreeMap<String, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut identities = IDENTITIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(identity) = identities.get(input) {
+        return identity.clone();
+    }
+    let identity = hex::encode(Sha256::digest(input.as_bytes()));
+    identities.insert(input.to_string(), identity.clone());
+    identity
 }
 
 impl Display for ToolVersion {
@@ -1523,6 +1866,10 @@ pub struct ResolveOptions {
     /// sets it so the upgrade binds the alias to that pin instead of
     /// re-resolving it.
     pub keep_moved_alias_pins: bool,
+    /// Resolve as `--locked` does, whatever the settings say: a request the
+    /// lockfile does not hold fails with `Error::NotInLockfile`.
+    /// `mise lock --check` sets it.
+    pub locked: bool,
 }
 
 impl Default for ResolveOptions {
@@ -1545,6 +1892,7 @@ impl Default for ResolveOptions {
             defer_missing_lazy_tools: false,
             defer_missing_lazy_online: false,
             keep_moved_alias_pins: false,
+            locked: false,
         }
     }
 }
@@ -1594,6 +1942,16 @@ impl ResolveOptions {
 /// to an external absolute path, as opposed to runtime symlinks or mise-managed
 /// install/cache links. A link that `version` cannot select (`node@22` linked while the
 /// config asks for `24.21.0`) is not a candidate, so it must not displace the lockfile.
+/// The lockfile query for what an alias expanded to: a `prefix:` selector
+/// matches the bare prefix on a separator boundary, since the lockfile
+/// stores concrete versions (#5781).
+fn lock_query(version: &str) -> (&str, bool) {
+    match version.strip_prefix("prefix:") {
+        Some(prefix) => (prefix, true),
+        None => (version, false),
+    }
+}
+
 fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     if install_state::get_tool_full(&ba.short)
         .is_some_and(|installed| installed != ba.full_without_opts())
@@ -1759,6 +2117,39 @@ impl Display for ResolveOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_platforms_clone_shares_until_written() {
+        let info = |url: &str| PlatformInfo {
+            url: Some(url.to_string()),
+            ..Default::default()
+        };
+        let original = LockPlatforms::from(BTreeMap::from([(
+            "linux-x64".to_string(),
+            info("https://a"),
+        )]));
+        let mut copy = original.clone();
+        assert!(Arc::ptr_eq(&original.0, &copy.0));
+        // Reading through either, by any route, copies nothing.
+        assert_eq!(
+            copy.get("linux-x64").unwrap().url.as_deref(),
+            Some("https://a")
+        );
+        assert_eq!((&copy).into_iter().count(), 1);
+        assert!(Arc::ptr_eq(&original.0, &copy.0));
+
+        // A write lands in the clone alone.
+        copy.entry("macos-arm64".to_string()).or_default().url = Some("https://b".to_string());
+        copy.get_mut("linux-x64").unwrap().url = Some("https://c".to_string());
+        assert!(!Arc::ptr_eq(&original.0, &copy.0));
+        assert_eq!(original.len(), 1);
+        assert_eq!(original["linux-x64"].url.as_deref(), Some("https://a"));
+        assert_eq!(copy.len(), 2);
+        assert_eq!(copy["linux-x64"].url.as_deref(), Some("https://c"));
+
+        let map = copy.clone().into_map();
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["linux-x64", "macos-arm64"]);
+    }
     use crate::args::BackendResolution;
     use crate::toolset::{CoreToolOptions, ToolOptionSource, ToolVersionOptions};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1832,6 +2223,18 @@ mod tests {
         let tuesday = tv_locked_at("2026-10-27T17:30:00Z", "14d");
         assert_eq!(monday.tv_pathname(), tuesday.tv_pathname());
         assert_eq!(monday, tuesday);
+    }
+
+    #[test]
+    fn aube_identity_of_is_the_sha256_of_its_input_each_time() {
+        // printf 'graph\nregistry = "a"\n' | sha256sum
+        let input = "graph\nregistry = \"a\"\n";
+        let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(input.as_bytes()));
+        assert_eq!(expected.len(), 64);
+        // The second answer comes from the remembered one.
+        assert_eq!(aube_identity_of(input), expected);
+        assert_eq!(aube_identity_of(input), expected);
+        assert_ne!(aube_identity_of("graph\nregistry = \"b\"\n"), expected);
     }
 
     #[test]
@@ -1924,6 +2327,8 @@ mod tests {
                 platforms: Default::default(),
                 aube: None,
                 uv: None,
+                provenance: None,
+                unsupported_platforms: Default::default(),
             };
             ToolVersion::from_lockfile(request, lt).request.options()
         };
@@ -1946,6 +2351,8 @@ mod tests {
                 platforms: Default::default(),
                 aube: None,
                 uv: None,
+                provenance: None,
+                unsupported_platforms: Default::default(),
             };
             ToolVersion::from_lockfile(request, lt).request.options()
         };
@@ -1969,6 +2376,8 @@ mod tests {
                 platforms: Default::default(),
                 aube: None,
                 uv: None,
+                provenance: None,
+                unsupported_platforms: Default::default(),
             };
             ToolVersion::from_lockfile(request, lt).request.options()
         };
@@ -1985,6 +2394,79 @@ mod tests {
                 .opts
                 .contains_key("workflow")
         );
+    }
+
+    #[test]
+    fn from_lockfile_keeps_the_credentials_of_the_request() {
+        let restore = |backend: &str| {
+            let request = ToolRequest::new(
+                Arc::new(BackendArg::new(
+                    "cargo:https://ci:token@git.example.test/o/r".to_string(),
+                    None,
+                )),
+                "1.0.0",
+                ToolSource::Argument,
+            )
+            .unwrap();
+            let lt = LockfileTool {
+                version: "1.0.0".to_string(),
+                backend: Some(backend.to_string()),
+                specifiers: Default::default(),
+                options: Default::default(),
+                platforms: Default::default(),
+                aube: None,
+                uv: None,
+                provenance: None,
+                unsupported_platforms: Default::default(),
+            };
+            ToolVersion::from_lockfile(request, lt)
+        };
+        // The lock names the request's backend without the credentials.
+        let tv = restore("cargo:https://git.example.test/o/r");
+        assert_eq!(
+            tv.ba().full(),
+            "cargo:https://ci:token@git.example.test/o/r"
+        );
+        assert_eq!(tv.ba().stored_full(), "cargo:https://git.example.test/o/r");
+        // Another backend gets none of them.
+        let tv = restore("cargo:https://git.example.test/other/r");
+        assert_eq!(tv.ba().full(), "cargo:https://git.example.test/other/r");
+    }
+
+    #[test]
+    fn checksum_found_during_install_is_not_taken_for_the_lockfiles() {
+        let backend = Arc::new(BackendArg::new("tool".to_string(), None));
+        let request = ToolRequest::new(backend, "1.0.0", ToolSource::Argument).unwrap();
+        let md5 = "md5:8e5b948a454515dbabfc7eb718daa52f";
+        let lt = LockfileTool {
+            version: "1.0.0".to_string(),
+            backend: Some("github:owner/tool".to_string()),
+            specifiers: Default::default(),
+            options: Default::default(),
+            platforms: BTreeMap::from([(
+                "linux-x64".to_string(),
+                PlatformInfo {
+                    checksum: Some(md5.to_string()),
+                    ..Default::default()
+                },
+            )]),
+            aube: None,
+            uv: None,
+            provenance: None,
+            unsupported_platforms: Default::default(),
+        };
+        let mut tv = ToolVersion::from_lockfile(request, lt);
+        // The release's hash for a platform mise.lock has no checksum for
+        tv.lock_platforms
+            .entry("macos-arm64".to_string())
+            .or_default()
+            .checksum = Some(md5.to_string());
+
+        assert!(tv.checksum_is_from_lockfile("linux-x64", md5));
+        assert!(!tv.checksum_is_from_lockfile("macos-arm64", md5));
+        assert!(!tv.checksum_is_from_lockfile("linux-x64", "md5:00000000000000000000000000000000"));
+        let found = ToolVersion::new(tv.request.clone(), "1.0.0".to_string());
+        assert!(!found.checksum_is_from_lockfile("linux-x64", md5));
     }
 
     #[test]
@@ -2020,6 +2502,8 @@ mod tests {
             platforms: Default::default(),
             aube: None,
             uv: None,
+            provenance: None,
+            unsupported_platforms: Default::default(),
         };
 
         let tv = ToolVersion::from_lockfile(request, lt);

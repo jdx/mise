@@ -20,6 +20,7 @@ export const sidebar: SidebarItem[] = [
       { text: "Editors and IDEs", link: "/ide-integration" },
       { text: "Continuous integration", link: "/continuous-integration" },
       { text: "Docker", link: "/mise-cookbook/docker" },
+      { text: "Coding agents", link: "/agents" },
       { text: "AI assistants (MCP)", link: "/mcp" },
     ],
   },
@@ -32,6 +33,7 @@ export const sidebar: SidebarItem[] = [
         text: "Version requests and version files",
         link: "/dev-tools/versions",
       },
+      { text: "Tool options", link: "/dev-tools/tool-options" },
       { text: "Registry", link: "/registry" },
       {
         text: "Backends",
@@ -69,7 +71,6 @@ export const sidebar: SidebarItem[] = [
           { text: "s3", link: "/dev-tools/backends/s3" },
           { text: "spinel (experimental)", link: "/dev-tools/backends/spinel" },
           { text: "spm", link: "/dev-tools/backends/spm" },
-          { text: "ubi (deprecated)", link: "/dev-tools/backends/ubi" },
           { text: "vfox", link: "/dev-tools/backends/vfox" },
         ],
       },
@@ -233,6 +234,7 @@ export const sidebar: SidebarItem[] = [
           { text: "dnf", link: "/bootstrap/packages/dnf" },
           { text: "flatpak", link: "/bootstrap/packages/flatpak" },
           { text: "macos-app", link: "/bootstrap/packages/macos-app" },
+          { text: "macports", link: "/bootstrap/packages/macports" },
           { text: "mas", link: "/bootstrap/packages/mas" },
           { text: "nix", link: "/bootstrap/packages/nix" },
           { text: "pacman", link: "/bootstrap/packages/pacman" },
@@ -250,10 +252,14 @@ export const sidebar: SidebarItem[] = [
         text: "Host setup",
         items: [
           { text: "Linux users and groups", link: "/bootstrap/accounts" },
+          {
+            text: "Tools for other accounts",
+            link: "/bootstrap/account-tools",
+          },
           { text: "System files and directories", link: "/bootstrap/files" },
           { text: "Secret inputs", link: "/bootstrap/secrets" },
           { text: "Services", link: "/bootstrap/services" },
-          { text: "Linux firewall", link: "/bootstrap/firewall" },
+          { text: "Host firewall", link: "/bootstrap/firewall" },
           { text: "Docker Compose projects", link: "/bootstrap/compose" },
         ],
       },
@@ -261,6 +267,7 @@ export const sidebar: SidebarItem[] = [
         text: "Your environment",
         items: [
           { text: "Git repositories", link: "/bootstrap/repos" },
+          { text: "Git configuration", link: "/bootstrap/git-config" },
           {
             text: "Shell activation and login shell",
             link: "/bootstrap/shell",
@@ -270,9 +277,17 @@ export const sidebar: SidebarItem[] = [
       {
         text: "Platform-specific",
         items: [
+          {
+            text: "Xcode Command Line Tools",
+            link: "/bootstrap/command-line-tools",
+          },
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd user units", link: "/bootstrap/systemd" },
+          {
+            text: "Bootstrap settings plugins",
+            link: "/bootstrap/settings-plugins",
+          },
         ],
       },
     ],
@@ -304,6 +319,7 @@ export const sidebar: SidebarItem[] = [
       { text: "mise.toml", link: "/configuration" },
       { text: "mise.toml reference", link: "/configuration/reference" },
       { text: "mise.toml playground", link: "/configuration/playground" },
+      { text: "Language server", link: "/lsp" },
       { text: "Config environments", link: "/configuration/environments" },
       { text: "Settings", link: "/configuration/settings" },
       { text: "Config variables", link: "/configuration/vars" },
@@ -345,6 +361,7 @@ export const sidebar: SidebarItem[] = [
             text: "Package manager plugins",
             link: "/package-plugin-development",
           },
+          { text: "Settings plugins", link: "/settings-plugin-development" },
           { text: "Plugin Lua reference", link: "/plugin-lua-modules" },
           { text: "Publishing plugins", link: "/plugin-publishing" },
         ],
@@ -374,7 +391,7 @@ export const sidebar: SidebarItem[] = [
       { text: "Node.js", link: "/mise-cookbook/nodejs" },
       { text: "Python", link: "/mise-cookbook/python" },
       { text: "Ruby on Rails", link: "/mise-cookbook/ruby" },
-      { text: "Scaffolding tasks", link: "/mise-cookbook/presets" },
+      { text: "Project scaffolding tasks", link: "/mise-cookbook/presets" },
       { text: "Terraform and OpenTofu", link: "/mise-cookbook/terraform" },
     ],
   },

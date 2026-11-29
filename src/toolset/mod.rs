@@ -1,7 +1,7 @@
 use crate::args::BackendArg;
 use crate::backend::Backend;
 use crate::config::Config;
-use crate::config::settings::{Settings, SettingsStatusMissingTools};
+use crate::config::settings::{Settings, SettingsExt, SettingsStatusMissingTools};
 use crate::config::tracking::Tracker;
 use crate::daemons::glue::DaemonSetExt;
 use crate::env::TERM_WIDTH;
@@ -9,7 +9,6 @@ use crate::errors::Error;
 use crate::file::display_path;
 use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::registry::REGISTRY;
-use crate::registry::tool_enabled;
 use crate::runtime_symlinks::is_runtime_symlink;
 use crate::{backend, parallel};
 pub use builder::{ConfigScope, ToolsetBuilder};
@@ -36,7 +35,7 @@ use tokio::sync::OnceCell;
 pub use install_options::InstallOptions;
 pub use running::RunningProcess;
 pub use tool_deps::ensure_compatible_install_requests;
-pub use tool_request::ToolRequest;
+pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
 pub(crate) use tool_request_set::configured_options_for_runtime_request;
 pub use tool_request_set::{
@@ -135,6 +134,12 @@ impl OutdatedVersions {
 pub struct OutdatedSelection<'a> {
     pub filter_tools: Option<&'a [crate::args::ToolArg]>,
     pub exclude_tools: Option<&'a [crate::args::ToolArg]>,
+    /// The tools the command names. A named tool is bumped even when it sets
+    /// `bump = false`, whether or not `filter_tools` narrows the lookup to it.
+    pub named_tools: Option<&'a [crate::args::ToolArg]>,
+    /// Whether `bump = false` keeps a tool out of the lookup. A report of the
+    /// versions outside the configured ranges, which writes nothing, leaves it off.
+    pub honor_bump_option: bool,
     pub show_progress: bool,
     pub select: &'a dyn Fn(&ToolVersion) -> bool,
 }
@@ -219,19 +224,36 @@ impl Toolset {
         let tvls = parallel::parallel(
             versions,
             |(config, ba, mut tvl, opts, reporter)| async move {
+                // Boxed: the scope holds its future twice over, and resolving a
+                // tool is a large one.
                 let result = crate::ui::resolve_progress::scope(
                     reporter.as_ref().map(|p| p.reporter()),
-                    tvl.resolve(&config, &opts),
+                    Box::pin(tvl.resolve(&config, &opts)),
                 )
                 .await;
+                // A tool whose `os` excludes this host is never installed or
+                // used here, so the lockfile holding nothing for it is no
+                // problem worth a warning or a failed progress row.
+                let os_excluded =
+                    !tvl.requests.is_empty() && tvl.requests.iter().all(|r| !r.is_os_supported());
+                let ignorable = |err: &eyre::Report| {
+                    Error::is_not_in_lockfile(err) && (!opts.warn_not_in_lockfile || os_excluded)
+                };
                 if let Some(reporter) = reporter {
-                    reporter.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                    let failure = result
+                        .as_ref()
+                        .err()
+                        .filter(|e| !(os_excluded && Error::is_not_in_lockfile(e)))
+                        .map(|e| e.to_string());
+                    reporter.complete(failure.as_deref());
                 }
                 if let Err(err) = result {
                     if Error::is_required_channel_resolution_err(&err) {
                         return Err(err);
                     }
-                    if Error::is_not_in_lockfile(&err) && !opts.warn_not_in_lockfile {
+                    // A tracked project's failure is counted into the scan's
+                    // summary instead of warned about on its own.
+                    if ignorable(&err) || crate::config::count_quiet_tracked_problem() {
                         debug!("Failed to resolve tool version list for {ba}: {err}");
                     } else {
                         // warn_once: a command may resolve the same toolset more than
@@ -339,6 +361,17 @@ impl Toolset {
     }
 
     pub async fn list_installed_versions(&self, _config: &Arc<Config>) -> Result<Vec<TVTuple>> {
+        self.installed_versions_of(self.list_backends_for_installed_version_listing())
+    }
+
+    /// The installed versions of tools that `enable_tools` or `disable_tools` excludes, which
+    /// [`Self::list_installed_versions`] leaves out. Only shim rebuilding wants them: the shims
+    /// directory is shared with every process, filtered or not.
+    pub(crate) fn list_installed_versions_excluded_by_tool_filters(&self) -> Result<Vec<TVTuple>> {
+        self.installed_versions_of(backend::list_installed_excluded_by_tool_filters())
+    }
+
+    fn installed_versions_of(&self, backends: backend::BackendList) -> Result<Vec<TVTuple>> {
         // Surface an unreadable installs dir as an error rather than as an empty
         // list. Shim rebuilding derives its desired set from this and deletes
         // every shim it cannot account for, so "scan failed" must not be
@@ -357,7 +390,7 @@ impl Toolset {
             .collect();
         let current_versions = Arc::new(current_versions);
         let mut versions = vec![];
-        for b in self.list_backends_for_installed_version_listing() {
+        for b in backends {
             for v in b.list_installed_versions() {
                 // A configured version stands for the listed one only when it is that
                 // very installation: with the identity layout the same version name can
@@ -556,6 +589,8 @@ impl Toolset {
             OutdatedSelection {
                 filter_tools,
                 exclude_tools,
+                named_tools: filter_tools,
+                honor_bump_option: true,
                 show_progress,
                 select: &|_| true,
             },
@@ -576,6 +611,8 @@ impl Toolset {
         let OutdatedSelection {
             filter_tools,
             exclude_tools,
+            named_tools,
+            honor_bump_option,
             show_progress,
             select,
         } = selection;
@@ -608,7 +645,14 @@ impl Toolset {
                 }
                 select(tv)
             })
-            .map(|(t, tv)| (config.clone(), t, tv, bump, opts.clone()))
+            .map(|(t, tv)| {
+                // `bump = false` keeps a tool out of a sweep. Naming the tool asks for it.
+                let named =
+                    named_tools.is_some_and(|tools| tools.iter().any(|t| t.ba.as_ref() == tv.ba()));
+                let tool_bump =
+                    bump && (named || !honor_bump_option || tv.request.options().bump_enabled());
+                (config.clone(), t, tv, tool_bump, opts.clone())
+            })
             .collect::<Vec<_>>();
         let mut progress = show_progress
             .then(|| {
@@ -954,13 +998,62 @@ impl Toolset {
         }
     }
 
-    fn is_disabled(&self, ba: &BackendArg) -> bool {
+    pub(crate) fn is_disabled(&self, ba: &BackendArg) -> bool {
         let settings = Settings::get();
         let enable_tools = settings.enable_tools();
         let disable_tools = settings.disable_tools();
         !ba.is_os_supported()
-            || !tool_enabled(enable_tools.as_ref(), &disable_tools, &ba.short.to_string())
+            || !tool_enabled_for_backend(enable_tools.as_ref(), &disable_tools, ba)
     }
+}
+
+/// Check tool filters against a backend request, allowing configured tool aliases
+/// to select or exclude requests keyed by their fully-qualified backend IDs.
+pub(crate) fn tool_enabled_for_backend(
+    enable_tools: Option<&BTreeSet<String>>,
+    disable_tools: &BTreeSet<String>,
+    ba: &BackendArg,
+) -> bool {
+    tool_enabled_for_backend_in(
+        Config::maybe_get().as_deref(),
+        enable_tools,
+        disable_tools,
+        ba,
+    )
+}
+
+/// Like [`tool_enabled_for_backend`], for callers that hold the config being loaded, which is
+/// not yet the published one.
+pub(crate) fn tool_enabled_for_backend_in(
+    config: Option<&Config>,
+    enable_tools: Option<&BTreeSet<String>>,
+    disable_tools: &BTreeSet<String>,
+    ba: &BackendArg,
+) -> bool {
+    let tool_alias_matches = |names: &BTreeSet<String>| tool_alias_matches(config, names, ba);
+    match enable_tools {
+        // The allowlist remains authoritative; disable_tools is intentionally
+        // ignored when enable_tools is configured.
+        Some(enable_tools) => enable_tools.contains(&ba.short) || tool_alias_matches(enable_tools),
+        None => !disable_tools.contains(&ba.short) && !tool_alias_matches(disable_tools),
+    }
+}
+
+fn tool_alias_matches(config: Option<&Config>, names: &BTreeSet<String>, ba: &BackendArg) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    // Only names that are configured aliases need resolving, and the request's own
+    // backend is resolved once rather than per name.
+    let mut targets = names
+        .iter()
+        .filter_map(|name| config.all_aliases.get(name)?.backend.as_deref())
+        .peekable();
+    if targets.peek().is_none() {
+        return false;
+    }
+    let full = ba.full_without_opts();
+    targets.any(|backend| BackendArg::from(backend).full_without_opts() == full)
 }
 
 impl Display for Toolset {
@@ -1049,7 +1142,10 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     // Prune also passes offline=true: it only protects installed versions, so
     // remote resolution can never affect the outcome and just adds latency.
     let tracked = config.get_tracked_config_files().await?;
+    let projects = crate::config::TrackedProjects::new(&tracked);
     let mut workspace_graphs = crate::config::WorkspaceGraphCache::new();
+    // Many projects lock the same versions, and each lookup reads the install catalogs.
+    let mut installs_matching = HashMap::new();
     for (done, (path, cf)) in tracked.clone().into_iter().enumerate() {
         // Without the animated display each message is a separate log line, so
         // a long list of configs would flood CI logs and piped output.
@@ -1096,12 +1192,15 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                                 .platforms
                                 .get(&crate::platform::Platform::current().to_key())
                                 .and_then(|p| p.checksum.clone());
-                            for (dir, checksum) in
-                                crate::install_layout::resolver::installs_matching(
-                                    &backend_name,
-                                    &tool.version,
-                                )
-                            {
+                            let installs = installs_matching
+                                .entry((backend_name.clone(), tool.version.clone()))
+                                .or_insert_with(|| {
+                                    crate::install_layout::resolver::installs_matching(
+                                        &backend_name,
+                                        &tool.version,
+                                    )
+                                });
+                            for (dir, checksum) in installs.iter().cloned() {
                                 if pinned.is_none() || checksum == pinned {
                                     needed
                                         .entry((String::new(), dir))
@@ -1118,7 +1217,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                         }
                     }
                 }
-                Err(err) => warn!(
+                Err(err) => crate::config::tracked_warn!(
                     "error loading tracked lockfile {}: {err:#}",
                     lockfile_path.display()
                 ),
@@ -1137,13 +1236,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         };
         // A tool version that no longer parses is skipped like a config that no
         // longer parses, so one broken project does not stop the whole prune.
+        let project = projects.around(&cf);
         let mut requests = match requests {
-            Ok(requests) => requests,
+            Ok(requests) => {
+                crate::config::route_project_tool_aliases(config, &project, &cf, requests)
+            }
             Err(err) => {
-                warn!(
-                    "error loading tracked config file {}: {err:#}",
-                    display_path(&path)
-                );
+                crate::config::report_tracked_config_error(&path, &err);
                 continue;
             }
         };
@@ -1165,7 +1264,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         crate::daemons::glue::load(&files)?.add_tool_requests(&mut requests)?;
         // Tools scoped to a task are still referenced by the config.
         let (task_requests, task_templated) =
-            crate::config::task_tool_requests(config, &tracked, &cf, &mut workspace_graphs);
+            crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
         for tvr in task_requests {
             requests.add_version(tvr, &cf.source());
         }
@@ -1199,7 +1298,7 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
         let stub = match crate::tool_stub::ToolStubFile::from_file(&path) {
             Ok(stub) => stub,
             Err(err) => {
-                warn!(
+                crate::config::tracked_warn!(
                     "error loading tracked tool stub {}: {err:#}",
                     display_path(&path)
                 );
@@ -1209,7 +1308,7 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
         let tr = match stub.to_tool_request(&path) {
             Ok(tr) => tr,
             Err(err) => {
-                warn!(
+                crate::config::tracked_warn!(
                     "error resolving tracked tool stub {}: {err:#}",
                     display_path(&path)
                 );
@@ -1219,7 +1318,7 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
         let mut ts = Toolset::new(ToolSource::ToolStub(path.clone()));
         ts.add_version(tr);
         if let Err(err) = ts.resolve_with_opts(config, &opts).await {
-            warn!(
+            crate::config::tracked_warn!(
                 "error resolving tracked tool stub version {}: {err:#}",
                 display_path(&path)
             );
@@ -1233,10 +1332,77 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
 pub async fn prunable_tools(
     config: &Arc<Config>,
     tools: Vec<&BackendArg>,
+    scope: PruneScope,
 ) -> Result<Vec<(Arc<dyn Backend>, ToolVersion)>> {
-    Ok(prunable_tools_with_sources(config, tools, None)
+    Ok(prunable_tools_with_sources(config, tools, scope, None)
         .await?
         .to_delete)
+}
+
+/// Which install directories pruning may remove versions from.
+///
+/// Configured shared directories are never pruned: mise only reads them. The
+/// system installs directory is pruned only when asked, because the configs
+/// that keep a version are the ones this user has loaded, and other users of
+/// the machine may need versions that none of them names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PruneScope {
+    /// The user's own installs directory.
+    User,
+    /// The system installs directory.
+    System,
+    /// Both, for removing the versions an upgrade replaced wherever they were.
+    UserAndSystem,
+}
+
+impl PruneScope {
+    fn includes(self, path: &Path) -> bool {
+        use crate::env::InstallPathCategory::{Local, System};
+        matches!(
+            (self, crate::env::install_path_category(path)),
+            (Self::User | Self::UserAndSystem, Local)
+                | (Self::System | Self::UserAndSystem, System)
+        )
+    }
+
+    /// The installations of a listed version that this scope may remove.
+    fn installs_of(self, tv: ToolVersion, system_installs: &Path) -> Vec<ToolVersion> {
+        let mut installs = vec![];
+        if self != Self::User
+            && let Some(copy) = system_copy_of(&tv, system_installs)
+        {
+            installs.push(copy);
+        }
+        if self.includes(&tv.install_path()) {
+            installs.push(tv);
+        }
+        installs
+    }
+}
+
+/// The system installation of a listed version whose `install_path` is the
+/// user's own copy. The listing merges a version installed in both the user and
+/// the system installs directories into one entry for the user's copy, so
+/// whatever works on system installations finds the other copy here.
+///
+/// `mise install --system` always writes `<tool>/<version>`, even where the
+/// user's own copy is in the identity layout. A runtime link such as
+/// `<tool>/20 -> ./20.0.0` is not an installation of its own.
+pub(crate) fn system_copy_of(tv: &ToolVersion, system_installs: &Path) -> Option<ToolVersion> {
+    let install_path = tv.install_path();
+    if crate::env::install_path_category(&install_path) != crate::env::InstallPathCategory::Local {
+        return None;
+    }
+    let path = system_installs
+        .join(tv.ba().tool_dir_name())
+        .join(tv.tv_pathname());
+    (path != install_path && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())).then(
+        || {
+            let mut copy = tv.clone();
+            copy.install_path = Some(path);
+            copy
+        },
+    )
 }
 
 /// The outcome of deciding which installed versions are unused.
@@ -1258,6 +1424,7 @@ pub struct PrunableTools {
 pub async fn prunable_tools_with_sources(
     config: &Arc<Config>,
     tools: Vec<&BackendArg>,
+    scope: PruneScope,
     progress: Option<&dyn crate::ui::progress_report::SingleReport>,
 ) -> Result<PrunableTools> {
     // Resolving the toolset of this directory inspects it from the environment
@@ -1270,18 +1437,31 @@ pub async fn prunable_tools_with_sources(
     if let Some(progress) = progress {
         progress.set_message("listing installed versions".into());
     }
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    // Keyed by install path as well, because a version can be installed in both
+    // the user and the system installs directories.
     let mut to_delete = ts
         .list_installed_versions(config)
         .await?
         .into_iter()
-        // System and shared installs are read-only fallback locations. Prune only
-        // manages versions in the user's primary install directory.
-        .filter(|(_, tv)| {
-            crate::env::install_path_category(&tv.install_path())
-                == crate::env::InstallPathCategory::Local
+        .flat_map(|(p, tv)| {
+            // A system copy is keyed like the version it was found beside. In the
+            // identity layout the user's copy is keyed by its own directory, which
+            // the system copy's `<tool>/<version>` name would never match.
+            let key = needed_key(&tv);
+            scope
+                .installs_of(tv, &system_installs)
+                .into_iter()
+                .map(move |tv| ((key.clone(), tv.install_path()), (p.clone(), tv)))
         })
-        .map(|(p, tv)| (needed_key(&tv), (p, tv)))
-        .collect::<BTreeMap<(String, String), (Arc<dyn Backend>, ToolVersion)>>();
+        .collect::<PruneCandidates>();
+
+    // Every installation, before any is spared, so the ones that end up kept for
+    // any reason can keep the Node they are bound to (see `keep_nodes_of_kept`).
+    let installed = to_delete
+        .values()
+        .map(|(_, tv)| tv.clone())
+        .collect::<Vec<_>>();
 
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
@@ -1306,9 +1486,23 @@ pub async fn prunable_tools_with_sources(
         needed.entry(key).or_default().extend(sources);
     }
 
-    for key in needed.keys() {
-        to_delete.remove(key);
+    // A system copy found beside several identity-layout variants of one version
+    // is listed once per variant, under each variant's key. It is one
+    // installation: needed when any of them is, and kept once, so the running
+    // processes below are checked against it once.
+    let mut keys_by_path: BTreeMap<PathBuf, BTreeSet<(String, String)>> = BTreeMap::new();
+    for ((key, path), (_, tv)) in &to_delete {
+        let keys = keys_by_path.entry(path.clone()).or_default();
+        keys.insert(key.clone());
+        keys.insert(needed_key(tv));
     }
+    let mut seen = HashSet::new();
+    to_delete.retain(|(_, path), _| {
+        seen.insert(path.clone())
+            && !keys_by_path[path]
+                .iter()
+                .any(|key| needed.contains_key(key))
+    });
 
     // A process started before its version stopped being needed may still be
     // running from it. Removing the version would delete files from under it.
@@ -1326,11 +1520,66 @@ pub async fn prunable_tools_with_sources(
         None => true,
     });
 
+    // A system installation that needs sudo is removed by the privileged helper,
+    // which cannot remove every one; that one is left for its owner. This comes
+    // last, so only a version that would have been pruned is warned about.
+    #[cfg(unix)]
+    to_delete.retain(|_, (_, tv)| {
+        let path = tv.install_path();
+        let kept = crate::env::install_path_category(&path) == crate::env::InstallPathCategory::System
+            && crate::tool_purgatory::needs_sudo_to_remove(&path)
+            && !crate::system_install::can_remove(&path);
+        if kept {
+            warn!(
+                "not pruning {}: it is an identity-layout installation; remove it as the user that installed it",
+                display_path(&path)
+            );
+        }
+        !kept
+    });
+
+    keep_nodes_of_kept(&installed, &mut to_delete, &mut needed)?;
+
     Ok(PrunableTools {
         to_delete: to_delete.into_values().collect(),
         needed,
         running,
     })
+}
+
+/// Installations prune may remove, keyed by their retention key and install path.
+type PruneCandidates = BTreeMap<((String, String), PathBuf), (Arc<dyn Backend>, ToolVersion)>;
+
+/// An `npm:` installation that prune keeps for any reason — a tracked config, a
+/// stub, `prune.exclude`, a tool not named on the command line, a running process
+/// — still runs on the Node its launchers name, so that Node is kept too. Runs
+/// last because only then is it known which installations stay.
+fn keep_nodes_of_kept(
+    installed: &[ToolVersion],
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| path.clone())
+        .collect::<HashSet<_>>();
+    let mut kept_nodes = NeededVersions::new();
+    for tv in installed {
+        let path = tv.install_path();
+        if !deleting.contains(&path) {
+            keep_bound_node(tv, &path, &mut kept_nodes)?;
+        }
+    }
+    if kept_nodes.is_empty() {
+        return Ok(());
+    }
+    to_delete.retain(|(key, _), (_, tv)| {
+        !kept_nodes.contains_key(key) && !kept_nodes.contains_key(&needed_key(tv))
+    });
+    for (key, sources) in kept_nodes {
+        needed.entry(key).or_default().extend(sources);
+    }
+    Ok(())
 }
 
 async fn is_version_satisfied(
@@ -1424,6 +1673,13 @@ fn keep_uv_python_variants(
     // key. A receipt that cannot be mapped safely aborts pruning rather than
     // leaving a retained environment with a deleted interpreter.
     let python_ba = BackendArg::from("python");
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    // A system environment's receipt names a system interpreter, which has the
+    // same tool/version key as the user's copy.
+    let python_roots = [
+        python_ba.installs_path().to_path_buf(),
+        system_installs.join(python_ba.tool_dir_name()),
+    ];
     if selected_python {
         let mut variant_dirs: Vec<_> = crate::install_layout::resolver::installs_of(tv.ba())
             .into_iter()
@@ -1432,13 +1688,21 @@ fn keep_uv_python_variants(
         // The default layout stores environments under `<tool>/<version>`, which
         // `installs_of` intentionally does not enumerate. Include those retained
         // variants so an older receipt can keep its exact interpreter alive too.
+        // The listing names one copy of a version installed both for the user
+        // and for the system, so read the receipt in each directory.
+        let roots = [
+            tv.ba().installs_path().to_path_buf(),
+            system_installs.join(tv.ba().tool_dir_name()),
+        ];
         variant_dirs.extend(
             backend
                 .list_installed_versions()
                 .into_iter()
                 .filter(|version| version.starts_with(&prefix))
-                .map(|version| tv.ba().installs_path().join(version)),
+                .flat_map(|version| roots.iter().map(move |root| root.join(&version))),
         );
+        variant_dirs.sort();
+        variant_dirs.dedup();
         for dir in variant_dirs {
             let receipt = dir.join(".mise-uv/python.json");
             let contents = match crate::file::read_to_string(&receipt) {
@@ -1461,14 +1725,24 @@ fn keep_uv_python_variants(
                     });
                 }
             };
-            let (python, version) = selected_python_receipt(&contents, &receipt)?;
+            let Some((python, version)) = selected_python_receipt(&contents, &receipt)? else {
+                // An administrator may have built the system copy with an
+                // interpreter from outside mise, under a config other than this
+                // user's; it owns no mise runtime to keep. In the user's own
+                // directory a selector records a mise Python, so anything else
+                // means the receipt cannot be trusted.
+                if crate::env::install_path_category(&dir)
+                    == crate::env::InstallPathCategory::System
+                {
+                    continue;
+                }
+                bail!(
+                    "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
+                    receipt.display()
+                );
+            };
             let identity_installs = crate::install_layout::resolver::installs_of(&python_ba);
-            match receipt_python_install(
-                &python,
-                &version,
-                &identity_installs,
-                python_ba.installs_path(),
-            ) {
+            match receipt_python_install(&python, &version, &identity_installs, &python_roots) {
                 Some(ReceiptPython::Identity(python_dir)) => {
                     let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir)
                     else {
@@ -1535,7 +1809,8 @@ fn resolve_receipt_python(python: &Path) -> PathBuf {
     }
 }
 
-/// The mise Python installation a receipt's interpreter belongs to.
+/// The mise installation a receipt's runtime belongs to (a selected Python, or the Node an
+/// `npm:` tool is bound to).
 #[derive(Debug, PartialEq)]
 enum ReceiptPython {
     /// An identity-layout installation directory.
@@ -1555,7 +1830,7 @@ fn receipt_python_install(
     python: &Path,
     version: &str,
     identity_installs: &[(String, PathBuf)],
-    legacy_root: &Path,
+    legacy_roots: &[PathBuf],
 ) -> Option<ReceiptPython> {
     let resolved = resolve_receipt_python(python);
     let in_dir = |dir: &Path| receipt_python_in_dir(python, &resolved, dir);
@@ -1566,10 +1841,13 @@ fn receipt_python_install(
     if let Some((_, dir)) = identity {
         return Some(ReceiptPython::Identity(dir.clone()));
     }
-    if in_dir(&legacy_root.join(version)) {
+    if legacy_roots.iter().any(|root| in_dir(&root.join(version))) {
         return Some(ReceiptPython::Legacy(version.to_string()));
     }
-    receipt_legacy_install_name(&resolved, legacy_root).map(ReceiptPython::Legacy)
+    legacy_roots
+        .iter()
+        .find_map(|root| receipt_legacy_install_name(&resolved, root))
+        .map(ReceiptPython::Legacy)
 }
 
 /// The legacy installation directory (`python/<version>`) that `python` resolves into, for a
@@ -1583,7 +1861,64 @@ fn receipt_legacy_install_name(resolved: &Path, installs: &Path) -> Option<Strin
     root.join(name).is_dir().then(|| name.to_string())
 }
 
-fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, String)> {
+/// An `npm:` tool with a `node` option runs the Node it was installed with, which can be
+/// older than the one its request resolves to now. Keep that one until the tool is
+/// reinstalled and bound to another.
+fn keep_bound_node(tv: &ToolVersion, source: &Path, needed: &mut NeededVersions) -> Result<()> {
+    if tv.ba().backend_type() != crate::backend::backend_type::BackendType::Npm {
+        return Ok(());
+    }
+    let node_ba = BackendArg::from("node");
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let identity_installs = crate::install_layout::resolver::installs_of(&node_ba);
+    let roots = [
+        node_ba.installs_path().to_path_buf(),
+        system_installs.join(node_ba.tool_dir_name()),
+    ];
+    // Prune keeps this version's user and system copies under one key, and each copy's
+    // launchers name the Node it was bound to, so keep the Node of every copy.
+    let install_path = tv.install_path();
+    let mut copies = vec![install_path.clone()];
+    // System installs use `<tool>/<version>` even when the user copy has an identity
+    // directory, so name the system copy the way `system_copy_of` does.
+    let system_copy = system_installs
+        .join(tv.ba().tool_dir_name())
+        .join(tv.tv_pathname());
+    if system_copy != install_path {
+        copies.push(system_copy);
+    }
+    for copy in copies {
+        // Launchers name the bound Node directly, so prune must not guess when the record
+        // of which one cannot be read: deleting that Node would break the tool.
+        let Some(bound) =
+            crate::backend::npm::BoundNode::read(&copy).wrap_err("cannot safely prune")?
+        else {
+            continue;
+        };
+        let key =
+            match receipt_python_install(&bound.node, &bound.version, &identity_installs, &roots) {
+                Some(ReceiptPython::Identity(dir)) => {
+                    let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&dir) else {
+                        bail!(
+                            "cannot safely prune: {} is bound to an unkeyable Node installation {}",
+                            tv.ba().short,
+                            dir.display()
+                        );
+                    };
+                    (String::new(), dir_name)
+                }
+                Some(ReceiptPython::Legacy(name)) => (node_ba.short.to_string(), name),
+                // A Node that is gone, or outside mise's installs, has nothing left to keep.
+                None => continue,
+            };
+        needed.entry(key).or_default().insert(source.to_path_buf());
+    }
+    Ok(())
+}
+
+/// The interpreter and version a receipt records, or `None` for one that names
+/// an interpreter from outside mise.
+fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<Option<(PathBuf, String)>> {
     let (python, identity) =
         serde_json::from_str::<(PathBuf, String)>(contents).wrap_err_with(|| {
             format!(
@@ -1595,12 +1930,31 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, S
     let (Some("core"), Some("python"), Some(version), Some(_runtime_identity)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        bail!(
-            "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
-            receipt.display()
-        );
+        return Ok(None);
     };
-    Ok((python, version.to_string()))
+    Ok(Some((python, version.to_string())))
+}
+
+/// What a rolling `latest` points at on its remote, asked once per source for
+/// the life of the process. A scan visits every tracked config, and an
+/// unreachable remote would otherwise cost a timeout for each one, so a failed
+/// lookup is remembered too.
+async fn rolling_head(config: &Arc<Config>, backend: &Arc<dyn Backend>) -> Option<String> {
+    static HEADS: std::sync::Mutex<BTreeMap<String, Option<String>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    // Keyed by the full source, since two projects can alias different
+    // remotes to one short name.
+    let key = backend.ba().full();
+    if let Some(head) = HEADS.lock().unwrap().get(&key) {
+        return head.clone();
+    }
+    let head = backend
+        .resolve_channel_version(config, "latest")
+        .await
+        .ok()
+        .flatten();
+    HEADS.lock().unwrap().insert(key, head.clone());
+    head
 }
 
 async fn collect_needed_versions(
@@ -1616,6 +1970,7 @@ async fn collect_needed_versions(
             .or_default()
             .insert(source.to_path_buf());
         keep_uv_python_variants(&tv, source, needed)?;
+        keep_bound_node(&tv, source, needed)?;
         for runtime in
             crate::install_context::install_dependency_declarations(&tv.request).versioned()
         {
@@ -1638,6 +1993,31 @@ async fn collect_needed_versions(
                 .entry(needed_key(&runtime))
                 .or_default()
                 .insert(source.to_path_buf());
+        }
+        // A rolling channel (an unpinned git source's HEAD) that stayed the
+        // literal `latest` matches no installed commit. Ask the remote what it
+        // points at now, and keep that commit when it is installed. Without an
+        // answer, or when it is not installed, keep every installation of the
+        // tool rather than risk removing the one in use.
+        if offline
+            && tv.version == "latest"
+            && let Ok(backend) = tv.backend()
+            && backend.is_rolling_channel("latest")
+        {
+            let head = rolling_head(config, &backend).await;
+            let mut current = tv.clone();
+            let installed = head.is_some_and(|head| {
+                current.version = head;
+                current.install_path().exists()
+            });
+            if installed {
+                needed
+                    .entry(needed_key(&current))
+                    .or_default()
+                    .insert(source.to_path_buf());
+            } else {
+                keep_every_installation(&tv.ba().short, source, needed);
+            }
         }
         // Offline can't resolve `sub-N:latest` to a concrete version
         // (no remote latest available). Conservatively protect every
@@ -1713,6 +2093,7 @@ mod tests {
             r#"["/data/installs/python/3.11.9/bin/python","core:python:3.11.9:old-runtime"]"#,
             receipt,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             python,
@@ -1722,21 +2103,19 @@ mod tests {
     }
 
     #[test]
-    fn selected_python_receipt_fails_closed_when_malformed_or_not_mise_python() {
+    fn selected_python_receipt_fails_closed_when_malformed_and_names_no_foreign_python() {
         let receipt = Path::new("/data/installs/pypi:demo/demo/.mise-uv/python.json");
         let invalid_json = selected_python_receipt("not json", receipt).unwrap_err();
         assert!(invalid_json.to_string().contains("invalid Python receipt"));
 
+        // The caller decides: a foreign interpreter is expected in a system copy
+        // and fails closed in the user's own directory.
         let foreign_runtime = selected_python_receipt(
             r#"["/usr/bin/python3","system:python:3.12:system"]"#,
             receipt,
         )
-        .unwrap_err();
-        assert!(
-            foreign_runtime
-                .to_string()
-                .contains("does not name a mise core Python runtime")
-        );
+        .unwrap();
+        assert_eq!(foreign_runtime, None);
     }
 
     #[cfg(unix)]
@@ -1751,7 +2130,7 @@ mod tests {
 
         // Legacy layout: the receipt records 3.14.7, but the link leads into 3.14.8.
         assert_eq!(
-            receipt_python_install(&python, "3.14.7", &[], &root),
+            receipt_python_install(&python, "3.14.7", &[], std::slice::from_ref(&root)),
             Some(ReceiptPython::Legacy("3.14.8".into()))
         );
         // Identity layout: the installation the link resolves into is kept, not an
@@ -1763,13 +2142,39 @@ mod tests {
             ("3.14.9".to_string(), root.join("hash-3149")),
         ];
         assert_eq!(
-            receipt_python_install(&python, "3.14.7", &installs, &root),
+            receipt_python_install(&python, "3.14.7", &installs, std::slice::from_ref(&root)),
             Some(ReceiptPython::Identity(root.join("hash-3149")))
         );
         // An interpreter outside every mise installation still fails closed.
         let elsewhere = tmp.path().join("other/bin/python");
         assert_eq!(
-            receipt_python_install(&elsewhere, "3.14.7", &installs, &root),
+            receipt_python_install(&elsewhere, "3.14.7", &installs, std::slice::from_ref(&root)),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_python_install_finds_a_system_interpreter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user/python");
+        let system = tmp.path().join("system/python");
+        std::fs::create_dir_all(user.join("3.13.1/bin")).unwrap();
+        std::fs::create_dir_all(system.join("3.12.4/bin")).unwrap();
+        let roots = [user, system.clone()];
+
+        // A system environment's receipt names the system copy, which has the
+        // same tool/version key as a user copy would.
+        assert_eq!(
+            receipt_python_install(&system.join("3.12.4/bin/python"), "3.12.4", &[], &roots),
+            Some(ReceiptPython::Legacy("3.12.4".into()))
+        );
+        assert_eq!(
+            receipt_python_install(&system.join("3.12.4/bin/python"), "3.12", &[], &roots),
+            Some(ReceiptPython::Legacy("3.12.4".into()))
+        );
+        assert_eq!(
+            receipt_python_install(&tmp.path().join("other/bin/python"), "3.12.4", &[], &roots),
             None
         );
     }

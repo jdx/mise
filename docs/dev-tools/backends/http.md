@@ -81,9 +81,8 @@ This downloads `sentinel_0.26.3_darwin_arm64.zip` on macOS arm64,
 when the template contains double quotes, as here.
 
 ::: v-pre
-The single-brace placeholder `{version}` is deprecated: mise has warned about it
-since 2026.3.0 and will stop accepting it in 2027.3.0. Write `{{ version }}`
-instead.
+The single-brace placeholder `{version}` is deprecated: mise warns when a URL
+uses it, and mise 2027.3.0 stops accepting it. Write `{{ version }}` instead.
 :::
 
 ### Local files
@@ -99,7 +98,9 @@ downloading it, then verifies, extracts and links it the same way. Add a
 ```
 
 `mise.lock` records the URL as written, so a lockfile that names a local path
-works only on machines that have the file at that path.
+works only on machines that have the file at that path. Only the `http:` backend
+reads `file://` URLs, and [safe mode](/security.html#safe-mode) reads them only
+for tools that global or system config requests.
 
 ## Per-platform downloads {#platform-specific-urls}
 
@@ -122,9 +123,9 @@ and `x64` or `arm64`. mise also accepts `darwin`, `amd64`, `x86_64` and
 the install fails with an error that lists the platforms that have one.
 
 Other download options can be set per platform the same way: `checksum`,
-`checksum_url`, `size`, `headers`, `format`, `strip_components`, `bin_path`,
-`bin`, `rename_exe` and `windows_script_interpreter`. A platform value overrides
-the top-level one:
+`checksum_url`, `size`, `headers`, `headers_forward`, `format`,
+`strip_components`, `bin_path`, `bin`, `rename_exe`, `filter_bins` and
+`windows_script_interpreter`. A platform value overrides the top-level one:
 
 ```toml
 [tools."http:my-tool".platforms]
@@ -255,6 +256,12 @@ are available, such as `fromJSON`, `keys`, `filter`, `map` and `split`. mise add
 versioning, and use `sortVersions()` when the expression needs a sorted value
 along the way.
 
+[Safe mode](/security.html#safe-mode) refuses the expression options
+(`version_expr`, `version_date_expr`, `version_date_next_expr` and
+`checksum_expr`) of a tool that project config declares, because nothing limits
+the memory or time an expression takes. The registry's own expressions still
+run.
+
 ### `version_date_expr` and `version_date_url` {#version-date-expr}
 
 A version list without dates cannot take part in
@@ -284,7 +291,7 @@ When the dates live somewhere other than the version list, set `version_date_url
 listing needs `version_date_next_expr`, which sees each page as `body` and its
 address as `url`, and returns the address of the next page, or `nil` after the last.
 `bodies` holds every page in order. The next page must be on the same host, because
-`headers` are sent with every request, and mise stops after 100 pages.
+`headers` are sent with every request. A listing that runs past 100 pages fails.
 
 <!-- schema: skip -->
 
@@ -319,8 +326,9 @@ See [version ordering](/dev-tools/versions.html#version-ordering).
 
 With [lockfiles](/dev-tools/mise-lock.html) enabled, mise records a checksum and
 size on the first install and checks them on every later one. `checksum` and
-`size` pin values without a lockfile, and `checksum_url` lets `mise lock` record
-published checksums for every platform.
+`size` pin values without a lockfile. `checksum_url` names a published checksum:
+install checks the download against it when neither `checksum` nor a lockfile
+entry pins the artifact, and `mise lock` records it for every platform.
 
 ### `checksum`
 
@@ -344,6 +352,10 @@ The URL of a published checksum source. With it,
 platform, including platforms other than the one you run it on, without
 downloading the artifacts. One machine can then write a complete cross-platform
 lockfile.
+
+Install fails if the download does not match the published checksum, or if the
+checksum cannot be resolved. A `checksum` or a `mise.lock` entry for the
+platform takes precedence.
 
 ::: v-pre
 `checksum_url` is a template, like `url`, and can be set per platform. It can
@@ -535,6 +547,22 @@ When `bin_path` is not set, mise puts `bin/` in the install directory on `PATH`
 if it exists, otherwise the `bin/` directory of every immediate subdirectory
 that has one, and otherwise the install directory.
 
+### `filter_bins` {#filter-bins}
+
+Only these executables go on `PATH`, as a string or an array. mise links them
+into a `.mise-bins` directory, looking in `bin_path`, `bin/` and the install
+directory, and puts only that directory on `PATH`. Use it when an archive
+bundles helpers or its own runtime, such as a private `node`, that would
+otherwise shadow the ones you installed.
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+url = "https://example.com/releases/my-tool-v1.0.0.tar.gz"
+bin_path = "dist"
+filter_bins = ["my-tool"]
+```
+
 ### `bin`
 
 The name for a downloaded single file, raw or compressed such as `.gz` or
@@ -608,6 +636,11 @@ shared_extraction = true
 
 Sharing saves disk space and extraction time when several tools or versions use
 the same artifact; mise still downloads the artifact to identify its content.
+On Windows, a raw file (not an archive) with `bin_path` set is hard linked to the
+shared copy when both are on the same volume and the filesystem supports hard
+links. Otherwise it is copied, so the file is stored twice and sharing saves no
+space for it. Without `bin_path`, the whole install directory links to the shared
+store and still depends on it.
 Changes to shared files, including changes made by a `postinstall` hook, affect
 every install that uses them. `mise install --system`, `mise install --shared`
 and `mise install-into` destinations always get their own copy.
@@ -619,10 +652,9 @@ See [Restored caches and installed tools](/dev-tools/mise-lock.html#restored-cac
 :::
 
 `mise prune`, `mise cache prune` and `mise cache clear` leave `http-tarballs`
-alone, because installs may still link to it. Installs made by older mise
-versions may also link into it. To give an install its own copy, remove
-`shared_extraction` and run `mise install --force <tool>@<version>`. Changing the
-option alone does not change an installed version.
+alone, because installs may still link to it. To give an install its own copy,
+remove `shared_extraction` and run `mise install --force <tool>@<version>`.
+Changing the option alone does not change an installed version.
 
 To reclaim the space, give every such install its own copy or uninstall it,
 check that nothing links into the directory, then delete it:
@@ -631,6 +663,17 @@ check that nothing links into the directory, then delete it:
 find ~/.local/share/mise/installs -lname '*http-tarballs*' # should print nothing
 rm -rf ~/.local/share/mise/http-tarballs
 ```
+
+On Windows, use PowerShell. Directory links show up as junctions or symlinks:
+
+```powershell
+Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\mise\installs" |
+  Where-Object { $_.LinkType -and ($_.Target -like '*http-tarballs*') } # should print nothing
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\mise\http-tarballs"
+```
+
+Hard-linked raw files don't show up in that check. They keep working after the
+directory is deleted, because each install file is a link to the same data.
 
 Use your [data directory](/directories.html) if it is not the default.
 

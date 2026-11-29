@@ -36,6 +36,123 @@ async fn test_pick_reachable_asset_url_falls_back_on_404() {
     mock.assert_async().await;
 }
 #[tokio::test]
+async fn test_pick_reachable_asset_url_falls_back_quickly_on_5xx() {
+    // github.com's edge can answer 5xx for a release URL for hours while the API asset
+    // endpoint still serves the file. The probe gives up after one retry instead of
+    // spending the whole `http_retries` budget.
+    struct Restore<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            crate::testing::reset_settings(None);
+        }
+    }
+    let _restore = {
+        let lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+        let mut settings = <mise_settings::SettingsPartial as confique::Layer>::empty();
+        settings.http_retries = Some(5);
+        crate::testing::reset_settings(Some(settings));
+        Restore(lock)
+    };
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("HEAD", "/asset.tar.gz")
+        .with_status(504)
+        .expect(2)
+        .create_async()
+        .await;
+    let browser_url = format!("{}/asset.tar.gz", server.url());
+    assert_eq!(
+        pick_reachable_asset_url(&browser_url, ASSET_API_URL).await,
+        ASSET_API_URL
+    );
+    mock.assert_async().await;
+}
+/// A release link's probe carries the headers built for its browser URL, and a
+/// browser URL they cannot be built for (empty or malformed) falls back to the
+/// API URL as a failed probe does, rather than failing the request.
+#[tokio::test]
+async fn test_pick_reachable_release_link_url_builds_probe_headers_for_the_browser_url() {
+    // A probe refuses to run offline, so a test switching offline mode on must not run
+    // in the middle of this one.
+    struct SettingsLock<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+    let _lock = SettingsLock(crate::testing::lock_ignoring_poison(
+        &crate::testing::SETTINGS_LOCK,
+    ));
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("HEAD", "/SHA256SUMS")
+        .match_header("authorization", "Bearer forge")
+        .with_status(200)
+        .with_header("content-type", "text/plain")
+        .create_async()
+        .await;
+    let browser_url = format!("{}/SHA256SUMS", server.url());
+    let built_for = Mutex::new(Vec::new());
+    let headers = |url: &str| {
+        built_for.lock().unwrap().push(url.to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer forge"),
+        );
+        Ok(headers)
+    };
+    assert_eq!(
+        pick_reachable_release_link_url(&browser_url, ASSET_API_URL, headers).await,
+        browser_url
+    );
+    mock.assert_async().await;
+    assert_eq!(*built_for.lock().unwrap(), [browser_url]);
+
+    for browser_url in ["", "not a url"] {
+        let failing = |url: &str| -> Result<HeaderMap> { bail!("invalid request URL {url:?}") };
+        assert_eq!(
+            pick_reachable_release_link_url(browser_url, ASSET_API_URL, failing).await,
+            ASSET_API_URL,
+            "{browser_url:?}"
+        );
+    }
+
+    // No probe, no headers.
+    let unused = |_: &str| -> Result<HeaderMap> { panic!("no probe is made") };
+    assert_eq!(
+        pick_reachable_release_link_url(ASSET_API_URL, ASSET_API_URL, unused).await,
+        ASSET_API_URL
+    );
+}
+
+/// Offline, a release link's probe builds no headers, since finding a token
+/// can refresh it over the network, and falls back to the API URL as a refused
+/// probe does.
+#[tokio::test]
+async fn test_pick_reachable_release_link_url_builds_no_headers_offline() {
+    struct Restore<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            crate::testing::reset_settings(None);
+        }
+    }
+    let _restore = {
+        let lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+        let mut settings = <mise_settings::SettingsPartial as confique::Layer>::empty();
+        settings.offline = Some(true);
+        crate::testing::reset_settings(Some(settings));
+        Restore { _lock: lock }
+    };
+    let unused = |_: &str| -> Result<HeaderMap> { panic!("no headers are built offline") };
+    assert_eq!(
+        pick_reachable_release_link_url(
+            "https://github.com/o/r/releases/download/v1/SHA256SUMS",
+            ASSET_API_URL,
+            unused
+        )
+        .await,
+        ASSET_API_URL
+    );
+}
+#[tokio::test]
 async fn test_pick_reachable_asset_url_falls_back_on_html_login_page() {
     // Some private repos return a 200 HTML login page at the browser URL instead of a
     // 404; that is also treated as unreachable and falls back to the API endpoint.
@@ -130,6 +247,70 @@ async fn test_release_lookup_encodes_the_tag_as_one_path_segment() {
         .unwrap();
     assert_eq!(release.tag_name, tag);
     mock.assert_async().await;
+}
+
+/// The version and what is verified for it follow the release's tag, so a
+/// host answering a tag lookup with another release is refused, and the
+/// refusal is not cached: the second lookup asks the host again.
+#[tokio::test]
+async fn test_release_lookup_refuses_a_release_for_another_tag() {
+    let mut server = mockito::Server::new_async().await;
+    let repo = "owner/tag-mismatch-test";
+    let mock = server
+        .mock(
+            "GET",
+            format!("/repos/{repo}/releases/tags/3.27.1").as_str(),
+        )
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&make_release("3.0.0")).unwrap())
+        .expect(2)
+        .create_async()
+        .await;
+
+    for _ in 0..2 {
+        let err = get_release_for_url_with_versions_host(&server.url(), repo, "3.27.1", false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("refusing GitHub release 3.0.0"),
+            "{err:#}"
+        );
+    }
+    mock.assert_async().await;
+}
+
+/// A release kept in the cache under another tag, as one written before the
+/// tag was checked can be, is refused like a fresh answer.
+#[tokio::test]
+async fn test_cached_release_for_another_tag_is_refused() {
+    let server = mockito::Server::new_async().await;
+    let repo = "owner/cached-tag-mismatch-test";
+    for use_versions_host in [false, true] {
+        let key = release_cache_key(&server.url(), repo, "3.27.1", use_versions_host);
+        {
+            let cache_group = get_release_cache(&key).await;
+            let cache = cache_group.get(&key).unwrap();
+            cache
+                .write(&GithubRelease {
+                    assets: vec![make_asset("tool-3.0.0.tar.gz")],
+                    ..make_release("3.0.0")
+                })
+                .unwrap();
+        }
+        let err = get_release_for_url_with_versions_host(
+            &server.url(),
+            repo,
+            "3.27.1",
+            use_versions_host,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("refusing GitHub release 3.0.0"),
+            "{err:#}"
+        );
+    }
 }
 
 /// An asset ID mise-versions supplied is asked about once. GitHub's answer is
