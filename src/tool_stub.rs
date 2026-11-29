@@ -184,12 +184,12 @@ impl ToolStubFile {
     /// The `bin` a run of the stub on this machine looks for, from the platform the install
     /// chose.
     ///
-    /// An `http:` or `s3:` stub's install downloads the `url` of this machine's platform
-    /// whatever `MISE_OS` or `MISE_ARCH` say, and names the binary after the `bin`
-    /// [`platform_download`] reads with that `url`, so the two agree even when another
-    /// spelling of the platform, or a flat `platforms_<os>_<arch>_bin` key, names another
-    /// `bin`. Any other backend installs for the configured platform (`MISE_OS`, `MISE_ARCH`),
-    /// so the `bin` is that platform's.
+    /// An `http:`, `s3:`, `github:`, `gitlab:` or `forgejo:` stub's install names the binary
+    /// after the `bin` [`platform_download`] reads for this machine's platform whatever
+    /// `MISE_OS` or `MISE_ARCH` say: the one set with the `url` it downloads, so the two agree
+    /// even when another spelling of the platform, or a flat `platforms_<os>_<arch>_bin` key,
+    /// names another `bin`. Any other backend installs for the configured platform
+    /// (`MISE_OS`, `MISE_ARCH`), so the `bin` is that platform's.
     pub fn bin_for_this_platform(&self) -> Option<String> {
         let settings = crate::config::Settings::get();
         self.bin_for_configured_platform(settings.os(), settings.arch())
@@ -197,11 +197,17 @@ impl ToolStubFile {
 
     /// [`Self::bin_for_this_platform`] where the configured platform is `os`-`arch`.
     fn bin_for_configured_platform(&self, os: &str, arch: &str) -> Option<String> {
+        use crate::backend::backend_type::BackendType;
         let opts = self.tool_options();
-        if ["http:", "s3:"]
-            .iter()
-            .any(|prefix| self.tool_name.starts_with(prefix))
-        {
+        // These backends name the binary in `install_artifact`, from `platform_download`.
+        if matches!(
+            crate::args::BackendArg::from(&self.tool_name).backend_type(),
+            BackendType::Http
+                | BackendType::S3
+                | BackendType::Github
+                | BackendType::Gitlab
+                | BackendType::Forgejo
+        ) {
             platform_download(&opts).bin
         } else {
             platform_bin(&opts, &format!("{os}-{arch}"))
@@ -429,6 +435,32 @@ bin = "t"
             s3.bin_for_configured_platform(os, arch).as_deref(),
             Some("installed")
         );
+    }
+
+    #[test]
+    fn test_bin_of_a_git_forge_stub_is_the_bin_of_the_downloaded_url() {
+        let aliases = crate::backend::static_helpers::platform_aliases();
+        let [(os, arch), (later_os, later_arch), ..] = aliases.as_slice() else {
+            return; // a platform with one spelling has no later alias to confuse
+        };
+        // the github installer names the binary after the bin set with the url it downloads,
+        // so a run looks for that bin, not the one the preferred spelling sets by itself
+        for tool in ["github:o/t", "gitlab:o/t", "forgejo:o/t"] {
+            let forge = stub(&format!(
+                "tool = \"{tool}\"\n\
+                 [platforms.{os}-{arch}]\nbin = \"preferred\"\n\
+                 [platforms.{later_os}-{later_arch}]\nurl = \"https://example.com/t.tar.gz\"\nbin = \"installed\"\n"
+            ));
+            assert_eq!(
+                platform_download(&forge.tool_options()).bin.as_deref(),
+                Some("installed")
+            );
+            assert_eq!(
+                forge.bin_for_configured_platform(os, arch).as_deref(),
+                Some("installed"),
+                "{tool}"
+            );
+        }
     }
 
     #[test]
