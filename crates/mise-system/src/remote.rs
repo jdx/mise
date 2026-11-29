@@ -480,6 +480,14 @@ async fn remote_directory_exists(session: &SshSession<'_>, path: &str) -> Result
     Ok(output.trim() == "yes")
 }
 
+/// Creates the staging directory with `mktemp -d`, so it is mode 0700 and
+/// owned by the SSH user. It stays private on purpose: it sits in the target's
+/// shared `/tmp` and holds the staged project, the bundle, the relay socket, a
+/// setup preview that can hold decrypted configuration, and whatever hooks and
+/// tasks write there. A command that a hook or task runs as another account
+/// cannot use it as its working directory (on macOS, `getcwd` needs read access
+/// to the directory itself, not only search access to its parents), which
+/// `docs/bootstrap/remote.md` documents with the workaround.
 fn staging_creation_script() -> &'static str {
     r#"set -eu
 staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
@@ -3139,6 +3147,29 @@ mod tests {
             let path = format!("/tmp/mise-bootstrap.{suffix}");
             assert!(validate_staging_path(&path).is_err(), "{path:?}");
         }
+    }
+
+    /// Runs the real script: the staging directory, which is the working
+    /// directory of every hook and task, must be private to the SSH user.
+    #[test]
+    #[cfg(unix)]
+    fn staging_directory_is_private_to_the_ssh_user() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(staging_creation_script())
+            .output()?;
+        assert!(output.status.success(), "{}", combined_output(&output));
+        let staging = String::from_utf8(output.stdout)?.trim().to_string();
+        validate_staging_path(&staging)?;
+        let metadata = fs::metadata(&staging);
+        fs::remove_dir(&staging)?;
+        let metadata = metadata?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        let own = tempfile::NamedTempFile::new()?;
+        assert_eq!(metadata.uid(), own.as_file().metadata()?.uid());
+        Ok(())
     }
 
     #[test]
