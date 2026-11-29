@@ -7995,6 +7995,10 @@ struct LoadTaskIncludesOptions<'a> {
     excludes: &'a [PathBuf],
     /// See [`safe_mode_task_include_bounds`].
     bounds: Option<&'a [PathBuf]>,
+    /// Whether the user's own config reached these files: global or system config's
+    /// includes, or a global task directory. Set before the tasks render, so they render as
+    /// the user's own tasks (see `Task::is_operators`).
+    global: bool,
 }
 
 /// Whether task discovery skips `path`: it is under `excludes` or the `task.disable_paths` setting.
@@ -8110,6 +8114,7 @@ async fn load_tasks_includes(
         mut rendered_file_tasks,
         excludes,
         bounds,
+        global,
     } = options;
     if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
         return Ok(vec![]);
@@ -8122,8 +8127,11 @@ async fn load_tasks_includes(
             config_root,
             task_config,
             templates,
-            monorepo_cf,
-            rendered_file_tasks,
+            TaskFileLoad {
+                monorepo_cf,
+                rendered_file_tasks,
+                global,
+            },
         )
         .await
     } else if root.is_dir() {
@@ -8157,8 +8165,11 @@ async fn load_tasks_includes(
                     config_root,
                     task_config,
                     templates,
-                    monorepo_cf,
-                    rendered_file_tasks.as_deref_mut(),
+                    TaskFileLoad {
+                        monorepo_cf,
+                        rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
+                        global,
+                    },
                 )
                 .await?,
             );
@@ -8188,6 +8199,7 @@ async fn load_tasks_includes(
                     return Err(err);
                 }
             }
+            task.global = global;
             let cache_key = rendered_task_cache_key(&task);
             if let Some(cached) = rendered_file_tasks
                 .as_deref()
@@ -8913,22 +8925,31 @@ fn cascade_through_root(
     Ok(())
 }
 
+/// The task's file, its name and whether it is the user's own (`Task::global`).
+type RenderedTaskKey = (PathBuf, String, bool);
+
 #[derive(Default)]
 struct RenderedTaskCache {
-    previous_configs: HashMap<(PathBuf, String), Task>,
-    current_config: HashMap<(PathBuf, String), Task>,
+    previous_configs: HashMap<RenderedTaskKey, Task>,
+    current_config: HashMap<RenderedTaskKey, Task>,
 }
 
-fn rendered_task_cache_key(task: &Task) -> (PathBuf, String) {
-    (file::desymlink_path(&task.config_source), task.name.clone())
+/// A task rendered as the user's own (`global`) is not reused for a project that includes
+/// the same file, nor the other way round.
+fn rendered_task_cache_key(task: &Task) -> RenderedTaskKey {
+    (
+        file::desymlink_path(&task.config_source),
+        task.name.clone(),
+        task.global,
+    )
 }
 
 impl RenderedTaskCache {
-    fn get(&self, key: &(PathBuf, String)) -> Option<&Task> {
+    fn get(&self, key: &RenderedTaskKey) -> Option<&Task> {
         self.previous_configs.get(key)
     }
 
-    fn insert(&mut self, key: (PathBuf, String), task: Task) {
+    fn insert(&mut self, key: RenderedTaskKey, task: Task) {
         self.current_config.insert(key, task);
     }
 
@@ -9360,14 +9381,10 @@ async fn load_task_sources_from_configs(
                     rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
                     excludes: &excludes,
                     bounds: local_bounds.as_deref(),
+                    global: is_global || is_global_task_include_path(&p),
                 },
             )
             .await?;
-            // Before the input groups render: a task that is the user's own renders them
-            // with its `vars` (see `apply_task_config_inputs`).
-            if is_global || is_global_task_include_path(&p) {
-                mark_tasks_as_global(&mut loaded);
-            }
             for task in &mut loaded {
                 task.remote_include = remote.clone();
                 // Both task kinds are reachable only because some config's
@@ -9466,15 +9483,27 @@ fn task_include_requires_trust(path: &Path) -> bool {
         || crate::task::file_declares_secrets(path, &body)
 }
 
+/// How [`load_task_file`] loads one task file that a task include reached.
+struct TaskFileLoad<'a> {
+    monorepo_cf: Option<&'a Arc<dyn ConfigFile>>,
+    rendered_file_tasks: Option<&'a mut RenderedTaskCache>,
+    /// See [`LoadTaskIncludesOptions::global`].
+    global: bool,
+}
+
 async fn load_task_file(
     config: &Arc<Config>,
     path: &Path,
     config_root: &Path,
     task_config: &ResolvedTaskConfig,
     templates: &TaskDefinitions,
-    monorepo_cf: Option<&Arc<dyn ConfigFile>>,
-    mut rendered_file_tasks: Option<&mut RenderedTaskCache>,
+    load: TaskFileLoad<'_>,
 ) -> Result<Vec<Task>> {
+    let TaskFileLoad {
+        monorepo_cf,
+        mut rendered_file_tasks,
+        global,
+    } = load;
     let raw = file::read_config_to_string_async(path).await?;
     if crate::secrets::may_name_secrets(&raw)
         && let Ok(table) = toml::from_str::<toml::Table>(&raw)
@@ -9493,6 +9522,7 @@ async fn load_task_file(
         task.config_source = path.to_path_buf();
         task.config_root = Some(config_root.to_path_buf());
         task.is_toml_include = true;
+        task.global = global;
         if let Some(monorepo_cf) = monorepo_cf {
             task.cf = Some(monorepo_cf.clone());
         }
