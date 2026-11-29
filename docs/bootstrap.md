@@ -309,7 +309,7 @@ config file calls `exec()`, or when a `[bootstrap.files]` entry is a template:
 a command a template runs must not run a second time.
 A remote run adds the source's Git commit, whether a local checkout was dirty,
 and the `user@host` that started it. It never holds secrets or file contents. A dry
-run or a failed run writes nothing.
+run, a failed run, or a run where a confirmation was declined writes nothing.
 
 mise writes it to a root-owned file when it can do so without a password
 prompt, that is when it runs as root or `sudo -n` works (for example right

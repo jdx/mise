@@ -121,6 +121,7 @@ assert_contains "mise bootstrap remote status --no-fail" "unreachable"
 # a run that skips files takes no plan, so it records no counts
 assert_succeed "mise bootstrap --yes --only packages"
 assert_succeed "mise bootstrap status --last-applied --json | jq -e '.only == [\"packages\"] and (.steps | length) == 0'"
+assert_contains "mise bootstrap status --last-applied" "only packages: no resource counts"
 
 # a record that cannot be read is an error, never `null`
 mkdir -p "$__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR"

@@ -2666,21 +2666,14 @@ impl Bootstrap {
         let generation = OperationScope::begin("bootstrap", self.dry_run).await?;
         let result = self.run_phases().await;
         generation.refresh_tracked().await;
-        let error = result.as_ref().err().map(|err| format!("{err:#}"));
-        generation.finish(error, result.as_ref().ok().cloned());
-        // a complete run applied the declarations that arrived through
-        // sync; a declined, partial, or dry run did not
+        // while the operation lock is held, so a run that starts after this
+        // one never has its record overwritten by this one's.
+        // A declined prompt (Compose, say) lets the run go on without that
+        // work, so the record would claim changes that were never made
         if let Ok(summary) = &result
             && !self.dry_run
             && !is_declined(summary)
-            && self.only.is_empty()
-            && self.skip.is_empty()
-        {
-            system::history::sync::run::bootstrap_completed();
-        }
-        if let Ok(summary) = &result
-            && !self.dry_run
-            && !is_declined(summary)
+            && !crate::ui::prompt::any_declined()
         {
             last_applied_record::write(
                 self.only
@@ -2693,6 +2686,18 @@ impl Bootstrap {
                     .collect(),
             )
             .await;
+        }
+        let error = result.as_ref().err().map(|err| format!("{err:#}"));
+        generation.finish(error, result.as_ref().ok().cloned());
+        // a complete run applied the declarations that arrived through
+        // sync; a declined, partial, or dry run did not
+        if let Ok(summary) = &result
+            && !self.dry_run
+            && !is_declined(summary)
+            && self.only.is_empty()
+            && self.skip.is_empty()
+        {
+            system::history::sync::run::bootstrap_completed();
         }
         result.map(|_| ())
     }

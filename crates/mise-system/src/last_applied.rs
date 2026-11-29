@@ -167,6 +167,12 @@ impl LastApplied {
         if !self.skip.is_empty() {
             line.push_str(&format!(", skip {}", self.skip.join(",")));
         }
+        if self.steps.is_empty() {
+            // a run that took no plan (it skipped files, or its templates may
+            // run commands) or planned no resources, not one that changed nothing
+            line.push_str(": no resource counts");
+            return line;
+        }
         let totals = self.totals();
         line.push_str(&format!(
             ": {} changed, {} unchanged",
@@ -521,6 +527,12 @@ mod tests {
         record.source = None;
         assert_eq!(record.applied_by(), "admin");
         assert_eq!(record.short_commit(), None);
+        record.steps.clear();
+        assert!(
+            record
+                .describe(at("2026-11-28T13:30:00Z"))
+                .ends_with(", env mac-ci: no resource counts")
+        );
     }
 
     #[test]

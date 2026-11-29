@@ -86,6 +86,28 @@ pub fn confirm_with_labels<S: Into<String>>(
     yes_label: Option<&str>,
     no_label: Option<&str>,
 ) -> eyre::Result<Confirmation> {
+    let answer = ask_confirm(message, default_yes, yes_label, no_label)?;
+    if matches!(answer, Confirmation::No) {
+        DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(answer)
+}
+
+static DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether anyone answered no to a confirmation in this process, so a
+/// command that carries on (`mise bootstrap`) does not report the declined
+/// work as done.
+pub fn any_declined() -> bool {
+    DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn ask_confirm<S: Into<String>>(
+    message: S,
+    default_yes: bool,
+    yes_label: Option<&str>,
+    no_label: Option<&str>,
+) -> eyre::Result<Confirmation> {
     let _lock = MUTEX.lock().unwrap(); // Prevent multiple prompts at once
     ctrlc::show_cursor_after_ctrl_c();
 

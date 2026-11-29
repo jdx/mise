@@ -351,8 +351,16 @@ pub(crate) fn durable_mise_executable() -> Option<PathBuf> {
 }
 
 /// The `install_mise` path `mise bootstrap remote` named, if it is durable.
+/// It need not exist yet: a real run installs mise there before it writes
+/// the service definitions that name it.
 fn configured_durable_mise(configured: Option<PathBuf>) -> Option<PathBuf> {
-    configured.filter(|path| durable_behind(path))
+    configured.filter(|path| {
+        if path.exists() {
+            durable_behind(path)
+        } else {
+            path.is_absolute() && is_durable(path)
+        }
+    })
 }
 
 fn running_or_path_durable_mise() -> Option<PathBuf> {
@@ -1043,17 +1051,33 @@ mod tests {
     }
 
     #[test]
-    fn configured_durable_mise_must_exist_outside_staging() {
-        // outside the temp directory, which is never durable
-        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    fn configured_durable_mise_is_outside_staging() {
+        // a durable directory outside the temp directory, which never is;
+        // the checkout itself may sit under it
+        let Some(parent) = [
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            std::env::home_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|dir| durable_behind(dir)) else {
+            return;
+        };
+        let home = tempfile::tempdir_in(parent).unwrap();
         let installed = home.path().join("mise");
-        assert_eq!(configured_durable_mise(Some(installed.clone())), None);
+        // not installed yet: the path a real run would install to
+        assert_eq!(
+            configured_durable_mise(Some(installed.clone())),
+            Some(installed.clone())
+        );
         std::fs::write(&installed, "").unwrap();
         assert_eq!(
             configured_durable_mise(Some(installed.clone())),
             Some(installed)
         );
         assert_eq!(configured_durable_mise(Some("relative/mise".into())), None);
+        let staged = std::env::temp_dir().join("mise-bootstrap.abc").join("mise");
+        assert_eq!(configured_durable_mise(Some(staged)), None);
         assert_eq!(configured_durable_mise(None), None);
     }
 
