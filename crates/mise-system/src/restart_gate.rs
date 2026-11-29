@@ -265,6 +265,10 @@ struct Waiter<T> {
     applied_at: Option<Instant>,
     /// [`RECHECK_GRACE`], shorter in tests.
     recheck_grace: Duration,
+    /// The first error applying an entry. The other entries are still
+    /// applied: a restart that a managed file's `notify` asked for is not
+    /// asked for again by a later run.
+    apply_error: Option<eyre::Report>,
 }
 
 impl<T> Waiter<T> {
@@ -299,13 +303,20 @@ impl<T> Waiter<T> {
             dry_run,
             start,
             applied_at: None,
+            apply_error: None,
             recheck_grace: RECHECK_GRACE,
         }
     }
 
-    /// Note that an entry [`poll`](Self::poll) released has been applied.
-    fn applied(&mut self) {
+    /// Note that an entry [`poll`](Self::poll) released has been applied,
+    /// with `result`. A failure is reported now and returned by
+    /// [`finish`](Self::finish).
+    fn applied(&mut self, result: Result<()>) {
         self.applied_at = Some(Instant::now());
+        if let Err(err) = result {
+            warn!("{}: {err:#}", self.section);
+            self.apply_error.get_or_insert(err);
+        }
     }
 
     /// Start the checks that are due, collect the ones that finished, and
@@ -473,6 +484,16 @@ impl<T> Waiter<T> {
     }
 
     fn finish(self) -> Result<Outcome> {
+        if let Some(err) = self.apply_error {
+            if !self.failed.is_empty() {
+                warn!(
+                    "{}: restart_when did not pass in time for {}, so they were left unchanged",
+                    self.section,
+                    self.failed.join(", ")
+                );
+            }
+            return Err(err);
+        }
         if !self.failed.is_empty() {
             bail!(
                 "{}: restart_when did not pass in time for {}, so they were left unchanged; apply \
@@ -487,8 +508,9 @@ impl<T> Waiter<T> {
 
 /// Apply each of `items` with `apply` once its check passes, checking all of
 /// them side by side. `section` names the bootstrap section in messages. An
-/// error from `apply` stops at once; a timed-out check stops only after the
-/// other entries are applied.
+/// error from `apply` or a timed-out check fails the call only after the
+/// other entries are applied, returning the first error from `apply` if
+/// there was one.
 pub async fn apply_when_ready<T, F, Fut>(
     section: &str,
     items: Vec<Gated<T>>,
@@ -502,8 +524,8 @@ where
     let mut waiter = Waiter::new(section, items, dry_run, start_check);
     loop {
         if let Some(item) = waiter.poll()? {
-            apply(item).await?;
-            waiter.applied();
+            let result = apply(item).await;
+            waiter.applied(result);
         }
         match waiter.next_delay() {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -539,8 +561,8 @@ fn run_blocking<T>(
 ) -> Result<Outcome> {
     loop {
         if let Some(item) = waiter.poll()? {
-            apply(item)?;
-            waiter.applied();
+            let result = apply(item);
+            waiter.applied(result);
         }
         match waiter.next_delay() {
             Some(delay) => std::thread::sleep(delay),
@@ -702,6 +724,29 @@ mod tests {
         ]);
         assert_eq!(outcome.unwrap(), Outcome::default());
         // `a` does not wait for `b`
+        assert_eq!(applied, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_apply_still_applies_the_others_then_fails() {
+        let mut applied = vec![];
+        let outcome = blocking_with(
+            "test",
+            vec![
+                gated("a", "ready", 5_000, RestartWhenTimeout::Fail),
+                gated("b", "ready", 5_000, RestartWhenTimeout::Fail),
+            ],
+            false,
+            fake_check,
+            &mut |item| {
+                applied.push(item.clone());
+                if item == "a" {
+                    bail!("a failed");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.unwrap_err().to_string(), "a failed");
         assert_eq!(applied, ["a", "b"]);
     }
 
