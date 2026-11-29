@@ -502,14 +502,27 @@ pub(crate) fn lockout_reason(
             .iter()
             .filter(|now| now.same_key(key))
             .collect::<Vec<_>>();
-        let kept_in_order = declared
-            .iter()
-            .filter(|declared| now.iter().any(|now| declared.same_grant(now)))
-            .map(|declared| &declared.options)
-            .collect::<Vec<_>>();
+        // the first copy of a grant is the one sshd reaches; a repeat of it
+        // changes nothing
+        fn first_copies(grants: Vec<&Option<String>>) -> Vec<&Option<String>> {
+            let mut seen = vec![];
+            for grant in grants {
+                if !seen.contains(&grant) {
+                    seen.push(grant);
+                }
+            }
+            seen
+        }
+        let kept_in_order = first_copies(
+            declared
+                .iter()
+                .filter(|declared| now.iter().any(|now| declared.same_grant(now)))
+                .map(|declared| &declared.options)
+                .collect(),
+        );
         now.iter()
             .all(|now| declared.iter().any(|declared| declared.same_grant(now)))
-            && now.iter().map(|now| &now.options).collect::<Vec<_>>() == kept_in_order
+            && first_copies(now.iter().map(|now| &now.options).collect()) == kept_in_order
     };
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         // Every key the login needed must stay, since sshd can require more
@@ -1738,6 +1751,10 @@ mod tests {
         let reversed = [two_grants[1].clone(), two_grants[0].clone()];
         assert!(lockout_reason(&reversed, &two_grants, Some(&[key(ED25519)])).is_some());
         assert!(lockout_reason(&reversed, &two_grants, None).is_some());
+        // a repeated identical grant does not count as another order
+        let repeated = [key(ED25519), key(ED25519), restricted[0].clone()];
+        assert!(lockout_reason(&two_grants, &repeated, Some(&[key(ED25519)])).is_none());
+        assert!(lockout_reason(&two_grants, &repeated, None).is_none());
     }
 
     #[test]
