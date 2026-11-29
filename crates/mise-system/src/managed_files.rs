@@ -1130,8 +1130,19 @@ pub fn apply_with_accounts(
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
-    let privileged_plan = plan.apply_until_elevation_required()?;
-    if !privileged_plan.actions.is_empty() {
+    plan.run()?;
+    info!("system files: applied {change_count} change(s)");
+    Ok(report)
+}
+
+impl PrivilegedPlan {
+    /// Apply the plan, as the current user until a change needs root, and the
+    /// rest through the privileged helper.
+    fn run(self) -> Result<()> {
+        let privileged_plan = self.apply_until_elevation_required()?;
+        if privileged_plan.actions.is_empty() {
+            return Ok(());
+        }
         let input = serde_json::to_vec(&privileged_plan)?;
         let executable = std::env::current_exe()?.to_string_lossy().to_string();
         crate::sudo::run_with_input(
@@ -1144,10 +1155,76 @@ pub fn apply_with_accounts(
                 "__apply-system-plan".to_string(),
             ],
             &input,
-        )?;
+        )
     }
-    info!("system files: applied {change_count} change(s)");
-    Ok(report)
+}
+
+/// A system file whose content mise renders itself, such as a LaunchDaemon
+/// plist. It is inspected and written like a `[bootstrap.files]` entry, through
+/// the same privileged helper, which runs only when the file has to change.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemFile {
+    request: ManagedFileRequest,
+}
+
+impl SystemFile {
+    pub(crate) fn new(path: PathBuf, content: String, owner: &str, group: &str, mode: u32) -> Self {
+        Self {
+            request: ManagedFileRequest {
+                phase: ManagedFilePhase::default(),
+                path,
+                content: Some(content),
+                owner: Some(owner.to_string()),
+                group: Some(group.to_string()),
+                mode: Some(mode),
+                state: ManagedState::Present,
+                replace: false,
+                notify: vec![],
+                origin: ResourceOrigin {
+                    config: PathBuf::new(),
+                    config_root: PathBuf::new(),
+                    environment: vec![],
+                    source: None,
+                },
+                rendered_empty: false,
+                block: None,
+                inspection: None,
+            },
+        }
+    }
+
+    /// Compare the file on disk with its content, owner, group, and mode:
+    /// `Noop` when they match, `Create` when it is missing, `Update` when it
+    /// differs, and `Unknown` when something other than a regular file is there.
+    pub(crate) fn inspect(&mut self) -> Result<ResourceAction> {
+        inspect_paths(std::slice::from_mut(&mut self.request), &mut [])?;
+        Ok(self.request.plan()?.action)
+    }
+
+    /// Fail with the reason if the write would be refused, such as a
+    /// directory at the path, without changing anything.
+    pub(crate) fn check_writable(&mut self) -> Result<()> {
+        if self.request.inspection.is_none() {
+            self.inspect()?;
+        }
+        self.request.operation().map(|_| ())
+    }
+
+    /// Write the file if [`Self::inspect`] found it different. Returns whether
+    /// anything changed.
+    pub(crate) fn write(&mut self) -> Result<bool> {
+        if self.request.inspection.is_none() {
+            self.inspect()?;
+        }
+        let Some(action) = self.request.operation()? else {
+            return Ok(false);
+        };
+        PrivilegedPlan {
+            actions: vec![action],
+        }
+        .run()?;
+        Ok(true)
+    }
 }
 
 /// How a step treats an owner or group that no `[bootstrap.users]` or
@@ -1253,29 +1330,17 @@ fn missing_principals(
                     path.display()
                 );
             }
-            match accounts
-                .and_then(|accounts| accounts.users.iter().find(|request| request.name == owner))
+            if user_must_exist(
+                "managed system files require owner",
+                owner,
+                accounts,
+                allow_pending_accounts,
+            )? && lookup_user(owner)?.is_none()
             {
-                Some(request) if request.state == super::accounts::AccountState::Absent => bail!(
-                    "managed system files require owner '{owner}', but that bootstrap user is absent"
-                ),
-                Some(request)
-                    if allow_pending_accounts
-                        && request.plan().action == ResourceAction::Unknown =>
-                {
-                    bail!(
-                        "managed system files require owner '{owner}', but that bootstrap user cannot be safely converged"
-                    )
-                }
-                Some(_) if allow_pending_accounts => {}
-                Some(_) | None => {
-                    if lookup_user(owner)?.is_none() {
-                        missing.push(format!(
-                            "user '{owner}' does not exist; managed {kind} {} names it as its owner",
-                            path.display()
-                        ));
-                    }
-                }
+                missing.push(format!(
+                    "user '{owner}' does not exist; managed {kind} {} names it as its owner",
+                    path.display()
+                ));
             }
         }
         if let Some(group) = group {
@@ -1285,29 +1350,17 @@ fn missing_principals(
                     path.display()
                 );
             }
-            match accounts
-                .and_then(|accounts| accounts.groups.iter().find(|request| request.name == group))
+            if group_must_exist(
+                "managed system files require group",
+                group,
+                accounts,
+                allow_pending_accounts,
+            )? && lookup_group(group)?.is_none()
             {
-                Some(request) if request.state == super::accounts::AccountState::Absent => bail!(
-                    "managed system files require group '{group}', but that bootstrap group is absent"
-                ),
-                Some(request)
-                    if allow_pending_accounts
-                        && request.plan().action == ResourceAction::Unknown =>
-                {
-                    bail!(
-                        "managed system files require group '{group}', but that bootstrap group cannot be safely converged"
-                    )
-                }
-                Some(_) if allow_pending_accounts => {}
-                Some(_) | None => {
-                    if lookup_group(group)?.is_none() {
-                        missing.push(format!(
-                            "group '{group}' does not exist; managed {kind} {} names it as its group",
-                            path.display()
-                        ));
-                    }
-                }
+                missing.push(format!(
+                    "group '{group}' does not exist; managed {kind} {} names it as its group",
+                    path.display()
+                ));
             }
         }
     }
@@ -1347,6 +1400,91 @@ fn check_principals(
     _missing: MissingPrincipals,
 ) -> Result<()> {
     validate_principals(files, directories, accounts, allow_pending_accounts)
+}
+
+/// Check that the account `name` exists, or, with `allow_pending_accounts`,
+/// that `[bootstrap.users]` declares it and this run can create it. `needs`
+/// begins the error, such as "managed system files require owner".
+#[cfg(unix)]
+pub(crate) fn validate_user(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    if user_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_user(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
+    Ok(())
+}
+
+/// Whether the user `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.users]` declares it and this run can
+/// create it. A bootstrap user that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn user_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
+    match accounts.and_then(|accounts| accounts.users.iter().find(|request| request.name == name)) {
+        Some(request) if request.state == super::accounts::AccountState::Absent => {
+            bail!("{needs} '{name}', but that bootstrap user is absent")
+        }
+        Some(request)
+            if allow_pending_accounts && request.plan().action == ResourceAction::Unknown =>
+        {
+            bail!("{needs} '{name}', but that bootstrap user cannot be safely converged")
+        }
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
+    }
+}
+
+/// [`validate_user`] for a group in `[bootstrap.groups]`.
+#[cfg(unix)]
+pub(crate) fn validate_group(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    if group_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_group(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
+    Ok(())
+}
+
+/// Whether the group `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.groups]` declares it and this run can
+/// create it. A bootstrap group that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn group_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
+    match accounts.and_then(|accounts| accounts.groups.iter().find(|request| request.name == name))
+    {
+        Some(request) if request.state == super::accounts::AccountState::Absent => {
+            bail!("{needs} '{name}', but that bootstrap group is absent")
+        }
+        Some(request)
+            if allow_pending_accounts && request.plan().action == ResourceAction::Unknown =>
+        {
+            bail!("{needs} '{name}', but that bootstrap group cannot be safely converged")
+        }
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
+    }
 }
 
 #[cfg(not(unix))]

@@ -1,9 +1,9 @@
 ---
-description: "Declare macOS LaunchAgents in mise.toml, then write and load them into your login session with launchctl."
-socialDescription: "Declare macOS LaunchAgents in mise.toml and load them with launchctl."
+description: "Declare macOS LaunchAgents and LaunchDaemons in mise.toml, then write and load them with launchctl."
+socialDescription: "Declare macOS LaunchAgents and LaunchDaemons in mise.toml and load them with launchctl."
 ---
 
-# macOS LaunchAgents
+# macOS LaunchAgents and LaunchDaemons
 
 Declare LaunchAgents for your macOS user in `[bootstrap.macos.launchd.agents]`.
 [`mise bootstrap`](/bootstrap.html), or
@@ -16,6 +16,9 @@ single declaration, use a [user service](/bootstrap/services.html#user-services)
 instead. Use a LaunchAgent when you need launchd features such as calendar
 schedules, launch events, queue directories, a process type, or resource limits.
 A name cannot be declared in both places, because both write the same plist.
+
+For a program that runs at boot, as root or a service account, without anyone
+logged in, declare a [LaunchDaemon](#launchdaemons) instead.
 
 ## Example
 
@@ -192,8 +195,8 @@ across files. An agent that fails validation or whose template fails to render
 is reported with a warning and skipped, and the other agents still apply.
 
 mise manages only plists in `~/Library/LaunchAgents` whose label starts with
-`dev.mise.`. It does not touch other agents, and system daemons in
-`/Library/LaunchDaemons` are not supported.
+`dev.mise.`. It does not touch other agents. Daemons in
+`/Library/LaunchDaemons` are declared [separately](#launchdaemons).
 
 ## Remove an agent
 
@@ -282,10 +285,113 @@ instead. `launchctl print` shows the job's state, its last exit status, and the 
 and arguments launchd runs. A program that works in your terminal but fails
 here usually needs an absolute path or a variable in `environment`.
 
+## LaunchDaemons
+
+A LaunchDaemon runs in launchd's system domain: launchd loads it at boot,
+without anyone logged in, and runs its program as root or as the account in
+`user`. The program starts at boot only with `run_at_load` (or `keep_alive`);
+otherwise it starts on its trigger, such as `start_interval`. Use one for a server or
+a CI runner on a Mac that nobody logs in to. Declare it in
+`[bootstrap.macos.launchd.daemons]` with the same keys as an agent, plus
+`user`, `group`, and `requires_paths`:
+
+```toml
+[bootstrap.macos.launchd.daemons."ci.actions-runner"]
+user = "mise-ci"
+group = "mise-ci"
+program = "/opt/mise-ci/actions-runner/run.sh"
+working_directory = "/opt/mise-ci/actions-runner"
+environment = { HOME = "/opt/mise-ci/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+run_at_load = true
+keep_alive = true
+stdout_path = "/opt/mise-ci/log/actions-runner.log"
+stderr_path = "/opt/mise-ci/log/actions-runner.log"
+# load it only once the runner is registered
+requires_paths = ["/opt/mise-ci/actions-runner/.runner"]
+```
+
+[`mise bootstrap`](/bootstrap.html), or
+[`mise bootstrap macos launchd-daemons apply`](/cli/bootstrap/macos/launchd-daemons/apply.html),
+writes `/Library/LaunchDaemons/dev.mise.ci.actions-runner.plist`, owned by
+`root:wheel` with mode `0644` (launchd refuses a daemon plist that anyone else
+can write), and loads it with `launchctl bootstrap system`. Writing the plist
+and running `launchctl` need root, so mise asks for `sudo`, and only when a
+daemon has to change: a loaded daemon whose plist matches is left alone. The
+plist is written through the same privileged helper as
+[`[bootstrap.files]`](/bootstrap/files.html).
+
+```sh
+mise bootstrap macos launchd-daemons status            # state of each daemon
+mise bootstrap macos launchd-daemons status --json     # the same, as JSON
+mise bootstrap macos launchd-daemons status --missing  # exit 1 if any daemon differs from the config
+mise bootstrap macos launchd-daemons apply --dry-run   # print the commands
+mise bootstrap macos launchd-daemons apply             # apply after a confirmation prompt
+```
+
+Status reports each daemon as `loaded`, `unloaded`, `differs` (the plist's
+content, owner, or mode does not match), `missing`, or `waiting` (see below).
+launchd reads a plist only when it loads the job, so when the plist changes,
+apply runs `launchctl bootout system/<label>`, waits until the job is gone,
+writes the plist, and loads it again. If a run stops partway, the daemon is
+left unloaded, and the next run loads it. An unloaded daemon is enabled with
+`launchctl enable` and loaded with `launchctl bootstrap`, and
+`kickstart = true` runs `launchctl kickstart` after that. Unloading stops the
+daemon's running process.
+
+### Who it runs as
+
+`user` and `group` write `UserName` and `GroupName`. Without `user` the daemon
+runs as root; without `group` it runs with the user's primary group. The
+account must exist before mise loads the daemon: apply, and the dry run,
+stop with an error that names the daemon when it does not.
+[`[bootstrap.users]` and `[bootstrap.groups]`](/bootstrap/accounts.html) create
+accounts only on Linux, so on macOS create a service account beforehand, for
+example in a [hook](/bootstrap.html#hooks) that runs before packages.
+
+A daemon gets neither your environment nor your home directory. Its
+`program`, `working_directory`, `stdout_path`, `stderr_path`, and
+`queue_directories` must be absolute paths: mise does not expand `~` for a
+daemon, and rejects a value that starts with `~` or is relative.
+
+### Wait for a file before loading {#requires-paths}
+
+A daemon with `keep_alive = true` whose program is not installed yet would be
+restarted over and over. `requires_paths` lists absolute paths that must all
+exist before mise writes and loads the daemon. Until then, status reports it as
+`waiting for <path>`, apply leaves it alone, and it does not count as missing
+for `--missing`. Run apply again once the path exists, for example at the end
+of the script that installs the program. A path the current user cannot see is
+checked with `sudo`, but only for a daemon that has to change: one that is
+already loaded with a matching plist is reported as `loaded` without checking.
+
+`requires_paths` is checked only by mise. It is not written to the plist, so
+once the daemon is loaded, launchd keeps running it even if a path goes away.
+
+### Remove a daemon
+
+Deleting a declaration leaves the daemon installed and loaded, and
+`mise bootstrap unapply` does not remove daemons. To remove one:
+
+```sh
+sudo launchctl bootout system/dev.mise.ci.actions-runner
+sudo rm /Library/LaunchDaemons/dev.mise.ci.actions-runner.plist
+```
+
+Daemons merge across configs, render templates, and are skipped on other
+platforms the same way as agents. To see why one is not running, use
+`sudo launchctl print system/dev.mise.ci.actions-runner`.
+
+| Key              | plist key     | Notes                                                       |
+| ---------------- | ------------- | ----------------------------------------------------------- |
+| `user`           | `UserName`    | Root when unset                                             |
+| `group`          | `GroupName`   | The user's primary group when unset                         |
+| `requires_paths` | Not written   | Absolute paths that must exist before mise loads the daemon |
+| Any agent key    | As for agents | `~` is not expanded                                         |
+
 ## See also
 
-- [Bootstrap](/bootstrap.html#how-it-runs) for where agents fall in the run
-  order.
+- [Bootstrap](/bootstrap.html#how-it-runs) for where agents and daemons fall
+  in the run order.
 - [Services](/bootstrap/services.html) for background programs declared once
   for every platform.
 - [macOS defaults](/bootstrap/macos-defaults.html) for user preferences.

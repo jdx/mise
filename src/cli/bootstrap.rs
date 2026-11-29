@@ -47,7 +47,8 @@ use crate::ui::table::MiseTable;
 /// 2. `files` with `phase = "pre-packages"`, then built-in `packages`
 /// 3. The remaining `files`, then `services`, `firewall`, and `compose`
 /// 4. `repos`, then `dotfiles`
-/// 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+/// 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+///    `macos-launchd-daemons`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
 /// 7. `tools`
 /// 8. Plugin `packages`, then user `services` with `requires_tools = true`
@@ -284,6 +285,8 @@ enum BootstrapPart {
     Settings,
     #[usage(name = "macos-launchd-agents", alias = "launchd")]
     Launchd,
+    #[usage(name = "macos-launchd-daemons")]
+    LaunchdDaemons,
     #[usage(name = "linux-systemd-units", alias = "systemd")]
     Systemd,
     User,
@@ -295,7 +298,7 @@ enum BootstrapPart {
 impl BootstrapPart {
     // Keep this in sync with every enum variant. `--only` computes a
     // complement from ALL, so an omitted variant would always run.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Plugins,
         Self::Packages,
         Self::Accounts,
@@ -309,6 +312,7 @@ impl BootstrapPart {
         Self::Defaults,
         Self::Settings,
         Self::Launchd,
+        Self::LaunchdDaemons,
         Self::Systemd,
         Self::User,
         Self::Tools,
@@ -714,8 +718,9 @@ enum Commands {
 ///
 /// Lists secret inputs, packages, accounts, files and directories, services,
 /// the firewall, Compose projects, repositories, dotfiles, shell activation,
-/// macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-/// and the system dependencies of those tools, without changing anything.
+/// macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+/// login shell, `[tools]`, and the system dependencies of those tools, without
+/// changing anything.
 /// Checking dotfiles can render trusted templates, which may run `exec()`.
 /// `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 ///
@@ -755,9 +760,9 @@ struct BootstrapStatus {
 /// the firewall, Compose projects, and Git repositories, in dependency order.
 /// Hooks are listed with the action `run`, since a command cannot be diffed;
 /// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-/// activation, macOS defaults, LaunchAgents, systemd user units, the login
-/// shell, tools, and the `bootstrap` task are not planned; preview the whole
-/// run with `mise bootstrap --dry-run`.
+/// activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+/// units, the login shell, tools, and the `bootstrap` task are not planned;
+/// preview the whole run with `mise bootstrap --dry-run`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1732,7 +1737,7 @@ struct BootstrapReposStatus {
     missing: bool,
 }
 
-/// Manage macOS preferences and LaunchAgents from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
+/// Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 struct BootstrapMacos {
@@ -1745,6 +1750,8 @@ enum BootstrapMacosCommands {
     Defaults(BootstrapMacosDefaults),
     #[usage(name = "launchd-agents", alias = "launchd")]
     LaunchdAgents(BootstrapLaunchd),
+    #[usage(name = "launchd-daemons")]
+    LaunchdDaemons(BootstrapLaunchdDaemons),
 }
 
 /// Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -1888,6 +1895,50 @@ struct BootstrapLaunchdStatus {
     json: bool,
 
     /// Exit with status 1 if any LaunchAgent differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+///
+/// Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+/// by root:wheel with mode 0644, and loads it into the system domain, so it
+/// runs at boot without anyone logged in. Writing the plist and running
+/// `launchctl` need root, so mise asks for sudo, but only when a daemon has to
+/// change. A loaded daemon whose plist matches is left alone.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapLaunchdDaemons {
+    #[usage(subcommand)]
+    command: BootstrapLaunchdDaemonsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapLaunchdDaemonsCommands {
+    Apply(BootstrapLaunchdDaemonsApply),
+    Status(BootstrapLaunchdDaemonsStatus),
+}
+
+/// Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of the configured LaunchDaemons
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -2131,13 +2182,22 @@ impl Bootstrap {
             return self.run_from().await;
         }
         if let Some(mut command) = self.command.take() {
-            // `mise bootstrap --dry-run settings apply` must not write settings.
-            if self.dry_run
-                && let Commands::Settings(BootstrapSettings {
-                    command: BootstrapSettingsCommands::Apply(apply),
-                }) = &mut command
-            {
-                apply.dry_run = true;
+            // `mise bootstrap --dry-run settings apply` must not write settings,
+            // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
+            // files.
+            if self.dry_run {
+                match &mut command {
+                    Commands::Settings(BootstrapSettings {
+                        command: BootstrapSettingsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
+                    Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::LaunchdDaemons(BootstrapLaunchdDaemons {
+                                command: BootstrapLaunchdDaemonsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    _ => {}
+                }
             }
             return command.run().await;
         }
@@ -2728,6 +2788,32 @@ impl Bootstrap {
                 if let Some(reason) = report.skipped_reason {
                     follow_up
                         .add_skipped(format!("launchd: {requested} agent(s) skipped ({reason})"));
+                }
+            }
+        }
+
+        if skip.contains(&BootstrapPart::LaunchdDaemons) {
+            debug!("bootstrap: launchd daemons skipped");
+        } else {
+            let daemons = system::launchd_daemons_from_config(&config);
+            if daemons.is_empty() {
+                debug!("bootstrap: no [bootstrap.macos.launchd.daemons] configured, skipping");
+            } else {
+                info!("bootstrap: launchd daemons");
+                let requested = daemons.len();
+                // A daemon's user may come from [bootstrap.users], which
+                // step 1 created, or will create when this is a dry run.
+                let report = install::apply_launchd_daemons_with_report(
+                    daemons,
+                    configured_accounts.as_ref(),
+                    allow_pending_accounts,
+                    self.dry_run,
+                    self.yes,
+                )
+                .await?;
+                if let Some(reason) = report.skipped_reason {
+                    follow_up
+                        .add_skipped(format!("launchd: {requested} daemon(s) skipped ({reason})"));
                 }
             }
         }
@@ -4809,6 +4895,7 @@ fn bootstrap_part_name(part: &BootstrapPart) -> String {
         BootstrapPart::Shell => "mise-shell-activate".to_string(),
         BootstrapPart::Defaults => "macos-defaults".to_string(),
         BootstrapPart::Launchd => "macos-launchd-agents".to_string(),
+        BootstrapPart::LaunchdDaemons => "macos-launchd-daemons".to_string(),
         BootstrapPart::Systemd => "linux-systemd-units".to_string(),
         part => format!("{part:?}").to_kebab_case(),
     }
@@ -4939,6 +5026,7 @@ impl BootstrapStatus {
         self.collect_shell(config, &mut report)?;
         self.collect_defaults(config, &mut report).await?;
         self.collect_launchd(config, &mut report).await?;
+        self.collect_launchd_daemons(config, &mut report).await?;
         self.collect_systemd(config, &mut report).await?;
         self.collect_user(config, &mut report)?;
         self.collect_tools(config, &mut report).await?;
@@ -5648,6 +5736,63 @@ impl BootstrapStatus {
         report.json.insert(
             "launchd".to_string(),
             json!({ "available": true, "agents": json_entries }),
+        );
+        Ok(())
+    }
+
+    async fn collect_launchd_daemons(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let daemons = system::launchd_daemons_from_config(config);
+        if daemons.is_empty() {
+            report
+                .json
+                .insert("launchd_daemons".to_string(), json!({ "daemons": [] }));
+            return Ok(());
+        }
+        if !system::launchd::is_available() {
+            let reason = system::launchd::unavailable_reason();
+            for req in &daemons {
+                report.row(
+                    "launchd-daemon",
+                    req.name().to_string(),
+                    req.label().to_string(),
+                    format!("skipped ({reason})"),
+                    false,
+                );
+            }
+            report.json.insert(
+                "launchd_daemons".to_string(),
+                json!({
+                    "available": false,
+                    "reason": reason,
+                    "daemons": daemons.iter().map(|req| {
+                        json!({
+                            "name": req.name(),
+                            "label": req.label(),
+                            "state": "skipped",
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+            );
+            return Ok(());
+        }
+        let mut json_entries = vec![];
+        for s in system::launchd_daemons::status(&daemons).await? {
+            report.row(
+                "launchd-daemon",
+                s.request.name().to_string(),
+                s.path.display().to_string(),
+                s.state.to_string(),
+                s.state.is_pending(),
+            );
+            json_entries.push(launchd_daemon_json(&s));
+        }
+        report.json.insert(
+            "launchd_daemons".to_string(),
+            json!({ "available": true, "daemons": json_entries }),
         );
         Ok(())
     }
@@ -6491,6 +6636,7 @@ impl BootstrapMacos {
         match self.command {
             BootstrapMacosCommands::Defaults(cmd) => cmd.run().await,
             BootstrapMacosCommands::LaunchdAgents(cmd) => cmd.run().await,
+            BootstrapMacosCommands::LaunchdDaemons(cmd) => cmd.run().await,
         }
     }
 }
@@ -6640,6 +6786,123 @@ impl BootstrapLaunchdStatus {
         }
         Ok(())
     }
+}
+
+impl BootstrapLaunchdDaemons {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapLaunchdDaemonsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapLaunchdDaemonsCommands::Status(cmd) => cmd.run().await,
+        }
+    }
+}
+
+impl BootstrapLaunchdDaemonsApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap(
+            "bootstrap macos launchd-daemons apply",
+            self.dry_run,
+            self.run_inner(),
+        )
+        .await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        // This command does not create accounts, so a daemon's user must exist.
+        let accounts = system::accounts::prepare_requests_from_config(&config)?;
+        install::apply_launchd_daemons_with_report(
+            daemons,
+            Some(&accounts),
+            false,
+            self.dry_run,
+            self.yes,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+impl BootstrapLaunchdDaemonsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        let mut any_missing = false;
+        let mut rows: Vec<Vec<String>> = vec![];
+        let mut json_out = serde_json::Map::new();
+        if !daemons.is_empty() {
+            if !system::launchd::is_available() {
+                let reason = system::launchd::unavailable_reason();
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": false, "reason": reason }),
+                    );
+                } else {
+                    for req in &daemons {
+                        rows.push(vec![
+                            req.name().to_string(),
+                            req.label().to_string(),
+                            "".to_string(),
+                            format!("skipped ({reason})"),
+                        ]);
+                    }
+                }
+            } else {
+                let mut json_entries = vec![];
+                for s in system::launchd_daemons::status(&daemons).await? {
+                    any_missing |= s.state.is_pending();
+                    if self.json {
+                        json_entries.push(launchd_daemon_json(&s));
+                    } else {
+                        rows.push(vec![
+                            s.request.name().to_string(),
+                            s.request.label().to_string(),
+                            s.path.display().to_string(),
+                            s.state.to_string(),
+                        ]);
+                    }
+                }
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": true, "daemons": json_entries }),
+                    );
+                }
+            }
+        }
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
+        } else if rows.is_empty() {
+            info!("nothing configured in [bootstrap.macos.launchd.daemons]");
+        } else {
+            let mut table = MiseTable::new(false, &["Name", "Label", "Path", "State"]);
+            for row in rows {
+                table.add_row(row);
+            }
+            table.print()?;
+        }
+        if self.missing && any_missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+fn launchd_daemon_json(status: &system::launchd_daemons::LaunchdDaemonStatus) -> serde_json::Value {
+    let waiting_for = match &status.state {
+        system::launchd_daemons::LaunchdDaemonState::Waiting(path) => Some(path),
+        _ => None,
+    };
+    json!({
+        "name": status.request.name(),
+        "label": status.request.label(),
+        "path": status.path,
+        "loaded": status.loaded,
+        "state": status.state.as_str(),
+        "waiting_for": waiting_for,
+    })
 }
 
 impl BootstrapSystemd {
