@@ -340,3 +340,61 @@ assert_fail_contains "mise trust .tlink 2>&1" "approve the file it leads to inst
 assert_contains "mise trust '$(pwd -P)/scripts/tplain.sh' 2>&1" "mise trusted"
 assert_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
 assert_contains "mise run tdeploy x" "ran x"
+
+# A TOML include counts only as task discovery would load it: until it is trusted on
+# its own, the task it declares is not loaded, so a dot-named link that task names
+# is judged as config by its name and refused.
+mkdir -p "$HOME/workdir/included/scripts"
+cd "$HOME/workdir/included" || exit 1
+write_script scripts/inc.sh inc
+ln -s scripts/inc.sh .inclink
+cat <<'TOML' >mise.toml
+[task_config]
+includes = ["tasks.toml"]
+TOML
+cat <<'TOML' >tasks.toml
+[inc]
+file = ".inclink"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise trust .inclink 2>&1" "approve the file it leads to instead"
+mise trust tasks.toml
+assert_contains "mise trust .inclink 2>&1" "mise trusted"
+assert_contains "mise run inc x" "ran x"
+
+# A trusted TOML task file in a task directory declares tasks as a config does, so the
+# dot-named link one of them names is approved as that task's script.
+mkdir -p "$HOME/workdir/tasktoml/scripts" "$HOME/workdir/tasktoml/mise-tasks"
+cd "$HOME/workdir/tasktoml" || exit 1
+write_script scripts/dirtask.sh dirtask
+ln -s scripts/dirtask.sh .dirlink
+cat <<'TOML' >mise.toml
+[tasks.build]
+run = "echo build"
+TOML
+cat <<'TOML' >mise-tasks/more.toml
+[dirtask]
+file = ".dirlink"
+TOML
+mise trust mise.toml
+mise trust mise-tasks/more.toml
+assert_contains "mise trust .dirlink 2>&1" "mise trusted"
+assert_contains "mise run dirtask x" "ran x"
+
+# So does one in a directory that `task_config.includes` names.
+mkdir -p ci-tasks
+write_script scripts/citask.sh citask
+ln -s scripts/citask.sh .cilink
+cat <<'TOML' >>mise.toml
+
+[task_config]
+includes = ["ci-tasks"]
+TOML
+cat <<'TOML' >ci-tasks/ci.toml
+[citask]
+file = ".cilink"
+TOML
+mise trust mise.toml
+mise trust ci-tasks/ci.toml
+assert_contains "mise trust .cilink 2>&1" "mise trusted"
+assert_contains "mise run citask x" "ran x"

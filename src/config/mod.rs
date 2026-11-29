@@ -8441,38 +8441,15 @@ fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
 /// Loading the config renders its `[vars]` and `[env]`, and loading its tasks renders their
 /// descriptions, sources and directories. A template can run a command (`exec()`), and approving
 /// one file must not run what a trusted config says. So the config files are only parsed, and
-/// this compares only what needs no rendering: a task's literal `file` in a config or in a TOML
-/// file of `task_config.includes`, and the executables in the task directories those includes, or
-/// the default ones, name. Anything templated is left out, and a script it names is judged by its
-/// name, as before; so is one that only a task template's `file` names.
+/// this compares only what needs no rendering: a task's literal `file` in a config, in a TOML
+/// file of `task_config.includes` or in a TOML task file of a task directory, and the executables
+/// in the task directories those includes, or the default ones, name. A TOML task file counts only
+/// if discovery would load it, trusted and within the size limit. Anything templated is left out,
+/// and a script it names is judged by its name, as before; so is one that only a task template's
+/// `file` names.
 pub async fn is_declared_task_script(path: &Path) -> bool {
     let Ok(path) = path.absolutize().map(|path| path.into_owned()) else {
         return false;
-    };
-    let names = |file: &Path, root: &Path| {
-        let file_str = file.to_string_lossy();
-        if contains_template_syntax(&file_str) {
-            return false;
-        }
-        let file = file::replace_path(file_str.as_ref());
-        let file = if file.is_absolute() {
-            file
-        } else {
-            root.join(file)
-        };
-        file.absolutize().is_ok_and(|file| file == path)
-    };
-    let names_in_toml = |toml_file: &Path, root: &Path| {
-        let Ok(raw) = file::read_to_string(toml_file) else {
-            return false;
-        };
-        toml::from_str::<config_file::mise_toml::Tasks>(&raw).is_ok_and(|tasks| {
-            tasks
-                .0
-                .values()
-                .filter_map(|task| task.file.as_deref())
-                .any(|file| names(file, root))
-        })
     };
     let mut config_files = vec![];
     for cf_path in load_config_paths(&DEFAULT_CONFIG_FILENAMES, false) {
@@ -8491,7 +8468,7 @@ pub async fn is_declared_task_script(path: &Path) -> bool {
             .tasks()
             .iter()
             .filter_map(|task| task.file.as_deref())
-            .any(|file| names(file, &root))
+            .any(|file| task_file_names_script(file, &root, &path))
         {
             return true;
         }
@@ -8518,11 +8495,13 @@ pub async fn is_declared_task_script(path: &Path) -> bool {
             };
             if include.is_file() {
                 if include.extension().is_some_and(|ext| ext == "toml")
-                    && names_in_toml(&include, &root)
+                    && task_toml_names_script(&include, &root, &path)
                 {
                     return true;
                 }
-            } else if is_discovered_task_script(&include, &path) {
+            } else if is_discovered_task_script(&include, &path)
+                || task_dir_toml_names_script(&include, &root, &path)
+            {
                 return true;
             }
         }
@@ -8533,18 +8512,88 @@ pub async fn is_declared_task_script(path: &Path) -> bool {
         .unwrap_or_default()
         .into_iter()
         .filter(|dir| !roots_with_includes.contains(dir))
-        .flat_map(|dir| {
+        .flat_map(|root| {
             default_task_includes()
                 .into_iter()
-                .map(move |i| dir.join(i))
+                .map(move |i| (root.join(i), root.clone()))
         })
-        .chain([dirs::CONFIG.join("tasks")]);
-    for dir in default_dirs {
-        if is_discovered_task_script(&dir, &path) {
+        .chain([(
+            dirs::CONFIG.join("tasks"),
+            env::MISE_GLOBAL_CONFIG_ROOT.to_path_buf(),
+        )]);
+    for (dir, root) in default_dirs {
+        if is_discovered_task_script(&dir, &path) || task_dir_toml_names_script(&dir, &root, &path)
+        {
             return true;
         }
     }
     false
+}
+
+/// Whether a task's `file`, as written, names `path`, an absolute path. Relative to `root`, the
+/// config root the task runs from. A templated `file` names nothing here: it is not rendered.
+fn task_file_names_script(file: &Path, root: &Path, path: &Path) -> bool {
+    let file_str = file.to_string_lossy();
+    if contains_template_syntax(&file_str) {
+        return false;
+    }
+    let file = file::replace_path(file_str.as_ref());
+    let file = if file.is_absolute() {
+        file
+    } else {
+        root.join(file)
+    };
+    file.absolutize().is_ok_and(|file| file == path)
+}
+
+/// Whether a task in `toml_file`, a TOML task file that task discovery would load with
+/// `config_root` `root`, has a literal `file` naming `path`. The file counts only as discovery
+/// would load it: within the config size limit and, where discovery checks trust, trusted as the
+/// content read. Nothing prompts; a file that would need a prompt does not count. The tasks are
+/// parsed, not rendered.
+fn task_toml_names_script(toml_file: &Path, root: &Path, path: &Path) -> bool {
+    let Ok(needs_trust) = task_include_needs_trust(toml_file, true) else {
+        return false;
+    };
+    let Ok(raw) = file::read_config_to_string(toml_file) else {
+        return false;
+    };
+    if needs_trust
+        && (config_file::refuse_config_through_parent_dir_out_of_link(toml_file).is_err()
+            || !config_file::is_path_trusted_for_content(toml_file, &raw))
+    {
+        return false;
+    }
+    toml::from_str::<config_file::mise_toml::Tasks>(&raw).is_ok_and(|tasks| {
+        tasks
+            .0
+            .values()
+            .filter_map(|task| task.file.as_deref())
+            .any(|file| task_file_names_script(file, root, path))
+    })
+}
+
+/// [`task_toml_names_script`] for the TOML task files that listing the task directory `dir`
+/// finds, as `load_tasks_includes` finds them: below no hidden directory, not excluded, and not
+/// named like a mise config.
+fn task_dir_toml_names_script(dir: &Path, root: &Path, path: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let excludes = Settings::get()
+        .task
+        .disable_paths
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let Ok(files) = collect_task_files_within(dir, &excludes, None) else {
+        return false;
+    };
+    files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
+        .filter(|p| !is_mise_config_file_in_task_include(dir, p))
+        .any(|p| task_toml_names_script(p, root, path))
 }
 
 /// Whether listing the task directory `dir` finds `path` as a file task, by the rules of
@@ -10130,15 +10179,20 @@ async fn load_task_sources_from_configs(
 }
 
 fn trust_check_task_include(path: &Path, require_trust: bool) -> Result<()> {
-    // A TOML task file over the size limit is refused by the loader anyway;
-    // refuse it here, before the trust check below reads it whole.
-    if path.extension().is_some_and(|e| e == "toml") {
-        file::ensure_config_file_size(path)?;
-    }
-    if require_trust && !is_global_task_include_path(path) && task_include_requires_trust(path) {
+    if task_include_needs_trust(path, require_trust)? {
         trust_check(path)?;
     }
     Ok(())
+}
+
+/// Whether the task include `path` needs [`trust_check`] before it loads. Fails for a TOML task
+/// file over the size limit, which the loader refuses anyway; refusing it here keeps the trust
+/// check from reading it whole.
+fn task_include_needs_trust(path: &Path, require_trust: bool) -> Result<bool> {
+    if path.extension().is_some_and(|e| e == "toml") {
+        file::ensure_config_file_size(path)?;
+    }
+    Ok(require_trust && !is_global_task_include_path(path) && task_include_requires_trust(path))
 }
 
 /// Paranoid mode binds a project config's trust to its content, so a remote task file or task
