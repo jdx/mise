@@ -300,6 +300,22 @@ pub async fn plan(
             plan.add_dependency(&id, dependency)?;
         }
     }
+    // Spotlight indexing. A probe that fails plans as unknown, so a dry run
+    // that builds this plan reaches the warning bootstrap gives for it
+    // instead of stopping.
+    if super::spotlight::is_available()
+        && let Some(indexing) = super::spotlight::indexing_from_config(config)?
+    {
+        match super::spotlight::status(indexing) {
+            Ok(status) => plan.insert(status.plan())?,
+            Err(err) => plan.insert(ResourcePlan::new(
+                super::spotlight::resource_id(),
+                format!("unknown ({err})"),
+                super::spotlight::on_off(indexing),
+                ResourceAction::Unknown,
+            ))?,
+        }
+    }
     // Validate dependency references and cycles even when callers only need JSON.
     plan.output()?;
     Ok(plan)
@@ -348,11 +364,20 @@ pub async fn add_repos_and_hooks(
         .filter(|id| late_names.contains(id))
         .cloned()
         .collect::<Vec<_>>();
+    // macOS host settings run in the defaults step, after repos and dotfiles,
+    // between the `defaults` hooks
+    let is_macos_host = |id: &ResourceId| matches!(id.kind.as_str(), "spotlight");
+    let macos_host = plan
+        .ids()
+        .filter(|id| is_macos_host(id))
+        .cloned()
+        .collect::<Vec<_>>();
     // accounts, files, services, the firewall, and Compose all run before repos
     let earlier = plan
         .ids()
         .filter(|id| id.kind != "package" || builtin_packages.contains(id))
         .filter(|id| !late_names.contains(id))
+        .filter(|id| !is_macos_host(id))
         .cloned()
         .collect::<Vec<_>>();
     // post-package files, services, the firewall, and Compose follow the
@@ -390,6 +415,11 @@ pub async fn add_repos_and_hooks(
             order_after(plan, repo, resource)?;
         }
     }
+    for resource in &macos_host {
+        for predecessor in earlier.iter().chain(&repos) {
+            order_after(plan, resource, predecessor)?;
+        }
+    }
     // plugin packages run after tools, so after everything planned here
     let plugin_packages = plan
         .ids()
@@ -397,12 +427,17 @@ pub async fn add_repos_and_hooks(
         .cloned()
         .collect::<Vec<_>>();
     for package in &plugin_packages {
-        for resource in earlier.iter().chain(&repos) {
+        for resource in earlier.iter().chain(&repos).chain(&macos_host) {
             order_after(plan, package, resource)?;
         }
     }
     for service in &late {
-        for resource in earlier.iter().chain(&repos).chain(&plugin_packages) {
+        for resource in earlier
+            .iter()
+            .chain(&repos)
+            .chain(&macos_host)
+            .chain(&plugin_packages)
+        {
             order_after(plan, service, resource)?;
         }
     }
@@ -449,6 +484,7 @@ pub async fn add_repos_and_hooks(
             BootstrapHookPhase::PostPackages => pending.extend(packages.iter().cloned()),
             BootstrapHookPhase::PreRepos => pending.extend(earlier.iter().cloned()),
             BootstrapHookPhase::PostRepos => pending.extend(repos.iter().cloned()),
+            BootstrapHookPhase::PostDefaults => pending.extend(macos_host.iter().cloned()),
             BootstrapHookPhase::Final => {
                 // late user services run after every earlier hook
                 if let Some(last) = &previous {
@@ -483,6 +519,15 @@ pub async fn add_repos_and_hooks(
             BootstrapHookPhase::PreRepos => &repos,
             _ => &[],
         };
+        // the defaults step follows every hook up to `pre-defaults`, whether
+        // or not a `pre-defaults` hook is declared
+        if phase == BootstrapHookPhase::PreDefaults
+            && let Some(last) = &previous
+        {
+            for resource in &macos_host {
+                order_after(plan, resource, last)?;
+            }
+        }
         if let Some(last) = previous
             .as_ref()
             .filter(|last| Some(*last) != before_phase.as_ref())
