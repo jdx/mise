@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Settings};
 use crate::dirs;
 use crate::file;
 use crate::file::display_rel_path;
@@ -36,7 +36,7 @@ use serde_json::json;
 )]
 pub(crate) struct TasksLs {
     /// Only show global tasks
-    #[usage(short, long, overrides = ["local", "no_global"], verbatim_doc_comment)]
+    #[usage(short, long, overrides = ["local", "no_global", "include_global"], verbatim_doc_comment)]
     pub global: bool,
 
     /// Output in JSON format
@@ -46,12 +46,17 @@ pub(crate) struct TasksLs {
     /// Deprecated alias for --no-global
     ///
     /// Removed in mise 2027.7.0.
-    #[usage(short, long, overrides = ["global", "no_global"], verbatim_doc_comment)]
+    #[usage(short, long, overrides = ["global", "no_global", "include_global"], verbatim_doc_comment)]
     pub local: bool,
 
     /// Only show non-global tasks
-    #[usage(long, overrides = ["global", "local"], verbatim_doc_comment)]
+    #[usage(long, overrides = ["global", "local", "include_global"], verbatim_doc_comment)]
     pub no_global: bool,
+
+    /// Show global tasks alongside the project's tasks, even when
+    /// `task.ls_global` is `false`
+    #[usage(long, overrides = ["global", "local", "no_global"], verbatim_doc_comment)]
+    pub include_global: bool,
 
     /// Show all columns
     #[usage(short = 'x', long, verbatim_doc_comment)]
@@ -118,10 +123,11 @@ pub(crate) enum SortOrder {
 
 impl TasksLs {
     pub(super) fn merge(mut self, later: Self) -> Result<Self> {
-        if later.global || later.local || later.no_global {
+        if later.global || later.local || later.no_global || later.include_global {
             self.global = later.global;
             self.local = later.local;
             self.no_global = later.no_global;
+            self.include_global = later.include_global;
         }
         self.json |= later.json;
         self.extended |= later.extended;
@@ -149,6 +155,7 @@ impl TasksLs {
         self.global
             || self.local
             || self.no_global
+            || self.include_global
             || self.extended
             || self.all
             || self.complete
@@ -186,10 +193,20 @@ impl TasksLs {
 
         let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
 
-        let tasks = all_tasks
+        let visible = all_tasks
             .values()
             .filter(|t| self.hidden || !t.hide)
-            .filter(|t| !(self.local || self.no_global) || !t.global)
+            .collect::<Vec<&Task>>();
+        let global_hidden_by_default = self.hides_global_by_default(&visible);
+        let no_global = self.local || self.no_global || global_hidden_by_default;
+        let hidden_global = if global_hidden_by_default {
+            visible.iter().filter(|t| t.global).count()
+        } else {
+            0
+        };
+        let tasks = visible
+            .into_iter()
+            .filter(|t| !no_global || !t.global)
             .filter(|t| !self.global || t.global)
             .cloned()
             .sorted_by(|a, b| self.sort(a, b))
@@ -241,8 +258,26 @@ impl TasksLs {
             self.display_name_only(tasks)?;
         } else {
             self.display(tasks)?;
+            if hidden_global > 0 {
+                info!(
+                    "{hidden_global} global task{} hidden by task.ls_global, use --include-global to list them",
+                    if hidden_global == 1 { "" } else { "s" }
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Whether `task.ls_global = false` leaves global tasks out of this listing.
+    ///
+    /// A scope flag decides on its own, and completion and usage specs list every task the
+    /// shell can run. With no project task to show, such as outside a project, the global
+    /// tasks are listed anyway rather than an empty table.
+    fn hides_global_by_default(&self, visible: &[&Task]) -> bool {
+        !Settings::get().task.ls_global
+            && !(self.global || self.local || self.no_global || self.include_global)
+            && !(self.complete || self.usage)
+            && visible.iter().any(|t| !t.global)
     }
 
     fn display_name_only(&self, tasks: Vec<Task>) -> Result<()> {

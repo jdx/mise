@@ -4605,6 +4605,22 @@ Output that goes straight to the terminal (`raw`, `interactive`, or
 env = "MISE_TASK_LOGS"
 type = "Bool"
 
+[task.ls_global]
+default = true
+description = "List global tasks in `mise tasks ls` alongside the project's tasks."
+docs = """
+Set to `false` to leave global tasks (from `~/.config/mise/config.toml`,
+`~/.config/mise/tasks/`, and the system config) out of `mise tasks ls` and bare
+`mise tasks`, as if `--no-global` were passed. `--include-global` lists them
+for one invocation, and `--global` still lists only global tasks. When no
+project tasks exist, such as outside a project, global tasks are listed anyway.
+
+This affects listing only: global tasks still run with `mise run`, and they
+stay in shell completions and the `mise run` picker.
+"""
+env = "MISE_TASK_LS_GLOBAL"
+type = "Bool"
+
 [task.monorepo_depth]
 default = 5
 description = "Maximum directory depth for automatic monorepo discovery, which is deprecated."

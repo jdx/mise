@@ -22,6 +22,8 @@ See <https://mise.jdx.dev/tasks/task-discovery.html>
 
   Removed in mise 2027.7.0.
 - **`--no-global`** — Only show non-global tasks
+- **`--include-global`** — Show global tasks alongside the project's tasks, even when
+  `task.ls_global` is `false`
 - **`-x --extended`** — Show all columns
 - **`-a --all`** — Include tasks from every project in the monorepo, not only the current directory's hierarchy
 - **`--hidden`** — Show hidden tasks

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+cat >~/.config/mise/config.toml <<'TOML'
+[settings]
+task.ls_global = false
+
+[tasks.myglobal]
+run = 'echo myglobal'
+
+[tasks.otherglobal]
+run = 'echo otherglobal'
+TOML
+mkdir -p project
+cat >project/mise.toml <<'TOML'
+tasks.mylocal = { run = 'echo mylocal' }
+TOML
+
+cd project || exit 1
+
+# task.ls_global = false leaves global tasks out, and says how many it hid
+assert "mise tasks" "mylocal"
+assert "mise tasks ls" "mylocal"
+assert "mise tasks ls --name-only" "mylocal"
+assert_contains "mise tasks ls 2>&1" "2 global tasks hidden by task.ls_global, use --include-global to list them"
+assert_not_contains "mise tasks ls --json" "myglobal"
+
+# --include-global lists them again; --global and --no-global still work
+assert "mise tasks ls --include-global" "myglobal
+mylocal
+otherglobal"
+assert "mise tasks --include-global ls" "myglobal
+mylocal
+otherglobal"
+assert_not_contains "mise tasks ls --include-global 2>&1" "hidden by task.ls_global"
+assert "mise tasks ls --global" "myglobal
+otherglobal"
+assert "mise tasks ls --no-global" "mylocal"
+assert_not_contains "mise tasks ls --no-global 2>&1" "hidden by task.ls_global"
+
+# the env var overrides the setting
+assert "MISE_TASK_LS_GLOBAL=1 mise tasks ls" "myglobal
+mylocal
+otherglobal"
+
+# completions still offer global tasks, and they still run
+assert_contains "mise tasks ls --complete" "myglobal"
+assert "mise run myglobal" "myglobal"
+
+# with no project tasks to show, global tasks are listed anyway
+cd ~ || exit 1
+assert "mise tasks ls" "myglobal
+otherglobal"
