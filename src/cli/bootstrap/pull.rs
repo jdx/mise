@@ -278,9 +278,14 @@ impl BootstrapPullInstall {
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
         let previous = Pin::load(&paths).ok();
-        let new_repository = previous
-            .as_ref()
-            .is_some_and(|p| p.repository != pin.repository);
+        // The checkout's own origin counts too, so an install that stopped
+        // after writing the new pin finishes the reset when run again.
+        let stale_checkout = paths.checkout().join(".git").exists()
+            && pull::checkout_origin(&paths)?.is_some_and(|origin| origin != pin.repository);
+        let new_repository = stale_checkout
+            || previous
+                .as_ref()
+                .is_some_and(|p| p.repository != pin.repository);
         // the signers file is named by its digest and written first, so
         // replacing the pin switches the repository and its signers at once
         pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
@@ -293,7 +298,7 @@ impl BootstrapPullInstall {
         // only once the new pin is in place: if writing it failed, the old
         // repository keeps its last good commit and its rewind check. If
         // this fails instead, the checkout's origin no longer matches the
-        // pin and runs refuse it until install is run again.
+        // pin: runs refuse it, and running install again resets it.
         if new_repository {
             info!(
                 "bootstrap pull: {} replaces {}; discarding the checkout and run state",
@@ -303,8 +308,10 @@ impl BootstrapPullInstall {
                     .map(|p| p.repository.as_str())
                     .unwrap_or("")
             );
-            remove_path(&paths.checkout())?;
+            // the state goes first, so whatever is left behind is a checkout
+            // whose origin the next install sees is not the pinned one
             remove_path(&paths.state())?;
+            remove_path(&paths.checkout())?;
         }
         info!(
             "bootstrap pull: pinned {} ({}) with {entries} allowed signer(s) in {}",
