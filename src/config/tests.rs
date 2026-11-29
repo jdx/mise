@@ -438,6 +438,105 @@ fn test_walk_task_include_glob_reports_what_it_could_not_list() -> Result<()> {
     Ok(())
 }
 
+/// A folder with more entries than the walk may still list makes it incomplete, and the walk
+/// stops reading it there.
+#[test]
+fn test_task_glob_walker_stops_at_its_entry_limit() -> Result<()> {
+    let tmp = TempDir::new()?;
+    for n in 0..5 {
+        fs::write(tmp.path().join(format!("{n}.toml")), "")?;
+    }
+    let mut walker = TaskGlobWalker::new(tmp.path(), &[], &[], &[], 2);
+    assert!(walker.list(tmp.path()).is_empty());
+    assert!(walker.incomplete);
+    assert_eq!(walker.budget, 0);
+
+    // A folder listed again, as `**` and the component after it do, counts once.
+    let mut walker = TaskGlobWalker::new(tmp.path(), &[], &[], &[], 5);
+    assert_eq!(walker.list(tmp.path()).len(), 5);
+    assert_eq!(walker.list(tmp.path()).len(), 5);
+    assert!(!walker.incomplete);
+    Ok(())
+}
+
+/// A `**` match that is a link out of the project is left to the caller, which can exclude
+/// it by where it resolves: the walk records no safe-mode skip for it. One it has to look
+/// inside is recorded.
+#[test]
+fn test_walk_task_include_glob_leaves_a_matching_link_out_to_the_caller() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let project = base.join("project");
+    let outside = base.join("outside");
+    fs::create_dir_all(project.join("tasks/own"))?;
+    fs::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, project.join("tasks/own/out"))?;
+    let bounds = vec![project.clone()];
+    let segments = vec![
+        TaskGlobSegment::AnyFolders,
+        TaskGlobSegment::Name(glob::Pattern::new("out")?),
+    ];
+    let root = project.join("tasks");
+    let walker = TaskGlobWalker::new(&root, &segments, &[], &bounds, 1_000);
+    assert!(walker.matches(&root.join("own/out")));
+    assert!(!walker.matches(&root.join("own")));
+
+    assert_eq!(
+        walk_task_include_glob(&project, "tasks/**/out", &[], &bounds, 1_000),
+        Some(TaskGlobWalk {
+            paths: vec![project.join("tasks/own/out")],
+            incomplete: false,
+        })
+    );
+    // The caller excludes it by where it resolves, and nothing records it as skipped.
+    let excludes = vec![outside.clone()];
+    let found = expand_bounded_task_include(&project, "tasks/**/out", &excludes, Some(&bounds));
+    assert!(
+        found
+            .iter()
+            .all(|path| is_task_path_excluded(path, &excludes)),
+        "{found:?}"
+    );
+    Ok(())
+}
+
+/// The walk does not enter a folder an exclude covers as written, so one it cannot read does
+/// not make it incomplete.
+#[test]
+fn test_walk_task_include_glob_skips_an_excluded_folder() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    for dir in ["tasks/a", "tasks/locked"] {
+        fs::create_dir_all(root.join(dir))?;
+        fs::write(root.join(dir).join("build.toml"), "")?;
+    }
+    let bounds = vec![root.clone()];
+    let excludes = vec![root.join("tasks/locked")];
+    let locked = root.join("tasks/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let unreadable = fs::read_dir(&locked).is_err();
+    let fixed = walk_task_include_glob(&root, "tasks/*/*.toml", &excludes, &bounds, 1_000);
+    let recursive = walk_task_include_glob(&root, "tasks/**/*.toml", &excludes, &bounds, 1_000);
+    let unexcluded = walk_task_include_glob(&root, "tasks/*/*.toml", &[], &bounds, 1_000);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    for walk in [fixed, recursive] {
+        assert_eq!(
+            walk,
+            Some(TaskGlobWalk {
+                paths: vec![root.join("tasks/a/build.toml")],
+                incomplete: false,
+            })
+        );
+    }
+    // root can list any folder, so only check where the folder is really unreadable
+    if unreadable {
+        assert!(unexcluded.unwrap().incomplete);
+    }
+    Ok(())
+}
+
 /// In safe mode a task include glob does not walk into a link to a folder outside the
 /// project: nothing below it is listed. A link that is itself a match is still returned, for
 /// the caller to skip.
