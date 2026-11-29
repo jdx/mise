@@ -65,9 +65,10 @@ impl Paths {
     pub fn pin(&self) -> PathBuf {
         self.dir.join("pull.toml")
     }
-    /// The allowed signers, copied here at install time.
-    pub fn allowed_signers(&self) -> PathBuf {
-        self.dir.join("allowed_signers")
+    /// The allowed signers that `pin` names, copied here at install time.
+    pub fn allowed_signers(&self, pin: &Pin) -> PathBuf {
+        self.dir
+            .join(format!("allowed_signers.{}", pin.allowed_signers_sha256))
     }
     pub fn state(&self) -> PathBuf {
         self.dir.join("state.json")
@@ -82,7 +83,7 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.dir.join("pull.log")
     }
-    fn lock(&self) -> PathBuf {
+    pub fn lock(&self) -> PathBuf {
         self.dir.join("pull.lock")
     }
 }
@@ -105,6 +106,11 @@ pub struct Pin {
     pub interval_secs: u64,
     /// The mise executable the service runs.
     pub mise_bin: PathBuf,
+    /// SHA-256 of the allowed signers, which live in
+    /// `allowed_signers.<digest>` beside the pin. Naming the file by its
+    /// content makes the pin and its signers one atomic change: replacing
+    /// `pull.toml` switches both.
+    pub allowed_signers_sha256: String,
 }
 
 impl Pin {
@@ -136,6 +142,14 @@ impl Pin {
     pub fn validate(&self) -> Result<()> {
         crate::remote_repository::validate_origin(&self.repository)?;
         validate_ref(&self.git_ref)?;
+        if self.allowed_signers_sha256.len() != 64
+            || !self
+                .allowed_signers_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            bail!("allowed_signers_sha256 must be a lowercase SHA-256 digest");
+        }
         if self.interval_secs < 60 {
             bail!("the interval must be at least one minute");
         }
@@ -211,6 +225,42 @@ pub fn validate_allowed_signers(content: &str) -> Result<usize> {
     Ok(entries)
 }
 
+/// The SHA-256 digest that names an allowed signers file.
+pub fn signers_digest(content: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(content.as_bytes()))
+}
+
+/// Reads the allowed signers that `pin` names and checks they are the ones
+/// it pinned.
+pub fn load_allowed_signers(paths: &Paths, pin: &Pin) -> Result<()> {
+    let path = paths.allowed_signers(pin);
+    let content =
+        std::fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    if signers_digest(&content) != pin.allowed_signers_sha256 {
+        bail!(
+            "{} does not match the digest in {}; reinstall with `mise bootstrap pull install`",
+            path.display(),
+            paths.pin().display()
+        );
+    }
+    validate_allowed_signers(&content)?;
+    Ok(())
+}
+
+/// Removes signers files that the pin no longer names.
+pub fn remove_stale_signers(paths: &Paths, pin: &Pin) -> Result<()> {
+    let keep = paths.allowed_signers(pin);
+    for entry in std::fs::read_dir(&paths.dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if (name.starts_with("allowed_signers.") || name == "allowed_signers") && path != keep {
+            std::fs::remove_file(&path).wrap_err_with(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The result of one run, as `status` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -269,6 +319,10 @@ pub struct State {
     pub good_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub good_at: Option<String>,
+    /// The principal that signed `good_commit`, for rewriting its
+    /// last-applied record without applying it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_signer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunRecord>,
     /// The most recent error; cleared when a commit applies.
@@ -321,6 +375,11 @@ pub struct LastApplied {
 }
 
 impl LastApplied {
+    pub fn load(paths: &Paths) -> Option<Self> {
+        let text = std::fs::read_to_string(paths.last_applied()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     pub fn save(&self, paths: &Paths) -> Result<()> {
         write_file(
             &paths.last_applied(),
@@ -554,17 +613,40 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
 }
 
 /// Creates the pull directory, readable by everyone so `status` works
-/// without root, and the checkout inside it, private to its owner.
+/// without root. As root, the part of the path that already exists is
+/// checked first, so a refused directory is never created into or changed,
+/// and only directories this creates get their mode set.
 pub fn create_dir(paths: &Paths) -> Result<()> {
+    #[cfg(unix)]
+    if nix::unistd::geteuid().is_root()
+        && let Some(existing) = paths.dir.ancestors().find(|a| a.exists())
+    {
+        check_root_only_path(existing)?;
+    }
+    let missing = paths
+        .dir
+        .ancestors()
+        .take_while(|a| !a.exists())
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
     std::fs::create_dir_all(&paths.dir)
         .wrap_err_with(|| format!("creating {}", paths.dir.display()))?;
-    set_mode(&paths.dir, 0o755)?;
+    for dir in missing.iter().rev() {
+        set_mode(dir, 0o755)?;
+    }
+    #[cfg(unix)]
+    if nix::unistd::geteuid().is_root() {
+        check_root_only_path(&paths.dir)?;
+    }
     Ok(())
 }
 
 /// When running as root, every file a run trusts must be root's alone: the
 /// directory, the pin and the allowed signers, and every directory above
 /// them. Another user who could edit any of them could choose what root runs.
+///
+/// Call it before reading the pin, and [`check_signers_root_owned`] once the
+/// pin names its signers file.
 #[cfg(unix)]
 pub fn check_root_owned(paths: &Paths) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
@@ -572,7 +654,19 @@ pub fn check_root_owned(paths: &Paths) -> Result<()> {
     }
     check_root_only_path(&paths.dir)?;
     check_root_only_file(&paths.pin())?;
-    check_root_only_file(&paths.allowed_signers())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn check_signers_root_owned(paths: &Paths, pin: &Pin) -> Result<()> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    check_root_only_file(&paths.allowed_signers(pin))
+}
+
+#[cfg(not(unix))]
+pub fn check_signers_root_owned(_paths: &Paths, _pin: &Pin) -> Result<()> {
     Ok(())
 }
 
@@ -617,8 +711,14 @@ pub fn check_root_only_path(path: &Path) -> Result<()> {
         for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let link = std::fs::symlink_metadata(component)
                 .wrap_err_with(|| format!("checking {}", component.display()))?;
-            if link.file_type().is_symlink() && !root_only(&link) {
-                return Err(refuse(component, &link));
+            // Linux reports every link as mode 0777, and a link's own mode
+            // means nothing: only a writer of its directory, checked as the
+            // previous component, can replace it
+            {
+                use std::os::unix::fs::MetadataExt;
+                if link.file_type().is_symlink() && link.uid() != 0 {
+                    return Err(refuse(component, &link));
+                }
             }
             let meta = std::fs::metadata(component)
                 .wrap_err_with(|| format!("checking {}", component.display()))?;
@@ -806,15 +906,26 @@ pub fn init_checkout(paths: &Paths, pin: &Pin) -> Result<()> {
     if checkout.join(".git").exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(&checkout)
-        .wrap_err_with(|| format!("creating {}", checkout.display()))?;
-    set_mode(&checkout, 0o700)?;
-    let mut init = git(&checkout)?;
+    // made beside it and renamed into place, so a run stopped halfway never
+    // leaves a checkout without its origin behind
+    let staging = tempfile::Builder::new()
+        .prefix(".checkout-")
+        .tempdir_in(&paths.dir)
+        .wrap_err_with(|| format!("creating a directory in {}", paths.dir.display()))?;
+    set_mode(staging.path(), 0o700)?;
+    let mut init = git(staging.path())?;
     init.args(["init", "--quiet"]);
     git_output(init)?;
-    let mut remote = git(&checkout)?;
+    let mut remote = git(staging.path())?;
     remote.args(["remote", "add", "origin", "--", &pin.repository]);
     git_output(remote)?;
+    // an empty or partial directory from an older mise is replaced
+    if checkout.exists() {
+        std::fs::remove_dir_all(&checkout)
+            .wrap_err_with(|| format!("removing {}", checkout.display()))?;
+    }
+    std::fs::rename(staging.keep(), &checkout)
+        .wrap_err_with(|| format!("creating {}", checkout.display()))?;
     Ok(())
 }
 
@@ -863,8 +974,19 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
 /// key is listed for the principal. Signing settings that the host's Git
 /// config may set are replaced here, so only SSH signatures and only the
 /// pinned signers count.
-pub fn verify(paths: &Paths, commit: &str) -> Result<Signature> {
-    let signers = paths.allowed_signers();
+pub fn verify(paths: &Paths, pin: &Pin, commit: &str) -> Result<Signature> {
+    // Git picks the verifier from the signature, whatever gpg.format says,
+    // so a GPG or X.509 signature that root's keyring trusts would pass
+    let mut object = git(&paths.checkout())?;
+    object.args(["cat-file", "commit", commit]);
+    if let Some(format) = signature_format(&git_output(object)?)
+        && format != "SSH"
+    {
+        return Ok(Signature::Invalid {
+            status: format!("a {format} signature; pull mode accepts only SSH signatures"),
+        });
+    }
+    let signers = paths.allowed_signers(pin);
     let signers = signers
         .to_str()
         .ok_or_else(|| eyre!("the pull directory must be a UTF-8 path"))?;
@@ -894,6 +1016,25 @@ pub fn verify(paths: &Paths, commit: &str) -> Result<Signature> {
     .arg("--");
     let shown = git_output(show)?;
     Ok(classify_signature(verified, &shown))
+}
+
+/// The armor name of a commit object's signature, such as `SSH` for
+/// `-----BEGIN SSH SIGNATURE-----` or `PGP` for a GPG signature, or `None`
+/// for an unsigned commit.
+pub fn signature_format(object: &str) -> Option<String> {
+    let headers = object.split("\n\n").next().unwrap_or_default();
+    let signature = headers.lines().find_map(|line| {
+        line.strip_prefix("gpgsig ")
+            .or_else(|| line.strip_prefix("gpgsig-sha256 "))
+    })?;
+    let armor = signature.trim();
+    Some(
+        armor
+            .strip_prefix("-----BEGIN ")
+            .and_then(|rest| rest.strip_suffix(" SIGNATURE-----"))
+            .unwrap_or("unknown")
+            .to_string(),
+    )
 }
 
 /// Maps `verify-commit`'s result and `git log`'s `%G?`, `%GT`, `%GS` and
@@ -1065,6 +1206,8 @@ pub fn systemd_units(pin: &Pin, paths: &Paths) -> (String, String) {
          \n\
          [Service]\n\
          Type=oneshot\n\
+         # a hung run would hold the lock, and stall uninstall, forever\n\
+         TimeoutStartSec=4h\n\
          ExecStart={exec}\n\
          WorkingDirectory={dir}\n\
          Environment=PATH={path}\n\
@@ -1314,6 +1457,19 @@ mod tests {
     }
 
     #[test]
+    fn only_ssh_signatures_are_accepted() {
+        let ssh = "tree 1\nauthor a\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\nmessage\n";
+        assert_eq!(signature_format(ssh).as_deref(), Some("SSH"));
+        let gpg = "tree 1\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n";
+        assert_eq!(signature_format(gpg).as_deref(), Some("PGP"));
+        let x509 = "tree 1\ngpgsig-sha256 -----BEGIN SIGNED MESSAGE-----\n x\n\nmsg\n";
+        assert_eq!(signature_format(x509).as_deref(), Some("unknown"));
+        // a signature quoted in the message is not one
+        let unsigned = "tree 1\nauthor a\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n";
+        assert_eq!(signature_format(unsigned), None);
+    }
+
+    #[test]
     fn validates_refs() {
         for ok in ["main", "fleet/mac-ci", "refs/tags/live", "refs/heads/main"] {
             validate_ref(ok).unwrap();
@@ -1338,6 +1494,7 @@ mod tests {
             env: None,
             interval_secs: 1800,
             mise_bin: "/usr/local/bin/mise".into(),
+            allowed_signers_sha256: signers_digest("x"),
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
         assert_eq!(pin("refs/tags/live").full_ref(), "refs/tags/live");
@@ -1366,11 +1523,15 @@ mod tests {
             env: Some(vec!["mac-ci".into()]),
             interval_secs: 1800,
             mise_bin: "/usr/local/bin/mise".into(),
+            allowed_signers_sha256: signers_digest("x"),
         };
         let text = toml::to_string(&pin).unwrap();
         assert_eq!(toml::from_str::<Pin>(&text).unwrap(), pin);
         pin.validate().unwrap();
         assert!(toml::from_str::<Pin>(&format!("{text}\nsigners = \"x\"\n")).is_err());
+        let mut bad = pin.clone();
+        bad.allowed_signers_sha256 = "abc".into();
+        assert!(bad.validate().is_err());
         let mut bad = pin.clone();
         bad.repository = "ext::sh -c evil".into();
         assert!(bad.validate().is_err());
@@ -1408,6 +1569,7 @@ mod tests {
             env: None,
             interval_secs: 1800,
             mise_bin: "/usr/local/bin/mise".into(),
+            allowed_signers_sha256: signers_digest("x"),
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());
         let (service, timer) = systemd_units(&pin, &paths);

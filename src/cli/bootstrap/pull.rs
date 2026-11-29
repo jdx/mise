@@ -218,18 +218,19 @@ impl BootstrapPullInstall {
         };
         let mise_bin = dunce::canonicalize(&mise_bin)
             .wrap_err_with(|| format!("finding {}", mise_bin.display()))?;
-        let pin = Pin {
-            repository: self.repo.clone(),
-            git_ref: self.git_ref.clone(),
-            env: (!self.env.is_empty()).then(|| self.env.clone()),
-            interval_secs: interval.as_secs(),
-            mise_bin,
-        };
-        pin.validate()?;
         let signers = std::fs::read_to_string(&self.allowed_signers)
             .wrap_err_with(|| format!("reading {}", self.allowed_signers.display()))?;
         let entries = pull::validate_allowed_signers(&signers)
             .wrap_err_with(|| format!("checking {}", self.allowed_signers.display()))?;
+        let pin = Pin {
+            repository: repository(&self.repo)?,
+            git_ref: self.git_ref.clone(),
+            env: (!self.env.is_empty()).then(|| self.env.clone()),
+            interval_secs: interval.as_secs(),
+            mise_bin,
+            allowed_signers_sha256: pull::signers_digest(&signers),
+        };
+        pin.validate()?;
 
         if !self.no_service {
             if !cfg!(any(target_os = "macos", target_os = "linux")) {
@@ -247,18 +248,18 @@ impl BootstrapPullInstall {
             check_executable_is_root_owned(&pin.mise_bin)?;
         }
 
-        let previous = Pin::load(&paths).ok();
-        let new_repository = previous
-            .as_ref()
-            .is_some_and(|p| p.repository != pin.repository);
         let pin_toml = toml::to_string(&pin)?;
         if self.dry_run {
+            let previous = Pin::load(&paths).ok();
+            let new_repository = previous
+                .as_ref()
+                .is_some_and(|p| p.repository != pin.repository);
             miseprintln!("would write {}:", paths.pin().display());
             miseprintln!("{pin_toml}");
             miseprintln!(
                 "would copy {} ({entries} signer(s)) to {}",
                 self.allowed_signers.display(),
-                paths.allowed_signers().display()
+                paths.allowed_signers(&pin).display()
             );
             if new_repository {
                 miseprintln!(
@@ -273,13 +274,13 @@ impl BootstrapPullInstall {
         }
 
         pull::create_dir(&paths)?;
-        #[cfg(unix)]
-        if is_root() {
-            pull::check_root_only_path(&paths.dir)?;
-        }
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
-        let lock = wait_for_runs(&paths)?;
+        let lock = wait_for_runs(&paths, None)?;
+        let previous = Pin::load(&paths).ok();
+        let new_repository = previous
+            .as_ref()
+            .is_some_and(|p| p.repository != pin.repository);
         if new_repository {
             info!(
                 "bootstrap pull: {} replaces {}; discarding the checkout and run state",
@@ -292,12 +293,15 @@ impl BootstrapPullInstall {
             remove_path(&paths.checkout())?;
             remove_path(&paths.state())?;
         }
-        pull::write_file(&paths.allowed_signers(), signers, 0o644)?;
+        // the signers file is named by its digest and written first, so
+        // replacing the pin switches the repository and its signers at once
+        pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
         pull::write_file(
             &paths.pin(),
             format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
             0o644,
         )?;
+        pull::remove_stale_signers(&paths, &pin)?;
         info!(
             "bootstrap pull: pinned {} ({}) with {entries} allowed signer(s) in {}",
             pin.repository,
@@ -320,26 +324,60 @@ impl BootstrapPullInstall {
     }
 }
 
+/// `--repo` as the pin stores it: a local path becomes absolute, because the
+/// service does not run from the directory `install` ran in. URLs and
+/// scp-style addresses such as `git@host:repo` stay as given.
+fn repository(repo: &str) -> Result<String> {
+    let path = Path::new(repo);
+    if repo.contains("://") || path.is_absolute() || !path.exists() {
+        return Ok(repo.to_string());
+    }
+    let path = dunce::canonicalize(path).wrap_err_with(|| format!("finding {repo}"))?;
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
+}
+
 /// The executable, and every directory above it, must be root's alone.
 #[cfg(unix)]
 fn check_executable_is_root_owned(bin: &Path) -> Result<()> {
     pull::check_root_only_path(bin).wrap_err_with(|| {
         format!(
-            "the pull service runs {} as root; install a root-owned copy, for example with `sudo install -o root -m 755 {} /usr/local/libexec/mise`, and pass --mise-bin",
+            "the pull service runs {} as root; install a root-owned copy, for example with `sudo install -d -o root -m 755 /usr/local/libexec && sudo install -o root -m 755 {} /usr/local/libexec/mise`, and pass --mise-bin",
             bin.display(),
             bin.display()
         )
     })
 }
 
-/// Holds the run lock, waiting for a run in progress to finish first.
-fn wait_for_runs(paths: &Paths) -> Result<fslock::LockFile> {
+/// Holds the run lock, waiting for a run in progress to finish first, for
+/// at most `limit` when one is given.
+fn wait_for_runs(paths: &Paths, limit: Option<std::time::Duration>) -> Result<fslock::LockFile> {
     if let Some(lock) = pull::try_lock(paths)? {
         return Ok(lock);
     }
     info!("bootstrap pull: waiting for the run in progress to finish");
-    pull::lock(paths)
+    let Some(limit) = limit else {
+        return pull::lock(paths);
+    };
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some(lock) = pull::try_lock(paths)? {
+            return Ok(lock);
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "a pull run has held {} for over {}s; stop it, for example by killing the `mise bootstrap pull run` process, and try again. Nothing was removed",
+                paths.lock().display(),
+                limit.as_secs()
+            );
+        }
+    }
 }
+
+/// How long `uninstall` waits for a run in progress.
+const UNINSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(not(unix))]
 fn check_executable_is_root_owned(_bin: &Path) -> Result<()> {
@@ -467,11 +505,24 @@ impl BootstrapPullUninstall {
         if !files.is_empty() && !is_root() {
             bail!("removing the pull service needs root: run it with sudo");
         }
+        // --purge deletes a whole directory, so it must be one that install
+        // wrote, not a mistyped --dir
+        if self.purge && paths.dir.exists() && !paths.pin().is_file() {
+            bail!(
+                "{} has no {}, so it is not a pull directory; nothing was removed",
+                paths.dir.display(),
+                paths
+                    .pin()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            );
+        }
         // A run in progress finishes first, and one the service starts
         // while this holds the lock exits at once, so nothing is still
         // applying when the service and its directory go.
         let _lock = if paths.dir.is_dir() {
-            Some(wait_for_runs(&paths)?)
+            Some(wait_for_runs(&paths, Some(UNINSTALL_WAIT))?)
         } else {
             None
         };
@@ -496,25 +547,27 @@ impl BootstrapPullUninstall {
             stop("systemctl", &["disable", "--now", &timer_unit]);
             stop("systemctl", &["stop", &service_unit]);
         }
+        // a service that may still be running keeps its files and its
+        // directory, so uninstall can be run again once it stops
+        if !problems.is_empty() {
+            bail!(
+                "stopping the pull service failed, so nothing was removed: {}",
+                problems.join("; ")
+            );
+        }
         for file in &files {
             remove_path(file)?;
             info!("bootstrap pull: removed {}", file.display());
         }
-        if systemd {
-            stop("systemctl", &["daemon-reload"]);
+        if systemd && let Err(err) = run_command("systemctl", &["daemon-reload"]) {
+            warn!("bootstrap pull: {err:#}");
         }
         if files.is_empty() {
             info!("bootstrap pull: no service is installed");
         }
-        if self.purge {
+        if self.purge && paths.dir.exists() {
             remove_path(&paths.dir)?;
             info!("bootstrap pull: removed {}", paths.dir.display());
-        }
-        if !problems.is_empty() {
-            bail!(
-                "the service files are removed, but stopping the service failed: {}",
-                problems.join("; ")
-            );
         }
         Ok(())
     }
@@ -548,6 +601,8 @@ impl BootstrapPullRun {
         };
         let pin = Pin::load(&paths)?;
         pin.validate()?;
+        pull::check_signers_root_owned(&paths, &pin)?;
+        pull::load_allowed_signers(&paths, &pin)?;
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
         };
@@ -563,7 +618,7 @@ impl BootstrapPullRun {
                 "not running as root: parts that need root will try sudo, which fails without a terminal",
             );
         }
-        let result = self.attempt(&pin, &paths, &mut state, &mut log, started);
+        let result = self.attempt(&pin, &paths, &mut state, &mut log);
         let (outcome, commit, error) = match &result {
             Ok((outcome, commit)) => (*outcome, commit.clone(), None),
             Err(failure) => (
@@ -603,7 +658,6 @@ impl BootstrapPullRun {
         paths: &Paths,
         state: &mut State,
         log: &mut RunLog,
-        now: u64,
     ) -> std::result::Result<(Outcome, Option<String>), RunFailure> {
         let fetch_failed = |error| RunFailure {
             outcome: Outcome::FetchFailed,
@@ -618,7 +672,7 @@ impl BootstrapPullRun {
             commit: Some(commit.clone()),
             error,
         };
-        let signature = pull::verify(paths, &commit).map_err(rejected)?;
+        let signature = pull::verify(paths, pin, &commit).map_err(rejected)?;
         let relation =
             pull::relation(paths, state.good_commit.as_deref(), &commit).map_err(rejected)?;
         let decision = pull::decide(&Observed {
@@ -629,11 +683,15 @@ impl BootstrapPullRun {
             signature: &signature,
             relation,
             state,
-            now,
+            // a slow fetch must not stretch a backoff that ran out meanwhile
+            now: pull::now_secs(),
             force: self.force,
         });
         let principal = match decision {
-            Decision::UpToDate => return Ok((Outcome::UpToDate, Some(commit))),
+            Decision::UpToDate => {
+                repair_last_applied(pin, paths, state, &signature, &commit).map_err(rejected)?;
+                return Ok((Outcome::UpToDate, Some(commit)));
+            }
             Decision::BackOff { until } => {
                 log.line(&format!(
                     "{commit} failed {} time(s); retrying after {}",
@@ -659,7 +717,9 @@ impl BootstrapPullRun {
                 1
             };
             state.failed_commit = Some(commit.clone());
-            state.retry_after = Some(now + pull::backoff(state.failures, pin.interval()).as_secs());
+            // counted from when the bootstrap stopped, not from when the run began
+            state.retry_after =
+                Some(pull::now_secs() + pull::backoff(state.failures, pin.interval()).as_secs());
             // the files on disk stay those of the last good commit
             if let Some(good) = state.good_commit.clone()
                 && let Err(err) = pull::check_out(paths, &good)
@@ -673,26 +733,59 @@ impl BootstrapPullRun {
         pull::mark_good(paths, &commit).map_err(failed)?;
         state.good_commit = Some(commit.clone());
         state.good_at = Some(pull::rfc3339(pull::now_secs()));
+        state.good_signer = Some(principal.clone());
         state.failed_commit = None;
         state.failures = 0;
         state.retry_after = None;
         state.last_error = None;
-        LastApplied {
-            format: 1,
-            source: "pull".into(),
-            repository: pin.repository.clone(),
-            git_ref: pin.full_ref(),
-            commit: commit.clone(),
-            signer: principal,
-            env: pin.env.clone(),
-            applied_at: pull::rfc3339(pull::now_secs()),
-            mise_version: env!("CARGO_PKG_VERSION").to_string(),
-            hostname: pull::hostname(),
-        }
-        .save(paths)
-        .map_err(failed)?;
+        last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()))
+            .save(paths)
+            .map_err(failed)?;
         Ok((Outcome::Applied, Some(commit)))
     }
+}
+
+fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> LastApplied {
+    LastApplied {
+        format: 1,
+        source: "pull".into(),
+        repository: pin.repository.clone(),
+        git_ref: pin.full_ref(),
+        commit: commit.to_string(),
+        signer,
+        env: pin.env.clone(),
+        applied_at,
+        mise_version: env!("CARGO_PKG_VERSION").to_string(),
+        hostname: pull::hostname(),
+    }
+}
+
+/// Rewrites `last-applied.json` for the commit that is already applied when
+/// a crash before it was written, or a deleted file, left it missing or
+/// naming another commit. The commit was verified in this run.
+fn repair_last_applied(
+    pin: &Pin,
+    paths: &Paths,
+    state: &mut State,
+    signature: &pull::Signature,
+    commit: &str,
+) -> Result<()> {
+    if LastApplied::load(paths).is_some_and(|record| record.commit == commit) {
+        return Ok(());
+    }
+    let signer = match signature {
+        pull::Signature::Good { principal } => principal.clone(),
+        _ => match &state.good_signer {
+            Some(signer) => signer.clone(),
+            None => return Ok(()),
+        },
+    };
+    state.good_signer = Some(signer.clone());
+    let applied_at = state
+        .good_at
+        .clone()
+        .unwrap_or_else(|| pull::rfc3339(pull::now_secs()));
+    last_applied(pin, commit, signer, applied_at).save(paths)
 }
 
 struct RunFailure {
@@ -718,6 +811,9 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
         // not part of what was verified
         .env("MISE_CEILING_PATHS", &paths.dir)
         .env("MISE_YES", "1")
+        // a MISE_CD from the service's environment would move the bootstrap
+        // out of the verified checkout
+        .env_remove("MISE_CD")
         .env_remove("MISE_PROFILE")
         .env_remove("MISE_ENVIRONMENT");
     match &pin.env {

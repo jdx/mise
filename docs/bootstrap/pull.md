@@ -45,8 +45,11 @@ sudo mise bootstrap pull install \
 
 `install` does the following:
 
-1. Copies the allowed signers file into the pull directory.
-2. Writes the URL, ref, environments, and interval to `pull.toml` there.
+1. Copies the allowed signers file into the pull directory, named by its
+   SHA-256 digest.
+2. Writes the URL, ref, environments, interval, and that digest to
+   `pull.toml` there. A relative local `--repo` path is stored as an
+   absolute one.
 3. Installs the service and starts the first run:
    - on macOS, the LaunchDaemon
      `/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist`
@@ -70,6 +73,7 @@ program that root runs. A `~/.local/bin/mise` therefore does not qualify, so
 copy it first:
 
 ```sh
+sudo install -d -o root -m 755 /usr/local/libexec
 sudo install -o root -m 755 ~/.local/bin/mise /usr/local/libexec/mise
 sudo /usr/local/libexec/mise bootstrap pull install --repo ... --allowed-signers ...
 ```
@@ -146,14 +150,14 @@ pin, `state.json`, and `last-applied.json` together.
 
 The pull directory holds:
 
-| File                     | Contents                                                                            |
-| ------------------------ | ----------------------------------------------------------------------------------- |
-| `pull.toml`              | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, and `mise_bin`  |
-| `allowed_signers`        | The signers that `install` copied                                                   |
-| `state.json`             | The last good commit, the last run, the last error, and the backoff of a failure    |
-| `last-applied.json`      | The commit that last applied, with its repository, ref, signer, time, and host name |
-| `pull.log`, `pull.log.1` | Each run's progress and the bootstrap's output, rotated at 4 MiB                    |
-| `checkout/`              | The Git checkout the bootstrap runs from                                            |
+| File                       | Contents                                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, and `allowed_signers_sha256` |
+| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                        |
+| `state.json`               | The last good commit, the last run, the last error, and the backoff of a failure                             |
+| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                          |
+| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB                                             |
+| `checkout/`                | The Git checkout the bootstrap runs from                                                                     |
 
 `last-applied.json` is meant for tools that report on a fleet:
 
@@ -174,8 +178,11 @@ The pull directory holds:
 
 ## Change or remove the setup
 
-`install` and `uninstall` wait for a run in progress to finish. Run `install` again to change the ref, the signers, the environments, or the
-interval. A different `--repo` also discards the checkout and the run state,
+`install` and `uninstall` wait for a run in progress to finish; `uninstall`
+gives up after 5 minutes without removing anything. Run `install` again to
+change the ref, the signers, the environments, or the interval. The new pin
+and its signers take effect together, because the pin names its signers file
+by digest. A different `--repo` also discards the checkout and the run state,
 and the new repository starts from its head.
 
 ```sh
@@ -183,8 +190,9 @@ sudo mise bootstrap pull uninstall
 sudo mise bootstrap pull uninstall --purge
 ```
 
-`uninstall` stops and removes the service. `--purge` also deletes the pull
-directory. What the bootstrap installed stays on the host either way.
+`uninstall` stops and removes the service. If the service cannot be stopped,
+it removes nothing, so you can run it again. `--purge` also deletes the pull
+directory, and refuses a directory with no `pull.toml`. What the bootstrap installed stays on the host either way.
 
 ## Sign commits {#signing}
 
@@ -196,9 +204,9 @@ git config user.signingkey ~/.ssh/id_ed25519.pub
 git commit -S -m "runners: add mbx cache"
 ```
 
-Set `commit.gpgsign = true` to sign every commit. A merge made on GitHub is
-signed by GitHub's key, not yours, so either add GitHub's key to the allowed
-signers or merge locally and push a commit you signed.
+Set `commit.gpgsign = true` to sign every commit. A merge made on GitHub's
+website is signed with GitHub's GPG key, which pull mode never accepts, so
+merge locally and push a merge commit you signed with an allowed SSH key.
 
 Only the commit a run applies needs to be signed. A signature covers the
 commit's whole tree, so commits beneath it can be unsigned. Whoever signs a
@@ -219,14 +227,15 @@ and failures cannot run code on the host:
 The design follows from that:
 
 - **Pinned trust.** The URL, the ref, and the allowed signers come only from
-  `pull.toml` and `allowed_signers` in the pull directory, which only root can
+  `pull.toml` and the signers file it names in the pull directory, which only root can
   write. Nothing in the repository can change them: a commit cannot add
   signers, and pull mode never follows a changed URL. Every fetch names the
   pinned URL itself, and a checkout whose `origin` was changed is refused.
 - **Signed commits only.** Unsigned commits, commits signed by a key that is
   not an allowed signer, and signatures that do not verify are refused. Git
   must verify the signature and report the key as fully trusted for the
-  signing principal. GPG signatures are not accepted.
+  signing principal. GPG and X.509 signatures are refused before Git checks
+  them, even when root's keyring would trust them.
 - **No rollback.** A commit must descend from the last good commit. A ref
   moved back to an older signed commit is refused, because the older commit
   may have a known flaw. So is a rewritten history. To go back, sign a new
