@@ -194,6 +194,9 @@ impl Drop for CheckProcess {
 /// How often to look at running checks.
 const CHECK_POLL: Duration = Duration::from_millis(50);
 
+/// How long a check may run before mise says it is waiting on it.
+const SLOW_CHECK: Duration = Duration::from_secs(1);
+
 /// The polling state shared by [`apply_when_ready`] and
 /// [`apply_when_ready_blocking`].
 struct Waiter<T> {
@@ -347,7 +350,11 @@ impl<T> Waiter<T> {
                 }
                 continue;
             }
-            if result == Some(false) {
+            // a check that keeps running past `SLOW_CHECK` counts as waiting
+            // too, so a hung check is reported like one that failed
+            let slow = pending.running.is_some()
+                && now.duration_since(pending.check_started) >= SLOW_CHECK;
+            if result == Some(false) || slow {
                 match pending.waiting_since {
                     None => {
                         info!(
@@ -371,6 +378,8 @@ impl<T> Waiter<T> {
                         }
                     }
                 }
+            }
+            if result == Some(false) {
                 pending.next_check = now + check.interval;
             }
             still.push(pending);

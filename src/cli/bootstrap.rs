@@ -3153,8 +3153,7 @@ impl Bootstrap {
             // the user services, so that a busy one holds none of them up.
             let user =
                 apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await;
-            gated_services.wait()?;
-            user?;
+            gated_services.wait_after(user)?;
         } else {
             debug!("bootstrap: services skipped");
         }
@@ -5273,8 +5272,7 @@ impl BootstrapServicesApply {
         // System services that wait for `restart_when` are applied after the
         // user services, so that a busy one holds none of them up.
         let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
-        gated.wait()?;
-        user
+        gated.wait_after(user)
     }
 }
 

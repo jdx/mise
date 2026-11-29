@@ -68,6 +68,21 @@ impl GatedServices {
     pub fn wait(self) -> Result<()> {
         self.wait.map_or(Ok(()), |wait| wait())
     }
+
+    /// Wait for the gated services as [`wait`](Self::wait) does, unless
+    /// `before` failed: then its error is returned at once, and the gated
+    /// services are left on their old definitions for a later apply.
+    pub fn wait_after<T>(self, before: Result<T>) -> Result<T> {
+        if before.is_err() && self.wait.is_some() {
+            warn!(
+                "services: system services that wait for restart_when were not restarted, \
+                 because an earlier step failed"
+            );
+        }
+        let value = before?;
+        self.wait()?;
+        Ok(value)
+    }
 }
 
 /// The system-scope entries of `[bootstrap.services]`, validated: fields that
