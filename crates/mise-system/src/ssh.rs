@@ -72,6 +72,14 @@ impl AuthorizedKey {
         line
     }
 
+    /// Why sshd may ignore this line for its options, if it may.
+    fn suspect_options(&self) -> Option<String> {
+        let options = self.options.as_deref()?;
+        validate_options(options, &self.line(), true, true)
+            .err()
+            .map(|error| error.to_string())
+    }
+
     fn same_key(&self, other: &Self) -> bool {
         self.kind == other.kind && self.blob == other.blob
     }
@@ -197,7 +205,12 @@ const KEY_OPTIONS: &[(&str, bool)] = &[
 /// With `allow_unknown`, as for a line already in a file, an option this
 /// mise does not know is skipped, value and all, since a newer sshd may
 /// accept it; the known ones are still checked.
-fn validate_options(options: &str, line: &str, allow_unknown: bool) -> Result<()> {
+fn validate_options(
+    options: &str,
+    line: &str,
+    allow_unknown: bool,
+    check_values: bool,
+) -> Result<()> {
     let mut rest = options;
     while !rest.is_empty() {
         let name_end = rest.find(['=', ',']).unwrap_or(rest.len());
@@ -228,7 +241,7 @@ fn validate_options(options: &str, line: &str, allow_unknown: bool) -> Result<()
             }) else {
                 bail!("unterminated quoted value in: {}", abbreviate(line));
             };
-            if known.is_some() {
+            if known.is_some() && check_values {
                 validate_option_value(&name, &value[..close], line)?;
             }
             rest = &value[close + 1..];
@@ -251,7 +264,15 @@ fn validate_options(options: &str, line: &str, allow_unknown: bool) -> Result<()
 /// Check the value of an option whose form sshd checks, so a value it
 /// rejects, which makes it ignore the line, is not written.
 fn validate_option_value(name: &str, value: &str, line: &str) -> Result<()> {
-    let port = |port: &str| port == "*" || port.parse::<u16>().is_ok_and(|port| port > 0);
+    // a number, `*`, or a service name, which sshd looks up in /etc/services
+    let port = |port: &str| {
+        port == "*"
+            || port.parse::<u16>().is_ok_and(|port| port > 0)
+            || (port.starts_with(|c: char| c.is_ascii_alphabetic())
+                && port
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    };
     // `host:port` as sshd's `hpdelim` splits it: at the first colon, unless
     // the host is in brackets, as an IPv6 address must be
     let host_port = |entry: &str| -> Option<(String, String)> {
@@ -277,10 +298,15 @@ fn validate_option_value(name: &str, value: &str, line: &str) -> Result<()> {
             }
         }),
         "expiry-time" => {
-            let digits = value.strip_suffix('Z').unwrap_or(value);
+            // sshd's `parse_absolute_time` takes a `Z` or `UTC` suffix, any case
+            let lower = value.to_ascii_lowercase();
+            let digits = lower
+                .strip_suffix("utc")
+                .or_else(|| lower.strip_suffix('z'))
+                .unwrap_or(&lower);
             matches!(digits.len(), 8 | 12 | 14) && digits.bytes().all(|b| b.is_ascii_digit())
         }
-        "tunnel" => value == "any" || value.parse::<u32>().is_ok(),
+        "tunnel" => value.eq_ignore_ascii_case("any") || value.parse::<u32>().is_ok(),
         "environment" => value.split_once('=').is_some_and(|(variable, _)| {
             !variable.is_empty()
                 && variable
@@ -305,10 +331,10 @@ pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
 }
 
 /// Parse one line of a file as it is. An option this mise does not know is
-/// allowed, since it may come from a newer sshd, and a grant not recognised
-/// as one would look missing and be added again unrestricted. A known option
-/// sshd rejects makes the line unreadable: sshd ignores it, so the key it
-/// holds is not authorized by it.
+/// allowed, since it may come from a newer sshd, and option values are not
+/// checked: a grant not recognised as one would look missing, and ensure
+/// would add the key again without its restrictions. A value that looks
+/// wrong is warned about instead (`AuthorizedKey::suspect_options`).
 fn parse_existing_line(line: &str) -> Result<Option<AuthorizedKey>> {
     parse_line(line, false)
 }
@@ -326,7 +352,7 @@ fn parse_line(line: &str, strict: bool) -> Result<Option<AuthorizedKey>> {
         if !is_key_type(kind) {
             bail!("not an SSH public key line: {}", abbreviate(line));
         }
-        validate_options(first, line, !strict)?;
+        validate_options(first, line, !strict, strict)?;
         (Some(first.to_string()), kind, rest)
     };
     let (blob, comment) = split_field(rest);
@@ -468,11 +494,22 @@ pub(crate) fn lockout_reason(
     // A key keeps working when every grant of it in the file now is declared
     // with the same options: a changed or dropped `from=` or `restrict` may
     // refuse the next login, and mise cannot tell which grant the client uses.
+    //
+    // sshd also uses the first line that holds a key, so those grants must
+    // stay in the order they have now.
     let kept = |key: &AuthorizedKey| {
-        current
+        let now = current
             .iter()
             .filter(|now| now.same_key(key))
+            .collect::<Vec<_>>();
+        let kept_in_order = declared
+            .iter()
+            .filter(|declared| now.iter().any(|now| declared.same_grant(now)))
+            .map(|declared| &declared.options)
+            .collect::<Vec<_>>();
+        now.iter()
             .all(|now| declared.iter().any(|declared| declared.same_grant(now)))
+            && now.iter().map(|now| &now.options).collect::<Vec<_>>() == kept_in_order
     };
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         // Every key the login needed must stay, since sshd can require more
@@ -1395,6 +1432,15 @@ pub fn warn_about_current(requests: &SshRequests) {
                 request.path.display()
             );
         }
+        for key in &request.current_keys {
+            if let Some(reason) = key.suspect_options() {
+                warn!(
+                    "ssh: {} has a line for {} that sshd may ignore: {reason}",
+                    request.path.display(),
+                    key.describe()
+                );
+            }
+        }
         if request.mode == AuthorizedKeysMode::Ensure {
             for key in &request.declared {
                 if !request
@@ -1615,14 +1661,31 @@ mod tests {
         );
         assert_eq!(ensure_content(Some(&restricted), &declared), restricted);
         assert!(parse_key_line(&format!("no-verify-required {ED25519}")).is_ok());
-        // a known option with a value sshd rejects: the line does not
-        // authorize its key, so ensure adds a working one
+        // a known option with a value that looks wrong: the grant is kept,
+        // rather than the key added again without its restrictions, and
+        // status warns about it
         let broken = format!("permitopen=\"host\" {ED25519}\n{ECDSA} bamboo\n");
-        assert_eq!(parse_existing(&broken).1, 1);
-        assert_eq!(
-            ensure_content(Some(&broken), &declared),
-            format!("{broken}{ED25519}\n")
-        );
+        let (keys, unreadable) = parse_existing(&broken);
+        assert_eq!(unreadable, 0);
+        assert!(keys[0].suspect_options().is_some());
+        assert!(keys[1].suspect_options().is_none());
+        assert_eq!(ensure_content(Some(&broken), &declared), broken);
+        // value forms sshd accepts
+        for accepted in [
+            "expiry-time=\"20270101UTC\"",
+            "expiry-time=\"202701011200z\"",
+            "tunnel=\"ANY\"",
+            "permitopen=\"db:ssh\"",
+            "permitlisten=\"https\"",
+        ] {
+            let line = format!("from=\"10.0.0.0/8\",{accepted} {ED25519}\n");
+            assert!(parse_key_line(line.trim()).is_ok(), "{accepted}");
+            assert_eq!(
+                ensure_content(Some(&line), &declared[..1]),
+                line,
+                "{accepted}"
+            );
+        }
         assert!(parse_existing_line(&format!("future=\"x, y\",no-pty {ED25519}")).is_ok());
         // sshd accepts a trailing comma after the last option
         let trailing = format!("from=\"10.0.0.0/8\", {ED25519}\n{ECDSA} bamboo\n");
@@ -1671,6 +1734,10 @@ mod tests {
         assert!(lockout_reason(&restricted, &two_grants, Some(&[key(ED25519)])).is_some());
         assert!(lockout_reason(&restricted, &two_grants, None).is_some());
         assert!(lockout_reason(&two_grants, &two_grants, Some(&[key(ED25519)])).is_none());
+        // the same grants in another order change which one sshd uses
+        let reversed = [two_grants[1].clone(), two_grants[0].clone()];
+        assert!(lockout_reason(&reversed, &two_grants, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&reversed, &two_grants, None).is_some());
     }
 
     #[test]
