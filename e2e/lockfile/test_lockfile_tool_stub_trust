@@ -57,6 +57,17 @@ for paranoid in config 1; do
   # but an edit after that is not approved
   echo '# edited' >>bin/widget
   assert_fail_contains "MISE_PARANOID=$paranoid MISE_YES=0 mise lock 2>&1" "bin/widget are not trusted"
+  # A launcher that cannot be updated fails the command after the stub was
+  # replaced, and the stub it replaced keeps the approval. (root writes anyway)
+  if [ "$(id -u)" != 0 ]; then
+    cp widget.orig bin/widget
+    MISE_PARANOID=$paranoid mise trust bin/widget
+    chmod a-w bin/widget.cmd
+    assert_fail "MISE_PARANOID=$paranoid MISE_YES=0 mise generate tool-stub bin/widget --lock"
+    chmod u+w bin/widget.cmd
+    assert_contains "cat bin/widget" "#!/usr/bin/env -S mise tool-stub"
+    assert_succeed "MISE_PARANOID=$paranoid MISE_YES=0 mise lock"
+  fi
   rm -f "$HOME/stub-option-ran"
   MISE_PARANOID=$paranoid mise trust --untrust bin/widget
   MISE_PARANOID=$paranoid mise trust --untrust mise.toml

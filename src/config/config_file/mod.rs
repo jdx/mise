@@ -1845,8 +1845,13 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
 /// (by path, `trusted_config_paths`, or where the file lies) still holds for `new` without a
 /// change, and a file whose old text was not approved is left unapproved. An env file approval
 /// is never approval as config, so it is not moved either.
+///
+/// A compare-and-swap on the record: it is read and its hash replaced with the record lock
+/// held, and only the hash of a record that is there is replaced. A record is never created
+/// here, so a `mise trust --untrust` that ran since the caller checked the file stays in force.
 pub fn renew_content_trust(path: &Path, old: &str, new: &str) -> Result<()> {
     let canonical = path.canonicalize()?;
+    let _lock = lock_trust_records()?;
     let record = TrustRecord::find(&canonical);
     if !record.has_hash() || record.is_env_file_approval() {
         return Ok(());
@@ -1859,7 +1864,19 @@ pub fn renew_content_trust(path: &Path, old: &str, new: &str) -> Result<()> {
     if approved != hash::hash_sha256_to_str(old) {
         return Ok(());
     }
-    write_trust_record(&canonical, Some(hash::hash_sha256_to_str(new)), false)
+    IS_TRUSTED.lock().unwrap().remove(&canonical);
+    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(new))?;
+    Ok(())
+}
+
+/// Holds the lock every change to a trust record takes: writing one, renewing its hash, and
+/// removing it. A change that reads a record before it writes, as a renewal does, then cannot
+/// act on a record another process has removed or replaced meanwhile. Kept beside the records
+/// rather than among them, so it is never listed as one.
+///
+/// The lock is not reentrant: nothing that holds it may call another function that takes it.
+fn lock_trust_records() -> Result<fslock::LockFile> {
+    crate::lock_file::LockFile::at(&dirs::STATE.join("trusted-configs.lock")).lock()
 }
 
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
@@ -1870,6 +1887,7 @@ fn write_trust_record(
     hash: Option<String>,
     env_file: bool,
 ) -> Result<()> {
+    let _lock = lock_trust_records()?;
     // Written under the current name: a record under an older name does not say what it approves
     // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
     let hashed_path = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
@@ -2015,6 +2033,7 @@ fn renewable_destination(destination: &Path) -> Option<PathBuf> {
 /// cannot move the renewal to another file, and the hash is of what mise wrote, not of what is
 /// on disk now, which may have replaced it. A record removed meanwhile is not written again.
 fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
+    let _lock = lock_trust_records()?;
     let record = TrustRecord::find(destination);
     if !record.has_hash() {
         return Ok(());
@@ -2535,6 +2554,7 @@ pub fn untrust_recorded(identity: &Path) -> eyre::Result<()> {
         file::remove_file(&ignore_path)?;
     }
     IS_IGNORED.lock().unwrap().remove(identity);
+    let _lock = lock_trust_records()?;
     // The current name also covers sidecars left without a record, such as the monorepo marker
     // of a root trusted through `trusted_config_paths`.
     let current = dirs::TRUSTED_CONFIGS.join(record_name(identity));
@@ -4222,6 +4242,35 @@ mod env_file_trust_tests {
         trust(&path).unwrap();
         assert!(is_trusted(&path));
         untrust(&path).unwrap();
+        Settings::reset(None);
+    }
+
+    /// `generate tool-stub --lock` moves a stub's approval to the text it wrote, but only an
+    /// approval that is still there and still names the text it checked.
+    #[test]
+    fn a_renewal_moves_only_the_approval_that_is_still_there() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stub");
+        std::fs::write(&path, "version = \"1\"\n").unwrap();
+        trust(&path).unwrap();
+
+        renew_content_trust(&path, "version = \"1\"\n", "version = \"2\"\n").unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"2\"\n"));
+        assert!(!is_path_trusted_for_content(&path, "version = \"1\"\n"));
+
+        // from text that is not the approved one, nothing moves
+        renew_content_trust(&path, "version = \"1\"\n", "version = \"3\"\n").unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"2\"\n"));
+        assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+
+        // an approval revoked after the caller checked the file stays revoked
+        untrust(&path).unwrap();
+        renew_content_trust(&path, "version = \"2\"\n", "version = \"3\"\n").unwrap();
+        assert!(!has_trust_record(&path));
+        assert!(!has_trust_hash(&path));
+        assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
         Settings::reset(None);
     }
 

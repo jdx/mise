@@ -184,11 +184,19 @@ impl ToolStub {
         // same reason, as `task-stubs`.
         Self::validate_windows_launcher(stub_path, &stub_content)?;
 
-        let write_stub = || -> Result<Option<PathBuf>> {
+        // `checked` is the text `--lock` checked, when it did.
+        let write_stub = |checked: Option<&str>| -> Result<Option<PathBuf>> {
             if let Some(parent) = stub_path.parent() {
                 file::create_dir_all(parent)?;
             }
             file::write(stub_path, &stub_content)?;
+            // In paranoid mode the approval of a stub is bound to its bytes, and the text
+            // checked was approved: carry that over to the text written from it, or the next
+            // run would refuse the stub this command produced. Right after the stub is
+            // replaced, so a later step that fails, such as the launcher, cannot skip it.
+            if let Some(checked) = checked {
+                renew_content_trust(stub_path, checked, &stub_content)?;
+            }
             file::make_executable(stub_path)?;
             Self::write_windows_launcher(stub_path, &stub_content)
         };
@@ -201,15 +209,10 @@ impl ToolStub {
                 &sidecar.checked_content,
                 || {
                     sidecar.write()?;
-                    let launcher = write_stub()?;
-                    // In paranoid mode the approval of a stub is bound to its bytes, and the
-                    // text checked above was approved: carry that over to the text written
-                    // from it, or the next run would refuse the stub this command produced.
-                    renew_content_trust(stub_path, &sidecar.checked_content, &stub_content)?;
-                    Ok(launcher)
+                    write_stub(Some(&sidecar.checked_content))
                 },
             )?,
-            None => write_stub()?,
+            None => write_stub(None)?,
         };
 
         // Both lines printed here rather than where each file is written, so the launcher cannot
