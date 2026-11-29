@@ -443,11 +443,13 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
         command.stderr(Stdio::inherit());
     }
     let mut child = command.spawn()?;
-    child
+    // an elevator that refuses exits without reading stdin, so the write can
+    // fail with a broken pipe; wait for it first and report its status
+    let written = child
         .stdin
         .take()
         .expect("piped stdin is available")
-        .write_all(input)?;
+        .write_all(input);
     let output = child.wait_with_output()?;
     if refusal_possible {
         std::io::stderr().write_all(&output.stderr)?;
@@ -458,6 +460,7 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
         }
         bail!("elevated bootstrap helper failed with {}", output.status);
     }
+    written?;
     Ok(output.stdout)
 }
 
