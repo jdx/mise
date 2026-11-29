@@ -579,7 +579,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
 3. The remaining `files`, then `services`, `firewall`, and `compose`
 4. `repos`, then `dotfiles`
-5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+   `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
 7. `tools`
 8. Plugin `packages`, then user `services` with `requires_tools = true`
@@ -683,6 +684,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -735,6 +737,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -1622,7 +1625,7 @@ on macOS and Windows, use `[bootstrap.services]`.
             }
         }
     }
-    cmd macos subcommand_required=#true help="Manage macOS preferences and LaunchAgents from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`" effect=read {
+    cmd macos subcommand_required=#true help="Manage macOS preferences, LaunchAgents, and LaunchDaemons from `[bootstrap.settings.macos]` and `[bootstrap.macos.launchd]`" effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd defaults subcommand_required=#true help="Manage macOS preferences such as Dock, Finder, and keyboard settings" effect=read {
             long_help #"""
@@ -1668,6 +1671,28 @@ with `scope = "user"`.
             cmd status help="Show the state of the configured LaunchAgents" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any LaunchAgent differs from the config (all are still listed)"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
+        cmd launchd-daemons subcommand_required=#true help="Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=read {
+            long_help #"""
+Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+
+Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+by root:wheel with mode 0644, and loads it into the system domain, so it
+runs at boot without anyone logged in. Writing the plist and running
+`launchctl` need root, so mise asks for sudo, but only when a daemon has to
+change. A loaded daemon whose plist matches is left alone.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-y --yes" help="Skip the confirmation prompt"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+            cmd status help="Show the state of the configured LaunchDaemons" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
         }
@@ -2000,9 +2025,9 @@ Covers accounts, packages, files and directories, system and user services,
 the firewall, Compose projects, and Git repositories, in dependency order.
 Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-activation, macOS defaults, LaunchAgents, systemd user units, the login
-shell, tools, and the `bootstrap` task are not planned; preview the whole
-run with `mise bootstrap --dry-run`.
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 """#
         flag "-J --json" help="Output a stable machine-readable plan in JSON format"
         flag --detailed-exitcode help="Exit 0 if nothing would change, 2 if something would, 1 on errors or unknown state" {
@@ -2155,6 +2180,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2211,6 +2237,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2425,8 +2452,9 @@ Show the state of every configured bootstrap part
 
 Lists secret inputs, packages, accounts, files and directories, services,
 the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-and the system dependencies of those tools, without changing anything.
+macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+login shell, `[tools]`, and the system dependencies of those tools, without
+changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
 `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 
