@@ -1212,17 +1212,9 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                     .and_then(|steps| {
                         steps.into_iter().try_for_each(|step| {
                             let is_record = matches!(step, AccountStep::Run { .. });
-                            let creates_home = match &step {
-                                AccountStep::CreateHome { path, .. }
-                                    if std::fs::symlink_metadata(path).is_err() =>
-                                {
-                                    Some(path.clone())
-                                }
-                                _ => None,
-                            };
-                            step.run()?;
+                            let created = step.run_tracking_home()?;
                             wrote_record |= is_record;
-                            new_home = new_home.take().or(creates_home);
+                            new_home = new_home.take().or(created);
                             Ok(())
                         })
                     });
@@ -1596,7 +1588,7 @@ impl AccountAction {
 fn undo_failed_macos_create(
     action: &AccountAction,
     wrote_record: bool,
-    new_home: Option<PathBuf>,
+    new_home: Option<CreatedHome>,
 ) -> Vec<String> {
     let mut problems = vec![];
     if wrote_record {
@@ -1608,11 +1600,11 @@ fn undo_failed_macos_create(
         }
     }
     if let Some(home) = new_home
-        && let Err(error) = std::fs::remove_dir(&home)
+        && let Err(error) = home.remove()
     {
         problems.push(format!(
-            "home {} was left in place, owned by the planned user: {error}",
-            home.display()
+            "home {} was left in place: {error}",
+            home.path.display()
         ));
     }
     for problem in &problems {
@@ -1686,18 +1678,48 @@ impl AccountStep {
     }
 
     fn run(self) -> Result<()> {
+        self.run_tracking_home().map(|_| ())
+    }
+
+    /// Run the step, and for a home this step itself created, return it so a
+    /// failed create can remove it again.
+    fn run_tracking_home(self) -> Result<Option<CreatedHome>> {
         match self {
-            Self::Run { program, args } => run_account_command(program, &args),
+            Self::Run { program, args } => run_account_command(program, &args).map(|()| None),
             Self::CreateHome { path, uid, gid } => create_home(&path, uid, gid),
         }
+    }
+}
+
+/// A home directory that `create_home` made, with the device and inode it got,
+/// so that cleanup never removes a directory that replaced it.
+#[derive(Debug)]
+struct CreatedHome {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl CreatedHome {
+    /// Remove the home if it is still the directory created here and empty.
+    fn remove(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(&self.path)?;
+        if !metadata.is_dir() || metadata.dev() != self.dev || metadata.ino() != self.ino {
+            bail!("it was replaced after mise created it");
+        }
+        std::fs::remove_dir(&self.path)?;
+        Ok(())
     }
 }
 
 /// Create a new user's home directory, mode 0700 and owned by the user, like
 /// `useradd --create-home`. An existing directory is left as it is; anything
 /// else at the path is an error.
-fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// Returns the home only when this call created it: `create_dir` fails if
+/// something appeared at the path after the existence check.
+fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if std::fs::symlink_metadata(path).is_ok() {
         // Follow a symlink, so a home moved to another volume is accepted,
@@ -1706,22 +1728,28 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
             bail!("home {} exists and is not a directory", path.display());
         }
         info!("home directory {} already exists", path.display());
-        return Ok(());
+        return Ok(None);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::create_dir(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let created = CreatedHome {
+        path: path.to_path_buf(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    };
     let finish = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
         .and_then(|()| std::os::unix::fs::lchown(path, Some(uid), Some(gid)));
     if let Err(error) = finish {
         // Do not leave a directory that the next run would accept as a home
         // it already set up.
-        let _ = std::fs::remove_dir(path);
+        let _ = created.remove();
         return Err(error.into());
     }
     info!("created home directory {}", path.display());
-    Ok(())
+    Ok(Some(created))
 }
 
 /// The local Directory Services node, read through `dscl`.
@@ -2578,6 +2606,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("must not contain '..'"), "{error}");
+    }
+
+    #[test]
+    fn created_home_is_removed_only_while_it_is_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let home = dir.path().join("home");
+        let created = create_home(&home, uid, gid).unwrap().unwrap();
+        assert!(create_home(&home, uid, gid).unwrap().is_none());
+
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let error = created.remove().unwrap_err().to_string();
+        assert!(error.contains("replaced"), "{error}");
+        assert!(home.is_dir());
+
+        std::fs::remove_dir(&home).unwrap();
+        let created = create_home(&home, uid, gid).unwrap().unwrap();
+        created.remove().unwrap();
+        assert!(!home.exists());
     }
 
     #[test]
