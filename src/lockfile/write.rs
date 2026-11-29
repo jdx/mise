@@ -290,7 +290,7 @@ pub(crate) async fn write_entry(
                 .platform_info(short, version, options, platform)
                 .is_some_and(|existing| existing.same_persisted_data(written));
             if !unchanged {
-                check_carried_artifact_pins(resolved, written)
+                check_carried_artifact_pins(request, resolved, written)
                     .await
                     .map_err(|(artifact, pin, error)| CarriedPinUnchecked {
                         tool: tool.clone(),
@@ -350,7 +350,7 @@ pub(crate) async fn write_entry(
                     .map(|c| (c, RELEASE_CHECKSUM)),
             );
             expected.extend(replaced.as_deref().map(|c| (c, LOCKED_CHECKSUM)));
-            let sha256 = artifact_checksum(&download, None, None, &expected)
+            let sha256 = artifact_checksum(None, &download, None, None, &expected)
                 .await
                 .map_err(|error| CarriedPinUnchecked {
                     tool: tool.clone(),
@@ -378,7 +378,7 @@ pub(crate) async fn write_entry(
             let url = lock_url(&kept.url);
             let download =
                 crate::backend::conda::CondaBackend::locked_download_url(&request.options(), &url);
-            let sha256 = artifact_checksum(&download, None, None, &[(&pin, LOCKED_CHECKSUM)])
+            let sha256 = artifact_checksum(None, &download, None, None, &[(&pin, LOCKED_CHECKSUM)])
                 .await
                 .map_err(|error| CarriedPinUnchecked {
                     tool: tool.clone(),
@@ -537,6 +537,7 @@ fn conda_package_to_write(
 ///
 /// Returns the artifact, the pin and the error of the first that fails.
 async fn check_carried_artifact_pins(
+    request: &crate::toolset::ToolRequest,
     resolved: &PlatformInfo,
     written: &mut PlatformInfo,
 ) -> std::result::Result<(), (String, String, eyre::Report)> {
@@ -572,9 +573,10 @@ async fn check_carried_artifact_pins(
         };
         let mut expected = vec![(pin.as_str(), LOCKED_CHECKSUM)];
         expected.extend(resolved.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
-        let sha256 = artifact_checksum(&download, api.as_deref(), headers, &expected)
-            .await
-            .map_err(|error| (lock_url(&url), pin.clone(), error))?;
+        let sha256 =
+            artifact_checksum(Some(request), &download, api.as_deref(), headers, &expected)
+                .await
+                .map_err(|error| (lock_url(&url), pin.clone(), error))?;
         if !is_strong_pin(&pin) {
             written.checksum = Some(sha256);
         }
@@ -616,9 +618,10 @@ async fn check_carried_artifact_pins(
                 .and_then(|fresh| fresh.checksum.as_deref())
                 .map(|c| (c, RELEASE_CHECKSUM)),
         );
-        let sha256 = artifact_checksum(&download, api.as_deref(), headers, &expected)
-            .await
-            .map_err(|error| (lock_url(&artifact.url), pin.clone(), error))?;
+        let sha256 =
+            artifact_checksum(Some(request), &download, api.as_deref(), headers, &expected)
+                .await
+                .map_err(|error| (lock_url(&artifact.url), pin.clone(), error))?;
         if !is_strong_pin(&pin) {
             artifact.checksum = Some(sha256);
         }

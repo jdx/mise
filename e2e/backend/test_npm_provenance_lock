@@ -20,7 +20,7 @@ TOML
 
   assert "mise -C $mode settings get npm.provenance" "true"
   assert_succeed "mise -C $mode install"
-  assert_contains "cat $mode/mise.lock" "lockfile_version = 4"
+  assert_contains "cat $mode/mise.lock" "lockfile_version = 5"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
   # A reinstall verifies against the recorded repository and keeps the pin,
@@ -29,6 +29,62 @@ TOML
   assert_succeed "mise -C $mode install"
   assert_succeed "mise -C $mode lock"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
+
+  # Old entries that pin the package to other repositories record a conflict.
+  # Re-locking the requested release, which has a pin of its own, replaces
+  # them, also under an alias config no longer names, and keeps the conflict
+  # in a record no request resolves to: a version without an entry is still
+  # refused.
+  if [ "$mode" = generate ]; then
+    cp "$mode/mise.lock" "$mode/mise.lock.orig"
+    cat >>"$mode/mise.lock" <<'TOML'
+
+[[tools."npm:@sigstore/bundle"]]
+version = "3.0.0"
+backend = "npm:@sigstore/bundle"
+specifiers = ["3"]
+provenance = { repository = "github.com/example/conflict" }
+
+[[tools.old-bundle]]
+version = "2.0.0"
+backend = "npm:@sigstore/bundle"
+provenance = { repository = "github.com/example/dropped-alias" }
+TOML
+    cp "$mode/mise.lock" "$mode/mise.lock.conflict"
+
+    # A lock filtered to another tool leaves the package's entries alone and
+    # records nothing for it.
+    assert_succeed "mise -C $mode lock node"
+    assert_not_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" 'version = "3.0.0"'
+    assert_contains "cat $mode/mise.lock" 'old-bundle'
+
+    # Revision 4 cannot hold the record, so the old entries stay.
+    sed 's/^lockfile_version = 5$/lockfile_version = 4/' "$mode/mise.lock.conflict" >"$mode/mise.lock"
+    assert_contains "mise -C $mode lock 2>&1" "cannot record that once they are replaced"
+    assert_not_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/example/dropped-alias"'
+
+    # Upgrading the format writes revision 5, which records the conflict.
+    sed 's/^lockfile_version = 5$/lockfile_version = 4/' "$mode/mise.lock.conflict" >"$mode/mise.lock"
+    assert_succeed "mise -C $mode lock --upgrade"
+    assert_contains "cat $mode/mise.lock" "lockfile_version = 5"
+    assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/conflict"'
+    assert_not_contains "cat $mode/mise.lock" 'old-bundle'
+
+    cp "$mode/mise.lock.conflict" "$mode/mise.lock"
+    assert_succeed "mise -C $mode lock"
+    assert_contains "cat $mode/mise.lock" '[package-pin-conflicts]'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/conflict"'
+    assert_contains "cat $mode/mise.lock" '"github.com/example/dropped-alias"'
+    assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
+    assert_not_contains "cat $mode/mise.lock" 'version = "3.0.0"'
+    assert_not_contains "cat $mode/mise.lock" 'old-bundle'
+    assert_fail_contains "mise -C $mode install npm:@sigstore/bundle@3.0.0 2>&1" "more than one repository"
+    mv "$mode/mise.lock.orig" "$mode/mise.lock"
+  fi
 
   # A pin to another repository refuses the install.
   sed -i.bak 's#github.com/sigstore/sigstore-js#github.com/example/other#' "$mode/mise.lock"
