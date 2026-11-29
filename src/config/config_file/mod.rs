@@ -1045,8 +1045,15 @@ fn trusted_by_this_command(config_root: &Path) -> bool {
 /// Whether a command that implies trust may record it for `path`. An ignore always wins: the user
 /// refused that config, and trust implied by a command neither overrides nor removes the refusal,
 /// even where something else (a trusted monorepo root, a file record) already trusts the file.
+///
+/// Nor may it for a path whose `..` goes up from a link, which [`trust_check`] refuses whatever
+/// is trusted: its root is the project above the link, and recording it would let the
+/// project's other config load unasked.
 fn implicit_trust_may_record(path: &Path, config_root: &Path) -> bool {
-    !is_ignored(config_root) && !is_ignored(path) && !project_is_ignored(path)
+    refuse_config_through_parent_dir_out_of_link(path).is_ok()
+        && !is_ignored(config_root)
+        && !is_ignored(path)
+        && !project_is_ignored(path)
 }
 
 /// Whether `path` sits in a config root nested in a project (a conf.d folder, `.config/mise`)

@@ -12,6 +12,8 @@ mkdir -p outside/dir proj/sub
 cat <<'TOML' >outside/mise.toml
 [env]
 FROM_OUTSIDE = "1"
+[tasks.hi]
+run = "echo hi-from-outside"
 TOML
 cat <<'TOML' >proj/mise.toml
 [env]
@@ -39,3 +41,11 @@ for paranoid in 1 0; do
   mise trust --untrust sub/../mise.toml
   cd .. || exit 1
 done
+
+echo "=== a config name with such a .. is found, but neither implied trust nor mise trust records the project ==="
+export MISE_PARANOID=0
+cd proj || exit 1
+assert_fail_contains "MISE_OVERRIDE_CONFIG_FILENAMES=linked/../mise.toml mise run hi 2>&1" "goes up from"
+assert_fail_contains "MISE_OVERRIDE_CONFIG_FILENAMES=linked/../mise.toml mise trust 2>&1" "goes up from"
+# The project is still untrusted.
+assert_fail "mise env -s bash"
