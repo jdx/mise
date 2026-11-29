@@ -312,6 +312,50 @@ pub async fn plan(
             plan.add_dependency(&id, dependency)?;
         }
     }
+    // macOS power settings, and the host checks bootstrap cannot converge,
+    // which plan as unknown when they fail.
+    // A probe that fails plans as unknown, so a dry run that builds this
+    // plan reaches the warning bootstrap gives for it instead of stopping.
+    if super::power::is_available() {
+        let settings = super::power::requests_from_config(config)?;
+        match super::power::status(&settings) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for setting in &settings {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("power", &setting.name),
+                        format!("unknown ({err})"),
+                        setting.value.to_string(),
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
+        }
+    }
+    let checks = super::expect::from_config(config)?;
+    if super::expect::is_available() && !checks.is_empty() {
+        match super::expect::status(&checks) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for (name, expected) in super::expect::expected(&checks) {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("expect", name),
+                        format!("unknown ({err})"),
+                        expected,
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
+        }
+    }
     // Spotlight indexing. A probe that fails plans as unknown, so a dry run
     // that builds this plan reaches the warning bootstrap gives for it
     // instead of stopping.
@@ -376,9 +420,10 @@ pub async fn add_repos_and_hooks(
         .filter(|id| late_names.contains(id))
         .cloned()
         .collect::<Vec<_>>();
-    // macOS host settings run in the defaults step, after repos and dotfiles,
-    // between the `defaults` hooks
-    let is_macos_host = |id: &ResourceId| matches!(id.kind.as_str(), "spotlight");
+    // macOS power settings, host checks, and Spotlight indexing run in the
+    // defaults step, after repos and dotfiles, between the `defaults` hooks
+    let is_macos_host =
+        |id: &ResourceId| matches!(id.kind.as_str(), "power" | "expect" | "spotlight");
     let macos_host = plan
         .ids()
         .filter(|id| is_macos_host(id))

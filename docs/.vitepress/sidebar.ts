@@ -282,6 +282,10 @@ export const sidebar: SidebarItem[] = [
             link: "/bootstrap/command-line-tools",
           },
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
+          {
+            text: "macOS power and host checks",
+            link: "/bootstrap/macos-host",
+          },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd user units", link: "/bootstrap/systemd" },
           {
