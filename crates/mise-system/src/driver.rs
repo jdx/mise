@@ -212,7 +212,7 @@ async fn run_manager(
         failures.push(err);
     }
     if !d.dry_run {
-        mp.manager.prepare_mutation(&mp.requests).await?;
+        mp.manager.prepare_mutation(&mp.requests, opts).await?;
     }
     let statuses = mp
         .manager

@@ -326,7 +326,9 @@ jobs:
       MISE_CARGO_BUILD_EXTRA_ARGS: --ignore-rust-version
       # Untrusted runs land on a shared macos-latest runner that is roughly twice as
       # slow, where the strict per-test ceilings only produce false failures.
-      NEXTEST_PROFILE: ${{ inputs.trusted && 'ci' || 'ci-shared' }}
+      # The self-hosted Macs give every test 2s (see ci-self-hosted-mac in
+      # .config/nextest.toml); the Namespace runner keeps the strict 1s.
+      NEXTEST_PROFILE: ${{ needs.classify-changes.outputs.macos-self-hosted == 'true' && 'ci-self-hosted-mac' || (inputs.trusted && 'ci' || 'ci-shared') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

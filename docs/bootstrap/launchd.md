@@ -381,12 +381,12 @@ Daemons merge across configs, render templates, and are skipped on other
 platforms the same way as agents. To see why one is not running, use
 `sudo launchctl print system/dev.mise.ci.actions-runner`.
 
-| Key              | plist key     | Notes                                                       |
-| ---------------- | ------------- | ----------------------------------------------------------- |
-| `user`           | `UserName`    | Root when unset                                             |
-| `group`          | `GroupName`   | The user's primary group when unset                         |
-| `requires_paths` | Not written   | Absolute paths that must exist before mise loads the daemon |
-| Any agent key    | As for agents | `~` is not expanded                                         |
+| Key              | plist key     | Notes                                                                |
+| ---------------- | ------------- | -------------------------------------------------------------------- |
+| `user`           | `UserName`    | An account name, not a numeric UID. Root when unset                  |
+| `group`          | `GroupName`   | A group name, not a numeric GID. The user's primary group when unset |
+| `requires_paths` | Not written   | Absolute paths that must exist before mise loads the daemon          |
+| Any agent key    | As for agents | `~` is not expanded                                                  |
 
 ## See also
 

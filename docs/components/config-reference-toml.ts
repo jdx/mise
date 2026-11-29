@@ -81,6 +81,7 @@ const pathExamples: Record<string, string> = {
   "bootstrap.secrets": "GITHUB_TOKEN",
   "bootstrap.groups": "deploy",
   "bootstrap.users": "deploy",
+  "bootstrap.tools": "mise-ci",
 };
 
 // `<github:…>` is `github:cli/cli`; the rest of the backends get a generic name.

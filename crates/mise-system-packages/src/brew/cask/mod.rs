@@ -1284,6 +1284,52 @@ impl SystemPackageManager for BrewCaskManager {
         !self.manager.uses_homebrew_caskroom()
     }
 
+    /// A third-party tap cask with no published metadata is read by
+    /// evaluating its Ruby definition, and the installed-state query that
+    /// follows never provisions a Ruby. On a fresh Mac, whose only Ruby is too
+    /// old, that query would report the cask unresolved, and the install that
+    /// provisions Ruby would never run. So provision it here, but only when a
+    /// cask actually needs it, and in an interactive run only once the user
+    /// agrees: the install prompt comes after this, too late to decline it.
+    async fn prepare_mutation(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+        // A probe that fails is not a reason to stop the run: casks with
+        // published metadata never need Ruby, so look at what needs it.
+        if !self.manager.uses_homebrew_caskroom()
+            || matches!(super::tap::available_metadata_ruby().await, Ok(Some(_)))
+        {
+            return Ok(());
+        }
+        let mut needs_ruby = vec![];
+        for req in pkgs {
+            if let Err(err) = self
+                .resolve_cask(req, &ManagerPackageOptions::None, false)
+                .await
+                && super::tap::RubyRequired::caused(&err)
+            {
+                needs_ruby.push(req.to_string());
+            }
+        }
+        if needs_ruby.is_empty() {
+            return Ok(());
+        }
+        let name = self.name();
+        if opts.ask {
+            let msg = format!(
+                "{name}: install Ruby to evaluate the tap definitions of {}?",
+                needs_ruby.join(", ")
+            );
+            if !mise_ui::prompt::confirm(msg)?.is_yes() {
+                return Ok(());
+            }
+        }
+        // A failure here is not the whole run's: the query reports each
+        // cask that still needs Ruby with the run's other failures.
+        if let Err(err) = crate::host::provision_ruby().await {
+            warn!("{name}: could not install Ruby to evaluate tap definitions: {err:#}");
+        }
+        Ok(())
+    }
+
     async fn installed(&self, pkgs: &[PackageRequest]) -> Result<Vec<PackageStatus>> {
         self.installed_with_options(pkgs, &ManagerPackageOptions::None)
             .await
