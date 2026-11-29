@@ -85,6 +85,10 @@ pub(crate) struct Ssh {
     repository_preview_directory: Option<PathBuf>,
     #[usage(long, hide = true)]
     global_config_directory: bool,
+    /// Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the
+    /// password the controlling mise serves on this socket
+    #[usage(long, hide = true, value_name = "SOCKET")]
+    sudo_askpass: Option<PathBuf>,
     /// Command to execute after --; omit for an interactive shell
     #[usage(trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -98,6 +102,9 @@ impl Ssh {
     async fn run_inner(self) -> Result<()> {
         if self.repository_preview_directory.is_some() && !self.repository_dry_run {
             bail!("a repository preview directory requires a dry run");
+        }
+        if let Some(socket) = self.sudo_askpass {
+            return crate::system::remote_sudo::askpass(&socket).await;
         }
         if self.global_config_directory {
             miseprintln!(

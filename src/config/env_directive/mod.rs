@@ -910,6 +910,9 @@ impl EnvResults {
             }
         }
 
+        // One plugin session for every value a hardware identity decrypts.
+        crate::agecrypt::prefetch_age_directives(filtered_input.iter().map(|(d, _)| d)).await;
+
         for (directive, source) in filtered_input {
             let mut tera = None;
             // trace!(

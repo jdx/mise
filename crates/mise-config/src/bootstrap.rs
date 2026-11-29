@@ -218,6 +218,16 @@ pub struct MacosSettingsTomlConfig {
     #[serde(default)]
     #[schemars(with = "Option<login_items::LoginItemsTomlConfig>")]
     pub login_items: Option<MacosLoginItemsSettings>,
+    /// Spotlight, the machine-wide search index; set with sudo
+    #[serde(default)]
+    pub spotlight: MacosSpotlightTomlConfig,
+}
+
+/// `[bootstrap.settings.macos.spotlight]`
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct MacosSpotlightTomlConfig {
+    /// whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine
+    pub indexing: Option<bool>,
 }
 
 /// `[bootstrap.settings.macos.login_items]` as written, so the move can tell an omitted `apps`
@@ -322,6 +332,9 @@ impl BootstrapMacosTomlConfig {
             }
         }
         self.defaults_entries.extend(new.defaults_entries);
+        if new.spotlight.indexing.is_some() {
+            self.spotlight.indexing = new.spotlight.indexing;
+        }
         // Merge field by field, so `exclusive = true` alone in the new spelling keeps the apps
         // the old spelling declares, while an explicit `apps = []` clears them.
         if let Some(new) = new.login_items {
@@ -441,6 +454,11 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub login_items: Option<login_items::LoginItemsTomlConfig>,
+    // Only `[bootstrap.settings.macos.spotlight]` sets this: it is new, so it has no spelling
+    // under `[bootstrap.macos]`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub spotlight: MacosSpotlightTomlConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -625,6 +643,34 @@ mod macos_settings_tests {
 
     fn bootstrap(toml: &str) -> BootstrapTomlConfig {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn spotlight_is_read_from_the_new_spelling() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            indexing = false
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, Some(false));
+    }
+
+    #[test]
+    fn an_empty_spotlight_table_leaves_indexing_undeclared() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            [settings.macos.dock]
+            autohide = true
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, None);
+        assert!(!config.macos.dock.is_empty());
     }
 
     #[test]

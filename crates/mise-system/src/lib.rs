@@ -97,7 +97,9 @@ pub use packages::options::{
 };
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
+pub mod remote_fleet;
 pub mod remote_repository;
+pub mod remote_sudo;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;
@@ -110,6 +112,7 @@ pub mod services;
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
+pub mod spotlight;
 pub mod ssh;
 pub use mise_ui::sudo;
 pub mod systemd;
@@ -314,6 +317,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         below(&mut self.macos.defaults_entries, shared_entries);
         or(&mut self.macos.command_line_tools, macos.command_line_tools);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
+        self.macos.spotlight.indexing = self.macos.spotlight.indexing.or(macos.spotlight.indexing);
         fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {

@@ -106,6 +106,11 @@ pub(crate) enum PrivilegedAction {
         path: PathBuf,
         recursive: bool,
     },
+    /// Turn Spotlight indexing on or off for every mounted volume with
+    /// `mdutil -a -i`.
+    SetSpotlightIndexing {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1205,7 +1210,7 @@ pub(crate) fn apply_labeled(
 impl PrivilegedPlan {
     /// Apply the plan, as the current user until a change needs root, and the
     /// rest through the privileged helper.
-    fn run(self) -> Result<()> {
+    pub(crate) fn run(self) -> Result<()> {
         let privileged_plan = self.apply_until_elevation_required()?;
         if privileged_plan.actions.is_empty() {
             return Ok(());
@@ -1428,6 +1433,9 @@ impl PrivilegedAction {
                 recursive: true, ..
             } => Ok(true),
             Self::RemoveFile { .. } | Self::RemoveDirectory { .. } => Ok(false),
+            // mdutil does not fail with a permission error that could be
+            // retried: it needs root from the start.
+            Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
         }
     }
 
@@ -1447,8 +1455,22 @@ impl PrivilegedAction {
                 path.display(),
                 if *recursive { " recursively" } else { "" }
             ),
+            Self::SetSpotlightIndexing { enabled } => format!(
+                "turn Spotlight indexing {}",
+                crate::spotlight::on_off(*enabled)
+            ),
         }
     }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    nix::unistd::geteuid().is_root()
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
 }
 
 fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
@@ -1540,6 +1562,7 @@ impl PrivilegedAction {
             Self::RemoveDirectory { path, recursive } => {
                 remove_directory(&validate_privileged_target(path)?, *recursive)
             }
+            Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
         }
     }
 }
