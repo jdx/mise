@@ -159,8 +159,9 @@ only a handle to the key in hardware, not the key itself. Put the file in
 
 ### Secure Enclave with Touch ID {#secure-enclave}
 
-Create a key in the Secure Enclave that needs Touch ID or the login password
-each time it decrypts:
+Create a key in the Secure Enclave that needs Touch ID each time it decrypts.
+Use `--access-control=any-biometry-or-passcode` instead to allow the login
+password when Touch ID is unavailable:
 
 ```sh
 mise use -g github:remko/age-plugin-se

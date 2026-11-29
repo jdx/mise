@@ -22,7 +22,7 @@ use mise_settings::Settings;
 
 mod plugin;
 
-pub use plugin::{MissingPlugin, PluginIdentity, install_hint};
+pub use plugin::{MissingPlugin, PluginIdentity, PluginRecipient, install_hint};
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
@@ -307,19 +307,8 @@ pub fn parse_recipient_mode(
                 "plugin-dependent age recipients require interactive synchronization; use a native age, SSH, or tagged public recipient for background encryption"
             ));
         }
-        let name = recipient.plugin().to_string();
-        let plugin = age::plugin::RecipientPluginV1::new(
-            &name,
-            std::slice::from_ref(&recipient),
-            &[],
-            plugin::AgeCallbacks::new(&name),
-        )
-        .map_err(|e| match e {
-            age::plugin::ResolveError::MissingPlugin { .. } => {
-                eyre!("cannot encrypt to {trimmed}: {}", install_hint(&name))
-            }
-            e => eyre!("age recipient plugin is unavailable: {e}"),
-        })?;
+        let plugin = PluginRecipient::new(&recipient)
+            .map_err(|hint| eyre!("cannot encrypt to {trimmed}: {hint}"))?;
         Ok(Some(Box::new(plugin)))
     } else {
         Ok(None)
@@ -942,5 +931,46 @@ mod plugin_session_tests {
         assert!(err.contains("asked for \"Test PIN\""), "{err}");
         assert!(err.contains("no terminal"), "{err}");
         assert!(err.contains("authorization cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_answering_only_the_first_file_still_decrypts_the_rest() {
+        let mut fake = FakePlugin::install();
+        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertexts: Vec<Vec<u8>> = (0..3)
+            .map(|i| encrypt_bytes(format!("first-only {i}").as_bytes(), &recipients).unwrap())
+            .collect();
+        fake.vars.set("MISE_TEST_PLUGIN_MODE", "first-only");
+        load_all_identities().await.prefetch(&ciphertexts);
+        for (i, ciphertext) in ciphertexts.iter().enumerate() {
+            assert_eq!(
+                decrypt_bytes_mode(ciphertext, true).await.unwrap(),
+                format!("first-only {i}").into_bytes()
+            );
+        }
+        // one batch, then one session for each file it left
+        assert_eq!(fake.identity_runs(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_may_read_native_stanzas_is_offered_them() {
+        let mut fake = FakePlugin::install();
+        // the same fixture, as a plugin mise does not know to be hardware-only
+        std::fs::copy(
+            fake.dir.path().join("age-plugin-se"),
+            fake.dir.path().join("age-plugin-misetest"),
+        )
+        .unwrap();
+        let identity = age::plugin::Identity::default_for_plugin("misetest")
+            .unwrap()
+            .to_string();
+        fake.vars.set("MISE_AGE_KEY", &identity);
+        let other = age::x25519::Identity::generate();
+        let native: Vec<Box<dyn Recipient + Send>> = vec![Box::new(other.to_public())];
+        let ciphertext = encrypt_bytes(b"native only", &native).unwrap();
+        // the fixture cannot read X25519, so this fails, but only after asking it
+        assert!(decrypt_bytes_mode(&ciphertext, true).await.is_err());
+        assert_eq!(fake.identity_runs(), 1);
     }
 }

@@ -61,6 +61,9 @@ elif key is not None:
         send("recipient-stanza 0 mise-test", key)
     else:
         for index, file_key in file_keys.items():
+            # first-only: a plugin that answers only the first file of a session
+            if mode == "first-only" and index != "0":
+                continue
             send("file-key " + index, file_key)
     send("done", reply=False)
 else:
