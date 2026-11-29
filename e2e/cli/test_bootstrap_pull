@@ -138,6 +138,7 @@ git -C "$dir/checkout" remote set-url origin "$PWD/elsewhere"
 assert_fail "$pull_run" "pull mode never follows a changed URL"
 # installing again resets a checkout whose origin is not the pinned one,
 # as an install stopped after writing a new pin leaves it
+assert_contains "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --dry-run" "would discard the checkout and run state"
 assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_fail "test -e '$dir/state.json'"
 assert_succeed "$pull_run"

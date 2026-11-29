@@ -251,9 +251,9 @@ impl BootstrapPullInstall {
         let pin_toml = toml::to_string(&pin)?;
         if self.dry_run {
             let previous = Pin::load(&paths).ok();
-            let new_repository = previous
-                .as_ref()
-                .is_some_and(|p| p.repository != pin.repository);
+            // a checkout this user cannot read counts as matching
+            let new_repository =
+                replaces_repository(&paths, &pin, previous.as_ref()).unwrap_or(false);
             miseprintln!("would write {}:", paths.pin().display());
             miseprintln!("{pin_toml}");
             miseprintln!(
@@ -278,14 +278,7 @@ impl BootstrapPullInstall {
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
         let previous = Pin::load(&paths).ok();
-        // The checkout's own origin counts too, so an install that stopped
-        // after writing the new pin finishes the reset when run again.
-        let stale_checkout = paths.checkout().join(".git").exists()
-            && pull::checkout_origin(&paths)?.is_some_and(|origin| origin != pin.repository);
-        let new_repository = stale_checkout
-            || previous
-                .as_ref()
-                .is_some_and(|p| p.repository != pin.repository);
+        let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
         // the signers file is named by its digest and written first, so
         // replacing the pin switches the repository and its signers at once
         pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
@@ -333,6 +326,18 @@ impl BootstrapPullInstall {
         miseprintln!("Check on it with `mise bootstrap pull status`");
         Ok(())
     }
+}
+
+/// Whether installing `pin` discards the checkout and run state: the
+/// previous pin named another repository, or the checkout's origin is not
+/// the pinned URL, so an install that stopped after writing the new pin
+/// finishes the reset when run again.
+fn replaces_repository(paths: &Paths, pin: &Pin, previous: Option<&Pin>) -> Result<bool> {
+    if previous.is_some_and(|p| p.repository != pin.repository) {
+        return Ok(true);
+    }
+    Ok(paths.checkout().join(".git").exists()
+        && pull::checkout_origin(paths)?.is_some_and(|origin| origin != pin.repository))
 }
 
 /// `--repo` as the pin stores it: a local path becomes absolute, because the
