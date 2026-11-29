@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# A prerequisite that a non-root task names through `{{usage.*}}` still has its
+# daemons checked and started before any task runs.
+export MISE_EXPERIMENTAL=1
+
+cat >mise.toml <<'TOML'
+[tasks.all]
+depends = ["build"]
+run = "echo all-ran"
+
+[tasks.build]
+usage = 'arg "[step]" default="setup"'
+depends = ["{{usage.step}}"]
+run = "echo build-ran"
+
+[tasks.setup]
+daemons = ["nope"]
+run = "echo setup-ran"
+TOML
+
+assert_fail_contains "mise run build 2>&1" 'not defined in [daemons]'
+assert_fail_contains "mise run all 2>&1" 'task setup requires daemon "nope", which is not defined in [daemons]'
+assert_not_contains "mise run all 2>&1 || true" 'setup-ran'
+assert_fail_contains "mise run --dry-run all 2>&1" 'not defined in [daemons]'
+
+# The same prerequisite one level deeper.
+cat >>mise.toml <<'TOML'
+
+[tasks.top]
+depends = ["all"]
+run = "echo top-ran"
+TOML
+
+assert_fail_contains "mise run top 2>&1" 'not defined in [daemons]'
+
+# Without a daemon, the usage-named prerequisite still runs.
+cat >mise.toml <<'TOML'
+[tasks.all]
+depends = ["build"]
+run = "echo all-ran"
+
+[tasks.build]
+usage = 'arg "[step]" default="setup"'
+depends = ["{{usage.step}}"]
+run = "echo build-ran"
+
+[tasks.setup]
+run = "echo setup-ran"
+TOML
+
+assert_contains "mise run all 2>&1" 'setup-ran'

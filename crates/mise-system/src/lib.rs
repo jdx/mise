@@ -12,7 +12,8 @@
 //! `mise dot apply` — `[bootstrap.mise_shell_activate]`
 //! shell activation setup — `[bootstrap.macos.defaults]` — declarative macOS
 //! user defaults — `[bootstrap.macos.launchd.agents]` — declarative macOS
-//! LaunchAgents — `[bootstrap.linux.systemd.units]` — declarative Linux
+//! LaunchAgents — `[bootstrap.macos.launchd.daemons]` — declarative macOS
+//! LaunchDaemons — `[bootstrap.linux.systemd.units]` — declarative Linux
 //! systemd user services — `[bootstrap.user].login_shell` — and
 //! `[bootstrap.hooks]` bootstrap phase hooks.
 //! These are intentionally not part of `[tools]`: they're unversioned,
@@ -48,6 +49,7 @@ use serde::Deserialize;
 use crate::defaults::{DefaultsRequest, DefaultsValue, HostScope, canonical_domain};
 use crate::host::{Config, ConfigMap};
 use crate::launchd::{LaunchdRequest, LaunchdTomlConfig};
+use crate::launchd_daemons::{LaunchdDaemonRequest, LaunchdDaemonTomlConfig};
 use crate::packages::{PackageRequest, SystemPackageManager};
 use crate::repos::{RepoRequest, RepoTomlConfig};
 use crate::shell_activation::{
@@ -62,6 +64,7 @@ pub mod accounts;
 #[cfg(not(target_os = "linux"))]
 #[path = "accounts_non_linux.rs"]
 pub mod accounts;
+pub mod command_line_tools;
 pub mod compose;
 mod created_dirs;
 pub mod defaults;
@@ -81,6 +84,7 @@ pub mod hooks;
 pub mod host;
 pub mod host_context;
 pub mod launchd;
+pub mod launchd_daemons;
 pub mod login_items;
 pub mod login_shell;
 pub mod managed_files;
@@ -93,7 +97,9 @@ pub use packages::options::{
 };
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
+pub mod remote_fleet;
 pub mod remote_repository;
+pub mod remote_sudo;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;
@@ -106,6 +112,7 @@ pub mod services;
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
+pub mod spotlight;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;
@@ -308,7 +315,10 @@ impl BootstrapMerge for BootstrapTomlConfig {
                 )))
         });
         below(&mut self.macos.defaults_entries, shared_entries);
+        or(&mut self.macos.command_line_tools, macos.command_line_tools);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
+        self.macos.spotlight.indexing = self.macos.spotlight.indexing.or(macos.spotlight.indexing);
+        fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {
                 lower.apps.append(&mut own.apps);
@@ -1360,6 +1370,47 @@ pub fn launchd_from_config(config: &Config) -> Vec<LaunchdRequest> {
     out
 }
 
+/// Aggregate `[bootstrap.macos.launchd.daemons]` across all loaded config
+/// files, merged like agents: a more local config replaces a daemon's whole
+/// declaration, and an invalid entry warns and is skipped.
+pub fn launchd_daemons_from_config(config: &Config) -> Vec<LaunchdDaemonRequest> {
+    let mut merged: IndexMap<String, (Templated<LaunchdDaemonTomlConfig>, PathBuf)> =
+        IndexMap::new();
+    // config_files is ordered local -> global; reverse for global -> local
+    for (path, cf) in config.config_files().iter().rev() {
+        if let Some(sys) = cf.bootstrap_config() {
+            for (name, mut daemon) in sys.macos.launchd.daemons {
+                // `flatten` hides unknown keys from `Templated`; record them so
+                // rendering drops them, as it does an agent's, instead of failing
+                // on template syntax in a key nothing reads.
+                daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+                for field in daemon.ignored_fields() {
+                    warn!(
+                        "unknown field in {}: bootstrap.macos.launchd.daemons.{name}.{field}",
+                        mise_util::file::display_path(path)
+                    );
+                }
+                merged.insert(name, (daemon, path.clone()));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (name, (daemon, config_path)) in merged {
+        let daemon = match daemon.render(config, &config_path) {
+            Ok(daemon) => daemon,
+            Err(err) => {
+                warn!("[bootstrap.macos.launchd.daemons.{name}]: {err}");
+                continue;
+            }
+        };
+        match LaunchdDaemonRequest::from_toml(name, daemon) {
+            Ok(request) => out.push(request),
+            Err(err) => warn!("[bootstrap.macos.launchd.daemons]: {err}"),
+        }
+    }
+    out
+}
+
 /// Render a `[bootstrap.repos]` key, `url`, or `ref` as a template, so a
 /// checkout can use `{{ vars.name }}`, without `exec()` so a preview cannot run
 /// commands. Reading a var never prompts: an unanswered one resolves to
@@ -1979,6 +2030,20 @@ pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
         }
     }
     out
+}
+
+/// `[bootstrap.macos] command_line_tools` from the most local config that sets it.
+pub fn command_line_tools_from_config(config: &Config) -> bool {
+    let mut wanted = false;
+    // config_files is ordered local -> global; reverse for global -> local
+    for cf in config.config_files().values().rev() {
+        if let Some(sys) = cf.bootstrap_config()
+            && let Some(value) = sys.macos.command_line_tools
+        {
+            wanted = value;
+        }
+    }
+    wanted
 }
 
 /// Desired login shell from the most local config that declares it.
