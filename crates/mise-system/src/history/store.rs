@@ -200,7 +200,7 @@ pub(crate) fn machine() -> Machine {
     }
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     #[cfg(unix)]
     let system_hostname = nix::unistd::gethostname()
         .ok()
