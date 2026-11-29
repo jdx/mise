@@ -431,9 +431,13 @@ pub async fn apply(
         };
         // A removal stops the unit, so it waits the same as a restart. It
         // removes the timer and the service of a name together, so it waits
-        // while either of them is active.
-        let active = is_active(&req.unit).await?
-            || (req.is_absent() && is_active(&sibling_unit(req)).await?);
+        // while the service runs. A timer is active while it only waits to
+        // fire, which interrupts nothing.
+        let active = if req.is_absent() {
+            is_active(&format!("dev.mise.{}.service", req.name)).await?
+        } else {
+            is_active(&req.unit).await?
+        };
         if active {
             gated.push(crate::restart_gate::Gated {
                 name: req.to_string(),
