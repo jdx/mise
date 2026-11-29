@@ -329,6 +329,13 @@ assert_contains \
   "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --dry-run --yes --skip tools 2>&1" \
   "install.test: mise is already installed at $install_target"
 
+# identical bytes without the execute bit cannot run, so they are replaced
+chmod 600 "$install_target"
+assert_contains \
+  "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --yes --skip tools 2>&1" \
+  "install.test: installing mise to $install_target"
+assert_succeed "test -x '$install_target'"
+
 : >"$ssh_log"
 assert_succeed "mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise='$install_target' --yes --skip tools"
 assert_not_contains "cat $ssh_log" "mise-install"

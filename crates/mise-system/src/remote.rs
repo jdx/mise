@@ -1405,15 +1405,17 @@ fn remote_parent_directory(target: &str) -> &str {
     }
 }
 
-/// `None` when the path is missing or the host cannot compute SHA-256, which
-/// only costs an upload that would otherwise have been skipped.
+/// `None` when the path is missing, is not executable, or the host cannot
+/// compute SHA-256, which only costs an upload that would otherwise have been
+/// skipped. A matching file without the execute bit cannot run, so it is
+/// reported as absent and replaced.
 async fn remote_executable_sha256(
     session: &SshSession<'_>,
     target: &str,
 ) -> Result<Option<String>> {
     let script = format!(
         r#"target={}
-if [ ! -f "$target" ]; then
+if [ ! -f "$target" ] || [ ! -x "$target" ]; then
   exit 0
 fi
 if command -v sha256sum >/dev/null 2>&1; then
