@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+
+# A reshim by a process that cannot read another project's config must not
+# delete that project's wrappers. CI trusts its checkout only through
+# MISE_TRUSTED_CONFIG_PATHS, so a mise run without that variable, or from
+# another directory, used to delete the `cargo` wrapper of the task that was
+# still running.
+mkdir -p proj-a proj-b
+cat >proj-a/mise.toml <<'EOF2'
+[env]
+FROM_PROJECT_A = "1"
+
+[wrappers.uname]
+command = "echo"
+args = ["wrapped uname"]
+EOF2
+cat >proj-b/mise.toml <<'EOF2'
+[settings]
+experimental = true
+EOF2
+proj_a="$PWD/proj-a"
+proj_b="$PWD/proj-b"
+
+(cd proj-a && MISE_TRUSTED_CONFIG_PATHS="$proj_a" mise reshim)
+assert_succeed "test -e '$MISE_DATA_DIR/command-wrappers/bin/uname'"
+
+# proj-a is tracked, but this process does not trust it
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_succeed "test -e '$MISE_DATA_DIR/command-wrappers/bin/uname'"
+assert_contains "cd proj-a && MISE_TRUSTED_CONFIG_PATHS='$proj_a' '$MISE_DATA_DIR/command-wrappers/bin/uname'" "wrapped uname"
+
+# a config that fails to parse is just as unknown
+cp proj-a/mise.toml proj-a/mise.toml.bak
+printf '[wrappers\n' >proj-a/mise.toml
+(cd proj-b && mise reshim)
+assert_succeed "test -e '$MISE_DATA_DIR/command-wrappers/bin/uname'"
+mv proj-a/mise.toml.bak proj-a/mise.toml
+
+# once the project is gone, its wrapper is cleaned up
+rm -rf proj-a
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_fail "test -e '$MISE_DATA_DIR/command-wrappers/bin/uname'"

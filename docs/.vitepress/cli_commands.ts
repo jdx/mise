@@ -273,6 +273,17 @@ export const commands: { [key: string]: Command } = {
               },
             },
           },
+          "launchd-daemons": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
         },
       },
       "macos-defaults": {

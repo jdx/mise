@@ -260,7 +260,7 @@
 - [mise bootstrap linux systemd-units](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units.html): Manage systemd user units from [bootstrap.linux.systemd.units]
 - [mise bootstrap linux systemd-units apply](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units/apply.html): Install and start the configured systemd user units
 - [mise bootstrap linux systemd-units status](https://mise.jdx.dev/cli/bootstrap/linux/systemd-units/status.html): Show the state of the configured systemd user units
-- [mise bootstrap macos](https://mise.jdx.dev/cli/bootstrap/macos.html): Manage macOS preferences, LaunchAgents, and the Xcode Command Line Tools
+- [mise bootstrap macos](https://mise.jdx.dev/cli/bootstrap/macos.html): Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
 - [mise bootstrap macos command-line-tools](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools.html): Install the Xcode Command Line Tools without the GUI dialog
 - [mise bootstrap macos command-line-tools apply](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools/apply.html): Install the Xcode Command Line Tools if they are missing
 - [mise bootstrap macos command-line-tools status](https://mise.jdx.dev/cli/bootstrap/macos/command-line-tools/status.html): Show whether the Xcode Command Line Tools are installed
@@ -270,6 +270,9 @@
 - [mise bootstrap macos launchd-agents](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents.html): Manage macOS LaunchAgents from [bootstrap.macos.launchd.agents]
 - [mise bootstrap macos launchd-agents apply](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents/apply.html): Install and load LaunchAgents from [bootstrap.macos.launchd.agents]
 - [mise bootstrap macos launchd-agents status](https://mise.jdx.dev/cli/bootstrap/macos/launchd-agents/status.html): Show the state of the configured LaunchAgents
+- [mise bootstrap macos launchd-daemons](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons.html): Manage macOS LaunchDaemons from [bootstrap.macos.launchd.daemons]
+- [mise bootstrap macos launchd-daemons apply](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons/apply.html): Install and load LaunchDaemons from [bootstrap.macos.launchd.daemons]
+- [mise bootstrap macos launchd-daemons status](https://mise.jdx.dev/cli/bootstrap/macos/launchd-daemons/status.html): Show the state of the configured LaunchDaemons
 - [mise bootstrap mise-shell-activate](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate.html): Manage mise shell activation from [bootstrap.mise_shell_activate]
 - [mise bootstrap mise-shell-activate apply](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate/apply.html): Write mise activation into the configured shell startup files
 - [mise bootstrap mise-shell-activate status](https://mise.jdx.dev/cli/bootstrap/mise-shell-activate/status.html): Show the state of the configured shell activation
