@@ -38,10 +38,9 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 # allows. That limit is lower only under `cfg(test)` in mise-util itself, which
 # does not reach mise-util when it is built as a dependency of mise, so here
 # they build and scan the full 4,000,000-value document. The version_list test
-# does that three times and takes ~0.8s on the macOS runner, against the
-# ordinary 1s ceiling.
+# that does the same three times is in the override above, which comes first.
 [[profile.default.overrides]]
-filter = 'test(backend::version_list::tests::test_expressions_bound_json_nested_in_the_body) | test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
+filter = 'test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
 [profile.ci]
