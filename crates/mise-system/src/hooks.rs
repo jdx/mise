@@ -193,6 +193,7 @@ pub async fn run_phase(
                 let config_root = crate::host::config_root(&hook.config_path);
                 context.insert("config_root", &config_root.to_string_lossy());
             }
+            crate::host_context::insert(&mut context);
             let rendered = if dry_run {
                 match mise_util::tera::render_for_dry_run(
                     hook.config_path.parent(),
