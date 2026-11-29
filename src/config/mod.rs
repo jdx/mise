@@ -8720,11 +8720,12 @@ fn walk_task_include_glob(
     // a folder the walk skipped for one, `glob` can find matches by that path (a link in it to
     // a file no exclude covers) that the walk never looked for.
     // Each skipped folder is looked up by its ancestors, so this takes the folders times
-    // their depth, not the folders times the loops.
-    let loop_hides_excluded = walker
-        .excluded
-        .iter()
-        .any(|excluded| excluded.ancestors().any(|dir| walker.loops.contains(dir)));
+    // their depth, not the folders times the loops, and nothing when no loop was cut off.
+    let loop_hides_excluded = !walker.loops.is_empty()
+        && walker
+            .excluded
+            .iter()
+            .any(|excluded| excluded.ancestors().any(|dir| walker.loops.contains(dir)));
     Some(TaskGlobWalk {
         paths: current,
         incomplete: walker.incomplete || loop_hides_excluded,
