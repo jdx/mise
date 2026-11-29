@@ -55,8 +55,9 @@ enum BootstrapPullCommands {
 /// It must be owned by root and writable only by root, as must every
 /// directory above it.
 ///
-/// Installing again replaces the pin. A different `--repo` also discards the
-/// checkout and the run state, so the new repository starts from its head.
+/// Installing again replaces the pin. A different `--repo` or `--ref` also
+/// discards the checkout and the run state, so the new ref starts from its
+/// head. Different `--env` values apply the current commit again.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -294,12 +295,13 @@ impl BootstrapPullInstall {
         // pin: runs refuse it, and running install again resets it.
         if new_repository {
             info!(
-                "bootstrap pull: {} replaces {}; discarding the checkout and run state",
+                "bootstrap pull: {} ({}) replaces {}; discarding the checkout and run state",
                 pin.repository,
+                pin.full_ref(),
                 previous
                     .as_ref()
-                    .map(|p| p.repository.as_str())
-                    .unwrap_or("")
+                    .map(|p| format!("{} ({})", p.repository, p.full_ref()))
+                    .unwrap_or_default()
             );
             // the state goes first, so whatever is left behind is a checkout
             // whose origin the next install sees is not the pinned one
@@ -332,11 +334,20 @@ impl BootstrapPullInstall {
 }
 
 /// Whether installing `pin` discards the checkout and run state: the
-/// previous pin named another repository, or the checkout's origin is
-/// missing or not the pinned URL, so an install that stopped after writing the new pin
-/// finishes the reset when run again.
+/// previous pin named another repository or ref, or what is left from it
+/// does not match the pin (the checkout's origin is missing or another URL,
+/// or the last good commit came from another repository or ref), so an
+/// install that stopped after writing the new pin finishes the reset when
+/// run again.
 fn replaces_repository(paths: &Paths, pin: &Pin, previous: Option<&Pin>) -> Result<bool> {
-    if previous.is_some_and(|p| p.repository != pin.repository) {
+    // a new ref need not descend from the old one's last good commit, which
+    // every later commit would otherwise have to fast-forward
+    if previous.is_some_and(|p| p.repository != pin.repository || p.full_ref() != pin.full_ref()) {
+        return Ok(true);
+    }
+    if State::load(paths)?.good_record.is_some_and(|record| {
+        record.repository != pin.repository || record.git_ref != pin.full_ref()
+    }) {
         return Ok(true);
     }
     // a missing origin counts too: runs refuse it, and install is how an
@@ -903,18 +914,39 @@ impl BootstrapPullRun {
         let signature = pull::verify(paths, pin, &commit).map_err(rejected)?;
         let relation =
             pull::relation(paths, state.good_commit.as_deref(), &commit).map_err(rejected)?;
-        let decision = pull::decide(&Observed {
-            pinned_url: &pin.repository,
-            // a checkout without an origin was not made by pull mode
-            checkout_origin: Some(origin.as_deref().unwrap_or("")),
-            commit: &commit,
-            signature: &signature,
-            relation,
-            state,
-            // a slow fetch must not stretch a backoff that ran out meanwhile
-            now: pull::now_secs(),
-            force: self.force,
-        });
+        // a slow fetch must not stretch a backoff that ran out meanwhile
+        let now = pull::now_secs();
+        let decide = |force| {
+            pull::decide(&Observed {
+                pinned_url: &pin.repository,
+                // a checkout without an origin was not made by pull mode
+                checkout_origin: Some(origin.as_deref().unwrap_or("")),
+                commit: &commit,
+                signature: &signature,
+                relation,
+                state,
+                now,
+                force,
+            })
+        };
+        let mut decision = decide(self.force);
+        // `install` changed the environments since this commit applied: the
+        // commit applies again with them, unless that already failed and its
+        // retry is not due
+        let env_changed = state
+            .good_record
+            .as_ref()
+            .is_some_and(|record| record.env != pin.env);
+        if matches!(decision, Decision::UpToDate) && env_changed {
+            decision = match state.retry_after {
+                Some(until)
+                    if until > now && state.failed_commit.as_deref() == Some(commit.as_str()) =>
+                {
+                    Decision::BackOff { until }
+                }
+                _ => decide(true),
+            };
+        }
         let principal = match decision {
             Decision::UpToDate => {
                 repair_last_applied(paths, state, &commit).map_err(rejected)?;

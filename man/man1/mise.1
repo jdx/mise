@@ -2967,8 +2967,9 @@ The service runs the mise executable that runs `install`, or `\-\-mise\-bin`.
 It must be owned by root and writable only by root, as must every
 directory above it.
 
-Installing again replaces the pin. A different `\-\-repo` also discards the
-checkout and the run state, so the new repository starts from its head.
+Installing again replaces the pin. A different `\-\-repo` or `\-\-ref` also
+discards the checkout and the run state, so the new ref starts from its
+head. Different `\-\-env` values apply the current commit again.
 .PP
 \fBUsage:\fR mise bootstrap pull install [OPTIONS]
 .PP

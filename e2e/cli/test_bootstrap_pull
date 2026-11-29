@@ -85,6 +85,28 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to da
 assert_succeed "mise bootstrap pull run --dir '$dir' --force"
 assert "cat ~/pull-out" "v1"
 
+# a new --ref starts from that ref's head, even one that does not descend
+# from the last good commit, and switching back does the same
+git -C "$repo" checkout -q --orphan side
+commit ops s1
+git -C "$repo" checkout -q -f main
+assert_succeed "mise bootstrap pull install --repo '$repo' --ref side --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "s1"
+assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+
+# new environments apply the current commit again, once
+assert_succeed "mise bootstrap pull install --repo '$repo' --env ci --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+rm ~/pull-out
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+rm ~/pull-out
+assert_succeed "$pull_run"
+assert_fail "cat ~/pull-out"
+assert_succeed "mise bootstrap pull run --dir '$dir' --force"
+
 # an unsigned head is refused, and the host stays on the last good commit
 commit unsigned v2
 assert_fail "$pull_run" "is not signed"

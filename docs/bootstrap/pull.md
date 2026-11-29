@@ -192,8 +192,10 @@ The pull directory holds:
 `install` waits for a run in progress to finish. Run `install` again to
 change the ref, the signers, the environments, or the interval. The new pin
 and its signers take effect together, because the pin names its signers file
-by digest. A different `--repo` also discards the checkout, the run state, and
-`last-applied.json`, and the new repository starts from its head.
+by digest. A different `--repo` or `--ref` also discards the checkout, the run
+state, and `last-applied.json`, and the new ref starts from its head, which
+need not descend from the old one. Different `--env` values make the next run
+apply the current commit again with them.
 
 ```sh
 sudo mise bootstrap pull uninstall
