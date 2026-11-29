@@ -237,7 +237,9 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     if enabling {
         let before = inspect_live()?;
         let remaining = macos.commands(&before);
-        if remaining != [turn_on.clone()] {
+        // Empty means the firewall came on with the other changes, as `--setblockall on` does
+        // on older macOS versions.
+        if !remaining.is_empty() && remaining != [turn_on.clone()] {
             bail!(
                 "not turning the Application Firewall on: it did not take these changes; a configuration profile may manage it: {}",
                 remaining
@@ -248,8 +250,10 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                     .join(", ")
             );
         }
-        macos.validate_safety(Some(&before))?;
-        socketfilterfw(&turn_on)?;
+        if !remaining.is_empty() {
+            macos.validate_safety(Some(&before))?;
+            socketfilterfw(&turn_on)?;
+        }
     }
     let remaining = macos.commands(&inspect_live()?);
     if !remaining.is_empty() {
