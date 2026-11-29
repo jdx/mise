@@ -5372,8 +5372,10 @@ impl BootstrapRemoteStatus {
         }
         let connect_timeout = self.connect_timeout;
         let timeout = std::time::Duration::from_secs(self.timeout);
+        // one download of the official mise per platform, shared by every host
+        let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
         let statuses = futures_util::stream::iter(selected.values())
-            .map(|host| system::remote::status(host, connect_timeout, timeout))
+            .map(|host| system::remote::status(host, connect_timeout, timeout, &artifacts))
             .buffered(self.jobs)
             .collect::<Vec<_>>()
             .await

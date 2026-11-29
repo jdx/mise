@@ -430,6 +430,7 @@ pub async fn status(
     host: &RemoteHost,
     connect_timeout: u16,
     timeout: std::time::Duration,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
 ) -> Result<super::remote_status::HostStatus> {
     use super::remote_status::{Drift, HostStatus};
     let mut report = HostStatus {
@@ -484,15 +485,9 @@ pub async fn status(
                 .status_async(&["mkdir", "-p", &project], false)
                 .await?;
             upload_source(&session, &tar, &project).await?;
-            let mise = provision_mise(
-                &session,
-                &path,
-                &project,
-                true,
-                &tokio::sync::Mutex::new(RemoteArtifactResolver::default()),
-            )
-            .await?
-            .path;
+            let mise = provision_mise(&session, &path, &project, true, artifacts)
+                .await?
+                .path;
             report.last_applied = match session
                 .output_async(&[
                     &mise,
