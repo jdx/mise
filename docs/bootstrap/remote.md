@@ -338,7 +338,9 @@ source you would send, so it covers what [the plan](/bootstrap.html#plan-declara
 covers: accounts, packages, files and directories, services, the firewall,
 Compose projects, and repositories. Dotfiles, tools, and the other parts the plan
 does not cover are not checked. Like a run, `status` uploads the source and
-stages mise in a temporary directory on each host, then removes it.
+stages mise in a temporary directory on each host, then removes it. It checks
+each source first, as a run without `--yes` does, and refuses a source such as
+your home directory or one over the size limit.
 
 `status` never asks for a password. SSH runs with `BatchMode=yes`, and the plan
 runs with `--unprivileged`: a file, directory, or firewall that only root can

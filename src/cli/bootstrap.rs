@@ -628,9 +628,15 @@ mod last_applied_record {
         let config_hash =
             system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path));
         crate::ui::sudo::set_inspection_without_prompt(true);
-        let plan =
+        let mut plan =
             system::resources::plan(config, secrets, !skip.contains(&BootstrapPart::Firewall))
                 .await;
+        if !skip.contains(&BootstrapPart::Repos)
+            && let Ok(plan) = &mut plan
+            && let Err(error) = system::resources::add_repos_and_hooks(plan, config, false).await
+        {
+            debug!("bootstrap: no repository counts for the last-applied record: {error:#}");
+        }
         crate::ui::sudo::set_inspection_without_prompt(false);
         let steps = plan.and_then(|plan| {
             let output = plan.output()?;
@@ -4967,6 +4973,23 @@ impl BootstrapRemoteStatus {
         let selected = select_remote_inventory(&inventory, &self.targets, all, &self.tag)?;
         if selected.is_empty() {
             bail!("no inventory host has the tag {}", self.tag.join(" or "));
+        }
+        // the same refusal as a run without --yes: a source such as the home
+        // directory is never uploaded by a check nobody confirms
+        let refused = selected
+            .values()
+            .filter_map(|host| {
+                host.check_source()
+                    .err()
+                    .map(|error| format!("{}: {error:#}", host.name))
+            })
+            .collect::<Vec<_>>();
+        if !refused.is_empty() {
+            bail!(
+                "remote status will not send the source for {} host(s):\n  {}",
+                refused.len(),
+                refused.join("\n  ")
+            );
         }
         let connect_timeout = self.connect_timeout;
         let statuses = futures_util::stream::iter(selected.values())

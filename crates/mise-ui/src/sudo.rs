@@ -102,27 +102,25 @@ pub fn inspection_needs_prompt() -> bool {
 /// Whether this process can run a command as root without anyone typing a
 /// password: it is root, or sudo is allowed and `sudo -n true` succeeds (a
 /// NOPASSWD rule or cached credentials). doas and run0 cannot be probed this
-/// way, so they count as needing a prompt. The answer is checked once.
+/// way, so they count as needing a prompt. Checked on every call: a run that
+/// asked for a password since then can elevate without one now.
 pub fn elevates_without_prompt() -> bool {
-    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ANSWER.get_or_init(|| {
-        if is_root() {
-            return true;
-        }
-        if elevation_disabled() || !Settings::get().system_packages.sudo {
-            return false;
-        }
-        let elevator = elevator();
-        is_sudo(&elevator)
-            && mise_util::file::which(&elevator).is_some()
-            && Command::new(&elevator)
-                .args(["-n", "true"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-    })
+    if is_root() {
+        return true;
+    }
+    if elevation_disabled() || !Settings::get().system_packages.sudo {
+        return false;
+    }
+    let elevator = elevator();
+    is_sudo(&elevator)
+        && mise_util::file::which(&elevator).is_some()
+        && Command::new(&elevator)
+            .args(["-n", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
 }
 
 /// The argv that [`run`] would execute, including the `sudo` prefix when

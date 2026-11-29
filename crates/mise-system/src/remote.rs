@@ -471,7 +471,11 @@ pub async fn status(
     .await;
     let result = finish_session(&session, staging.as_deref(), false, result).await;
     if let Err(error) = result {
-        if mise_util::exit::requested_exit_code(&error).is_some_and(|code| code >= 128) {
+        // only an interrupt ends the whole check; SSH's own 255 is this host's failure
+        if matches!(
+            mise_util::exit::requested_exit_code(&error),
+            Some(129 | 130 | 143)
+        ) {
             return Err(error);
         }
         report.error = Some(match mise_util::exit::requested_exit_code(&error) {
