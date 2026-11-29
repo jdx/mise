@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::defaults::HostScope;
-use crate::launchd::LaunchdTomlConfig;
+use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
 use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
@@ -479,6 +479,11 @@ pub struct BootstrapMacosLaunchdTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
     pub agents: IndexMap<String, Templated<LaunchdTomlConfig>>,
+    /// macOS system LaunchDaemons to write and load with `mise bootstrap macos launchd-daemons apply`
+    // Keyed like agents; the label is `dev.mise.<name>` too.
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
+    pub daemons: IndexMap<String, Templated<LaunchdDaemonTomlConfig>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]

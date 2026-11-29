@@ -9137,6 +9137,11 @@
                 "type": "string"
               }
             },
+            "vars": {
+              "type": "object",
+              "description": "default values for `{{ bootstrap.host.vars }}` on the hosts declared in this file; a host's\nown `vars` replace them key by key",
+              "additionalProperties": true
+            },
             "hosts": {
               "type": "object",
               "description": "remote bootstrap inventory keyed by target name",
@@ -9204,6 +9209,11 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "vars": {
+                    "type": "object",
+                    "description": "values the host's bootstrap templates read as `{{ bootstrap.host.vars.<name> }}`; they are\nsent to the host, so do not put secrets here",
+                    "additionalProperties": true
                   },
                   "install_mise": {
                     "description": "install the provisioned mise on this host instead of only staging it",
@@ -9904,7 +9914,176 @@
                       },
                       "kickstart": {
                         "type": "boolean",
-                        "description": "run `launchctl kickstart` after loading the agent",
+                        "description": "run `launchctl kickstart` after loading the job",
+                        "default": false
+                      }
+                    },
+                    "required": ["program"],
+                    "not": {
+                      "required": ["keep_alive", "keep_alive_on_failure"],
+                      "properties": {
+                        "keep_alive": {
+                          "const": true
+                        },
+                        "keep_alive_on_failure": {
+                          "const": true
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z0-9._-]+$"
+                  }
+                },
+                "daemons": {
+                  "type": "object",
+                  "description": "macOS system LaunchDaemons to write and load with `mise bootstrap macos launchd-daemons apply`",
+                  "additionalProperties": {
+                    "type": "object",
+                    "description": "macOS LaunchDaemon written to /Library/LaunchDaemons/dev.mise.<name>.plist (root:wheel, 0644) and loaded into the system domain; it runs at boot without a login",
+                    "properties": {
+                      "user": {
+                        "type": "string",
+                        "description": "write UserName, the account the daemon runs as; root when unset",
+                        "minLength": 1
+                      },
+                      "group": {
+                        "type": "string",
+                        "description": "write GroupName, the group the daemon runs as; the user's primary group when unset",
+                        "minLength": 1
+                      },
+                      "requires_paths": {
+                        "type": "array",
+                        "description": "absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|\\{[{%])"
+                        }
+                      },
+                      "program": {
+                        "type": "string",
+                        "description": "program path for ProgramArguments[0]",
+                        "minLength": 1,
+                        "pattern": ".*\\S.*"
+                      },
+                      "args": {
+                        "type": "array",
+                        "description": "additional ProgramArguments entries",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "run_at_load": {
+                        "type": "boolean",
+                        "description": "write RunAtLoad",
+                        "default": false
+                      },
+                      "keep_alive": {
+                        "type": "boolean",
+                        "description": "write KeepAlive",
+                        "default": false
+                      },
+                      "keep_alive_on_failure": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                        "default": false
+                      },
+                      "start_interval": {
+                        "type": "integer",
+                        "description": "write StartInterval in seconds",
+                        "minimum": 0
+                      },
+                      "throttle_interval": {
+                        "type": "integer",
+                        "description": "write ThrottleInterval in seconds",
+                        "minimum": 0
+                      },
+                      "nice": {
+                        "type": "integer",
+                        "description": "write Nice, the niceness of the process, from -20 to 20",
+                        "minimum": -20,
+                        "maximum": 20
+                      },
+                      "process_type": {
+                        "type": "string",
+                        "description": "write ProcessType, the scheduling band launchd runs the job in",
+                        "enum": [
+                          "Background",
+                          "Standard",
+                          "Adaptive",
+                          "Interactive"
+                        ]
+                      },
+                      "start_calendar_interval": {
+                        "description": "write one or more StartCalendarInterval schedules",
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/launchd_calendar_interval"
+                          },
+                          {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "$ref": "#/$defs/launchd_calendar_interval"
+                            }
+                          }
+                        ]
+                      },
+                      "queue_directories": {
+                        "type": "array",
+                        "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|~$|~/|\\{[{%])"
+                        }
+                      },
+                      "launch_events": {
+                        "type": "object",
+                        "description": "write LaunchEvents, keyed by event stream, then event name, with launchd's case-sensitive property names",
+                        "additionalProperties": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "$ref": "#/$defs/macos_defaults_value"
+                            }
+                          }
+                        }
+                      },
+                      "environment": {
+                        "type": "object",
+                        "description": "environment variables for EnvironmentVariables",
+                        "additionalProperties": {
+                          "type": "string",
+                          "description": "value of the environment variable"
+                        }
+                      },
+                      "working_directory": {
+                        "type": "string",
+                        "description": "write WorkingDirectory"
+                      },
+                      "stdout_path": {
+                        "type": "string",
+                        "description": "write StandardOutPath"
+                      },
+                      "stderr_path": {
+                        "type": "string",
+                        "description": "write StandardErrorPath"
+                      },
+                      "soft_resource_limits": {
+                        "description": "write SoftResourceLimits, the resource limits the program starts with and may raise up to the hard limits",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
+                      "hard_resource_limits": {
+                        "description": "write HardResourceLimits, the ceilings the program cannot raise its soft limits above",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
+                      "kickstart": {
+                        "type": "boolean",
+                        "description": "run `launchctl kickstart` after loading the job",
                         "default": false
                       }
                     },

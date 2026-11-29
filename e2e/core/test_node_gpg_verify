@@ -78,7 +78,7 @@ assert_contains "cat mise.lock" 'checksum = "sha256:0000'
 # locked install downloads from the mirror and must still check the signature
 detect_platform
 cat <<EOF_LOCK >mise.lock
-lockfile_version = 4
+lockfile_version = 5
 
 [[tools.node]]
 version = "18.20.8"

@@ -12,7 +12,8 @@
 //! `mise dot apply` — `[bootstrap.mise_shell_activate]`
 //! shell activation setup — `[bootstrap.macos.defaults]` — declarative macOS
 //! user defaults — `[bootstrap.macos.launchd.agents]` — declarative macOS
-//! LaunchAgents — `[bootstrap.linux.systemd.units]` — declarative Linux
+//! LaunchAgents — `[bootstrap.macos.launchd.daemons]` — declarative macOS
+//! LaunchDaemons — `[bootstrap.linux.systemd.units]` — declarative Linux
 //! systemd user services — `[bootstrap.user].login_shell` — and
 //! `[bootstrap.hooks]` bootstrap phase hooks.
 //! These are intentionally not part of `[tools]`: they're unversioned,
@@ -48,6 +49,7 @@ use serde::Deserialize;
 use crate::defaults::{DefaultsRequest, DefaultsValue, HostScope, canonical_domain};
 use crate::host::{Config, ConfigMap};
 use crate::launchd::{LaunchdRequest, LaunchdTomlConfig};
+use crate::launchd_daemons::{LaunchdDaemonRequest, LaunchdDaemonTomlConfig};
 use crate::packages::{PackageRequest, SystemPackageManager};
 use crate::repos::{RepoRequest, RepoTomlConfig};
 use crate::shell_activation::{
@@ -79,7 +81,9 @@ pub mod git_prerequisites;
 pub mod history;
 pub mod hooks;
 pub mod host;
+pub mod host_context;
 pub mod launchd;
+pub mod launchd_daemons;
 pub mod login_items;
 pub mod login_shell;
 pub mod macos_firewall;
@@ -258,6 +262,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         or(&mut self.remote.copy_links, remote.copy_links);
         below(&mut self.remote.copy_link, remote.copy_link);
         below(&mut self.remote.exclude, remote.exclude);
+        fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
 
         let macos = lower.macos;
@@ -307,6 +312,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         });
         below(&mut self.macos.defaults_entries, shared_entries);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
+        fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {
                 lower.apps.append(&mut own.apps);
@@ -1367,6 +1373,47 @@ pub fn launchd_from_config(config: &Config) -> Vec<LaunchdRequest> {
     out
 }
 
+/// Aggregate `[bootstrap.macos.launchd.daemons]` across all loaded config
+/// files, merged like agents: a more local config replaces a daemon's whole
+/// declaration, and an invalid entry warns and is skipped.
+pub fn launchd_daemons_from_config(config: &Config) -> Vec<LaunchdDaemonRequest> {
+    let mut merged: IndexMap<String, (Templated<LaunchdDaemonTomlConfig>, PathBuf)> =
+        IndexMap::new();
+    // config_files is ordered local -> global; reverse for global -> local
+    for (path, cf) in config.config_files().iter().rev() {
+        if let Some(sys) = cf.bootstrap_config() {
+            for (name, mut daemon) in sys.macos.launchd.daemons {
+                // `flatten` hides unknown keys from `Templated`; record them so
+                // rendering drops them, as it does an agent's, instead of failing
+                // on template syntax in a key nothing reads.
+                daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+                for field in daemon.ignored_fields() {
+                    warn!(
+                        "unknown field in {}: bootstrap.macos.launchd.daemons.{name}.{field}",
+                        mise_util::file::display_path(path)
+                    );
+                }
+                merged.insert(name, (daemon, path.clone()));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (name, (daemon, config_path)) in merged {
+        let daemon = match daemon.render(config, &config_path) {
+            Ok(daemon) => daemon,
+            Err(err) => {
+                warn!("[bootstrap.macos.launchd.daemons.{name}]: {err}");
+                continue;
+            }
+        };
+        match LaunchdDaemonRequest::from_toml(name, daemon) {
+            Ok(request) => out.push(request),
+            Err(err) => warn!("[bootstrap.macos.launchd.daemons]: {err}"),
+        }
+    }
+    out
+}
+
 /// Render a `[bootstrap.repos]` key, `url`, or `ref` as a template, so a
 /// checkout can use `{{ vars.name }}`, without `exec()` so a preview cannot run
 /// commands. Reading a var never prompts: an unanswered one resolves to
@@ -1380,6 +1427,7 @@ fn render_repo_str(config: &Config, config_path: &Path, path_raw: &str) -> Resul
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
     }
+    crate::host_context::insert(&mut ctx);
     let mut tera = mise_util::tera::get_tera_without_exec(config_path.parent());
     Ok(crate::host::render_config_str(
         &mut tera,
@@ -2969,6 +3017,18 @@ mod tests {
         let merged = own.macos.login_items.unwrap();
         assert_eq!(merged.apps, ["/Applications/A.app", "/Applications/B.app"]);
         assert_eq!(merged.exclusive, Some(true));
+    }
+
+    #[test]
+    fn merge_below_fills_remote_vars_key_by_key() {
+        let mut own = BootstrapTomlConfig::default();
+        own.remote.vars.insert("user".into(), "own".into());
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.vars.insert("user".into(), "shared".into());
+        lower.remote.vars.insert("group".into(), "ci".into());
+        own.merge_below(lower);
+        assert_eq!(own.remote.vars["user"].as_str(), Some("own"));
+        assert_eq!(own.remote.vars["group"].as_str(), Some("ci"));
     }
 
     #[test]

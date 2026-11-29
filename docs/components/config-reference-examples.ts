@@ -1667,6 +1667,25 @@ weekday = 1
 hour = 2
 minute = 30
 `,
+  "bootstrap.macos.launchd.daemons": toml`
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+program = "/opt/runner/run.sh"
+run_at_load = true
+keep_alive = true
+`,
+  "bootstrap.macos.launchd.daemons.<name>": toml`
+# load only once /opt/runner/.runner exists
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+group = "staff"
+program = "/opt/runner/run.sh"
+working_directory = "/opt/runner"
+run_at_load = true
+keep_alive = true
+stdout_path = "/opt/runner/log/runner.log"
+requires_paths = ["/opt/runner/.runner"]
+`,
   "bootstrap.settings.macos.login_items": toml`
 [bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
