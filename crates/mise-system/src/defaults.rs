@@ -104,16 +104,22 @@ pub fn relaunch_hint(written: &[DefaultsRequest]) -> Option<String> {
             processes.push(process);
         }
     }
-    if processes.is_empty() {
-        return written
-            .iter()
-            .any(DefaultsRequest::needs_relaunch)
-            .then(|| "relaunch apps to pick up changed global macOS defaults".to_string());
+    // a global default is read by every app, which no single killall covers
+    let global = written
+        .iter()
+        .any(|request| request.needs_relaunch() && request.relaunch_process().is_none());
+    match (processes.is_empty(), global) {
+        (true, false) => None,
+        (true, true) => Some("relaunch apps to pick up changed global macOS defaults".to_string()),
+        (false, false) => Some(format!(
+            "relaunch apps that read changed macOS defaults (`killall {}`)",
+            processes.join(" ")
+        )),
+        (false, true) => Some(format!(
+            "relaunch apps to pick up changed global macOS defaults, starting with `killall {}`",
+            processes.join(" ")
+        )),
     }
-    Some(format!(
-        "relaunch apps that read changed macOS defaults (`killall {}`)",
-        processes.join(" ")
-    ))
 }
 
 /// One machine-wide preference for the privileged helper to write: the whole
@@ -1010,7 +1016,16 @@ mod tests {
             .as_deref(),
             Some("relaunch apps that read changed macOS defaults (`killall Dock Finder`)")
         );
-        assert!(relaunch_hint(&[user("-g")]).is_some());
+        assert_eq!(
+            relaunch_hint(&[user("-g")]).as_deref(),
+            Some("relaunch apps to pick up changed global macOS defaults")
+        );
+        assert_eq!(
+            relaunch_hint(&[user("-g"), user("com.apple.dock")]).as_deref(),
+            Some(
+                "relaunch apps to pick up changed global macOS defaults, starting with `killall Dock`"
+            )
+        );
         assert_eq!(
             relaunch_hint(&[scoped(
                 "com.apple.dock",
