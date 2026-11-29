@@ -753,7 +753,7 @@ impl UserRequest {
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
-                uid: self.uid,
+                uid: self.update_uid(),
                 group: self
                     .group
                     .clone()
@@ -775,16 +775,21 @@ impl UserRequest {
         }
     }
 
-    /// Supplementary groups for an update: on Linux every declared group, for
-    /// `usermod --append` or an exact list; on macOS, where each membership is
-    /// its own `dseditgroup` call, only the ones the user is missing.
+    /// Supplementary groups for an update: every declared group. Linux passes
+    /// them to `usermod`; on macOS the helper adds only the ones the user is
+    /// missing when it runs, since memberships may change after planning.
     fn update_groups(&self) -> Option<Vec<String>> {
-        let desired = self.groups.as_ref()?;
+        Some(self.groups.as_ref()?.iter().cloned().collect())
+    }
+
+    /// The UID an update carries: the declared one, which on Linux renumbers
+    /// the user. On macOS, which never renumbers, it is the user's current UID
+    /// when none is declared, so the helper can check right before writing
+    /// that the name still belongs to the account mise planned for.
+    fn update_uid(&self) -> Option<u32> {
         match (&self.inspection, self.platform) {
-            (UserInspection::Present { groups, .. }, Platform::Macos) => {
-                Some(desired.difference(groups).cloned().collect())
-            }
-            _ => Some(desired.iter().cloned().collect()),
+            (UserInspection::Present { uid, .. }, Platform::Macos) => self.uid.or(Some(*uid)),
+            _ => self.uid,
         }
     }
 }
@@ -1200,32 +1205,42 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
             Platform::Linux => action.linux_step().run(),
             Platform::Macos => {
                 let mut wrote_record = false;
+                let mut new_home = None;
                 let result = action
                     .clone()
                     .macos_steps(&DsclDirectory)
                     .and_then(|steps| {
                         steps.into_iter().try_for_each(|step| {
                             let is_record = matches!(step, AccountStep::Run { .. });
+                            let creates_home = match &step {
+                                AccountStep::CreateHome { path, .. }
+                                    if std::fs::symlink_metadata(path).is_err() =>
+                                {
+                                    Some(path.clone())
+                                }
+                                _ => None,
+                            };
                             step.run()?;
                             wrote_record |= is_record;
+                            new_home = new_home.take().or(creates_home);
                             Ok(())
                         })
                     });
-                if result.is_err() && wrote_record {
-                    // `dscl` writes a record one attribute at a time. Remove a
-                    // half-created one, and any group memberships it gained, so
-                    // the next run creates it again instead of seeing an
-                    // account that exists. Each step is best effort, so a
-                    // failed membership edit never keeps the record.
-                    // Look memberships up now, after the failure, so the
-                    // groups this attempt added are among them.
-                    for step in action.macos_rollback(&DsclDirectory) {
-                        if let Err(error) = step.run() {
-                            warn!("failed to undo part of a partially created account: {error}");
+                match result {
+                    Err(error) if wrote_record || new_home.is_some() => {
+                        let problems = undo_failed_macos_create(&action, wrote_record, new_home);
+                        if problems.is_empty() {
+                            Err(error)
+                        } else {
+                            Err(error.wrap_err(format!(
+                                "{}, and undoing it left work to do by hand: {}",
+                                action.description(),
+                                problems.join("; ")
+                            )))
                         }
                     }
+                    result => result,
                 }
-                result
             }
         });
     if plan.platform == Platform::Macos {
@@ -1482,13 +1497,13 @@ impl AccountAction {
                 comment,
                 primary_gid,
                 hidden,
-                uid: _,
+                uid,
                 exclusive_groups: _,
                 move_home: _,
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
-                let groups = groups.unwrap_or_default();
+                let mut groups = groups.unwrap_or_default();
                 let record = format!("/Users/{name}");
                 // `dscl -create` writes an attribute by creating the record
                 // if needed, so a user deleted since planning would come back
@@ -1498,8 +1513,23 @@ impl AccountAction {
                         "user '{name}' was removed after mise planned this run; run mise bootstrap again"
                     );
                 }
+                // A user deleted and created again since planning has the
+                // same name but is another account.
+                if let Some(uid) = uid
+                    && !directory
+                        .id_holders("/Users", "UniqueID", uid)?
+                        .contains(&name)
+                {
+                    bail!(
+                        "user '{name}' no longer has UniqueID {uid}, so it was not changed; run mise bootstrap again"
+                    );
+                }
                 check_primary_gid(directory, &name, &group, gid)?;
                 check_local_groups(directory, &name, &groups)?;
+                // Add only the memberships the user lacks now, not when the
+                // run was planned.
+                let current = directory.memberships(&name)?;
+                groups.retain(|group| !current.contains(group));
                 steps.push(dscl(&[
                     "-create",
                     &record,
@@ -1554,17 +1584,61 @@ impl AccountAction {
     }
 }
 
+/// Undo a macOS create that failed partway, and return what could not be
+/// undone. `dscl` writes a record one attribute at a time: remove a
+/// half-created one, and any group memberships it gained, so the next run
+/// creates it again instead of seeing an account that exists. Each step is
+/// best effort, so a failed membership edit never keeps the record.
+/// Memberships are looked up now, after the failure, so the groups this
+/// attempt added are among them. A home this attempt created is removed if it
+/// is still empty, so a retry with another UID does not accept a home owned by
+/// this one.
+fn undo_failed_macos_create(
+    action: &AccountAction,
+    wrote_record: bool,
+    new_home: Option<PathBuf>,
+) -> Vec<String> {
+    let mut problems = vec![];
+    if wrote_record {
+        for step in action.macos_rollback(&DsclDirectory, &mut problems) {
+            let what = step.command_line();
+            if let Err(error) = step.run() {
+                problems.push(format!("{what} failed: {error}"));
+            }
+        }
+    }
+    if let Some(home) = new_home
+        && let Err(error) = std::fs::remove_dir(&home)
+    {
+        problems.push(format!(
+            "home {} was left in place, owned by the planned user: {error}",
+            home.display()
+        ));
+    }
+    for problem in &problems {
+        warn!("{problem}");
+    }
+    problems
+}
+
 impl AccountAction {
     /// The steps that undo a macOS create that failed partway: for a user,
     /// leave the groups it was already added to, then delete the record. They
     /// skip the checks of a normal removal, since the record is this run's
-    /// own, and the record is deleted even when the membership lookup fails.
-    fn macos_rollback(&self, directory: &dyn MacosDirectory) -> Vec<AccountStep> {
+    /// own, and the record is deleted even when the membership lookup fails;
+    /// that failure goes into `problems`, which the caller reports.
+    fn macos_rollback(
+        &self,
+        directory: &dyn MacosDirectory,
+        problems: &mut Vec<String>,
+    ) -> Vec<AccountStep> {
         match self {
             Self::CreateGroup { name, .. } => vec![dscl(&["-delete", &format!("/Groups/{name}")])],
             Self::CreateUser { name, .. } => {
                 let memberships = directory.memberships(name).unwrap_or_else(|error| {
-                    warn!("failed to list the groups of partially created user '{name}': {error}");
+                    problems.push(format!(
+                        "could not list the groups that name '{name}', so some may still list it: {error}"
+                    ));
                     vec![]
                 });
                 memberships
@@ -1604,6 +1678,13 @@ fn hidden_value(hidden: bool) -> &'static str {
 }
 
 impl AccountStep {
+    fn command_line(&self) -> String {
+        match self {
+            Self::Run { program, args } => format!("{program} {}", args.join(" ")),
+            Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
+        }
+    }
+
     fn run(self) -> Result<()> {
         match self {
             Self::Run { program, args } => run_account_command(program, &args),
@@ -2083,14 +2164,37 @@ mod tests {
         assert_eq!(request.plan().action, ResourceAction::Update);
         let existing = FakeDirectory {
             existing_records: vec!["/Users/example"],
+            memberships: vec!["_developer".to_string()],
+            id_holders: vec!["example"],
             ..EMPTY_DIRECTORY
         };
-        let steps = request
-            .action()
-            .unwrap()
-            .unwrap()
-            .macos_steps(&existing)
-            .unwrap();
+        let action = request.action().unwrap().unwrap();
+
+        // Memberships are read when the helper runs: one removed since
+        // planning is added back.
+        let left_developer = FakeDirectory {
+            memberships: vec![],
+            id_holders: vec!["example"],
+            existing_records: vec!["/Users/example"],
+            ..EMPTY_DIRECTORY
+        };
+        let steps = action.clone().macos_steps(&left_developer).unwrap();
+        assert_eq!(steps.len(), 3, "PrimaryGroupID and both groups: {steps:?}");
+
+        // The name now belongs to another account, with another UID.
+        let recreated = FakeDirectory {
+            existing_records: vec!["/Users/example"],
+            id_holders: vec!["other"],
+            ..EMPTY_DIRECTORY
+        };
+        let error = action
+            .clone()
+            .macos_steps(&recreated)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no longer has UniqueID 4450"), "{error}");
+
+        let steps = action.macos_steps(&existing).unwrap();
         assert_eq!(
             steps,
             vec![
@@ -2361,7 +2465,7 @@ mod tests {
                 name: "example".to_string(),
                 remove_home: false,
             }
-            .macos_rollback(&EMPTY_DIRECTORY)
+            .macos_rollback(&EMPTY_DIRECTORY, &mut vec![])
             .is_empty()
         );
         // A group whose GID another user already has is still deleted: the
@@ -2376,7 +2480,7 @@ mod tests {
                 gid: Some(450),
                 system: false,
             }
-            .macos_rollback(&directory),
+            .macos_rollback(&directory, &mut vec![]),
             vec![run("dscl", &[".", "-delete", "/Groups/example"])]
         );
 
@@ -2390,7 +2494,7 @@ mod tests {
             ..EMPTY_DIRECTORY
         };
         assert_eq!(
-            action.macos_rollback(&directory),
+            action.macos_rollback(&directory, &mut vec![]),
             vec![
                 run(
                     "dseditgroup",

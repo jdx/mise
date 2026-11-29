@@ -208,13 +208,18 @@ Some fields work differently on macOS:
 - `groups` compares and adds direct memberships, the ones a group lists in
   `GroupMembership`. Memberships that macOS grants to every account, such as
   `everyone` and `localaccounts`, are neither listed nor compared.
-- If creating an account fails partway, mise deletes the half-written record and
-  any group memberships it gained, so the next run creates it again. A new
-  user's home directory is created before its record. Right before it writes,
-  mise checks again that the record is still missing, that no other record has
-  taken its UID or GID, that the primary group still has the planned GID, and
-  that every group in `groups` is in the local directory node, which is the only
-  one it edits. Two runs of mise never write accounts at the same time.
+- If creating an account fails partway, mise deletes the half-written record,
+  any group memberships it gained, and the home directory it just created if
+  that is still empty, so the next run creates it again. Anything it could not
+  undo is named in the error. A new user's home directory is created before its
+  record.
+- Right before it writes, mise checks again that the record is still missing,
+  that no other record has taken its UID or GID, that the primary group still
+  has the planned GID, and that every group in `groups` is in the local
+  directory node, which is the only one it edits. Before updating a user, it
+  checks that the name still has the user's UID, and it adds only the
+  memberships the user lacks at that moment. Two runs of mise never write
+  accounts at the same time.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
 - `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS
