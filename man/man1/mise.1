@@ -1625,6 +1625,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `\-\-skip
 \fB\-\-prompt\-secrets\fR
 Prompt securely for missing bootstrap secret inputs
 .TP
+\fB\-\-forwarded\-env\fR \fI<NAME>\fR
+Environment variables `mise bootstrap remote` forwarded to this run
+
+Their values are redacted from mise's own output, such as hook command lines, from the start; what a hook or task prints itself is not. A mise too old to know the flag refuses it before running anything, so a forwarded secret never reaches a mise that would print it.
+.TP
 \fB\-\-prompt\-vars\fR
 Ask for `[vars]` entries that declare a `prompt` and have no saved answer
 
@@ -2105,10 +2110,12 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
-relaunch. It also turns Spotlight indexing on or off, as
-`[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil \-a`, for
-the volumes mounted when it runs that Spotlight can index.
-Other `[bootstrap.settings.<plugin>]` sections are applied by
+relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+`scope = "system"` preferences in /Library/Preferences, both with sudo,
+turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+declares, with `sudo mdutil \-a`, for the volumes mounted when it runs that
+Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 .PP
 \fBUsage:\fR mise bootstrap macos defaults [OPTIONS] <COMMAND>

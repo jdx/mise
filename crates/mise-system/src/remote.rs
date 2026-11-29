@@ -74,6 +74,8 @@ pub struct RemoteRunOptions {
     pub only: Vec<String>,
     pub keep_staging: bool,
     pub connect_timeout: u16,
+    /// Secrets resolved on this machine and handed to each host's bootstrap.
+    pub forwarded_secrets: crate::secrets::ForwardedSecrets,
 }
 
 #[derive(Default)]
@@ -754,14 +756,18 @@ async fn run_staged(
         };
     let preview_directory = format!("{staging}/preview");
     session.output_async(&["mkdir", "-p", &project]).await?;
-    // read right before the source is archived, so the record names the
-    // commit the host was sent rather than one made while mise was staged
+    // read on both sides of the archive, so the record names the commit the
+    // host was sent: one that changed while it was archived is unknown
     let local_source = repository
         .is_none()
         .then(|| super::last_applied::Source::local(&session.host.source));
     if repository.is_none() {
         upload_source(session, tar, &project).await?;
     }
+    let local_source = local_source.map(|before| {
+        let after = super::last_applied::Source::local(&session.host.source);
+        before.unless_changed(&after)
+    });
     let provisioned =
         provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
     let mise = provisioned.path.clone();
@@ -929,6 +935,53 @@ async fn run_staged(
     for part in &options.only {
         argv.extend(["--only".to_string(), part.clone()]);
     }
+    // A dry run changes nothing, so it needs no secret: its plan shows what a
+    // secret would decide as not inspected.
+    if !options.dry_run && !options.forwarded_secrets.is_empty() {
+        // A mise from before forwarding would print a forwarded value where a
+        // hook shows it. It refuses the flag that names them, so ask it first:
+        // no value is resolved or sent unless the host's mise takes the flag.
+        let probe_name = options.forwarded_secrets.envs().next().unwrap_or_default();
+        session
+            .output_async(&[&mise, "bootstrap", "--forwarded-env", probe_name, "-h"])
+            .await
+            .map_err(|err| {
+                // only a refusal of the flag means an older mise; a dropped
+                // connection or a broken install keeps its own error
+                if format!("{err:#}").contains("--forwarded-env") {
+                    eyre::eyre!(
+                        "the mise on remote host '{}' ({mise}) is too old to receive forwarded secrets; update it, or set remote_mise, mise_bin, or bootstrap_command to a newer one",
+                        session.host.name
+                    )
+                } else {
+                    err.wrap_err(format!(
+                        "could not check that the mise on remote host '{}' ({mise}) can receive forwarded secrets",
+                        session.host.name
+                    ))
+                }
+            })?;
+        let values = options
+            .forwarded_secrets
+            .resolve(&session.host.name)
+            .await?;
+        for (name, _) in &values {
+            argv.extend(["--forwarded-env".to_string(), name.clone()]);
+        }
+        let file = format!("{staging}/secrets.env");
+        upload_secrets(session, &file, &values).await?;
+        // The file is read and removed before mise starts, so only the
+        // bootstrap's environment holds the values; the command line holds
+        // the file's path alone.
+        let mut wrapped = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            FORWARDED_SECRETS_SCRIPT.to_string(),
+            "sh".to_string(),
+            file,
+        ];
+        wrapped.append(&mut argv);
+        argv = wrapped;
+    }
     let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
     // a record from an earlier run must not be counted as this one's
     let before = if options.dry_run {
@@ -1017,6 +1070,50 @@ fn bootstrap_env(
         argv.push(format!("MISE_ENV={}", mise_env.join(",")));
     }
     Ok(argv)
+}
+
+/// Reads the forwarded secrets file named by `$1` into the environment and
+/// runs the rest of its arguments. The file is read and removed before any
+/// value in it is set, so no value (a `file` or `PATH`, say) can change which
+/// file is removed or how, and it needs nothing beyond a POSIX shell, `cat`
+/// and `rm`. The variable that holds the text is reserved: no secret can be
+/// forwarded in it.
+const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
+
+/// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
+/// `export NAME='value'` line per secret.
+fn forwarded_secrets_file(values: &[(String, String)]) -> String {
+    let mut contents = String::new();
+    for (name, value) in values {
+        // always single-quoted: an unquoted `{a,b}` would be brace-expanded
+        // by a bash `sh`
+        let quoted = value.replace('\'', r#"'\''"#);
+        contents.push_str(&format!("export {name}='{quoted}'\n"));
+    }
+    contents
+}
+
+/// Write `values` to `file` on the host as `export NAME='value'` lines, through
+/// SSH's standard input into a file only the SSH user can read.
+async fn upload_secrets(
+    session: &SshSession<'_>,
+    file: &str,
+    values: &[(String, String)],
+) -> Result<()> {
+    let contents = forwarded_secrets_file(values);
+    let script = format!(
+        "umask 077 && rm -f -- {file} && cat > {file}",
+        file = shell_quote(file)
+    );
+    session
+        .status_with_stdin_bytes_async(&["sh", "-c", &script], contents.into_bytes())
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "failed to send forwarded bootstrap secrets to {}",
+                session.host.name
+            )
+        })
 }
 
 #[cfg(unix)]
@@ -3237,6 +3334,53 @@ impl SshSession<'_> {
         bail!("{context} with {status}: {stderr}");
     }
 
+    /// Like [`Self::status_with_stdin_async`], for input held in memory that
+    /// must not touch a local file.
+    async fn status_with_stdin_bytes_async(
+        &self,
+        remote_argv: &[&str],
+        input: Vec<u8>,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let args = self.args(false, remote_argv);
+        info!("$ {} {}", self.ssh.display(), shell_words::join(&args));
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command.args(args).stdin(Stdio::piped()).kill_on_drop(true);
+        if self.prefix.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        let mut child = command.spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        // a write error is reported after the exit status, which says more
+        let feed = async move {
+            let written = stdin.write_all(&input).await;
+            drop(stdin);
+            Ok::<_, std::io::Error>(written)
+        };
+        let (written, status) = if let Some(prefix) = &self.prefix {
+            // with other hosts on the screen, a remote error must say which
+            // host it came from
+            use super::remote_fleet::{Stream, copy_prefixed};
+            let stdout = child.stdout.take().expect("piped stdout");
+            let stderr = child.stderr.take().expect("piped stderr");
+            let (written, (), (), status) = tokio::try_join!(
+                feed,
+                copy_prefixed(stdout, prefix, Stream::Stdout),
+                copy_prefixed(stderr, prefix, Stream::Stderr),
+                child.wait(),
+            )?;
+            (written, status)
+        } else {
+            let written = feed.await?;
+            (written, child.wait().await?)
+        };
+        if !status.success() {
+            bail!("remote upload to '{}' failed with {status}", self.host.name);
+        }
+        written?;
+        Ok(())
+    }
+
     async fn upload_executable(&self, local: &Path, remote: &str) -> Result<()> {
         let file = File::open(local)
             .wrap_err_with(|| format!("failed to open mise binary {}", local.display()))?;
@@ -3573,6 +3717,46 @@ mod tests {
                 assert_eq!(result?, "/home/me\n");
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_secrets_reach_the_environment_unchanged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("secrets.env");
+        let value = "it's \"$(touch pwned)\" `id` $HOME\nsecond line\\";
+        let decoy = directory.path().join("decoy");
+        fs::write(&decoy, "keep")?;
+        fs::write(
+            &file,
+            forwarded_secrets_file(&[
+                ("MISE_TEST_FORWARDED".to_string(), value.to_string()),
+                ("MISE_TEST_EMPTY".to_string(), String::new()),
+                // a bash `sh` would brace-expand this one unquoted
+                ("MISE_TEST_BRACES".to_string(), "abc{1,2}".to_string()),
+                // a value named like the wrapper's own state removes nothing else
+                ("file".to_string(), decoy.to_string_lossy().to_string()),
+            ]),
+        )?;
+        let output = Command::new("sh")
+            .current_dir(directory.path())
+            .args(["-c", FORWARDED_SECRETS_SCRIPT, "sh"])
+            .arg(&file)
+            .args([
+                "sh",
+                "-c",
+                r#"printf '%s|%s|%s' "$MISE_TEST_FORWARDED" "${MISE_TEST_EMPTY-unset}" "$MISE_TEST_BRACES""#,
+            ])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!("{value}||abc{{1,2}}")
+        );
+        assert!(!file.exists());
+        assert!(decoy.exists());
+        assert!(!directory.path().join("pwned").exists());
         Ok(())
     }
 

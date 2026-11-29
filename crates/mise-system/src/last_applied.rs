@@ -199,6 +199,19 @@ impl Source {
 
     /// Describe a local source directory: its `HEAD` commit and whether it has
     /// uncommitted changes, when it is a Git checkout, and who is sending it.
+    /// This source, with its commit and dirty state dropped when `later`
+    /// read them differently: the files in between may be from either.
+    pub fn unless_changed(self, later: &Self) -> Self {
+        if self.commit == later.commit && self.dirty == later.dirty {
+            return self;
+        }
+        Self {
+            commit: None,
+            dirty: None,
+            ..self
+        }
+    }
+
     pub fn local(directory: &Path) -> Self {
         let git = |args: &[&str]| {
             std::process::Command::new("git")
@@ -548,6 +561,32 @@ mod tests {
                 format!("{SOURCE_COMMIT_ENV}=abc"),
                 format!("{SOURCE_DIRTY_ENV}=0")
             ]
+        );
+    }
+
+    #[test]
+    fn a_source_that_changed_while_archived_is_unknown() {
+        let source = |commit: &str, dirty| Source {
+            commit: Some(commit.to_string()),
+            dirty: Some(dirty),
+            controller: Some("me@laptop".to_string()),
+        };
+        assert_eq!(
+            source("a", false).unless_changed(&source("a", false)),
+            source("a", false)
+        );
+        let unknown = Source {
+            commit: None,
+            dirty: None,
+            controller: Some("me@laptop".to_string()),
+        };
+        assert_eq!(
+            source("a", false).unless_changed(&source("b", false)),
+            unknown
+        );
+        assert_eq!(
+            source("a", false).unless_changed(&source("a", true)),
+            unknown
         );
     }
 
