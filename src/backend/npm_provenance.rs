@@ -167,9 +167,25 @@ async fn verify_subject(
         }
     };
     // An answer that arrived but cannot be read is never a lookup failure:
-    // it is refused whatever `provenance_api_failures_fatal` says.
-    let response: AttestationsResponse = mise_util::http::parse_json(body.as_bytes())
-        .map_err(|e| eyre::eyre!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
+    // it is refused whatever `provenance_api_failures_fatal` says. The one
+    // exception is a body that does not parse as JSON, such as the `OK` npm has
+    // served for some releases whose metadata advertises attestations: that
+    // is the registry serving none, as a 404 is, and whoever could forge it
+    // could forge the 404 too.
+    let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
+        Ok(response) => response,
+        Err(err) if is_not_json(&err) => {
+            if pinned.is_none() {
+                warn!(
+                    "npm:{name}@{version} advertises attestations, but the registry served no readable attestations; installing without verifying its provenance"
+                );
+            }
+            return unverified(pinned, name, version, "serves no readable attestations");
+        }
+        Err(err) => {
+            eyre::bail!("npm attestations for {name}@{version} are malformed: {err:#}")
+        }
+    };
     // npm also returns its own publish attestation, which names no repository
     // and is not provenance; a package with only that has none to verify.
     let provenance = select_provenance(response.attestations)
@@ -209,6 +225,13 @@ async fn verify_subject(
         ),
         None => Ok(sources.into_iter().next()),
     }
+}
+
+/// Whether `err`, from parsing an attestations answer, says the body is not
+/// JSON at all rather than JSON of the wrong shape or too large to read.
+fn is_not_json(err: &eyre::Report) -> bool {
+    err.downcast_ref::<serde_json::Error>()
+        .is_some_and(|e| e.is_syntax() || e.is_eof())
 }
 
 fn is_not_found(err: &eyre::Report) -> bool {
@@ -299,6 +322,22 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(pinned.contains("pins its provenance to github.com/cloudflare/workers-sdk"));
+    }
+
+    #[test]
+    fn only_a_body_that_is_not_json_counts_as_no_attestations() {
+        let parse = |body: &str| {
+            mise_util::http::parse_json::<AttestationsResponse>(body.as_bytes()).map(|_| ())
+        };
+        // `oxlint@1.95.0`: npm answered 200 with a plain-text `OK`.
+        assert!(is_not_json(&parse("OK").unwrap_err()));
+        assert!(is_not_json(&parse("").unwrap_err()));
+        // JSON of the wrong shape is still refused.
+        assert!(!is_not_json(
+            &parse(r#"{"attestations":"OK"}"#).unwrap_err()
+        ));
+        assert!(!is_not_json(&parse("{}").unwrap_err()));
+        assert!(parse(r#"{"attestations":[]}"#).is_ok());
     }
 
     #[test]
