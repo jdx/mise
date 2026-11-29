@@ -54,6 +54,9 @@ EOF
 
 assert_contains "mise tasks validate 2>&1 || true" "a -> b -> a"
 assert_contains "mise run a 2>&1 || true" "circular dependency detected: a -> b -> a"
+# `task.skip` keeps a task from running, not from the graph that validation checks
+assert_contains "MISE_TASK_SKIP=b mise tasks validate 2>&1 || true" "a -> b -> a"
+assert_contains "MISE_TASK_SKIP=b mise tasks deps a 2>&1 || true" "circular dependency"
 
 # Test non-cycle dependency graph failures are reported as validation errors
 cat <<'EOF' >mise.toml

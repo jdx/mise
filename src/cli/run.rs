@@ -1216,10 +1216,17 @@ impl Run {
         .await?;
 
         // Re-render sources, outputs, and dependencies with this invocation's
-        // usage arg/flag values before resolving the execution graph.
+        // usage arg/flag values before resolving the execution graph. A task `task.skip`
+        // names does not run, so its values come from the parser the graph uses for it
+        // (see `Deps`), which skips a script the run would refuse: both find the same
+        // dependencies, and those the daemons start for.
         for task in &mut task_list {
             if task.has_usage_runtime_templates() {
-                let usage_values = crate::task::parse_usage_values_from_task(&config, task).await?;
+                let usage_values = if Settings::get().task.skip.contains(&task.name) {
+                    crate::task::parse_usage_values_for_inspection(&config, task).await?
+                } else {
+                    crate::task::parse_usage_values_from_task(&config, task).await?
+                };
                 if !usage_values.is_empty() {
                     task.render_runtime_templates_with_usage(&config, &usage_values)
                         .await?;

@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+
+# A script a task names that is reached through a link inside the project, out of
+# it, is the project's: the link is the project's to change. Paranoid mode approves
+# a script by its content, which cannot vouch for such a link, so `mise trust` and
+# the run both refuse it, and only `trusted_config_paths` approves it. Outside
+# paranoid mode it needs the project's trust, and trust in where the link leads
+# does not count.
+
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+outside="$HOME/outside"
+write_script() {
+  mkdir -p "$(dirname "$1")"
+  cat <<SH >"$1"
+#!/usr/bin/env bash
+#USAGE arg "<target>"
+#USAGE complete "target" run="echo from-$2"
+echo "ran \$usage_target"
+SH
+  chmod +x "$1"
+}
+write_script "$outside/link.sh" link
+write_script "$outside/dir/indir.sh" indir
+# A spec that reads a file: the warning that the file is missing shows the spec was read.
+cat <<SH >"$outside/dir/include.sh"
+#!/usr/bin/env bash
+#USAGE include file="$outside/never-read.usage.kdl"
+echo ran include
+SH
+chmod +x "$outside/dir/include.sh"
+# Another project, with a script of its own, that a project links to.
+mkdir -p "$outside/other"
+echo '[tasks.own]' >"$outside/other/mise.toml"
+echo 'file = "tasks/run.sh"' >>"$outside/other/mise.toml"
+write_script "$outside/other/tasks/run.sh" other
+
+make_project() {
+  mkdir -p "$1/scripts"
+  write_script "$1/scripts/plain.sh" plain
+  ln -s "$outside/link.sh" "$1/scripts/link.sh"
+  ln -s "$outside/dir" "$1/linked"
+  ln -s "$outside" "$1/vendor"
+  ln -s plain.sh "$1/scripts/alias.sh"
+  cat <<'TOML' >"$1/mise.toml"
+[tasks.alias]
+file = "scripts/alias.sh"
+
+[tasks.link]
+file = "scripts/link.sh"
+
+[tasks.indir]
+file = "linked/indir.sh"
+
+[tasks.include]
+file = "linked/include.sh"
+
+[tasks.other]
+file = "vendor/other/tasks/run.sh"
+
+[tasks.plain]
+file = "scripts/plain.sh"
+TOML
+}
+
+press_tab() {
+  mise __complete_word__ --shell fish --line "$1"
+}
+
+make_project paranoid
+make_project plain
+cd paranoid || exit 1
+
+export MISE_PARANOID=config
+mise trust mise.toml
+
+# `mise trust` refuses the script through a linked directory and the linked script,
+# naming the link to replace and the project to add to `trusted_config_paths`.
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "reached through a symlink inside"
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "Replace the link"
+assert_fail_contains "mise trust linked/indir.sh 2>&1" "/linked with a copy of the directory it leads to"
+assert_fail_contains "mise trust scripts/link.sh 2>&1" "/scripts/link.sh with a copy of the file"
+assert_fail_contains "mise trust scripts/link.sh 2>&1" "or add ~/workdir/paranoid to"
+
+# Trust in what the links lead to does not count, and the runs refuse the same way.
+mise trust "$outside/dir/indir.sh"
+mise trust "$outside/link.sh"
+assert_not_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_not_contains_text "$(press_tab 'mise run link ')" 'from-link'
+assert_fail_contains "mise run indir x 2>&1" "reached through a symlink inside"
+assert_fail_contains "mise run link x 2>&1" "reached through a symlink inside"
+
+# Looking at the task does not read the script either: it shows no spec, and
+# `mise tasks validate` reports the refusal. A script reached without a link shows its spec.
+assert_not_contains "mise tasks info link 2>&1" "<target>"
+assert_not_contains "mise tasks info link --json 2>&1" "target"
+assert_contains "mise tasks info plain 2>&1" "<target>"
+assert_fail_contains "mise tasks validate link 2>&1" "reached through a symlink inside"
+
+# The refusal comes before anything reads the script's spec, which here reads a file.
+assert_fail_contains "mise run include 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run include 2>&1 || true" "invalid usage spec"
+
+# A project the link leads into does not lend the script its trust: the script is
+# still this project's, even once approved where it lives.
+mise trust "$outside/other/tasks/run.sh"
+assert_fail_contains "mise trust vendor/other/tasks/run.sh 2>&1" "/vendor with a copy of the directory it leads to"
+assert_fail_contains "mise run other x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run other ')" 'from-other'
+
+# A script that is not reached through a link works as before: it runs, and its
+# completion needs its own trust.
+assert_contains "mise run plain x" "ran x"
+assert_not_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
+mise trust scripts/plain.sh
+assert_contains_text "$(press_tab 'mise run plain ')" 'from-plain'
+
+# So does a script linked to another file in the project: the link leads nowhere
+# outside it.
+assert_contains "mise run alias x" "ran x"
+assert_contains "mise trust scripts/alias.sh 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run alias ')" 'from-plain'
+
+# The remedy the refusal names is what the checks accept.
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+assert_contains "mise run indir x" "ran x"
+assert_contains "mise run link x" "ran x"
+assert_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+export MISE_TRUSTED_CONFIG_PATHS=""
+
+# Outside paranoid mode the script needs the project's trust: trusting where the
+# link leads leaves the project untrusted, and `mise trust` of the script trusts
+# the project, not the directory the link leads to.
+unset MISE_PARANOID
+cd ../plain || exit 1
+mise trust "$outside/dir/indir.sh"
+assert_not_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_not_contains "mise trust linked/indir.sh 2>&1" "outside"
+assert_contains_text "$(press_tab 'mise run indir ')" 'from-indir'
+assert_contains "mise run indir x" "ran x"
+
+# A tree that holds only tasks, with no config file, is a project too: a task file
+# linked out of its `mise-tasks`, or a `mise-tasks` that is itself a link out, is
+# the project's, and trust in where the link leads does not count.
+export MISE_PARANOID=config
+cd .. || exit 1
+write_script "$outside/deploy" deploy
+write_script "$outside/tasks/build" build
+mkdir -p tasksonly/mise-tasks tasksdir
+ln -s "$outside/deploy" tasksonly/mise-tasks/deploy
+ln -s "$outside/tasks" tasksdir/mise-tasks
+mise trust "$outside/deploy"
+mise trust "$outside/tasks/build"
+cd tasksonly || exit 1
+assert_fail_contains "mise trust mise-tasks/deploy 2>&1" "or add ~/workdir/tasksonly to"
+assert_fail_contains "mise run deploy x 2>&1" "reached through a symlink inside ~/workdir/tasksonly"
+cd ../tasksdir || exit 1
+assert_fail_contains "mise trust mise-tasks/build 2>&1" "/mise-tasks with a copy of the directory it leads to"
+assert_fail_contains "mise run build x 2>&1" "reached through a symlink inside ~/workdir/tasksdir"
+
+# A linked task that `task.skip` names does not run, so it does not stop the run
+# of the task that depends on it.
+cd ../paranoid || exit 1
+cat <<'TOML' >>mise.toml
+
+[tasks.parent]
+run = "echo parent ran"
+depends = ["link"]
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run parent 2>&1" "reached through a symlink inside"
+assert_contains "MISE_TASK_SKIP=link mise run parent 2>&1" "parent ran"
+
+# A usage value in `sources` or a dependency's is read from the spec before the run
+# starts. That read refuses the linked script as the run does, and a task `task.skip`
+# names is not read for it.
+cat <<'TOML' >>mise.toml
+
+[tasks.tmpl]
+file = "linked/include.sh"
+sources = ["{{usage.x}}"]
+
+[tasks.tparent]
+run = "echo tparent ran"
+depends = ["tmpl"]
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run tmpl 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tmpl 2>&1 || true" "invalid usage spec"
+assert_fail_contains "mise run tparent 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tparent 2>&1 || true" "invalid usage spec"
+assert_contains "MISE_TASK_SKIP=tmpl mise run tparent 2>&1" "tparent ran"
+assert_not_contains "MISE_TASK_SKIP=tmpl mise run tparent 2>&1" "invalid usage spec"
+
+# A script is judged as a script whatever its name: a dot-named one reached through a
+# link out of the project is refused, trust in where the link leads does not count,
+# and a dot-named link to a file in the project runs.
+write_script "$outside/dir/.hidden.sh" hidden
+ln -s scripts/plain.sh .deploy
+cat <<'TOML' >>mise.toml
+
+[tasks.hidden]
+file = "linked/.hidden.sh"
+
+[tasks.deploy]
+file = ".deploy"
+TOML
+mise trust mise.toml
+mise trust "$outside/dir/.hidden.sh"
+assert_fail_contains "mise run hidden x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run hidden ')" 'from-hidden'
+assert_contains "mise run deploy x" "ran x"
+# `mise trust` judges a task's script as the run does, whatever its name: it approves
+# a dot-named link to a file in the project, which completion then reads, and still
+# refuses the dot-named script reached through a link out of the project.
+write_script scripts/ship.sh ship
+ln -s scripts/ship.sh .ship
+cat <<'TOML' >>mise.toml
+
+[tasks.ship]
+file = ".ship"
+TOML
+mise trust mise.toml
+assert_not_contains_text "$(press_tab 'mise run ship ')" 'from-ship'
+assert_contains "mise trust .ship 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run ship ')" 'from-ship'
+assert_fail_contains "mise trust linked/.hidden.sh 2>&1" "reached through a symlink inside"
+
+# A `..` after a link steps out of where the link leads, as the filesystem resolves
+# it, not back to the directory that holds the link: `linked/../link.sh` is the
+# script beside the directory `linked` leads to, outside the project, even though
+# approved where it lives. A `..` that steps back over a plain directory changes
+# nothing.
+cat <<'TOML' >>mise.toml
+
+[tasks.dotdot]
+file = "linked/../link.sh"
+
+[tasks.updown]
+file = "scripts/../scripts/plain.sh"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run dotdot x 2>&1" "reached through a symlink inside"
+assert_not_contains_text "$(press_tab 'mise run dotdot ')" 'from-link'
+assert_fail_contains "mise trust linked/../link.sh 2>&1" "goes up from ~/workdir/paranoid/linked, a link"
+assert_contains "mise run updown x" "ran x"
+
+# A templated `file` is judged by the path it renders to: one that renders through a
+# link out of the project is refused before its spec is read.
+cat <<'TOML' >>mise.toml
+
+[tasks.tfile]
+file = "{{ config_root }}/linked/include.sh"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise run tfile 2>&1" "reached through a symlink inside"
+assert_not_contains "mise run tfile 2>&1 || true" "invalid usage spec"
+
+# `mise trust` judges a file below a task directory such as `mise-tasks` as a script
+# whatever its name, as the run does: a dot-named link to a file in the project is
+# approved, and a dot-named script below a link out of the project is refused.
+mkdir -p ../taskdots/mise-tasks
+cd ../taskdots || exit 1
+touch mise.toml
+write_script scripts/plain.sh plain
+ln -s ../scripts/plain.sh mise-tasks/.deploy
+ln -s "$outside/dir" mise-tasks/linked
+assert_contains "mise trust mise-tasks/.deploy 2>&1" "mise trusted"
+assert_fail_contains "mise trust mise-tasks/linked/.hidden.sh 2>&1" "reached through a symlink inside"
+cd ../paranoid || exit 1
+
+# With a global config, the task directories in the home directory, such as
+# `~/mise-tasks`, hold global tasks, so they do not make the home directory a project:
+# a task linked out of one is not refused as a project's, and trusting it lets it run.
+echo '[env]' >"$MISE_CONFIG_DIR/config.toml"
+write_script "$outside/global" global
+mkdir -p "$HOME/mise-tasks"
+ln -s "$outside/global" "$HOME/mise-tasks/global"
+cd "$HOME/workdir" || exit 1
+assert_not_contains "mise run global x 2>&1 || true" "reached through a symlink"
+assert_not_contains "mise trust $HOME/mise-tasks/global 2>&1" "reached through a symlink"
+assert_contains "mise run global x" "ran x"
+
+# The global config directory's `tasks` is the user's, as global config is, so a task
+# file linked out of it is not refused as a project's.
+mkdir -p "$MISE_CONFIG_DIR/tasks"
+ln -s "$outside/global" "$MISE_CONFIG_DIR/tasks/gltask"
+assert_not_contains "mise trust $MISE_CONFIG_DIR/tasks/gltask 2>&1" "reached through a symlink"
+assert_contains "mise run gltask x" "ran x"
+
+# Finding the task that runs a named script reads each `file` as written and renders
+# nothing: approving one file does not render another task's templated `file`, a
+# trusted task's description, sources or dir, or the config's [vars] and [env], whose
+# `exec()` would run a command the user never asked for.
+mkdir -p "$HOME/workdir/templated/scripts"
+cd "$HOME/workdir/templated" || exit 1
+write_script scripts/plain.sh plain
+write_script mise-tasks/listed listed
+ln -s scripts/plain.sh .deploy
+cat <<TOML >mise.toml
+[vars]
+v = "{{ exec(command='touch $HOME/exec-ran-vars') }}"
+
+[env]
+E = "{{ exec(command='touch $HOME/exec-ran-env') }}"
+
+[tasks.deploy]
+file = ".deploy"
+description = "{{ exec(command='touch $HOME/exec-ran-description') }}"
+sources = ["{{ exec(command='touch $HOME/exec-ran-sources') }}"]
+dir = "{{ exec(command='touch $HOME/exec-ran-dir') }}"
+
+[tasks.rendered]
+file = "{{ exec(command='touch $HOME/exec-ran') }}scripts/plain.sh"
+TOML
+mise trust mise.toml
+rm -f "$HOME"/exec-ran*
+write_script notes.sh notes
+assert_contains "mise trust notes.sh 2>&1" "mise trusted"
+assert_empty "find $HOME -maxdepth 1 -name 'exec-ran*'"
+assert_contains "mise trust .deploy 2>&1" "mise trusted"
+# A script found in a task directory is still matched as a task's script.
+assert_contains "MISE_DEBUG=1 mise trust mise-tasks/listed 2>&1" "is a task's script: true"
+assert_empty "find $HOME -maxdepth 1 -name 'exec-ran*'"
+
+# A templated `file` is not matched, so a dot-named link it renders to is judged as
+# config by its name and refused. The link leads to a file in the project, so the
+# refusal also names that file, and approving it approves the script the task runs.
+write_script scripts/tplain.sh tplain
+ln -s scripts/tplain.sh .tlink
+cat <<'TOML' >>mise.toml
+
+[tasks.tdeploy]
+file = "{{ config_root }}/.tlink"
+TOML
+mise trust mise.toml
+assert_not_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
+assert_fail_contains "mise trust .tlink 2>&1" "approve the file it leads to instead: \`mise trust '$(pwd -P)/scripts/tplain.sh'\`"
+assert_contains "mise trust '$(pwd -P)/scripts/tplain.sh' 2>&1" "mise trusted"
+assert_contains_text "$(press_tab 'mise run tdeploy ')" 'from-tplain'
+assert_contains "mise run tdeploy x" "ran x"
+
+# A TOML include counts only as task discovery would load it: until it is trusted on
+# its own, the task it declares is not loaded, so a dot-named link that task names
+# is judged as config by its name and refused.
+mkdir -p "$HOME/workdir/included/scripts"
+cd "$HOME/workdir/included" || exit 1
+write_script scripts/inc.sh inc
+ln -s scripts/inc.sh .inclink
+cat <<'TOML' >mise.toml
+[task_config]
+includes = ["tasks.toml"]
+TOML
+cat <<'TOML' >tasks.toml
+[inc]
+file = ".inclink"
+TOML
+mise trust mise.toml
+assert_fail_contains "mise trust .inclink 2>&1" "approve the file it leads to instead"
+mise trust tasks.toml
+assert_contains "mise trust .inclink 2>&1" "mise trusted"
+assert_contains "mise run inc x" "ran x"
+
+# A trusted TOML task file in a task directory declares tasks as a config does, so the
+# dot-named link one of them names is approved as that task's script.
+mkdir -p "$HOME/workdir/tasktoml/scripts" "$HOME/workdir/tasktoml/mise-tasks"
+cd "$HOME/workdir/tasktoml" || exit 1
+write_script scripts/dirtask.sh dirtask
+ln -s scripts/dirtask.sh .dirlink
+cat <<'TOML' >mise.toml
+[tasks.build]
+run = "echo build"
+TOML
+cat <<'TOML' >mise-tasks/more.toml
+[dirtask]
+file = ".dirlink"
+TOML
+mise trust mise.toml
+mise trust mise-tasks/more.toml
+assert_contains "mise trust .dirlink 2>&1" "mise trusted"
+assert_contains "mise run dirtask x" "ran x"
+
+# So does one in a directory that `task_config.includes` names.
+mkdir -p ci-tasks
+write_script scripts/citask.sh citask
+ln -s scripts/citask.sh .cilink
+cat <<'TOML' >>mise.toml
+
+[task_config]
+includes = ["ci-tasks"]
+TOML
+cat <<'TOML' >ci-tasks/ci.toml
+[citask]
+file = ".cilink"
+TOML
+mise trust mise.toml
+mise trust ci-tasks/ci.toml
+assert_contains "mise trust .cilink 2>&1" "mise trusted"
+assert_contains "mise run citask x" "ran x"
+
+# A TOML task file that `task_config.excludes` names is not loaded, even trusted, so the
+# dot-named link its task names is judged as config by its name and refused.
+write_script scripts/skiptask.sh skiptask
+ln -s scripts/skiptask.sh .skiplink
+echo 'excludes = ["ci-tasks/skip.toml"]' >>mise.toml
+cat <<'TOML' >ci-tasks/skip.toml
+[skiptask]
+file = ".skiplink"
+TOML
+mise trust mise.toml
+mise trust ci-tasks/skip.toml
+assert_fail_contains "mise trust .skiplink 2>&1" "approve the file it leads to instead"
+assert_fail "mise run skiptask x"
+assert_contains "mise run citask x" "ran x"
+
+# A TOML task file in a global task directory such as `~/mise-tasks` is global config's,
+# which vouches for it, so the dot-named link its task names is approved with no trust of
+# the file's own.
+write_script "$HOME/gscripts/gtask.sh" gtask
+ln -s gscripts/gtask.sh "$HOME/.glink"
+cat <<'TOML' >"$HOME/mise-tasks/gtasks.toml"
+[gtask]
+file = ".glink"
+TOML
+cd "$HOME/workdir" || exit 1
+assert_contains "mise trust $HOME/.glink 2>&1" "mise trusted"
+# The home directory's own walk, which loads the same directory, still asks for the
+# file's trust before the task runs.
+assert_fail_contains "mise run gtask x 2>&1" "gtasks.toml are not trusted"
+mise trust "$HOME/mise-tasks/gtasks.toml"
+assert_contains "mise run gtask x" "ran x"

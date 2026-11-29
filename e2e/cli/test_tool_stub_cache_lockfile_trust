@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# A lock entry that chooses a tool's backend counts only while the configs that own
+# the lockfile are trusted, and not in safe mode. The cached executable of a stub run
+# that used such an entry is not reused once the entry no longer counts.
+
+export MISE_LOCKFILE=1
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mise install dummy@1.0.0 dummy@2.0.0
+mkdir -p proj/bin
+cd proj || exit 1
+echo '[tools]' >mise.toml
+cat >bin/dummy <<'EOF'
+#!/usr/bin/env -S mise tool-stub
+tool = "dummy"
+version = "latest"
+EOF
+chmod +x bin/dummy
+cat >mise.lock <<'EOF'
+tool-stubs = ["bin/dummy"]
+
+[[tools.dummy]]
+version = "1.0.0"
+backend = "asdf:dummy[foo=bar]"
+EOF
+mise trust mise.toml
+
+# Trusted, the entry decides, and the second run is served from the cache.
+assert_contains "bin/dummy" "This is Dummy 1.0.0!"
+assert_contains "bin/dummy" "This is Dummy 1.0.0!"
+assert "ls $MISE_CACHE_DIR/tool-stubs | wc -l | tr -d ' '" "1"
+
+# In safe mode or without trust the entry does not count, so the request resolves
+# again rather than reusing the executable the entry chose.
+assert_contains "MISE_SAFE=1 bin/dummy 2>&1" "This is Dummy 2.0.0!"
+mise trust --untrust mise.toml
+assert_contains "bin/dummy 2>&1" "This is Dummy 2.0.0!"
+
+# Trusted again, the entry counts again.
+mise trust mise.toml
+assert_contains "bin/dummy" "This is Dummy 1.0.0!"

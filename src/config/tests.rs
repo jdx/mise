@@ -481,6 +481,41 @@ fn test_walk_task_include_glob_reports_what_it_could_not_list() -> Result<()> {
     Ok(())
 }
 
+/// `mise trust` counts a task directory's script only where discovery would load the
+/// directory: a walk past the entry limit, or one that cannot list a folder, loads nothing, so
+/// the script does not count.
+#[test]
+fn test_task_include_declares_script_only_where_the_walk_completes() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let tasks = root.join("mise-tasks");
+    fs::create_dir_all(tasks.join("locked"))?;
+    let script = tasks.join("deploy");
+    fs::write(&script, "#!/bin/sh\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    for n in 0..5 {
+        fs::write(tasks.join(format!("other{n}")), "")?;
+    }
+    let declares = |limit: usize| {
+        task_include_declares_script(&tasks, &root, &script, &[], None, false, limit)
+    };
+    assert!(declares(1_000));
+    assert!(!declares(3));
+
+    let locked = tasks.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    // root can list any folder, so only check where the folder is really unreadable
+    let unreadable = fs::read_dir(&locked).is_err();
+    let declared = declares(1_000);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    if unreadable {
+        assert!(!declared);
+    }
+    Ok(())
+}
+
 /// A folder with more entries than the walk may still list makes it incomplete, and the walk
 /// stops reading it there.
 #[test]
