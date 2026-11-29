@@ -2503,8 +2503,11 @@ impl Bootstrap {
                 &config, &secrets,
             )?)
         };
+        // Whether an owner or group exists is checked by the files step, after
+        // the accounts, packages, and hooks that run before it may create it.
+        // A bootstrap account that cannot exist by then fails now.
         if let Some((files, directories)) = &managed_system_files {
-            system::managed_files::validate_principals(
+            system::managed_files::validate_account_principals(
                 files,
                 directories,
                 configured_accounts.as_ref(),
@@ -2569,6 +2572,7 @@ impl Bootstrap {
                 &config,
                 &secrets,
                 !skip.contains(&BootstrapPart::Firewall),
+                system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;
             let output = plan.output()?;
@@ -2653,6 +2657,7 @@ impl Bootstrap {
                     &directories,
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
+                    system::managed_files::MissingPrincipals::Fail,
                     self.dry_run,
                     self.yes,
                 )?;
@@ -2660,6 +2665,10 @@ impl Bootstrap {
             }
         }
 
+        // Installing a package or running a hook can create an account that
+        // a post-packages file is owned by. A dry run does neither, so it
+        // cannot tell a typo from such an account and only warns.
+        let mut packages_may_create_accounts = false;
         if skip.contains(&BootstrapPart::Packages) {
             debug!("bootstrap: system packages skipped");
         } else {
@@ -2675,6 +2684,7 @@ impl Bootstrap {
                 .into_iter()
                 .filter(|mp| !mp.manager.is_plugin())
                 .collect::<Vec<_>>();
+            let has_system_packages = mgrs.iter().any(|mp| !mp.disabled);
             if mgrs.is_empty() {
                 debug!("bootstrap: no [bootstrap.packages] configured, skipping");
             } else {
@@ -2687,6 +2697,12 @@ impl Bootstrap {
                     .await?;
                 post_packages_ran = true;
             }
+            packages_may_create_accounts = has_system_packages
+                || bootstrap_hooks_enabled()
+                    && hooks.iter().any(|hook| {
+                        hook.phase == BootstrapHookPhase::PrePackages
+                            || (post_packages_ran && hook.phase == BootstrapHookPhase::PostPackages)
+                    });
         }
 
         if skip.contains(&BootstrapPart::Files) {
@@ -2706,11 +2722,17 @@ impl Bootstrap {
                 debug!("bootstrap: no [bootstrap.files] or [bootstrap.directories] configured");
             } else {
                 info!("bootstrap: system files");
+                let missing_principals = if self.dry_run && packages_may_create_accounts {
+                    system::managed_files::MissingPrincipals::MayBeCreatedEarlier
+                } else {
+                    system::managed_files::MissingPrincipals::Fail
+                };
                 let report = system::managed_files::apply_with_accounts(
                     &files,
                     &directories,
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
+                    missing_principals,
                     self.dry_run,
                     self.yes,
                 )?;
@@ -4209,7 +4231,13 @@ impl BootstrapPlan {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let mut plan = system::resources::plan(&config, &secrets, true).await?;
+        let mut plan = system::resources::plan(
+            &config,
+            &secrets,
+            true,
+            system::managed_files::PlannedPrincipals::MustExist,
+        )
+        .await?;
         system::resources::add_repos_and_hooks(&mut plan, &config, bootstrap_hooks_enabled())
             .await?;
         let output = plan.output()?;
@@ -4618,6 +4646,7 @@ impl BootstrapFilesApply {
             &directories,
             accounts.as_ref(),
             false,
+            system::managed_files::MissingPrincipals::Fail,
             self.dry_run,
             self.yes,
         )?;
