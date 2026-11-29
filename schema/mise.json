@@ -9757,6 +9757,7 @@
                 "additionalProperties": false
               }
             },
+            "required": ["for_each"],
             "additionalProperties": false
           },
           "propertyNames": {
