@@ -582,7 +582,7 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
    `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
@@ -759,18 +759,21 @@ Also fast-forwards a checkout that `--from` or `--adopt` reuses. Without either,
         long_help #"""
 Upgrade installed packages and tools as well as installing missing ones
 
-In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
+In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Tools in `[bootstrap.tools]` for other accounts get no `mise upgrade` pass; they go through `mise install`, which installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
 """#
     }
     flag --self-update help="Update mise itself first, then run the bootstrap with the new version" {
         long_help #"""
 Update mise itself first, then run the bootstrap with the new version
 
-Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool. Skipped by `--dry-run`, and for a subcommand.
+Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `--dry-run`, and for a subcommand.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd __apply-account-plan hide=#true effect=destructive {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __account-tools-plan hide=#true effect=destructive {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __apply-service-plan hide=#true effect=destructive {
@@ -2146,7 +2149,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
             conflicts "--mise-bin" "--remote-mise" "--install-mise"
             arg <COMMAND>
         }
-        flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+        flag --connect-timeout help="SSH connection timeout in seconds (default: 10)" {
             arg <SECONDS>
         }
         flag --copy-link help="Copy the target of this source-relative symbolic link instead of the link; repeat for more" var=#true {
@@ -2232,9 +2235,9 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 }
             }
         }
-        flag --parallel help="Run up to this many targets at the same time" default="1" {
+        flag --parallel help="Run up to this many targets at the same time (default: 1)" {
             long_help #"""
-Run up to this many targets at the same time
+Run up to this many targets at the same time (default: 1)
 
 Targets start in inventory order. With more than one target, each output line starts with the target's name.
 """#
@@ -2329,6 +2332,69 @@ Needs exactly one of `--github-relay-repo` or `--github-relay-all-repos`.
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+        cmd exec help="Run one command on inventory hosts over SSH" {
+            long_help #"""
+Run one command on inventory hosts over SSH
+
+Selects hosts from `[bootstrap.remote.hosts]` the same way
+`mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
+`--host` destination) and connects with the same SSH settings: the host's
+user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+not needed on the host.
+
+Each word after `--` reaches the remote shell quoted, so arguments arrive as
+given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
+forwarded, so a secret can be piped in without appearing in the command.
+
+Hosts run one after another unless `--parallel` is given. With more than
+one host, each output line starts with the host's name (except with `-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
+"""#
+            flag --all help="Select every inventory host"
+            flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
+                arg <TAG>
+            }
+            flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
+                arg "<[USER@]HOST>"
+            }
+            flag --sudo help="Run the command with `sudo` on each host"
+            flag "-t --tty" help="Allocate a terminal on the host, for prompts such as sudo's password" conflicts=--parallel {
+                long_help #"""
+Allocate a terminal on the host, for prompts such as sudo's password
+
+Output is not prefixed with host names, since a prompt needs the terminal as it is. Only takes effect when stderr is a terminal.
+"""#
+            }
+            flag --parallel help="Run on every selected host at once instead of one after another"
+            flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+                arg <SECONDS>
+            }
+            flag "-i --identity-file" help="SSH identity file, overriding the inventory and SSH config" {
+                arg <PATH>
+            }
+            flag --port help="SSH port, overriding the inventory and SSH config" {
+                arg <PORT>
+            }
+            flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
+                arg <OPTION>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+            arg "<-- COMMAND>…" help="Command and arguments to run on each host, after `--`" var=#true {
+                complete type=command_args
+            }
+            example "mise bootstrap remote exec mac1 -- uptime" help="Run a command on one inventory host"
+            example "mise bootstrap remote exec --tag mac-ci --sudo -- launchctl print system/dev.mise.ci.actions-runner" help="Inspect a LaunchDaemon on every host tagged mac-ci"
+            example "mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all" help="Allocate a terminal so sudo can ask for a password"
+            example "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'" help="Pipe a secret to the host without putting it in the command"
+            example "mise bootstrap remote exec --all --parallel -- sw_vers -productVersion" help="Run on every inventory host at once"
+            complete path type=path
+        }
         example "mise bootstrap remote --host devbox --dry-run" help="Preview a run on a host that is not in the inventory"
         example "mise bootstrap remote cache" help="Bootstrap one inventory host"
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"

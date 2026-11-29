@@ -127,6 +127,7 @@ export const placeholders: Record<string, string> = {
   daemon_providers: "<name>",
   dotfiles: "<target>",
   dotfile_groups: "<name>",
+  "bootstrap.tools": "<account>",
 };
 
 const isIndex = (key: string) => /^\d+$/.test(key);

@@ -107,6 +107,18 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 filter = '(package(mise-system) & test(/^defaults::tests::test_(sandboxed_round_trip_writes_container|host_uuid_names_core_foundation_byhost_files)$/))'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
+# jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable
+# before its first run, and tests that write and run their own scripts or
+# binaries wait for that scan. When the other jobs on the Mac are building,
+# the scans queue up and a burst of tests that take a few milliseconds on the
+# Namespace runner all pass 1s together, a different set each run. Give every
+# test 2s there. The per-test budgets inherited from `ci` are all 2s or more,
+# so they still apply, and the Namespace runner keeps the strict 1s ceiling.
+[profile.ci-self-hosted-mac]
+inherits = "ci"
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
 # unit-macos runs on two very different machines: a dedicated Namespace runner
 # for trusted pushes and PRs, and a shared GitHub-hosted `macos-14` for everyone
 # else. The same suite takes 121s on the former and 263s on the latter, so the
