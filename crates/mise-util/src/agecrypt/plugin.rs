@@ -87,26 +87,99 @@ pub fn install_hint(plugin: &str) -> String {
     };
     match tool {
         Some(tool) => format!(
-            "{binary} is not on PATH; install it with `mise use -g {tool}` or put it on PATH"
+            "{binary} was not found on PATH or among the tools mise installed; install it with `mise use -g {tool}`"
         ),
-        None => format!("{binary} is not on PATH; install it and put it on PATH"),
+        None => format!(
+            "{binary} was not found on PATH or among the tools mise installed; install it and put it on PATH"
+        ),
     }
 }
 
-/// The plugin binary, from PATH without the mise shim directories. PATH is
-/// read now, not when mise started: activation and `mise exec` put installed
-/// tools on it.
+/// The plugin binary: from PATH without the mise shim directories, else from
+/// a tool mise installed. PATH is read now, not when mise started.
+///
+/// The installs fallback matters because `[env]` is resolved before mise
+/// knows the toolset, so a plugin installed with `mise use -g` is on PATH only
+/// in a shell where mise is already activated with its tool paths.
 fn find_binary(plugin: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
     let names = file::executable_names(&binary_name(plugin));
-    std::env::split_paths(&path)
-        .filter(|dir| !file::is_mise_dispatch_dir(dir))
-        .find_map(|dir| {
-            names
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|candidate| file::is_executable(candidate))
-        })
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|dir| !file::is_mise_dispatch_dir(dir))
+            .find_map(|dir| {
+                names
+                    .iter()
+                    .map(|name| dir.join(name))
+                    .find(|candidate| file::is_executable(candidate))
+            })
+    });
+    if on_path.is_some() || crate::testing::in_tests() {
+        return on_path;
+    }
+    static INSTALLED: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> =
+        LazyLock::new(Default::default);
+    INSTALLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(plugin.to_string())
+        .or_insert_with(|| find_installed(&crate::dirs::INSTALLS, plugin))
+        .clone()
+}
+
+/// The plugin binary inside a tool mise installed under `installs`, such as
+/// `github-remko-age-plugin-se/0.2.1/age-plugin-se`. Of several installed
+/// versions, the one installed last wins: version strings are not compared.
+fn find_installed(installs: &std::path::Path, plugin: &str) -> Option<PathBuf> {
+    let binary = binary_name(plugin);
+    let names = file::executable_names(&binary);
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let tools = std::fs::read_dir(installs).ok()?;
+    for tool in tools.flatten() {
+        if !tool.file_name().to_string_lossy().contains(&binary) {
+            continue;
+        }
+        let Ok(versions) = std::fs::read_dir(tool.path()) else {
+            continue;
+        };
+        for version in versions.flatten() {
+            let path = version.path();
+            // `latest` and prefix links point at another version directory
+            if version.file_type().is_ok_and(|t| t.is_symlink()) || !path.is_dir() {
+                continue;
+            }
+            for candidate in walk_for(&path, &names, 3) {
+                let modified = std::fs::metadata(&candidate)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                found.push((modified, candidate));
+            }
+        }
+    }
+    found.into_iter().max_by_key(|(t, _)| *t).map(|(_, p)| p)
+}
+
+/// Executables named one of `names` in `dir`, down to `depth` levels.
+fn walk_for(dir: &std::path::Path, names: &[String], depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if depth > 0 {
+                out.extend(walk_for(&path, names, depth - 1));
+            }
+        } else if names.iter().any(|n| entry.file_name() == n.as_str())
+            && file::is_executable(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Whether mise can prompt on a terminal. Never in unit tests, whose
@@ -574,5 +647,45 @@ impl age::Callbacks for AgeCallbacks {
             .request(description, true)
             .map_err(|e| eprintln!("{e}"))
             .ok()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn finds_a_plugin_mise_installed_but_not_on_path() {
+        let installs = tempfile::tempdir().unwrap();
+        let binary = installs
+            .path()
+            .join("github-remko-age-plugin-se/0.2.1/age-plugin-se");
+        executable(&binary);
+        // another tool's binary of the same name is not taken
+        executable(
+            &installs
+                .path()
+                .join("other-tool/1.0/bin/age-plugin-yubikey"),
+        );
+        assert_eq!(find_installed(installs.path(), "se"), Some(binary));
+        assert_eq!(find_installed(installs.path(), "yubikey"), None);
+        assert_eq!(find_installed(installs.path(), "tpm"), None);
+    }
+
+    #[test]
+    fn a_link_to_a_version_is_not_a_second_candidate() {
+        let installs = tempfile::tempdir().unwrap();
+        let tool = installs.path().join("age-plugin-yubikey");
+        let binary = tool.join("0.5.1/bin/age-plugin-yubikey");
+        executable(&binary);
+        std::os::unix::fs::symlink(tool.join("0.5.1"), tool.join("latest")).unwrap();
+        assert_eq!(find_installed(installs.path(), "yubikey"), Some(binary));
     }
 }

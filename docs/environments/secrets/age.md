@@ -147,8 +147,9 @@ for mise. mise supports any age plugin, including:
 | TPM 2.0 (Linux)        | [age-plugin-tpm](https://github.com/Foxboron/age-plugin-tpm)      | `mise use -g github:Foxboron/age-plugin-tpm` |
 | YubiKey (PIV)          | [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey) | `mise use -g age-plugin-yubikey`             |
 
-The plugin must be on `PATH` when mise decrypts, as it is in a shell where
-mise is activated. mise does not run a plugin through a mise shim.
+mise looks for the plugin on `PATH`, then among the tools it has installed, so
+a plugin installed with `mise use -g` works whether or not mise is activated.
+mise does not run a plugin through a mise shim.
 
 A plugin's identity file holds an `AGE-PLUGIN-<NAME>-1...` line. That line is
 only a handle to the key in hardware, not the key itself. Put the file in

@@ -916,7 +916,7 @@ mod plugin_session_tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("age-plugin-se is not on PATH"), "{err}");
+        assert!(err.contains("age-plugin-se was not found"), "{err}");
         assert!(
             err.contains("mise use -g github:remko/age-plugin-se"),
             "{err}"
@@ -925,7 +925,7 @@ mod plugin_session_tests {
             Err(err) => err.to_string(),
             Ok(_) => panic!("encrypted to a plugin that is not installed"),
         };
-        assert!(err.contains("age-plugin-se is not on PATH"), "{err}");
+        assert!(err.contains("age-plugin-se was not found"), "{err}");
     }
 
     #[tokio::test]

@@ -87,17 +87,25 @@ pub async fn prefetch_age_directives<'a>(directives: impl IntoIterator<Item = &'
     if !Settings::get().experimental_enabled(&mise_config::experimental::AGE) {
         return;
     }
-    let ciphertexts: Vec<Vec<u8>> = directives
+    let ages: Vec<_> = directives
         .into_iter()
         .filter_map(|directive| match directive {
-            EnvDirective::Age { value, format, .. } => directive_ciphertext(value, format).ok(),
+            EnvDirective::Age { value, format, .. } => Some((value, format)),
             _ => None,
         })
         .collect();
-    if ciphertexts.len() < 2 {
+    if ages.len() < 2 {
         return;
     }
     let loaded = load_all_identities().await;
+    // Without a plugin identity there is nothing to batch: decrypting each
+    // value afterwards is all the work there is.
+    if loaded.plugin_identities.is_empty() {
+        return;
+    }
+    let ciphertexts = ages
+        .into_iter()
+        .filter_map(|(value, format)| directive_ciphertext(value, format).ok());
     // A value a software identity opens needs no plugin, even when its
     // header also names a hardware recipient.
     let software: Vec<&dyn Identity> = loaded
@@ -107,7 +115,6 @@ pub async fn prefetch_age_directives<'a>(directives: impl IntoIterator<Item = &'
         .map(|i| i.as_ref() as &dyn Identity)
         .collect();
     let ciphertexts: Vec<Vec<u8>> = ciphertexts
-        .into_iter()
         .filter(|c| {
             Decryptor::new(&c[..])
                 .and_then(|d| d.decrypt(software.iter().copied()))
