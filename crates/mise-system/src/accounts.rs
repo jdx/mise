@@ -186,6 +186,51 @@ trait MacosDirectory {
     fn primary_group_users(&self, group: &str) -> Result<Vec<String>>;
     /// Groups that list `user` in their GroupMembership.
     fn memberships(&self, user: &str) -> Result<Vec<String>>;
+    /// Whether the local node has a record at `path`, such as `/Users/name`.
+    fn record_exists(&self, path: &str) -> Result<bool>;
+    /// The PrimaryGroupID of a group in the local node, or None when the
+    /// local node has no such group.
+    fn group_gid(&self, group: &str) -> Result<Option<u32>>;
+}
+
+/// Checks the helper makes right before it writes, so that a change made
+/// since planning, or a group outside the local node, fails before the first
+/// `dscl` write rather than partway through.
+fn check_new_record(directory: &dyn MacosDirectory, path: &str) -> Result<()> {
+    if directory.record_exists(path)? {
+        bail!("{path} was created after mise planned this run; run mise bootstrap again");
+    }
+    Ok(())
+}
+
+fn check_primary_gid(
+    directory: &dyn MacosDirectory,
+    user: &str,
+    group: &str,
+    gid: u32,
+) -> Result<()> {
+    match directory.group_gid(group)? {
+        Some(current) if current == gid => Ok(()),
+        Some(current) => bail!(
+            "group '{group}' has gid {current}, not the planned {gid}, so user '{user}' was not changed; run mise bootstrap again"
+        ),
+        None => bail!("group '{group}' for user '{user}' is not in the local directory node"),
+    }
+}
+
+fn check_local_groups<'a>(
+    directory: &dyn MacosDirectory,
+    user: &str,
+    groups: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    for group in groups {
+        if directory.group_gid(group)?.is_none() {
+            bail!(
+                "cannot add user '{user}' to group '{group}': it is not in the local directory node, which is the only one mise edits"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn requests_from_config(config: &Config) -> Result<AccountRequests> {
@@ -1267,6 +1312,7 @@ impl AccountAction {
                 let gid =
                     gid.ok_or_else(|| eyre!("bootstrap group '{name}' needs gid on macOS"))?;
                 let record = format!("/Groups/{name}");
+                check_new_record(directory, &record)?;
                 steps.push(dscl(&["-create", &record]));
                 steps.push(dscl(&[
                     "-create",
@@ -1306,6 +1352,9 @@ impl AccountAction {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let record = format!("/Users/{name}");
+                check_new_record(directory, &record)?;
+                check_primary_gid(directory, &name, &group, gid)?;
+                check_local_groups(directory, &name, &groups)?;
                 let home_path = home.clone().unwrap_or_else(|| PathBuf::from(MACOS_NO_HOME));
                 // The home comes first: the plan compares only the home path
                 // of an existing user, so a home that failed after the record
@@ -1372,6 +1421,9 @@ impl AccountAction {
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                let groups = groups.unwrap_or_default();
+                check_primary_gid(directory, &name, &group, gid)?;
+                check_local_groups(directory, &name, &groups)?;
                 let record = format!("/Users/{name}");
                 steps.push(dscl(&[
                     "-create",
@@ -1406,7 +1458,7 @@ impl AccountAction {
                         hidden_value(hidden),
                     ]));
                 }
-                for group in groups.unwrap_or_default() {
+                for group in groups {
                     steps.push(dseditgroup("-a", &name, &group));
                 }
             }
@@ -1477,11 +1529,15 @@ impl AccountStep {
 }
 
 /// Create a new user's home directory, mode 0700 and owned by the user, like
-/// `useradd --create-home`. An existing directory is left as it is.
+/// `useradd --create-home`. An existing directory is left as it is; anything
+/// else at the path is an error.
 fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    if std::fs::symlink_metadata(path).is_ok() {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.is_dir() {
+            bail!("home {} exists and is not a directory", path.display());
+        }
         info!("home directory {} already exists", path.display());
         return Ok(());
     }
@@ -1489,8 +1545,14 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::create_dir(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+    let finish = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .and_then(|()| std::os::unix::fs::lchown(path, Some(uid), Some(gid)));
+    if let Err(error) = finish {
+        // Do not leave a directory that the next run would accept as a home
+        // it already set up.
+        let _ = std::fs::remove_dir(path);
+        return Err(error.into());
+    }
     info!("created home directory {}", path.display());
     Ok(())
 }
@@ -1512,6 +1574,43 @@ impl MacosDirectory for DsclDirectory {
         let output = dscl_read(&["-search", "/Groups", "GroupMembership", user])?;
         Ok(parse_dscl_search(&output))
     }
+
+    fn record_exists(&self, path: &str) -> Result<bool> {
+        Ok(dscl_read_record(path, "RecordName")?.is_some())
+    }
+
+    fn group_gid(&self, group: &str) -> Result<Option<u32>> {
+        let Some(output) = dscl_read_record(&format!("/Groups/{group}"), "PrimaryGroupID")? else {
+            return Ok(None);
+        };
+        parse_dscl_attribute(&output, "PrimaryGroupID")
+            .map(|gid| {
+                gid.parse()
+                    .map_err(|_| eyre!("group '{group}' has an invalid PrimaryGroupID '{gid}'"))
+            })
+            .transpose()
+    }
+}
+
+/// `dscl . -read path key`, or None when the local node has no record at
+/// `path`. Any other failure is an error.
+fn dscl_read_record(path: &str, key: &str) -> Result<Option<String>> {
+    let output = Command::new("/usr/bin/dscl")
+        .args([".", "-read", path, key])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("eDSRecordNotFound") {
+        return Ok(None);
+    }
+    bail!(
+        "dscl . -read {path} {key} failed with {}: {}",
+        output.status,
+        stderr.trim()
+    )
 }
 
 /// Run a read-only `dscl .` query. A missing key in `-read` and a `-search`
@@ -1635,6 +1734,10 @@ mod tests {
     struct FakeDirectory {
         primary_group_users: Vec<String>,
         memberships: Vec<String>,
+        existing_records: Vec<&'static str>,
+        /// The gid of every group the fake knows; None for a group outside
+        /// the local node.
+        group_gid: Option<u32>,
     }
 
     impl MacosDirectory for FakeDirectory {
@@ -1645,11 +1748,21 @@ mod tests {
         fn memberships(&self, _user: &str) -> Result<Vec<String>> {
             Ok(self.memberships.clone())
         }
+
+        fn record_exists(&self, path: &str) -> Result<bool> {
+            Ok(self.existing_records.contains(&path))
+        }
+
+        fn group_gid(&self, _group: &str) -> Result<Option<u32>> {
+            Ok(self.group_gid)
+        }
     }
 
     const EMPTY_DIRECTORY: FakeDirectory = FakeDirectory {
         primary_group_users: vec![],
         memberships: vec![],
+        existing_records: vec![],
+        group_gid: Some(450),
     };
 
     #[test]
@@ -1850,7 +1963,7 @@ mod tests {
             "_developer".to_string(),
             "com.apple.access_ssh".to_string(),
         ]));
-        request.primary_gid = Some(4450);
+        request.primary_gid = Some(450);
         assert_eq!(request.plan().action, ResourceAction::Update);
         let steps = request
             .action()
@@ -1863,7 +1976,7 @@ mod tests {
             vec![
                 run(
                     "dscl",
-                    &[".", "-create", "/Users/example", "PrimaryGroupID", "4450"]
+                    &[".", "-create", "/Users/example", "PrimaryGroupID", "450"]
                 ),
                 run(
                     "dseditgroup",
@@ -2008,6 +2121,7 @@ mod tests {
         let directory = FakeDirectory {
             primary_group_users: vec!["someone".to_string()],
             memberships: vec!["_developer".to_string()],
+            ..EMPTY_DIRECTORY
         };
         let steps = AccountAction::RemoveUser {
             name: "example".to_string(),
@@ -2148,8 +2262,8 @@ mod tests {
         request.primary_gid = Some(450);
         let rollback = request.action().unwrap().unwrap().macos_rollback().unwrap();
         let directory = FakeDirectory {
-            primary_group_users: vec![],
             memberships: vec!["_developer".to_string()],
+            ..EMPTY_DIRECTORY
         };
         assert_eq!(
             rollback.macos_steps(&directory).unwrap(),
@@ -2171,6 +2285,54 @@ mod tests {
                 run("dscl", &[".", "-delete", "/Users/example"]),
             ]
         );
+    }
+
+    #[test]
+    fn macos_helper_checks_the_directory_before_writing() {
+        let mut request = user(Platform::Macos, UserInspection::Missing);
+        request.uid = Some(450);
+        request.primary_gid = Some(450);
+        request.groups = Some(BTreeSet::from(["ldap-only".to_string()]));
+        let action = request.action().unwrap().unwrap();
+
+        let taken = FakeDirectory {
+            existing_records: vec!["/Users/example"],
+            ..EMPTY_DIRECTORY
+        };
+        let error = action.clone().macos_steps(&taken).unwrap_err();
+        assert!(error.to_string().contains("created after mise planned"));
+
+        let renumbered = FakeDirectory {
+            group_gid: Some(451),
+            ..EMPTY_DIRECTORY
+        };
+        let error = action.clone().macos_steps(&renumbered).unwrap_err();
+        assert!(error.to_string().contains("not the planned 450"));
+
+        let not_local = FakeDirectory {
+            group_gid: None,
+            ..EMPTY_DIRECTORY
+        };
+        let error = action.macos_steps(&not_local).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not in the local directory node")
+        );
+    }
+
+    #[test]
+    fn create_home_refuses_a_file_and_keeps_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        assert!(create_home(&file, uid, gid).is_err());
+        assert!(create_home(dir.path(), uid, gid).is_ok());
+        let home = dir.path().join("home");
+        create_home(&home, uid, gid).unwrap();
+        assert!(home.is_dir());
     }
 
     #[test]

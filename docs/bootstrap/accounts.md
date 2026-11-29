@@ -183,8 +183,11 @@ mode = "0750"
 One `mise bootstrap` creates the group, then the user, then the directory it
 owns. The account differs from one that macOS creates for a person:
 
-- It has no password (`Password` is `*`), so nobody can log in as it, locally or
-  over SSH; launchd's `UserName` key needs none. mise never sets one.
+- It has no password (`Password` is `*`), so nobody can log in as it with a
+  password; launchd's `UserName` key needs none, and mise never sets one. That
+  does not block SSH public-key login: to keep the account off SSH, give it a
+  shell such as `/usr/bin/false` and no `authorized_keys`, or leave it out of
+  `com.apple.access_ssh` when Remote Login is limited to that group.
 - It is not an administrator. mise adds the user only to the groups in
   `groups`, so it joins `admin` only if you list `admin`.
 - `hidden = true` sets `IsHidden`, which keeps the account out of the login
@@ -204,9 +207,12 @@ Some fields work differently on macOS:
 - `groups` compares and adds direct memberships, the ones a group lists in
   `GroupMembership`. Memberships that macOS grants to every account, such as
   `everyone` and `localaccounts`, are neither listed nor compared.
-- If creating an account fails partway, mise deletes the half-written record,
-  so the next run creates it again. A new user's home directory is created
-  before its record.
+- If creating an account fails partway, mise deletes the half-written record and
+  any group memberships it gained, so the next run creates it again. A new
+  user's home directory is created before its record. Right before it writes,
+  mise checks again that the record is still missing, that the primary group
+  still has the planned GID, and that every group in `groups` is in the local
+  directory node, which is the only one it edits.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
 - `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS

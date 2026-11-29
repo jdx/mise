@@ -177,13 +177,13 @@ Set up this machine from your mise config
 .RE
 .TP
 \fBbootstrap accounts\fR
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 .TP
 \fBbootstrap accounts apply\fR
-Create, update, or remove the configured Linux users and groups
+Create, update, or remove the configured Linux and macOS users and groups
 .TP
 \fBbootstrap accounts status\fR
-Show the state of the configured Linux users and groups
+Show the state of the configured Linux and macOS users and groups
 .TP
 \fBbootstrap compose\fR
 Manage Docker Compose projects from `[bootstrap.compose]`
@@ -1700,10 +1700,10 @@ Refresh package metadata and fast\-forward repositories first
 mise bootstrap \-\-update
 .RE
 .SH "MISE BOOTSTRAP ACCOUNTS"
-Manage Linux users and groups
+Manage Linux and macOS users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 `apply \-\-dry\-run` before changing user IDs, group memberships, or account
 state.
 .PP
@@ -1715,7 +1715,7 @@ state.
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS APPLY"
-Create, update, or remove the configured Linux users and groups
+Create, update, or remove the configured Linux and macOS users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts apply [OPTIONS]
 .PP
@@ -1731,7 +1731,7 @@ Skip the confirmation prompt
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE BOOTSTRAP ACCOUNTS STATUS"
-Show the state of the configured Linux users and groups
+Show the state of the configured Linux and macOS users and groups
 .PP
 \fBUsage:\fR mise bootstrap accounts status [OPTIONS]
 .PP
