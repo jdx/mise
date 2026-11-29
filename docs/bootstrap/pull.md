@@ -146,7 +146,8 @@ log:         /var/db/mise/bootstrap-pull/pull.log
 
 `status` needs no root: the pin, the state, and the last-applied record are
 readable by every user. The log and the checkout are root's only, because a
-bootstrap's output and configuration can contain secrets. `--json` prints the
+bootstrap's output and configuration can contain secrets. So is the run lock,
+so no other user can hold it and stop the runs. `--json` prints the
 pin, `state.json`, and `last-applied.json` together.
 
 The pull directory holds:
