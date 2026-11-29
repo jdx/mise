@@ -329,16 +329,21 @@ fn apply_disabled(
     }
     // Read only the global state to decide whether to turn the firewall off again, and turn it
     // off when even that cannot be read: an extra `--setglobalstate off` is harmless.
-    let turned_back_on = socketfilterfw(&["--getglobalstate"])
-        .and_then(|output| macos_firewall::parse_global_state(&output))
-        .unwrap_or(true);
+    let state = socketfilterfw(&["--getglobalstate"])
+        .and_then(|output| macos_firewall::parse_global_state(&output));
+    let turned_back_on = state.as_ref().map_or(true, |on| *on);
     if turned_back_on && let Err(off_err) = socketfilterfw(&turn_off) {
-        return Err(match result {
-            Ok(()) => off_err,
-            Err(err) => eyre::eyre!(
-                "{err}; turning the Application Firewall off again also failed: {off_err}"
-            ),
-        });
+        let mut errors = vec![];
+        if let Err(err) = &result {
+            errors.push(err.to_string());
+        }
+        if let Err(err) = &state {
+            errors.push(format!("reading the firewall state failed: {err}"));
+        }
+        errors.push(format!(
+            "turning the Application Firewall off again failed: {off_err}"
+        ));
+        bail!("{}", errors.join("; "));
     }
     result?;
     let after = inspect_live()?;

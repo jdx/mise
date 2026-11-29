@@ -270,8 +270,8 @@ mise reads everything back from `socketfilterfw`, so it keeps no record of what
 it applied. Declaring the section turns the firewall on unless you set
 `state = "disabled"`, as on Linux. Every other option that the merged config
 leaves out, and an application it does not list, stay as they are. `state` is
-the exception: it defaults to `"enabled"`, so deleting `state = "disabled"`
-turns the firewall on at the next apply. Deleting a local line can also expose
+the exception: it defaults to `"enabled"` when the merged config omits it, so
+deleting the only `state = "disabled"` turns the firewall on at the next apply. Deleting a local line can also expose
 a value that an inherited config sets. When
 several config files declare `[bootstrap.macos.firewall]`, the most local value
 of each key wins, and `apps` merge by path.
