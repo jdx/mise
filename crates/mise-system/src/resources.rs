@@ -302,16 +302,46 @@ pub async fn plan(
     }
     // macOS power settings, and the host checks bootstrap cannot converge,
     // which plan as unknown when they fail.
+    // A probe that fails plans as unknown, so a dry run that builds this
+    // plan reaches the warning bootstrap gives for it instead of stopping.
     if super::power::is_available() {
         let settings = super::power::requests_from_config(config)?;
-        for status in super::power::status(&settings)? {
-            plan.insert(status.plan())?;
+        match super::power::status(&settings) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for setting in &settings {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("power", &setting.name),
+                        format!("unknown ({err})"),
+                        setting.value.to_string(),
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
         }
     }
     let checks = super::expect::from_config(config);
     if super::expect::is_available() && !checks.is_empty() {
-        for status in super::expect::status(&checks)? {
-            plan.insert(status.plan())?;
+        match super::expect::status(&checks) {
+            Ok(statuses) => {
+                for status in statuses {
+                    plan.insert(status.plan())?;
+                }
+            }
+            Err(err) => {
+                for name in super::expect::names(&checks) {
+                    plan.insert(ResourcePlan::new(
+                        ResourceId::new("expect", name),
+                        format!("unknown ({err})"),
+                        "",
+                        ResourceAction::Unknown,
+                    ))?;
+                }
+            }
         }
     }
     // Validate dependency references and cycles even when callers only need JSON.
