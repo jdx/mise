@@ -408,30 +408,43 @@ pub async fn apply(
 ) -> Result<crate::restart_gate::Outcome> {
     let mut gated = vec![];
     for status in statuses {
-        match &status.request.job.restart_when {
-            Some(check)
-                if steps(&status.state, status.loaded, false).contains(&Step::Bootout)
-                    && launchd::target_is_running(&status.request.target()).await? =>
-            {
-                gated.push(crate::restart_gate::Gated {
-                    name: status.request.to_string(),
-                    check: check.clone(),
-                    item: status,
-                })
-            }
-            _ => apply_one(status, dry_run).await?,
+        if let Some(status) = apply_one(status, dry_run, false).await?
+            && let Some(check) = status.request.job.restart_when.clone()
+        {
+            gated.push(crate::restart_gate::Gated {
+                name: status.request.to_string(),
+                check,
+                item: status,
+            });
         }
     }
-    crate::restart_gate::apply_when_ready("launchd", gated, dry_run, |status| {
-        apply_one(status, dry_run)
+    crate::restart_gate::apply_when_ready("launchd", gated, dry_run, |status| async move {
+        apply_one(status, dry_run, true).await.map(|_| ())
     })
     .await
 }
 
-async fn apply_one(mut status: LaunchdDaemonStatus, dry_run: bool) -> Result<()> {
+/// Apply one daemon's [`steps`]. Unless `checked`, a daemon with
+/// `restart_when` whose steps would stop its running process is handed back
+/// unchanged to wait for its check. That is decided here, on the state
+/// worked out again just before the change, because the state `status` saw
+/// may be out of date: a `requires_paths` file that appeared since makes a
+/// waiting daemon one that has to be reloaded.
+async fn apply_one(
+    mut status: LaunchdDaemonStatus,
+    dry_run: bool,
+    checked: bool,
+) -> Result<Option<LaunchdDaemonStatus>> {
     {
         if !dry_run {
             refresh(&mut status).await?;
+        }
+        if !checked
+            && status.request.job.restart_when.is_some()
+            && steps(&status.state, status.loaded, false).contains(&Step::Bootout)
+            && launchd::target_is_running(&status.request.target()).await?
+        {
+            return Ok(Some(status));
         }
         let request = &status.request;
         let steps = steps(&status.state, status.loaded, request.job.kickstart);
@@ -486,7 +499,7 @@ async fn apply_one(mut status: LaunchdDaemonStatus, dry_run: bool) -> Result<()>
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Work out the daemon's state again just before changing it: time passes

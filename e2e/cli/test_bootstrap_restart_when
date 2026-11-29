@@ -97,6 +97,21 @@ assert_contains "mise bootstrap linux systemd-units apply --yes --force-restart 
 assert_succeed "grep -qx 'restart dev.mise.worker.service' $STATE/log"
 assert_succeed "grep -q 'sleep 4' $UNITS/dev.mise.worker.service"
 
+# Removing a running unit stops it, so it waits the same way.
+cat <<TOML >mise.toml
+[bootstrap.linux.systemd.units.worker]
+state = "absent"
+restart_when = { run = "test -e $IDLE", timeout = "1s", interval = "100ms", on_timeout = "skip" }
+TOML
+rm -f "$STATE/log"
+assert_contains "mise bootstrap linux systemd-units apply --yes 2>&1" "NOT restarted"
+assert_fail "grep -q 'stop dev.mise.worker.service' $STATE/log"
+assert_succeed "test -f $UNITS/dev.mise.worker.service"
+touch "$IDLE"
+assert_succeed "mise bootstrap linux systemd-units apply --yes"
+assert_fail "test -e $UNITS/dev.mise.worker.service"
+rm "$IDLE"
+
 # A timer restarts no process of its own, so it cannot wait for a check. An
 # invalid unit is reported and left out, as for any other invalid field.
 # schema: invalid

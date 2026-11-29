@@ -366,11 +366,12 @@ restart_when = { run = "! pgrep -f '^/opt/mise-ci/actions-runner/bin/Runner.Work
 | `on_timeout` | `"fail"` or `"skip"`: what happens when the check has not passed in time | `"fail"` |
 
 The check runs only when applying the entry would interrupt a running
-process. A service that is not running, or that is installed for the first
-time, is applied at once. Every other entry in the same section is applied
-first; the waiting ones are then checked together, and each one restarts as
-soon as its own check passes, so several waiting services do not wait for one
-another.
+process, which includes removing a running service with `state = "absent"`. A
+service that is not running, or that is installed for the first time, is
+applied at once. Every other entry is applied first, and system services wait
+until the user services are applied. The waiting checks then run side by side,
+and each service restarts as soon as its own check passes, so a slow or busy
+service holds up no other.
 
 When the timeout passes, mise leaves the service as it is, still running its
 old definition. With `on_timeout = "fail"`, the apply fails after the other
@@ -378,8 +379,10 @@ entries are applied. With `"skip"`, mise warns, lists the service in the
 summary at the end of `mise bootstrap`, and succeeds. Either way, status still
 reports the service as changed, so the next apply checks again.
 
-To restart without waiting, interrupting the work, pass `--force-restart` to
-`mise bootstrap`, `mise bootstrap remote`, or the section's `apply` command:
+To skip the checks, pass `--force-restart` to `mise bootstrap`,
+`mise bootstrap remote`, or the section's `apply` command. Every service that
+the run has to restart or stop is then changed right away, interrupting its
+work; a service that needs no change is not restarted:
 
 ```sh
 mise bootstrap --force-restart
@@ -394,7 +397,9 @@ adds `a restart waits until ...` to the service's desired state.
 The command runs with `sh -c` (`cmd /C` on Windows) as the user who runs mise,
 not as root or the service's account, so a LaunchDaemon's check sees what that
 user can see; `pgrep` and most health endpoints need no privileges. Its output
-goes to the debug log; run with `MISE_DEBUG=1` to see it.
+is discarded, and `MISE_DEBUG=1` logs its exit status. A check that is still
+running when the timeout passes is stopped, along with the processes it
+started, and the service times out.
 
 `restart_when` works in `[bootstrap.services]` (user services, system
 services, and existing user units), in

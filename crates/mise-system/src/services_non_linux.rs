@@ -35,8 +35,8 @@ pub fn plans_with_notifications(
     vec![]
 }
 
-pub fn apply(_requests: &[ServiceRequest], _dry_run: bool, _yes: bool) -> Result<()> {
-    Ok(())
+pub fn apply(_requests: &[ServiceRequest], _dry_run: bool, _yes: bool) -> Result<GatedServices> {
+    Ok(GatedServices::default())
 }
 
 pub fn apply_with_notifications(
@@ -44,8 +44,8 @@ pub fn apply_with_notifications(
     _notifications: &ServiceNotifications,
     _dry_run: bool,
     _yes: bool,
-) -> Result<()> {
-    Ok(())
+) -> Result<GatedServices> {
+    Ok(GatedServices::default())
 }
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {

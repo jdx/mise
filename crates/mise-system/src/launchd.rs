@@ -236,7 +236,7 @@ pub async fn apply(
     let mut gated = vec![];
     for req in requests {
         match &req.restart_when {
-            Some(check) if is_running(&req.label).await? => {
+            Some(check) if any_copy_running(&req.label).await? => {
                 gated.push(crate::restart_gate::Gated {
                     name: req.to_string(),
                     check: check.clone(),
@@ -332,6 +332,21 @@ async fn apply_one(req: &LaunchdRequest, dry_run: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a copy of the agent that an apply would unload has a running
+/// process: the one in the current domain, or one in a stale domain, such as
+/// `user/<uid>` from before a desktop login, which apply boots out too.
+pub(crate) async fn any_copy_running(label: &str) -> Result<bool> {
+    let domains = std::iter::once(launchctl_domain())
+        .chain(stale_domains(session(), current_uid()))
+        .collect::<Vec<_>>();
+    for domain in domains {
+        if target_is_running(&format!("{domain}/{label}")).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the agent's process is currently running (not merely loaded).

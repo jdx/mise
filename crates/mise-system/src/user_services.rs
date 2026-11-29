@@ -841,7 +841,7 @@ async fn is_running(request: &UserServiceRequest) -> Result<bool> {
     if cfg!(target_os = "linux") {
         systemd::is_active(&format!("dev.mise.{}.service", request.name)).await
     } else if cfg!(target_os = "macos") {
-        launchd::is_running(&format!("dev.mise.{}", request.name)).await
+        launchd::any_copy_running(&format!("dev.mise.{}", request.name)).await
     } else {
         scheduled_tasks::is_running(&request.scheduled_task_request().task).await
     }

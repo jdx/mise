@@ -51,6 +51,25 @@ impl ServiceNotifications {
     }
 }
 
+/// System service changes that wait for their `restart_when` check, which
+/// applying system services hands back instead of waiting for. Call
+/// [`GatedServices::wait`] once the changes that need no check, user services
+/// included, are applied, so that a busy system service holds none of them up.
+#[must_use = "the gated system services are applied only by `wait`"]
+#[derive(Default)]
+pub struct GatedServices {
+    pub(crate) wait: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+}
+
+impl GatedServices {
+    /// Wait for each gated service's check and apply it once its check
+    /// passes. Fails after the others when a check with `on_timeout = "fail"`
+    /// times out.
+    pub fn wait(self) -> Result<()> {
+        self.wait.map_or(Ok(()), |wait| wait())
+    }
+}
+
 /// The system-scope entries of `[bootstrap.services]`, validated: fields that
 /// only apply to user services are rejected here so a typo in `scope` cannot
 /// silently turn a user service into a lookup of a system unit.

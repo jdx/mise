@@ -184,12 +184,14 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     force_dotfiles: bool,
 
-    /// Restart services now instead of waiting for their `restart_when` check
+    /// Skip `restart_when` checks: restart services that need it without waiting
     ///
     /// A service entry with `restart_when` is restarted or stopped only once
     /// its check exits 0, such as one that says it has no work in progress.
-    /// This flag restarts it right away, interrupting whatever the check
-    /// waits for. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
+    /// With this flag, a service that this run has to restart or stop is
+    /// changed right away, interrupting whatever the check waits for. A
+    /// service that needs no change is not restarted. See
+    /// https://mise.jdx.dev/bootstrap/services.html#restart-when.
     #[usage(long)]
     force_restart: bool,
 
@@ -1356,7 +1358,7 @@ struct BootstrapServicesApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Restart services now instead of waiting for their `restart_when` check
+    /// Skip `restart_when` checks: restart services that need it without waiting
     #[usage(long)]
     force_restart: bool,
 }
@@ -1608,7 +1610,7 @@ struct BootstrapRemote {
     #[usage(long)]
     force_dotfiles: bool,
 
-    /// Restart services on each target without waiting for their `restart_when` check
+    /// Skip `restart_when` checks on each target: restart services that need it without waiting
     #[usage(long)]
     force_restart: bool,
 
@@ -2434,7 +2436,7 @@ struct BootstrapLaunchdApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Restart services now instead of waiting for their `restart_when` check
+    /// Skip `restart_when` checks: restart services that need it without waiting
     #[usage(long)]
     force_restart: bool,
 }
@@ -2482,7 +2484,7 @@ struct BootstrapLaunchdDaemonsApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Restart services now instead of waiting for their `restart_when` check
+    /// Skip `restart_when` checks: restart services that need it without waiting
     #[usage(long)]
     force_restart: bool,
 }
@@ -2549,7 +2551,7 @@ struct BootstrapSystemdApply {
     #[usage(long, short)]
     yes: bool,
 
-    /// Restart services now instead of waiting for their `restart_when` check
+    /// Skip `restart_when` checks: restart services that need it without waiting
     #[usage(long)]
     force_restart: bool,
 }
@@ -3129,12 +3131,13 @@ impl Bootstrap {
         }
 
         if let Some(services) = &mut managed_services {
+            let mut gated_services = system::services::GatedServices::default();
             system::services::inspect_requests(services);
             if services.is_empty() {
                 debug!("bootstrap: no [bootstrap.services] configured");
             } else {
                 info!("bootstrap: system services");
-                system::services::apply_with_notifications(
+                gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
@@ -3146,7 +3149,12 @@ impl Bootstrap {
                 .filter(|request| !request.requires_tools)
                 .cloned()
                 .collect::<Vec<_>>();
-            apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            // System services that wait for `restart_when` are applied after
+            // the user services, so that a busy one holds none of them up.
+            let user =
+                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await;
+            gated_services.wait()?;
+            user?;
         } else {
             debug!("bootstrap: services skipped");
         }
@@ -5129,7 +5137,8 @@ impl BootstrapFilesApply {
                 &report.notified_services,
                 self.dry_run,
                 self.yes,
-            )?;
+            )?
+            .wait()?;
         }
         Ok(())
     }
@@ -5260,8 +5269,12 @@ impl BootstrapServicesApply {
         let config = Config::get().await?;
         let requests = system::services::requests_from_config(&config)?;
         let user_requests = system::user_services::requests_from_config(&config)?;
-        system::services::apply(&requests, self.dry_run, self.yes)?;
-        apply_user_services(&user_requests, self.dry_run, self.yes, None).await
+        let gated = system::services::apply(&requests, self.dry_run, self.yes)?;
+        // System services that wait for `restart_when` are applied after the
+        // user services, so that a busy one holds none of them up.
+        let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
+        gated.wait()?;
+        user
     }
 }
 

@@ -28,6 +28,9 @@ pub use mise_config::restart_when::{RestartWhenTimeout, RestartWhenTomlConfig};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+/// The longest `timeout` or `interval`: far beyond any useful wait, and far
+/// within what an `Instant` deadline can hold.
+const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How often a wait that is still going says so.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
@@ -64,6 +67,9 @@ impl RestartWhen {
             })?;
             if parsed.is_zero() {
                 bail!("{what} `restart_when.{field}` must be longer than 0");
+            }
+            if parsed > MAX_DURATION {
+                bail!("{what} `restart_when.{field}` '{value}' must be at most 7 days");
             }
             Ok(parsed)
         };
@@ -130,9 +136,61 @@ struct Pending<T> {
     gated: Gated<T>,
     deadline: Instant,
     next_check: Instant,
+    /// The check that is running now, if one is.
+    running: Option<CheckProcess>,
     waiting_since: Option<Instant>,
     last_report: Option<Instant>,
 }
+
+/// What starting a check gave: the process to wait for, or, from the tests'
+/// fake checks, a result at once.
+enum Started {
+    #[cfg(test)]
+    Done(bool),
+    Process(CheckProcess),
+}
+
+/// A running check. Dropping it kills the check and what it started, so a
+/// check that hangs past its timeout, or one left over when an apply fails,
+/// does not outlive the wait.
+struct CheckProcess {
+    run: String,
+    child: std::process::Child,
+}
+
+impl CheckProcess {
+    /// The check's result once it has exited.
+    fn try_finish(&mut self) -> Result<Option<bool>> {
+        Ok(self.child.try_wait()?.map(|status| {
+            debug!("restart_when `{}`: {status}", self.run);
+            status.success()
+        }))
+    }
+}
+
+impl Drop for CheckProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        debug!("restart_when `{}`: stopping it", self.run);
+        #[cfg(unix)]
+        {
+            // the check runs in a process group of its own, so this ends what
+            // the shell started too
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How often to look at running checks.
+const CHECK_POLL: Duration = Duration::from_millis(50);
 
 /// The polling state shared by [`apply_when_ready`] and
 /// [`apply_when_ready_blocking`].
@@ -142,7 +200,7 @@ struct Waiter<T> {
     held: Vec<String>,
     failed: Vec<String>,
     dry_run: bool,
-    check: fn(&str) -> Result<bool>,
+    start: fn(&str) -> Result<Started>,
 }
 
 impl<T> Waiter<T> {
@@ -150,7 +208,7 @@ impl<T> Waiter<T> {
         section: &str,
         items: Vec<Gated<T>>,
         dry_run: bool,
-        check: fn(&str) -> Result<bool>,
+        start: fn(&str) -> Result<Started>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -158,8 +216,13 @@ impl<T> Waiter<T> {
             pending: items
                 .into_iter()
                 .map(|gated| Pending {
-                    deadline: now + gated.check.timeout,
+                    // `from_toml` keeps the timeout far below what an
+                    // `Instant` can hold
+                    deadline: now
+                        .checked_add(gated.check.timeout)
+                        .unwrap_or_else(|| now + MAX_DURATION),
                     next_check: now,
+                    running: None,
                     waiting_since: None,
                     last_report: None,
                     gated,
@@ -168,14 +231,16 @@ impl<T> Waiter<T> {
             held: vec![],
             failed: vec![],
             dry_run,
-            check,
+            start,
         }
     }
 
-    /// Run the checks that are due and return the entries that may be
-    /// restarted now. A dry run and `--force-restart` run no check and
-    /// release the entries one per call, so that a dry run prints what it
-    /// would wait for just before that entry's commands.
+    /// Start the checks that are due, collect the ones that finished, and
+    /// return the entries that may be restarted now. Checks run side by
+    /// side, so a slow one holds up no other entry. A dry run and
+    /// `--force-restart` run no check and release the entries one per call,
+    /// so that a dry run prints what it would wait for just before that
+    /// entry's commands.
     fn poll(&mut self) -> Result<Vec<T>> {
         let section = self.section.clone();
         if self.dry_run || forced() {
@@ -196,18 +261,37 @@ impl<T> Waiter<T> {
         let mut still = vec![];
         for mut pending in std::mem::take(&mut self.pending) {
             let now = Instant::now();
-            if pending.next_check > now {
-                still.push(pending);
-                continue;
-            }
+            let result = match &mut pending.running {
+                Some(process) => {
+                    let result = process.try_finish()?;
+                    if result.is_some() {
+                        pending.running = None;
+                    }
+                    result
+                }
+                None if pending.next_check <= now => {
+                    match (self.start)(&pending.gated.check.run)? {
+                        #[cfg(test)]
+                        Started::Done(passed) => Some(passed),
+                        Started::Process(process) => {
+                            pending.running = Some(process);
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             let Gated { name, check, .. } = &pending.gated;
-            if (self.check)(&check.run)? {
+            if result == Some(true) {
                 if pending.waiting_since.is_some() {
                     info!("{section}: {name}: restart_when passed; restarting it");
                 }
                 ready.push(pending.gated.item);
                 continue;
             }
+            // Past the deadline the entry times out, whether its last check
+            // failed, is still running (dropping it stops it), or is not due
+            // again until after the deadline.
             if now >= pending.deadline {
                 let message = format!(
                     "{name}: restart_when `{}` did not pass within {}",
@@ -233,43 +317,52 @@ impl<T> Waiter<T> {
                 }
                 continue;
             }
-            match pending.waiting_since {
-                None => {
-                    info!(
-                        "{section}: {name}: waiting {} before restarting it",
-                        check.describe()
-                    );
-                    pending.waiting_since = Some(now);
-                    pending.last_report = Some(now);
-                }
-                Some(since) => {
-                    if pending
-                        .last_report
-                        .is_none_or(|last| now.duration_since(last) >= REPORT_EVERY)
-                    {
+            if result == Some(false) {
+                match pending.waiting_since {
+                    None => {
                         info!(
-                            "{section}: {name}: still waiting for restart_when ({} of {})",
-                            human(now.duration_since(since)),
-                            human(check.timeout)
+                            "{section}: {name}: waiting {} before restarting it",
+                            check.describe()
                         );
+                        pending.waiting_since = Some(now);
                         pending.last_report = Some(now);
                     }
+                    Some(since) => {
+                        if pending
+                            .last_report
+                            .is_none_or(|last| now.duration_since(last) >= REPORT_EVERY)
+                        {
+                            info!(
+                                "{section}: {name}: still waiting for restart_when ({} of {})",
+                                human(now.duration_since(since)),
+                                human(check.timeout)
+                            );
+                            pending.last_report = Some(now);
+                        }
+                    }
                 }
+                pending.next_check = now + check.interval;
             }
-            pending.next_check = now + check.interval;
             still.push(pending);
         }
         self.pending = still;
         Ok(ready)
     }
 
-    /// How long to sleep before the next check is due, or `None` when no
-    /// entry is waiting.
+    /// How long to sleep before something is due: a running check to look
+    /// at, a check to start, or a deadline. `None` when no entry is waiting.
     fn next_delay(&self) -> Option<Duration> {
         let now = Instant::now();
         self.pending
             .iter()
-            .map(|pending| pending.next_check.min(pending.deadline))
+            .map(|pending| {
+                let due = if pending.running.is_some() {
+                    now + CHECK_POLL
+                } else {
+                    pending.next_check
+                };
+                due.min(pending.deadline)
+            })
             .min()
             .map(|due| due.saturating_duration_since(now))
     }
@@ -288,7 +381,7 @@ impl<T> Waiter<T> {
 }
 
 /// Apply each of `items` with `apply` once its check passes, checking all of
-/// them in one loop. `section` names the bootstrap section in messages. An
+/// them side by side. `section` names the bootstrap section in messages. An
 /// error from `apply` stops at once; a timed-out check stops only after the
 /// other entries are applied.
 pub async fn apply_when_ready<T, F, Fut>(
@@ -301,7 +394,7 @@ where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let mut waiter = Waiter::new(section, items, dry_run, run_check);
+    let mut waiter = Waiter::new(section, items, dry_run, start_check);
     loop {
         for item in waiter.poll()? {
             apply(item).await?;
@@ -321,17 +414,17 @@ pub fn apply_when_ready_blocking<T>(
     dry_run: bool,
     mut apply: impl FnMut(T) -> Result<()>,
 ) -> Result<Outcome> {
-    blocking_with(section, items, dry_run, run_check, &mut apply)
+    blocking_with(section, items, dry_run, start_check, &mut apply)
 }
 
 fn blocking_with<T>(
     section: &str,
     items: Vec<Gated<T>>,
     dry_run: bool,
-    check: fn(&str) -> Result<bool>,
+    start: fn(&str) -> Result<Started>,
     apply: &mut dyn FnMut(T) -> Result<()>,
 ) -> Result<Outcome> {
-    let mut waiter = Waiter::new(section, items, dry_run, check);
+    let mut waiter = Waiter::new(section, items, dry_run, start);
     loop {
         for item in waiter.poll()? {
             apply(item)?;
@@ -344,26 +437,33 @@ fn blocking_with<T>(
     waiter.finish()
 }
 
-/// Run `run` through the platform shell; whether it exited 0. Its output
-/// goes to the debug log.
-fn run_check(run: &str) -> Result<bool> {
+/// Start `run` through the platform shell, in a process group of its own on
+/// Unix. Its output is discarded: a check that wrote more than a pipe holds
+/// would otherwise stall until mise read it.
+fn start_check(run: &str) -> Result<Started> {
     let (shell, flag) = if cfg!(windows) {
         ("cmd", "/C")
     } else {
         ("sh", "-c")
     };
-    let output = std::process::Command::new(shell)
+    let mut command = std::process::Command::new(shell);
+    command
         .args([flag, run])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = command
+        .spawn()
         .map_err(|err| eyre::eyre!("restart_when: could not run `{run}`: {err}"))?;
-    debug!(
-        "restart_when `{run}`: {}; stdout: {} stderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.status.success())
+    Ok(Started::Process(CheckProcess {
+        run: run.to_string(),
+        child,
+    }))
 }
 
 /// `15m`, `10s`, `1h30m`: whole seconds, largest units first.
@@ -410,13 +510,13 @@ mod tests {
     }
 
     /// Passes `ready` at once, `later` from its third run, and never anything else.
-    fn fake_check(run: &str) -> Result<bool> {
+    fn fake_check(run: &str) -> Result<Started> {
         static LATER: AtomicUsize = AtomicUsize::new(0);
-        Ok(match run {
+        Ok(Started::Done(match run {
             "ready" => true,
             "later" => LATER.fetch_add(1, Ordering::Relaxed) >= 2,
             _ => false,
-        })
+        }))
     }
 
     fn run(items: Vec<Gated<String>>) -> (Result<Outcome>, Vec<String>) {
@@ -464,6 +564,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("longer than 0"), "{err}");
+        // a timeout no `Instant` deadline can hold is refused, not a panic
+        let err = parse("run = \"true\"\ntimeout = \"18446744073709551615\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at most 7 days"), "{err}");
         assert_eq!(RestartWhen::from_toml("x", None).unwrap(), None);
     }
 
@@ -518,11 +623,57 @@ mod tests {
         assert_eq!(applied, ["busy"]);
     }
 
+    #[test]
+    fn times_out_at_the_deadline_when_the_next_check_is_not_due() {
+        let mut busy = gated("busy", "never", 50, RestartWhenTimeout::Skip);
+        busy.check.interval = Duration::from_secs(60);
+        let started = Instant::now();
+        let (outcome, applied) = run(vec![busy]);
+        assert_eq!(outcome.unwrap().held, ["busy"]);
+        assert!(applied.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_real(items: Vec<Gated<String>>) -> (Result<Outcome>, Vec<String>) {
+        let mut applied = vec![];
+        let outcome = blocking_with("test", items, false, start_check, &mut |item| {
+            applied.push(item);
+            Ok(())
+        });
+        (outcome, applied)
+    }
+
     #[cfg(unix)]
     #[test]
     fn runs_the_check_through_the_shell() {
-        assert!(run_check("test 1 -eq 1").unwrap());
-        assert!(!run_check("exit 3").unwrap());
+        let (outcome, applied) = run_real(vec![
+            gated("ok", "test 1 -eq 1", 5_000, RestartWhenTimeout::Skip),
+            gated("no", "exit 3", 300, RestartWhenTimeout::Skip),
+        ]);
+        assert_eq!(outcome.unwrap().held, ["no"]);
+        assert_eq!(applied, ["ok"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_check_is_stopped_at_its_deadline_and_holds_up_no_other_entry() {
+        let started = Instant::now();
+        let (outcome, applied) = run_real(vec![
+            gated("hung", "sleep 30", 300, RestartWhenTimeout::Skip),
+            gated("idle", "true", 5_000, RestartWhenTimeout::Skip),
+        ]);
+        assert_eq!(outcome.unwrap().held, ["hung"]);
+        assert_eq!(applied, ["idle"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

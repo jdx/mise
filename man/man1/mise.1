@@ -1637,9 +1637,9 @@ Skip configured repositories with local changes instead of failing
 Overwrite existing files that conflict with whole\-file dotfile entries
 .TP
 \fB\-\-force\-restart\fR
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 
-A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. This flag restarts it right away, interrupting whatever the check waits for. See https://mise.jdx.dev/bootstrap/services.html#restart\-when.
+A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See https://mise.jdx.dev/bootstrap/services.html#restart\-when.
 .TP
 \fB\-\-prune\-dotfiles\fR
 Remove files that dotfile groups deployed but no active entry deploys now
@@ -2040,7 +2040,7 @@ Show what would change without changing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-force\-restart\fR
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -2220,7 +2220,7 @@ Show what would change without changing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-force\-restart\fR
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -2271,7 +2271,7 @@ Show what would change without changing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-force\-restart\fR
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -3204,7 +3204,7 @@ Stop after the first failed target (the same as `\-\-max\-failures 1`)
 Overwrite files on each target that conflict with whole\-file dotfile entries
 .TP
 \fB\-\-force\-restart\fR
-Restart services on each target without waiting for their `restart_when` check
+Skip `restart_when` checks on each target: restart services that need it without waiting
 .TP
 \fB\-\-host\fR \fI<[USER@]HOST>\fR
 SSH destination that is not in the inventory (`[user@]host`); repeat for more
@@ -3764,7 +3764,7 @@ Show what would change without changing anything
 Skip the confirmation prompt
 .TP
 \fB\-\-force\-restart\fR
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help

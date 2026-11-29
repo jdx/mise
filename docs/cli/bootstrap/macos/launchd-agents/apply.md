@@ -14,7 +14,7 @@ Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`
 ## Flags
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`-y --yes`** — Skip the confirmation prompt
-- **`--force-restart`** — Restart services now instead of waiting for their `restart_when` check
+- **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 - **`-h --help`** — Print help
 
 <!-- generated reference navigation -->

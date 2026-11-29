@@ -238,9 +238,15 @@ impl ServiceRequest {
         {
             plan.action = ResourceAction::Update;
         }
+        // only an action that interrupts the active unit waits, not one that
+        // only enables or disables it
         if let Some(check) = &self.restart_when
             && plan.action == ResourceAction::Update
-            && self.is_active()
+            && self
+                .action(change)
+                .ok()
+                .flatten()
+                .is_some_and(|action| action.interrupts())
         {
             plan.desired
                 .push_str(&format!("; a restart waits {}", check.describe()));
@@ -413,7 +419,7 @@ pub fn plans_with_notifications(
         .collect()
 }
 
-pub fn apply(requests: &[ServiceRequest], dry_run: bool, yes: bool) -> Result<()> {
+pub fn apply(requests: &[ServiceRequest], dry_run: bool, yes: bool) -> Result<GatedServices> {
     apply_with_notifications(requests, &ServiceNotifications::default(), dry_run, yes)
 }
 
@@ -422,7 +428,7 @@ pub fn apply_with_notifications(
     notifications: &ServiceNotifications,
     dry_run: bool,
     yes: bool,
-) -> Result<()> {
+) -> Result<GatedServices> {
     let mut actions = vec![];
     let mut unknown = vec![];
     // the check each action waits for, by unit
@@ -477,11 +483,11 @@ pub fn apply_with_notifications(
         if actions.is_empty() && !has_unknown {
             info!("services: already converged");
         }
-        return Ok(());
+        return Ok(GatedServices::default());
     }
     if actions.is_empty() {
         info!("services: already converged");
-        return Ok(());
+        return Ok(GatedServices::default());
     }
     let independent_actions = actions
         .iter()
@@ -498,7 +504,7 @@ pub fn apply_with_notifications(
         actions.retain(|action| action.dependency_changed);
         if actions.is_empty() {
             info!("services: skipped");
-            return Ok(());
+            return Ok(GatedServices::default());
         }
         info!("services: skipped {independent_actions} independent change(s)");
     }
@@ -507,7 +513,13 @@ pub fn apply_with_notifications(
     let (gated, actions): (Vec<_>, Vec<_>) = actions
         .into_iter()
         .partition(|action| gates.contains_key(&action.unit));
-    apply_now(actions)?;
+    if !actions.is_empty() {
+        apply_now(actions)?;
+        info!("services: applied changes");
+    }
+    if gated.is_empty() {
+        return Ok(GatedServices::default());
+    }
     let gated = gated
         .into_iter()
         .map(|action| crate::restart_gate::Gated {
@@ -515,12 +527,15 @@ pub fn apply_with_notifications(
             check: gates[&action.unit].clone(),
             item: action,
         })
-        .collect();
-    crate::restart_gate::apply_when_ready_blocking("services", gated, false, |action| {
-        apply_now(vec![action])
-    })?;
-    info!("services: applied changes");
-    Ok(())
+        .collect::<Vec<_>>();
+    Ok(GatedServices {
+        wait: Some(Box::new(move || {
+            crate::restart_gate::apply_when_ready_blocking("services", gated, false, |action| {
+                apply_now(vec![action])
+            })?;
+            Ok(())
+        })),
+    })
 }
 
 /// Apply `actions`: user units from this process, system units through the

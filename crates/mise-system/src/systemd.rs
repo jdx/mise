@@ -415,8 +415,8 @@ pub async fn status(requests: &[SystemdRequest]) -> Result<Vec<SystemdStatus>> {
     Ok(out)
 }
 
-/// Write, enable, and restart or stop each unit. A unit with `restart_when`
-/// that is active is changed only once its check passes; the result names
+/// Write, enable, and restart or stop each unit, or remove it. A unit with
+/// `restart_when` that is active is changed only once its check passes; the result names
 /// the units a timed-out check left as they were.
 pub async fn apply(
     requests: &[SystemdRequest],
@@ -426,13 +426,12 @@ pub async fn apply(
     let mut gated = vec![];
     for req in requests {
         match &req.restart_when {
-            Some(check) if !req.is_absent() && is_active(&req.unit).await? => {
-                gated.push(crate::restart_gate::Gated {
-                    name: req.to_string(),
-                    check: check.clone(),
-                    item: req.clone(),
-                })
-            }
+            // a removal stops the unit, so it waits the same as a restart
+            Some(check) if is_active(&req.unit).await? => gated.push(crate::restart_gate::Gated {
+                name: req.to_string(),
+                check: check.clone(),
+                item: req.clone(),
+            }),
             _ => now.push(req.clone()),
         }
     }

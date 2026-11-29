@@ -650,11 +650,11 @@ Hooks and the `bootstrap` task are printed instead of run.
     flag "-y --yes" help="Skip confirmation prompts"
     flag --skip-dirty help="Skip configured repositories with local changes instead of failing"
     flag --force-dotfiles help="Overwrite existing files that conflict with whole-file dotfile entries"
-    flag --force-restart help="Restart services now instead of waiting for their `restart_when` check" {
+    flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting" {
         long_help #"""
-Restart services now instead of waiting for their `restart_when` check
+Skip `restart_when` checks: restart services that need it without waiting
 
-A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. This flag restarts it right away, interrupting whatever the check waits for. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
+A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
 """#
     }
     flag --prune-dotfiles help="Remove files that dotfile groups deployed but no active entry deploys now" {
@@ -1611,7 +1611,7 @@ This older spelling keeps working.
         cmd apply hide=#true help="Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`" effect=write {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
-            flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status hide=#true help="Show the state of the configured LaunchAgents" effect=read {
@@ -1643,7 +1643,7 @@ on macOS and Windows, use `[bootstrap.services]`.
             cmd apply help="Install and start the configured systemd user units" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
-                flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
             cmd status help="Show the state of the configured systemd user units" effect=read {
@@ -1732,7 +1732,7 @@ with `scope = "user"`.
             cmd apply help="Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
-                flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
             cmd status help="Show the state of the configured LaunchAgents" effect=read {
@@ -1755,7 +1755,7 @@ change. A loaded daemon whose plist matches is left alone.
             cmd apply help="Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
-                flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
             cmd status help="Show the state of the configured LaunchDaemons" effect=read {
@@ -2320,7 +2320,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
         }
         flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
         flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
-        flag --force-restart help="Restart services on each target without waiting for their `restart_when` check"
+        flag --force-restart help="Skip `restart_when` checks on each target: restart services that need it without waiting"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
         }
@@ -2701,7 +2701,7 @@ that only one platform has, see `mise bootstrap linux systemd-units` and
         cmd apply help="Apply the service state declared in `[bootstrap.services]`" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
-            flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd remove help="Uninstall a user-scope service" effect=destructive {
@@ -2842,7 +2842,7 @@ This older spelling keeps working.
         cmd apply hide=#true help="Install and start the configured systemd user units" effect=write {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
-            flag --force-restart help="Restart services now instead of waiting for their `restart_when` check"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status hide=#true help="Show the state of the configured systemd user units" effect=read {
