@@ -855,9 +855,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_recheck_gets_its_grace_after_a_restart_longer_than_the_grace() {
-        // `a`'s check passes first; `b`'s passes while `a` restarts, for
-        // longer than `b`'s 500ms timeout and the 600ms grace. `b`'s
-        // recheck starts after that restart and still has the whole grace
+        // Both checks pass in the same poll, before `a` restarts for longer
+        // than `b`'s 500ms timeout and the 600ms grace. `b`'s recheck starts
+        // after that restart, finishes on a later poll, and still has the
+        // whole grace: a grace counted from when `b` was deferred would
+        // have run out during the restart.
         let check = |name: &str, run: &str| Gated {
             name: name.to_string(),
             check: RestartWhen {
@@ -870,7 +872,7 @@ mod tests {
         };
         let mut waiter = Waiter::new(
             "test",
-            vec![check("a", "true"), check("b", "sleep 0.2")],
+            vec![check("a", "true"), check("b", "true")],
             false,
             start_check,
         );
@@ -908,6 +910,7 @@ mod tests {
         assert!(!marker.exists(), "the helper outlived its check");
     }
 
+    #[cfg(unix)]
     fn run_real(items: Vec<Gated<String>>) -> (Result<Outcome>, Vec<String>) {
         let mut applied = vec![];
         let outcome = blocking_with("test", items, false, start_check, &mut |item| {
