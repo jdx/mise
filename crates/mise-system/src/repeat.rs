@@ -118,10 +118,36 @@ fn expand_block(
                 }
             })
             .map_err(|err| eyre!("item {item}: {err}"))?;
-        // a file's content renders when it is applied, in its own context
-        for file in parsed.files.values_mut() {
+        // a templated file's content renders when it is applied, in its own context; a file
+        // without templates keeps none, so it still matches the same file declared elsewhere
+        for file in parsed.files.values_mut().filter(|file| file.template) {
             file.repeat = Some(repeat.clone());
         }
+        // the rest is rendered: rendering it again would evaluate template syntax that a
+        // value, such as an item's text, carries as data
+        let launchd = &mut parsed.macos.launchd;
+        launchd
+            .agents
+            .values_mut()
+            .for_each(|agent| agent.rendered = true);
+        launchd
+            .daemons
+            .values_mut()
+            .for_each(|daemon| daemon.rendered = true);
+        parsed
+            .linux
+            .systemd
+            .units
+            .values_mut()
+            .for_each(|unit| unit.rendered = true);
+        parsed
+            .compose
+            .values_mut()
+            .for_each(|project| project.rendered = true);
+        parsed
+            .repos
+            .values_mut()
+            .for_each(|repo| repo.rendered = true);
         if let Some(key) = add_entries(&mut out, parsed).first() {
             bail!(
                 "item {item} declares {key} again; use {{{{ repeat.item }}}} or \
@@ -556,5 +582,47 @@ mod tests {
             warnings[0].contains("bootstrap.repeat.dirs.directories./srv/1.moed"),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn a_copy_is_not_rendered_again() {
+        use crate::templating::TemplatedExt;
+        let out = expand_ok(
+            r#"
+            [repeat.apps]
+            for_each = [{ value = "{{ application_port }}" }]
+            [repeat.apps.macos.launchd.daemons."app-{{ repeat.index }}"]
+            program = "/opt/app/run"
+            environment = { APP = "{{ repeat.item.value }}" }
+            [repeat.apps.repos."/srv/app-{{ repeat.index }}"]
+            url = "https://example.com/{{ repeat.item.value }}.git"
+            "#,
+            &ctx(None),
+        );
+        let daemon = out.macos.launchd.daemons["app-0"].clone();
+        let daemon = daemon
+            .render_with(&ctx(None), Path::new("/home/u/proj/mise.toml"))
+            .unwrap();
+        assert_eq!(daemon.job.environment["APP"], "{{ application_port }}");
+        assert!(out.repos["/srv/app-0"].rendered);
+    }
+
+    #[test]
+    fn only_a_templated_file_keeps_its_item() {
+        let out = expand_ok(
+            r#"
+            [repeat.f]
+            for_each = 1
+            [repeat.f.files."/etc/plain"]
+            content = "x"
+            [repeat.f.files."/etc/templated"]
+            template = true
+            content = "{{ repeat.item }}"
+            "#,
+            &ctx(None),
+        );
+        // so a plain copy still matches the same file declared in another root
+        assert_eq!(out.files["/etc/plain"].repeat, None);
+        assert!(out.files["/etc/templated"].repeat.is_some());
     }
 }

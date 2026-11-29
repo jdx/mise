@@ -1,16 +1,13 @@
 //! `[bootstrap.repeat.<name>]`: entries declared once and applied once per item of `for_each`.
 //!
 //! The entries stay raw TOML here: their keys and strings are templates over `repeat.item`
-//! and `repeat.index`, so they cannot be checked until mise renders one copy per item. The
-//! schema still describes each entry as the section it expands into.
+//! and `repeat.index`, so they cannot be checked until mise renders one copy per item. For the
+//! same reason the schema only says each entry is a table: a template such as
+//! `group = "ci{{ repeat.item }}"` would fail the section's own patterns before it is rendered.
 
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
-
-use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
-use crate::systemd::SystemdTomlConfig;
-use crate::{account_tools, accounts, compose, managed_files, repos, services_common as services};
 
 // The doc comments on these types are their descriptions in schema/mise.json.
 
@@ -20,37 +17,37 @@ pub struct RepeatTomlConfig {
     /// the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as "{{ bootstrap.host.vars.runners | default(value=1) }}"
     #[schemars(schema_with = "for_each_schema")]
     pub for_each: toml::Value,
-    /// Managed system files keyed by absolute target path, one set per item
+    /// [bootstrap.files] entries keyed by target path, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, managed_files::ManagedFileTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub files: IndexMap<String, toml::Value>,
-    /// Managed system directories keyed by absolute target path, one set per item
+    /// [bootstrap.directories] entries keyed by target path, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, managed_files::ManagedDirectoryTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub directories: IndexMap<String, toml::Value>,
-    /// System services keyed by service name, one set per item
+    /// [bootstrap.services] entries keyed by service name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, services::ServiceTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub services: IndexMap<String, toml::Value>,
-    /// Docker Compose projects keyed by project name, one set per item
+    /// [bootstrap.compose] entries keyed by project name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, compose::ComposeTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub compose: IndexMap<String, toml::Value>,
-    /// git repositories keyed by target path, one set per item
+    /// [bootstrap.repos] entries keyed by target path, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, repos::RepoTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub repos: IndexMap<String, toml::Value>,
-    /// groups keyed by group name, one set per item
+    /// [bootstrap.groups] entries keyed by group name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, accounts::GroupTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub groups: IndexMap<String, toml::Value>,
-    /// users keyed by user name, one set per item
+    /// [bootstrap.users] entries keyed by user name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, accounts::UserTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub users: IndexMap<String, toml::Value>,
-    /// tools installed as another account, keyed by account name, one set per item
+    /// [bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, account_tools::AccountToolsTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub tools: IndexMap<String, toml::Value>,
     /// macOS launchd agents and daemons, one set per item
     #[serde(default)]
@@ -71,13 +68,13 @@ pub struct RepeatMacosTomlConfig {
 /// launchd entries of a repeat block
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct RepeatLaunchdTomlConfig {
-    /// macOS user LaunchAgents keyed by name, one set per item
+    /// [bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, LaunchdTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub agents: IndexMap<String, toml::Value>,
-    /// macOS system LaunchDaemons keyed by name, one set per item; the label is dev.mise.<name>
+    /// [bootstrap.macos.launchd.daemons] entries keyed by name, one set per item; the label is dev.mise.<name>, and keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, LaunchdDaemonTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub daemons: IndexMap<String, toml::Value>,
 }
 
@@ -92,9 +89,9 @@ pub struct RepeatLinuxTomlConfig {
 /// systemd entries of a repeat block
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct RepeatSystemdTomlConfig {
-    /// systemd user services and timers keyed by name, one set per item
+    /// [bootstrap.linux.systemd.units] entries keyed by name, one set per item; keys and strings are templates
     #[serde(default)]
-    #[schemars(with = "IndexMap<String, SystemdTomlConfig>")]
+    #[schemars(schema_with = "entries")]
     pub units: IndexMap<String, toml::Value>,
 }
 
@@ -136,6 +133,14 @@ impl RepeatTomlConfig {
         }
         body
     }
+}
+
+/// Entries keyed by a template, each a table of the section's keys.
+fn entries(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {"type": "object"}
+    })
 }
 
 fn for_each_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {

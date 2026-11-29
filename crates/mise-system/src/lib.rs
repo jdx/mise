@@ -1477,17 +1477,16 @@ pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
     for cf in config.config_files().values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
             for (path_raw, repo) in sys.repos {
-                let rendered = render_repo_str(config, cf.get_path(), &path_raw).and_then(|path| {
-                    let url = repo
-                        .url
-                        .as_deref()
-                        .map(|url| render_repo_str(config, cf.get_path(), url))
-                        .transpose()?;
-                    let git_ref = repo
-                        .git_ref
-                        .as_deref()
-                        .map(|git_ref| render_repo_str(config, cf.get_path(), git_ref))
-                        .transpose()?;
+                let render = |value: &str| {
+                    if repo.rendered {
+                        Ok(value.to_string())
+                    } else {
+                        render_repo_str(config, cf.get_path(), value)
+                    }
+                };
+                let rendered = render(&path_raw).and_then(|path| {
+                    let url = repo.url.as_deref().map(render).transpose()?;
+                    let git_ref = repo.git_ref.as_deref().map(render).transpose()?;
                     Ok((path, url, git_ref))
                 });
                 let (path_raw, repo) = match rendered {

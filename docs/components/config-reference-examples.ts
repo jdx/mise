@@ -1398,6 +1398,45 @@ profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
 `,
+  "bootstrap.repeat": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+`,
+  "bootstrap.repeat.<key>": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos": toml`
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos.launchd": toml`
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.linux": toml`
+[bootstrap.repeat.workers]
+for_each = 2
+
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
+  "bootstrap.repeat.<key>.linux.systemd": toml`
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
   "bootstrap.remote": toml`
 [bootstrap.remote]
 source = "."
