@@ -1672,6 +1672,21 @@ minute = 30
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
 `,
+  "bootstrap.macos.firewall": toml`
+[bootstrap.macos.firewall]
+stealth_mode = true
+allow_signed_downloaded = false
+
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+`,
+  "bootstrap.macos.firewall.apps": toml`
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"~/bin/dev-server" = "block"
+"/Applications/Old.app" = "absent"
+`,
   "bootstrap.linux": toml`
 [bootstrap.linux.firewall]
 default_incoming = "deny"

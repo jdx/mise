@@ -82,6 +82,7 @@ pub mod host;
 pub mod launchd;
 pub mod login_items;
 pub mod login_shell;
+pub mod macos_firewall;
 pub mod managed_files;
 mod package_config;
 pub use mise_system_packages as packages;
@@ -317,6 +318,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         }
 
         or(&mut self.linux.firewall, lower.linux.firewall);
+        or(&mut self.macos.firewall, macos.firewall);
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);
         or(&mut self.user.login_shell, lower.user.login_shell);
         or(&mut self.brew.adopt, lower.brew.adopt);

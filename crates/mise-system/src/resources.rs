@@ -230,6 +230,7 @@ pub async fn plan(
     } else {
         None
     };
+    let mut firewall_policy = None;
     if let Some(mut firewall) = firewall {
         super::firewall::inspect_request(&mut firewall)?;
         let dependencies = plan
@@ -245,7 +246,8 @@ pub async fn plan(
         for resource in firewall_resources {
             plan.insert(resource)?;
         }
-        let policy_id = ResourceId::new("firewall", "linux");
+        let policy_id = firewall.policy_id();
+        firewall_policy = Some(policy_id.clone());
         let rule_ids = plan
             .ids()
             .filter(|id| id.kind == "firewall-rule")
@@ -271,9 +273,10 @@ pub async fn plan(
             .filter(|dependency| plan.contains(dependency))
             .cloned()
             .collect::<IndexSet<_>>();
-        let firewall = ResourceId::new("firewall", "linux");
-        if plan.contains(&firewall) {
-            dependencies.insert(firewall);
+        if let Some(firewall) = &firewall_policy
+            && plan.contains(firewall)
+        {
+            dependencies.insert(firewall.clone());
         }
         for dependency in request.explicit_dependencies() {
             if !plan.contains(dependency) {
