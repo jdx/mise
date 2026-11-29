@@ -33,6 +33,9 @@ impl BinPathCache {
     /// to, and `mise lock --bump` or `mise generate tool-stub --lock` change that pin without
     /// touching the stub. So are safe mode and the trust of the configs that own that lockfile,
     /// which decide whether resolution reads its pins at all.
+    ///
+    /// So is the configured platform (`MISE_OS`/`MISE_ARCH`): the stub's `bin` is looked up for
+    /// it, so the same stub run for another platform can name another executable.
     fn cache_key(stub_path: &Path, content: &[u8]) -> Result<Option<String>> {
         if !Self::is_cacheable(stub_path) {
             return Ok(None);
@@ -42,11 +45,24 @@ impl BinPathCache {
         let Ok(settings) = crate::config::Settings::try_get() else {
             return Ok(None);
         };
+        Self::cache_key_with(stub_path, content, &settings).map(Some)
+    }
+
+    fn cache_key_with(
+        stub_path: &Path,
+        content: &[u8],
+        settings: &crate::config::Settings,
+    ) -> Result<String> {
         let path = std::path::absolute(stub_path)?;
         let mut hasher = Sha256::new();
         hasher.update(path.as_os_str().as_encoded_bytes());
         hasher.update([0]);
         hasher.update(content);
+        // The platform `bin_for_this_platform` looks the stub's `bin` up for.
+        hasher.update([0]);
+        hasher.update(settings.os());
+        hasher.update([0]);
+        hasher.update(settings.arch());
         // Read like `Lockfile::read` reads it: only when lockfiles are on, and only a regular
         // file, with the bounded reader, since a lockfile name that is a pipe or a device
         // would never finish reading.
@@ -76,7 +92,7 @@ impl BinPathCache {
                 }
             }
         }
-        Ok(Some(hex::encode(hasher.finalize())))
+        Ok(hex::encode(hasher.finalize()))
     }
 
     /// Whether the stub at `stub_path` can be read again to find its entry: a regular file
@@ -759,6 +775,30 @@ mod tests {
         assert!(fd.is_file());
         assert!(!BinPathCache::is_cacheable(&fd));
         assert!(BinPathCache::is_cacheable(&stub));
+    }
+
+    /// The stub's `bin` is looked up for the configured platform, so an entry saved for one
+    /// platform must not be found by a run configured for another.
+    #[test]
+    fn cache_key_changes_with_the_configured_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stub = tmp.path().join("bin/scan");
+        write_stub(&stub, "1.0.0");
+        let content = std::fs::read(&stub).unwrap();
+        let mut linux = (*crate::config::Settings::get()).clone();
+        linux.os = Some("linux".into());
+        linux.arch = Some("x64".into());
+        let mut windows = linux.clone();
+        windows.os = Some("windows".into());
+        let mut arm = linux.clone();
+        arm.arch = Some("arm64".into());
+        let key = |settings| BinPathCache::cache_key_with(&stub, &content, settings).unwrap();
+        assert_ne!(key(&linux), key(&windows));
+        assert_ne!(key(&linux), key(&arm));
+        // the spellings `os()` and `arch()` normalize are one platform
+        let mut spelled = linux.clone();
+        spelled.arch = Some("x86_64".into());
+        assert_eq!(key(&linux), key(&spelled));
     }
 
     #[test]
