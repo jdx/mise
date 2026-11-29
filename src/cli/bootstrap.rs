@@ -752,8 +752,8 @@ struct BootstrapStatus {
 /// Show what applying bootstrap resources would change
 ///
 /// Covers accounts, packages, files and directories, system and user services,
-/// the firewall, Compose projects, and Git repositories, in dependency order.
-/// Hooks are listed with the action `run`, since a command cannot be diffed;
+/// the firewall, Compose projects, Git repositories, and macOS Spotlight
+/// indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 /// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
 /// activation, macOS defaults, LaunchAgents, systemd user units, the login
 /// shell, tools, and the `bootstrap` task are not planned; preview the whole
@@ -1771,8 +1771,9 @@ enum BootstrapLinuxCommands {
 /// `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 /// Preferences are written the way `defaults write` writes them. mise does not
 /// restart apps: Dock, Finder, and some others show a change only after they
-/// relaunch. It also turns Spotlight indexing on or off for every volume as
-/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil`.
+/// relaunch. It also turns Spotlight indexing on or off, as
+/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
+/// the volumes mounted when it runs that Spotlight can index.
 /// Other `[bootstrap.settings.<plugin>]` sections are applied by
 /// bootstrap settings plugins through `mise bootstrap settings`.
 #[derive(Debug, usage_rs::Args)]
@@ -6819,11 +6820,7 @@ fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde
         "state": status.state_str(),
         "volumes": status.volumes.iter().map(|volume| json!({
             "volume": volume.volume,
-            "indexing": match &volume.indexing {
-                spotlight::VolumeIndexing::Enabled => "on".to_string(),
-                spotlight::VolumeIndexing::Disabled => "off".to_string(),
-                spotlight::VolumeIndexing::Other(text) => text.clone(),
-            },
+            "indexing": volume.indexing.describe(),
         })).collect::<Vec<_>>(),
     });
     Ok((Some(row), json))

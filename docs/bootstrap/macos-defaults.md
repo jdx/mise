@@ -210,7 +210,9 @@ indexing = false
 mise reads `mdutil -as` and runs `sudo mdutil -a -i off` (or `on`) only when a
 volume has the other state; otherwise apply reports that indexing is already
 off. Volumes that Spotlight cannot index, such as the ones `mdutil -as` reports
-as "Indexing and searching disabled", are not compared. Indexing is a
+as "Indexing and searching disabled", are not compared. A volume whose state
+`mdutil` cannot report, such as "Error: unknown indexing state.", is not
+compared either: status lists it as unknown and apply warns about it. Indexing is a
 machine-wide setting, so it needs `sudo`: mise runs it through the same
 privileged helper it uses for [system files](/bootstrap/files.html).
 

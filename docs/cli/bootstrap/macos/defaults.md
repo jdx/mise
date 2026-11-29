@@ -16,8 +16,9 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
-relaunch. It also turns Spotlight indexing on or off for every volume as
-`[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil`.
+relaunch. It also turns Spotlight indexing on or off, as
+`[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
+the volumes mounted when it runs that Spotlight can index.
 Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 

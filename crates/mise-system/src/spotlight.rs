@@ -15,10 +15,13 @@ pub enum VolumeIndexing {
     Enabled,
     /// "Indexing disabled."
     Disabled,
-    /// Anything else, such as "Indexing and searching disabled." for a volume
-    /// Spotlight cannot search, or an error. `mdutil -a -i` does not change
-    /// these, so they are left out of the comparison.
-    Other(String),
+    /// "Indexing and searching disabled.": a volume Spotlight cannot search,
+    /// which `mdutil -a -i` does not change.
+    Unsearchable,
+    /// Anything else, such as "Error: unknown indexing state.". mdutil cannot
+    /// say whether the volume is indexed, so it cannot be compared: status
+    /// names it and apply warns about it.
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,16 +45,42 @@ pub struct SpotlightStatus {
     pub volumes: Vec<VolumeStatus>,
 }
 
+impl VolumeIndexing {
+    /// How status shows this volume's state.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Enabled => "on".to_string(),
+            Self::Disabled => "off".to_string(),
+            Self::Unsearchable => "unsearchable".to_string(),
+            Self::Unknown(text) => format!("unknown ({text})"),
+        }
+    }
+}
+
 impl SpotlightStatus {
     /// The current state: the declared one when it holds, else the other one
     /// and the volumes that have it.
     pub fn current(&self) -> String {
-        match &self.state {
+        let mut current = match &self.state {
             SpotlightState::Set => on_off(self.indexing).to_string(),
             SpotlightState::Differs { volumes } => {
                 format!("{} ({})", on_off(!self.indexing), volumes.join(", "))
             }
+        };
+        let unknown = self.unknown_volumes();
+        if !unknown.is_empty() {
+            current.push_str(&format!("; unknown: {}", unknown.join(", ")));
         }
+        current
+    }
+
+    /// Volumes whose state mdutil could not report, so they are not compared.
+    pub fn unknown_volumes(&self) -> Vec<String> {
+        self.volumes
+            .iter()
+            .filter(|volume| matches!(volume.indexing, VolumeIndexing::Unknown(_)))
+            .map(|volume| volume.volume.clone())
+            .collect()
     }
 
     pub fn desired(&self) -> String {
@@ -177,7 +206,8 @@ fn parse_status(output: &str) -> Vec<VolumeStatus> {
         let indexing = match text.trim_end_matches('.') {
             "Indexing enabled" => VolumeIndexing::Enabled,
             "Indexing disabled" => VolumeIndexing::Disabled,
-            _ => VolumeIndexing::Other(text.to_string()),
+            "Indexing and searching disabled" => VolumeIndexing::Unsearchable,
+            _ => VolumeIndexing::Unknown(text.to_string()),
         };
         volumes.push(VolumeStatus { volume, indexing });
     }
@@ -193,6 +223,13 @@ pub fn mdutil_args(enabled: bool) -> [&'static str; 3] {
 /// whether it changed, or would change in a dry run.
 pub fn apply(indexing: bool, dry_run: bool, yes: bool) -> Result<bool> {
     let status = status(indexing)?;
+    let unknown = status.unknown_volumes();
+    if !unknown.is_empty() {
+        warn!(
+            "spotlight: mdutil cannot report whether {} is indexed, so mise cannot check or promise its state; run `mdutil -s <volume>` to see why",
+            unknown.join(", ")
+        );
+    }
     if status.is_set() {
         info!("spotlight: indexing already {}", on_off(indexing));
         return Ok(false);
@@ -310,7 +347,7 @@ mod tests {
                 },
                 VolumeStatus {
                     volume: "/Users/me/Library/Developer/CoreDevice/DeviceFS".into(),
-                    indexing: VolumeIndexing::Other("Indexing and searching disabled.".into()),
+                    indexing: VolumeIndexing::Unsearchable,
                 },
             ]
         );
@@ -340,7 +377,9 @@ mod tests {
     fn volumes_mdutil_cannot_switch_are_ignored() {
         let status = status_from_volumes(false, parse_status(DISABLED));
         assert!(status.is_set());
-        assert_eq!(status.current(), "off");
+        // an unknown state is not compared, but status names the volume
+        assert_eq!(status.current(), "off; unknown: /Volumes/External");
+        assert_eq!(status.unknown_volumes(), ["/Volumes/External"]);
         assert_eq!(status.plan().action, ResourceAction::Noop);
         // a volume that cannot be indexed does not keep `on` from holding
         let status = status_from_volumes(true, parse_status(ENABLED));
@@ -356,7 +395,10 @@ mod tests {
                 volumes: vec!["/".into(), "/System/Volumes/Data".into()]
             }
         );
-        assert_eq!(status.current(), "off (/, /System/Volumes/Data)");
+        assert_eq!(
+            status.current(),
+            "off (/, /System/Volumes/Data); unknown: /Volumes/External"
+        );
     }
 
     #[test]
