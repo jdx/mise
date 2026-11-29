@@ -465,6 +465,9 @@ async fn run_host(
         connect_timeout: options.connect_timeout,
         // one connection per host: a control master would only outlive it
         control_path: None,
+        // exec writes its own prefixes, around output it reads itself
+        prefix: None,
+        batch_mode: false,
     };
     let command_line = remote_command_line(&remote_argv(&options.command, options.sudo));
     let args = session.args_for_command(options.tty, command_line);

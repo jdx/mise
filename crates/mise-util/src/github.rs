@@ -1589,9 +1589,10 @@ fn should_cache_release(release: &GithubRelease) -> bool {
 /// This is used by precompiled binary repos (e.g., jdx/ruby) where binaries may be
 /// rebuilt with different checksums while keeping the same upstream version.
 ///
-/// Note: this relies on `list_releases` which may only return the first page of results
-/// when `MISE_LIST_ALL_VERSIONS` is not set. For repos with many releases, older versions
-/// may not be found, falling back to the exact version tag via `get_release`.
+/// The release listing may hold only the first page of a busy repository, so a
+/// version whose build revisions are all older than that page is looked up in
+/// the whole release list (see [`find_unlisted_build_revision`]) before falling
+/// back to the exact version tag.
 #[cfg_attr(windows, allow(dead_code))]
 pub async fn get_release_with_build_revision_status(
     repo: &str,
@@ -1599,7 +1600,7 @@ pub async fn get_release_with_build_revision_status(
     use_versions_host: bool,
 ) -> Result<(GithubRelease, bool)> {
     let releases = list_releases(repo).await?;
-    pick_release_with_build_revision_status(releases, repo, version, use_versions_host).await
+    pick_release_with_build_revision_status(releases, repo, version, use_versions_host, false).await
 }
 
 /// Like [`get_release_with_build_revision_status`] but also considers releases
@@ -1611,7 +1612,7 @@ pub async fn get_release_including_prereleases_with_build_revision_status(
     use_versions_host: bool,
 ) -> Result<(GithubRelease, bool)> {
     let releases = list_releases_including_prereleases(repo).await?;
-    pick_release_with_build_revision_status(releases, repo, version, use_versions_host).await
+    pick_release_with_build_revision_status(releases, repo, version, use_versions_host, true).await
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -1620,17 +1621,81 @@ async fn pick_release_with_build_revision_status(
     repo: &str,
     version: &str,
     use_versions_host: bool,
+    include_prereleases: bool,
 ) -> Result<(GithubRelease, bool)> {
-    match pick_best_numeric_build_revision(releases.clone(), version) {
-        Some(release) => Ok((release, true)),
-        None => match pick_best_build_revision(releases, version) {
-            Some(release) => Ok((release, false)),
-            None => Ok((
-                get_release_with_versions_host(repo, version, use_versions_host).await?,
-                false,
-            )),
-        },
+    if let Some(release) = pick_best_numeric_build_revision(releases.clone(), version) {
+        return Ok((release, true));
     }
+    if let Some(release) =
+        find_unlisted_build_revision(repo, version, use_versions_host, include_prereleases).await
+    {
+        return Ok((release, true));
+    }
+    match pick_best_build_revision(releases, version) {
+        Some(release) => Ok((release, false)),
+        None => Ok((
+            get_release_with_versions_host(repo, version, use_versions_host).await?,
+            false,
+        )),
+    }
+}
+
+/// The highest `{version}-N` build revision of `repo` when the release listing
+/// has none: that listing stops after the first page, and a version whose
+/// build revisions are all older than it would otherwise fall back to the bare
+/// version tag (jdx/ruby's `3.3.0-6` is its 103rd release). mise-versions'
+/// whole release list answers in one request; without it, up to the release
+/// mirror's page budget is read. A failure is logged and reported as `None`,
+/// leaving the caller where it was before this search.
+#[cfg_attr(windows, allow(dead_code))]
+async fn find_unlisted_build_revision(
+    repo: &str,
+    version: &str,
+    use_versions_host: bool,
+    include_prereleases: bool,
+) -> Option<GithubRelease> {
+    if use_versions_host
+        && mirrors_github_metadata(API_URL, repo)
+        && let Some(list) = whole_list(repo, crate::versions_host::GithubList::Releases).await
+    {
+        let tags = list
+            .releases
+            .iter()
+            .filter(|r| include_prereleases || !r.prerelease)
+            .map(|r| r.tag.as_str());
+        let tag = best_numeric_build_revision_tag(tags, version)?;
+        debug!("found build revision {tag} of {version} in the whole release list of {repo}");
+        return get_release_with_versions_host(repo, tag, use_versions_host)
+            .await
+            .inspect_err(|err| debug!("failed to fetch release {tag} of {repo}: {err:#}"))
+            .ok();
+    }
+    let releases = list_releases_page_budget(repo)
+        .await
+        .inspect_err(|err| debug!("failed to list the releases of {repo}: {err:#}"))
+        .ok()?;
+    let releases = releases
+        .into_iter()
+        .filter(|r| !r.draft && (include_prereleases || !r.prerelease))
+        .collect();
+    pick_best_numeric_build_revision(releases, version)
+}
+
+/// The `N` of a `{version}-N` build revision tag.
+#[cfg_attr(windows, allow(dead_code))]
+fn numeric_build_revision(tag: &str, version: &str) -> Option<u32> {
+    tag.strip_prefix(version)?.strip_prefix('-')?.parse().ok()
+}
+
+/// The tag with the highest numeric build revision of `version` among `tags`.
+#[cfg_attr(windows, allow(dead_code))]
+fn best_numeric_build_revision_tag<'a>(
+    tags: impl Iterator<Item = &'a str>,
+    version: &str,
+) -> Option<&'a str> {
+    tags.filter_map(|tag| Some((numeric_build_revision(tag, version)?, tag)))
+        .max_by_key(|(revision, _)| *revision)
+        .map(|(_, tag)| tag)
 }
 
 /// Select the highest numeric build revision for a given version.
@@ -1642,16 +1707,9 @@ fn pick_best_numeric_build_revision(
     releases: Vec<GithubRelease>,
     version: &str,
 ) -> Option<GithubRelease> {
-    let prefix = format!("{version}-");
     releases
         .into_iter()
-        .filter_map(|r| {
-            let revision = r
-                .tag_name
-                .strip_prefix(&prefix)
-                .and_then(|suffix| suffix.parse::<u32>().ok())?;
-            Some((revision, r))
-        })
+        .filter_map(|r| Some((numeric_build_revision(&r.tag_name, version)?, r)))
         .max_by_key(|(revision, _)| *revision)
         .map(|(_, release)| release)
 }
