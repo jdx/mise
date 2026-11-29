@@ -6,6 +6,7 @@ description: "Write the configured authorized keys and ~/.ssh/config Host entrie
 # `mise bootstrap ssh apply`
 
 - **Usage:** `mise bootstrap ssh apply [FLAGS]`
+- **Effect:** destructive — may delete or irreversibly overwrite
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Write the configured authorized keys and ~/.ssh/config Host entries

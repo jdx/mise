@@ -6,6 +6,7 @@ description: "Show the state of the configured authorized keys and ~/.ssh/config
 # `mise bootstrap ssh status`
 
 - **Usage:** `mise bootstrap ssh status [-J --json] [--missing]`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Show the state of the configured authorized keys and ~/.ssh/config Host entries

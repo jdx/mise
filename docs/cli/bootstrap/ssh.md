@@ -6,6 +6,7 @@ description: "Manage SSH trust from `[bootstrap.ssh]`"
 # `mise bootstrap ssh`
 
 - **Usage:** `mise bootstrap ssh <SUBCOMMAND>`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Manage SSH trust from `[bootstrap.ssh]`
