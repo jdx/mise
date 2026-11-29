@@ -4694,13 +4694,17 @@ impl BootstrapSecrets {
 
 impl BootstrapRemote {
     async fn run(self) -> Result<()> {
-        if let Some(BootstrapRemoteCommands::Exec(exec)) = self.command {
-            if !self.targets.is_empty() || self.all || !self.tag.is_empty() || !self.host.is_empty()
-            {
+        if let Some(BootstrapRemoteCommands::Exec(_exec)) = &self.command {
+            let flags = self.flags_given();
+            if !flags.is_empty() {
                 bail!(
-                    "select hosts after `exec`, for example `mise bootstrap remote exec --all -- <command>`"
+                    "{} cannot be used with `mise bootstrap remote exec`; give host selection and SSH options after `exec`",
+                    flags.join(", ")
                 );
             }
+            let Some(BootstrapRemoteCommands::Exec(exec)) = self.command else {
+                unreachable!("matched above")
+            };
             return exec.run().await;
         }
         warn_legacy_part_aliases(&self.only, &self.skip);
@@ -4852,6 +4856,101 @@ impl BootstrapRemote {
     }
 }
 
+impl BootstrapRemote {
+    /// The flags and targets given to `bootstrap remote` itself, for the
+    /// subcommands, which take none of them. The destructuring is exhaustive,
+    /// so a new field has to be listed here.
+    fn flags_given(&self) -> Vec<&'static str> {
+        let Self {
+            command: _,
+            adopt,
+            targets,
+            all,
+            bootstrap_command,
+            connect_timeout,
+            copy_link,
+            copy_links,
+            exclude,
+            fail_fast,
+            force_dotfiles,
+            host,
+            identity_file,
+            dry_run,
+            install_mise,
+            keep_staging,
+            mise_bin,
+            no_install_mise,
+            only,
+            port,
+            prompt_secrets,
+            remote_env,
+            remote_mise,
+            skip,
+            source,
+            ssh_option,
+            tag,
+            update,
+            yes,
+            github_relay_read_only,
+            github_relay_repo,
+            github_relay_all_repos,
+            github_relay_log_requests,
+            github_relay_no_log_requests,
+            github_relay_log_format,
+            github_relay_max_duration,
+        } = self;
+        [
+            ("--adopt", adopt.is_some()),
+            ("TARGET", !targets.is_empty()),
+            ("--all", *all),
+            ("--bootstrap-command", bootstrap_command.is_some()),
+            ("--connect-timeout", *connect_timeout != 10),
+            ("--copy-link", !copy_link.is_empty()),
+            ("--copy-links", *copy_links),
+            ("--exclude", !exclude.is_empty()),
+            ("--fail-fast", *fail_fast),
+            ("--force-dotfiles", *force_dotfiles),
+            ("--host", !host.is_empty()),
+            ("--identity-file", identity_file.is_some()),
+            ("--dry-run", *dry_run),
+            ("--install-mise", install_mise.is_some()),
+            ("--keep-staging", *keep_staging),
+            ("--mise-bin", mise_bin.is_some()),
+            ("--no-install-mise", *no_install_mise),
+            ("--only", !only.is_empty()),
+            ("--port", port.is_some()),
+            ("--prompt-secrets", *prompt_secrets),
+            ("--remote-env", remote_env.is_some()),
+            ("--remote-mise", remote_mise.is_some()),
+            ("--skip", !skip.is_empty()),
+            ("--source", source.is_some()),
+            ("--ssh-option", !ssh_option.is_empty()),
+            ("--tag", !tag.is_empty()),
+            ("--update", *update),
+            ("--yes", *yes),
+            ("--github-relay-read-only", *github_relay_read_only),
+            ("--github-relay-repo", !github_relay_repo.is_empty()),
+            ("--github-relay-all-repos", *github_relay_all_repos),
+            ("--github-relay-log-requests", *github_relay_log_requests),
+            (
+                "--github-relay-no-log-requests",
+                *github_relay_no_log_requests,
+            ),
+            (
+                "--github-relay-log-format",
+                github_relay_log_format.is_some(),
+            ),
+            (
+                "--github-relay-max-duration",
+                github_relay_max_duration.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect()
+    }
+}
+
 impl BootstrapRemoteExec {
     async fn run(self) -> Result<()> {
         crate::ui::ctrlc::exit_on_ctrl_c(false);
@@ -4882,17 +4981,16 @@ impl BootstrapRemoteExec {
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        let overrides = system::remote::RemoteOverrides {
-            // nothing is uploaded, so the host's source is not checked
-            from_git: true,
+        let overrides = system::remote_exec::SshOverrides {
             port: self.port,
             identity_file: self.identity_file,
             ssh_options: self.ssh_option,
-            ..Default::default()
         };
         let mut hosts = vec![];
         for mut host in selected.into_values() {
-            host.apply_overrides(&overrides)
+            // only what the connection uses: a bootstrap-only setting such as a
+            // missing `mise_bin` does not stop a command
+            system::remote_exec::apply_ssh_overrides(&mut host, &overrides)
                 .wrap_err_with(|| format!("remote host '{}' is invalid", host.name))?;
             hosts.push(host);
         }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use eyre::{Result, eyre};
+use eyre::{Result, bail, eyre};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::remote::{RemoteHost, SshSession};
@@ -27,6 +27,46 @@ pub struct ExecOptions {
     /// Run on every host at once instead of one after another
     pub parallel: bool,
     pub connect_timeout: u16,
+}
+
+/// Command-line SSH settings that replace or extend each host's own.
+#[derive(Clone, Debug, Default)]
+pub struct SshOverrides {
+    pub port: Option<u16>,
+    pub identity_file: Option<PathBuf>,
+    pub ssh_options: Vec<String>,
+}
+
+/// Apply `overrides` and check only what the connection uses, unlike
+/// [`RemoteHost::apply_overrides`], which also checks bootstrap settings
+/// (the source, `mise_bin`) that running a command never reads.
+pub fn apply_ssh_overrides(host: &mut RemoteHost, overrides: &SshOverrides) -> Result<()> {
+    if let Some(port) = overrides.port {
+        host.port = Some(port);
+    }
+    if let Some(identity_file) = &overrides.identity_file {
+        host.identity_file = Some(std::path::absolute(mise_util::file::replace_path(
+            identity_file,
+        ))?);
+    }
+    for option in &overrides.ssh_options {
+        if !host.ssh_options.contains(option) {
+            host.ssh_options.push(option.clone());
+        }
+    }
+    crate::remote::validate_ssh_atom("host", &host.host)?;
+    if let Some(user) = &host.user {
+        crate::remote::validate_ssh_atom("user", user)?;
+    }
+    if host.port == Some(0) {
+        bail!("port must be greater than zero");
+    }
+    if let Some(identity) = &host.identity_file
+        && !identity.is_file()
+    {
+        bail!("identity file does not exist: {}", identity.display());
+    }
+    Ok(())
 }
 
 /// How a command ended on one host.
@@ -54,73 +94,142 @@ enum Input {
 }
 
 /// Stdin read once and replayed to each host: a host gets what has been read
-/// so far, then the rest as it arrives. A host whose command exits stops
+/// so far, then the rest as it arrives. The input is kept in a temporary file,
+/// not in memory, and mise reads more of it only while some host is waiting
+/// for more, so a producer that never stops fills neither memory nor the disk
+/// while the hosts' commands are not reading. A host whose command exits stops
 /// receiving, so an input that never ends holds up no host that does not read it.
 #[derive(Clone)]
 struct SharedStdin {
-    data: Arc<std::sync::Mutex<Vec<u8>>>,
-    /// How many bytes `data` holds, and whether the input has ended.
-    progress: Arc<tokio::sync::watch::Sender<(usize, bool)>>,
+    spool: Arc<Spool>,
+}
+
+struct Spool {
+    file: tempfile::NamedTempFile,
+    state: std::sync::Mutex<SpoolState>,
+    /// Wakes the reader when a host starts waiting for more input.
+    demand: std::sync::Condvar,
+    /// How many bytes the file holds, and whether the input has ended.
+    progress: tokio::sync::watch::Sender<(u64, bool)>,
+}
+
+#[derive(Default)]
+struct SpoolState {
+    len: u64,
+    /// Hosts that have sent all of the input read so far and want more.
+    waiting: usize,
+}
+
+/// A host waiting for more input, counted for as long as it waits, including
+/// when its command exits and the wait is dropped.
+struct Waiting<'a>(&'a Spool);
+
+impl<'a> Waiting<'a> {
+    fn new(spool: &'a Spool) -> Self {
+        spool.state.lock().unwrap().waiting += 1;
+        spool.demand.notify_all();
+        Self(spool)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().waiting -= 1;
+    }
 }
 
 impl SharedStdin {
-    fn new() -> Self {
-        Self {
-            data: Default::default(),
-            progress: Arc::new(tokio::sync::watch::Sender::new((0, false))),
-        }
+    fn new() -> Result<Self> {
+        Ok(Self {
+            spool: Arc::new(Spool {
+                file: tempfile::NamedTempFile::new()?,
+                state: Default::default(),
+                demand: Default::default(),
+                progress: tokio::sync::watch::Sender::new((0, false)),
+            }),
+        })
     }
 
-    fn push(&self, bytes: &[u8]) {
+    fn push(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut file = self.spool.file.as_file();
+        file.write_all(bytes)?;
         let len = {
-            let mut data = self.data.lock().unwrap();
-            data.extend_from_slice(bytes);
-            data.len()
+            let mut state = self.spool.state.lock().unwrap();
+            state.len += bytes.len() as u64;
+            state.len
         };
-        self.progress.send_modify(|progress| progress.0 = len);
+        self.spool.progress.send_modify(|progress| progress.0 = len);
+        Ok(())
     }
 
     fn end(&self) {
-        self.progress.send_modify(|progress| progress.1 = true);
+        self.spool
+            .progress
+            .send_modify(|progress| progress.1 = true);
     }
 
     /// Read this process's stdin on a thread of its own: a thread blocked on a
     /// read that never returns does not keep mise from exiting, where a tokio
     /// blocking task would hold up the runtime's shutdown.
-    fn from_stdin() -> Self {
-        let shared = Self::new();
+    fn from_stdin() -> Result<Self> {
+        let shared = Self::new()?;
         let reader = shared.clone();
         std::thread::spawn(move || {
             use std::io::Read as _;
             let mut stdin = std::io::stdin().lock();
             let mut buf = vec![0; 64 * 1024];
             loop {
+                {
+                    let state = reader.spool.state.lock().unwrap();
+                    drop(
+                        reader
+                            .spool
+                            .demand
+                            .wait_while(state, |state| state.waiting == 0)
+                            .unwrap(),
+                    );
+                }
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => reader.push(&buf[..n]),
+                    Ok(n) => {
+                        if reader.push(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             reader.end();
         });
-        shared
+        Ok(shared)
     }
 
     async fn feed(&self, mut stdin: tokio::process::ChildStdin) {
-        let mut progress = self.progress.subscribe();
+        let Ok(mut file) = tokio::fs::File::open(self.spool.file.path()).await else {
+            return;
+        };
+        let mut progress = self.spool.progress.subscribe();
         let mut sent = 0;
+        let mut buf = vec![0; 64 * 1024];
         loop {
             let (len, ended) = *progress.borrow_and_update();
             if len > sent {
-                let chunk = self.data.lock().unwrap()[sent..len].to_vec();
+                let n = usize::try_from(len - sent).map_or(buf.len(), |n| n.min(buf.len()));
                 // a command that does not read its input closes the pipe
                 // early; that is not a failure of the run
-                if stdin.write_all(&chunk).await.is_err() {
+                if file.read_exact(&mut buf[..n]).await.is_err()
+                    || stdin.write_all(&buf[..n]).await.is_err()
+                {
                     return;
                 }
-                sent = len;
-            } else if ended || progress.changed().await.is_err() {
+                sent += n as u64;
+            } else if ended {
                 // dropping `stdin` closes the pipe, which ends the input
                 return;
+            } else {
+                let _waiting = Waiting::new(&self.spool);
+                if progress.changed().await.is_err() {
+                    return;
+                }
             }
         }
     }
@@ -142,7 +251,7 @@ pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<Vec<Hos
     } else if stdin_is_terminal {
         Input::Null
     } else {
-        Input::Shared(SharedStdin::from_stdin())
+        Input::Shared(SharedStdin::from_stdin()?)
     };
     crate::remote::interruptible(exec_with(&ssh, hosts, options, input)).await
 }
@@ -402,8 +511,8 @@ mod tests {
                 connect_timeout: 10,
                 ..Default::default()
             };
-            let shared = SharedStdin::new();
-            shared.push(b"secret\n");
+            let shared = SharedStdin::new()?;
+            shared.push(b"secret\n")?;
             shared.end();
             let outcomes = exec_with(&ssh, &hosts, &options, Input::Shared(shared)).await?;
             assert_eq!(
@@ -424,14 +533,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ssh_overrides_ignore_bootstrap_only_settings() -> Result<()> {
+        let mut host = host("a");
+        host.mise_bin = Some(PathBuf::from("/nonexistent/mise"));
+        host.source = PathBuf::from("/nonexistent/source");
+        let overrides = SshOverrides {
+            port: Some(2222),
+            ssh_options: vec!["ProxyJump=bastion".into()],
+            ..Default::default()
+        };
+        apply_ssh_overrides(&mut host, &overrides)?;
+        assert_eq!(host.port, Some(2222));
+        assert_eq!(host.ssh_options, ["ProxyJump=bastion"]);
+        host.identity_file = Some(PathBuf::from("/nonexistent/key"));
+        assert!(apply_ssh_overrides(&mut host, &SshOverrides::default()).is_err());
+        Ok(())
+    }
+
     /// Input that never ends holds up no host whose command does not read it.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_open_input_does_not_hold_up_a_finished_command() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let ssh = fake_ssh(temp.path());
-        let shared = SharedStdin::new();
-        shared.push(b"partial");
+        let shared = SharedStdin::new()?;
+        shared.push(b"partial")?;
         let options = ExecOptions {
             command: vec!["true".into()],
             parallel: true,

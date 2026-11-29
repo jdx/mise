@@ -2466,7 +2466,7 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
     validate_value(kind, value)?;
     if value.starts_with('-') || value.chars().any(char::is_whitespace) {
         bail!("invalid remote {kind}: {value}");
