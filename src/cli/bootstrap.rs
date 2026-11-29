@@ -640,8 +640,7 @@ mod last_applied_record {
         secrets: &system::secrets::SecretValues,
         skip: &HashSet<BootstrapPart>,
     ) {
-        let config_hash =
-            system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path));
+        let config_hash = bootstrap_config_hash(config);
         // the plan renders templates ([bootstrap.files] templates, Compose
         // fields), which the run then renders again: a command a template runs
         // with exec() must not run twice, and a run that skips files must not
@@ -696,9 +695,7 @@ mod last_applied_record {
         // the dotfiles step can write config files and reload them; hash the
         // config the later steps applied, as it is now
         let config_hash = match Config::get().await {
-            Ok(config) => {
-                system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path))
-            }
+            Ok(config) => bootstrap_config_hash(&config),
             Err(_) => captured.config_hash,
         };
         let mut record = LastApplied::new(
@@ -722,11 +719,28 @@ mod last_applied_record {
 /// file that calls `exec()`, or a `[bootstrap.files]` template, whose source
 /// file is not part of the config.
 fn templates_may_run_commands(config: &Config) -> bool {
-    config
-        .config_files
-        .keys()
+    bootstrap_config_paths(config)
+        .into_iter()
         .any(|path| std::fs::read_to_string(path).map_or(true, |text| text.contains("exec(")))
         || system::managed_files::has_template_files(config).unwrap_or(true)
+}
+
+/// Every config file bootstrap reads: the loaded config and the files of each
+/// selected `[bootstrap].config_roots` root.
+fn bootstrap_config_paths(config: &Config) -> indexmap::IndexSet<&Path> {
+    let mut paths = config
+        .config_files
+        .keys()
+        .map(PathBuf::as_path)
+        .collect::<indexmap::IndexSet<_>>();
+    for (_, files) in config.selected_bootstrap_config_maps() {
+        paths.extend(files.keys().map(PathBuf::as_path));
+    }
+    paths
+}
+
+fn bootstrap_config_hash(config: &Config) -> String {
+    system::last_applied::config_hash(bootstrap_config_paths(config))
 }
 
 fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<BootstrapPart>) -> bool {
