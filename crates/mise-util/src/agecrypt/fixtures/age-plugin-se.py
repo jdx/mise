@@ -31,14 +31,22 @@ def send(command, body=b"", reply=True):
     return None
 
 
+count_file = os.environ.get("MISE_TEST_PLUGIN_COUNT")
+if count_file:
+    with open(count_file, "a") as f:
+        f.write(sys.argv[1] + "\n")
+
 key = None
+# identity-v1: the file key of every file whose header has a mise-test stanza
+file_keys = {}
 while True:
     command, body = receive()
     if command[0] == "done":
         break
     if command[0] == "wrap-file-key":
         key = body
-    if command[:3] == ["recipient-stanza", "0", "mise-test"]:
+    if command[0] == "recipient-stanza" and command[2:3] == ["mise-test"]:
+        file_keys[command[1]] = body
         key = body
 
 mode = os.environ.get("MISE_TEST_PLUGIN_MODE", "ok")
@@ -52,7 +60,8 @@ elif key is not None:
     if "recipient-v1" in sys.argv[1]:
         send("recipient-stanza 0 mise-test", key)
     else:
-        send("file-key 0", key)
+        for index, file_key in file_keys.items():
+            send("file-key " + index, file_key)
     send("done", reply=False)
 else:
     send("done", reply=False)

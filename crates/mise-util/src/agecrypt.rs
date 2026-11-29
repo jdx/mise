@@ -20,6 +20,10 @@ use crate::file::{self, display_path, replace_path};
 use crate::{dirs, env};
 use mise_settings::Settings;
 
+mod plugin;
+
+pub use plugin::{MissingPlugin, PluginIdentity, install_hint};
+
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Why an SSH identity mise loaded cannot actually decrypt anything.
@@ -99,7 +103,35 @@ pub struct LoadedIdentities {
     /// The public keys of the x25519 identities among them (`age1…`), so a
     /// caller can tell whether this machine is among a set of recipients.
     pub x25519_public: Vec<String>,
+    /// How many `AGE-PLUGIN-…` identity lines were found, loaded or not.
     pub plugins: usize,
+    /// The plugin identities among `identities`, for [`LoadedIdentities::prefetch`].
+    pub plugin_identities: Vec<PluginIdentity>,
+    /// Plugin identities whose `age-plugin-<name>` binary is not installed.
+    pub missing_plugins: Vec<MissingPlugin>,
+}
+
+impl LoadedIdentities {
+    /// What to tell the user once decryption has failed: the identities that
+    /// were found but could not be used, and the plugins that are missing.
+    pub fn hint(&self) -> String {
+        let mut hint = unusable_identity_hint(&self.unusable);
+        for missing in &self.missing_plugins {
+            hint.push_str(&format!(
+                "\nhint: an identity needs the age plugin {}",
+                install_hint(&missing.name)
+            ));
+        }
+        hint
+    }
+
+    /// Unwraps, with one plugin process per plugin, the file keys of every
+    /// ciphertext a plugin identity is needed for, so decrypting them after
+    /// this asks for Touch ID or a PIN once instead of once per ciphertext.
+    /// Does nothing when no plugin identity is loaded or nothing needs one.
+    pub fn prefetch(&self, ciphertexts: &[Vec<u8>]) {
+        plugin::prefetch(&self.plugin_identities, ciphertexts);
+    }
 }
 
 /// Why `decrypt_bytes` could not produce the plaintext.
@@ -179,7 +211,10 @@ pub async fn decrypt_bytes_mode(
     let loaded = load_identities(interactive).await;
     if loaded.identities.is_empty() {
         if loaded.plugins > 0 {
-            return Err(DecryptError::Failed { error: "hardware identity requires an interactive restore with its age plugin installed".into(), hint: String::new() });
+            return Err(DecryptError::Failed {
+                error: "hardware identity requires an interactive restore with its age plugin installed".into(),
+                hint: loaded.hint(),
+            });
         }
         return Err(DecryptError::NoIdentities);
     }
@@ -200,7 +235,7 @@ pub async fn decrypt_bytes_mode(
         }
         e => DecryptError::Failed {
             error: e.to_string(),
-            hint: unusable_identity_hint(&loaded.unusable),
+            hint: loaded.hint(),
         },
     })?;
     let compressed = read_bounded(&mut reader, MAX_ENCRYPTED_BYTES)
@@ -272,13 +307,19 @@ pub fn parse_recipient_mode(
                 "plugin-dependent age recipients require interactive synchronization; use a native age, SSH, or tagged public recipient for background encryption"
             ));
         }
+        let name = recipient.plugin().to_string();
         let plugin = age::plugin::RecipientPluginV1::new(
-            recipient.plugin(),
+            &name,
             std::slice::from_ref(&recipient),
             &[],
-            age::NoCallbacks,
+            plugin::AgeCallbacks::new(&name),
         )
-        .map_err(|e| eyre!("age recipient plugin is unavailable: {e}"))?;
+        .map_err(|e| match e {
+            age::plugin::ResolveError::MissingPlugin { .. } => {
+                eyre!("cannot encrypt to {trimmed}: {}", install_hint(&name))
+            }
+            e => eyre!("age recipient plugin is unavailable: {e}"),
+        })?;
         Ok(Some(Box::new(plugin)))
     } else {
         Ok(None)
@@ -306,8 +347,12 @@ pub async fn ssh_public_key_for_private(path: &Path) -> Result<String> {
 /// Every identity this machine has: `MISE_AGE_KEY`, the identity files
 /// named by the settings and the default `age.txt`, and the SSH keys named
 /// by the settings and the default `~/.ssh/id_ed25519` / `id_rsa`.
+///
+/// Plugin identities (`AGE-PLUGIN-…`) are included, after the others. None
+/// is started here: a plugin runs only when a header has a stanza that no
+/// native identity reads, so loading costs no Touch ID or PIN prompt.
 pub async fn load_all_identities() -> LoadedIdentities {
-    load_identities(false).await
+    load_identities(true).await
 }
 
 async fn load_identities(interactive: bool) -> LoadedIdentities {
@@ -397,9 +442,7 @@ async fn load_identities(interactive: bool) -> LoadedIdentities {
     }
 
     // Try software recovery identities before touching hardware.
-    for text in plugin_sources {
-        add_plugin_identities(&text, interactive, &mut loaded);
-    }
+    add_plugin_identities(&plugin_sources, interactive, &mut loaded);
     loaded
 }
 
@@ -410,54 +453,23 @@ fn software_identity_text(text: &str) -> String {
         .join("\n")
 }
 
-fn add_plugin_identities(text: &str, interactive: bool, loaded: &mut LoadedIdentities) {
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("AGE-PLUGIN-"))
-    {
-        loaded.plugins += 1;
-        // Hardware plugins can display native dialogs without asking callbacks.
-        // Never start them during background work or routine diagnostics.
-        if !interactive {
-            continue;
-        }
-        match line.parse::<age::plugin::Identity>() {
-            Ok(identity) => match age::plugin::IdentityPluginV1::new(
-                identity.plugin(),
-                std::slice::from_ref(&identity),
-                HardwareCallbacks,
-            ) {
-                Ok(plugin) => loaded.identities.push(Box::new(plugin)),
-                Err(err) => warn!("age identity plugin unavailable: {err}"),
-            },
-            Err(_) => warn!("invalid age plugin identity"),
-        }
+fn add_plugin_identities(texts: &[String], interactive: bool, loaded: &mut LoadedIdentities) {
+    loaded.plugins += texts
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter(|line| line.trim().starts_with("AGE-PLUGIN-"))
+        .count();
+    // Hardware plugins can display native dialogs without asking callbacks.
+    // Never start them during background work or routine diagnostics.
+    if !interactive || loaded.plugins == 0 {
+        return;
     }
-}
-
-#[derive(Clone)]
-struct HardwareCallbacks;
-impl age::Callbacks for HardwareCallbacks {
-    fn display_message(&self, message: &str) {
-        eprintln!("{message}");
+    let (found, missing) = plugin::plugin_identities(texts);
+    for identity in &found {
+        loaded.identities.push(Box::new(identity.clone()));
     }
-    fn confirm(&self, message: &str, yes: &str, _no: Option<&str>) -> Option<bool> {
-        let answer = demand::Input::new(format!("{message} ({yes}? y/N)"))
-            .run()
-            .ok()?;
-        Some(answer.eq_ignore_ascii_case("y"))
-    }
-    fn request_public_string(&self, description: &str) -> Option<String> {
-        demand::Input::new(description).run().ok()
-    }
-    fn request_passphrase(&self, description: &str) -> Option<age::secrecy::SecretString> {
-        demand::Input::new(description)
-            .password(true)
-            .run()
-            .ok()
-            .map(Into::into)
-    }
+    loaded.plugin_identities = found;
+    loaded.missing_plugins = missing;
 }
 
 /// Sync's Git reconciliation is synchronous; isolate the identity loader's
@@ -746,6 +758,8 @@ mod plugin_tests {
             decrypt_bytes_mode(&ciphertext, true).await.unwrap(),
             b"plugin protocol test"
         );
+        // the file key is kept for the process; forget it to reach the plugin
+        plugin::forget();
         vars.set("MISE_TEST_PLUGIN_MODE", "malformed");
         assert!(decrypt_bytes_mode(&ciphertext, true).await.is_err());
         vars.set("MISE_TEST_PLUGIN_MODE", "cancel");
@@ -768,5 +782,165 @@ mod plugin_tests {
             decrypt_bytes_mode(&ciphertext, false).await.unwrap(),
             b"plugin protocol test"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod plugin_session_tests {
+    use super::*;
+    use age::secrecy::ExposeSecret;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SE_RECIPIENT: &str = "age1se1qfn44rsw0xvmez3pky46nghmnd5up0jpj97nd39zptlh83a0nja6skde3ak";
+
+    /// The fake `age-plugin-se` on PATH, logging each run to a file.
+    struct FakePlugin {
+        dir: tempfile::TempDir,
+        log: PathBuf,
+        vars: crate::testing::EnvVarGuard,
+    }
+
+    impl FakePlugin {
+        fn install() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let executable = dir.path().join("age-plugin-se");
+            std::fs::write(
+                &executable,
+                include_str!("agecrypt/fixtures/age-plugin-se.py"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let log = dir.path().join("runs.log");
+            let mut vars = crate::testing::EnvVarGuard::new();
+            vars.remove("MISE_TEST_PLUGIN_MODE");
+            vars.set("MISE_TEST_PLUGIN_COUNT", log.to_str().unwrap());
+            let old_path = env::var("PATH").unwrap();
+            vars.set("PATH", format!("{}:{old_path}", dir.path().display()));
+            Self { dir, log, vars }
+        }
+
+        /// How many times the plugin ran to decrypt.
+        fn identity_runs(&self) -> usize {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("identity-v1"))
+                .count()
+        }
+
+        fn identity_line() -> String {
+            age::plugin::Identity::default_for_plugin("se")
+                .unwrap()
+                .to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_plugin_session_unwraps_every_value() {
+        let mut fake = FakePlugin::install();
+        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertexts: Vec<Vec<u8>> = (0..3)
+            .map(|i| encrypt_bytes(format!("value {i}").as_bytes(), &recipients).unwrap())
+            .collect();
+
+        let loaded = load_all_identities().await;
+        assert_eq!(loaded.plugin_identities.len(), 1);
+        loaded.prefetch(&ciphertexts);
+        assert_eq!(fake.identity_runs(), 1);
+        for (i, ciphertext) in ciphertexts.iter().enumerate() {
+            assert_eq!(
+                decrypt_bytes_mode(ciphertext, true).await.unwrap(),
+                format!("value {i}").into_bytes()
+            );
+        }
+        // every key came from the batch; decrypting started nothing more
+        assert_eq!(fake.identity_runs(), 1);
+        drop(fake.dir);
+    }
+
+    #[tokio::test]
+    async fn a_value_is_unwrapped_by_the_plugin_once_per_process() {
+        let mut fake = FakePlugin::install();
+        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertext = encrypt_bytes(b"cached", &recipients).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                decrypt_bytes_mode(&ciphertext, true).await.unwrap(),
+                b"cached"
+            );
+        }
+        assert_eq!(fake.identity_runs(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_plugin_does_not_start_when_no_value_needs_it() {
+        let mut fake = FakePlugin::install();
+        let software = age::x25519::Identity::generate();
+        let other = age::x25519::Identity::generate();
+        fake.vars.set(
+            "MISE_AGE_KEY",
+            &format!(
+                "{}\n{}",
+                software.to_string().expose_secret(),
+                FakePlugin::identity_line()
+            ),
+        );
+        // software and hardware recipient: the software identity opens it
+        let both: Vec<Box<dyn Recipient + Send>> = vec![
+            parse_recipient(SE_RECIPIENT).unwrap().unwrap(),
+            Box::new(software.to_public()),
+        ];
+        let ciphertext = encrypt_bytes(b"software first", &both).unwrap();
+        assert_eq!(
+            decrypt_bytes_mode(&ciphertext, true).await.unwrap(),
+            b"software first"
+        );
+        // only someone else's x25519 key: no stanza a plugin could read
+        let foreign: Vec<Box<dyn Recipient + Send>> = vec![Box::new(other.to_public())];
+        let foreign = encrypt_bytes(b"not ours", &foreign).unwrap();
+        assert!(decrypt_bytes_mode(&foreign, true).await.is_err());
+        assert_eq!(fake.identity_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_plugin_says_how_to_install_it() {
+        let mut fake = FakePlugin::install();
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertext = encrypt_bytes(b"hardware only", &recipients).unwrap();
+        std::fs::remove_file(fake.dir.path().join("age-plugin-se")).unwrap();
+        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+
+        let err = decrypt_bytes_mode(&ciphertext, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("age-plugin-se is not on PATH"), "{err}");
+        assert!(
+            err.contains("mise use -g github:remko/age-plugin-se"),
+            "{err}"
+        );
+        let err = match parse_recipient(SE_RECIPIENT) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("encrypted to a plugin that is not installed"),
+        };
+        assert!(err.contains("age-plugin-se is not on PATH"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_without_a_terminal_fails_with_what_was_asked() {
+        let mut fake = FakePlugin::install();
+        fake.vars.set("MISE_AGE_KEY", &FakePlugin::identity_line());
+        let recipients = vec![parse_recipient(SE_RECIPIENT).unwrap().unwrap()];
+        let ciphertext = encrypt_bytes(b"needs a PIN", &recipients).unwrap();
+        fake.vars.set("MISE_TEST_PLUGIN_MODE", "cancel");
+        let err = decrypt_bytes_mode(&ciphertext, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("asked for \"Test PIN\""), "{err}");
+        assert!(err.contains("no terminal"), "{err}");
+        assert!(err.contains("authorization cancelled"), "{err}");
     }
 }
