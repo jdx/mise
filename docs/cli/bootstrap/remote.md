@@ -35,9 +35,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--adopt <GIT_URL|OWNER/REPO>`** — Adopt global configuration or shared dotfile history on each target
 - **`--all`** — Select every inventory host
 - **`--bootstrap-command <COMMAND>`** — Shell command, run on each target, that installs mise and puts it on PATH
-- **`--connect-timeout <SECONDS>`** — SSH connection timeout in seconds
-
-  **Default:** `10`
+- **`--connect-timeout <SECONDS>`** — SSH connection timeout in seconds (default: 10)
 - **`--copy-link <PATH>`** — Copy the target of this source-relative symbolic link instead of the link; repeat for more
 - **`--copy-links`** — Copy the targets of every symbolic link in the source instead of the links
 - **`--exclude <PATTERN>`** — Another pattern to leave out of the archive; repeat for more

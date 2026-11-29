@@ -415,7 +415,8 @@ mise bootstrap remote exec --tag mac-ci --sudo -- \
 mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all
 
 # a secret on stdin, never in the command line
-gh auth token | mise bootstrap remote exec mac1 -- sh -c 'cat > ~/.runner-token'
+gh auth token | mise bootstrap remote exec mac1 -- \
+  sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'
 ```
 
 The command goes after `--`. mise quotes each word for the remote POSIX shell,
@@ -433,12 +434,18 @@ combined with `-t`. With one host, stdin, stdout, and stderr go straight to it,
 and mise exits with the command's exit status. With more than one:
 
 - each line of output starts with the host's name, unless `-t` is given;
-- piped stdin is read once and sent to every host. Stdin from a terminal goes to
-  each host in turn when they run one after another, and to none of them with
-  `--parallel`;
+- piped stdin is read once and sent to every host. With `--parallel`, it is
+  read only as fast as the slowest running host takes it. Stdin from a terminal
+  goes to each host in turn when they run one after another, and to none of
+  them with `--parallel`;
 - every host runs even after one fails, then mise lists each host's exit status
   and exits with status 1 if any failed. Status 255 usually means SSH itself
   failed, for example because the host was unreachable.
+- if the input could not be kept or replayed, the hosts may have received only
+  part of it, so mise reports that and fails, after listing each host's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never bootstraps
+an inventory host named `exec`.
 
 ```text
 $ mise bootstrap remote exec --tag mac-ci -- sw_vers -productVersion

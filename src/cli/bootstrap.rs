@@ -1301,9 +1301,9 @@ struct BootstrapRemote {
     )]
     bootstrap_command: Option<String>,
 
-    /// SSH connection timeout in seconds
-    #[usage(long, value_name = "SECONDS", default_value_t = 10, default = "10")]
-    connect_timeout: u16,
+    /// SSH connection timeout in seconds (default: 10)
+    #[usage(long, value_name = "SECONDS")]
+    connect_timeout: Option<u16>,
 
     /// Copy the target of this source-relative symbolic link instead of the link; repeat for more
     #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::AnyPath)]
@@ -1480,9 +1480,13 @@ enum BootstrapRemoteCommands {
 /// forwarded, so a secret can be piped in without appearing in the command.
 ///
 /// Hosts run one after another unless `--parallel` is given. With more than
-/// one host, each output line starts with the host's name, piped stdin is sent
-/// to every host, and a summary lists each host's exit status. With one host,
-/// mise exits with the command's status.
+/// one host, each output line starts with the host's name (except with `-t`,
+/// where output goes straight to the terminal), piped stdin is sent to every
+/// host, and a summary lists each host's exit status. With one host, mise exits
+/// with the command's status.
+///
+/// `exec` is a subcommand name, so `mise bootstrap remote exec` never
+/// bootstraps an inventory host named `exec`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1499,7 +1503,7 @@ enum BootstrapRemoteCommands {
         help = "Allocate a terminal so sudo can ask for a password"
     ),
     example(
-        "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'cat > ~/.runner-token'",
+        "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'",
         help = "Pipe a secret to the host without putting it in the command"
     ),
     example(
@@ -4724,7 +4728,8 @@ impl BootstrapRemote {
         if relay.is_some() && !cfg!(unix) {
             bail!("GitHub relay requires Linux or macOS");
         }
-        if self.connect_timeout == 0 {
+        let connect_timeout = self.connect_timeout.unwrap_or(10);
+        if connect_timeout == 0 {
             bail!("--connect-timeout must be greater than zero");
         }
         let config = Config::get().await?;
@@ -4785,7 +4790,7 @@ impl BootstrapRemote {
                 .map(|arg| bootstrap_part_name(&arg.part))
                 .collect(),
             keep_staging: self.keep_staging,
-            connect_timeout: self.connect_timeout,
+            connect_timeout,
         };
         let mut configuration_errors = vec![];
         for host in selected.values_mut() {
@@ -4904,7 +4909,7 @@ impl BootstrapRemote {
             ("TARGET", !targets.is_empty()),
             ("--all", *all),
             ("--bootstrap-command", bootstrap_command.is_some()),
-            ("--connect-timeout", *connect_timeout != 10),
+            ("--connect-timeout", connect_timeout.is_some()),
             ("--copy-link", !copy_link.is_empty()),
             ("--copy-links", *copy_links),
             ("--exclude", !exclude.is_empty()),
@@ -5001,8 +5006,12 @@ impl BootstrapRemoteExec {
             parallel: self.parallel,
             connect_timeout: self.connect_timeout,
         };
-        let outcomes = system::remote_exec::exec(&hosts, &options).await?;
-        if let [outcome] = outcomes.as_slice() {
+        let report = system::remote_exec::exec(&hosts, &options).await?;
+        let outcomes = &report.outcomes;
+        if let ([outcome], None) = (outcomes.as_slice(), &report.input_error) {
+            if let Some(error) = &outcome.error {
+                bail!("{}: {error}", outcome.name);
+            }
             return match outcome.code {
                 Some(0) => Ok(()),
                 Some(code) => Err(crate::exit::request(code)),
@@ -5010,18 +5019,22 @@ impl BootstrapRemoteExec {
             };
         }
         let failed = outcomes.iter().filter(|o| !o.success()).count();
-        for outcome in &outcomes {
-            let status = match outcome.code {
-                Some(0) => "ok".to_string(),
-                Some(255) => "exit 255 (ssh failed, or the command exited 255)".to_string(),
-                Some(code) => format!("exit {code}"),
-                None => "ended by a signal".to_string(),
+        for outcome in outcomes {
+            let status = match (&outcome.error, outcome.code) {
+                (Some(error), _) => error.clone(),
+                (None, Some(0)) => "ok".to_string(),
+                (None, Some(255)) => "exit 255 (ssh failed, or the command exited 255)".to_string(),
+                (None, Some(code)) => format!("exit {code}"),
+                (None, None) => "ended by a signal".to_string(),
             };
             if outcome.success() {
                 info!("{}: {status}", outcome.name);
             } else {
                 error!("{}: {status}", outcome.name);
             }
+        }
+        if let Some(error) = &report.input_error {
+            bail!("{error}; the hosts may have received incomplete input");
         }
         if failed > 0 {
             bail!("command failed on {failed} of {} host(s)", outcomes.len());

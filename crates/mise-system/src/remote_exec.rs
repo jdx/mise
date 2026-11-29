@@ -74,14 +74,26 @@ pub fn apply_ssh_overrides(host: &mut RemoteHost, overrides: &SshOverrides) -> R
 pub struct HostOutcome {
     pub name: String,
     /// The exit status of `ssh`: the remote command's, or 255 when SSH itself
-    /// failed. `None` when `ssh` was ended by a signal.
+    /// failed. `None` when `ssh` was ended by a signal or could not run.
     pub code: Option<i32>,
+    /// Why mise could not run or follow `ssh` for this host, such as a failed
+    /// start or an error copying its output.
+    pub error: Option<String>,
 }
 
 impl HostOutcome {
     pub fn success(&self) -> bool {
-        self.code == Some(0)
+        self.code == Some(0) && self.error.is_none()
     }
+}
+
+/// What a run did on every host.
+#[derive(Clone, Debug)]
+pub struct ExecReport {
+    pub outcomes: Vec<HostOutcome>,
+    /// Why shared stdin could not be kept or replayed in full. The hosts may
+    /// have received only part of it, whatever their exit status says.
+    pub input_error: Option<String>,
 }
 
 /// What each `ssh` reads on its stdin.
@@ -119,11 +131,41 @@ struct Spool {
 #[derive(Default)]
 struct SpoolState {
     len: u64,
-    /// Hosts that have sent all of the input read so far and want more.
+    /// Hosts being fed now, whose commands are running.
+    active: usize,
+    /// Of those, the hosts that have sent all of the input read so far and
+    /// want more.
     waiting: usize,
     /// Why the input could not be kept or replayed. Hosts then got only part
     /// of it, so the run fails even when their commands succeed.
     error: Option<String>,
+}
+
+impl SpoolState {
+    /// More input is read only once every host being fed has taken all of
+    /// it, so a host whose command stops reading holds the input back rather
+    /// than letting the others spool it without limit.
+    fn wants_more(&self) -> bool {
+        self.active > 0 && self.waiting == self.active
+    }
+}
+
+/// A host being fed, counted until its command exits and the feed is dropped.
+struct Active<'a>(&'a Spool);
+
+impl<'a> Active<'a> {
+    fn new(spool: &'a Spool) -> Self {
+        spool.state.lock().unwrap().active += 1;
+        Self(spool)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().active -= 1;
+        // the hosts still being fed may all be waiting now
+        self.0.demand.notify_all();
+    }
 }
 
 /// A host waiting for more input, counted for as long as it waits, including
@@ -219,7 +261,8 @@ impl SharedStdin {
         let reader = shared.clone();
         std::thread::spawn(move || {
             use std::io::Read as _;
-            let mut stdin = std::io::stdin().lock();
+            // not locked across the waits below: only while a read is pending
+            let mut stdin = std::io::stdin();
             let mut buf = vec![0; 64 * 1024];
             loop {
                 {
@@ -228,7 +271,7 @@ impl SharedStdin {
                         reader
                             .spool
                             .demand
-                            .wait_while(state, |state| state.waiting == 0)
+                            .wait_while(state, |state| !state.wants_more())
                             .unwrap(),
                     );
                 }
@@ -249,6 +292,7 @@ impl SharedStdin {
     }
 
     async fn feed(&self, mut stdin: tokio::process::ChildStdin) {
+        let _active = Active::new(&self.spool);
         let mut progress = self.spool.progress.subscribe();
         let mut sent = 0;
         let mut buf = vec![0; 64 * 1024];
@@ -291,7 +335,7 @@ impl SharedStdin {
 /// more, each output line is prefixed with the host's name (unless a TTY was
 /// asked for, where prompts need the terminal as it is), and piped stdin is
 /// read once and sent to every host.
-pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<Vec<HostOutcome>> {
+pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<ExecReport> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
@@ -306,20 +350,23 @@ pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<Vec<Hos
         Input::Shared(shared) => Some(shared.clone()),
         _ => None,
     };
-    let outcomes = crate::remote::interruptible(exec_with(&ssh, hosts, options, input)).await?;
-    // hosts that got part of the input may still have succeeded
-    if let Some(error) = shared.as_ref().and_then(SharedStdin::error) {
-        bail!("{error}; the hosts may have received incomplete input");
-    }
-    Ok(outcomes)
+    let outcomes =
+        crate::remote::interruptible(async { Ok(exec_with(&ssh, hosts, options, input).await) })
+            .await?;
+    Ok(ExecReport {
+        outcomes,
+        input_error: shared.as_ref().and_then(SharedStdin::error),
+    })
 }
 
+/// Run on every host, whatever happens on the others: a host that fails,
+/// even before its command starts, is reported in its outcome.
 async fn exec_with(
     ssh: &Path,
     hosts: &[RemoteHost],
     options: &ExecOptions,
     input: Input,
-) -> Result<Vec<HostOutcome>> {
+) -> Vec<HostOutcome> {
     let width = hosts.iter().map(|host| host.name.len()).max().unwrap_or(0);
     let prefix = |host: &RemoteHost| {
         (hosts.len() > 1 && !options.tty).then(|| format!("{:width$} | ", host.name))
@@ -327,15 +374,32 @@ async fn exec_with(
     if options.parallel {
         let runs = hosts
             .iter()
-            .map(|host| run_host(ssh, host, options, input.clone(), prefix(host)));
-        futures_util::future::try_join_all(runs).await
+            .map(|host| run_reported(ssh, host, options, input.clone(), prefix(host)));
+        futures_util::future::join_all(runs).await
     } else {
         let mut outcomes = vec![];
         for host in hosts {
-            outcomes.push(run_host(ssh, host, options, input.clone(), prefix(host)).await?);
+            outcomes.push(run_reported(ssh, host, options, input.clone(), prefix(host)).await);
         }
-        Ok(outcomes)
+        outcomes
     }
+}
+
+/// [`run_host`], with a failure of mise's own reported in the host's outcome.
+async fn run_reported(
+    ssh: &Path,
+    host: &RemoteHost,
+    options: &ExecOptions,
+    input: Input,
+    prefix: Option<String>,
+) -> HostOutcome {
+    run_host(ssh, host, options, input, prefix)
+        .await
+        .unwrap_or_else(|error| HostOutcome {
+            name: host.name.clone(),
+            code: None,
+            error: Some(format!("{error:#}")),
+        })
 }
 
 /// The words the remote shell runs: the command, behind `sudo --` if asked.
@@ -346,6 +410,22 @@ pub fn remote_argv(command: &[String], sudo: bool) -> Vec<String> {
     }
     argv.extend_from_slice(command);
     argv
+}
+
+/// The command line the remote shell runs for `argv`. Every word is quoted
+/// as needed, and the first always is, so a command named like a shell
+/// keyword (`if`, `!`) is run rather than parsed as syntax.
+pub fn remote_command_line(argv: &[String]) -> String {
+    let mut words = argv.iter();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut line = format!("'{}'", first.replace('\'', "'\\''"));
+    for word in words {
+        line.push(' ');
+        line.push_str(&shell_words::quote(word));
+    }
+    line
 }
 
 async fn run_host(
@@ -363,9 +443,8 @@ async fn run_host(
         // one connection per host: a control master would only outlive it
         control_path: None,
     };
-    let argv = remote_argv(&options.command, options.sudo);
-    let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
-    let args = session.args(options.tty, &argv);
+    let command_line = remote_command_line(&remote_argv(&options.command, options.sudo));
+    let args = session.args_for_command(options.tty, command_line);
     debug!("$ {} {}", ssh.display(), shell_words::join(&args));
     let mut command = tokio::process::Command::new(ssh);
     command.args(args).kill_on_drop(true);
@@ -415,6 +494,7 @@ async fn run_host(
     Ok(HostOutcome {
         name: host.name.clone(),
         code: status.code(),
+        error: None,
     })
 }
 
@@ -469,12 +549,12 @@ fn prefixed_line(prefix: &str, line: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Words a POSIX shell splits `line` into, found by running it.
+    /// The NUL-separated words `line` prints when a POSIX shell runs it.
     #[cfg(unix)]
-    fn shell_words_of(line: &str) -> Vec<String> {
+    fn run_line(line: &str) -> Vec<String> {
         let output = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("printf '%s\\0' {line}"))
+            .arg(line)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -511,8 +591,26 @@ mod tests {
         .iter()
         .map(|word| word.to_string())
         .collect();
-        let joined = shell_words::join(remote_argv(&command, false));
-        assert_eq!(shell_words_of(&joined), command);
+        let mut argv = vec!["printf".to_string(), "%s\\0".to_string()];
+        argv.extend(remote_argv(&command, false));
+        assert_eq!(run_line(&remote_command_line(&argv)), command);
+    }
+
+    /// A command named like a shell keyword is run, not parsed as syntax.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_named_like_a_keyword_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("if");
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\0' ran \"$@\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = format!(
+            "PATH={}:$PATH; {}",
+            shell_words::quote(&temp.path().to_string_lossy()),
+            remote_command_line(&["if".into(), "a b".into()])
+        );
+        assert_eq!(run_line(&line), ["ran", "a b"]);
     }
 
     #[test]
@@ -572,17 +670,19 @@ mod tests {
             let shared = SharedStdin::new()?;
             shared.push(b"secret\n")?;
             shared.end();
-            let outcomes = exec_with(&ssh, &hosts, &options, Input::Shared(shared)).await?;
+            let outcomes = exec_with(&ssh, &hosts, &options, Input::Shared(shared)).await;
             assert_eq!(
                 outcomes,
                 [
                     HostOutcome {
                         name: "a".into(),
-                        code: Some(3)
+                        code: Some(3),
+                        error: None,
                     },
                     HostOutcome {
                         name: "bb".into(),
-                        code: Some(3)
+                        code: Some(3),
+                        error: None,
                     },
                 ]
             );
@@ -599,6 +699,42 @@ mod tests {
         shared.fail("later".into());
         assert_eq!(shared.error().as_deref(), Some("disk full"));
         assert!(shared.spool.progress.borrow().1);
+        Ok(())
+    }
+
+    #[test]
+    fn input_waits_for_every_host_being_fed() {
+        let state = |active, waiting| SpoolState {
+            active,
+            waiting,
+            ..Default::default()
+        };
+        assert!(!state(0, 0).wants_more());
+        assert!(!state(2, 1).wants_more());
+        assert!(state(2, 2).wants_more());
+    }
+
+    /// A host mise cannot start `ssh` for is reported, and the rest still run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_that_cannot_start_does_not_stop_the_others() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let options = ExecOptions {
+            command: vec!["true".into()],
+            connect_timeout: 10,
+            ..Default::default()
+        };
+        for parallel in [false, true] {
+            let options = ExecOptions {
+                parallel,
+                ..options.clone()
+            };
+            let missing = temp.path().join("no-such-ssh");
+            let outcomes =
+                exec_with(&missing, &[host("a"), host("b")], &options, Input::Null).await;
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes.iter().all(|o| o.error.is_some() && !o.success()));
+        }
         Ok(())
     }
 
@@ -643,7 +779,7 @@ mod tests {
                 Input::Shared(shared),
             ),
         )
-        .await??;
+        .await?;
         assert!(outcomes.iter().all(HostOutcome::success));
         Ok(())
     }

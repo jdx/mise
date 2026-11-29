@@ -21,9 +21,13 @@ given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
 forwarded, so a secret can be piped in without appearing in the command.
 
 Hosts run one after another unless `--parallel` is given. With more than
-one host, each output line starts with the host's name, piped stdin is sent
-to every host, and a summary lists each host's exit status. With one host,
-mise exits with the command's status.
+one host, each output line starts with the host's name (except with `-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
 
 ## Arguments
 - **`[TARGET]…`** — Inventory host names from `[bootstrap.remote.hosts]`
@@ -69,7 +73,7 @@ mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all
 Pipe a secret to the host without putting it in the command
 
 ```
-gh auth token | mise bootstrap remote exec mac1 -- sh -c 'cat > ~/.runner-token'
+gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'
 ```
 
 Run on every inventory host at once

@@ -2263,6 +2263,11 @@ impl SshSession<'_> {
         Ok(())
     }
     pub(crate) fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+        self.args_for_command(tty, shell_words::join(remote_argv))
+    }
+
+    /// [`Self::args`] with the remote command line already written.
+    pub(crate) fn args_for_command(&self, tty: bool, command: String) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             format!("ConnectTimeout={}", self.connect_timeout),
@@ -2302,7 +2307,7 @@ impl SshSession<'_> {
             args.extend(["-o".to_string(), option.clone()]);
         }
         args.push(self.host.destination());
-        args.push(shell_words::join(remote_argv));
+        args.push(command);
         args
     }
 

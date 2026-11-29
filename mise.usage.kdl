@@ -2073,7 +2073,7 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
             conflicts "--mise-bin" "--remote-mise" "--install-mise"
             arg <COMMAND>
         }
-        flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+        flag --connect-timeout help="SSH connection timeout in seconds (default: 10)" {
             arg <SECONDS>
         }
         flag --copy-link help="Copy the target of this source-relative symbolic link instead of the link; repeat for more" var=#true {
@@ -2245,9 +2245,13 @@ given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
 forwarded, so a secret can be piped in without appearing in the command.
 
 Hosts run one after another unless `--parallel` is given. With more than
-one host, each output line starts with the host's name, piped stdin is sent
-to every host, and a summary lists each host's exit status. With one host,
-mise exits with the command's status.
+one host, each output line starts with the host's name (except with `-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
 """#
             flag --all help="Select every inventory host"
             flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
@@ -2285,7 +2289,7 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
             example "mise bootstrap remote exec mac1 -- uptime" help="Run a command on one inventory host"
             example "mise bootstrap remote exec --tag mac-ci --sudo -- launchctl print system/dev.mise.ci.actions-runner" help="Inspect a LaunchDaemon on every host tagged mac-ci"
             example "mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all" help="Allocate a terminal so sudo can ask for a password"
-            example "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'cat > ~/.runner-token'" help="Pipe a secret to the host without putting it in the command"
+            example "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'" help="Pipe a secret to the host without putting it in the command"
             example "mise bootstrap remote exec --all --parallel -- sw_vers -productVersion" help="Run on every inventory host at once"
             complete path type=path
         }

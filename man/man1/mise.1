@@ -2818,10 +2818,7 @@ Select every inventory host
 Shell command, run on each target, that installs mise and puts it on PATH
 .TP
 \fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
-SSH connection timeout in seconds
-.RS
-\fIDefault: \fR10
-.RE
+SSH connection timeout in seconds (default: 10)
 .TP
 \fB\-\-copy\-link\fR \fI<PATH>\fR
 Copy the target of this source\-relative symbolic link instead of the link; repeat for more
@@ -2981,9 +2978,13 @@ given; pipes or redirection need an explicit `sh \-c '...'`. Stdin is
 forwarded, so a secret can be piped in without appearing in the command.
 
 Hosts run one after another unless `\-\-parallel` is given. With more than
-one host, each output line starts with the host's name, piped stdin is sent
-to every host, and a summary lists each host's exit status. With one host,
-mise exits with the command's status.
+one host, each output line starts with the host's name (except with `\-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
 .PP
 \fBUsage:\fR mise bootstrap remote exec [OPTIONS] [<TARGET>] ... <COMMAND> ...
 .PP
@@ -3058,7 +3059,7 @@ mise bootstrap remote exec mac1 \-\-sudo \-t \-\- softwareupdate \-\-install \-\
 Pipe a secret to the host without putting it in the command
 .PP
 .RS 4
-gh auth token | mise bootstrap remote exec mac1 \-\- sh \-c 'cat > ~/.runner\-token'
+gh auth token | mise bootstrap remote exec mac1 \-\- sh \-c 'umask 077; rm \-f ~/.runner\-token; cat > ~/.runner\-token'
 .RE
 .PP
 Run on every inventory host at once
