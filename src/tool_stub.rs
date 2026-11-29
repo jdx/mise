@@ -184,11 +184,12 @@ impl ToolStubFile {
     /// The `bin` a run of the stub on this machine looks for, from the platform the install
     /// chose.
     ///
-    /// An `http:` stub's install downloads for this machine whatever `MISE_OS` or `MISE_ARCH`
-    /// say, and names the binary after the `bin` [`platform_download`] reads with the `url`, so
-    /// the two agree even when a platform's `bin` is a flat `platforms_<os>_<arch>_bin` key.
-    /// Any other backend installs for the configured platform (`MISE_OS`, `MISE_ARCH`), so the
-    /// `bin` is that platform's.
+    /// An `http:` or `s3:` stub's install downloads the `url` of this machine's platform
+    /// whatever `MISE_OS` or `MISE_ARCH` say, and names the binary after the `bin`
+    /// [`platform_download`] reads with that `url`, so the two agree even when another
+    /// spelling of the platform, or a flat `platforms_<os>_<arch>_bin` key, names another
+    /// `bin`. Any other backend installs for the configured platform (`MISE_OS`, `MISE_ARCH`),
+    /// so the `bin` is that platform's.
     pub fn bin_for_this_platform(&self) -> Option<String> {
         let settings = crate::config::Settings::get();
         self.bin_for_configured_platform(settings.os(), settings.arch())
@@ -197,7 +198,10 @@ impl ToolStubFile {
     /// [`Self::bin_for_this_platform`] where the configured platform is `os`-`arch`.
     fn bin_for_configured_platform(&self, os: &str, arch: &str) -> Option<String> {
         let opts = self.tool_options();
-        if self.tool_name.starts_with("http:") {
+        if ["http:", "s3:"]
+            .iter()
+            .any(|prefix| self.tool_name.starts_with(prefix))
+        {
             platform_download(&opts).bin
         } else {
             platform_bin(&opts, &format!("{os}-{arch}"))
@@ -352,14 +356,23 @@ bin = "t"
         );
 
         // an http stub downloads for this machine, whatever platform is configured
-        let host = crate::backend::static_helpers::platform_aliases()[0].clone();
+        let aliases = crate::backend::static_helpers::platform_aliases();
+        let host = aliases[0].clone();
+        // a configured platform other than this machine's, so the two tables differ
+        let on_windows_arm64 = aliases
+            .iter()
+            .any(|(os, arch)| os == "windows" && arch == "arm64");
+        let (os, arch) = if on_windows_arm64 {
+            ("linux", "x64")
+        } else {
+            ("windows", "arm64")
+        };
         let http = stub(&format!(
-            "tool = \"http:t\"\n[platforms.{}-{}]\nurl = \"https://example.com/t.tar.gz\"\nbin = \"host\"\n[platforms.windows-arm64]\nbin = \"w\"\n",
+            "tool = \"http:t\"\n[platforms.{}-{}]\nurl = \"https://example.com/t.tar.gz\"\nbin = \"host\"\n[platforms.{os}-{arch}]\nbin = \"other\"\n",
             host.0, host.1
         ));
         assert_eq!(
-            http.bin_for_configured_platform("windows", "arm64")
-                .as_deref(),
+            http.bin_for_configured_platform(os, arch).as_deref(),
             Some("host")
         );
     }
@@ -393,6 +406,29 @@ bin = "t"
         };
         let stub = stub(&format!("[platforms.{other}]\nbin = \"other\"\n"));
         assert_eq!(stub.bin_for_this_platform().as_deref(), Some("stub"));
+    }
+
+    #[test]
+    fn test_bin_of_an_s3_stub_is_the_bin_of_the_downloaded_url() {
+        let aliases = crate::backend::static_helpers::platform_aliases();
+        let [(os, arch), (later_os, later_arch), ..] = aliases.as_slice() else {
+            return; // a platform with one spelling has no later alias to confuse
+        };
+        // the install downloads the later spelling's url and names the binary after its bin,
+        // so a run looks for that bin, not the one the preferred spelling sets by itself
+        let s3 = stub(&format!(
+            "tool = \"s3:t\"\n\
+             [platforms.{os}-{arch}]\nbin = \"preferred\"\n\
+             [platforms.{later_os}-{later_arch}]\nurl = \"s3://b/t.tar.gz\"\nbin = \"installed\"\n"
+        ));
+        assert_eq!(
+            platform_download(&s3.tool_options()).bin.as_deref(),
+            Some("installed")
+        );
+        assert_eq!(
+            s3.bin_for_configured_platform(os, arch).as_deref(),
+            Some("installed")
+        );
     }
 
     #[test]
