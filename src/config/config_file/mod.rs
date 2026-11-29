@@ -1875,7 +1875,7 @@ fn renew_content_trust_locking(
         return Ok(());
     };
     IS_TRUSTED.lock().unwrap().remove(&canonical);
-    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(new))?;
+    write_trust_hash(&record.sidecar("hash"), &hash::hash_sha256_to_str(new))?;
     Ok(())
 }
 
@@ -1904,6 +1904,16 @@ fn lock_trust_records() -> Result<fslock::LockFile> {
     crate::lock_file::LockFile::at(&dirs::STATE.join("trusted-configs.lock")).lock()
 }
 
+/// Writes the `.hash` sidecar of a record. A reader without the lock, such as the check
+/// [`renew_content_trust`] makes before it takes it, sees the old hash or the new one, never an
+/// empty or partial file: the hash goes to a temporary file beside the sidecar, which is then
+/// renamed over it. That file is named `.<sidecar>.<random>`, so it is never taken for a record
+/// or a sidecar, which are only ever looked up by name; one a crash leaves behind holds no path
+/// and is removed by `mise prune --configs`.
+fn write_trust_hash(sidecar: &Path, hash: &str) -> Result<()> {
+    file::write_atomic(sidecar, hash)
+}
+
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
 /// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
 /// file approval when `env_file` is set.
@@ -1925,7 +1935,7 @@ fn write_trust_record(
     let trust_hash_path = with_appended_extension(&hashed_path, "hash");
     let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
     if let Some(hash) = hash {
-        file::write(trust_hash_path, hash)?;
+        write_trust_hash(&trust_hash_path, &hash)?;
     } else if trust_hash_path.exists() {
         // This is trust by path. A hash left by an approval of a file that was at this path
         // would keep the record bound to that file's content.
@@ -2064,7 +2074,7 @@ fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
         return Ok(());
     }
     IS_TRUSTED.lock().unwrap().remove(destination);
-    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(written))?;
+    write_trust_hash(&record.sidecar("hash"), &hash::hash_sha256_to_str(written))?;
     Ok(())
 }
 
@@ -4296,6 +4306,54 @@ mod env_file_trust_tests {
         assert!(!has_trust_record(&path));
         assert!(!has_trust_hash(&path));
         assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+        Settings::reset(None);
+    }
+
+    /// Every writer of a `.hash` sidecar replaces it whole, through a temporary file it renames
+    /// over the sidecar, so a reader without the lock never sees it empty or cut short, and no
+    /// temporary file is left among the records.
+    #[test]
+    fn a_hash_sidecar_is_replaced_whole_with_nothing_left_beside_it() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stub");
+        let v1 = "version = \"1\"\n";
+        let v2 = "version = \"2\"\n";
+        let v3 = "version = \"3\"\n";
+        std::fs::write(&path, v1).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let sidecar = TrustRecord::find(&canonical).sidecar("hash");
+        // a longer hash at the sidecar, which a write in place that did not truncate would
+        // leave a tail of
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, "f".repeat(200)).unwrap();
+        let left_beside = || {
+            let prefix = format!(".{}.", sidecar.file_name().unwrap().to_string_lossy());
+            file::ls(&dirs::TRUSTED_CONFIGS)
+                .unwrap()
+                .into_iter()
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+                })
+                .collect::<Vec<_>>()
+        };
+        let hash_of = |content: &str| hash::hash_sha256_to_str(content);
+
+        trust(&path).unwrap(); // write_trust_record
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v1));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        renew_content_trust(&path, v1, v2).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v2));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        renew_trust_record(&canonical, v3).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v3));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        untrust(&path).unwrap();
         Settings::reset(None);
     }
 
