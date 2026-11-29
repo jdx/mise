@@ -1540,8 +1540,10 @@ impl AccountStep {
 fn create_home(path: &Path, uid: u32, gid: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if !metadata.is_dir() {
+    if std::fs::symlink_metadata(path).is_ok() {
+        // Follow a symlink, so a home moved to another volume is accepted,
+        // while a dangling link or a file is not.
+        if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             bail!("home {} exists and is not a directory", path.display());
         }
         info!("home directory {} already exists", path.display());
@@ -2340,6 +2342,12 @@ mod tests {
         let gid = nix::unistd::getgid().as_raw();
         assert!(create_home(&file, uid, gid).is_err());
         assert!(create_home(dir.path(), uid, gid).is_ok());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(create_home(&link, uid, gid).is_ok());
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(create_home(&dangling, uid, gid).is_err());
         let home = dir.path().join("home");
         create_home(&home, uid, gid).unwrap();
         assert!(home.is_dir());

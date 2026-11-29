@@ -185,9 +185,10 @@ owns. The account differs from one that macOS creates for a person:
 
 - It has no password (`Password` is `*`), so nobody can log in as it with a
   password; launchd's `UserName` key needs none, and mise never sets one. That
-  does not block SSH public-key login: to keep the account off SSH, give it a
-  shell such as `/usr/bin/false` and no `authorized_keys`, or leave it out of
-  `com.apple.access_ssh` when Remote Login is limited to that group.
+  does not block SSH public-key login, and a shell such as `/usr/bin/false`
+  does not block port forwarding. To deny SSH, limit Remote Login to the
+  `com.apple.access_ssh` group and leave the account out of it, or list the
+  account in sshd's `DenyUsers`.
 - It is not an administrator. mise adds the user only to the groups in
   `groups`, so it joins `admin` only if you list `admin`.
 - `hidden = true` sets `IsHidden`, which keeps the account out of the login
