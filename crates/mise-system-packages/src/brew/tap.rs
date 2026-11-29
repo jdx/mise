@@ -325,22 +325,22 @@ async fn fetch_tap_head(api_base: &str) -> Result<String> {
     {
         headers.insert(IF_NONE_MATCH, etag);
     }
-    let headers = mise_util::http::with_host_auth(&url, &headers)?;
-    let resp = HTTP_FETCH
-        .get_async_with_headers_allow_error_status(url.clone(), &headers)
+    // The checked path, so a transient failure is retried and a rejected
+    // credential is handled like any other GitHub request; a 304 is not an
+    // error status and comes back with an empty body.
+    let (status, response_headers, body) = HTTP_FETCH
+        .get_bytes_with_response_headers(url.clone(), headers)
         .await?;
-    if resp.status() == StatusCode::NOT_MODIFIED
+    if status == StatusCode::NOT_MODIFIED
         && let Some((_, sha)) = stored
     {
         return Ok(sha);
     }
-    mise_util::http::check_status(&resp)?;
-    let etag = resp
-        .headers()
+    let etag = response_headers
         .get(ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let sha = resp.text().await?.trim().to_string();
+    let sha = String::from_utf8_lossy(&body).trim().to_string();
     if !is_full_sha(&sha) {
         bail!("unexpected response for the tap's head commit: {sha:?}");
     }

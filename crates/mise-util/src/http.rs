@@ -1534,6 +1534,44 @@ impl Client {
         .await
     }
 
+    /// [`Client::get_bytes_with_headers`], also returning the status and the
+    /// response headers. For a conditional request: a 304 is not an error
+    /// status, so it comes back with an empty body, while a failure gets the
+    /// same retries and credential handling as any checked request.
+    pub async fn get_bytes_with_response_headers<U: IntoUrl>(
+        &self,
+        url: U,
+        headers: HeaderMap,
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
+        ensure!(
+            !crate::network::offline(&Settings::get()),
+            "offline mode is enabled"
+        );
+        let url = url.into_url()?;
+        let headers = with_host_auth(&url, &headers)?;
+        self.send_with_retries(
+            RetryableRequest {
+                method: Method::GET,
+                url,
+                headers: &headers,
+                verb_label: "GET",
+                retries: crate::network::http_retries(&Settings::get()),
+                error_for_status: true,
+            },
+            |resp| async move {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let body = buffer_body(resp)
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(redact_error_url)?;
+                Ok((status, headers, body.to_vec()))
+            },
+        )
+        .await
+    }
+
     pub async fn get_async<U: IntoUrl>(&self, url: U) -> Result<Response> {
         let url = url.into_url()?;
         let headers = host_auth_headers(&url)?;
