@@ -511,6 +511,44 @@ fn test_walk_task_include_glob_with_several_any_folders() -> Result<()> {
     Ok(())
 }
 
+/// The matchers go through a path once for each segment, so many `**` stay quick.
+#[test]
+fn test_task_glob_matchers_with_many_any_folders() -> Result<()> {
+    let mut segments = (0..30).map(|_| TaskGlobSegment::AnyFolders).collect_vec();
+    segments.push(TaskGlobSegment::Literal("build.toml".into()));
+    let deep = (0..40).map(|n| format!("d{n}")).collect_vec();
+    let mut file = deep.clone();
+    file.push("build.toml".into());
+    let mut other = deep.clone();
+    other.push("other.toml".into());
+
+    let started = std::time::Instant::now();
+    assert!(task_glob_matches(&file, &segments));
+    assert!(!task_glob_matches(&other, &segments));
+    assert!(!task_glob_matches(&deep, &segments));
+    assert!(task_glob_matches_below(&deep, &segments));
+    assert!(task_glob_matches_below(&file, &segments));
+    assert!(!task_glob_matches(&[], &segments));
+    assert!(task_glob_matches(&["build.toml".into()], &segments));
+
+    let fixed = vec![
+        TaskGlobSegment::Name(glob::Pattern::new("d*")?),
+        TaskGlobSegment::Literal("build.toml".into()),
+    ];
+    assert!(task_glob_matches(
+        &["d1".into(), "build.toml".into()],
+        &fixed
+    ));
+    assert!(!task_glob_matches_below(
+        &["d1".into(), "build.toml".into()],
+        &fixed
+    ));
+    assert!(task_glob_matches_below(&["d1".into()], &fixed));
+    assert!(!task_glob_matches_below(&["x".into()], &fixed));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    Ok(())
+}
+
 /// A match that is a link out of the project, with nothing below it that could also match, is
 /// left to the caller, which can exclude it by where it resolves: the walk records no
 /// safe-mode skip for it. One that a `**` could match below is recorded.
