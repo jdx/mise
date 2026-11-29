@@ -491,45 +491,29 @@ pub(crate) fn lockout_reason(
     current: &[AuthorizedKey],
     session: Option<&[AuthorizedKey]>,
 ) -> Option<String> {
-    // A key keeps working when every grant of it in the file now is declared
-    // with the same options: a changed or dropped `from=` or `restrict` may
-    // refuse the next login, and mise cannot tell which grant the client uses.
-    //
-    // sshd also uses the first line that holds a key, so those grants must
-    // stay in the order they have now.
+    // A key keeps working when its grants in the file now open its declared
+    // grants, with the same options and in the same order, and any new grant
+    // of it comes after all of them. sshd tries the lines that hold a key in
+    // order, skipping one whose `from=` refuses the client, and a changed,
+    // dropped, reordered or inserted grant may change the one it settles on,
+    // which mise cannot predict.
     let kept = |key: &AuthorizedKey| {
-        let now = current
-            .iter()
-            .filter(|now| now.same_key(key))
-            .collect::<Vec<_>>();
         // the first copy of a grant is the one sshd reaches; a repeat of it
         // changes nothing
-        fn first_copies(grants: Vec<&Option<String>>) -> Vec<&Option<String>> {
+        fn first_copies<'a>(
+            grants: impl Iterator<Item = &'a AuthorizedKey>,
+        ) -> Vec<&'a Option<String>> {
             let mut seen = vec![];
             for grant in grants {
-                if !seen.contains(&grant) {
-                    seen.push(grant);
+                if !seen.contains(&&grant.options) {
+                    seen.push(&grant.options);
                 }
             }
             seen
         }
-        let kept_in_order = first_copies(
-            declared
-                .iter()
-                .filter(|declared| now.iter().any(|now| declared.same_grant(now)))
-                .map(|declared| &declared.options)
-                .collect(),
-        );
-        // and no new grant of the key may come before them: the first line
-        // sshd reaches for the key must be the one it reaches now
-        let first_declared = declared
-            .iter()
-            .find(|declared| declared.same_key(key))
-            .map(|declared| &declared.options);
-        now.iter()
-            .all(|now| declared.iter().any(|declared| declared.same_grant(now)))
-            && first_copies(now.iter().map(|now| &now.options).collect()) == kept_in_order
-            && first_declared == now.first().map(|now| &now.options)
+        let now = first_copies(current.iter().filter(|now| now.same_key(key)));
+        let wanted = first_copies(declared.iter().filter(|declared| declared.same_key(key)));
+        wanted.starts_with(&now)
     };
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         // Every key the login needed must stay, since sshd can require more
@@ -1763,8 +1747,26 @@ mod tests {
         let no_verify = key(&format!("no-verify-required {ED25519}"));
         let ahead = [verify.clone(), no_verify.clone()];
         let behind = [no_verify.clone(), verify];
-        assert!(lockout_reason(&ahead, &[no_verify.clone()], Some(&[key(ED25519)])).is_some());
-        assert!(lockout_reason(&ahead, &[no_verify.clone()], None).is_some());
+        let only_no_verify = std::slice::from_ref(&no_verify);
+        assert!(lockout_reason(&ahead, only_no_verify, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&ahead, only_no_verify, None).is_some());
+        // nor between two grants it keeps, which a client that one `from=`
+        // refuses would reach
+        let ranged = key(&format!("from=\"10.0.0.0/8\",no-verify-required {ED25519}"));
+        let now = [ranged.clone(), no_verify.clone()];
+        let between = [
+            ranged.clone(),
+            key(&format!("verify-required {ED25519}")),
+            no_verify.clone(),
+        ];
+        assert!(lockout_reason(&between, &now, Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&between, &now, None).is_some());
+        let after = [
+            ranged,
+            no_verify.clone(),
+            key(&format!("verify-required {ED25519}")),
+        ];
+        assert!(lockout_reason(&after, &now, Some(&[key(ED25519)])).is_none());
         assert!(lockout_reason(&behind, &[no_verify], Some(&[key(ED25519)])).is_none());
         // a repeated identical grant does not count as another order
         let repeated = [key(ED25519), key(ED25519), restricted[0].clone()];
