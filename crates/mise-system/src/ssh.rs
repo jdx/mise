@@ -520,9 +520,16 @@ pub(crate) fn lockout_reason(
                 .map(|declared| &declared.options)
                 .collect(),
         );
+        // and no new grant of the key may come before them: the first line
+        // sshd reaches for the key must be the one it reaches now
+        let first_declared = declared
+            .iter()
+            .find(|declared| declared.same_key(key))
+            .map(|declared| &declared.options);
         now.iter()
             .all(|now| declared.iter().any(|declared| declared.same_grant(now)))
             && first_copies(now.iter().map(|now| &now.options).collect()) == kept_in_order
+            && first_declared == now.first().map(|now| &now.options)
     };
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         // Every key the login needed must stay, since sshd can require more
@@ -1751,6 +1758,14 @@ mod tests {
         let reversed = [two_grants[1].clone(), two_grants[0].clone()];
         assert!(lockout_reason(&reversed, &two_grants, Some(&[key(ED25519)])).is_some());
         assert!(lockout_reason(&reversed, &two_grants, None).is_some());
+        // a new grant ahead of the current one changes the grant sshd uses
+        let verify = key(&format!("verify-required {ED25519}"));
+        let no_verify = key(&format!("no-verify-required {ED25519}"));
+        let ahead = [verify.clone(), no_verify.clone()];
+        let behind = [no_verify.clone(), verify];
+        assert!(lockout_reason(&ahead, &[no_verify.clone()], Some(&[key(ED25519)])).is_some());
+        assert!(lockout_reason(&ahead, &[no_verify.clone()], None).is_some());
+        assert!(lockout_reason(&behind, &[no_verify], Some(&[key(ED25519)])).is_none());
         // a repeated identical grant does not count as another order
         let repeated = [key(ED25519), key(ED25519), restricted[0].clone()];
         assert!(lockout_reason(&two_grants, &repeated, Some(&[key(ED25519)])).is_none());
