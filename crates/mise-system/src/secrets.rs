@@ -135,10 +135,30 @@ pub fn statuses(config: &Config) -> Result<Vec<SecretStatus>> {
 }
 
 pub fn resolve(config: &Config, prompt: bool) -> Result<SecretValues> {
-    let declarations = declarations_from_config(config)?
+    let declarations: IndexMap<String, SecretDeclaration> = declarations_from_config(config)?
         .into_iter()
         .map(|declaration| (declaration.name.clone(), declaration))
         .collect();
+    // A declared input already in the environment (one `mise bootstrap
+    // remote` forwarded, say) is redacted from the start, so a hook or task
+    // that reads it without `secret()` cannot print it in a log line.
+    let present: EnvMap = declarations
+        .values()
+        .filter_map(|declaration| {
+            env_value(declaration)
+                .ok()
+                .flatten()
+                .filter(|value| !value.is_empty())
+                .map(|value| (declaration.env.clone(), value))
+        })
+        .collect();
+    if !present.is_empty() {
+        config.add_redactions_excluding(
+            present.keys().cloned().collect(),
+            &present,
+            &BTreeSet::new(),
+        );
+    }
     Ok(SecretValues {
         resolution: Arc::new(Mutex::new(SecretResolution {
             declarations,
@@ -640,8 +660,28 @@ impl std::fmt::Debug for ForwardedSecrets {
     }
 }
 
-/// The most a forwarded secret's command may print.
-const FORWARDED_COMMAND_OUTPUT_LIMIT: u64 = 1024 * 1024;
+/// The longest forwarded value. The host passes each one to mise in its
+/// environment, and Linux refuses a single environment string over 128 KiB.
+const FORWARDED_VALUE_LIMIT: usize = 64 * 1024;
+
+/// Variables a forwarded value may not replace: they change how the host's
+/// shell finds and runs mise, not what the bootstrap does.
+const RESERVED_FORWARDED_ENV: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "HOME",
+    "SHELL",
+];
+
+fn reserved_forwarded_env(name: &str) -> bool {
+    RESERVED_FORWARDED_ENV.contains(&name) || name.starts_with("LD_") || name.starts_with("DYLD_")
+}
 
 impl ForwardedSecrets {
     pub fn from_config(
@@ -692,6 +732,12 @@ impl ForwardedSecrets {
                     path.display()
                 )
             })?;
+            if reserved_forwarded_env(&declaration.env) {
+                bail!(
+                    "bootstrap secret '{name}' cannot be forwarded in {}: that variable changes how the host runs mise",
+                    declaration.env
+                );
+            }
             if let Some(other) = secrets
                 .iter()
                 .find(|secret| secret.declaration.env == declaration.env)
@@ -789,6 +835,14 @@ impl ForwardedSecrets {
                     declaration.env
                 );
             }
+            if value.len() > FORWARDED_VALUE_LIMIT {
+                bail!(
+                    "bootstrap secret '{}' ({}) is {} bytes; a forwarded value can be at most {FORWARDED_VALUE_LIMIT} bytes",
+                    declaration.name,
+                    declaration.env,
+                    value.len()
+                );
+            }
             if let Some(config) = &self.config {
                 let env = EnvMap::from([(declaration.env.clone(), value.clone())]);
                 config.add_redactions_excluding(
@@ -860,12 +914,12 @@ async fn run_secret_command(
     let stdout = child.stdout.take().expect("piped stdout");
     let mut output = Vec::new();
     stdout
-        .take(FORWARDED_COMMAND_OUTPUT_LIMIT + 1)
+        .take(FORWARDED_VALUE_LIMIT as u64 + 1)
         .read_to_end(&mut output)
         .await?;
-    if output.len() as u64 > FORWARDED_COMMAND_OUTPUT_LIMIT {
+    if output.len() > FORWARDED_VALUE_LIMIT {
         bail!(
-            "bootstrap secret '{name}': its command wrote more than {FORWARDED_COMMAND_OUTPUT_LIMIT} bytes"
+            "bootstrap secret '{name}': its command wrote more than {FORWARDED_VALUE_LIMIT} bytes"
         );
     }
     let status = child.wait().await?;

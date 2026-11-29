@@ -690,10 +690,12 @@ async fn run_staged(
     result
 }
 
-/// Reads the forwarded secrets file named by `$1` into the environment,
-/// removes it, and runs the rest of its arguments.
+/// Reads the forwarded secrets file named by `$1` into the environment and
+/// runs the rest of its arguments. The file is opened and removed before it
+/// is read, so no value it sets (a `file` or `PATH`, say) can change which
+/// file is removed or how.
 const FORWARDED_SECRETS_SCRIPT: &str =
-    r#"set -eu; file=$1; shift; . "$file"; rm -f -- "$file"; exec "$@""#;
+    r#"set -eu; exec 3<"$1"; rm -f -- "$1"; shift; . /dev/fd/3; exec 3<&-; exec "$@""#;
 
 /// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
 /// `export NAME='value'` line per secret.
@@ -2758,11 +2760,15 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("secrets.env");
         let value = "it's \"$(touch pwned)\" `id` $HOME\nsecond line\\";
+        let decoy = directory.path().join("decoy");
+        fs::write(&decoy, "keep")?;
         fs::write(
             &file,
             forwarded_secrets_file(&[
                 ("MISE_TEST_FORWARDED".to_string(), value.to_string()),
                 ("MISE_TEST_EMPTY".to_string(), String::new()),
+                // a value named like the wrapper's own state removes nothing else
+                ("file".to_string(), decoy.to_string_lossy().to_string()),
             ]),
         )?;
         let output = Command::new("sh")
@@ -2778,6 +2784,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8(output.stdout)?, format!("{value}|"));
         assert!(!file.exists());
+        assert!(decoy.exists());
         assert!(!directory.path().join("pwned").exists());
         Ok(())
     }

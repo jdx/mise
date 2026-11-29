@@ -146,6 +146,7 @@ registration token from your logged-in `gh`:
 ```toml
 [bootstrap.secrets]
 runner_token = "ACTIONS_RUNNER_INPUT_TOKEN"
+cache_token = "MISE_CACHE_TOKEN"
 
 [bootstrap.remote.secrets]
 # forward the value this machine's environment has (or --prompt-secrets asks for)
@@ -177,7 +178,9 @@ host, just before that host's bootstrap, with `MISE_BOOTSTRAP_REMOTE_HOST` set
 to the host's name. Its standard error and input stay attached to your terminal,
 so a command can ask you to log in; trailing newlines are removed from its
 output. A value from the environment or a prompt is read once and reused for
-every host. When a command exits non-zero or prints nothing, mise stops that
+every host. A value can be at most 64 KiB, and it cannot go in a variable
+that changes how the host runs mise, such as `PATH`, `IFS`, `HOME`, or an
+`LD_` or `DYLD_` variable. When a command exits non-zero or prints nothing, mise stops that
 host's bootstrap and names the secret. A forwarded input with no command, unset
 on this machine, stops the run before mise connects to any host.
 
@@ -188,9 +191,11 @@ How the value travels:
   reads that file into the environment and deletes it before mise starts.
 - It is never on a command line, here or on the host, and never in the archive
   of the project mise sends.
-- mise redacts it from its own output on this machine, and the host's mise
-  redacts it as a declared `[bootstrap.secrets]` input. Output that a hook or
-  task prints is its own, so do not echo the value.
+- mise redacts it from its own output on this machine. On the host,
+  `mise bootstrap` redacts every declared input it finds in its environment
+  from the start of the run, so a hook command line that templates the value
+  in is redacted too. Output that a hook or task prints is its own, so do not
+  echo the value.
 - `--dry-run` neither runs the command nor sends a value. The host's plan shows
   templates that need the secret as not inspected.
 
