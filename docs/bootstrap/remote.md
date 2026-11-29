@@ -435,7 +435,9 @@ and mise exits with the command's exit status. With more than one:
 
 - each line of output starts with the host's name, unless `-t` is given;
 - piped stdin is read once and sent to every host. With `--parallel`, it is
-  read only as fast as the slowest running host takes it. Stdin from a terminal
+  read only as fast as the slowest running host takes it. mise keeps it in a
+  temporary file for hosts that start later, up to 1 GiB; a larger input fails
+  the run, so send it to one host at a time. Stdin from a terminal
   goes to each host in turn when they run one after another, and to none of
   them with `--parallel`;
 - every host runs even after one fails, then mise lists each host's exit status

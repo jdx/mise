@@ -218,6 +218,11 @@ fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<us
     std::os::windows::fs::FileExt::seek_write(file, buf, offset)
 }
 
+/// Most shared stdin mise keeps for replay. Every byte stays until the run
+/// ends, since a host that starts later is sent all of it, so an endless
+/// producer that the hosts keep reading would otherwise fill the disk.
+const MAX_SPOOL: u64 = 1024 * 1024 * 1024;
+
 impl SharedStdin {
     fn new() -> Result<Self> {
         Ok(Self {
@@ -289,6 +294,12 @@ impl SharedStdin {
                 }
                 match stdin.read(&mut buf) {
                     Ok(0) => break reader.end(),
+                    Ok(n) if reader.spool.state.lock().unwrap().len + n as u64 > MAX_SPOOL => {
+                        break reader.fail(format!(
+                            "stdin for several hosts is larger than {} MiB; send it to one host at a time",
+                            MAX_SPOOL / 1024 / 1024
+                        ));
+                    }
                     Ok(n) => {
                         if let Err(error) = reader.push(&buf[..n]) {
                             break reader
