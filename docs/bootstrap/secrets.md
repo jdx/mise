@@ -138,7 +138,7 @@ host, or use `--prompt-secrets` for an attended run on the host.
 
 ### Forward a secret from this machine {#forward-to-remote-hosts}
 
-`[bootstrap.remote.secrets]` lists inputs that `mise bootstrap remote` resolves
+`[bootstrap.remote.forward]` lists inputs that `mise bootstrap remote` resolves
 on the machine you run it from and hands to each host's bootstrap. This suits a
 value only your machine can produce, such as a short-lived GitHub Actions runner
 registration token from your logged-in `gh`:
@@ -148,11 +148,11 @@ registration token from your logged-in `gh`:
 runner_token = "ACTIONS_RUNNER_INPUT_TOKEN"
 cache_token = "MISE_CACHE_TOKEN"
 
-[bootstrap.remote.secrets]
+[bootstrap.remote.forward]
 # forward the value this machine's environment has (or --prompt-secrets asks for)
 cache_token = true
 
-[bootstrap.remote.secrets.runner_token]
+[bootstrap.remote.forward.runner_token]
 command = "gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token"
 
 [tasks.bootstrap]

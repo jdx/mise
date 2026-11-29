@@ -79,7 +79,7 @@ mise_env = ["linux", "cache"]
 | `mise_bin`          | A host                         | Local mise executable to upload                                             |
 | `remote_mise`       | A host                         | A mise already installed on the host                                        |
 | `bootstrap_command` | A host                         | Shell command that installs mise on the host                                |
-| `secrets`           | `[bootstrap.remote]`           | Secret inputs to resolve on this machine and forward                        |
+| `forward`           | `[bootstrap.remote]`           | Secret inputs to resolve on this machine and forward                        |
 
 These rules decide each host's final settings:
 
@@ -311,7 +311,7 @@ changes which local config files mise reads; the host loads the environments in
 `mise_env` or `--remote-env`, or the host's own miserc `env` when neither is
 set. [Secret inputs](/bootstrap/secrets.html) set on
 this machine are not available there either, unless
-[`[bootstrap.remote.secrets]`](/bootstrap/secrets.html#forward-to-remote-hosts)
+[`[bootstrap.remote.forward]`](/bootstrap/secrets.html#forward-to-remote-hosts)
 forwards them: mise then resolves them here, from the environment or a local
 command such as `gh api ...`, and passes them to the host's bootstrap without
 putting them on a command line. Otherwise use `--prompt-secrets` for an

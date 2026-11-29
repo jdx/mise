@@ -631,7 +631,7 @@ fn prompt_value(declaration: &SecretDeclaration) -> Result<String> {
         .run()?)
 }
 
-/// The `[bootstrap.secrets]` inputs that `[bootstrap.remote.secrets]` forwards:
+/// The `[bootstrap.secrets]` inputs that `[bootstrap.remote.forward]` forwards:
 /// `mise bootstrap remote` resolves them on this machine and hands each host's
 /// bootstrap their values in the declared environment variables.
 #[derive(Clone, Default)]
@@ -693,14 +693,14 @@ impl ForwardedSecrets {
         let mut chosen: IndexMap<
             String,
             (
-                mise_config::remote::RemoteSecretTomlConfig,
+                mise_config::remote::RemoteForwardTomlConfig,
                 std::path::PathBuf,
             ),
         > = IndexMap::new();
         // most local first, so the most local file's entry wins
         for (path, cf) in config.config_files() {
             if let Some(bootstrap) = cf.bootstrap_config() {
-                for (name, secret) in bootstrap.remote.secrets {
+                for (name, secret) in bootstrap.remote.forward {
                     chosen.entry(name).or_insert((secret, path.clone()));
                 }
             }
@@ -713,24 +713,24 @@ impl ForwardedSecrets {
         }
         let mut secrets: Vec<ForwardedSecret> = vec![];
         for (name, (secret, path)) in chosen {
-            use mise_config::remote::RemoteSecretTomlConfig;
+            use mise_config::remote::RemoteForwardTomlConfig;
             let command = match secret {
-                RemoteSecretTomlConfig::Forward(false) => continue,
-                RemoteSecretTomlConfig::Forward(true) => None,
-                RemoteSecretTomlConfig::Options(options) => options.command,
+                RemoteForwardTomlConfig::Forward(false) => continue,
+                RemoteForwardTomlConfig::Forward(true) => None,
+                RemoteForwardTomlConfig::Options(options) => options.command,
             };
             if command
                 .as_deref()
                 .is_some_and(|command| command.trim().is_empty())
             {
                 bail!(
-                    "[bootstrap.remote.secrets.{name}] in {} has an empty command",
+                    "[bootstrap.remote.forward.{name}] in {} has an empty command",
                     path.display()
                 );
             }
             let declaration = declarations.get(&name).cloned().ok_or_else(|| {
                 eyre::eyre!(
-                    "[bootstrap.remote.secrets] in {} forwards '{name}', which no [bootstrap.secrets] declares",
+                    "[bootstrap.remote.forward] in {} forwards '{name}', which no [bootstrap.secrets] declares",
                     path.display()
                 )
             })?;
@@ -793,7 +793,7 @@ impl ForwardedSecrets {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             bail!(
-                "bootstrap secrets forwarded to remote hosts are unavailable on this machine: {}. Set them in the environment (for example, `fnox exec -- mise bootstrap remote ...`), give them a command in [bootstrap.remote.secrets], or pass --prompt-secrets",
+                "bootstrap secrets forwarded to remote hosts are unavailable on this machine: {}. Set them in the environment (for example, `fnox exec -- mise bootstrap remote ...`), give them a command in [bootstrap.remote.forward], or pass --prompt-secrets",
                 missing.join(", ")
             );
         }

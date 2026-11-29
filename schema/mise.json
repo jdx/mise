@@ -9226,7 +9226,7 @@
                 "additionalProperties": false
               }
             },
-            "secrets": {
+            "forward": {
               "type": "object",
               "description": "[bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name",
               "additionalProperties": {

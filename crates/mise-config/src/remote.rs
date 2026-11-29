@@ -34,7 +34,7 @@ pub struct RemoteTomlConfig {
     pub hosts: IndexMap<String, RemoteHostTomlConfig>,
     /// [bootstrap.secrets] inputs resolved on this machine and handed to each host's bootstrap, keyed by secret name
     #[serde(default)]
-    pub secrets: IndexMap<String, RemoteSecretTomlConfig>,
+    pub forward: IndexMap<String, RemoteForwardTomlConfig>,
 }
 
 // `token = true`, `token = false` or `token = { command = "..." }`. The value
@@ -42,15 +42,15 @@ pub struct RemoteTomlConfig {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
-pub enum RemoteSecretTomlConfig {
+pub enum RemoteForwardTomlConfig {
     /// forward the value this machine has for the secret (its environment variable, or a --prompt-secrets prompt); false stops a less local config from forwarding it
     Forward(bool),
-    Options(RemoteSecretOptionsTomlConfig),
+    Options(RemoteForwardOptionsTomlConfig),
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RemoteSecretOptionsTomlConfig {
+pub struct RemoteForwardOptionsTomlConfig {
     /// shell command run on this machine before each host's bootstrap, when the secret's environment variable is unset; its standard output, without trailing line endings, is the value
     pub command: Option<String>,
 }
