@@ -80,6 +80,7 @@ pub mod git_prerequisites;
 pub mod history;
 pub mod hooks;
 pub mod host;
+pub mod host_context;
 pub mod launchd;
 pub mod login_items;
 pub mod login_shell;
@@ -259,6 +260,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         or(&mut self.remote.copy_links, remote.copy_links);
         below(&mut self.remote.copy_link, remote.copy_link);
         below(&mut self.remote.exclude, remote.exclude);
+        fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
 
         let macos = lower.macos;
@@ -1372,6 +1374,7 @@ fn render_repo_str(config: &Config, config_path: &Path, path_raw: &str) -> Resul
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
     }
+    crate::host_context::insert(&mut ctx);
     let mut tera = mise_util::tera::get_tera_without_exec(config_path.parent());
     Ok(crate::host::render_config_str(
         &mut tera,
@@ -2973,6 +2976,18 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         ));
         assert_eq!(own.tools["ci"].tools["node"].versions(), ["24"]);
         assert_eq!(own.tools["deploy"].tools["jq"].versions(), ["1.7.1"]);
+    }
+
+    #[test]
+    fn merge_below_fills_remote_vars_key_by_key() {
+        let mut own = BootstrapTomlConfig::default();
+        own.remote.vars.insert("user".into(), "own".into());
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.vars.insert("user".into(), "shared".into());
+        lower.remote.vars.insert("group".into(), "ci".into());
+        own.merge_below(lower);
+        assert_eq!(own.remote.vars["user"].as_str(), Some("own"));
+        assert_eq!(own.remote.vars["group"].as_str(), Some("ci"));
     }
 
     #[test]
