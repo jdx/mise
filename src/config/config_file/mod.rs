@@ -2194,8 +2194,10 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     ))
 }
 
-/// Refuses to `verb` `path` when a `..` in it goes up from a link: see
-/// [`link_left_through_parent_dir`]. Checked on the path as written, before it is made absolute.
+/// Refuses to `verb` `path` when a `..` in it goes up from a link (see
+/// [`link_left_through_parent_dir`]) or from an existing file, which the system cannot open a
+/// path through. Checked on the path as written, before it is made absolute: both would have
+/// mise write a different file from the one the system opens for `path`.
 pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
     if let Some(link) = link_left_through_parent_dir(path)? {
         return Err(eyre!(
@@ -2204,7 +2206,7 @@ pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
             style::display_path_escaped(&link)
         ));
     }
-    Ok(())
+    refuse_parent_dir_out_of_file_in(path)
 }
 
 /// The link that `path` goes up from with `..`, if any. The system resolves `link/..` to the
@@ -2274,10 +2276,10 @@ fn refuse_parent_dir_out_of_file(dir: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses to write `path` when a `..` in it goes up from an existing file, as
-/// [`absolutize_as_opened`] refuses to read it. Run after [`refuse_parent_dir_out_of_link`], so
-/// no link is left before a `..` and each directory above one is the one its name gives.
-pub fn refuse_parent_dir_out_of_file_for_write(path: &Path) -> Result<()> {
+/// Refuses `path` when a `..` in it goes up from an existing file, as [`absolutize_as_opened`]
+/// refuses to read it. Run by [`refuse_parent_dir_out_of_link`] once no link is left before a
+/// `..`, so each directory above one is the one its name gives.
+fn refuse_parent_dir_out_of_file_in(path: &Path) -> Result<()> {
     let mut prefix = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -4474,10 +4476,10 @@ mod hashed_path_filename_tests {
         }
         // and a write refuses the same path through a plain file, while a `..` after a
         // directory or a missing name is still fine
-        let err = refuse_parent_dir_out_of_file_for_write(&proj.join("plain/file.toml/../x.toml"))
+        let err = refuse_parent_dir_out_of_link("write", &proj.join("plain/file.toml/../x.toml"))
             .unwrap_err();
         assert!(err.to_string().contains("is not a directory"), "{err}");
-        refuse_parent_dir_out_of_file_for_write(&proj.join("plain/../x.toml")).unwrap();
-        refuse_parent_dir_out_of_file_for_write(&proj.join("missing/../x.toml")).unwrap();
+        refuse_parent_dir_out_of_link("write", &proj.join("plain/../x.toml")).unwrap();
+        refuse_parent_dir_out_of_link("write", &proj.join("missing/../x.toml")).unwrap();
     }
 }

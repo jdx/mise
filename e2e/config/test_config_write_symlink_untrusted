@@ -481,6 +481,7 @@ assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file file
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise config get --file mise.toml/../mise.toml env 2>&1" "is not a directory"
 # and so does a real write, which changes no file
 assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise set --file mise.toml/../mise.toml FD=1 2>&1" "is not a directory"
+assert_fail_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD mise edit --force mise.toml/../mise.toml 2>&1" "is not a directory"
 assert "cat mise.toml" "[env]"
 rm filelink
 # a .. out of a regular directory names the file it appears to
