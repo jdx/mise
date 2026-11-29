@@ -20,6 +20,7 @@ pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
+    principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
     let accounts = super::accounts::prepare_requests_from_config(config)?;
@@ -125,7 +126,15 @@ pub async fn plan(
     }
     let (files, directories, unavailable_files) =
         super::managed_files::status_requests_from_config(config, secrets)?;
-    super::managed_files::validate_principals(
+    let validate = match principals {
+        super::managed_files::PlannedPrincipals::MustExist => {
+            super::managed_files::validate_principals
+        }
+        super::managed_files::PlannedPrincipals::CheckedByFilesStep => {
+            super::managed_files::validate_account_principals
+        }
+    };
+    validate(
         &files,
         &directories,
         cfg!(target_os = "linux").then_some(&accounts),
@@ -230,6 +239,7 @@ pub async fn plan(
     } else {
         None
     };
+    let mut firewall_policy = None;
     if let Some(mut firewall) = firewall {
         super::firewall::inspect_request(&mut firewall)?;
         let dependencies = plan
@@ -245,7 +255,8 @@ pub async fn plan(
         for resource in firewall_resources {
             plan.insert(resource)?;
         }
-        let policy_id = ResourceId::new("firewall", "linux");
+        let policy_id = firewall.policy_id();
+        firewall_policy = Some(policy_id.clone());
         let rule_ids = plan
             .ids()
             .filter(|id| id.kind == "firewall-rule")
@@ -271,9 +282,10 @@ pub async fn plan(
             .filter(|dependency| plan.contains(dependency))
             .cloned()
             .collect::<IndexSet<_>>();
-        let firewall = ResourceId::new("firewall", "linux");
-        if plan.contains(&firewall) {
-            dependencies.insert(firewall);
+        if let Some(firewall) = &firewall_policy
+            && plan.contains(firewall)
+        {
+            dependencies.insert(firewall.clone());
         }
         for dependency in request.explicit_dependencies() {
             if !plan.contains(dependency) {

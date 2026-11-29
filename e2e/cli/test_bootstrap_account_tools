@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+
+# e2e:writable-rootfs — creating the account writes to /etc, which the e2e
+# Docker sandbox mounts read-only by default
+
+# Runs as root in the CI container, or elsewhere with passwordless sudo.
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "skipping: bootstrap account tool tests require Linux"
+  exit 0
+fi
+if [[ "$(id -u)" == 0 ]]; then
+  as_root() { "$@"; }
+elif sudo -n true 2>/dev/null; then
+  as_root() { sudo "$@"; }
+else
+  echo "skipping: bootstrap account tool tests require root or passwordless sudo"
+  exit 0
+fi
+# the assertions run their commands in a new bash
+export -f as_root
+for command in useradd userdel groupadd groupdel; do
+  if ! command -v "$command" >/dev/null && [[ ! -x "/usr/sbin/$command" ]] && [[ ! -x "/sbin/$command" ]]; then
+    echo "skipping: bootstrap account tool tests require shadow-utils"
+    exit 0
+  fi
+done
+
+account="misebt$$"
+# Outside the test directory: the account must be able to run mise, and its
+# home lives where only it can read it.
+root="$(mktemp -d /tmp/mise-account-tools.XXXXXX)"
+chmod 0755 "$root"
+mkdir "$root/bin"
+cp "$(command -v mise)" "$root/bin/mise"
+chmod 0755 "$root/bin/mise"
+mise="$root/bin/mise"
+home="$root/home"
+data="$root/home/data"
+
+cleanup() {
+  as_root userdel --remove "$account" >/dev/null 2>&1 || true
+  as_root groupdel "$account" >/dev/null 2>&1 || true
+  as_root rm -rf "$root"
+}
+trap cleanup EXIT
+
+# The account cannot enter the directory bootstrap runs from.
+chmod 0700 "$PWD"
+
+cat <<EOF >mise.toml
+[bootstrap.groups.$account]
+system = true
+
+[bootstrap.users.$account]
+system = true
+group = "$account"
+home = "$home"
+shell = "/usr/bin/false"
+create_home = true
+
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { MISE_DATA_DIR = "$data" }
+EOF
+
+# Before the account exists, the dry run cannot check and says so.
+assert_contains "$mise bootstrap --only accounts,tools --dry-run --yes 2>&1" "would install jq@1.7.1 for $account"
+assert_fail "getent passwd $account"
+
+"$mise" bootstrap --only accounts --yes
+# The bootstrap user cannot read the account's home.
+as_root chmod 0700 "$home"
+"$mise" bootstrap --only tools --yes
+assert "as_root test -d $data/installs/jq/1.7.1 && echo ok" "ok"
+assert "as_root stat -c %U $data/installs/jq/1.7.1" "$account"
+
+assert_contains "$mise bootstrap status 2>&1" "$account: jq@1.7.1"
+assert_contains "$mise bootstrap status --json" '"state": "installed"'
+assert_contains "$mise bootstrap --only tools --dry-run --yes 2>&1" "tools for $account: already installed"
+
+# Values the account owns cannot be overridden.
+cat <<EOF >mise.toml
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { HOME = "/root" }
+EOF
+assert_fail "$mise bootstrap --only tools --yes" "cannot set HOME"

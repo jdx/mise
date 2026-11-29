@@ -9,6 +9,9 @@ repository = "https://github.com/jdx/mise"
 [dependencies]
 log = "0.4"
 reqwest = { version = "0.13", default-features = false }
+
+# The bundled-roots fallback (`with_bundled_roots`) only exists on these targets.
+[target.'cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))'.dependencies]
 webpki-root-certs = { version = "1", optional = true }
 
 [dev-dependencies]

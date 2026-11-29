@@ -176,7 +176,6 @@ jdx-tar = "1"
 jiff = "1"
 # rattler and packslip still take and return jiff 0.2 timestamps.
 jiff_0_2 = { package = "jiff", version = "0.2" }
-junction = "2"
 log = "0.4"
 minisign-verify = "0.3"
 miette = { version = "7", features = ["fancy"] }
@@ -187,7 +186,6 @@ notify = { version = "8", default-features = false, features = [
 num_cpus = "1"
 once_cell = "1"
 packslip = { version = "1.11.3", default-features = false }
-openssl = { version = "0.10", optional = true }
 path-absolutize = "4"
 petgraph = "0.8"
 phf = "0.14"
@@ -342,6 +340,9 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = [
 pretty_assertions = "1"
 test-log = "0.2"
 
+[target.'cfg(windows)'.dev-dependencies]
+junction = "2"
+
 [features]
 self_update = ["dep:self-replace", "dep:tar", "dep:zipsign-api"]
 default = ["native-tls", "vfox/vendored-lua", "self_update"]
@@ -398,7 +399,6 @@ ignored = [
   "gix",
   "built",
   "cfg_aliases",
-  "openssl",
   "phf_codegen",
   "rust-embed",
   "serde-saphyr", # Used by build.rs to read the aqua registry metadata.
