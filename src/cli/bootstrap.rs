@@ -2199,6 +2199,16 @@ impl Bootstrap {
             {
                 apply.dry_run = true;
             }
+            if self.dry_run
+                && let Commands::Macos(BootstrapMacos {
+                    command:
+                        BootstrapMacosCommands::CommandLineTools(BootstrapCommandLineTools {
+                            command: BootstrapCommandLineToolsCommands::Apply(apply),
+                        }),
+                }) = &mut command
+            {
+                apply.dry_run = true;
+            }
             return command.run().await;
         }
         if self.save_env {

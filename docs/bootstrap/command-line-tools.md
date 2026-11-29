@@ -37,8 +37,9 @@ the dialog does behind the scenes:
 1. It creates `/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress`,
    which makes `softwareupdate` offer the tools.
 2. It reads `softwareupdate --list` and picks a "Command Line Tools for Xcode"
-   label: a release rather than a beta, one marked recommended when there is
-   one, and of those the newest Xcode version.
+   label: a release rather than a beta (a beta only when no release is
+   offered), one marked recommended when there is one, and of those the
+   newest version.
 3. It runs `softwareupdate --install "<label>" --verbose`.
 4. It removes the marker file, even when the install fails.
 

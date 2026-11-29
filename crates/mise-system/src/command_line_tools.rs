@@ -143,40 +143,49 @@ impl Drop for Marker {
 struct Candidate {
     label: String,
     recommended: bool,
+    /// From the entry's `Version:` field when it has one, else from the label.
+    version: Vec<u64>,
 }
 
 /// The label to install from `softwareupdate --list` output: a release rather
 /// than a beta, one marked recommended when there is one, and of those the
-/// newest Xcode version.
+/// newest version.
 ///
 /// macOS 10.15 and later print `* Label: <label>` followed by a `Title:` line
-/// that says `Recommended: YES`; older releases print `   * <label>` followed
-/// by a description that ends in `[recommended]`.
+/// with `Version: <version>` and, for some entries, `Recommended: YES`; older
+/// releases print `   * <label>` followed by a description that ends in
+/// `[recommended]`.
 fn find_label(listing: &str) -> Option<String> {
     let mut candidates: Vec<Candidate> = vec![];
+    // whether the detail lines being read belong to a Command Line Tools entry
+    let mut in_tools_entry = false;
     for line in listing.lines() {
         let trimmed = line.trim();
         if let Some(entry) = trimmed.strip_prefix('*') {
             let label = entry.trim();
             let label = label.strip_prefix("Label:").unwrap_or(label).trim();
-            if label.starts_with("Command Line Tools") {
+            in_tools_entry = label.starts_with("Command Line Tools");
+            if in_tools_entry {
                 candidates.push(Candidate {
                     label: label.to_string(),
                     recommended: false,
+                    version: label_version(label),
                 });
             }
             continue;
         }
-        // a detail line belongs to the entry above it
+        if !in_tools_entry || trimmed.is_empty() {
+            continue;
+        }
         let Some(last) = candidates.last_mut() else {
             continue;
         };
-        if last.recommended || trimmed.is_empty() {
-            continue;
-        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("recommended: yes") || lower.contains("[recommended]") {
             last.recommended = true;
+        }
+        if let Some(version) = field_version(trimmed) {
+            last.version = version;
         }
     }
     let is_beta = |c: &Candidate| c.label.to_ascii_lowercase().contains("beta");
@@ -186,23 +195,40 @@ fn find_label(listing: &str) -> Option<String> {
     if candidates.iter().any(|c| c.recommended) {
         candidates.retain(|c| c.recommended);
     }
-    // ties keep the later entry, which softwareupdate lists as the newer one
+    // on a tie the first listed entry wins
     candidates
         .into_iter()
-        .max_by(|a, b| xcode_version(&a.label).cmp(&xcode_version(&b.label)))
+        .rev()
+        .max_by(|a, b| a.version.cmp(&b.version))
         .map(|c| c.label)
 }
 
-/// The numeric parts of the version after `Xcode-` in a label, such as
-/// `[16, 0]` for "Command Line Tools for Xcode-16.0". These labels are Apple's
-/// own and always dotted numbers; anything else sorts first.
-fn xcode_version(label: &str) -> Vec<u64> {
-    let Some((_, version)) = label.rsplit_once("Xcode-") else {
+/// The dotted number in a `Version: 16.0,` field of a `Title:` line.
+fn field_version(line: &str) -> Option<Vec<u64>> {
+    let (_, rest) = line.split_once("Version:")?;
+    let version = leading_version(rest.trim_start());
+    (!version.is_empty()).then_some(version)
+}
+
+/// The version in a label: the dotted number after the last "Xcode", as in
+/// "Command Line Tools for Xcode-16.0" or "Command Line Tools for Xcode 26.1-26.1".
+/// These labels are Apple's own and always dotted numbers; anything else
+/// sorts first.
+fn label_version(label: &str) -> Vec<u64> {
+    let Some((_, rest)) = label.rsplit_once("Xcode") else {
         return vec![];
     };
-    version
+    leading_version(rest.trim_start_matches(['-', ' ']))
+}
+
+/// The dotted integers at the start of `s`, such as `[16, 0]` for "16.0, Size".
+fn leading_version(s: &str) -> Vec<u64> {
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    s[..end]
         .split('.')
-        .map_while(|part| part.trim().parse().ok())
+        .map_while(|part| part.parse().ok())
         .collect()
 }
 
@@ -289,6 +315,38 @@ Software Update found the following new or updated software:
         assert_eq!(
             find_label(listing).as_deref(),
             Some("Command Line Tools beta 2 for Xcode-26.0")
+        );
+    }
+
+    #[test]
+    fn another_entry_does_not_mark_the_tools_recommended() {
+        // a recommended macOS update after the newer, unrecommended tools
+        let listing = format!(
+            "{SONOMA}* Label: macOS Sequoia 15.1-24B83\n\tTitle: macOS Sequoia 15.1, Version: 15.1, Size: 3105470KiB, Recommended: YES, Action: restart, \n"
+        );
+        assert_eq!(
+            find_label(&listing).as_deref(),
+            Some("Command Line Tools for Xcode-15.1")
+        );
+    }
+
+    #[test]
+    fn reads_the_version_of_current_labels() {
+        // newer releases spell the label "Xcode <version>-<version>" and list
+        // the newest first
+        let listing = "* Label: Command Line Tools for Xcode 26.1-26.1\n\
+                       \tTitle: Command Line Tools for Xcode 26.1, Version: 26.1, Size: 900000KiB, Recommended: YES, \n\
+                       * Label: Command Line Tools for Xcode 16.4-16.4\n\
+                       \tTitle: Command Line Tools for Xcode 16.4, Version: 16.4, Size: 800000KiB, Recommended: YES, \n";
+        assert_eq!(
+            find_label(listing).as_deref(),
+            Some("Command Line Tools for Xcode 26.1-26.1")
+        );
+        let without_titles = "* Label: Command Line Tools for Xcode 26.1-26.1\n\
+                              * Label: Command Line Tools for Xcode 16.4-16.4\n";
+        assert_eq!(
+            find_label(without_titles).as_deref(),
+            Some("Command Line Tools for Xcode 26.1-26.1")
         );
     }
 
