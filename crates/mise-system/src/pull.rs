@@ -774,6 +774,54 @@ fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -
     Ok(resolved)
 }
 
+/// The directory a pinned local repository names, or `None` for a URL or an
+/// scp-style address.
+pub fn local_repository_path(repository: &str) -> Option<PathBuf> {
+    if let Some(path) = repository.strip_prefix("file://") {
+        return Some(PathBuf::from(path));
+    }
+    Path::new(repository)
+        .is_absolute()
+        .then(|| PathBuf::from(repository))
+}
+
+/// As root, a local repository must be root's alone. Fetching from a path
+/// runs `git upload-pack` in that repository, before any signature is
+/// checked, and it reads the repository's own config: whoever could edit
+/// that could choose what root runs.
+#[cfg(unix)]
+pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let Some(repo) = local_repository_path(&pin.repository) else {
+        return Ok(());
+    };
+    check_root_only_path(&repo)?;
+    let dot_git = repo.join(".git");
+    let git_dir = match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => dot_git,
+        Ok(_) => bail!(
+            "refusing {}: it points to a Git directory elsewhere; pin a plain or bare repository",
+            dot_git.display()
+        ),
+        Err(_) => repo,
+    };
+    check_root_only_path(&git_dir)?;
+    for name in ["config", "config.worktree", "commondir"] {
+        let path = git_dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            check_root_only_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_local_repository_root_owned(_pin: &Pin) -> Result<()> {
+    Ok(())
+}
+
 /// [`check_root_only_path`] for a file that must not itself be a link.
 #[cfg(unix)]
 pub fn check_root_only_file(path: &Path) -> Result<()> {
@@ -1289,8 +1337,9 @@ pub fn systemd_units(pin: &Pin, paths: &Paths) -> (String, String) {
          \n\
          [Service]\n\
          Type=oneshot\n\
+         # a run stops itself after 4h; this stops one that cannot, since\n\
          # a hung run would hold the lock, and stall uninstall, forever\n\
-         TimeoutStartSec=4h\n\
+         TimeoutStartSec=4h10min\n\
          TimeoutStopSec=90s\n\
          ExecStart={exec}\n\
          WorkingDirectory={dir}\n\
@@ -1343,6 +1392,20 @@ pub fn installed_service_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_local_repository_paths() {
+        assert_eq!(
+            local_repository_path("/srv/fleet"),
+            Some(PathBuf::from("/srv/fleet"))
+        );
+        assert_eq!(
+            local_repository_path("file:///srv/fleet"),
+            Some(PathBuf::from("/srv/fleet"))
+        );
+        assert_eq!(local_repository_path("git@github.com:example/fleet"), None);
+        assert_eq!(local_repository_path(PINNED), None);
+    }
 
     /// macOS's `/etc` is a root-owned link to `/private/etc`.
     #[cfg(target_os = "macos")]

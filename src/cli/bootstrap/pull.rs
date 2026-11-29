@@ -304,6 +304,9 @@ impl BootstrapPullInstall {
             // the state goes first, so whatever is left behind is a checkout
             // whose origin the next install sees is not the pinned one
             remove_path(&paths.state())?;
+            // the old repository's record would report a commit this host
+            // no longer follows
+            remove_path(&paths.last_applied())?;
             remove_path(&paths.checkout())?;
         }
         info!(
@@ -684,6 +687,54 @@ impl BootstrapPullUninstall {
     }
 }
 
+/// How long a run may take. launchd has no limit of its own, and a hung
+/// fetch or bootstrap would hold the lock, so every later run would skip.
+const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+
+/// Ends the run once `limit` has passed: records the timeout in the state
+/// and the log, then kills the run and, when it leads its process group as
+/// a service does, the commands it started. The lock goes with the process.
+#[cfg(unix)]
+fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: u64) {
+    let paths = paths.clone();
+    let log = log.file.try_clone().ok().map(|file| RunLog { file });
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let message = format!(
+            "the run did not finish within {} hours; stopping it",
+            limit.as_secs() / 3600
+        );
+        if let Some(mut log) = log {
+            log.line(&message);
+        }
+        if let Ok(mut state) = State::load(&paths) {
+            let now = pull::now_secs();
+            state.last_run = Some(RunRecord {
+                started_at: pull::rfc3339(started),
+                finished_at: pull::rfc3339(now),
+                outcome: Outcome::Failed,
+                commit: None,
+            });
+            state.last_error = Some(ErrorRecord {
+                at: pull::rfc3339(now),
+                outcome: Outcome::Failed,
+                commit: None,
+                message,
+            });
+            let _ = state.save(&paths);
+        }
+        use nix::sys::signal::{Signal, kill, killpg};
+        use nix::unistd::{getpgrp, getpid};
+        // run by hand from a pipeline, the group is not the run's own: stop
+        // only the run then, which still frees the lock
+        let _ = if getpgrp() == getpid() {
+            killpg(getpgrp(), Signal::SIGKILL)
+        } else {
+            kill(getpid(), Signal::SIGKILL)
+        };
+    });
+}
+
 /// Writes timestamped lines to `pull.log` and to stderr.
 struct RunLog {
     file: std::fs::File,
@@ -713,6 +764,7 @@ impl BootstrapPullRun {
         let pin = Pin::load(&paths)?;
         pin.validate()?;
         pull::check_signers_root_owned(&paths, &pin)?;
+        pull::check_local_repository_root_owned(&pin)?;
         pull::load_allowed_signers(&paths, &pin)?;
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
@@ -729,6 +781,8 @@ impl BootstrapPullRun {
                 "not running as root: parts that need root will try sudo, which fails without a terminal",
             );
         }
+        #[cfg(unix)]
+        stop_after(RUN_LIMIT, &paths, &log, started);
         let result = self.attempt(&pin, &paths, &mut state, &mut log);
         let (outcome, commit, error) = match &result {
             Ok((outcome, commit)) => (*outcome, commit.clone(), None),

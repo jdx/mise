@@ -79,6 +79,11 @@ sudo install -o root -m 755 ~/.local/bin/mise /usr/local/libexec/mise
 sudo /usr/local/libexec/mise bootstrap pull install --repo ... --allowed-signers ...
 ```
 
+A local `--repo` path must be root's alone, like the mise executable: Git
+reads the source repository's own config when it fetches from it, before any
+signature is checked. A run refuses a local repository, its Git directory, or
+its `config` that another user owns or can write.
+
 Fetching a private repository uses root's Git credentials, such as a deploy
 key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
@@ -107,6 +112,10 @@ that call `sudo`, run directly and never ask for a password. Anything that
 would still prompt, such as a missing
 [secret input](/bootstrap/secrets.html), fails instead, so make the values
 available on the host.
+
+A run that takes longer than 4 hours, such as one stuck on a fetch or a hung
+bootstrap step, stops itself and the commands it started, and records the
+timeout as its error.
 
 A run applies a commit only when it is new. To apply the current commit again,
 for example after fixing something on the host by hand, run
@@ -183,8 +192,8 @@ The pull directory holds:
 `install` waits for a run in progress to finish. Run `install` again to
 change the ref, the signers, the environments, or the interval. The new pin
 and its signers take effect together, because the pin names its signers file
-by digest. A different `--repo` also discards the checkout and the run state,
-and the new repository starts from its head.
+by digest. A different `--repo` also discards the checkout, the run state, and
+`last-applied.json`, and the new repository starts from its head.
 
 ```sh
 sudo mise bootstrap pull uninstall
@@ -250,7 +259,8 @@ The design follows from that:
   as `/var` on macOS, is followed only when root owns it, and every directory
   its target passes through is checked the same way. The pin and
   signers file cannot be links themselves. The same applies to the mise
-  executable at `install`.
+  executable at `install`, and to a local repository and its Git config at
+  each run.
 - **Root-owned tools.** As root, `git`, `ssh-keygen`, and the `ssh` that Git
   starts come only from `PATH` directories that root alone can change. A
   user-owned `/opt/homebrew/bin` is skipped, so nobody can plant a `git` that

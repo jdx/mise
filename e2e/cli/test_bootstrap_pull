@@ -141,6 +141,7 @@ assert_fail "$pull_run" "pull mode never follows a changed URL"
 assert_contains "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --dry-run" "would discard the checkout and run state"
 assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_fail "test -e '$dir/state.json'"
+assert_fail "test -e '$dir/last-applied.json'"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v7"
 
