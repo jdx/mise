@@ -171,7 +171,10 @@ async fn verify_subject(
     // exception is a body that does not parse as JSON, such as the `OK` npm has
     // served for some releases whose metadata advertises attestations: that
     // is the registry serving none, as a 404 is, and whoever could forge it
-    // could forge the 404 too.
+    // could forge the 404 too. A body too large to read is refused first, so
+    // it never reaches that exception.
+    mise_util::http::ensure_json_values_bounded(body.as_bytes())
+        .map_err(|e| eyre::eyre!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
     let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
         Ok(response) => response,
         Err(_) if is_not_json(body.as_bytes()) => {
