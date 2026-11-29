@@ -6,6 +6,7 @@ description: "Install the Xcode Command Line Tools if they are missing"
 # `mise bootstrap macos command-line-tools apply`
 
 - **Usage:** `mise bootstrap macos command-line-tools apply [-n --dry-run]`
+- **Effect:** modifies state
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Install the Xcode Command Line Tools if they are missing

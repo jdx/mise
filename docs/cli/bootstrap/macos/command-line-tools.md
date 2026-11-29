@@ -6,6 +6,7 @@ description: "Install the Xcode Command Line Tools without the GUI dialog"
 # `mise bootstrap macos command-line-tools`
 
 - **Usage:** `mise bootstrap macos command-line-tools <SUBCOMMAND>`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Install the Xcode Command Line Tools without the GUI dialog

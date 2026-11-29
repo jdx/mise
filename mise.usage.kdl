@@ -785,7 +785,7 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
     cmd __inspect-firewall-plan hide=#true effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd __install-command-line-tools hide=#true {
+    cmd __install-command-line-tools hide=#true effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __service-exec hide=#true help="Run a user service that carries an environment (Windows, internal)" {
@@ -1634,7 +1634,7 @@ Preferences come from `[bootstrap.settings.macos]`, LaunchAgents from
 `[bootstrap.macos] command_line_tools`.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd command-line-tools subcommand_required=#true help="Install the Xcode Command Line Tools without the GUI dialog" {
+        cmd command-line-tools subcommand_required=#true help="Install the Xcode Command Line Tools without the GUI dialog" effect=read {
             long_help #"""
 Install the Xcode Command Line Tools without the GUI dialog
 
@@ -1648,13 +1648,13 @@ with `softwareupdate`, as root, so it works over SSH where
 `xcode-select --install` would open a dialog nobody can click.
 """#
             flag "-h --help" help="Print help" action=help builtin=#true
-            cmd apply help="Install the Xcode Command Line Tools if they are missing" {
+            cmd apply help="Install the Xcode Command Line Tools if they are missing" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-h --help" help="Print help" action=help builtin=#true
                 example "mise bootstrap macos command-line-tools apply --dry-run" help="Say whether the tools would be installed"
                 example "mise bootstrap macos command-line-tools apply"
             }
-            cmd status help="Show whether the Xcode Command Line Tools are installed" {
+            cmd status help="Show whether the Xcode Command Line Tools are installed" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if the tools are not installed"
                 flag "-h --help" help="Print help" action=help builtin=#true

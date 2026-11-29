@@ -6,6 +6,7 @@ description: "Show whether the Xcode Command Line Tools are installed"
 # `mise bootstrap macos command-line-tools status`
 
 - **Usage:** `mise bootstrap macos command-line-tools status [-J --json] [--missing]`
+- **Effect:** read-only
 - **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Show whether the Xcode Command Line Tools are installed
