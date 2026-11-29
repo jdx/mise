@@ -605,6 +605,11 @@ fn test_ends_in_pipe() {
     assert!(ends_in_pipe("(a & b) | c"));
     // The block is the right side of the pipe, so what follows it is piped too.
     assert!(ends_in_pipe("a | (b & c)"));
+    // The `&` of a handle redirect separates nothing.
+    assert!(ends_in_pipe("a | b 2>&1"));
+    assert!(ends_in_pipe("a | b 2>>&1"));
+    assert!(ends_in_pipe("a | b 0<&3"));
+    assert!(!ends_in_pipe("a | b 2>&1 & c"));
     assert!(!ends_in_pipe("a"));
     assert!(!ends_in_pipe("a || b"));
     assert!(!ends_in_pipe("a | b & c"));

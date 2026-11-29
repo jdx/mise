@@ -375,7 +375,8 @@ fn last_cmd_segment(line: &str) -> &str {
 }
 
 /// Whether text appended to `line` would be part of a pipe: the last `&`, `&&`, `||` or `|` that
-/// is neither inside double quotes nor escaped with `^` is a single `|`. A parenthesized block
+/// is neither inside double quotes nor escaped with `^` is a single `|`. The `&` of a handle
+/// redirect (`2>&1`, `<&3`) is not a separator. A parenthesized block
 /// counts as one command, so a separator inside it does not decide this.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ends_in_pipe(line: &str) -> bool {
@@ -393,6 +394,10 @@ fn ends_in_pipe(line: &str) -> bool {
             '(' => outer.push(std::mem::take(&mut piped)),
             ')' => piped = outer.pop().unwrap_or(false),
             '|' => piped = chars.next_if_eq(&'|').is_none(),
+            // `2>&1` and `<&3` duplicate a handle: that `&` separates nothing.
+            '>' | '<' => {
+                chars.next_if_eq(&'&');
+            }
             '&' => {
                 chars.next_if_eq(&'&');
                 piped = false;
