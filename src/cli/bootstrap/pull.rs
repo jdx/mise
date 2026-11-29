@@ -689,6 +689,7 @@ impl BootstrapPullUninstall {
 
 /// How long a run may take. launchd has no limit of its own, and a hung
 /// fetch or bootstrap would hold the lock, so every later run would skip.
+#[cfg(unix)]
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
 /// Ends the run once `limit` has passed. It records the timeout in the state
@@ -707,6 +708,9 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
     {
         warn!("bootstrap pull: could not start a process group: {err}");
     }
+    // without a group of its own, a group kill would reach whatever started
+    // the run
+    let own_group = getpgrp() == getpid();
     let paths = paths.clone();
     let log = log.file.try_clone().ok().map(|file| RunLog { file });
     std::thread::spawn(move || {
@@ -753,7 +757,11 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
         }
         // the run is stuck, in a fetch or in Git: this record stands, and
         // nothing was checked out that needs restoring
-        let _ = killpg(getpgrp(), Signal::SIGKILL);
+        let _ = if own_group {
+            killpg(getpgrp(), Signal::SIGKILL)
+        } else {
+            kill(getpid(), Signal::SIGKILL)
+        };
     });
 }
 
