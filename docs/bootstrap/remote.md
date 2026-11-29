@@ -434,7 +434,10 @@ are checked four at a time; change that with `--jobs`.
 
 It exits with status 1 when a host is unreachable, cannot be checked, or has
 pending changes, so a scheduled job can alert on it. A host whose only
-problem is `unknown` resources does not fail. Pass `--no-fail` to always exit 0.
+problem is `unknown` resources does not fail. Pass `--no-fail` to exit 0
+whatever the hosts report; an error before any host is checked, such as `ssh`
+or `tar` missing on this machine, still fails. A host that takes longer than
+`--timeout` seconds (default 600) is reported as failed.
 
 ## Adopt a configuration repository on a host {#private-configuration-repositories}
 
@@ -537,10 +540,12 @@ For each host, mise:
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
-The remote `mise bootstrap` also receives the source directory's Git commit,
-whether it had uncommitted changes, and your `user@host`, which it keeps in its
-[last-applied record](/bootstrap.html#last-applied). Nothing else about this
-machine is sent.
+The remote `mise bootstrap` also receives the source's Git commit and your
+`user@host`, which it keeps in its
+[last-applied record](/bootstrap.html#last-applied). For a local source it also
+receives whether the checkout had uncommitted changes; with `--adopt` it gets
+the adopted revision, without a dirty flag. Nothing else about this machine is
+sent.
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails

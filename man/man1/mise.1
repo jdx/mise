@@ -3018,6 +3018,12 @@ How many hosts to check at once
 \fIDefault: \fR4
 .RE
 .TP
+\fB\-\-timeout\fR \fI<SECONDS>\fR
+Give up on a host after this many seconds, counted from connecting
+.RS
+\fIDefault: \fR600
+.RE
+.TP
 \fB\-J, \-\-json\fR
 Output in JSON format
 .TP
@@ -3411,8 +3417,8 @@ kind. The record is kept in `/var/db/mise/bootstrap/last\-applied.json`
 (macOS) or `/var/lib/mise/bootstrap/last\-applied.json` (Linux) when mise
 can write there without a password prompt, and in
 `$MISE_STATE_DIR/bootstrap/last\-applied.json` otherwise; the newer is
-shown. With `\-\-json`, prints `null` when there is none. Config is not
-loaded.
+shown. With `\-\-json`, prints `null` when there is none. No bootstrap
+configuration is read or checked.
 .TP
 \fB\-\-missing\fR
 Exit with status 1 if anything differs from the config (all entries are still listed)

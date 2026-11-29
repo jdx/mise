@@ -43,6 +43,9 @@ other parts it does not plan are not checked for drift.
 - **`-j --jobs <N>`** — How many hosts to check at once
 
   **Default:** `4`
+- **`--timeout <SECONDS>`** — Give up on a host after this many seconds, counted from connecting
+
+  **Default:** `600`
 - **`-J --json`** — Output in JSON format
 - **`--no-fail`** — Exit 0 even when a host is unreachable or has drifted
 - **`-h --help`** — Print help

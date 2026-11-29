@@ -298,9 +298,10 @@ mise bootstrap status --last-applied --json
 The record holds the mise version, the time, the user who applied it, the
 selected config environments, a hash of the loaded config files, the parts
 named by `--only` or `--skip`, and resource counts per kind (changed,
-unchanged, and unknown) from the plan taken just before the run. A remote run
-adds the source's Git commit, whether the checkout was dirty, and the
-`user@host` that started it. It never holds secrets or file contents. A dry
+unchanged, and unknown) from the plan taken just before the run. A run that
+skips `files` has no counts, because taking that plan renders file templates.
+A remote run adds the source's Git commit, whether a local checkout was dirty,
+and the `user@host` that started it. It never holds secrets or file contents. A dry
 run or a failed run writes nothing.
 
 mise writes it to a root-owned file when it can do so without a password

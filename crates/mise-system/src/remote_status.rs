@@ -21,6 +21,9 @@ pub struct HostStatus {
     pub mise_version: Option<String>,
     pub local_mise_version: String,
     pub last_applied: Option<LastApplied>,
+    /// Why the record could not be read, for example from an older mise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_applied_error: Option<String>,
     pub drift: Option<Drift>,
 }
 
@@ -189,6 +192,7 @@ impl HostStatus {
                 parts.push(format!("by {}", record.applied_by()));
                 parts.join(" ")
             }
+            None if self.last_applied_error.is_some() => "unavailable".to_string(),
             None if self.reachable => "never".to_string(),
             None => "-".to_string(),
         };
@@ -334,6 +338,11 @@ mod tests {
             vec!["jdx-mini-m4", "ok", "2026.11.5", "never", "clean"]
         );
         assert!(!clean.is_failure());
+        let unreadable = HostStatus {
+            last_applied_error: Some("unknown flag --last-applied".to_string()),
+            ..clean.clone()
+        };
+        assert_eq!(unreadable.row(now)[3], "unavailable");
 
         let unreachable = HostStatus {
             name: "gone".to_string(),

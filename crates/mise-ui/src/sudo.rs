@@ -99,20 +99,44 @@ pub fn set_inspection_without_prompt(on: bool) {
 /// because a rule may allow `sudo -n true` without allowing mise's helper.
 pub fn prompts_disabled() -> bool {
     NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed)
+        || NO_PROMPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
-/// Run `f` with [`prompts_disabled`] on, restoring the previous state after.
+/// Open [`without_prompt`] scopes; prompts stay off until the last one ends.
+static NO_PROMPT_SCOPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run `f` with [`prompts_disabled`] on. Scopes nest, also across threads.
 pub fn without_prompt<T>(f: impl FnOnce() -> T) -> T {
-    let previous = NO_PROMPT_INSPECTION.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let result = f();
-    NO_PROMPT_INSPECTION.store(previous, std::sync::atomic::Ordering::Relaxed);
-    result
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            NO_PROMPT_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    NO_PROMPT_SCOPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _scope = Scope;
+    f()
 }
 
 /// Whether an inspection that needs root should be reported as unknown
 /// rather than run, under [`set_inspection_without_prompt`].
 pub fn inspection_needs_prompt() -> bool {
-    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed) && !elevates_without_prompt()
+    NO_PROMPT_INSPECTION.load(std::sync::atomic::Ordering::Relaxed) && !can_try_without_prompt()
+}
+
+/// Whether an elevated command is worth trying under [`prompts_disabled`]:
+/// it runs as `sudo -n` (or with doas/run0's flag) and a refusal comes back
+/// as [`PasswordRequired`], so a rule that allows only mise's helper works.
+fn can_try_without_prompt() -> bool {
+    if is_root() {
+        return true;
+    }
+    if elevation_disabled() || !Settings::get().system_packages.sudo {
+        return false;
+    }
+    let elevator = elevator();
+    (is_sudo(&elevator) || noninteractive_flag(&elevator).is_some())
+        && mise_util::file::which(&elevator).is_some()
 }
 
 /// Whether this process can run a command as root without anyone typing a
@@ -426,7 +450,10 @@ pub fn run_with_reader(
 /// Stderr remains attached to the terminal for sudo prompts and diagnostics.
 pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>> {
     let argv = argv(program, args);
-    ensure_stdin_elevation_available()?;
+    if !prompts_disabled() {
+        // without prompts the command itself says whether it needs a password
+        ensure_stdin_elevation_available()?;
+    }
     let _progress_pause = pause_progress_for_child();
     log::info!("$ {}", argv.join(" "));
     // without prompts, keep the elevator's stderr to tell its refusal apart

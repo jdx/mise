@@ -117,3 +117,7 @@ assert_succeed "mise bootstrap remote status box --no-fail --json | jq -e '.[0].
 assert_fail "mise bootstrap remote status --all"
 assert_succeed "mise bootstrap remote status --all --no-fail --json | jq -e 'map(.reachable) == [true, false]'"
 assert_contains "mise bootstrap remote status --no-fail" "unreachable"
+
+# a run that skips files takes no plan, so it records no counts
+assert_succeed "mise bootstrap --yes --only packages"
+assert_succeed "mise bootstrap status --last-applied --json | jq -e '.only == [\"packages\"] and (.steps | length) == 0'"

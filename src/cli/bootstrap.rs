@@ -627,6 +627,15 @@ mod last_applied_record {
     ) {
         let config_hash =
             system::last_applied::config_hash(config.config_files.keys().map(PathBuf::as_path));
+        if skip.contains(&BootstrapPart::Files) {
+            // the plan renders [bootstrap.files] templates, which may run
+            // commands with exec(); a run that skips files never renders them
+            *CAPTURED.lock().unwrap() = Some(Captured {
+                steps: Default::default(),
+                config_hash,
+            });
+            return;
+        }
         crate::ui::sudo::set_inspection_without_prompt(true);
         let mut plan =
             system::resources::plan(config, secrets, !skip.contains(&BootstrapPart::Firewall))
@@ -828,8 +837,8 @@ struct BootstrapStatus {
     /// (macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
     /// can write there without a password prompt, and in
     /// `$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
-    /// shown. With `--json`, prints `null` when there is none. Config is not
-    /// loaded.
+    /// shown. With `--json`, prints `null` when there is none. No bootstrap
+    /// configuration is read or checked.
     #[usage(long, verbatim_doc_comment)]
     last_applied: bool,
 
@@ -1629,6 +1638,10 @@ struct BootstrapRemoteStatus {
         default = "4"
     )]
     jobs: usize,
+
+    /// Give up on a host after this many seconds, counted from connecting
+    #[usage(long, value_name = "SECONDS", default_value_t = 600, default = "600")]
+    timeout: u64,
 
     /// Output in JSON format
     #[usage(long, short = 'J')]
@@ -4964,6 +4977,9 @@ impl BootstrapRemoteStatus {
         if self.jobs == 0 {
             bail!("--jobs must be greater than zero");
         }
+        if self.timeout == 0 {
+            bail!("--timeout must be greater than zero");
+        }
         let config = Config::get().await?;
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
@@ -4993,8 +5009,9 @@ impl BootstrapRemoteStatus {
             );
         }
         let connect_timeout = self.connect_timeout;
+        let timeout = std::time::Duration::from_secs(self.timeout);
         let statuses = futures_util::stream::iter(selected.values())
-            .map(|host| system::remote::status(host, connect_timeout))
+            .map(|host| system::remote::status(host, connect_timeout, timeout))
             .buffered(self.jobs)
             .collect::<Vec<_>>()
             .await

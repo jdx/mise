@@ -412,6 +412,7 @@ pub async fn run(
 pub async fn status(
     host: &RemoteHost,
     connect_timeout: u16,
+    timeout: std::time::Duration,
 ) -> Result<super::remote_status::HostStatus> {
     use super::remote_status::{Drift, HostStatus};
     let mut report = HostStatus {
@@ -446,70 +447,77 @@ pub async fn status(
         quiet: true,
     };
     let mut staging = None;
+    // a remote command that stalls without output would hold the check
+    // forever; dropping it on the deadline kills its ssh
     let result = interruptible(async {
-        let path = session
-            .output_async(&["sh", "-c", staging_creation_script()])
+        tokio::time::timeout(timeout, async {
+            let path = session
+                .output_async(&["sh", "-c", staging_creation_script()])
+                .await?
+                .trim()
+                .to_string();
+            validate_staging_path(&path)?;
+            staging = Some(path.clone());
+            report.reachable = true;
+            report.mise_version = installed_mise_version(&session).await;
+            let project = format!("{path}/project");
+            session
+                .status_async(&["mkdir", "-p", &project], false)
+                .await?;
+            upload_source(&session, &tar, &project).await?;
+            let mise = provision_mise(
+                &session,
+                &path,
+                &project,
+                true,
+                &mut RemoteArtifactResolver::default(),
+            )
             .await?
-            .trim()
-            .to_string();
-        validate_staging_path(&path)?;
-        staging = Some(path.clone());
-        report.reachable = true;
-        report.mise_version = installed_mise_version(&session).await;
-        let project = format!("{path}/project");
-        session
-            .status_async(&["mkdir", "-p", &project], false)
-            .await?;
-        upload_source(&session, &tar, &project).await?;
-        let mise = provision_mise(
-            &session,
-            &path,
-            &project,
-            true,
-            &mut RemoteArtifactResolver::default(),
-        )
-        .await?
-        .path;
-        report.last_applied = match session
-            .output_async(&[
-                &mise,
-                "--no-config",
-                "bootstrap",
-                "status",
-                "--last-applied",
-                "--json",
-            ])
-            .await
-            .and_then(|output| Ok(serde_json::from_str(output.trim())?))
-        {
-            Ok(record) => record,
-            Err(error) => {
-                debug!("no last-applied record from {}: {error:#}", host.name);
-                None
-            }
-        };
-        let mut argv = bootstrap_env(&session, &path, &project, true)?;
-        argv.extend([
-            mise,
-            "--cd".to_string(),
-            project,
-            "bootstrap".to_string(),
-            "plan".to_string(),
-            "--json".to_string(),
-            "--unprivileged".to_string(),
-        ]);
-        let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
-        report.drift = Some(
-            match session
-                .output_limited_async(&argv, SshSession::PLAN_OUTPUT_LIMIT)
+            .path;
+            report.last_applied = match session
+                .output_async(&[
+                    &mise,
+                    "--no-config",
+                    "bootstrap",
+                    "status",
+                    "--last-applied",
+                    "--json",
+                ])
                 .await
-                .and_then(|output| Drift::from_plan_json(&output))
+                .and_then(|output| Ok(serde_json::from_str(output.trim())?))
             {
-                Ok(drift) => drift,
-                Err(error) => Drift::failed(format!("{error:#}")),
-            },
-        );
-        Ok(())
+                Ok(record) => record,
+                Err(error) => {
+                    debug!("no last-applied record from {}: {error:#}", host.name);
+                    report.last_applied_error = Some(format!("{error:#}"));
+                    None
+                }
+            };
+            let mut argv = bootstrap_env(&session, &path, &project, true)?;
+            argv.extend([
+                mise,
+                "--cd".to_string(),
+                project,
+                "bootstrap".to_string(),
+                "plan".to_string(),
+                "--json".to_string(),
+                "--unprivileged".to_string(),
+            ]);
+            let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            report.drift = Some(
+                match session
+                    .output_limited_async(&argv, SshSession::PLAN_OUTPUT_LIMIT)
+                    .await
+                    .and_then(|output| Drift::from_plan_json(&output))
+                {
+                    Ok(drift) => drift,
+                    Err(error) => Drift::failed(format!("{error:#}")),
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| bail!("timed out after {}s", timeout.as_secs()))
     })
     .await;
     let checked = result.is_ok();

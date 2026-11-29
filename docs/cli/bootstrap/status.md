@@ -33,8 +33,8 @@ still lists every entry.
   (macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
   can write there without a password prompt, and in
   `$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
-  shown. With `--json`, prints `null` when there is none. Config is not
-  loaded.
+  shown. With `--json`, prints `null` when there is none. No bootstrap
+  configuration is read or checked.
 - **`--missing`** — Exit with status 1 if anything differs from the config (all entries are still listed)
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help

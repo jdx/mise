@@ -2271,6 +2271,9 @@ other parts it does not plan are not checked for drift.
             flag "-j --jobs" help="How many hosts to check at once" default="4" {
                 arg <N>
             }
+            flag --timeout help="Give up on a host after this many seconds, counted from connecting" default="600" {
+                arg <SECONDS>
+            }
             flag "-J --json" help="Output in JSON format"
             flag --no-fail help="Exit 0 even when a host is unreachable or has drifted"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -2462,8 +2465,8 @@ kind. The record is kept in `/var/db/mise/bootstrap/last-applied.json`
 (macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
 can write there without a password prompt, and in
 `$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
-shown. With `--json`, prints `null` when there is none. Config is not
-loaded.
+shown. With `--json`, prints `null` when there is none. No bootstrap
+configuration is read or checked.
 """#
         }
         flag --missing help="Exit with status 1 if anything differs from the config (all entries are still listed)"
