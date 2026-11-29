@@ -269,7 +269,7 @@ pub fn apply(indexing: bool, dry_run: bool, yes: bool) -> Result<bool> {
             crate::managed_files::PrivilegedAction::SetSpotlightIndexing { enabled: indexing },
         ],
     }
-    .apply()?;
+    .run()?;
     info!("spotlight: turned indexing {}", on_off(indexing));
     Ok(true)
 }

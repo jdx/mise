@@ -523,6 +523,69 @@ pub(crate) async fn apply_launchd_with_report(
     })
 }
 
+/// Apply `[bootstrap.macos.launchd.daemons]` entries that are missing,
+/// changed, or not loaded, leaving those that wait for a `requires_paths`
+/// entry. Inert off-macOS. `accounts` and `allow_pending_accounts` decide
+/// whether a daemon's `user` and `group` may be ones this run creates.
+pub(crate) async fn apply_launchd_daemons_with_report(
+    daemons: Vec<system::launchd_daemons::LaunchdDaemonRequest>,
+    accounts: Option<&system::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<BootstrapApplyReport> {
+    use crate::system::launchd;
+    use crate::system::launchd_daemons::{self, LaunchdDaemonState};
+    if daemons.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    if !launchd::is_available() {
+        let reason = launchd::unavailable_reason();
+        debug!("launchd: skipping daemons, {reason}");
+        return Ok(BootstrapApplyReport {
+            needs_follow_up: false,
+            skipped_reason: Some(reason),
+        });
+    }
+    launchd_daemons::validate_principals(&daemons, accounts, allow_pending_accounts)?;
+    let statuses = launchd_daemons::status(&daemons).await?;
+    let mut loaded = 0;
+    let mut targets = vec![];
+    for status in statuses {
+        match &status.state {
+            LaunchdDaemonState::Loaded => loaded += 1,
+            LaunchdDaemonState::Waiting(path) => info!(
+                "launchd: daemon {} waits for {}",
+                status.request,
+                path.display()
+            ),
+            _ => targets.push(status),
+        }
+    }
+    if loaded > 0 {
+        info!("launchd: {loaded} daemon(s) already loaded");
+    }
+    if targets.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    let list = targets
+        .iter()
+        .map(|s| s.request.to_string())
+        .collect::<Vec<_>>();
+    if !dry_run && !yes && console::user_attended_stderr() {
+        let msg = format!("launchd: install/load daemons {}?", list.join(", "));
+        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+            info!("launchd: skipped");
+            return Ok(BootstrapApplyReport::default());
+        }
+    }
+    launchd_daemons::apply(targets, dry_run).await?;
+    if !dry_run {
+        info!("launchd: installed/loaded daemons {}", list.join(", "));
+    }
+    Ok(BootstrapApplyReport::default())
+}
+
 /// Apply `[bootstrap.linux.systemd.units]` entries that are missing, changed,
 /// or inactive. Inert off-Linux.
 pub(crate) async fn apply_systemd(
