@@ -2,7 +2,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::request_exit;
 use crate::shell::ShellType;
-use crate::task::{Task, parse_task_usage_field};
+use crate::task::{Task, TaskTemplateExtras, parse_task_usage_field};
 use crate::tera::{TeraEngine, contains_template_syntax, get_tera, render_str};
 use eyre::{Context, Result};
 use heck::ToSnakeCase;
@@ -49,8 +49,8 @@ fn is_changed_since(path: &Path, baseline: SystemTime) -> bool {
 
 pub(super) struct TaskScriptParser {
     dir: Option<PathBuf>,
-    /// Extra vars to inject into the tera context (for monorepo task vars resolution)
-    extra_vars: Option<IndexMap<String, String>>,
+    /// Vars and tools the run adds to the tera context
+    extras: TaskTemplateExtras,
     /// Marker left by the task's last successful run, used by
     /// `task_source_files(only_changed=true)`. Stored as a path rather than a
     /// timestamp so a template that never asks for filtering costs no syscall.
@@ -65,7 +65,7 @@ impl TaskScriptParser {
     pub(super) fn new(dir: Option<PathBuf>) -> Self {
         TaskScriptParser {
             dir,
-            extra_vars: None,
+            extras: TaskTemplateExtras::default(),
             baseline: None,
             run_shell: None,
         }
@@ -76,8 +76,8 @@ impl TaskScriptParser {
         self
     }
 
-    pub(super) fn with_extra_vars(mut self, vars: IndexMap<String, String>) -> Self {
-        self.extra_vars = Some(vars);
+    pub(super) fn with_extras(mut self, extras: TaskTemplateExtras) -> Self {
+        self.extras = extras;
         self
     }
 
@@ -90,9 +90,13 @@ impl TaskScriptParser {
         get_tera(self.dir.as_deref())
     }
 
-    /// Inject extra vars (from monorepo task config hierarchy) into the tera context
-    fn inject_extra_vars(&self, tera_ctx: &mut tera::Context) {
-        if let Some(extra_vars) = &self.extra_vars {
+    /// Inject the run's extras into the tera context: vars from a monorepo task's config
+    /// hierarchy, and the `tools` of the toolset the task runs with (#16234)
+    fn inject_extras(&self, tera_ctx: &mut tera::Context) {
+        if let Some(tools) = &self.extras.tools {
+            tera_ctx.insert("tools", tools);
+        }
+        if let Some(extra_vars) = &self.extras.vars {
             // Merge extra_vars (base config-level vars from the config hierarchy) with any
             // vars already set in the context by task.tera_ctx() (which includes per-task
             // vars). Per-task vars take precedence over config-level vars.
@@ -822,7 +826,7 @@ impl TaskScriptParser {
 
         let (mut tera, arg_order, input_args, input_flags) = self.setup_tera_for_spec_parsing(task);
         let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-        self.inject_extra_vars(&mut tera_ctx);
+        self.inject_extras(&mut tera_ctx);
         tera_ctx.insert("env", &env);
         // First render the usage field to collect the spec and build a default
         // usage map, so that `{{ usage.* }}` references in run scripts do not
@@ -969,7 +973,7 @@ impl TaskScriptParser {
             Self::register_template_function(&mut tera, "option", flag_func("".to_string()));
             Self::register_template_function(&mut tera, "flag", flag_func(false.to_string()));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-            self.inject_extra_vars(&mut tera_ctx);
+            self.inject_extras(&mut tera_ctx);
             tera_ctx.insert("env", &env);
             let usage_map = Self::make_usage_ctx(spec, &m);
             tera_ctx.insert("usage", &usage_map);

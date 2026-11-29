@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+
+# A task's own `tools` appear in the `tools` map its `run` scripts render with
+# https://github.com/jdx/mise/issues/16234
+
+cat <<EOF >mise.toml
+[tasks.plain]
+tools.tiny = "1.0.0"
+run = "echo version={{ tools.tiny.version }} path={{ tools.tiny.path }}"
+
+[tasks.with-args]
+tools.tiny = "1.0.0"
+usage = 'arg "<name>"'
+run = "echo {{ usage.name }} version={{ tools.tiny.version }}"
+EOF
+
+assert_contains "mise run plain" "version=1.0.0 path=$MISE_DATA_DIR/installs/tiny/1.0.0"
+assert_contains "mise run with-args hello" "hello version=1.0.0"
+
+# also through the path that resolves the env of a config with `[env]`
+cat <<EOF >mise.toml
+[env]
+FOO = "bar"
+
+[tasks.plain]
+tools.tiny = "1.0.0"
+run = "echo version={{ tools.tiny.version }} foo=\$FOO"
+EOF
+
+assert_contains "mise run plain" "version=1.0.0 foo=bar"
