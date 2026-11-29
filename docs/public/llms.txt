@@ -118,6 +118,7 @@
 - [Machine modules](https://mise.jdx.dev/bootstrap/modules.html): A module is a config environment file that holds one piece of machine setup, such as SSH or GPG, with its packages, dotfiles, and services together.
 - [Remote hosts](https://mise.jdx.dev/bootstrap/remote.html): mise bootstrap remote sends a bootstrap project to other machines over SSH, stages mise on each one, and runs mise bootstrap there.
 - [GitHub relay (mise ssh)](https://mise.jdx.dev/bootstrap/github-relay.html): mise ssh opens an SSH session like ssh. With --github-relay-read-only, Git and mise on the remote host can read the private GitHub repositories you name, using this machine's GitHub credentials, until…
+- [Pull mode](https://mise.jdx.dev/bootstrap/pull.html): With pull mode, a host keeps itself up to date. A root service fetches a configuration repository on a timer and runs mise bootstrap from each new commit.
 - [Packages](https://mise.jdx.dev/bootstrap/packages/): [bootstrap.packages] declares machine-wide software, such as native libraries, build dependencies, and desktop apps, and installs it with the host's package managers.
 - [apk](https://mise.jdx.dev/bootstrap/packages/apk.html): The apk manager installs Alpine Linux packages with apk add. It uses sudo when mise is not running as root.
 - [apt](https://mise.jdx.dev/bootstrap/packages/apt.html): The apt manager installs packages on Debian, Ubuntu, and other Debian-based distributions with apt-get. It checks installed state with dpkg-query and uses sudo when mise is not running as root.
@@ -295,8 +296,14 @@
 - [mise bootstrap plugins](https://mise.jdx.dev/cli/bootstrap/plugins.html): Manage package manager plugins declared in [bootstrap.plugins]
 - [mise bootstrap plugins apply](https://mise.jdx.dev/cli/bootstrap/plugins/apply.html): Install package manager plugins declared in [bootstrap.plugins]
 - [mise bootstrap plugins status](https://mise.jdx.dev/cli/bootstrap/plugins/status.html): Show whether declared package manager plugins are installed
+- [mise bootstrap pull](https://mise.jdx.dev/cli/bootstrap/pull.html): Keep this host converged with a configuration repository, as root
+- [mise bootstrap pull install](https://mise.jdx.dev/cli/bootstrap/pull/install.html): Pin a repository and its signers, and install the service that applies it
+- [mise bootstrap pull run](https://mise.jdx.dev/cli/bootstrap/pull/run.html): Fetch, verify and apply the pinned repository once
+- [mise bootstrap pull status](https://mise.jdx.dev/cli/bootstrap/pull/status.html): Show the pinned repository, the applied commit, the last run and the last error
+- [mise bootstrap pull uninstall](https://mise.jdx.dev/cli/bootstrap/pull/uninstall.html): Stop and remove the pull service
 - [mise bootstrap remote](https://mise.jdx.dev/cli/bootstrap/remote.html): Bootstrap one or more machines over SSH
 - [mise bootstrap remote exec](https://mise.jdx.dev/cli/bootstrap/remote/exec.html): Run one command on inventory hosts over SSH
+- [mise bootstrap remote status](https://mise.jdx.dev/cli/bootstrap/remote/status.html): Check inventory hosts without changing them
 - [mise bootstrap repos](https://mise.jdx.dev/cli/bootstrap/repos.html): Manage Git repositories from [bootstrap.repos]
 - [mise bootstrap repos apply](https://mise.jdx.dev/cli/bootstrap/repos/apply.html): Clone missing Git repositories and check out configured refs
 - [mise bootstrap repos exec](https://mise.jdx.dev/cli/bootstrap/repos/exec.html): Run a command in each configured Git repository
