@@ -653,6 +653,21 @@ mod macos_settings_tests {
     }
 
     #[test]
+    fn an_empty_spotlight_table_leaves_indexing_undeclared() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            [settings.macos.dock]
+            autohide = true
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, None);
+        assert!(!config.macos.dock.is_empty());
+    }
+
+    #[test]
     fn new_spelling_moves_into_the_preference_tables() {
         let mut config = bootstrap(
             r#"
