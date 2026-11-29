@@ -141,11 +141,11 @@ Mac's Secure Enclave, a TPM on Linux, or a YubiKey. age reaches these through
 plugins, programs named `age-plugin-<name>` that hold the key and unwrap values
 for mise. mise supports any age plugin, including:
 
-| Hardware               | Plugin                                                            | Install                                      |
-| ---------------------- | ----------------------------------------------------------------- | -------------------------------------------- |
-| Secure Enclave (macOS) | [age-plugin-se](https://github.com/remko/age-plugin-se)           | `mise use -g github:remko/age-plugin-se`     |
-| TPM 2.0 (Linux)        | [age-plugin-tpm](https://github.com/Foxboron/age-plugin-tpm)      | `mise use -g github:Foxboron/age-plugin-tpm` |
-| YubiKey (PIV)          | [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey) | `mise use -g age-plugin-yubikey`             |
+| Hardware               | Plugin                                                            | Install                          |
+| ---------------------- | ----------------------------------------------------------------- | -------------------------------- |
+| Secure Enclave (macOS) | [age-plugin-se](https://github.com/remko/age-plugin-se)           | `mise use -g age-plugin-se`      |
+| TPM 2.0 (Linux)        | [age-plugin-tpm](https://github.com/Foxboron/age-plugin-tpm)      | `mise use -g age-plugin-tpm`     |
+| YubiKey (PIV)          | [age-plugin-yubikey](https://github.com/str4d/age-plugin-yubikey) | `mise use -g age-plugin-yubikey` |
 
 mise looks for the plugin on `PATH`, then among the tools it has installed, so
 a plugin installed with `mise use -g` works whether or not mise is activated.
@@ -164,7 +164,7 @@ Use `--access-control=any-biometry-or-passcode` instead to allow the login
 password when Touch ID is unavailable:
 
 ```sh
-mise use -g github:remko/age-plugin-se
+mise use -g age-plugin-se
 mise exec -- age-plugin-se keygen --access-control=any-biometry -o ~/.config/mise/se.txt
 # Public key: age1se1...
 ```

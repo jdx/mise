@@ -57,12 +57,15 @@ docker_slot_keeper_command() {
   printf '%s\n' 'exec -a mise-e2e-keeper sleep infinity'
 }
 
+# The scripts below are read with `read -d ''` rather than `$(cat <<'SCRIPT')`:
+# bash 3.2 (macOS /bin/bash) ends a `$(...)` at an unbalanced `)` inside its
+# heredoc, such as the one in `${line##*) }`.
+
 # Kills every process in the container but the reaper, the keeper, its own
 # shell and the processes whose ids are its arguments. Processes are stopped
 # before they are killed so that they cannot fork in between; a new one that
 # slips through is caught by the next round.
-DOCKER_SLOT_KILL_SCRIPT=$(
-  cat <<'SCRIPT'
+IFS= read -r -d '' DOCKER_SLOT_KILL_SCRIPT <<'SCRIPT' || true
 spared=" $* "
 for _ in 1 2 3 4 5; do
   pids=()
@@ -80,15 +83,13 @@ for _ in 1 2 3 4 5; do
 done
 exit 0
 SCRIPT
-)
 
 # Puts the container back as a new one is: waits for the killed processes to be
 # gone, empties the places a test can write to, and gives the mount points back
 # their owners and mode. Arguments: the owners of /tmp, /home and /root as
 # uid:gid, then the names /dev had at the start. Exits 3 when a process is still
 # alive after five seconds.
-DOCKER_SLOT_RESET_SCRIPT=$(
-  cat <<'SCRIPT'
+IFS= read -r -d '' DOCKER_SLOT_RESET_SCRIPT <<'SCRIPT' || true
 tmp_owner=$1 home_owner=$2 root_owner=$3
 shift 3
 baseline=" $* "
@@ -132,7 +133,6 @@ chown "$root_owner" /root
 chown 0:0 /dev/shm
 chmod 1777 /tmp /home /root /dev/shm
 SCRIPT
-)
 
 # Returns 0 when the container is clean for the next test.
 docker_slot_reset() {

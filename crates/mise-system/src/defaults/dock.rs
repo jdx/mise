@@ -86,7 +86,6 @@ pub(super) fn matches(value: &DefaultsValue, current: &plist::Value) -> Result<b
             .map(|path| mise_util::file::canonicalize_or_self(&path))))
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn reconcile(
     value: &DefaultsValue,
     current: Option<&plist::Value>,
@@ -102,7 +101,6 @@ pub(super) fn reconcile(
     arrange(&desired, tiles(current)?)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn new_tile(path: &Path, guid: u64) -> Result<plist::Value> {
     let url = url::Url::from_directory_path(path)
         .map_err(|_| eyre::eyre!("invalid Dock application path: {}", path.display()))?;
@@ -127,7 +125,6 @@ fn new_tile(path: &Path, guid: u64) -> Result<plist::Value> {
     Ok(tile.into())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn arrange(desired: &[PathBuf], original: &[plist::Value]) -> Result<plist::Value> {
     let mut used: std::collections::HashSet<u64> = original
         .iter()

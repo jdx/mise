@@ -1,0 +1,6 @@
+backends = ["github:Foxboron/age-plugin-tpm"]
+bins = ["age-plugin-tpm"]
+description = "age plugin for TPM 2.0, for age identities whose keys stay in the TPM"
+os = ["linux"]
+test = { cmd = "age-plugin-tpm --help", expected = "backed by a TPM" }
+version_order = "semver"

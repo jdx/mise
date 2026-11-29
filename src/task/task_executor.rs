@@ -35,7 +35,7 @@ use crate::toolset::env_cache::CachedEnv;
 use crate::ui::prompt::Confirmation;
 use crate::ui::{style, time};
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, ensure, eyre};
+use eyre::{Context, Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
@@ -414,7 +414,7 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
             .join(" "),
         InlineArgsStyle::CmdCommandText => args
             .iter()
-            .map(|arg| crate::path::quote_arg_for_cmd_body(arg))
+            .map(|arg| crate::path::escape_arg_for_cmd_line(arg))
             .join(" "),
         InlineArgsStyle::SeparateArgv => return Some(script.to_string()),
         InlineArgsStyle::Unknown => {
@@ -444,6 +444,21 @@ fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
         task.name,
         shell.join(" "),
     )
+}
+
+/// Refuse an argument whose `"` or `%` cmd might read as syntax because it lands on a side of a
+/// pipe. See [`crate::path::cmd_arg_unsafe_in_pipe`].
+fn check_cmd_pipe_args(task: &Task, script: &str, args: &[String]) -> Result<()> {
+    if crate::path::cmd_arg_unsafe_in_pipe(script, args).is_some() {
+        bail!(
+            "task {}: an argument contains `\"` or `%` and would land on a side of a pipe in \
+             cmd.exe, which cmd may parse a second time, so mise cannot escape it safely. Move \
+             the pipe into a script file, or use another shell, for example \
+             `shell = \"pwsh -c\"`.",
+            task.name,
+        );
+    }
+    Ok(())
 }
 
 /// Push a failure onto `failed`, returning whether an earlier one was already
@@ -1947,7 +1962,7 @@ impl TaskExecutor {
     ) -> Result<()> {
         let config = Config::get().await?;
         let script = script.trim_start();
-        let display_script = self.display_script_with_args(script, args, ctx.task)?;
+        let display_script = self.display_script_with_args(script, args, ctx.task, &config)?;
         // For display, skip leading shebang/blank/`set ...` boilerplate and join
         // backslash-continued lines so the header shows the first real command as a
         // single logical line (see display_first_command). When show_full_cmd is set,
@@ -2012,14 +2027,26 @@ impl TaskExecutor {
         script: &str,
         args: &[String],
         task: &Task,
+        config: &Config,
     ) -> Result<String> {
         if script.starts_with("#!") || args.is_empty() {
             return Ok(script.to_string());
         }
         let shell = task.shell()?.unwrap_or(self.clone_default_inline_shell()?);
         let (program, shell_args) = task_shell_parts(&shell, "inline shell")?;
-        append_inline_args(script, args, inline_args_style(program, shell_args))
-            .ok_or_else(|| unknown_inline_shell_error(task, &shell))
+        let style = inline_args_style(program, shell_args);
+        // Whether the arguments can go in at all is decided on what the task receives.
+        append_inline_args(script, args, style)
+            .ok_or_else(|| unknown_inline_shell_error(task, &shell))?;
+        if style == InlineArgsStyle::CmdCommandText {
+            check_cmd_pipe_args(task, script, args)?;
+        }
+        // Each argument is redacted before it is quoted for the shell: quoting can change a
+        // secret's text (cmd escapes `%` as `^%`), and the redactor matches the text as given.
+        // A redacted argument may itself need quoting the style refuses; it is only shown.
+        let redacted = args.iter().map(|arg| config.redact(arg)).collect_vec();
+        Ok(append_inline_args(script, &redacted, style)
+            .unwrap_or_else(|| format!("{script} {}", redacted.join(" "))))
     }
 
     /// Assemble `(program, args)` for running `file` under an already-resolved `shell`.
@@ -2085,6 +2112,7 @@ impl TaskExecutor {
             // See discussion #9355.
             match style {
                 InlineArgsStyle::CmdCommandText => {
+                    check_cmd_pipe_args(task, script, args)?;
                     let cmd_args = crate::path::cmd_verbatim_args(shell_args, script, args);
                     return Ok((program.to_string(), cmd_args, true));
                 }
@@ -2458,7 +2486,18 @@ impl TaskExecutor {
         // See `get_cmd_program_and_args` and discussion #9355.
         #[cfg(windows)]
         let runner = if cmd_verbatim {
-            args.iter().fold(runner, |r, a| r.raw_arg(a))
+            let runner = args.iter().fold(runner, |r, a| r.raw_arg(a));
+            // The command line holds each forwarded arg escaped for cmd, which the redactor
+            // cannot match, so it is shown as built from the redacted args.
+            match inline {
+                Some((script, forwarded)) if audit.is_none() && !forwarded.is_empty() => {
+                    let redacted = forwarded.iter().map(|a| config.redact(a)).collect_vec();
+                    runner.display_args(crate::path::cmd_verbatim_display_args(
+                        &args, script, &redacted,
+                    ))
+                }
+                _ => runner,
+            }
         } else {
             runner.args(&args)
         };
@@ -4266,6 +4305,12 @@ mod tests {
         assert_eq!(
             append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText).unwrap(),
             r#"echo "a with space" "a&b""#
+        );
+        // An inner quote must not end cmd's quoting and expose the `&` after it.
+        let args = [r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()];
+        assert_eq!(
+            append_inline_args("echo said", &args, InlineArgsStyle::CmdCommandText).unwrap(),
+            r#"echo said ^"x\^" ^& echo INJECTED^" ^%PATH^%"#
         );
     }
 

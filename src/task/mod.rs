@@ -3175,6 +3175,26 @@ impl Task {
         Ok(vars)
     }
 
+    /// Merge this task's own `vars` into the `vars` already in `tera_ctx`, so the task's
+    /// `env` can read them with `{{ vars.X }}` the same way its `run` script does.
+    pub(crate) async fn insert_task_vars(
+        &self,
+        config: &Arc<Config>,
+        tera_ctx: &mut tera::Context,
+    ) -> Result<()> {
+        let task_vars = self.resolve_task_vars(config, tera_ctx).await?;
+        if task_vars.is_empty() {
+            return Ok(());
+        }
+        let mut vars: IndexMap<String, String> = tera_ctx
+            .get("vars")
+            .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
+            .unwrap_or_default();
+        vars.extend(task_vars);
+        tera_ctx.insert("vars", &vars);
+        Ok(())
+    }
+
     pub fn cf<'a>(&'a self, config: &'a Config) -> Option<&'a Arc<dyn ConfigFile>> {
         // For monorepo tasks, use the stored config file reference
         if let Some(ref cf) = self.cf {
@@ -3739,6 +3759,7 @@ impl Task {
         if let Some(root) = &config.project_root {
             tera_ctx.insert("config_root", &root.to_string_lossy());
         }
+        self.insert_task_vars(config, &mut tera_ctx).await?;
 
         // Convert task env directives to (EnvDirective, PathBuf) pairs
         // Use the config file path as source for proper path resolution
