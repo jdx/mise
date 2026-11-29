@@ -4,7 +4,7 @@
 //! hooks and task commands in sessions of their own, so a `sudo -v` at the
 //! start of a run does not stop later prompts. Instead, for a host whose sudo
 //! needs a password, the controller gets the password once, before any change
-//! on that host ([`prepare`]), checks it there with `sudo -k -S true`, and
+//! on that host ([`prepare`]), checks it there with `sudo -k -S -v`, and
 //! keeps it in memory for the run.
 //!
 //! During the run, the staged bootstrap finds a `sudo` wrapper first on PATH
@@ -54,9 +54,9 @@ pub enum Access {
 /// The checks [`prepare`] runs on a host. A trait so the controller's logic
 /// can be tested without SSH.
 pub trait SudoProbe {
-    /// Whether `sudo -n true` succeeds: no password needed right now
+    /// Whether `sudo -n -v` succeeds: no password needed right now
     fn passwordless(&self) -> impl Future<Output = Result<bool>>;
-    /// Whether `sudo -k -S true` accepts `password`
+    /// Whether `sudo -k -S -v` accepts `password`
     fn accepts(&self, password: &str) -> impl Future<Output = Result<bool>>;
 }
 
@@ -124,7 +124,9 @@ fn prompt(host: &str) -> Result<Password> {
 }
 
 async fn askpass_command(command: &str, host: &str, destination: &str) -> Result<Password> {
-    let output = tokio::process::Command::new("sh")
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let failed = |error: std::io::Error| eyre!("failed to run --sudo-askpass for {host}: {error}");
+    let mut child = tokio::process::Command::new("sh")
         .args(["-c", command])
         .env("MISE_REMOTE_HOST", host)
         .env("MISE_REMOTE_DESTINATION", destination)
@@ -132,12 +134,23 @@ async fn askpass_command(command: &str, host: &str, destination: &str) -> Result
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
-        .output()
+        .spawn()
+        .map_err(failed)?;
+    let mut reader = tokio::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    // keep only the first line, and at most one byte past the longest
+    // password; the rest is read and dropped, so the command can finish
+    let mut stdout = Zeroizing::new(Vec::new());
+    (&mut reader)
+        .take(MAX_PASSWORD as u64 + 2)
+        .read_until(b'\n', &mut stdout)
         .await
-        .map_err(|error| eyre!("failed to run --sudo-askpass for {host}: {error}"))?;
-    let stdout = Zeroizing::new(output.stdout);
-    if !output.status.success() {
-        bail!("--sudo-askpass failed for {host} with {}", output.status);
+        .map_err(failed)?;
+    tokio::io::copy(&mut reader, &mut tokio::io::sink())
+        .await
+        .map_err(failed)?;
+    let status = child.wait().await.map_err(failed)?;
+    if !status.success() {
+        bail!("--sudo-askpass failed for {host} with {status}");
     }
     password_from_output(&stdout).ok_or_else(|| {
         eyre!("--sudo-askpass gave {host} no usable password (empty, not UTF-8, or too long)")
@@ -160,13 +173,18 @@ fn password_from_output(stdout: &[u8]) -> Option<Password> {
         .map(|password| Zeroizing::new(password.to_string()))
 }
 
-/// The remote shell command that checks a password given on stdin. `-k`
-/// ignores a cached credential, so the password itself is checked, and the
-/// empty prompt keeps sudo from writing one.
-pub const CHECK_PASSWORD_ARGV: &[&str] = &["sudo", "-k", "-S", "-p", "", "true"];
-/// The remote command that succeeds when sudo needs no password.
+/// The remote shell command that checks a password given on stdin. `-v`
+/// checks the account's credentials without authorizing any one command, as
+/// sudoers rules differ per command; `-k` ignores a cached credential, so the
+/// password itself is checked, and the empty prompt keeps sudo from writing
+/// one.
+pub const CHECK_PASSWORD_ARGV: &[&str] = &["sudo", "-k", "-S", "-p", "", "-v"];
+/// The remote command that succeeds when sudo needs no password. With
+/// sudoers' default `verifypw=all`, `sudo -n -v` succeeds only when every rule
+/// for the account is `NOPASSWD`, so a host where some command the run needs
+/// still asks for one is not taken for passwordless.
 pub const PASSWORDLESS_SCRIPT: &str =
-    "command -v sudo >/dev/null 2>&1 || exit 0; sudo -n true </dev/null >/dev/null 2>&1";
+    "command -v sudo >/dev/null 2>&1 || exit 0; sudo -n -v </dev/null >/dev/null 2>&1";
 /// Prints the host's sudo and PATH, for the wrapper.
 pub const LOCATE_SCRIPT: &str = "command -v sudo || exit 0; printf '%s\\n' \"$PATH\"";
 
@@ -231,7 +249,7 @@ pub fn remote_setup(staging: &str, mise: &str, sudo: &str, path: &str) -> Result
 /// sudo refuses askpass with `-n` and this run has a checked password to
 /// answer with. Options after the command, or after `--`, are the command's
 /// and stay as they are.
-const WRAPPER_BODY: &str = r#"opts=1 value=0 n=$#
+const WRAPPER_BODY: &str = r#"opts=1 value=0 stdin=0 n=$#
 while [ "$n" -gt 0 ]; do
   a=$1
   shift
@@ -242,6 +260,7 @@ while [ "$n" -gt 0 ]; do
     case $a in
       --) opts=0 ;;
       -n | --non-interactive) continue ;;
+      -S | --stdin) stdin=1 ;;
       --close-from | --chdir | --group | --prompt | --chroot | --role | --command-timeout | --type | --other-user | --user) value=1 ;;
       --*) ;;
       -?*)
@@ -250,6 +269,7 @@ while [ "$n" -gt 0 ]; do
         pre=${a%%[CDgpRrTtUu]*}
         rest=${a#"$pre"}
         case $rest in ?) value=1 ;; esac
+        case $pre in *S*) stdin=1 ;; esac
         pre=$(printf '%s' "$pre" | tr -d n)
         a=$pre$rest
         [ "$a" = - ] && continue
@@ -259,6 +279,11 @@ while [ "$n" -gt 0 ]; do
   fi
   set -- "$@" "$a"
 done
+# a caller that gives the password on stdin keeps doing so: sudo refuses -A
+# with -S
+if [ "$stdin" = 1 ]; then
+  exec "$sudo" "$@"
+fi
 exec "$sudo" -A "$@"
 "#;
 
@@ -519,6 +544,11 @@ mod tests {
         assert_eq!(run(&["echo", "-n", "x"]), ["-A", "echo", "-n", "x"]);
         assert_eq!(run(&["--", "-n"]), ["-A", "--", "-n"]);
         assert_eq!(run(&["a b", ""]), ["-A", "a b", ""]);
+        // a caller that answers on stdin gets no -A
+        assert_eq!(run(&["-S", "-p", "", "id"]), ["-S", "-p", "", "id"]);
+        assert_eq!(run(&["-kS", "id"]), ["-kS", "id"]);
+        assert_eq!(run(&["--stdin", "-n", "id"]), ["--stdin", "id"]);
+        assert_eq!(run(&["echo", "-S"]), ["-A", "echo", "-S"]);
     }
 
     #[test]

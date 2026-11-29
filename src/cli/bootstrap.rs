@@ -1377,7 +1377,10 @@ struct BootstrapRemote {
     /// Start no more targets once this many have failed
     ///
     /// Targets already running finish. Without it, every selected target runs
-    /// whatever happens to the others.
+    /// whatever happens to the others. A failed sudo check before the run
+    /// (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach
+    /// the limit, the targets that passed their check before then still run,
+    /// and no more start after the first of them fails.
     #[usage(long, value_name = "N")]
     max_failures: Option<usize>,
 

@@ -57,7 +57,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--keep-staging`** — Keep the remote staging directory for debugging
 - **`--max-failures <N>`** — Start no more targets once this many have failed
 
-  Targets already running finish. Without it, every selected target runs whatever happens to the others.
+  Targets already running finish. Without it, every selected target runs whatever happens to the others. A failed sudo check before the run (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach the limit, the targets that passed their check before then still run, and no more start after the first of them fails.
 - **`--mise-bin <PATH>`** — Upload this local mise executable, for platforms without an official release binary
 - **`--no-install-mise`** — Do not install mise on the host, even when the selected hosts configure it
 - **`--only <PART>`** — Run only these parts on each target

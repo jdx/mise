@@ -783,8 +783,9 @@ async fn run_staged(
     })
 }
 
-/// The host's last-applied record as JSON, or `None` when its mise keeps
-/// none or cannot say (an older mise has no `--last-applied`).
+/// The host's last-applied record as JSON (`null` when it has none yet), or
+/// `None` when its mise cannot say (an older mise has no `--last-applied`) or
+/// the query failed.
 async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
     session
         .output_async(&[
@@ -2702,7 +2703,9 @@ struct SshSession<'a> {
 impl SshSession<'_> {
     async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
         if let Some(prefix) = &self.prefix {
-            return self.prefixed_status_async(remote_argv, prefix).await;
+            return self
+                .prefixed_status_async(remote_argv, prefix, Stdio::null())
+                .await;
         }
         let mut command = tokio::process::Command::new(&self.ssh);
         command.args(self.args(tty, remote_argv)).kill_on_drop(true);
@@ -2715,27 +2718,31 @@ impl SshSession<'_> {
         }
         Ok(())
     }
-    /// [`Self::status_async`] with no terminal and no input, each output line
-    /// prefixed.
-    async fn prefixed_status_async(&self, remote_argv: &[&str], prefix: &str) -> Result<()> {
+    /// [`Self::status_async`] with no terminal and `stdin` as input, each
+    /// output line prefixed.
+    async fn prefixed_status_async(
+        &self,
+        remote_argv: &[&str],
+        prefix: &str,
+        stdin: Stdio,
+    ) -> Result<()> {
         use super::remote_fleet::{Stream, copy_prefixed};
         let mut child = tokio::process::Command::new(&self.ssh)
             .args(self.args(false, remote_argv))
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let (out, err, status) = tokio::join!(
+        // the first error returns at once, and dropping the child kills it,
+        // so a host whose output cannot be written does not keep its slot
+        let ((), (), status) = tokio::try_join!(
             copy_prefixed(stdout, prefix, Stream::Stdout),
             copy_prefixed(stderr, prefix, Stream::Stderr),
             child.wait(),
-        );
-        out?;
-        err?;
-        let status = status?;
+        )?;
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
@@ -2777,6 +2784,10 @@ impl SshSession<'_> {
         }
         if tty && console::user_attended_stderr() {
             args.push("-tt".to_string());
+        } else {
+            // even when the SSH config says `RequestTTY force`: a terminal on
+            // the host would merge its output streams
+            args.push("-T".to_string());
         }
         if let Some(port) = self.host.port {
             args.extend(["-p".to_string(), port.to_string()]);
@@ -2849,6 +2860,14 @@ impl SshSession<'_> {
     }
 
     async fn status_with_stdin_async(&self, remote_argv: &[&str], input: File) -> Result<()> {
+        if let Some(prefix) = &self.prefix {
+            // with other hosts on the screen, a remote error (from `tar`, say)
+            // must say which host it came from
+            return self
+                .prefixed_status_async(remote_argv, prefix, Stdio::from(input))
+                .await
+                .wrap_err_with(|| format!("remote upload to '{}' failed", self.host.name));
+        }
         let args = self.args(false, remote_argv);
         info!("$ {} {}", self.ssh.display(), shell_words::join(&args));
         let status = tokio::process::Command::new(&self.ssh)

@@ -2144,7 +2144,7 @@ Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
             long_help #"""
 Start no more targets once this many have failed
 
-Targets already running finish. Without it, every selected target runs whatever happens to the others.
+Targets already running finish. Without it, every selected target runs whatever happens to the others. A failed sudo check before the run (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach the limit, the targets that passed their check before then still run, and no more start after the first of them fails.
 """#
             arg <N>
         }

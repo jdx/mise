@@ -266,17 +266,19 @@ task command in a session of its own, so the earlier answer does not count.
 `--ask-sudo-password` asks once per host, before anything changes there:
 
 1. Before any host starts, mise connects to each host in turn and runs
-   `sudo -n true`. A host whose sudo needs no password (`NOPASSWD`, or no sudo
-   at all) is not asked.
+   `sudo -n -v`. A host whose sudo needs no password (every rule for the account
+   is `NOPASSWD`, or there is no sudo at all) is not asked.
 2. For each other host, one at a time, mise asks `sudo password on <host>`,
-   sends the answer over SSH to `sudo -k -S true` on the host to check it, and
+   sends the answer over SSH to `sudo -k -S -v` on the host to check it, and
    asks again up to three times if sudo rejects it. Prompts never interleave,
    even with `--parallel`.
 3. The hosts then run, in parallel if you asked for it. On each one, the
    bootstrap finds a small `sudo` wrapper first on `PATH` that adds `-A` and
-   drops sudo's own `-n` (which would refuse the answer), and `SUDO_ASKPASS` names a helper that reads the password from a socket that SSH
-   forwards back to mise on this machine. Every sudo of the run gets its answer
-   there, whether a hook, a step, or a task command calls it.
+   drops sudo's own `-n` (which would refuse the answer); a call that passes
+   `-S` keeps answering on its own standard input. `SUDO_ASKPASS` names a
+   helper that reads the password from a socket that SSH forwards back to mise
+   on this machine. Every sudo of the run gets its answer there, whether a hook,
+   a step, or a task command calls it.
 
 The answers start once mise is on the host, so they cover adopting a
 repository with `--adopt` and everything `mise bootstrap` runs, but not
@@ -314,7 +316,7 @@ earlier, at their `sudo -n true` check, with the command to run by hand.
 The password stays in mise's memory on this machine for the run (mise zeroes its
 own copies when it is done), and is never put in a command line, the environment, a log, or a file on
 the host. It reaches the host in two ways: once on the standard input of
-`sudo -k -S true`, and once for each sudo prompt, read from the forwarded
+`sudo -k -S -v`, and once for each sudo prompt, read from the forwarded
 socket. That socket is in the host's private staging directory, so only the
 account mise logs in as, and root, can connect to it, and it closes with the
 run.

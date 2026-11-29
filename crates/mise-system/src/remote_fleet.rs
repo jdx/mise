@@ -191,12 +191,20 @@ pub async fn copy_prefixed(
         {
             return Ok(());
         }
-        let out = prefixed_line(prefix, &line);
-        match stream {
-            Stream::Stdout => std::io::stdout().lock().write_all(&out)?,
-            Stream::Stderr => std::io::stderr().lock().write_all(&out)?,
-        }
+        write_line(prefixed_line(prefix, &line), stream).await?;
     }
+}
+
+/// Write one whole line under the stream's lock, off the async task: a
+/// terminal or pipe that stops reading then holds up only this host, while
+/// the other hosts' jobs keep running.
+async fn write_line(line: Vec<u8>, stream: Stream) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || match stream {
+        Stream::Stdout => std::io::stdout().lock().write_all(&line),
+        Stream::Stderr => std::io::stderr().lock().write_all(&line),
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// A duration as the summary shows it: `850ms`, `12.3s`, `4m05s`.
@@ -244,15 +252,16 @@ pub fn summary_rows<T>(
 /// record (`mise bootstrap status --last-applied --json`) read before and
 /// after it: the sum of `steps.*.changed`. `None` unless the run wrote a new
 /// record, told apart by `applied_at`, so the host's clock does not need to
-/// agree with this one.
+/// agree with this one. `before` must have been read: `None` (the query
+/// failed) or anything but JSON leaves the count unknown, as an older record
+/// could then pass for this run's; `null` means the host had no record yet.
 pub fn last_applied_changes(before: Option<&str>, after: Option<&str>) -> Option<u64> {
     let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
     let after = parse(after?)?;
     let applied_at = after.get("applied_at")?.as_str()?;
-    let previous = before.and_then(parse);
+    let previous = parse(before?)?;
     if previous
-        .as_ref()
-        .and_then(|record| record.get("applied_at"))
+        .get("applied_at")
         .and_then(serde_json::Value::as_str)
         == Some(applied_at)
     {
@@ -491,7 +500,9 @@ mod tests {
         assert_eq!(last_applied_changes(Some(old), Some(new)), Some(3));
         // the first record on a host
         assert_eq!(last_applied_changes(Some("null"), Some(new)), Some(3));
-        assert_eq!(last_applied_changes(None, Some(new)), Some(3));
+        // the record before the run could not be read
+        assert_eq!(last_applied_changes(None, Some(new)), None);
+        assert_eq!(last_applied_changes(Some("not json"), Some(new)), None);
         // the run wrote nothing new
         assert_eq!(last_applied_changes(Some(old), Some(old)), None);
         // no record, an older mise, or something unexpected
@@ -499,9 +510,9 @@ mod tests {
         assert_eq!(last_applied_changes(None, None), None);
         assert_eq!(last_applied_changes(None, Some("not json")), None);
         let no_steps = r#"{"applied_at":"2026-11-28T11:00:00Z"}"#;
-        assert_eq!(last_applied_changes(None, Some(no_steps)), None);
+        assert_eq!(last_applied_changes(Some("null"), Some(no_steps)), None);
         let zero = r#"{"applied_at":"2026-11-28T11:00:00Z","steps":{}}"#;
-        assert_eq!(last_applied_changes(None, Some(zero)), Some(0));
+        assert_eq!(last_applied_changes(Some("null"), Some(zero)), Some(0));
     }
 
     #[test]
