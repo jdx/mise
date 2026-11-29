@@ -319,6 +319,7 @@ class CaskContext
   # on failure unless must_succeed: false. Elevation follows mise's sudo
   # policy, passed down from Rust via MISE_BREW_CASK_SUDO:
   # - "interactive": run `sudo`, which may prompt on the controlling TTY
+  # - "askpass": no TTY, but SUDO_ASKPASS can answer: run `sudo -A`
   # - "noninteractive": run `sudo -n`, so it fails instead of hanging on a
   #   password prompt that nothing can answer
   # - "deny": error with the exact command to run manually
@@ -377,6 +378,8 @@ class CaskContext
     case ENV.fetch("MISE_BREW_CASK_SUDO", "deny")
     when "interactive"
       ["sudo", *argv]
+    when "askpass"
+      ["sudo", "-A", *argv]
     when "noninteractive"
       ["sudo", "-n", *argv]
     else

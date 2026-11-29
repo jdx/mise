@@ -9648,6 +9648,10 @@
           "type": "object",
           "description": "macOS-specific bootstrap config",
           "properties": {
+            "command_line_tools": {
+              "type": "boolean",
+              "description": "install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`"
+            },
             "dock": {
               "$ref": "#/$defs/bootstrap_macos_dock",
               "deprecated": true
@@ -11054,6 +11058,17 @@
                     "exclusive": {
                       "type": "boolean",
                       "description": "also remove login items that are not declared (default: false, so apps that register themselves are left alone)"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "spotlight": {
+                  "type": "object",
+                  "description": "Spotlight, the machine-wide search index; set with sudo",
+                  "properties": {
+                    "indexing": {
+                      "type": "boolean",
+                      "description": "whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine"
                     }
                   },
                   "additionalProperties": false

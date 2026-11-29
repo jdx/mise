@@ -34,6 +34,9 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 ## Flags
 - **`--adopt <GIT_URL|OWNER/REPO>`** — Adopt global configuration or shared dotfile history on each target
 - **`--all`** — Select every inventory host
+- **`--ask-sudo-password`** — Ask for each target's sudo password once, before anything changes there
+
+  mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See <https://mise.jdx.dev/bootstrap/remote.html#sudo>.
 - **`--bootstrap-command <COMMAND>`** — Shell command, run on each target, that installs mise and puts it on PATH
 - **`--connect-timeout <SECONDS>`** — SSH connection timeout in seconds
 
@@ -41,7 +44,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--copy-link <PATH>`** — Copy the target of this source-relative symbolic link instead of the link; repeat for more
 - **`--copy-links`** — Copy the targets of every symbolic link in the source instead of the links
 - **`--exclude <PATTERN>`** — Another pattern to leave out of the archive; repeat for more
-- **`--fail-fast`** — Stop after the first failed target
+- **`--fail-fast`** — Stop after the first failed target (the same as `--max-failures 1`)
 - **`--force-dotfiles`** — Overwrite files on each target that conflict with whole-file dotfile entries
 - **`--host <[USER@]HOST>`** — SSH destination that is not in the inventory (`[user@]host`); repeat for more
 - **`-i --identity-file <PATH>`** — SSH identity file, overriding the inventory and SSH config
@@ -52,6 +55,9 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 
   Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
 - **`--keep-staging`** — Keep the remote staging directory for debugging
+- **`--max-failures <N>`** — Start no more targets once this many have failed
+
+  Targets already running finish. Without it, every selected target runs whatever happens to the others. A failed sudo check before the run (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach the limit, the targets that passed their check before then still run, and no more start after the first of them fails.
 - **`--mise-bin <PATH>`** — Upload this local mise executable, for platforms without an official release binary
 - **`--no-install-mise`** — Do not install mise on the host, even when the selected hosts configure it
 - **`--only <PART>`** — Run only these parts on each target
@@ -59,6 +65,11 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
   Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
 
   **Choices:** `plugins`, `packages`, `accounts`, `files`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
+- **`--parallel <N>`** — Run up to this many targets at the same time
+
+  Targets start in inventory order. With more than one target, each output line starts with the target's name.
+
+  **Default:** `1`
 - **`--port <PORT>`** — SSH port, overriding the inventory and SSH config
 - **`--prompt-secrets`** — Prompt securely for missing secret inputs on the remote host
 - **`--remote-env <ENV>`** — Config environments to load on each target; repeat or separate with commas (for example, ci,dotfiles)
@@ -70,6 +81,9 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
   **Choices:** `plugins`, `packages`, `accounts`, `files`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--source <DIR>`** — Local directory to archive and send to each target
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
+- **`--sudo-askpass <COMMAND>`** — Shell command, run here, that prints a target's sudo password
+
+  Like `--ask-sudo-password`, but for runs without a terminal: the command runs once for each target whose sudo needs a password, with `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION` to its `[user@]host`, and the first line it prints is the password.
 - **`--tag <TAG>`** — Select configured hosts with this tag; repeat to match any tag
 - **`--update`** — Refresh package metadata and update repositories on each target
 - **`-y --yes`** — Skip confirmation prompts on each target
@@ -108,6 +122,12 @@ Bootstrap every inventory host and stop at the first failure
 
 ```
 mise bootstrap remote --all --fail-fast
+```
+
+Ask each host's sudo password up front, then run four hosts at a time
+
+```
+mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
 ```
 
 Leave mise installed on the host after the run

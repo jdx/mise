@@ -68,6 +68,10 @@ const guides: Record<string, [string, string]> = {
   "bootstrap firewall": ["Host firewall", "/bootstrap/firewall.html"],
   "bootstrap linux": ["systemd user units", "/bootstrap/systemd.html"],
   "bootstrap macos": ["macOS defaults", "/bootstrap/macos-defaults.html"],
+  "bootstrap macos command-line-tools": [
+    "Xcode Command Line Tools",
+    "/bootstrap/command-line-tools.html",
+  ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
   "bootstrap mise-shell-activate": [
     "Shell activation and login shell",
