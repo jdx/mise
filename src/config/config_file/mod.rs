@@ -35,7 +35,7 @@ use crate::{
     config, dirs, env, file, hash,
     registry::REGISTRY,
 };
-use eyre::{Result, eyre};
+use eyre::{Result, bail, eyre};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use idiomatic_version::IdiomaticVersionFile;
 use indexmap::{IndexMap, IndexSet};
@@ -734,13 +734,17 @@ pub(crate) fn is_path_version(version: &str) -> bool {
 /// Inline options (`tool[postinstall=...]`) can run code or redirect a backend.
 /// An `spm:` package named by the URL of a self-hosted forge makes mise derive
 /// that host's API from the name and send it the user's forge token, as an
-/// `api_url` option would.
+/// `api_url` option would. An `npm:` tarball or `npm:`/`pipx:` git source on a
+/// host other than a public forge gets the user's netrc and git
+/// credential-helper logins for that host when mise or git fetches it.
 ///
 /// The key is checked as `BackendArg` reads it, after `unalias_backend` drops
 /// leading `core:` prefixes, so `core:spm:<url>` is the same `spm:` key.
 pub fn tool_key_requires_trust(tool: &str) -> bool {
     let tool = crate::backend::unalias_backend(tool.trim());
-    tool.contains('[') || crate::backend::spm::tool_key_selects_api_host(&tool)
+    tool.contains('[')
+        || crate::backend::spm::tool_key_selects_api_host(&tool)
+        || crate::backend::url_logins::tool_key_login_url(&tool).is_some()
 }
 
 /// Whether a detected config requires trust before tracked loading may parse it.
@@ -2346,8 +2350,10 @@ pub fn checked_write_destination(path: &Path) -> Result<PathBuf> {
     ))
 }
 
-/// Refuses to `verb` `path` when a `..` in it goes up from a link: see
-/// [`link_left_through_parent_dir`]. Checked on the path as written, before it is made absolute.
+/// Refuses to `verb` `path` when a `..` in it goes up from a link (see
+/// [`link_left_through_parent_dir`]) or from an existing file, which the system cannot open a
+/// path through. Checked on the path as written, before it is made absolute: both would have
+/// mise write a different file from the one the system opens for `path`.
 pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
     if let Some(link) = link_left_through_parent_dir(path)? {
         return Err(eyre!(
@@ -2356,7 +2362,7 @@ pub fn refuse_parent_dir_out_of_link(verb: &str, path: &Path) -> Result<()> {
             style::display_path_escaped(&link)
         ));
     }
-    Ok(())
+    refuse_parent_dir_out_of_file_in(path)
 }
 
 /// The link that `path` goes up from with `..`, if any. The system resolves `link/..` to the
@@ -2378,6 +2384,70 @@ pub(crate) fn link_left_through_parent_dir(path: &Path) -> Result<Option<PathBuf
         }
     }
     Ok(None)
+}
+
+/// `path` made absolute with each `..` resolved as the system resolves it: a `..` that goes up
+/// from a link goes to the directory above where the link leads, not above the link (see
+/// [`link_left_through_parent_dir`]). A command that only reads `path` reads the file the system
+/// opens for it, the one `cat` would show. A path with no `..` is made absolute by name.
+///
+/// A `..` after something that is not a directory, such as `file/..` or a link to a file, fails
+/// as the system fails to open it, rather than naming the directory that holds the file.
+pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let has_parent_dir = absolute
+        .components()
+        .any(|component| component == std::path::Component::ParentDir);
+    if !has_parent_dir {
+        return Ok(path.absolutize()?.to_path_buf());
+    }
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if config_root::is_link(&resolved) {
+                    resolved = std::fs::canonicalize(&resolved)?;
+                }
+                refuse_parent_dir_out_of_file(&resolved, path)?;
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => resolved.push(component),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Refuses to name `path` when the `..` that follows `dir` in it goes up from an existing file
+/// rather than a directory. The system fails to open such a path, so neither a read nor a write
+/// gives it the file the components spell with the `..` dropped.
+fn refuse_parent_dir_out_of_file(dir: &Path, path: &Path) -> Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        bail!(
+            "{} is not a directory, so {} cannot be opened",
+            style::display_path_escaped(dir),
+            style::display_path_escaped(path)
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `path` when a `..` in it goes up from an existing file, as [`absolutize_as_opened`]
+/// refuses to read it. Run by [`refuse_parent_dir_out_of_link`] once no link is left before a
+/// `..`, so each directory above one is the one its name gives.
+fn refuse_parent_dir_out_of_file_in(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                refuse_parent_dir_out_of_file(&prefix, path)?;
+                prefix.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => prefix.push(component),
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to write task script `script`, found in a task directory of config root `root`,
@@ -4727,5 +4797,54 @@ mod hashed_path_filename_tests {
         assert_ne!(record("/a/b", "c"), record("/a", "b/c"));
         assert_ne!(record("/a/b", ""), record("/a", "b"));
         assert_eq!(record("/a", "b/c"), record("/a", "b/c"));
+    }
+
+    /// A `..` that goes up from a link resolves beside where the link leads, as `cat` would
+    /// open it; one with no link before it, and a path with no `..`, keep their names.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_dir_out_of_a_link_resolves_to_the_file_the_system_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(root.join("outside/deep/dir/sub")).unwrap();
+        std::fs::create_dir_all(root.join("proj/plain")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/dir"), root.join("proj/linked"))
+            .unwrap();
+        let proj = root.join("proj");
+        let opened = |path: &str| absolutize_as_opened(&proj.join(path)).unwrap();
+        assert_eq!(
+            opened("linked/../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../../mise.toml"),
+            root.join("outside/deep/mise.toml")
+        );
+        assert_eq!(
+            opened("linked/sub/../mise.toml"),
+            proj.join("linked/mise.toml")
+        );
+        assert_eq!(opened("plain/../mise.toml"), proj.join("mise.toml"));
+        assert_eq!(opened("linked/mise.toml"), proj.join("linked/mise.toml"));
+
+        // the system cannot go up from a file, through a link to one or not
+        std::fs::write(root.join("outside/deep/file.toml"), "").unwrap();
+        std::fs::write(proj.join("plain/file.toml"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/deep/file.toml"), proj.join("file-link"))
+            .unwrap();
+        for path in ["file-link/../mise.toml", "plain/file.toml/../mise.toml"] {
+            let err = absolutize_as_opened(&proj.join(path)).unwrap_err();
+            assert!(
+                err.to_string().contains("is not a directory"),
+                "{path}: {err}"
+            );
+        }
+        // and a write refuses the same path through a plain file, while a `..` after a
+        // directory or a missing name is still fine
+        let err = refuse_parent_dir_out_of_link("write", &proj.join("plain/file.toml/../x.toml"))
+            .unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+        refuse_parent_dir_out_of_link("write", &proj.join("plain/../x.toml")).unwrap();
+        refuse_parent_dir_out_of_link("write", &proj.join("missing/../x.toml")).unwrap();
     }
 }

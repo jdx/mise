@@ -671,14 +671,59 @@ pub(super) fn untrust_config_file(
             .iter()
             .filter(|root| config_file::is_trusted_in_worktrees(root))
         {
+            let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            // The command names the root: without a path it would act on the nearest config, whose
+            // root can be another one, such as a nested root left after the project's own config
+            // was removed. The path is absolute, since a quoted `~` would not expand.
             warn!(
-                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees` or `mise trust --ignore`.",
-                display_path_escaped(&root.canonicalize().unwrap_or_else(|_| root.clone()))
+                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
+                display_path_escaped(&root),
+                shell_arg(&root)
             );
         }
     }
 
     Ok(())
+}
+
+/// `path` as one argument for a command printed to the terminal, decoding back to the same path
+/// when pasted. A plain path is single-quoted, so no part of it, such as a brace expression, is
+/// expanded. A path with a control character or, on Unix, bytes that are not UTF-8 is written in
+/// `$'...'` quoting with a `\xHH` escape for each such byte, which bash and zsh decode to the same
+/// bytes in any locale. Either way the printed command stays terminal-safe.
+fn shell_arg(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    let plain = std::str::from_utf8(&bytes)
+        .ok()
+        .filter(|text| !text.chars().any(char::is_control));
+    if let Some(text) = plain {
+        return format!("'{}'", text.replace('\'', r"'\''"));
+    }
+    let mut quoted = String::from("$'");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => quoted.push_str(r"\\"),
+                '\'' => quoted.push_str(r"\'"),
+                // Each UTF-8 byte gets its own `\xHH`: a `\u` escape decodes per locale, and bash
+                // leaves it as text under `LC_ALL=C`.
+                c if c.is_control() => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        quoted.push_str(&format!(r"\x{byte:02x}"));
+                    }
+                }
+                c => quoted.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!(r"\x{byte:02x}"));
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The config file a user-supplied path refers to, or `None` when none was given.
@@ -748,7 +793,14 @@ impl Trust {
                 display_path_escaped(&path)
             );
         }
-        let root = config_trust_root(&path);
+        let root = match self.named_dir() {
+            // A grant is recorded on the root it was made for, so naming that directory revokes
+            // it, even when the config picked in it now belongs to a nested root.
+            Some(dir) if self.untrust && config_file::is_trusted_in_worktrees(dir) => {
+                dir.to_path_buf()
+            }
+            _ => config_trust_root(&path),
+        };
         let shown = display_path_escaped(&root.canonicalize()?);
         if self.untrust {
             if config_file::untrust_in_worktrees(&root)? {
@@ -1155,6 +1207,27 @@ impl Trust {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_arg_keeps_the_path_literal() {
+        assert_eq!(shell_arg(Path::new("/tmp/plain dir")), "'/tmp/plain dir'");
+        assert_eq!(shell_arg(Path::new("/tmp/app{a,b}")), "'/tmp/app{a,b}'");
+        assert_eq!(shell_arg(Path::new("/tmp/it's")), r"'/tmp/it'\''s'");
+        assert_eq!(shell_arg(Path::new("/tmp/a\nb")), r"$'/tmp/a\x0ab'");
+        assert_eq!(
+            shell_arg(Path::new("/tmp/it's\\\u{1b}")),
+            r"$'/tmp/it\'s\\\x1b'"
+        );
+        assert_eq!(shell_arg(Path::new("/tmp/\u{9b}")), r"$'/tmp/\xc2\x9b'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_arg_keeps_bytes_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xffb\xc3\xa9"));
+        assert_eq!(shell_arg(path), r"$'/tmp/a\xffbé'");
+    }
 
     #[test]
     fn a_path_that_does_not_exist_is_refused_and_named() {

@@ -286,6 +286,14 @@ pub(crate) fn is_weak_checksum(checksum: &str) -> bool {
         .is_some_and(|(algorithm, _)| is_weak_checksum_algorithm(algorithm.trim()))
 }
 
+/// Whether `checksum` pins a file in `mise.lock`: `algorithm:hash` with an
+/// algorithm mise checks, other than md5 or sha1. A checksum that does not
+/// (a bare hash names no algorithm, so no download is checked against it) is
+/// replaced by the sha256 of a download checked against it where it can be.
+pub(crate) fn is_strong_pin(checksum: &str) -> bool {
+    crate::hash::is_verifiable_checksum(checksum) && !is_weak_checksum(checksum)
+}
+
 pub(crate) trait VerifiableError: Sized + Send + Sync + 'static {
     fn is_not_found(&self) -> bool;
     fn into_eyre(self) -> eyre::Report;

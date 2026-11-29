@@ -604,9 +604,14 @@ fn is_request_variant(
 /// the skipped tasks keep.
 type ReplacedVersions = BTreeMap<String, Vec<Replaced>>;
 
-/// A lock task's [`locked_backend`], the download options its request locks (`None` when
-/// mise cannot work them out), and its resolution.
+/// A request's [`locked_backend`], the selector it binds, and the download options it binds
+/// it with (`None` when mise cannot work them out).
+type RequestBinding = (Option<String>, String, Option<BTreeMap<String, String>>);
+
+/// A lock task's request, its [`locked_backend`], the download options its request locks
+/// (`None` when mise cannot work them out), and its resolution.
 type LockTaskOutcome = (
+    crate::toolset::ToolRequest,
     Option<String>,
     Option<BTreeMap<String, String>>,
     LockResolutionResult,
@@ -821,6 +826,8 @@ struct ResolvedTarget {
     stale_versions: BTreeMap<String, Vec<String>>,
     results: Vec<LockTaskResult>,
     resolution_succeeded: bool,
+    /// A merge's update, finished once stale versions are pruned.
+    update: Option<lockfile::write::LockfileUpdate<'static>>,
 }
 
 /// What the per-target phases accumulate for the final phases.
@@ -1544,20 +1551,26 @@ impl Lock {
         } = target;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         let mut resolved = lockfile.clone();
+        // A merge drops stale tools, and the conda records only they name,
+        // before it resolves: the pins it checks are the ones left.
+        if !run.setup.generate {
+            self.prune_stale_entries_if_needed(&mut resolved, configured_selectors.as_ref());
+        }
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
-        let (results, resolution_errors) = self
-            .resolve_into_lockfile(
-                run,
-                &resolvable,
-                target_platforms,
-                &mut resolved,
-                &lockfile,
-                &withheld,
-            )
+        let (results, resolution_errors, update) = self
+            .resolve_into_lockfile(run, &resolvable, target_platforms, &mut resolved, &withheld)
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        if let Some(update) = update {
+            // Check the result against what the run would write, with stale
+            // tools and stale versions dropped.
+            let mut pruned = resolved.clone();
+            self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
+            self.prune_stale_versions(&mut pruned, &resolvable)?;
+            update
+                .finish(&pruned)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        }
         outcome.resolution_errors.extend(resolution_errors);
         let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
         let replaced = self.replaced_versions(
@@ -1608,52 +1621,48 @@ impl Lock {
     }
 
     /// Resolve `tools` on `target_platforms` into `lockfile`, as this run
-    /// writes them. `previous` is the lockfile as read, which `withheld`
-    /// tools keep their versions from. Returns each platform entry's result
-    /// and the errors that fail the run.
+    /// writes them. `withheld` tools keep the entries `lockfile` has for them. Returns each platform entry's result,
+    /// the errors that fail the run, and, for a merge, the update to finish
+    /// ([`lockfile::write::LockfileUpdate::finish`]) once stale versions are
+    /// pruned. A generated lockfile is finished here.
     async fn resolve_into_lockfile(
         &self,
         run: &LockRun<'_>,
         tools: &[LockTool],
         target_platforms: &[Platform],
         lockfile: &mut Lockfile,
-        previous: &Lockfile,
         withheld: &BTreeSet<String>,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        Option<lockfile::write::LockfileUpdate<'static>>,
+    )> {
         if !run.setup.generate {
-            return self
+            let (results, errors, update) = self
                 .process_tools(&run.settings, tools, target_platforms, lockfile)
-                .await;
+                .await?;
+            return Ok((results, errors, Some(update)));
         }
+        let retained = lockfile::generate::Retained {
+            unselected: !self.tool.is_empty() || !run.setup.auto_prune,
+            withheld,
+            task_file_skipped: crate::config::safe_mode_skipped_task_file(),
+            // Generate mode reports no resolution errors, so `--upgrade`
+            // raises the revision of what this writes.
+            lockfile_version: (self.upgrade && lockfile.needs_upgrade())
+                .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
+        };
         *lockfile = lockfile::generate::generate(
             lockfile,
             tools,
             target_platforms,
-            !self.tool.is_empty() || !run.setup.auto_prune,
+            retained,
             self.platform_selection(&run.settings)?,
             crate::jobs::resolve(run.settings.jobs, self.jobs),
             run.setup.installed.unwrap_or_default(),
         )
         .await?;
-        let skipped = crate::config::safe_mode_skipped_task_file();
-        if withheld.is_empty() && !skipped {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        // What a request's `os` option excludes was dropped on purpose, so it stays dropped.
-        let mut excluded = lockfile::generate::os_excluded_platforms(tools, target_platforms);
-        excluded.set_task_file_skipped(skipped);
-        for short in withheld {
-            lockfile.restore_missing_versions(previous, short, &excluded);
-        }
-        // Safe mode left out a task file, so `tools` lacks what its tasks request, and a
-        // version only they pin was dropped above. Keep every locked version, as
-        // `prune_stale_versions` does outside generate mode.
-        if skipped {
-            for short in previous.tools().keys() {
-                lockfile.restore_missing_versions(previous, short, &excluded);
-            }
-        }
-        Ok((Vec::new(), Vec::new()))
+        Ok((Vec::new(), Vec::new(), None))
     }
 
     /// After an install, drop the tools whose config sets `tool_config.locked`
@@ -1757,19 +1766,10 @@ impl Lock {
             return Ok(());
         }
 
-        let (results, resolution_errors) = self
-            .resolve_into_lockfile(
-                run,
-                tools,
-                target_platforms,
-                &mut lockfile,
-                &previous,
-                &withheld,
-            )
+        let (results, resolution_errors, update) = self
+            .resolve_into_lockfile(run, tools, target_platforms, &mut lockfile, &withheld)
             .await
-            .map_err(|error| {
-                lockfile::generate::CondaPackageConflict::in_lockfile(error, lockfile_path)
-            })?;
+            .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
 
@@ -1810,6 +1810,7 @@ impl Lock {
                 stale_versions,
                 results,
                 resolution_succeeded,
+                update,
             },
         )
         .await
@@ -1834,6 +1835,7 @@ impl Lock {
             stale_versions,
             results,
             resolution_succeeded,
+            update,
         } = resolved;
         let generate = run.setup.generate;
         let atomic = run.setup.atomic;
@@ -1861,9 +1863,43 @@ impl Lock {
         ))
         .await?;
         if !generate || self.bump || format_changed {
+            // A package whose pins disagree may have had a request's entry
+            // withheld, so it gets a graph only for a request whose entry (same
+            // version, backend and options) is in the lockfile. The pins are
+            // the package's under every tool key: a new alias of it has no
+            // entries of its own, and its entry was withheld too.
+            let aube_tools = graph_tools
+                .iter()
+                .filter(|(ba, tv)| {
+                    let backend_name = ba.stored_full();
+                    let package = lockfile
+                        .package_entries(Some(backend_name.as_str()))
+                        .unwrap_or_default();
+                    if !lockfile::package_pins_disagree(&package) {
+                        return true;
+                    }
+                    let Some(entries) = lockfile.tools_for(&ba.short) else {
+                        return false;
+                    };
+                    let Ok(options) = tv.backend().and_then(|backend| {
+                        backend.lockfile_options(
+                            &tv.request,
+                            &crate::backend::platform_target::PlatformTarget::from_current(),
+                        )
+                    }) else {
+                        return true;
+                    };
+                    entries.iter().any(|entry| {
+                        entry.version == tv.version
+                            && entry.backend.as_deref().is_none_or(|b| b == backend_name)
+                            && entry.options == options
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             Box::pin(lockfile::generate::populate_aube_locks(
                 &mut lockfile,
-                &graph_tools,
+                &aube_tools,
                 None,
                 self.bump,
             ))
@@ -1873,6 +1909,14 @@ impl Lock {
         // Prune stale versions AFTER provenance checks complete
         if !generate {
             self.prune_stale_versions(&mut lockfile, tools)?;
+        }
+        // A conda package record replaced under an entry the merge keeps,
+        // such as a configured version whose refresh failed, leaves the
+        // lockfile as it was too.
+        if let Some(update) = update {
+            update
+                .finish(&lockfile)
+                .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         }
         let successful = results
             .iter()
@@ -2491,7 +2535,32 @@ impl Lock {
             return Ok(());
         }
         let current_versions = self.current_tool_versions(tools);
+        // Entries that pin a package to more than one repository are what refuses
+        // an install of a version they do not cover, so no cleanup below drops
+        // them until the user reconciles them. The pins are the package's, so
+        // they are compared across every alias of it, together with any
+        // conflict the lockfile records apart from its entries, and every
+        // alias of a package whose pins disagree is kept.
+        let disagreeing_packages = lockfile.disagreeing_packages();
+        let disagreeing = lockfile
+            .tools()
+            .iter()
+            .filter(|(_, entries)| {
+                entries.iter().any(|tool| {
+                    tool.backend
+                        .as_ref()
+                        .is_some_and(|backend| disagreeing_packages.contains(backend))
+                })
+            })
+            .map(|(short, _)| short.clone())
+            .collect::<BTreeSet<_>>();
         for (short, versions) in &current_versions {
+            if disagreeing.contains(short) {
+                warn!(
+                    "keeping the old {short} entries in mise.lock: they pin it to more than one repository"
+                );
+                continue;
+            }
             lockfile.retain_tool_versions(short, versions);
         }
         if self.is_unfiltered_lock_run() {
@@ -2509,11 +2578,12 @@ impl Lock {
                 })
                 .collect::<Vec<_>>();
             lockfile.retain_unsuperseded_unbound_entries(|short, entry| {
-                resolved.iter().any(|(name, backend, version)| {
-                    name == short
-                        && version == &entry.version
-                        && entry.backend.as_deref().is_some_and(|b| b == backend)
-                })
+                !disagreeing.contains(short)
+                    && resolved.iter().any(|(name, backend, version)| {
+                        name == short
+                            && version == &entry.version
+                            && entry.backend.as_deref().is_some_and(|b| b == backend)
+                    })
             });
         }
         if self.is_unfiltered_lock_run()
@@ -2538,6 +2608,9 @@ impl Lock {
                 })
                 .collect::<Result<Vec<_>>>()?;
             lockfile.retain_graph_entries(|short, entry| {
+                if disagreeing.contains(short) {
+                    return true;
+                }
                 let mut matching = variants
                     .iter()
                     .filter(|(name, backend, version, _)| {
@@ -2591,7 +2664,9 @@ impl Lock {
     /// was bound to and now resolves past: an exact pin in the skipped file can keep the old
     /// version locked, but the request this run moved no longer gets it. Those entries are
     /// told apart by backend and download options, so another variant of the version that
-    /// a skipped task keeps does not count as one the visible request lost.
+    /// a skipped task keeps does not count as one the visible request lost. A request whose
+    /// options changed held no entry with its new options, so an entry of its backend that
+    /// was bound to the same selector is its old pin, whatever options that entry has.
     fn replaced_versions(
         &self,
         previous: &Lockfile,
@@ -2615,23 +2690,37 @@ impl Lock {
                     .collect();
                 // A skipped task can make the same request with other download options, and
                 // its binding is not one a visible request replaced.
-                let requests: Vec<(String, Option<BTreeMap<String, String>>)> = tools
+                let requests: Vec<RequestBinding> = tools
                     .iter()
                     .filter(|(ba, _)| {
                         crate::toolset::install_state::state_short(&ba.short) == short.as_str()
                     })
-                    .flat_map(|(_, tv)| Self::request_bindings(tv, platforms))
+                    .flat_map(|(ba, tv)| {
+                        let backend = locked_backend(ba);
+                        Self::request_bindings(tv, platforms)
+                            .into_iter()
+                            .map(move |(specifier, options)| (backend.clone(), specifier, options))
+                    })
                     .collect();
-                let replaces = |tool: &lockfile::LockfileTool| {
-                    requests.iter().any(|(specifier, options)| {
+                let previous_tools = previous.tools_for(&short)?;
+                let bound =
+                    |tool: &lockfile::LockfileTool,
+                     backend: &Option<String>,
+                     specifier: &String,
+                     options: Option<&BTreeMap<String, String>>| {
                         tool.specifiers.contains(specifier)
-                            && options
-                                .as_ref()
-                                .is_none_or(|options| *options == tool.options)
+                            && is_request_variant(tool, backend.as_deref(), options)
+                    };
+                let replaces = |tool: &lockfile::LockfileTool| {
+                    requests.iter().any(|(backend, specifier, options)| {
+                        bound(tool, backend, specifier, options.as_ref())
+                            || (bound(tool, backend, specifier, None)
+                                && !previous_tools
+                                    .iter()
+                                    .any(|old| bound(old, backend, specifier, options.as_ref())))
                     })
                 };
-                let dropped: BTreeSet<Replaced> = previous
-                    .tools_for(&short)?
+                let dropped: BTreeSet<Replaced> = previous_tools
                     .iter()
                     .filter(|tool| {
                         !kept.contains(tool.version.as_str())
@@ -3765,6 +3854,11 @@ impl Lock {
                 if tool.ba.explicit_opts().is_some_and(|opts| !opts.is_empty()) {
                     trust_check(&config_path)?;
                 }
+                // So does a tool key that is a URL off a public forge, which
+                // gets the user's logins for its host when it is fetched.
+                if crate::backend::url_logins::tool_key_login_url(&tool.ba.full()).is_some() {
+                    trust_check(&config_path)?;
+                }
                 let request = ToolRequest::new_with_options(
                     tool.ba.clone(),
                     &request.version(),
@@ -3867,7 +3961,11 @@ impl Lock {
         tools: &[LockTool],
         platforms: &[Platform],
         lockfile: &mut Lockfile,
-    ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
+    ) -> Result<(
+        Vec<LockTaskResult>,
+        Vec<String>,
+        lockfile::write::LockfileUpdate<'static>,
+    )> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
         let mut jset: JoinSet<LockTaskOutcome> = JoinSet::new();
@@ -3894,8 +3992,9 @@ impl Lock {
                 .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
+                let request = tv.request.clone();
                 let resolution = lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await;
-                (locked_backend, options, resolution)
+                (request, locked_backend, options, resolution)
             });
         }
 
@@ -3904,6 +4003,7 @@ impl Lock {
         // tools' entries aren't lost.
         let mut completed = 0;
         let mut resolution_errors: Vec<String> = Vec::new();
+        let mut update = lockfile::write::LockfileUpdate::merging(lockfile);
         let mut skip_warnings = SkipWarnings {
             unsupported: crate::lockfile::UnsupportedPlatforms::new(
                 self.platform_selection(settings)?.named(),
@@ -3913,7 +4013,7 @@ impl Lock {
         while let Some(result) = jset.join_next().await {
             completed += 1;
             match result {
-                Ok((backend, options, resolution)) => {
+                Ok((request, backend, options, resolution)) => {
                     // Named the way the lockfile keys the tool.
                     let short =
                         crate::toolset::install_state::state_short(&resolution.0).into_owned();
@@ -3927,7 +4027,16 @@ impl Lock {
                     }
                     pr.set_message(format!("{}@{} {}", short, version, platform_key));
                     pr.set_position(completed);
-                    match lockfile::apply_lock_result(lockfile, resolution) {
+                    match lockfile::apply_lock_result(lockfile, &mut update, &request, resolution)
+                        .await
+                    {
+                        // An entry that would point at bytes no one checked
+                        // leaves the lockfile as it was.
+                        Err(e) if lockfile::write::leaves_lockfile_unwritten(&e) => {
+                            jset.shutdown().await;
+                            pr.finish();
+                            return Err(e);
+                        }
                         Err(e) => {
                             resolution_errors.push(e.to_string());
                             results.push(LockTaskResult {
@@ -3971,7 +4080,6 @@ impl Lock {
                 }
             }
         }
-
         for warning in skip_warnings.messages() {
             warn!("{warning}");
         }
@@ -3983,7 +4091,7 @@ impl Lock {
             .count();
         pr.finish_with_message(format!("{} platform entries", updated));
 
-        Ok((results, resolution_errors))
+        Ok((results, resolution_errors, update))
     }
 }
 
@@ -4280,7 +4388,18 @@ mod tests {
         let resolution_error = resolution.4.as_ref().err().cloned();
         let error_is_fatal = resolution.7 == crate::lockfile::LockResolutionStatus::Required;
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
+            .unwrap();
         let (status, returned_error) =
             classify_lock_result(resolution_error, error_is_fatal, applied);
 
@@ -4866,6 +4985,125 @@ mod tests {
             ["1.0.0"],
             "{replaced:?}"
         );
+    }
+
+    #[test]
+    fn test_platform_regression_with_a_skipped_task_file_checks_a_request_whose_options_changed() {
+        // The visible request `latest` changed its asset pattern from `b-*` to `a-*` and
+        // moved from 1.0.0 to 2.0.0, which has no windows build. Its old pin keeps the old
+        // options, so safe mode keeps it, but it was the only pin of `latest`: the visible
+        // request lost windows.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, visible) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "2.0.0",
+            Some(("asset_pattern", "a-*")),
+        );
+        let (_, old) = lock_tool_with_options(
+            "dummy",
+            backend,
+            "latest",
+            "1.0.0",
+            Some(("asset_pattern", "b-*")),
+        );
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = |tv: &ToolVersion| {
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap()
+        };
+        let (visible_options, old_options) = (options(&visible), options(&old));
+        assert_ne!(visible_options, old_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(lockfile.bind_request("dummy", "latest", version, options));
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_options,
+            &["linux-x64", "windows-x64"],
+        );
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0", &visible_options, &["linux-x64"]);
+        let mut excluded = crate::lockfile::ExcludedPlatforms::new();
+        excluded.set_task_file_skipped(true);
+        generated.restore_missing_versions(&previous, "dummy", &excluded);
+        assert!(
+            generated
+                .tools_for("dummy")
+                .unwrap()
+                .iter()
+                .any(|tool| tool.version == "1.0.0" && tool.options == old_options),
+            "{:?}",
+            generated.tools_for("dummy")
+        );
+        let tools = vec![(ba, visible)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+
+        let replaced = cmd.replaced_versions(
+            &previous,
+            &generated,
+            &tools,
+            &platforms,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            replaced.get("dummy"),
+            Some(&vec![Replaced {
+                version: "1.0.0".to_string(),
+                entry: Some((Some(backend.to_string()), old_options.clone())),
+            }]),
+            "{replaced:?}"
+        );
+        let errors = cmd.generated_platform_regression_errors(
+            &previous, &generated, &tools, &platforms, &replaced,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+            "{errors:?}"
+        );
+        // Merge mode keeps the old pin in place and checks it the same way.
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0", &visible_options, &["linux-x64"]);
+        let results = vec![LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: "windows-x64".to_string(),
+            backend: Some(backend.to_string()),
+            options: Some(visible_options.clone()),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
     }
 
     #[test]
@@ -5720,7 +5958,18 @@ mod tests {
             crate::lockfile::LockResolutionStatus::Optional,
         );
 
-        let applied = apply_lock_result(&mut lockfile, resolution).unwrap();
+        let request = configured_tool(&resolution.2, &resolution.1).1.request;
+        let applied = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(apply_lock_result(
+                &mut lockfile,
+                &mut lockfile::write::LockfileUpdate::merging(&Lockfile::default()),
+                &request,
+                resolution,
+            ))
+            .unwrap();
         let (status, error) = classify_lock_result(None, false, applied);
         assert!(!applied);
         assert_eq!(status, LockTaskStatus::Unresolved);

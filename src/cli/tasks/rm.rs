@@ -53,13 +53,14 @@ impl TasksRm {
         // Find every task first, so that nothing changes when one of them cannot be removed.
         let mut definitions = vec![];
         for task in self.tasks.iter().unique() {
-            let definition = match write::choose_definition(task, &self.target).await? {
-                Definition::Other(path) => bail!(
-                    "task {task} is defined in {}, which mise tasks rm does not edit",
-                    display_path(&path)
-                ),
-                definition => definition,
-            };
+            let definition =
+                match write::choose_definition(task, &self.target, self.dry_run).await? {
+                    Definition::Other(path) => bail!(
+                        "task {task} is defined in {}, which mise tasks rm does not edit",
+                        display_path(&path)
+                    ),
+                    definition => definition,
+                };
             // `build` and `build.sh` both name a `build.sh` script, which is removed once.
             if matches!(definition, Definition::File(_))
                 && definitions.iter().any(|(_, def)| def == &definition)

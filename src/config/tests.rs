@@ -686,6 +686,74 @@ fn test_bounded_task_include_does_not_enter_a_link_outside() -> Result<()> {
     Ok(())
 }
 
+/// An exclude that covers a glob's fixed folder drops the glob only when it cannot climb back
+/// out of that folder with `..`.
+#[test]
+fn test_bounded_task_include_climbing_out_of_an_excluded_folder() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let project = tmp.path().canonicalize()?;
+    fs::create_dir_all(project.join("vendor/pkg"))?;
+    fs::write(project.join("vendor/pkg/build.toml"), "")?;
+    fs::create_dir_all(project.join("allowed"))?;
+    fs::write(project.join("allowed/build.toml"), "")?;
+    let bounds = vec![project.clone()];
+    let excludes = vec![project.join("vendor")];
+
+    assert!(
+        expand_bounded_task_include(&project, "vendor/*/*.toml", &excludes, Some(&bounds))
+            .is_empty()
+    );
+    // A `..` in the fixed folder does not climb out of it.
+    let allowed = project.join("allowed");
+    assert!(
+        expand_bounded_task_include(
+            &allowed,
+            "../vendor/*/*.toml",
+            &[allowed.join("../vendor")],
+            Some(&bounds)
+        )
+        .is_empty()
+    );
+    let found = expand_bounded_task_include(
+        &project,
+        "vendor/*/../../allowed/*.toml",
+        &excludes,
+        Some(&bounds),
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].canonicalize()?, project.join("allowed/build.toml"));
+    Ok(())
+}
+
+/// A glob that starts with a wildcard has no fixed folder: it starts in the folder of the
+/// config that names it, which a linked `conf.d` can resolve outside the project. Safe mode
+/// does not list that folder either.
+#[test]
+fn test_bounded_task_include_with_no_fixed_folder_checks_where_it_starts() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let project = base.join("project");
+    let outside = base.join("outside");
+    fs::create_dir_all(project.join("own"))?;
+    fs::write(project.join("own/build.toml"), "")?;
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("build.toml"), "")?;
+    std::os::unix::fs::symlink(&outside, project.join("conf.d"))?;
+    let bounds = vec![project.clone()];
+
+    let linked = project.join("conf.d");
+    assert_eq!(
+        expand_task_include(&linked, "*.toml"),
+        vec![linked.join("build.toml")]
+    );
+    assert!(expand_bounded_task_include(&linked, "*.toml", &[], Some(&bounds)).is_empty());
+    assert_eq!(
+        expand_bounded_task_include(&project.join("own"), "*.toml", &[], Some(&bounds)),
+        vec![project.join("own/build.toml")]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_collect_task_files_preserves_unresolvable_symlink_errors() -> Result<()> {
     // Renamed from `..._preserves_symlink_loop_errors`: what it pins is a link that cannot be
