@@ -1135,7 +1135,7 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
         .try_for_each(|action| match plan.platform {
             Platform::Linux => action.linux_step().run(),
             Platform::Macos => {
-                let rollback = action.macos_rollback();
+                let rollback = action.macos_rollback(&DsclDirectory);
                 let mut wrote_record = false;
                 let result = action.macos_steps(&DsclDirectory).and_then(|steps| {
                     steps.into_iter().try_for_each(|step| {
@@ -1145,19 +1145,16 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
                         Ok(())
                     })
                 });
-                if result.is_err()
-                    && wrote_record
-                    && let Some(rollback) = rollback
-                {
+                if result.is_err() && wrote_record {
                     // `dscl` writes a record one attribute at a time. Remove a
                     // half-created one, and any group memberships it gained, so
                     // the next run creates it again instead of seeing an
-                    // account that exists.
-                    if let Err(error) = rollback
-                        .macos_steps(&DsclDirectory)
-                        .and_then(|steps| steps.into_iter().try_for_each(AccountStep::run))
-                    {
-                        warn!("failed to remove a partially created account: {error}");
+                    // account that exists. Each step is best effort, so a
+                    // failed membership edit never keeps the record.
+                    for step in rollback {
+                        if let Err(error) = step.run() {
+                            warn!("failed to undo part of a partially created account: {error}");
+                        }
                     }
                 }
                 result
@@ -1480,16 +1477,25 @@ impl AccountAction {
 }
 
 impl AccountAction {
-    /// The action that undoes a macOS create that failed partway. Removing a
-    /// user also takes it out of the groups it was already added to.
-    fn macos_rollback(&self) -> Option<AccountAction> {
+    /// The steps that undo a macOS create that failed partway: for a user,
+    /// leave the groups it was already added to, then delete the record. They
+    /// skip the checks of a normal removal, since the record is this run's
+    /// own, and the record is deleted even when the membership lookup fails.
+    fn macos_rollback(&self, directory: &dyn MacosDirectory) -> Vec<AccountStep> {
         match self {
-            Self::CreateGroup { name, .. } => Some(Self::RemoveGroup { name: name.clone() }),
-            Self::CreateUser { name, .. } => Some(Self::RemoveUser {
-                name: name.clone(),
-                remove_home: false,
-            }),
-            _ => None,
+            Self::CreateGroup { name, .. } => vec![dscl(&["-delete", &format!("/Groups/{name}")])],
+            Self::CreateUser { name, .. } => {
+                let memberships = directory.memberships(name).unwrap_or_else(|error| {
+                    warn!("failed to list the groups of partially created user '{name}': {error}");
+                    vec![]
+                });
+                memberships
+                    .iter()
+                    .map(|group| dseditgroup("-d", name, group))
+                    .chain([dscl(&["-delete", &format!("/Users/{name}")])])
+                    .collect()
+            }
+            _ => vec![],
         }
     }
 }
@@ -2241,18 +2247,22 @@ mod tests {
                 name: "example".to_string(),
                 remove_home: false,
             }
-            .macos_rollback()
-            .is_none()
+            .macos_rollback(&EMPTY_DIRECTORY)
+            .is_empty()
         );
-        let rollback = AccountAction::CreateGroup {
-            name: "example".to_string(),
-            gid: Some(450),
-            system: false,
-        }
-        .macos_rollback()
-        .unwrap();
+        // A group whose GID another user already has is still deleted: the
+        // record is this run's own.
+        let directory = FakeDirectory {
+            primary_group_users: vec!["someone".to_string()],
+            ..EMPTY_DIRECTORY
+        };
         assert_eq!(
-            rollback.macos_steps(&EMPTY_DIRECTORY).unwrap(),
+            AccountAction::CreateGroup {
+                name: "example".to_string(),
+                gid: Some(450),
+                system: false,
+            }
+            .macos_rollback(&directory),
             vec![run("dscl", &[".", "-delete", "/Groups/example"])]
         );
 
@@ -2260,13 +2270,13 @@ mod tests {
         let mut request = user(Platform::Macos, UserInspection::Missing);
         request.uid = Some(450);
         request.primary_gid = Some(450);
-        let rollback = request.action().unwrap().unwrap().macos_rollback().unwrap();
+        let action = request.action().unwrap().unwrap();
         let directory = FakeDirectory {
             memberships: vec!["_developer".to_string()],
             ..EMPTY_DIRECTORY
         };
         assert_eq!(
-            rollback.macos_steps(&directory).unwrap(),
+            action.macos_rollback(&directory),
             vec![
                 run(
                     "dseditgroup",
