@@ -692,18 +692,26 @@ impl BootstrapPullUninstall {
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
 /// Ends the run once `limit` has passed: records the timeout in the state
-/// and the log, then kills the run and, when it leads its process group as
-/// a service does, the commands it started. The lock goes with the process.
+/// and the log, asks the bootstrap to stop its tasks, then kills the run's
+/// process group, which holds the run and the commands it started. The lock
+/// goes with the process.
 #[cfg(unix)]
 fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: u64) {
+    use nix::unistd::{Pid, getpgrp, getpid, setpgid};
+    // a service run leads its own process group. Started from a pipeline or
+    // another program, the run starts one, so the timeout stops exactly the
+    // run and the commands it started, never the program that started it
+    if getpgrp() != getpid()
+        && let Err(err) = setpgid(Pid::from_raw(0), Pid::from_raw(0))
+    {
+        warn!("bootstrap pull: could not start a process group: {err}");
+    }
     let paths = paths.clone();
     let log = log.file.try_clone().ok().map(|file| RunLog { file });
     std::thread::spawn(move || {
         std::thread::sleep(limit);
-        let message = format!(
-            "the run did not finish within {} hours; stopping it",
-            limit.as_secs() / 3600
-        );
+        TIMED_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let message = timeout_message(limit);
         if let Some(mut log) = log {
             log.line(&message);
         }
@@ -724,16 +732,41 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
             let _ = state.save(&paths);
         }
         use nix::sys::signal::{Signal, kill, killpg};
-        use nix::unistd::{getpgrp, getpid};
-        // run by hand from a pipeline, the group is not the run's own: stop
-        // only the run then, which still frees the lock
-        let _ = if getpgrp() == getpid() {
-            killpg(getpgrp(), Signal::SIGKILL)
-        } else {
-            kill(getpid(), Signal::SIGKILL)
-        };
+        // the bootstrap runs each task in a process group of its own and
+        // stops them when it gets SIGTERM, which a group kill cannot do
+        let pid = BOOTSTRAP_PID.load(std::sync::atomic::Ordering::SeqCst);
+        if pid != 0 {
+            let pid = Pid::from_raw(pid as i32);
+            if kill(pid, Signal::SIGTERM).is_ok() {
+                let deadline = std::time::Instant::now() + BOOTSTRAP_STOP_WAIT;
+                // the run's main thread reaps it, so it stops existing
+                while kill(pid, None).is_ok() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        let _ = killpg(getpgrp(), Signal::SIGKILL);
     });
 }
+
+/// Set once the run has passed its time limit.
+#[cfg(unix)]
+static TIMED_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn timeout_message(limit: std::time::Duration) -> String {
+    format!(
+        "the run did not finish within {} hours, so it was stopped",
+        limit.as_secs() / 3600
+    )
+}
+
+/// The `mise bootstrap` a run started, or 0, for the timeout to stop.
+static BOOTSTRAP_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long the timeout waits for the bootstrap to stop its tasks.
+#[cfg(unix)]
+const BOOTSTRAP_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Writes timestamped lines to `pull.log` and to stderr.
 struct RunLog {
@@ -764,7 +797,6 @@ impl BootstrapPullRun {
         let pin = Pin::load(&paths)?;
         pin.validate()?;
         pull::check_signers_root_owned(&paths, &pin)?;
-        pull::check_local_repository_root_owned(&pin)?;
         pull::load_allowed_signers(&paths, &pin)?;
         let mut log = RunLog {
             file: pull::open_log(&paths)?,
@@ -791,6 +823,14 @@ impl BootstrapPullRun {
                 failure.commit.clone(),
                 Some(format!("{:#}", failure.error)),
             ),
+        };
+        // the bootstrap the timeout stopped reports only that it failed
+        #[cfg(unix)]
+        let error = match error {
+            Some(message) if TIMED_OUT.load(std::sync::atomic::Ordering::SeqCst) => {
+                Some(format!("{}: {message}", timeout_message(RUN_LIMIT)))
+            }
+            error => error,
         };
         let finished = pull::now_secs();
         state.last_run = Some(RunRecord {
@@ -829,6 +869,9 @@ impl BootstrapPullRun {
             commit: None,
             error,
         };
+        // recorded like a failed fetch, so a repository that went missing
+        // or changed hands shows in `status`
+        pull::check_local_repository_root_owned(pin).map_err(fetch_failed)?;
         pull::init_checkout(paths, pin).map_err(fetch_failed)?;
         let origin = pull::checkout_origin(paths).map_err(fetch_failed)?;
         let commit = pull::fetch(paths, pin).map_err(fetch_failed)?;
@@ -971,7 +1014,11 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
         Some(env) => command.env("MISE_ENV", env.join(",")),
         None => command.env_remove("MISE_ENV"),
     };
-    let status = command.status().wrap_err("running mise bootstrap")?;
+    let mut child = command.spawn().wrap_err("running mise bootstrap")?;
+    BOOTSTRAP_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+    let status = child.wait().wrap_err("running mise bootstrap");
+    BOOTSTRAP_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    let status = status?;
     if !status.success() {
         bail!(
             "mise bootstrap failed with {status}; its output is in {}",

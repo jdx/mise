@@ -775,14 +775,24 @@ fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -
 }
 
 /// The directory a pinned local repository names, or `None` for a URL or an
-/// scp-style address.
-pub fn local_repository_path(repository: &str) -> Option<PathBuf> {
-    if let Some(path) = repository.strip_prefix("file://") {
-        return Some(PathBuf::from(path));
+/// scp-style address. A `file://` URL is decoded the way Git decodes it, so
+/// `file:///srv/fleet%20config` and `file://localhost/srv/fleet` name the
+/// directories Git fetches from.
+pub fn local_repository_path(repository: &str) -> Result<Option<PathBuf>> {
+    if repository
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        let url = url::Url::parse(repository)
+            .wrap_err_with(|| format!("{repository} is not a valid file URL"))?;
+        let path = url
+            .to_file_path()
+            .map_err(|()| eyre!("{repository} does not name a local path"))?;
+        return Ok(Some(path));
     }
-    Path::new(repository)
+    Ok(Path::new(repository)
         .is_absolute()
-        .then(|| PathBuf::from(repository))
+        .then(|| PathBuf::from(repository)))
 }
 
 /// As root, a local repository must be root's alone. Fetching from a path
@@ -794,7 +804,7 @@ pub fn check_local_repository_root_owned(pin: &Pin) -> Result<()> {
     if !nix::unistd::geteuid().is_root() {
         return Ok(());
     }
-    let Some(repo) = local_repository_path(&pin.repository) else {
+    let Some(repo) = local_repository_path(&pin.repository)? else {
         return Ok(());
     };
     check_root_only_path(&repo)?;
@@ -1395,16 +1405,20 @@ mod tests {
 
     #[test]
     fn finds_local_repository_paths() {
+        let path = |repo: &str| local_repository_path(repo).unwrap();
+        assert_eq!(path("/srv/fleet"), Some(PathBuf::from("/srv/fleet")));
+        assert_eq!(path("file:///srv/fleet"), Some(PathBuf::from("/srv/fleet")));
         assert_eq!(
-            local_repository_path("/srv/fleet"),
-            Some(PathBuf::from("/srv/fleet"))
+            path("file:///srv/fleet%20config"),
+            Some(PathBuf::from("/srv/fleet config"))
         );
         assert_eq!(
-            local_repository_path("file:///srv/fleet"),
+            path("file://localhost/srv/fleet"),
             Some(PathBuf::from("/srv/fleet"))
         );
-        assert_eq!(local_repository_path("git@github.com:example/fleet"), None);
-        assert_eq!(local_repository_path(PINNED), None);
+        assert!(local_repository_path("file://elsewhere/srv/fleet").is_err());
+        assert_eq!(path("git@github.com:example/fleet"), None);
+        assert_eq!(path(PINNED), None);
     }
 
     /// macOS's `/etc` is a root-owned link to `/private/etc`.
