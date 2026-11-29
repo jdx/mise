@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# The system resolves `linked/..` to the directory above where `linked` leads, so
+# `linked/../mise.toml` opens a file outside the project while its components,
+# with the `..` dropped by name, spell the project's own `mise.toml`. Neither
+# trust mode approves a config named that way.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p outside/dir proj/sub
+cat <<'TOML' >outside/mise.toml
+[env]
+FROM_OUTSIDE = "1"
+[tasks.hi]
+run = "echo hi-from-outside"
+TOML
+cat <<'TOML' >proj/mise.toml
+[env]
+FROM_PROJ = "1"
+TOML
+ln -s "$PWD/outside/dir" proj/linked
+
+for paranoid in 1 0; do
+  echo "=== paranoid=$paranoid: mise trust refuses a .. that goes up from a link ==="
+  export MISE_PARANOID=$paranoid
+  cd proj || exit 1
+  assert_fail_contains "mise trust linked/../mise.toml 2>&1" "goes up from"
+  assert_fail_contains "mise trust linked/../mise.toml 2>&1" "name the file directly"
+  assert_fail_contains "mise trust linked/.. 2>&1" "goes up from"
+  # Nothing was trusted: neither the project nor the file the path opens.
+  assert_fail "mise env -s bash"
+  cd ../outside || exit 1
+  assert_fail "mise env -s bash"
+  cd .. || exit 1
+
+  echo "=== paranoid=$paranoid: a .. with no link before it still works ==="
+  cd proj || exit 1
+  assert_contains "mise trust sub/../mise.toml 2>&1" "trusted"
+  assert_contains "mise env -s bash" "FROM_PROJ"
+  mise trust --untrust sub/../mise.toml
+  cd .. || exit 1
+done
+
+echo "=== a config name with such a .. is found, but neither implied trust nor mise trust records the project ==="
+export MISE_PARANOID=0
+cd proj || exit 1
+assert_fail_contains "MISE_OVERRIDE_CONFIG_FILENAMES=linked/../mise.toml mise run hi 2>&1" "goes up from"
+assert_fail_contains "MISE_OVERRIDE_CONFIG_FILENAMES=linked/../mise.toml mise trust 2>&1" "goes up from"
+# The project is still untrusted.
+assert_fail "mise env -s bash"
