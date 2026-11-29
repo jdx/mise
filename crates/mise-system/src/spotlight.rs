@@ -98,15 +98,34 @@ pub fn unavailable_reason() -> String {
     "only available on macos".to_string()
 }
 
-/// The merged `[bootstrap.settings.macos.spotlight] indexing`: the most local
-/// config that sets it wins.
-pub fn indexing_from_config(config: &Config) -> Option<bool> {
-    // config_files is ordered local -> global
-    config
-        .config_files()
-        .values()
-        .filter_map(|cf| cf.bootstrap_config())
-        .find_map(|sys| sys.macos.spotlight.indexing)
+/// The merged `[bootstrap.settings.macos.spotlight] indexing`. Within one
+/// config hierarchy the most local config that sets it wins; independent
+/// bootstrap roots selected with `[bootstrap] config_roots` must agree.
+pub fn indexing_from_config(config: &Config) -> Result<Option<bool>> {
+    merge_roots(config.bootstrap_config_maps().iter().map(|config_files| {
+        // config_files is ordered local -> global
+        config_files
+            .values()
+            .filter_map(|cf| cf.bootstrap_config())
+            .find_map(|sys| sys.macos.spotlight.indexing)
+    }))
+}
+
+/// Combine what each independent root declares, failing when two disagree.
+fn merge_roots(roots: impl IntoIterator<Item = Option<bool>>) -> Result<Option<bool>> {
+    let mut merged = None;
+    for indexing in roots.into_iter().flatten() {
+        match merged {
+            Some(other) if other != indexing => bail!(
+                "[bootstrap.settings.macos.spotlight]: bootstrap config roots disagree on indexing \
+                 (one sets {}, another {}); set it in one root only",
+                on_off(other),
+                on_off(indexing)
+            ),
+            _ => merged = Some(indexing),
+        }
+    }
+    Ok(merged)
 }
 
 /// Compare `indexing` with `mdutil -as`. Side-effect free.
@@ -343,6 +362,17 @@ mod tests {
     #[test]
     fn no_volumes_is_set() {
         assert!(status_from_volumes(false, parse_status("")).is_set());
+    }
+
+    #[test]
+    fn roots_must_agree() {
+        assert_eq!(merge_roots([]).unwrap(), None);
+        assert_eq!(merge_roots([None, Some(false)]).unwrap(), Some(false));
+        assert_eq!(
+            merge_roots([Some(false), None, Some(false)]).unwrap(),
+            Some(false)
+        );
+        assert!(merge_roots([Some(false), Some(true)]).is_err());
     }
 
     #[test]

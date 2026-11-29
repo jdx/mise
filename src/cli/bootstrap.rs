@@ -6786,7 +6786,7 @@ struct SpotlightRow {
 /// is declared, and the `macos_spotlight` JSON object.
 fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde_json::Value)> {
     use crate::system::spotlight;
-    let Some(indexing) = spotlight::indexing_from_config(config) else {
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
         return Ok((None, json!({})));
     };
     if !spotlight::is_available() {

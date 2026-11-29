@@ -223,7 +223,9 @@ mise bootstrap macos defaults apply --dry-run
 mount later keeps its own setting, and `mise bootstrap status` reports it as
 drift until the next apply. Status shows the setting as `spotlight indexing`,
 with the volumes that differ, and `mise bootstrap plan` lists it as
-`spotlight:indexing`. The most local config that sets `indexing` wins.
+`spotlight:indexing`. The most local config that sets `indexing` wins. When
+`[bootstrap] config_roots` selects several roots, they must agree on it; if they
+do not, the `macos-defaults` step fails without running `mdutil`.
 
 ## Raw defaults
 

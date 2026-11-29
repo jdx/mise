@@ -181,7 +181,7 @@ pub(crate) async fn apply_defaults_with_report(
 /// and returns why, for the follow-up summary.
 pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<Option<String>> {
     use crate::system::spotlight;
-    let Some(indexing) = spotlight::indexing_from_config(config) else {
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
         return Ok(None);
     };
     if !spotlight::is_available() {

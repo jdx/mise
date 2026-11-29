@@ -304,7 +304,7 @@ pub async fn plan(
     // that builds this plan reaches the warning bootstrap gives for it
     // instead of stopping.
     if super::spotlight::is_available()
-        && let Some(indexing) = super::spotlight::indexing_from_config(config)
+        && let Some(indexing) = super::spotlight::indexing_from_config(config)?
     {
         match super::spotlight::status(indexing) {
             Ok(status) => plan.insert(status.plan())?,
