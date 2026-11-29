@@ -69,29 +69,34 @@ fn expand_with(
 ) -> (BootstrapTomlConfig, Vec<String>) {
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
+    // every block of this file expands before any included one, so the file's own copies win
+    let mut own = vec![];
+    let mut below = vec![];
     for (name, mut block) in std::mem::take(&mut bootstrap.repeat) {
-        let included = std::mem::take(&mut block.included);
-        let blocks = std::iter::once((block, false)).chain(included.into_iter().map(|b| (b, true)));
-        for (block, included) in blocks {
-            let mut unknown = vec![];
-            match expand_block(&name, &block, ctx, config_path, &mut unknown) {
-                Ok(generated) => {
-                    for field in unknown {
-                        warnings.push(format!(
-                            "unknown field in {display}: bootstrap.repeat.{name}.{field}"
-                        ));
-                    }
-                    let both = add_entries(&mut bootstrap, generated);
-                    // an included block's copy yields quietly, as an included entry does
-                    for key in both.into_iter().filter(|_| !included) {
-                        warnings.push(format!(
-                            "[bootstrap.repeat.{name}] in {display}: {key} is also declared \
-                             outside the block; keeping that declaration"
-                        ));
-                    }
+        for included in std::mem::take(&mut block.included) {
+            below.push((name.clone(), included, true));
+        }
+        own.push((name, block, false));
+    }
+    for (name, block, included) in own.into_iter().chain(below) {
+        let mut unknown = vec![];
+        match expand_block(&name, &block, ctx, config_path, &mut unknown) {
+            Ok(generated) => {
+                for field in unknown {
+                    warnings.push(format!(
+                        "unknown field in {display}: bootstrap.repeat.{name}.{field}"
+                    ));
                 }
-                Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
+                let both = add_entries(&mut bootstrap, generated);
+                // an included block's copy yields quietly, as an included entry does
+                for key in both.into_iter().filter(|_| !included) {
+                    warnings.push(format!(
+                        "[bootstrap.repeat.{name}] in {display}: {key} is also declared \
+                         outside the block; keeping that declaration"
+                    ));
+                }
             }
+            Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
         }
     }
     (bootstrap, warnings)
@@ -685,6 +690,32 @@ mod tests {
             ["/srv/local-1", "/srv/both-1", "/srv/base-1"]
         );
         assert_eq!(out.directories["/srv/both-1"].mode.as_deref(), Some("0700"));
+    }
+
+    #[test]
+    fn an_included_block_never_beats_another_own_block() {
+        use crate::BootstrapMerge;
+        let mut own = bootstrap(
+            r#"
+            [repeat.a]
+            for_each = 1
+            [repeat.a.directories."/srv/a-{{ repeat.item }}"]
+            [repeat.b]
+            for_each = 1
+            [repeat.b.directories."/srv/shared"]
+            mode = "0700"
+            "#,
+        );
+        own.merge_below(bootstrap(
+            r#"
+            [repeat.a]
+            for_each = 1
+            [repeat.a.directories."/srv/shared"]
+            mode = "0755"
+            "#,
+        ));
+        let (out, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        assert_eq!(out.directories["/srv/shared"].mode.as_deref(), Some("0700"));
     }
 
     #[test]
