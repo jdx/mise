@@ -363,13 +363,16 @@ pub struct HostRun {
     pub sudo_password: Option<super::remote_sudo::Password>,
 }
 
+/// Run `mise bootstrap` on `host`. Returns how many resources the run set out
+/// to change, when the host's mise records it (see
+/// [`super::remote_fleet::last_applied_changes`]).
 pub async fn run(
     host: &RemoteHost,
     options: &RemoteRunOptions,
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     run_inner(host, options, artifacts, repository, fleet).await
 }
 
@@ -396,7 +399,7 @@ async fn run_inner(
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
     fleet: HostRun,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
     let tar = mise_util::file::which_spawnable("tar")
@@ -447,12 +450,12 @@ async fn run_inner(
 
 // Cleanup deliberately lives outside the interruptible future. Two bounded
 // attempts handle transient failures without blocking a Tokio worker in Drop.
-async fn finish_session(
+async fn finish_session<T>(
     session: &SshSession<'_>,
     staging: Option<&str>,
     retain: bool,
-    mut result: Result<()>,
-) -> Result<()> {
+    mut result: Result<T>,
+) -> Result<T> {
     if let Some(path) = staging {
         if retain {
             warn!("remote staging retained on {}: {path}", session.host.name);
@@ -524,7 +527,7 @@ async fn run_staged(
     artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
     sudo_password: Option<super::remote_sudo::Password>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let project = format!("{staging}/project");
     let preview_setup = options.dry_run
         && match repository {
@@ -615,7 +618,7 @@ async fn run_staged(
                     "borrowed GitHub access has ended; future private updates require remote credentials or another relay-enabled session"
                 );
             }
-            return Ok(());
+            return Ok(None);
         }
         if preview_setup {
             preview_directory
@@ -663,7 +666,12 @@ async fn run_staged(
             "--".into(),
         ]);
     }
-    argv.extend([mise, "--cd".to_string(), project, "bootstrap".to_string()]);
+    argv.extend([
+        mise.clone(),
+        "--cd".to_string(),
+        project,
+        "bootstrap".to_string(),
+    ]);
     if options.dry_run {
         argv.push("--dry-run".to_string());
     }
@@ -686,13 +694,48 @@ async fn run_staged(
         argv.extend(["--only".to_string(), part.clone()]);
     }
     let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+    // a record from an earlier run must not be counted as this one's
+    let before = if options.dry_run {
+        None
+    } else {
+        Some(last_applied(session, &mise).await)
+    };
     let result = session.status_async(&argv, true).await;
     if options.relay.is_some() {
         info!(
             "borrowed GitHub access has ended; future private updates require remote credentials or another relay-enabled session"
         );
     }
-    result
+    result?;
+    Ok(match before {
+        Some(before) => super::remote_fleet::last_applied_changes(
+            before.as_deref(),
+            last_applied(session, &mise).await.as_deref(),
+        ),
+        None => None,
+    })
+}
+
+/// The host's last-applied record as JSON, or `None` when its mise keeps
+/// none or cannot say (an older mise has no `--last-applied`).
+async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
+    session
+        .output_async(&[
+            mise,
+            "--no-config",
+            "bootstrap",
+            "status",
+            "--last-applied",
+            "--json",
+        ])
+        .await
+        .inspect_err(|error| {
+            debug!(
+                "no last-applied record from {}: {error:#}",
+                session.host.name
+            );
+        })
+        .ok()
 }
 
 #[cfg(unix)]

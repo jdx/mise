@@ -4822,7 +4822,9 @@ impl BootstrapRemote {
         .await?;
         if several {
             let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
-            for row in system::remote_fleet::summary_rows(&outcomes, |()| None) {
+            for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
+                changes.map(|changes| changes.to_string())
+            }) {
                 table.add_row(row.to_vec());
             }
             table.print()?;

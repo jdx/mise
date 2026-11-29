@@ -226,6 +226,32 @@ pub fn summary_rows<T>(
         .collect()
 }
 
+/// How many resources a run set out to change, from the host's last-applied
+/// record (`mise bootstrap status --last-applied --json`) read before and
+/// after it: the sum of `steps.*.changed`. `None` unless the run wrote a new
+/// record, told apart by `applied_at`, so the host's clock does not need to
+/// agree with this one.
+pub fn last_applied_changes(before: Option<&str>, after: Option<&str>) -> Option<u64> {
+    let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
+    let after = parse(after?)?;
+    let applied_at = after.get("applied_at")?.as_str()?;
+    let previous = before.and_then(parse);
+    if previous
+        .as_ref()
+        .and_then(|record| record.get("applied_at"))
+        .and_then(serde_json::Value::as_str)
+        == Some(applied_at)
+    {
+        return None;
+    }
+    after
+        .get("steps")?
+        .as_object()?
+        .values()
+        .map(|counts| counts.get("changed").and_then(serde_json::Value::as_u64))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +454,26 @@ mod tests {
         // a last line without a newline still gets one
         assert_eq!(prefixed_line(&prefix, b"partial"), b"m1 | partial\n");
         assert_eq!(prefixed_line(&prefix, b"\n"), b"m1 | \n");
+    }
+
+    #[test]
+    fn changes_come_only_from_a_record_this_run_wrote() {
+        let old = r#"{"applied_at":"2026-11-28T10:00:00Z","steps":{"file":{"changed":9,"unchanged":0,"unknown":0}}}"#;
+        let new = r#"{"applied_at":"2026-11-28T11:00:00Z","steps":{"package":{"changed":2,"unchanged":5,"unknown":0},"file":{"changed":1,"unchanged":3,"unknown":1}}}"#;
+        assert_eq!(last_applied_changes(Some(old), Some(new)), Some(3));
+        // the first record on a host
+        assert_eq!(last_applied_changes(Some("null"), Some(new)), Some(3));
+        assert_eq!(last_applied_changes(None, Some(new)), Some(3));
+        // the run wrote nothing new
+        assert_eq!(last_applied_changes(Some(old), Some(old)), None);
+        // no record, an older mise, or something unexpected
+        assert_eq!(last_applied_changes(None, Some("null")), None);
+        assert_eq!(last_applied_changes(None, None), None);
+        assert_eq!(last_applied_changes(None, Some("not json")), None);
+        let no_steps = r#"{"applied_at":"2026-11-28T11:00:00Z"}"#;
+        assert_eq!(last_applied_changes(None, Some(no_steps)), None);
+        let zero = r#"{"applied_at":"2026-11-28T11:00:00Z","steps":{}}"#;
+        assert_eq!(last_applied_changes(None, Some(zero)), Some(0));
     }
 
     #[test]

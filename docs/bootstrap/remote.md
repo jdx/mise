@@ -173,9 +173,12 @@ With more than one host, each line a host writes starts with its name, padded
 so the lines of every host line up (`mac-mini-1 | ...`), and mise prints a
 table when they are done with each host's result (`ok`, `failed`, or
 `skipped`), how long it took, and a `Changes` column. `skipped` hosts were
-never started because `--max-failures` was reached. The `Changes` column is
-reserved for a per-host change count and shows `-` until `mise bootstrap`
-reports one.
+never started because `--max-failures` was reached. `Changes` is how many
+resources the run set out to create, update, or remove, as the host's
+last-applied record counts them (`mise bootstrap status --last-applied`). It
+counts the resources in the bootstrap plan, not dotfiles, tools, or the
+`bootstrap` task. It shows `-` for a failed host, a dry run, or a host whose
+mise keeps no such record.
 
 Prefixed output means the hosts do not get your terminal. That is the case
 whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
