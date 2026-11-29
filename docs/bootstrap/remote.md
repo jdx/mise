@@ -422,6 +422,10 @@ hosts at once, and their output gets the host's prefix. While output is
 prefixed, a hook gets no terminal input. `--dry-run` prints each hook's
 commands instead of running them.
 
+Ctrl-C stops a running hook and the run: no further host or `pre-*` hook
+starts, while the `post-host` hooks of hosts that had started and the
+`post-run` hook still run. Press Ctrl-C again to stop those too.
+
 These are commands from your config that run on this machine, so they follow
 the same trust rules as tasks: mise reads `[bootstrap]` only from
 [trusted](/cli/trust.html) config files.

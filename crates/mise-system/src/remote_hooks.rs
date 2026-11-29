@@ -11,7 +11,7 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr as _, bail, eyre};
 use mise_config::remote::RemoteHooksTomlConfig;
 
 use crate::host::Config;
@@ -40,6 +40,12 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// The `post-*` phases put back what the run changed, so they still run
+    /// after an interrupt.
+    fn is_cleanup(self) -> bool {
+        matches!(self, Self::PostRun | Self::PostHost)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::PreRun => "pre-run",
@@ -261,9 +267,10 @@ impl ControllerHooks {
                     let first = command.lines().next().unwrap_or_default();
                     write_line(Out::Stderr, prefix, &format!("{label}: $ {first}"));
                 }
-                run_command(command, &env, prefix)
+                // context, not a new error, so an interrupt stays one
+                run_command(command, &env, prefix, phase.is_cleanup())
                     .await
-                    .map_err(|error| eyre!("{label} failed: {error:#}"))?;
+                    .wrap_err_with(|| format!("{label} failed"))?;
             }
         }
         Ok(())
@@ -292,12 +299,20 @@ fn write_line(out: Out, prefix: Option<&str>, line: &str) {
 /// Run one hook command with the default inline shell, in the current
 /// directory. Without a prefix it has the terminal; with one, other hosts may
 /// be writing too, so it gets no input and its lines are prefixed.
+///
+/// An interrupt while it runs kills it and returns the interrupt, so
+/// `run_hosts` stops starting hosts. Only a `cleanup` hook starts once the run
+/// has been interrupted.
 async fn run_command(
     command: &str,
     env: &[(&'static str, String)],
     prefix: Option<&str>,
+    cleanup: bool,
 ) -> Result<()> {
     use std::process::Stdio;
+    if !cleanup && mise_util::cancel::is_cancelled() {
+        return Err(mise_util::exit::request(130));
+    }
     let shell = mise_util::shells::default_inline_shell(&mise_settings::Settings::get())?;
     let Some((program, shell_args)) = shell.split_first() else {
         bail!("default inline shell args must not be empty");
@@ -317,27 +332,68 @@ async fn run_command(
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| eyre!("failed to run it with {program}: {err}"))?;
-    let status = match prefix {
-        Some(prefix) => {
-            use crate::remote_fleet::{Stream, copy_prefixed};
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
-            let (status, out, err) = tokio::join!(
-                child.wait(),
-                copy_prefixed(stdout, prefix, Stream::Stdout),
-                copy_prefixed(stderr, prefix, Stream::Stderr),
-            );
-            out?;
-            err?;
-            status?
-        }
-        None => child.wait().await?,
+    let wait = async {
+        Ok::<_, eyre::Report>(match prefix {
+            Some(prefix) => {
+                use crate::remote_fleet::{Stream, copy_prefixed};
+                let stdout = child.stdout.take().expect("piped stdout");
+                let stderr = child.stderr.take().expect("piped stderr");
+                let (status, out, err) = tokio::join!(
+                    child.wait(),
+                    copy_prefixed(stdout, prefix, Stream::Stdout),
+                    copy_prefixed(stderr, prefix, Stream::Stderr),
+                );
+                out?;
+                err?;
+                status?
+            }
+            None => child.wait().await?,
+        })
     };
+    // dropping `wait` on an interrupt kills the child (`kill_on_drop`)
+    let status = until_interrupted(wait).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        match status.signal() {
+            Some(2) => return Err(mise_util::exit::request(130)),
+            Some(15) => return Err(mise_util::exit::request(143)),
+            _ => {}
+        }
+    }
     if !status.success() {
         let first = command.lines().next().unwrap_or_default();
         bail!("`{first}` exited with {status}");
     }
     Ok(())
+}
+
+/// `operation`, or the exit request for a signal that arrives first. Unlike
+/// `remote::interruptible`, it does not fail at once in a run that was already
+/// interrupted, which would keep the cleanup hooks from running.
+async fn until_interrupted<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => Err(mise_util::exit::request(130)),
+            _ = terminate.recv() => Err(mise_util::exit::request(143)),
+            _ = hangup.recv() => Err(mise_util::exit::request(129)),
+            result = operation => result,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => Err(mise_util::exit::request(130)),
+            result = operation => result,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -521,6 +577,20 @@ mod tests {
             assert!(
                 error.to_string().contains("post-host hook for good failed"),
                 "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_interrupted_hook_is_an_interrupt() {
+            let hooks = hooks("pre-host = \"kill -INT $$\"").for_run(false, vec!["good".into()]);
+            let error = hooks
+                .around_host(&host("good"), None, async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                mise_util::exit::requested_exit_code(&error),
+                Some(130),
+                "{error:#}"
             );
         }
 
