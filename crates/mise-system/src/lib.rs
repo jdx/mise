@@ -79,6 +79,7 @@ pub mod git_prerequisites;
 pub mod history;
 pub mod hooks;
 pub mod host;
+pub mod host_context;
 pub mod launchd;
 pub mod login_items;
 pub mod login_shell;
@@ -1370,6 +1371,7 @@ fn render_repo_str(config: &Config, config_path: &Path, path_raw: &str) -> Resul
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
     }
+    crate::host_context::insert(&mut ctx);
     let mut tera = mise_util::tera::get_tera_without_exec(config_path.parent());
     Ok(crate::host::render_config_str(
         &mut tera,

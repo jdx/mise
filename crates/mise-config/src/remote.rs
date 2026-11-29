@@ -29,6 +29,10 @@ pub struct RemoteTomlConfig {
     /// additional source archive exclusion patterns
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// default values for `{{ bootstrap.host.vars }}` on the hosts declared in this file; a host's
+    /// own `vars` replace them key by key
+    #[serde(default)]
+    pub vars: IndexMap<String, serde_json::Value>,
     /// remote bootstrap inventory keyed by target name
     #[serde(default)]
     pub hosts: IndexMap<String, RemoteHostTomlConfig>,
@@ -64,6 +68,10 @@ pub struct RemoteHostTomlConfig {
     /// inventory selection tags
     #[serde(default)]
     pub tags: Vec<String>,
+    /// values the host's bootstrap templates read as `{{ bootstrap.host.vars.<name> }}`; they are
+    /// sent to the host, so do not put secrets here
+    #[serde(default)]
+    pub vars: IndexMap<String, serde_json::Value>,
     /// install the provisioned mise on this host instead of only staging it
     // `default` keeps the field optional: schemars cannot see the `Option` through `schema_with`.
     #[serde(default)]

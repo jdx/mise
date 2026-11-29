@@ -33,6 +33,8 @@ pub struct RemoteHost {
     pub exclude: Vec<String>,
     pub ssh_options: Vec<String>,
     pub tags: IndexSet<String>,
+    /// Values the host's bootstrap templates read as `bootstrap.host.vars`.
+    pub vars: IndexMap<String, serde_json::Value>,
     /// Remote path the provisioned executable is installed to, keeping mise on
     /// the host after the staging directory is removed.
     pub install_mise: Option<String>,
@@ -110,6 +112,7 @@ pub fn hosts_from_config(
         let default_install_mise = remote.install_mise.and_then(InstallMiseTomlConfig::path);
         let default_copy_links = remote.copy_links.unwrap_or(false);
         let default_copy_link = remote.copy_link;
+        let default_vars = remote.vars;
         for (name, host) in remote.hosts {
             if hosts.contains_key(&name) {
                 continue;
@@ -126,6 +129,8 @@ pub fn hosts_from_config(
             exclude.extend(host.exclude);
             let mut copy_link = default_copy_link.clone();
             copy_link.extend(host.copy_link);
+            let mut vars = default_vars.clone();
+            vars.extend(host.vars);
             let host = RemoteHost {
                 name: name.clone(),
                 host: host.host,
@@ -139,6 +144,7 @@ pub fn hosts_from_config(
                 exclude: dedupe(exclude),
                 ssh_options: dedupe(host.ssh_options),
                 tags: host.tags.into_iter().collect(),
+                vars,
                 install_mise: match host.install_mise {
                     Some(install_mise) => install_mise.path(),
                     None => default_install_mise.clone(),
@@ -189,6 +195,7 @@ pub fn ad_hoc_host(
         ),
         ssh_options: vec![],
         tags: IndexSet::new(),
+        vars: IndexMap::new(),
         install_mise: None,
         mise_bin: None,
         remote_mise: None,
@@ -249,6 +256,19 @@ impl RemoteHost {
             self.install_mise = None;
         }
         self.validate_with_source(!overrides.from_git)
+    }
+
+    /// The inventory entry sent to the host in [`crate::host_context::ENV_VAR`].
+    fn host_context(&self) -> Result<String> {
+        let entry = crate::host_context::HostEntry {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            user: self.user.clone(),
+            port: self.port,
+            tags: self.tags.iter().cloned().collect(),
+            vars: self.vars.clone(),
+        };
+        Ok(serde_json::to_string(&entry)?)
     }
 
     pub(crate) fn destination(&self) -> String {
@@ -601,6 +621,13 @@ async fn run_staged(
         }
     }
     argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
+    // One `env` word, quoted with the rest of the command, so no value in the
+    // inventory entry is ever read by the host's shell.
+    argv.push(format!(
+        "{}={}",
+        crate::host_context::ENV_VAR,
+        session.host.host_context()?
+    ));
     if repository.is_none() || preview_setup {
         // The staging directory sits in the target's shared /tmp, so config
         // search stops there: a mise.toml another user left above it is never
