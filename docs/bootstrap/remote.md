@@ -188,11 +188,11 @@ mise bootstrap remote --host ubuntu@cache.example.com \
   --source ./infra/mise-cache
 ```
 
-You can combine these. mise bootstraps one host at a time: named hosts first,
-in command-line order, then the other hosts that `--all` or `--tag` select, in
-inventory order, then `--host` destinations in command-line order. After a
-failed host, mise continues and reports every failure at the end;
-`--fail-fast` stops at the first one.
+You can combine these. Hosts start in this order: named hosts first, in
+command-line order, then the other hosts that `--all` or `--tag` select, in
+inventory order, then `--host` destinations in command-line order.
+[Several hosts](#several-hosts) describes running them in parallel, stopping
+after failures, and sudo across hosts.
 
 Command-line options apply to every selected host. `--port` and `-i` replace
 the host's inventory value. `--ssh-option` adds to the host's `ssh_options` and
@@ -211,6 +211,134 @@ mise passes its own `ConnectTimeout` before any of these options, so a
 `--connect-timeout` instead.
 
 mise also reads your normal `~/.ssh/config` and keeps OpenSSH's host-key checks.
+
+## Several hosts {#several-hosts}
+
+By default mise bootstraps one host at a time. After a failed host, it carries
+on with the rest and reports every failure at the end. The hosts are separate
+machines, so a failure on one does not make the next one less safe to change,
+and one unreachable host does not hold up the others. To try a change on a few
+hosts first, give those hosts a tag and run `--tag canary` before `--all`.
+
+| Option                 | Effect                                                               |
+| ---------------------- | -------------------------------------------------------------------- |
+| `--parallel <N>`       | Run up to N hosts at the same time, starting them in the order above |
+| `--max-failures <N>`   | Start no more hosts once N have failed; hosts already running finish |
+| `--fail-fast`          | The same as `--max-failures 1`                                       |
+| `--ask-sudo-password`  | Ask each host's sudo password once, up front ([Sudo](#sudo))         |
+| `--sudo-askpass <CMD>` | Get each host's sudo password from a local command ([Sudo](#sudo))   |
+
+```sh
+mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
+```
+
+With more than one host, each line a host writes starts with its name, padded
+so the lines of every host line up (`mac-mini-1 | ...`), and mise prints a
+table when they are done with each host's result (`ok`, `failed`, or
+`skipped`), how long it took, and a `Changes` column. `skipped` hosts were
+never started because `--max-failures` was reached. `Changes` is how many
+resources the run set out to create, update, or remove, as the host's
+last-applied record counts them, which `mise bootstrap status` reads. It
+counts the resources in the bootstrap plan, not dotfiles, tools, or the
+`bootstrap` task. It shows `-` for a failed host, a dry run, or a host whose
+mise keeps no such record.
+
+With `--parallel` above 1, SSH also runs with `BatchMode=yes`, so several
+connections never ask for a key passphrase or a new host key on your terminal
+at once: use `ssh-agent`, and connect to each host once beforehand (a run
+without `--parallel` will do) so its host key is known.
+
+Prefixed output means the hosts do not get your terminal. That is the case
+whenever several hosts run with `--parallel` above 1, `--ask-sudo-password` or
+`--sudo-askpass`, or with nobody at the terminal. Then no prompt can appear on a
+host: sudo uses the password mise collected, or fails at once, and
+`--prompt-secrets` is refused. A sequential run of several hosts in a terminal
+without those options gives each host the terminal in turn, as a single host
+gets it, with no prefixes.
+
+### Sudo {#sudo}
+
+On a host whose sudo needs a password, an attended run used to ask for it many
+times: at a hook, at the files step, and again at each task command. sudo
+remembers a password for one terminal session, and mise runs each hook and
+task command in a session of its own, so the earlier answer does not count.
+
+`--ask-sudo-password` asks once per host, before anything changes there:
+
+1. Before any host starts, mise connects to each host in turn and runs
+   `sudo -k -n -v`. A host whose sudo needs no password (every rule for the
+   account is `NOPASSWD`, or there is no sudo at all) is not asked. On a host
+   whose sudoers sets `verifypw` to `any` or `never`, this check passes when any
+   one rule is `NOPASSWD`, and a sudo that needs a password then fails in the
+   run.
+2. For each other host, one at a time, mise asks `sudo password on <host>`,
+   sends the answer over SSH to `sudo -k -S -v` on the host to check it, and
+   asks again up to three times if sudo rejects it. Prompts never interleave,
+   even with `--parallel`.
+3. The hosts then run, in parallel if you asked for it. On each one, the
+   bootstrap finds a small `sudo` wrapper first on `PATH` that adds `-A` and
+   drops sudo's own `-n` (which would refuse the answer); a call that passes
+   `-S` keeps answering on its own standard input. `SUDO_ASKPASS` names a
+   helper that reads the password from a socket that SSH forwards back to mise
+   on this machine. Every sudo of the run gets its answer there, whether a hook,
+   a step, or a task command calls it.
+
+The answers start once mise is on the host, so they cover adopting a
+repository with `--adopt` and everything `mise bootstrap` runs, but not
+[`bootstrap_command`](#provisioning-mise-itself), which runs earlier to put mise
+there. In a run without a terminal on the host, a `bootstrap_command` that
+needs sudo must be allowed without a password (`NOPASSWD`); a single attended
+host still gets the terminal for it.
+
+A host that cannot be checked, or rejects every answer, fails before anything
+changes on it. It counts towards `--max-failures` at once: when the check
+failures reach the limit, mise asks no further host. The hosts checked before
+then still run, as they come first, and mise starts no more of them after the
+first one fails. `--dry-run` changes nothing,
+so it does not ask. Each host is asked separately; mise never tries one host's
+password on another.
+
+For runs without a terminal, such as a scheduled job, `--sudo-askpass <CMD>`
+takes the password from a command on this machine instead of a prompt. mise runs
+it with `sh -c` once for each host whose sudo needs a password, with
+`MISE_REMOTE_HOST` set to the inventory name and `MISE_REMOTE_DESTINATION` to
+`[user@]host`, and uses the first line it prints:
+
+```sh
+mise bootstrap remote --tag ci --yes \
+  --sudo-askpass 'op read "op://ci/$MISE_REMOTE_HOST/sudo-password"'
+```
+
+Without either option, a run with no terminal still never hangs on sudo: SSH
+gets `BatchMode=yes`, the host has no terminal, and sudo fails at once with
+`a terminal is required` or `a password is required`. mise's own steps stop
+earlier, at their `sudo -n true` check, with the command to run by hand.
+
+#### What the password is exposed to
+
+The password stays in mise's memory on this machine for the run (mise zeroes its
+own copies when it is done), and is never put in a command line, the environment, a log, or a file on
+the host. It reaches the host in two ways: once on the standard input of
+`sudo -k -S -v`, and once for each sudo prompt, read from the forwarded
+socket. That socket is in the host's private staging directory, so only the
+account mise logs in as, and root, can connect to it, and it closes with the
+run.
+
+The trade-off: while the run lasts, any process running as that account on the
+host can read the password from the socket, not only sudo. A task command or a
+tool installed by the run could. A sudo prompt on a terminal is harder to read
+from another process, but code running as that account during the run can
+already run sudo through the same answers, and could also replace `sudo` on
+`PATH` for a later interactive login. So the extra exposure is the password
+itself, which matters when it is shared with other hosts or services. Use a
+password that only that host's account uses, or `NOPASSWD` rules for the
+commands the bootstrap runs, if that is not acceptable.
+
+`--sudo-askpass` adds the command's own exposure: its output is the password, so
+keep it in a password manager or a file only you can read, and never echo it.
+Because the helper on the host is the staged mise (`mise ssh --sudo-askpass`),
+answering sudo needs a mise of this version or newer on the host; that is the
+case unless you set `remote_mise` or `bootstrap_command` to an older one.
 
 ## What gets sent
 
@@ -500,8 +628,10 @@ For each host, mise:
 
 On Unix, every command for one host shares one OpenSSH control connection. When
 nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails
-instead of hanging. In an attended terminal, the bootstrap gets a TTY, so SSH,
-sudo, confirmation, and `--prompt-secrets` prompts work. mise never relaxes
+instead of hanging. In an attended terminal, the bootstrap of a single host, or
+of each host of a sequential run without sudo options, gets a TTY, so SSH,
+sudo, confirmation, and `--prompt-secrets` prompts work; see
+[Several hosts](#several-hosts) for the other cases. mise never relaxes
 OpenSSH's host-key checks.
 
 ### Run commands as another account

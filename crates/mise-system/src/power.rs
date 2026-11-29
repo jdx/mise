@@ -249,7 +249,7 @@ pub fn apply(settings: &[PowerSetting], dry_run: bool, yes: bool) -> Result<usiz
             settings: targets.clone(),
         }],
     }
-    .apply()?;
+    .run()?;
     info!(
         "power: set {}",
         targets

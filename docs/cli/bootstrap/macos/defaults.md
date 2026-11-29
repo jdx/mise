@@ -17,8 +17,11 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
 relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
-`scope = "system"` preferences in /Library/Preferences, both with sudo, and
-fails when a `[bootstrap.settings.macos.expect]` check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
+`scope = "system"` preferences in /Library/Preferences, both with sudo,
+turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+declares, with `sudo mdutil -a`, for the volumes mounted when it runs that
+Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 
 ## Flags

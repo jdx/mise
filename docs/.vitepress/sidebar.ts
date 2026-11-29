@@ -273,6 +273,10 @@ export const sidebar: SidebarItem[] = [
       {
         text: "Platform-specific",
         items: [
+          {
+            text: "Xcode Command Line Tools",
+            link: "/bootstrap/command-line-tools",
+          },
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
           {
             text: "macOS power and host checks",

@@ -399,7 +399,7 @@ fn write_system(requests: &[DefaultsRequest]) -> Result<()> {
                 crate::managed_files::PrivilegedAction::WriteSystemPreferences { domain, values }
             })
             .collect();
-    crate::managed_files::PrivilegedPlan { actions }.apply()
+    crate::managed_files::PrivilegedPlan { actions }.run()
 }
 
 /// Write machine-wide preferences. Runs in the privileged helper, as root.

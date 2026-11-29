@@ -115,6 +115,11 @@ pub(crate) enum PrivilegedAction {
     SetPower {
         settings: Vec<crate::power::PowerSetting>,
     },
+    /// Turn Spotlight indexing on or off for every mounted volume with
+    /// `mdutil -a -i`.
+    SetSpotlightIndexing {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -991,29 +996,6 @@ impl ManagedDirectoryRequest {
 }
 
 impl PrivilegedPlan {
-    /// Apply every action, as the current user while that works and through
-    /// the `bootstrap __apply-system-plan` helper with sudo from the first
-    /// action that needs elevation.
-    pub(crate) fn apply(self) -> Result<()> {
-        let privileged_plan = self.apply_until_elevation_required()?;
-        if privileged_plan.actions.is_empty() {
-            return Ok(());
-        }
-        let input = serde_json::to_vec(&privileged_plan)?;
-        let executable = std::env::current_exe()?.to_string_lossy().to_string();
-        crate::sudo::run_with_input(
-            &executable,
-            &[
-                "--no-config".to_string(),
-                "--no-env".to_string(),
-                "--no-hooks".to_string(),
-                "bootstrap".to_string(),
-                "__apply-system-plan".to_string(),
-            ],
-            &input,
-        )
-    }
-
     /// Apply actions as the current user until elevation is required. Actions
     /// that could mutate state before reporting a permission error are sent to
     /// the privileged helper without first attempting them.
@@ -1155,9 +1137,33 @@ pub fn apply_with_accounts(
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
-    plan.apply()?;
+    plan.run()?;
     info!("system files: applied {change_count} change(s)");
     Ok(report)
+}
+
+impl PrivilegedPlan {
+    /// Apply the plan, as the current user until a change needs root, and the
+    /// rest through the privileged helper.
+    pub(crate) fn run(self) -> Result<()> {
+        let privileged_plan = self.apply_until_elevation_required()?;
+        if privileged_plan.actions.is_empty() {
+            return Ok(());
+        }
+        let input = serde_json::to_vec(&privileged_plan)?;
+        let executable = std::env::current_exe()?.to_string_lossy().to_string();
+        crate::sudo::run_with_input(
+            &executable,
+            &[
+                "--no-config".to_string(),
+                "--no-env".to_string(),
+                "--no-hooks".to_string(),
+                "bootstrap".to_string(),
+                "__apply-system-plan".to_string(),
+            ],
+            &input,
+        )
+    }
 }
 
 /// A system file whose content mise renders itself, such as a LaunchDaemon
@@ -1223,7 +1229,7 @@ impl SystemFile {
         PrivilegedPlan {
             actions: vec![action],
         }
-        .apply()?;
+        .run()?;
         Ok(true)
     }
 }
@@ -1364,7 +1370,9 @@ impl PrivilegedAction {
             Self::RemoveFile { .. } | Self::RemoveDirectory { .. } => Ok(false),
             // Core Foundation and pmset do not fail with a permission error that
             // could be retried: they need root from the start.
-            Self::WriteSystemPreferences { .. } | Self::SetPower { .. } => Ok(!is_root()),
+            Self::WriteSystemPreferences { .. }
+            | Self::SetPower { .. }
+            | Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
         }
     }
 
@@ -1399,6 +1407,10 @@ impl PrivilegedAction {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(" ")
+            ),
+            Self::SetSpotlightIndexing { enabled } => format!(
+                "turn Spotlight indexing {}",
+                crate::spotlight::on_off(*enabled)
             ),
         }
     }
@@ -1507,6 +1519,7 @@ impl PrivilegedAction {
                 crate::defaults::write_system_preferences(domain, values)
             }
             Self::SetPower { settings } => crate::power::set(settings),
+            Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
         }
     }
 }

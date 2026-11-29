@@ -195,6 +195,40 @@ that mise added. macOS then keeps the app in a managed list that the
 macOS declines because the record exists, and mise warns that the app was not
 added instead of reporting the add.
 
+## Turn off Spotlight indexing {#spotlight}
+
+Spotlight indexes every file it sees, so on a CI runner or a build machine
+`mds_stores` spends CPU time indexing build output that nobody searches.
+`[bootstrap.settings.macos.spotlight]` turns indexing off, or back on, for the
+whole machine:
+
+```toml
+[bootstrap.settings.macos.spotlight]
+indexing = false
+```
+
+mise reads `mdutil -as` and runs `sudo mdutil -a -i off` (or `on`) only when a
+volume has the other state; otherwise apply reports that indexing is already
+off. Volumes that Spotlight cannot index, such as the ones `mdutil -as` reports
+as "Indexing and searching disabled", are not compared. A volume whose state
+`mdutil` cannot report, such as "Error: unknown indexing state.", is not
+compared either: status lists it as unknown and apply warns about it. Indexing is a
+machine-wide setting, so it needs `sudo`: mise runs it through the same
+privileged helper it uses for [system files](/bootstrap/files.html).
+
+```sh
+mise bootstrap macos defaults apply --dry-run
+# sudo mdutil -a -i off
+```
+
+`mdutil -a` changes the volumes that are mounted when it runs. A volume you
+mount later keeps its own setting, and `mise bootstrap status` reports it as
+drift until the next apply. Status shows the setting as `spotlight indexing`,
+with the volumes that differ, and `mise bootstrap plan` lists it as
+`spotlight:indexing`. The most local config that sets `indexing` wins. When
+`[bootstrap] config_roots` selects several roots, they must agree on it; if they
+do not, the `macos-defaults` step on macOS fails without running `mdutil`.
+
 ## Raw defaults
 
 Each key under `[bootstrap.settings.macos.defaults]` is a preferences domain, and each

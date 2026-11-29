@@ -344,6 +344,22 @@ pub async fn plan(
             }
         }
     }
+    // Spotlight indexing. A probe that fails plans as unknown, so a dry run
+    // that builds this plan reaches the warning bootstrap gives for it
+    // instead of stopping.
+    if super::spotlight::is_available()
+        && let Some(indexing) = super::spotlight::indexing_from_config(config)?
+    {
+        match super::spotlight::status(indexing) {
+            Ok(status) => plan.insert(status.plan())?,
+            Err(err) => plan.insert(ResourcePlan::new(
+                super::spotlight::resource_id(),
+                format!("unknown ({err})"),
+                super::spotlight::on_off(indexing),
+                ResourceAction::Unknown,
+            ))?,
+        }
+    }
     // Validate dependency references and cycles even when callers only need JSON.
     plan.output()?;
     Ok(plan)
@@ -392,9 +408,10 @@ pub async fn add_repos_and_hooks(
         .filter(|id| late_names.contains(id))
         .cloned()
         .collect::<Vec<_>>();
-    // macOS power settings and host checks run in the defaults step, after
-    // repos and dotfiles, between the `defaults` hooks
-    let is_macos_host = |id: &ResourceId| matches!(id.kind.as_str(), "power" | "expect");
+    // macOS power settings, host checks, and Spotlight indexing run in the
+    // defaults step, after repos and dotfiles, between the `defaults` hooks
+    let is_macos_host =
+        |id: &ResourceId| matches!(id.kind.as_str(), "power" | "expect" | "spotlight");
     let macos_host = plan
         .ids()
         .filter(|id| is_macos_host(id))
