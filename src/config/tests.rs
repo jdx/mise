@@ -511,7 +511,7 @@ fn test_walk_task_include_glob_with_several_any_folders() -> Result<()> {
     Ok(())
 }
 
-/// The matchers go through a path once for each segment, so many `**` stay quick.
+/// The matchers go through each name of a path once for each segment, so many `**` stay quick.
 #[test]
 fn test_task_glob_matchers_with_many_any_folders() -> Result<()> {
     let mut segments = (0..30).map(|_| TaskGlobSegment::AnyFolders).collect_vec();
@@ -522,7 +522,6 @@ fn test_task_glob_matchers_with_many_any_folders() -> Result<()> {
     let mut other = deep.clone();
     other.push("other.toml".into());
 
-    let started = std::time::Instant::now();
     assert!(task_glob_matches(&file, &segments));
     assert!(!task_glob_matches(&other, &segments));
     assert!(!task_glob_matches(&deep, &segments));
@@ -545,7 +544,10 @@ fn test_task_glob_matchers_with_many_any_folders() -> Result<()> {
     ));
     assert!(task_glob_matches_below(&["d1".into()], &fixed));
     assert!(!task_glob_matches_below(&["x".into()], &fixed));
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Every `**` stays reachable down the whole path, which is the most work there can be.
+    let (_, steps) = task_glob_positions_counted(&file, &segments);
+    assert!(steps <= file.len() * segments.len(), "{steps}");
+    assert!(steps >= file.len() * 30, "{steps}");
     Ok(())
 }
 

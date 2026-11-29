@@ -8725,9 +8725,18 @@ fn task_glob_matches_below(names: &[String], segments: &[TaskGlobSegment]) -> bo
 }
 
 /// The positions in `segments` the glob can be at once it has gone through `names`, as one
-/// flag for each position (the last is the end of the pattern). Each name moves every position
-/// on at once, so the work is the names times the segments, however many `**` there are.
+/// flag for each position (the last is the end of the pattern).
 fn task_glob_positions(names: &[String], segments: &[TaskGlobSegment]) -> Vec<bool> {
+    task_glob_positions_counted(names, segments).0
+}
+
+/// `task_glob_positions`, with the number of (name, position) pairs it went through. Each name
+/// moves every position on at once, so that is at most the names times the segments, however
+/// many `**` there are.
+fn task_glob_positions_counted(
+    names: &[String],
+    segments: &[TaskGlobSegment],
+) -> (Vec<bool>, usize) {
     // A `**` also matches no folder: it lets the position after it be reached too.
     let close = |at: &mut Vec<bool>| {
         for (n, segment) in segments.iter().enumerate() {
@@ -8739,12 +8748,14 @@ fn task_glob_positions(names: &[String], segments: &[TaskGlobSegment]) -> Vec<bo
     let mut at = vec![false; segments.len() + 1];
     at[0] = true;
     close(&mut at);
+    let mut steps = 0;
     for name in names {
         let mut next = vec![false; segments.len() + 1];
         for (n, segment) in segments.iter().enumerate() {
             if !at[n] {
                 continue;
             }
+            steps += 1;
             match segment {
                 TaskGlobSegment::AnyFolders => next[n] = true,
                 TaskGlobSegment::Literal(literal) => next[n + 1] |= name == literal,
@@ -8756,7 +8767,7 @@ fn task_glob_positions(names: &[String], segments: &[TaskGlobSegment]) -> Vec<bo
         close(&mut next);
         at = next;
     }
-    at
+    (at, steps)
 }
 
 /// Expand a task include pattern (which may be a glob) to a list of paths
