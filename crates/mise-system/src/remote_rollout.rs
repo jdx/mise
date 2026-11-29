@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use eyre::{Report, Result, bail, eyre};
@@ -327,9 +328,11 @@ async fn wait_healthy_inner(
         let limit = deadline
             .saturating_duration_since(Instant::now())
             .max(MIN_ATTEMPT.min(check.timeout));
+        // kept outside the attempt, so a timed-out one still has its output
+        let tails = Tails::default();
         let failure = match tokio::time::timeout(
             limit,
-            attempt_once(host, check, connect_timeout, batch_mode),
+            attempt_once(host, check, connect_timeout, batch_mode, &tails),
         )
         .await
         {
@@ -341,9 +344,9 @@ async fn wait_healthy_inner(
                 );
                 return Ok(());
             }
-            Ok(Ok(Some(why))) => why,
+            Ok(Ok(Some(status))) => failure_text(&status, &tails.text()),
             Ok(Err(error)) => format!("{error:#}"),
-            Err(_) => "the attempt did not finish in time".to_string(),
+            Err(_) => failure_text("the attempt did not finish in time", &tails.text()),
         };
         // the last wait is cut short at the deadline, where one more attempt runs
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -371,14 +374,32 @@ const MIN_ATTEMPT: Duration = Duration::from_secs(1);
 /// Most bytes kept of each output stream of one attempt: the end of it.
 const OUTPUT_BYTES: usize = 16 * 1024;
 
-/// One attempt: `None` when it passed, or its status and the end of its
-/// output.
+/// The end of each output stream of one attempt.
+#[derive(Default)]
+struct Tails {
+    stdout: Mutex<Vec<u8>>,
+    stderr: Mutex<Vec<u8>>,
+}
+
+impl Tails {
+    fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.stdout.lock().unwrap()).into_owned();
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&self.stderr.lock().unwrap()));
+        text
+    }
+}
+
+/// One attempt: `None` when it passed, or how it ended. Its output goes to
+/// `tails`.
 async fn attempt_once(
     host: &RemoteHost,
     check: &HealthCheck,
     connect_timeout: u16,
     batch_mode: bool,
+    tails: &Tails,
 ) -> Result<Option<String>> {
+    let local = check.location == CheckLocation::Local;
     let mut command = match check.location {
         CheckLocation::Local => local_command(&check.command),
         CheckLocation::Host => {
@@ -408,49 +429,102 @@ async fn attempt_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // A local check gets a process group of its own, so a timeout or an
-    // interrupt stops everything it started, not only its shell. `ssh` stays
-    // in this one: it may need the terminal for a passphrase, and ending it
-    // ends the command on the host.
+    // A local check runs in a process group (a job object on Windows) of its
+    // own, so a timeout or an interrupt stops everything it started, not only
+    // its shell. `ssh` stays in this one: it may need the terminal for a
+    // passphrase, and ending it ends the command on the host.
     #[cfg(unix)]
-    if check.location == CheckLocation::Local {
+    if local {
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    if local {
+        // put in its job before it can start anything the job would miss
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     }
     let mut child = command
         .spawn()
         .map_err(|error| eyre!("could not run the health check: {error}"))?;
-    #[cfg(unix)]
-    let mut group = (check.location == CheckLocation::Local)
-        .then(|| child.id())
-        .flatten()
-        .map(GroupKill);
+    let mut tree = if local {
+        TreeKill::new(&child)?
+    } else {
+        TreeKill::default()
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let (stdout, stderr, status) =
-        tokio::try_join!(output_tail(stdout), output_tail(stderr), child.wait())?;
-    // the shell was reaped: its id may be reused, so it is not signaled now
-    #[cfg(unix)]
-    if let Some(group) = group.as_mut() {
-        group.0 = 0;
-    }
-    if status.success() {
-        return Ok(None);
-    }
-    let mut text = String::from_utf8_lossy(&stdout).into_owned();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(&stderr));
-    Ok(Some(failure_text(&status.to_string(), &text)))
+    let ((), (), status) = tokio::try_join!(
+        output_tail(stdout, &tails.stdout),
+        output_tail(stderr, &tails.stderr),
+        child.wait()
+    )?;
+    tree.disarm();
+    Ok((!status.success()).then(|| status.to_string()))
 }
 
-/// Kills a local check's process group when an attempt is dropped before its
-/// shell exits (a timeout, an interrupt). 0 means there is nothing to kill.
-#[cfg(unix)]
-struct GroupKill(u32);
+/// Ends a local check's process tree when an attempt is dropped before its
+/// shell exits (a timeout, an interrupt).
+#[derive(Default)]
+struct TreeKill {
+    /// The process group, 0 for none
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(windows)]
+    job: Option<mise_util::windows_job::Job>,
+}
 
-#[cfg(unix)]
-impl Drop for GroupKill {
+impl TreeKill {
+    #[cfg(unix)]
+    fn new(child: &tokio::process::Child) -> Result<Self> {
+        Ok(Self {
+            group: child.id().unwrap_or(0),
+        })
+    }
+
+    /// Put the suspended `child` in a job of its own, then let it run.
+    #[cfg(windows)]
+    fn new(child: &tokio::process::Child) -> Result<Self> {
+        use mise_util::windows_job::{Job, resume};
+        let (Some(pid), Some(handle)) = (child.id(), child.raw_handle()) else {
+            return Ok(Self::default());
+        };
+        // SAFETY: `child` owns `handle`, which stays open for the call.
+        let job = match Job::tracking().and_then(|job| unsafe { job.assign(handle) }.map(|()| job))
+        {
+            Ok(job) => Some(job),
+            // it may already be in a job that forbids nesting: it runs outside
+            Err(error) => {
+                debug!("health check not tracked in a job: {error:#}");
+                None
+            }
+        };
+        // a failure drops `child`, which kills it (`kill_on_drop`)
+        resume(pid)?;
+        Ok(Self { job })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn new(_child: &tokio::process::Child) -> Result<Self> {
+        Ok(Self::default())
+    }
+
+    /// The shell exited normally. Its process was reaped, so its id may be
+    /// reused: it is not signaled now.
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = 0;
+        }
+        #[cfg(windows)]
+        {
+            self.job = None;
+        }
+    }
+}
+
+impl Drop for TreeKill {
     fn drop(&mut self) {
-        if let Ok(pid) = i32::try_from(self.0)
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(self.group)
             && pid > 0
         {
             let _ = nix::sys::signal::killpg(
@@ -458,22 +532,31 @@ impl Drop for GroupKill {
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.kill();
+        }
     }
 }
 
-/// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`].
-async fn output_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+/// Read `reader` to its end, keeping at most the last [`OUTPUT_BYTES`] in
+/// `tail`.
+async fn output_tail(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    tail: &Mutex<Vec<u8>>,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
-    let mut tail = Vec::new();
     let mut buffer = [0; 8192];
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
-            return Ok(tail);
+            return Ok(());
         }
+        let mut tail = tail.lock().unwrap();
         tail.extend_from_slice(&buffer[..read]);
         if tail.len() > OUTPUT_BYTES {
-            tail.drain(..tail.len() - OUTPUT_BYTES);
+            let excess = tail.len() - OUTPUT_BYTES;
+            tail.drain(..excess);
         }
     }
 }
@@ -816,7 +899,7 @@ mod tests {
         let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
         let marker = temp.path().join("child-ran");
         let command = format!(
-            "(sleep 2; touch {}) & sleep 30",
+            "echo starting up; (sleep 1; touch {}) & sleep 30",
             shell_words::quote(&marker.to_string_lossy())
         );
         let check = HealthCheck {
@@ -830,14 +913,17 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(why.contains("did not finish in time"), "{why}");
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // what it printed before it hung is still reported
+        assert!(why.contains("starting up"), "{why}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "the check's child outlived it");
     }
 
     #[tokio::test]
     async fn only_the_end_of_the_output_is_kept() {
         let output = vec![b'x'; OUTPUT_BYTES * 3];
-        let tail = output_tail(&output[..]).await.unwrap();
-        assert_eq!(tail.len(), OUTPUT_BYTES);
+        let tail = Mutex::default();
+        output_tail(&output[..], &tail).await.unwrap();
+        assert_eq!(tail.into_inner().unwrap().len(), OUTPUT_BYTES);
     }
 }
