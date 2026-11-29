@@ -336,7 +336,7 @@ impl ConfigFile for ToolVersions {
             .sum();
         ensure_tool_request_count(&self.path, count)?;
         let s = self.dump()?;
-        file::write_atomic(&self.path, s)
+        file::write_atomic(super::checked_write_destination(&self.path)?, s)
     }
 
     fn dump(&self) -> eyre::Result<String> {

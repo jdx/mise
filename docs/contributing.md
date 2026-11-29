@@ -52,9 +52,9 @@ For the maintainer's PRs, and agents that open them:
 - Git and a C toolchain.
 - clang and libclang. `mise run build` builds with `--all-features`, which
   generates `aws-lc-sys` bindings with bindgen.
-- On Linux and macOS, OpenSSL and its headers, plus `pkg-config` on Linux.
-  `--all-features` also turns on the optional `openssl` dependency, which links
-  the system OpenSSL.
+- On Linux, OpenSSL and its headers, plus `pkg-config`. The default
+  `native-tls` feature links the system OpenSSL; on macOS it uses Apple's
+  Security framework instead.
 - For E2E tests: Bash, plus zsh, fish, python3, and jq for the tests
   that use them.
 
@@ -64,9 +64,8 @@ On Debian and Ubuntu:
 sudo apt-get install -y build-essential pkg-config libssl-dev clang libclang-dev
 ```
 
-On macOS, install the Xcode Command Line Tools with `xcode-select --install`,
-and OpenSSL with `brew install openssl@3`. On Windows, `mise run build` builds
-with the default features only.
+On macOS, install the Xcode Command Line Tools with `xcode-select --install`.
+On Windows, `mise run build` builds with the default features only.
 
 ### Clone and build {#clone-and-build}
 

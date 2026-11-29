@@ -9748,6 +9748,66 @@
               },
               "deprecated": true
             },
+            "firewall": {
+              "type": "object",
+              "description": "macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`",
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "description": "turn the Application Firewall on or off",
+                  "enum": ["enabled", "disabled"],
+                  "default": "enabled"
+                },
+                "block_all": {
+                  "type": "boolean",
+                  "description": "block all incoming connections except basic internet services such as DHCP and Bonjour; this also blocks sharing services such as Remote Login (SSH); unset leaves it as it is"
+                },
+                "stealth_mode": {
+                  "type": "boolean",
+                  "description": "stealth mode: do not answer ping or connection attempts to closed ports; unset leaves it as it is"
+                },
+                "allow_signed": {
+                  "type": "boolean",
+                  "description": "automatically allow built-in signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_signed_downloaded": {
+                  "type": "boolean",
+                  "description": "automatically allow downloaded signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_lockout": {
+                  "type": "boolean",
+                  "description": "apply settings that block incoming SSH over an SSH session",
+                  "default": false
+                },
+                "apps": {
+                  "type": "object",
+                  "description": "applications keyed by absolute path (~/ is the user's home): allow, block, or absent to remove from the firewall's list; applications not listed are left alone",
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "description": "allow incoming connections to the application",
+                        "const": "allow"
+                      },
+                      {
+                        "type": "string",
+                        "description": "block incoming connections to the application",
+                        "const": "block"
+                      },
+                      {
+                        "type": "string",
+                        "description": "remove the application from the firewall's list",
+                        "const": "absent"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^(/|~/)"
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
             "launchd": {
               "type": "object",
               "description": "macOS launchd bootstrap config",

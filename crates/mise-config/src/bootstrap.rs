@@ -452,6 +452,9 @@ pub struct BootstrapMacosTomlConfig {
     #[serde(default)]
     #[schemars(extend("deprecated" = true))]
     pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::MacosFirewallTomlConfig>,
     /// macOS launchd bootstrap config
     #[serde(default)]
     pub launchd: BootstrapMacosLaunchdTomlConfig,
