@@ -296,7 +296,8 @@ these unless `state = "disabled"` or `allow_lockout = true`. When the firewall
 is off, mise also checks the settings that turning it on keeps from the Mac, so
 a config with only `state = "enabled"` is refused on a Mac that already has
 block all set. An sshd path counts however it is spelled, such as
-`/usr/libexec/../libexec/sshd-keygen-wrapper` or a symlink to it. mise knows it runs
+`/usr/libexec/./sshd-keygen-wrapper` or a symlink to it. App paths may not
+contain `..`. mise knows it runs
 over SSH from `SSH_CONNECTION`, or from an `sshd` process among its parents.
 `allow_signed = false` is accepted when `apps` also allows
 `/usr/libexec/sshd-keygen-wrapper`:

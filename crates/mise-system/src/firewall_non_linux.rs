@@ -222,11 +222,35 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     }
     let live = inspect_live()?;
     macos.validate_safety(Some(&live))?;
-    for args in macos.commands(&live) {
-        socketfilterfw(&args)?;
-    }
     // socketfilterfw reports some refusals, such as a setting a configuration profile manages,
-    // only on stdout, so read the result back.
+    // only on stdout, so read the result back: before turning the firewall on, so a refused
+    // `--setblockall off` or `--unblockapp` cannot leave SSH blocked, and again at the end.
+    let turn_on = macos_firewall::turn_on_command();
+    let commands = macos.commands(&live);
+    let enabling = commands.last() == Some(&turn_on);
+    for args in commands
+        .iter()
+        .filter(|args| !enabling || **args != turn_on)
+    {
+        socketfilterfw(args)?;
+    }
+    if enabling {
+        let before = inspect_live()?;
+        let remaining = macos.commands(&before);
+        if remaining != [turn_on.clone()] {
+            bail!(
+                "not turning the Application Firewall on: it did not take these changes; a configuration profile may manage it: {}",
+                remaining
+                    .iter()
+                    .filter(|args| **args != turn_on)
+                    .map(shell_words::join)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        macos.validate_safety(Some(&before))?;
+        socketfilterfw(&turn_on)?;
+    }
     let remaining = macos.commands(&inspect_live()?);
     if !remaining.is_empty() {
         bail!(
@@ -339,6 +363,7 @@ fn macos_config(
             merged = Some(macos_firewall::merge_toml_config(
                 merged.unwrap_or_default(),
                 local,
+                home,
             ));
         }
     }

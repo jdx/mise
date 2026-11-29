@@ -4,8 +4,9 @@
 //! The Application Firewall filters incoming connections by application, not by
 //! port or address, so this is a separate table from `[bootstrap.linux.firewall]`.
 //! Everything it manages can be read back from `socketfilterfw`, so mise keeps no
-//! state file: status compares the config with the live settings, and keys the
-//! config leaves unset, like applications it does not list, are left alone.
+//! state file: status compares the config with the live settings. `state`
+//! defaults to `enabled`, as on Linux; every other key the config leaves unset,
+//! like applications it does not list, is left alone.
 //!
 //! The parsing, planning and lockout check here are platform-independent so they
 //! are tested on every host; only the `firewall` module on macOS runs them.
@@ -84,6 +85,7 @@ pub struct MacosFirewallRequest {
 pub fn merge_toml_config(
     mut inherited: MacosFirewallTomlConfig,
     local: MacosFirewallTomlConfig,
+    home: Option<&Path>,
 ) -> MacosFirewallTomlConfig {
     fn or<T>(inherited: &mut Option<T>, local: Option<T>) {
         if local.is_some() {
@@ -99,7 +101,14 @@ pub fn merge_toml_config(
         local.allow_signed_downloaded,
     );
     or(&mut inherited.allow_lockout, local.allow_lockout);
+    // A local rule replaces an inherited rule for the same application, however either spells
+    // its path; `from_toml` reports a path that cannot be expanded.
+    let key = |path: &str| expand_app_path(path, home).unwrap_or_else(|_| path.to_string());
     for (path, app) in local.apps {
+        let local_key = key(&path);
+        inherited
+            .apps
+            .retain(|inherited_path, _| key(inherited_path) != local_key);
         inherited.apps.insert(path, app);
     }
     inherited
@@ -207,18 +216,19 @@ impl MacosFirewallRequest {
                 MacosFirewallApp::Allow => sshd_allowed = true,
             }
         }
-        if let Some(live) = kept {
-            for (path, rule) in live.apps.iter().filter(|(path, _)| {
-                is_sshd(path) && !self.apps.keys().any(|declared| same_file(declared, path))
-            }) {
-                match rule {
-                    AppRule::Block => {
-                        return Some(format!(
-                            "turning the firewall on keeps '{path}' blocked, which blocks Remote Login (SSH); allow it in apps"
-                        ));
-                    }
-                    AppRule::Allow => sshd_allowed = true,
+        // An sshd entry the config does not declare stays in the list. An allow keeps SSH open
+        // either way; a block matters only once this run turns the firewall on.
+        for (path, rule) in live.iter().flat_map(|live| &live.apps).filter(|(path, _)| {
+            is_sshd(path) && !self.apps.keys().any(|declared| same_file(declared, path))
+        }) {
+            match rule {
+                AppRule::Block if kept.is_some() => {
+                    return Some(format!(
+                        "turning the firewall on keeps '{path}' blocked, which blocks Remote Login (SSH); allow it in apps"
+                    ));
                 }
+                AppRule::Block => {}
+                AppRule::Allow => sshd_allowed = true,
             }
         }
         let allow_signed_off = match (self.allow_signed, kept.map(|live| live.allow_signed)) {
@@ -412,6 +422,12 @@ impl MacosFirewallRequest {
     }
 }
 
+/// The command that turns the firewall on, which apply runs last and only after reading back
+/// that every other change took.
+pub fn turn_on_command() -> Vec<String> {
+    args(&["--setglobalstate", "on"])
+}
+
 pub fn policy_id() -> ResourceId {
     ResourceId::new("firewall", "macos")
 }
@@ -451,16 +467,17 @@ fn expand_app_path(path: &str, home: Option<&Path>) -> Result<String> {
     if !expanded.starts_with('/') {
         bail!("[bootstrap.macos.firewall] app '{path}' must be an absolute path");
     }
-    // Resolve `.` and `..` so one application has one key, and the lockout check sees an sshd
-    // path however it is spelled. `socketfilterfw --listapps` reports a bundle without a
-    // trailing slash, which this also drops.
+    // Drop `.` and repeated slashes so one application has one key, and the lockout check sees
+    // an sshd path however it is spelled. `socketfilterfw --listapps` reports a bundle without a
+    // trailing slash, which this also drops. `..` is refused rather than resolved: removing it
+    // without following symlinks could name a different file.
     let mut parts: Vec<&str> = vec![];
     for part in expanded.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
+            ".." => bail!(
+                "[bootstrap.macos.firewall] app '{path}' must not contain '..'; write the path without it"
+            ),
             part => parts.push(part),
         }
     }
@@ -738,6 +755,8 @@ Automatically allow downloaded signed software DISABLED.\n";
             Some(true),
         );
         let commands = request.commands(&live());
+        // Apply holds this one back until it has read back every other change.
+        assert_eq!(commands.last(), Some(&turn_on_command()));
         assert_eq!(
             commands
                 .iter()
@@ -901,9 +920,32 @@ Automatically allow downloaded signed software DISABLED.\n";
     }
 
     #[test]
+    fn refuses_parent_directory_components() {
+        let config: MacosFirewallTomlConfig = toml::from_str(
+            "apps = { \"/usr/libexec/../libexec/sshd-keygen-wrapper\" = \"block\" }",
+        )
+        .unwrap();
+        assert!(MacosFirewallRequest::from_toml(config, None, Some(true)).is_err());
+    }
+
+    #[test]
+    fn live_sshd_allow_counts_while_the_firewall_is_on() {
+        let on = MacosFirewallLive {
+            enabled: true,
+            ..live()
+        };
+        let request = request("allow_signed = false", Some(true));
+        assert!(request.validate_safety(Some(&on)).is_ok());
+        let no_sshd = MacosFirewallLive {
+            apps: IndexMap::new(),
+            ..on
+        };
+        assert!(request.validate_safety(Some(&no_sshd)).is_err());
+    }
+
+    #[test]
     fn sshd_paths_match_however_they_are_spelled() {
         for spelling in [
-            "/usr/libexec/../libexec/sshd-keygen-wrapper",
             "/usr/libexec/./sshd-keygen-wrapper",
             "//usr/libexec/sshd-keygen-wrapper/",
         ] {
@@ -939,7 +981,7 @@ Automatically allow downloaded signed software DISABLED.\n";
         let local: MacosFirewallTomlConfig =
             toml::from_str("block_all = true\napps = { \"/b\" = \"block\", \"/c\" = \"allow\" }")
                 .unwrap();
-        let merged = merge_toml_config(global, local);
+        let merged = merge_toml_config(global, local, None);
         assert_eq!(merged.stealth_mode, Some(true));
         assert_eq!(merged.block_all, Some(true));
         assert_eq!(
@@ -960,9 +1002,13 @@ Automatically allow downloaded signed software DISABLED.\n";
         let local: MacosFirewallTomlConfig =
             toml::from_str("apps = { \"/Users/ci/Applications/Example.app/\" = \"block\" }")
                 .unwrap();
+        // Both orders: normalized per file first, or raw as an include merges them.
+        let raw = merge_toml_config(global.clone(), local.clone(), home);
+        assert_eq!(raw.apps.len(), 1);
         let merged = merge_toml_config(
             normalize_toml_apps(global, home).unwrap(),
             normalize_toml_apps(local, home).unwrap(),
+            home,
         );
         let request = MacosFirewallRequest::from_toml(merged, home, Some(false)).unwrap();
         assert_eq!(
