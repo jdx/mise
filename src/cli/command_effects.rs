@@ -56,6 +56,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("backends switch", Write),
     ("bin-paths", Read),
     ("bootstrap", Destructive),
+    ("bootstrap __account-tools-plan", Destructive),
     ("bootstrap __apply-account-plan", Destructive),
     ("bootstrap __apply-firewall-plan", Destructive),
     ("bootstrap __apply-service-plan", Destructive),
@@ -446,6 +447,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
     (
         "bootstrap __service-exec",
         "runs the command a user service declares",
+    ),
+    (
+        "bootstrap remote exec",
+        "runs an arbitrary command on remote hosts",
     ),
     ("direnv exec", "runs an arbitrary command"),
     ("doctor project", "runs project-defined diagnostic commands"),

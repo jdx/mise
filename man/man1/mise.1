@@ -362,6 +362,9 @@ Stop and remove the pull service
 \fBbootstrap remote\fR
 Bootstrap one or more machines over SSH
 .TP
+\fBbootstrap remote exec\fR
+Run one command on inventory hosts over SSH
+.TP
 \fBbootstrap repos\fR
 Manage Git repositories from `[bootstrap.repos]`
 .TP
@@ -1557,7 +1560,7 @@ parts as `\-\-only` and `\-\-skip` accept them, followed by any condition.
 5. `mise\-shell\-activate`, `macos\-defaults`, `macos\-launchd\-agents`, and
    `macos\-launchd\-daemons`
 6. `linux\-systemd\-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final\-hook`
 
@@ -1657,12 +1660,12 @@ Also fast\-forwards a checkout that `\-\-from` or `\-\-adopt` reuses. Without ei
 \fB\-\-upgrade\fR
 Upgrade installed packages and tools as well as installing missing ones
 
-In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `\-\-bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `\-\-update` for repositories and `mise self\-update` for mise.
+In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `\-\-bump`) after installing. Package pins and tool version ranges are respected. Tools in `[bootstrap.tools]` for other accounts get no `mise upgrade` pass; they go through `mise install`, which installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or container images, and does not restart services; see `\-\-update` for repositories and `mise self\-update` for mise.
 .TP
 \fB\-\-self\-update\fR
 Update mise itself first, then run the bootstrap with the new version
 
-Runs `mise self\-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `\-\-upgrade` to update mise, then every package and tool. Skipped by `\-\-dry\-run`, and for a subcommand.
+Runs `mise self\-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `\-\-upgrade` to update mise, then every package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `\-\-dry\-run`, and for a subcommand.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -3124,7 +3127,7 @@ The `\-\-github\-relay\-*` flags let targets read private GitHub repositories
 through this machine's credentials for the length of the run, without
 copying a token to them. See https://mise.jdx.dev/bootstrap/github\-relay.html.
 .PP
-\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ...
+\fBUsage:\fR mise bootstrap remote [OPTIONS] [<TARGET>] ... [COMMAND]
 .PP
 \fBOptions:\fR
 .PP
@@ -3144,10 +3147,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
 Shell command, run on each target, that installs mise and puts it on PATH
 .TP
 \fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
-SSH connection timeout in seconds
-.RS
-\fIDefault: \fR10
-.RE
+SSH connection timeout in seconds (default: 10)
 .TP
 \fB\-\-copy\-link\fR \fI<PATH>\fR
 Copy the target of this source\-relative symbolic link instead of the link; repeat for more
@@ -3200,12 +3200,9 @@ Run only these parts on each target
 Repeat the flag or separate parts with commas. Cannot be combined with `\-\-skip`.
 .TP
 \fB\-\-parallel\fR \fI<N>\fR
-Run up to this many targets at the same time
+Run up to this many targets at the same time (default: 1)
 
 Targets start in inventory order. With more than one target, each output line starts with the target's name.
-.RS
-\fIDefault: \fR1
-.RE
 .TP
 \fB\-\-port\fR \fI<PORT>\fR
 SSH port, overriding the inventory and SSH config
@@ -3316,6 +3313,109 @@ Let the host read one private GitHub repository during the run
 .PP
 .RS 4
 mise bootstrap remote \-\-host devbox \-\-github\-relay\-read\-only \-\-github\-relay\-repo example/setup
+.RE
+.SH "MISE BOOTSTRAP REMOTE EXEC"
+Run one command on inventory hosts over SSH
+
+Selects hosts from `[bootstrap.remote.hosts]` the same way
+`mise bootstrap remote` does (by name, `\-\-tag`, or `\-\-all`, plus any
+`\-\-host` destination) and connects with the same SSH settings: the host's
+user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+not needed on the host.
+
+Each word after `\-\-` reaches the remote shell quoted, so arguments arrive as
+given; pipes or redirection need an explicit `sh \-c '...'`. Stdin is
+forwarded, so a secret can be piped in without appearing in the command.
+
+Hosts run one after another unless `\-\-parallel` is given. With more than
+one host, each output line starts with the host's name (except with `\-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
+.PP
+\fBUsage:\fR mise bootstrap remote exec [OPTIONS] [<TARGET>] ... <COMMAND> ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-all\fR
+Select every inventory host
+.TP
+\fB\-\-tag\fR \fI<TAG>\fR
+Select configured hosts with this tag; repeat to match any tag
+.TP
+\fB\-\-host\fR \fI<[USER@]HOST>\fR
+SSH destination that is not in the inventory (`[user@]host`); repeat for more
+.TP
+\fB\-\-sudo\fR
+Run the command with `sudo` on each host
+.TP
+\fB\-t, \-\-tty\fR
+Allocate a terminal on the host, for prompts such as sudo's password
+
+Output is not prefixed with host names, since a prompt needs the terminal as it is. Only takes effect when stderr is a terminal.
+.TP
+\fB\-\-parallel\fR
+Run on every selected host at once instead of one after another
+.TP
+\fB\-\-connect\-timeout\fR \fI<SECONDS>\fR
+SSH connection timeout in seconds
+.RS
+\fIDefault: \fR10
+.RE
+.TP
+\fB\-i, \-\-identity\-file\fR \fI<PATH>\fR
+SSH identity file, overriding the inventory and SSH config
+.TP
+\fB\-\-port\fR \fI<PORT>\fR
+SSH port, overriding the inventory and SSH config
+.TP
+\fB\-\-ssh\-option\fR \fI<OPTION>\fR
+OpenSSH `\-o` option; repeat for multiple options
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TARGET>\fR
+Inventory host names from `[bootstrap.remote.hosts]`
+.TP
+\fB<COMMAND>\fR
+Command and arguments to run on each host, after `\-\-`
+\fBExamples:\fR
+.PP
+Run a command on one inventory host
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\- uptime
+.RE
+.PP
+Inspect a LaunchDaemon on every host tagged mac\-ci
+.PP
+.RS 4
+mise bootstrap remote exec \-\-tag mac\-ci \-\-sudo \-\- launchctl print system/dev.mise.ci.actions\-runner
+.RE
+.PP
+Allocate a terminal so sudo can ask for a password
+.PP
+.RS 4
+mise bootstrap remote exec mac1 \-\-sudo \-t \-\- softwareupdate \-\-install \-\-all
+.RE
+.PP
+Pipe a secret to the host without putting it in the command
+.PP
+.RS 4
+gh auth token | mise bootstrap remote exec mac1 \-\- sh \-c 'umask 077; rm \-f ~/.runner\-token; cat > ~/.runner\-token'
+.RE
+.PP
+Run on every inventory host at once
+.PP
+.RS 4
+mise bootstrap remote exec \-\-all \-\-parallel \-\- sw_vers \-productVersion
 .RE
 .SH "MISE BOOTSTRAP REPOS"
 Manage Git repositories from `[bootstrap.repos]`

@@ -40,6 +40,9 @@ export const commands: { [key: string]: Command } = {
   bootstrap: {
     hide: false,
     subcommands: {
+      "__account-tools-plan": {
+        hide: true,
+      },
       "__apply-account-plan": {
         hide: true,
       },
@@ -381,6 +384,11 @@ export const commands: { [key: string]: Command } = {
       },
       remote: {
         hide: false,
+        subcommands: {
+          exec: {
+            hide: false,
+          },
+        },
       },
       repos: {
         hide: false,

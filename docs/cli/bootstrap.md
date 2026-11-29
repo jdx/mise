@@ -22,7 +22,7 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
    `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
@@ -87,10 +87,10 @@ resource-level changes.
   Also fast-forwards a checkout that `--from` or `--adopt` reuses. Without either, fast-forwards the global config when it is a Git checkout with an upstream, as `--adopt` makes, or links into one, as `--config-dir` makes, then bootstraps from the new commit. Without `--update`, a checkout stays at its current commit.
 - **`--upgrade`** — Upgrade installed packages and tools as well as installing missing ones
 
-  In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
+  In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Tools in `[bootstrap.tools]` for other accounts get no `mise upgrade` pass; they go through `mise install`, which installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
 - **`--self-update`** — Update mise itself first, then run the bootstrap with the new version
 
-  Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool. Skipped by `--dry-run`, and for a subcommand.
+  Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `--dry-run`, and for a subcommand.
 - **`-h --help`** — Print help
 
 ## Examples
@@ -174,7 +174,7 @@ mise bootstrap --update
 - [`mise bootstrap plan [FLAGS]`](/cli/bootstrap/plan.html)
 - [`mise bootstrap plugins <SUBCOMMAND>`](/cli/bootstrap/plugins.html)
 - [`mise bootstrap pull <SUBCOMMAND>`](/cli/bootstrap/pull.html)
-- [`mise bootstrap remote [FLAGS] [TARGET]…`](/cli/bootstrap/remote.html)
+- [`mise bootstrap remote [FLAGS] [TARGET]… [SUBCOMMAND]`](/cli/bootstrap/remote.html)
 - [`mise bootstrap repos <SUBCOMMAND>`](/cli/bootstrap/repos.html)
 - [`mise bootstrap secrets <SUBCOMMAND>`](/cli/bootstrap/secrets.html)
 - [`mise bootstrap services <SUBCOMMAND>`](/cli/bootstrap/services.html)
