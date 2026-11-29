@@ -525,9 +525,10 @@ struct LockTaskResult {
     version: String,
     platform: String,
     /// The backend and download options that pick out the entry a locked install of the
-    /// request reads; see [`locked_backend`].
+    /// request reads; see [`locked_backend`]. Options mise cannot work out are `None`, and
+    /// match any entry, as in generate mode ([`is_request_variant`]).
     backend: Option<String>,
-    options: BTreeMap<String, String>,
+    options: Option<BTreeMap<String, String>>,
     status: LockTaskStatus,
 }
 
@@ -541,7 +542,7 @@ impl LockTaskResult {
     /// Whether `tool` is an entry of this request's download variant, of any version: the
     /// old pins it replaces. Another request's pins are not this request's to lose.
     fn is_variant(&self, tool: &lockfile::LockfileTool) -> bool {
-        is_request_variant(tool, self.backend.as_deref(), Some(&self.options))
+        is_request_variant(tool, self.backend.as_deref(), self.options.as_ref())
     }
 
     /// Whether this request, missing its platform, loses it from `tool`, an old pin it
@@ -602,6 +603,14 @@ fn is_request_variant(
 /// are replaced, so their backend and download options pick them out from the variants
 /// the skipped tasks keep.
 type ReplacedVersions = BTreeMap<String, Vec<Replaced>>;
+
+/// A lock task's [`locked_backend`], the download options its request locks (`None` when
+/// mise cannot work them out), and its resolution.
+type LockTaskOutcome = (
+    Option<String>,
+    Option<BTreeMap<String, String>>,
+    LockResolutionResult,
+);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Replaced {
@@ -3861,7 +3870,7 @@ impl Lock {
     ) -> Result<(Vec<LockTaskResult>, Vec<String>)> {
         let jobs = crate::jobs::resolve(settings.jobs, self.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<(Option<String>, LockResolutionResult)> = JoinSet::new();
+        let mut jset: JoinSet<LockTaskOutcome> = JoinSet::new();
         let mut results = Vec::new();
 
         let mpr = MultiProgressReport::get();
@@ -3878,10 +3887,15 @@ impl Lock {
             let backend = crate::backend::get(&ba);
 
             let locked_backend = locked_backend(&ba);
+            // The resolution reports options it cannot work out as empty; keep them unknown.
+            let target = crate::backend::platform_target::PlatformTarget::new(platform.clone());
+            let options = backend
+                .as_ref()
+                .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
                 let resolution = lockfile::resolve_tool_lock_info(ba, tv, platform, backend).await;
-                (locked_backend, resolution)
+                (locked_backend, options, resolution)
             });
         }
 
@@ -3899,13 +3913,12 @@ impl Lock {
         while let Some(result) = jset.join_next().await {
             completed += 1;
             match result {
-                Ok((backend, resolution)) => {
+                Ok((backend, options, resolution)) => {
                     // Named the way the lockfile keys the tool.
                     let short =
                         crate::toolset::install_state::state_short(&resolution.0).into_owned();
                     let version = resolution.1.clone();
                     let platform_key = resolution.3.to_key();
-                    let options = resolution.5.clone();
                     let resolution_error = resolution.4.as_ref().err().cloned();
                     let error_is_fatal =
                         resolution.7 == crate::lockfile::LockResolutionStatus::Required;
@@ -4553,7 +4566,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
             backend: None,
-            options: BTreeMap::new(),
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -4962,7 +4975,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "windows-x64".to_string(),
             backend: Some(backend.to_string()),
-            options: visible_options.clone(),
+            options: Some(visible_options.clone()),
             status: LockTaskStatus::Unresolved,
         }];
         let errors = cmd.platform_regression_errors(&generated, &replaced, &results);
@@ -5099,7 +5112,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "windows-x64".to_string(),
             backend: Some(backend.to_string()),
-            options: visible_options.clone(),
+            options: Some(visible_options.clone()),
             status: LockTaskStatus::Unresolved,
         }];
         let errors = cmd.platform_regression_errors(&merged, &replaced, &results);
@@ -5210,7 +5223,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: platform.to_string(),
             backend: Some(backend.to_string()),
-            options: options.clone(),
+            options: Some(options.clone()),
             status,
         };
         let results = vec![
@@ -5331,7 +5344,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: platform.to_string(),
             backend: Some(backend.to_string()),
-            options: options.clone(),
+            options: Some(options.clone()),
             status: if platform == "linux-x64" {
                 LockTaskStatus::Updated
             } else {
@@ -5406,7 +5419,7 @@ mod tests {
                 version: "2.0.0".to_string(),
                 platform: platform.to_string(),
                 backend: Some(backend.to_string()),
-                options: options.clone(),
+                options: Some(options.clone()),
                 status: if new_platforms.contains(&platform) {
                     LockTaskStatus::Updated
                 } else {
@@ -5425,6 +5438,74 @@ mod tests {
             assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
         }
         for errors in check(&["linux-x64", "windows-x64"]) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// Download options mise cannot work out for a request match any entry in both modes:
+    /// the 2.0.0 entry that already has windows is the request's, so nothing was lost.
+    #[test]
+    fn test_platform_regression_treats_unreadable_options_alike_in_both_modes() {
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let (ba, tv) =
+            lock_tool_with_options("dummy", backend, "2.0.0", "2.0.0", Some(("libc", "glibc2")));
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        assert!(
+            tv.backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .is_err()
+        );
+        let options = BTreeMap::from([("asset_pattern".to_string(), "a-*".to_string())]);
+        let entry = |lockfile: &mut Lockfile, version: &str| {
+            for platform in ["linux-x64", "windows-x64"] {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    &options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(&mut previous, "1.0.0");
+        let mut generated = Lockfile::default();
+        entry(&mut generated, "2.0.0");
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let generate = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &[(ba, tv)],
+            &platforms,
+            &stale_versions,
+        );
+        let mut merged = previous.clone();
+        entry(&mut merged, "2.0.0");
+        let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: None,
+            status: LockTaskStatus::Unresolved,
+        });
+        let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+        for errors in [generate, merge] {
             assert!(errors.is_empty(), "{errors:?}");
         }
     }
@@ -5499,7 +5580,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: platform.to_string(),
             backend: Some(backend.to_string()),
-            options: options.clone(),
+            options: Some(options.clone()),
             status,
         };
         let check = |a_platforms: &[&str]| {
@@ -5654,7 +5735,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
             backend: None,
-            options: BTreeMap::new(),
+            options: Some(BTreeMap::new()),
             status,
         }];
 
@@ -5678,7 +5759,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "macos-arm64".to_string(),
             backend: None,
-            options: BTreeMap::new(),
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -5711,7 +5792,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
             backend: None,
-            options: BTreeMap::new(),
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::Unresolved,
         }];
 
@@ -5733,7 +5814,7 @@ mod tests {
             version: "2.0.0".to_string(),
             platform: "linux-x64".to_string(),
             backend: None,
-            options: BTreeMap::new(),
+            options: Some(BTreeMap::new()),
             status: LockTaskStatus::ProvenanceFailed,
         }];
 
@@ -5758,7 +5839,7 @@ mod tests {
                 version: "2.0.0".to_string(),
                 platform: "linux-x64".to_string(),
                 backend: None,
-                options: BTreeMap::new(),
+                options: Some(BTreeMap::new()),
                 status: LockTaskStatus::Unresolved,
             },
             LockTaskResult {
@@ -5766,7 +5847,7 @@ mod tests {
                 version: "3.0.0".to_string(),
                 platform: "linux-x64".to_string(),
                 backend: None,
-                options: BTreeMap::new(),
+                options: Some(BTreeMap::new()),
                 status: LockTaskStatus::Updated,
             },
         ];
