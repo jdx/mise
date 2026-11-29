@@ -691,10 +691,11 @@ impl BootstrapPullUninstall {
 /// fetch or bootstrap would hold the lock, so every later run would skip.
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 
-/// Ends the run once `limit` has passed: records the timeout in the state
-/// and the log, asks the bootstrap to stop its tasks, then kills the run's
-/// process group, which holds the run and the commands it started. The lock
-/// goes with the process.
+/// Ends the run once `limit` has passed. It records the timeout in the state
+/// and the log, and stops a running bootstrap, which the run then handles
+/// like any failed one. If the run still has not finished, it kills the
+/// run's process group, which holds the run and the commands it started.
+/// The lock goes with the process.
 #[cfg(unix)]
 fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: u64) {
     use nix::unistd::{Pid, getpgrp, getpid, setpgid};
@@ -743,8 +744,15 @@ fn stop_after(limit: std::time::Duration, paths: &Paths, log: &RunLog, started: 
                 while kill(pid, None).is_ok() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
+                let _ = kill(pid, Signal::SIGKILL);
             }
+            // a stopped bootstrap is a failed one: the run checks out the
+            // last good commit, starts the backoff, records the timeout and
+            // exits, which ends this thread too
+            std::thread::sleep(RUN_FINISH_WAIT);
         }
+        // the run is stuck, in a fetch or in Git: this record stands, and
+        // nothing was checked out that needs restoring
         let _ = killpg(getpgrp(), Signal::SIGKILL);
     });
 }
@@ -767,6 +775,10 @@ static BOOTSTRAP_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// How long the timeout waits for the bootstrap to stop its tasks.
 #[cfg(unix)]
 const BOOTSTRAP_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the timeout then lets the run handle the failed bootstrap.
+#[cfg(unix)]
+const RUN_FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Writes timestamped lines to `pull.log` and to stderr.
 struct RunLog {
