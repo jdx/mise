@@ -3,6 +3,8 @@
 mkdir managed
 managed="$PWD/managed/example.conf"
 export MISE_SYSTEM_PACKAGES_SUDO=0
+# never read or write the machine's real record, even as root
+export __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR="$PWD/system-record"
 
 cat <<EOF >mise.toml
 [bootstrap.files."$managed"]

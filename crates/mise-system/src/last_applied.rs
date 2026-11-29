@@ -284,9 +284,15 @@ pub fn user_path() -> PathBuf {
 }
 
 const FILE_NAME: &str = "last-applied.json";
+/// Replaces the root-owned directory of the record, for tests.
+const SYSTEM_DIR_ENV: &str = "__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR";
 
 /// The directories above [`system_path`] that mise creates, outermost first.
 fn system_directories() -> Vec<PathBuf> {
+    // tests point the system record at a directory of their own
+    if let Some(dir) = std::env::var_os(SYSTEM_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        return vec![PathBuf::from(dir)];
+    }
     let base = if cfg!(target_os = "macos") {
         "/var/db"
     } else if cfg!(unix) {
