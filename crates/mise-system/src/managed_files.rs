@@ -2240,31 +2240,40 @@ fn resolve_group(name: &str) -> Result<u32> {
 }
 
 /// An owner or group written only in digits is a numeric ID, used as given
-/// whether or not the account database names it, like `chown 450`. The
-/// reserved 4294967295 is not one; it is looked up as a name.
+/// whether or not the account database names it, like `chown 450`. It is
+/// never looked up as a name.
+#[cfg(unix)]
+fn is_numeric_id(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The ID a principal names, if it can own a file: (uid_t)-1 tells chown to
+/// leave the owner unchanged, so it names no one, whether written in digits
+/// or returned for a name.
+#[cfg(unix)]
+fn usable_id(id: u32) -> Option<u32> {
+    (id != u32::MAX).then_some(id)
+}
+
 #[cfg(unix)]
 fn numeric_id(name: &str) -> Option<u32> {
-    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    // (uid_t)-1 tells chown to leave the owner unchanged, so it names no one.
-    name.parse().ok().filter(|id| *id != u32::MAX)
+    name.parse().ok().and_then(usable_id)
 }
 
 #[cfg(unix)]
 fn lookup_user(name: &str) -> Result<Option<u32>> {
-    if let Some(uid) = numeric_id(name) {
-        return Ok(Some(uid));
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
     }
-    Ok(nix::unistd::User::from_name(name)?.map(|user| user.uid.as_raw()))
+    Ok(nix::unistd::User::from_name(name)?.and_then(|user| usable_id(user.uid.as_raw())))
 }
 
 #[cfg(unix)]
 fn lookup_group(name: &str) -> Result<Option<u32>> {
-    if let Some(gid) = numeric_id(name) {
-        return Ok(Some(gid));
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
     }
-    Ok(nix::unistd::Group::from_name(name)?.map(|group| group.gid.as_raw()))
+    Ok(nix::unistd::Group::from_name(name)?.and_then(|group| usable_id(group.gid.as_raw())))
 }
 
 #[cfg(unix)]
@@ -4999,14 +5008,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn numeric_owner_and_group_are_ids() {
+        assert!(is_numeric_id("450"));
+        assert!(!is_numeric_id(""));
+        assert!(!is_numeric_id("+450"));
+        assert!(!is_numeric_id("-1"));
+        assert!(!is_numeric_id("mise-ci"));
         assert_eq!(numeric_id("450"), Some(450));
         assert_eq!(numeric_id("0"), Some(0));
-        assert_eq!(numeric_id(""), None);
-        assert_eq!(numeric_id("+450"), None);
-        assert_eq!(numeric_id("-1"), None);
-        assert_eq!(numeric_id("mise-ci"), None);
         assert_eq!(numeric_id("99999999999"), None);
         assert_eq!(numeric_id("4294967295"), None);
+        // Reserved or out-of-range digits are never looked up as a name.
+        assert_eq!(lookup_user("4294967295").unwrap(), None);
+        assert_eq!(lookup_group("4294967295").unwrap(), None);
+        assert_eq!(lookup_user("99999999999").unwrap(), None);
         // An unused ID needs no account to name it.
         assert_eq!(lookup_user("4294967000").unwrap(), Some(4294967000));
         assert_eq!(lookup_group("4294967000").unwrap(), Some(4294967000));
@@ -5061,5 +5075,32 @@ mod tests {
         files[0].state = ManagedState::Absent;
         directories[0].state = ManagedState::Absent;
         assert!(validate_principals(&files, &directories, None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_numeric_ids_fail_before_any_change() {
+        let temp = tempfile::tempdir().unwrap();
+        for (owner, group) in [(Some("4294967295"), None), (None, Some("4294967295"))] {
+            let directory_path = temp.path().join("dir");
+            let file_path = directory_path.join("file");
+            let mut directory = directory(directory_path.to_str().unwrap(), ManagedState::Present);
+            let mut file = file(file_path.to_str().unwrap(), ManagedState::Present);
+            file.owner = owner.map(str::to_string);
+            file.group = group.map(str::to_string);
+            directory.mode = 0o755;
+            let error = apply_with_accounts(
+                &[file],
+                &[directory],
+                None,
+                false,
+                MissingPrincipals::Fail,
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("does not exist"), "{error}");
+            assert!(!directory_path.exists());
+        }
     }
 }
