@@ -68,7 +68,7 @@ impl TasksSet {
         for key in &self.unset {
             write::ensure_task_field(key)?;
         }
-        let path = match write::choose_definition(&self.task, &self.target).await? {
+        let path = match write::choose_definition(&self.task, &self.target, self.dry_run).await? {
             Definition::Toml(path) => path,
             Definition::File(path) => bail!(
                 "task {} is a file task ({}); change its script, for example with `mise tasks edit {}`",

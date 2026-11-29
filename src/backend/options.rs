@@ -1,9 +1,11 @@
 use crate::backend::VersionInfo;
+use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     list_available_platforms_with_key, lookup_platform_key_for_target, lookup_platform_value,
     lookup_platform_value_for_target, lookup_with_fallback,
 };
+use crate::backend::{http, s3};
 use crate::toolset::ToolVersionOptions;
 use eyre::{Result, bail};
 
@@ -103,6 +105,40 @@ impl VersionOrder {
         opaque.extend(semantic.into_iter().map(|(_, value, _)| value));
         opaque
     }
+}
+
+/// The options a backend of type `backend_type` checks a download from its `url` against, each
+/// read at the top level and per platform: a pinned `checksum` or a `checksum_url` for the http
+/// backend, and only a pinned `checksum` for the s3 backend. Other backends read no `url`, and
+/// get the http backend's.
+pub(crate) fn checksum_sources(backend_type: &BackendType) -> &'static [&'static str] {
+    match backend_type {
+        BackendType::S3 => &s3::CHECKSUM_SOURCES,
+        _ => &http::CHECKSUM_SOURCES,
+    }
+}
+
+/// Whether `opts` give a download for `target` a checksum to check it against, as an install
+/// reads them: one of `sources` (see [`checksum_sources`]) set for the platform under any of its
+/// spellings, or at the top level. These are the lookups the install makes, so only a value it
+/// reads counts: a `checksum` that is an array or a table is no checksum.
+pub(crate) fn download_is_checked(
+    opts: &ToolVersionOptions,
+    target: &PlatformTarget,
+    sources: &[&str],
+) -> bool {
+    let opts = BackendOptions::new(opts);
+    sources
+        .iter()
+        .any(|source| opts.platform_string_for_target(source, target).is_some())
+}
+
+/// Whether `opts` set one of `sources` at the top level that an install reads, which then checks
+/// the download of each platform that does not set one of its own (see [`download_is_checked`]).
+pub(crate) fn has_top_level_checksum(opts: &ToolVersionOptions, sources: &[&str]) -> bool {
+    sources
+        .iter()
+        .any(|source| opts.get_string(source).is_some())
 }
 
 #[derive(Debug, Clone, Copy)]
