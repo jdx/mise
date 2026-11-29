@@ -97,6 +97,7 @@ pub use packages::options::{
 };
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
+pub mod remote_exec;
 pub mod remote_fleet;
 pub mod remote_repository;
 pub mod remote_sudo;
