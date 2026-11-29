@@ -11,7 +11,7 @@ use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
     account_tools, accounts, compose, firewall, login_items, managed_files,
-    packages::PackageTomlConfig, remote, repos, secrets, services_common as services,
+    packages::PackageTomlConfig, remote, repos, secrets, services_common as services, ssh,
     templating::Templated,
 };
 
@@ -109,6 +109,9 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// SSH trust: the keys that may log in as each user, and the current user's client Host entries
+    #[serde(default)]
+    pub ssh: ssh::SshTomlConfig,
     /// tools that mise bootstrap installs as another account, keyed by account name
     #[serde(default)]
     #[schemars(extend("propertyNames" = {

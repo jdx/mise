@@ -62,7 +62,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
 
-  **Choices:** `plugins`, `packages`, `accounts`, `files`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
+  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--parallel <N>`** — Run up to this many targets at the same time (default: 1)
 
   Targets start in inventory order. With more than one target, each output line starts with the target's name.
@@ -74,7 +74,7 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
 
-  **Choices:** `plugins`, `packages`, `accounts`, `files`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
+  **Choices:** `plugins`, `packages`, `accounts`, `files`, `ssh`, `services`, `firewall`, `compose`, `repos`, `dotfiles`, `mise-shell-activate`, `macos-defaults`, `settings`, `macos-launchd-agents`, `macos-launchd-daemons`, `linux-systemd-units`, `user`, `tools`, `task`, `final-hook`
 - **`--source <DIR>`** — Local directory to archive and send to each target
 - **`--ssh-option <OPTION>`** — OpenSSH `-o` option; repeat for multiple options
 - **`--sudo-askpass <COMMAND>`** — Shell command, run here, that prints a target's sudo password

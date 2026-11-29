@@ -141,6 +141,7 @@
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.html): [bootstrap.groups] and [bootstrap.users] declare local accounts on Linux and macOS, such as a service user and its groups.
 - [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.html): [tools] installs tools for the account that runs mise bootstrap. [bootstrap.tools.<account>] installs tools as another account on the same machine, into that account's own mise data directory, such as…
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.html): Use [bootstrap.files] and [bootstrap.directories] for paths that need specific content, an owner, a group, or a mode, such as configuration under /etc or a service's data directory.
+- [SSH keys and agents](https://mise.jdx.dev/bootstrap/ssh.html): [bootstrap.ssh] declares a machine's SSH trust instead of hand-editing it over SSH.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.html): [bootstrap.secrets] names the secret values your bootstrap needs, such as tokens and passwords, without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.html): Use [bootstrap.services] to keep a program running in the background as your user on Linux, macOS, and Windows, or to start, stop, and enable the Linux systemd units that a package installed.
 - [Host firewall](https://mise.jdx.dev/bootstrap/firewall.html): Declare a Linux host firewall in [bootstrap.linux.firewall] and mise applies it with nftables, firewalld, or UFW.
@@ -317,6 +318,9 @@
 - [mise bootstrap settings](https://mise.jdx.dev/cli/bootstrap/settings.html): [experimental] Apply [bootstrap.settings] through bootstrap settings plugins
 - [mise bootstrap settings apply](https://mise.jdx.dev/cli/bootstrap/settings/apply.html): Write the settings that differ from [bootstrap.settings]
 - [mise bootstrap settings status](https://mise.jdx.dev/cli/bootstrap/settings/status.html): Show each setting in [bootstrap.settings] and its current value
+- [mise bootstrap ssh](https://mise.jdx.dev/cli/bootstrap/ssh.html): Manage SSH trust from [bootstrap.ssh]
+- [mise bootstrap ssh apply](https://mise.jdx.dev/cli/bootstrap/ssh/apply.html): Write the configured authorized keys and ~/.ssh/config Host entries
+- [mise bootstrap ssh status](https://mise.jdx.dev/cli/bootstrap/ssh/status.html): Show the state of the configured authorized keys and ~/.ssh/config Host entries
 - [mise bootstrap status](https://mise.jdx.dev/cli/bootstrap/status.html): Show the state of every configured bootstrap part
 - [mise bootstrap unapply](https://mise.jdx.dev/cli/bootstrap/unapply.html): Remove what a config environment's bootstrap sections created
 - [mise bootstrap user](https://mise.jdx.dev/cli/bootstrap/user.html): Manage your login shell from [bootstrap.user]

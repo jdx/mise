@@ -1466,6 +1466,80 @@ group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
 `,
+  "bootstrap.ssh": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"
+key_files = ["keys/jdx-secretive.pub", "keys/bamboo-tpm.pub"]
+
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive"
+`,
+  "bootstrap.ssh.authorized_keys": toml`
+[bootstrap.ssh.authorized_keys.deploy]
+keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 ci@example"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"                   # or "ensure", the default
+key_files = ["keys/bamboo-tpm.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.keys": toml`
+[bootstrap.ssh.authorized_keys.deploy]
+keys = [
+  'from="10.0.0.0/8" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 ci@example',
+]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.key_files": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+key_files = ["keys/jdx-secretive.pub", "~/.ssh/extra.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.mode": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact" # remove every key not declared, after a backup
+key_files = ["keys/jdx-secretive.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.os": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+os = ["macos"]
+key_files = ["keys/bamboo-tpm.pub"]
+`,
+  "bootstrap.ssh.config": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+identities_only = true
+`,
+  "bootstrap.ssh.config.<key>": toml`
+[bootstrap.ssh.config.bastion]
+hostname = "203.0.113.10"
+port = 2222
+identity_agent = "1password"
+`,
+  "bootstrap.ssh.config.<key>.hostname": toml`
+[bootstrap.ssh.config.bastion]
+hostname = "203.0.113.10"
+`,
+  "bootstrap.ssh.config.<key>.user": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+`,
+  "bootstrap.ssh.config.<key>.identity_agent": toml`
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive" # or "1password", "none", or a socket path
+`,
+  "bootstrap.ssh.config.<key>.identity_file": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+`,
+  "bootstrap.ssh.config.<key>.os": toml`
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive"
+`,
   "bootstrap.tools": toml`
 [bootstrap.tools.mise-ci]
 tools = { rust = "1.91.1" }

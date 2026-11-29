@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+
+# [bootstrap.ssh] writes the current user's ~/.ssh/authorized_keys and a
+# managed region of ~/.ssh/config, through the same writer as [bootstrap.files].
+
+A="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933"
+B="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIt6VsE03GmzktEJtJP5RihheGAEt9LD85ALwirUmZOJ"
+TPM="ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDF8ui0ORl/Abze/g20BYijE4hFFtXr6pII+T5NyQBsfwp8cemP10sSOp7+a7r4mAMDMRX74VnzU+QD5x+Nv1tU="
+ME="$(id -un)"
+keys="$HOME/.ssh/authorized_keys"
+
+mode_of() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    stat -f %Lp "$1"
+  else
+    stat -c %a "$1"
+  fi
+}
+export -f mode_of
+
+# --- ensure ---------------------------------------------------------------
+
+mkdir -p "$HOME/.ssh"
+chmod 0755 "$HOME/.ssh"
+# no trailing newline: appending must not glue the next key onto this line
+printf '%s old-disk-key' "$B" >"$keys"
+chmod 0644 "$keys"
+mkdir keys
+# a key file without a trailing newline, as `ssh-keygen` output often is once copied
+printf '%s jdx@bamboo-tpm->jdx-win-ci 2026-11-28' "$TPM" >keys/bamboo-tpm.pub
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+keys = ["$A jdx@secretive"]
+key_files = ["keys/bamboo-tpm.pub"]
+EOF
+
+assert_fail "mise bootstrap ssh status --missing"
+assert_contains "mise bootstrap ssh status" "ssh-authorized-keys:$ME"
+assert_contains "mise bootstrap ssh status" "2 key(s) present (+2 -0)"
+assert_contains "mise bootstrap ssh apply --dry-run" "would write file $keys"
+assert "cat '$keys'" "$B old-disk-key"
+
+assert_succeed "mise bootstrap ssh apply --yes"
+assert "cat '$keys'" "$B old-disk-key
+$A jdx@secretive
+$TPM jdx@bamboo-tpm->jdx-win-ci 2026-11-28"
+assert "mode_of '$keys'" "600"
+assert "mode_of '$HOME/.ssh'" "700"
+assert_contains "mise bootstrap ssh apply --yes 2>&1" "ssh: already converged"
+assert_succeed "mise bootstrap ssh status --missing"
+
+# --- exact ----------------------------------------------------------------
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$A jdx@secretive"]
+key_files = ["keys/bamboo-tpm.pub"]
+EOF
+
+# the dry run names the key it would remove and shows the diff; nothing changes
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "removes 1 key(s) the config does not declare"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "old-disk-key"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "-$B old-disk-key"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "would write file $HOME/.ssh/authorized_keys.mise-backup-"
+# the parent's --dry-run reaches the subcommand too
+assert_contains "mise bootstrap --dry-run ssh apply --yes 2>&1" "would write file $keys"
+assert_contains "cat '$keys'" "old-disk-key"
+
+# over SSH, a declared key that is authorized now keeps the session safe
+assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap ssh apply --yes"
+assert_not_contains "cat '$keys'" "old-disk-key"
+assert_contains "cat '$keys'" "# managed by mise bootstrap"
+assert "grep -v '^#' '$keys'" "$A jdx@secretive
+$TPM jdx@bamboo-tpm->jdx-win-ci 2026-11-28"
+assert "cat $HOME/.ssh/authorized_keys.mise-backup-*" "$B old-disk-key
+$A jdx@secretive
+$TPM jdx@bamboo-tpm->jdx-win-ci 2026-11-28"
+assert "mode_of $HOME/.ssh/authorized_keys.mise-backup-*" "600"
+assert_contains "mise bootstrap ssh apply --yes 2>&1" "ssh: already converged"
+
+# a dry run that only adds a key still shows the diff
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$A jdx@secretive", "$B jdx@added"]
+key_files = ["keys/bamboo-tpm.pub"]
+EOF
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "+$B jdx@added"
+assert_not_contains "mise bootstrap ssh apply --dry-run 2>&1" "removes"
+
+# --- the lockout guard ----------------------------------------------------
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$B new-key"]
+EOF
+
+# none of the declared keys is authorized now: refused over SSH
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap ssh apply --yes" "could lock you out"
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap --only ssh --yes" "mise bootstrap ssh apply --force"
+assert_contains "cat '$keys'" "jdx@secretive"
+# a dry run warns instead of failing
+assert_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap ssh apply --dry-run 2>&1" "apply would refuse"
+
+# when sshd exposes the session's key, that key decides
+printf 'publickey %s\n' "$TPM" >"$HOME/session-auth"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$A jdx@secretive"]
+EOF
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes" "this session logged in with ecdsa-sha2-nistp256"
+assert_contains "cat '$keys'" "jdx@bamboo-tpm"
+
+# --force applies it anyway
+assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes --force"
+assert "grep -v '^#' '$keys'" "$A jdx@secretive"
+
+# a line mise cannot read as a key may be how this session logs in
+echo "sk-unknown-key-type AAAA jdx@future" >>"$keys"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "also removes 1 line(s) mise cannot read as keys"
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' mise bootstrap ssh apply --yes" "cannot read as keys"
+assert_contains "cat '$keys'" "jdx@future"
+# the session's own key, read in full, clears it
+printf 'publickey %s\n' "$A" >"$HOME/session-auth"
+assert_succeed "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes"
+assert_not_contains "cat '$keys'" "jdx@future"
+
+# a two-key login where mise reads only one key still keeps that one
+echo "$B jdx@other" >>"$keys"
+printf 'publickey %s\npublickey sk-unknown-key-type AAAA\n' "$A" >"$HOME/session-auth"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+mode = "exact"
+keys = ["$B jdx@other"]
+EOF
+assert_fail_contains "SSH_CONNECTION='10.0.0.1 1 10.0.0.2 22' SSH_USER_AUTH='$HOME/session-auth' mise bootstrap ssh apply --yes" "this session logged in with ssh-ed25519"
+assert_contains "cat '$keys'" "jdx@secretive"
+
+# --- bad declarations -----------------------------------------------------
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+keys = ["$A jdx@old$B jdx@new"]
+EOF
+assert_fail_contains "mise bootstrap ssh status" "two keys run together"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+keys = ["not a key"]
+EOF
+assert_fail_contains "mise bootstrap ssh status" "not an SSH public key line"
+cat <<'EOF' >mise.toml
+[bootstrap.ssh.authorized_keys.no-such-user-mise-e2e]
+keys = []
+EOF
+assert_fail_contains "mise bootstrap ssh status" "user 'no-such-user-mise-e2e' does not exist"
+
+# a user [bootstrap.users] creates in the same run: a preview plans it
+if [[ "$(uname -s)" == "Linux" ]]; then
+  cat <<EOF >mise.toml
+[bootstrap.users.mise-e2e-new]
+group = "mise-e2e-new"
+
+[bootstrap.ssh.authorized_keys.mise-e2e-new]
+keys = ["$A jdx@secretive"]
+EOF
+  assert_contains "mise bootstrap ssh status" "user not created yet"
+  assert_contains "mise bootstrap ssh apply --dry-run" "once [bootstrap.users] creates the account"
+fi
+
+# a key blob with no key in it is rejected
+cat <<'EOF' >mise.toml
+[bootstrap.ssh.authorized_keys.nobody-mise-e2e]
+keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"]
+EOF
+assert_fail_contains "mise bootstrap ssh status" "truncated or malformed"
+
+# with no ~/.ssh at all, apply creates it
+rm -rf "$HOME/.ssh"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+keys = ["$A jdx@secretive"]
+EOF
+assert_contains "mise bootstrap ssh status" "absent"
+assert_succeed "mise bootstrap ssh apply --yes"
+assert "cat '$keys'" "$A jdx@secretive"
+assert "mode_of '$HOME/.ssh'" "700"
+
+# your own file is never read through sudo, which would read the account
+# database's home instead of $HOME
+if [[ "$(id -u)" != 0 ]]; then
+  chmod 000 "$keys"
+  assert_fail_contains "mise bootstrap ssh status" "cannot read your own $keys"
+  chmod 600 "$keys"
+fi
+
+# --- ~/.ssh/config ----------------------------------------------------------
+
+config="$HOME/.ssh/config"
+printf 'Host personal\n  User me' >"$config"
+cat <<'EOF' >mise.toml
+[bootstrap.ssh.config."*"]
+identity_agent = "~/.ssh/agent dir/agent.sock"
+
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+identities_only = true
+EOF
+
+assert_contains "mise bootstrap ssh status" "no managed region"
+assert_contains "mise bootstrap ssh apply --dry-run" "would write block ssh in file $config"
+assert "cat '$config'" "Host personal
+  User me"
+assert_succeed "mise bootstrap ssh apply --yes"
+assert "cat '$config'" 'Host personal
+  User me
+# >>> mise:ssh >>> managed by mise — do not edit between markers
+Host mac-ci-*
+  User jdx
+  IdentityAgent ~/.ssh/tpm-agent.sock
+  IdentityFile ~/.ssh/id_ecdsa_tpm.pub
+  IdentitiesOnly yes
+
+Host *
+  IdentityAgent "~/.ssh/agent dir/agent.sock"
+
+# what follows applies to every host again
+Match all
+# <<< mise:ssh <<<'
+assert_contains "mise bootstrap ssh status" "2 managed host(s)"
+assert_succeed "mise bootstrap ssh status --missing"
+
+# your own edits outside the region stay when the region changes
+printf 'Host extra\n  Port 2200\n' >>"$config"
+cat <<'EOF' >mise.toml
+[bootstrap.ssh.config."mac-ci-*"]
+hostname = "10.0.0.5"
+port = 22
+EOF
+assert_succeed "mise bootstrap --only ssh --yes"
+assert_contains "cat '$config'" "Host personal"
+assert_contains "cat '$config'" "Host extra
+  Port 2200"
+assert_contains "cat '$config'" "Host mac-ci-*
+  HostName 10.0.0.5
+  Port 22
+
+# what follows applies to every host again
+Match all
+# <<< mise:ssh <<<"
+assert_not_contains "cat '$config'" "IdentitiesOnly"
+assert "grep -c 'mise:ssh' '$config'" "2"
+
+# bootstrap status lists the ssh rows too
+assert_contains "mise bootstrap status" "ssh-config"

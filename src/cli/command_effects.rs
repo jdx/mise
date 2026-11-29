@@ -64,6 +64,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap __inspect-firewall-plan", Read),
     ("bootstrap __inspect-system-files", Read),
     ("bootstrap __install-command-line-tools", Write),
+    ("bootstrap __read-authorized-keys", Read),
     ("bootstrap accounts", Read),
     ("bootstrap accounts apply", Destructive),
     ("bootstrap accounts status", Read),
@@ -82,6 +83,9 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap services apply", Destructive),
     ("bootstrap services remove", Destructive),
     ("bootstrap services status", Read),
+    ("bootstrap ssh", Read),
+    ("bootstrap ssh apply", Destructive),
+    ("bootstrap ssh status", Read),
     // Hidden compatibility spellings of the nested macos/linux subcommands.
     ("bootstrap launchd", Read),
     ("bootstrap launchd apply", Write),
