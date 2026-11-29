@@ -10782,12 +10782,12 @@
               },
               "home": {
                 "type": "string",
-                "description": "home directory; an absolute path without ':', CR or LF",
+                "description": "home directory; an absolute path without '..', ':', CR or LF",
                 "pattern": "^/[^:\\r\\n]*$"
               },
               "shell": {
                 "type": "string",
-                "description": "login shell; an absolute path without ':', CR or LF",
+                "description": "login shell; an absolute path without '..', ':', CR or LF",
                 "pattern": "^/[^:\\r\\n]*$"
               },
               "comment": {

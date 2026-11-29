@@ -27,8 +27,8 @@ pub struct UserRequest {
 
 impl UserRequest {
     /// A user that `[bootstrap.users]` declares absent, for tests elsewhere in
-    /// the crate.
-    #[cfg(test)]
+    /// the crate. Only Unix tests use it.
+    #[cfg(all(test, unix))]
     pub(crate) fn absent(name: &str) -> Self {
         Self {
             name: name.to_string(),

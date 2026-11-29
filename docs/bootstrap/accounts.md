@@ -136,10 +136,10 @@ User fields:
 | `groups`           | Not managed                             | Supplementary groups to add                                               |
 | `exclusive_groups` | `false`                                 | Remove supplementary groups that `groups` does not list; needs `groups`   |
 | `uid`              | Not managed                             | Numeric user ID                                                           |
-| `home`             | Not managed                             | Home directory, as an absolute path                                       |
+| `home`             | Not managed                             | Home directory, as an absolute path without `..`                          |
 | `create_home`      | `true`, or `false` with `system = true` | Create the home directory for a new user                                  |
 | `move_home`        | `false`                                 | Move the existing home directory when `home` changes; needs `home`        |
-| `shell`            | Not managed                             | Login shell, as an absolute path                                          |
+| `shell`            | Not managed                             | Login shell, as an absolute path without `..`                             |
 | `comment`          | Not managed                             | Comment (GECOS) field, or `RealName` on macOS, without `:` or line breaks |
 | `system`           | `false`                                 | Create the user in the system ID range                                    |
 | `state`            | `"present"`                             | `"absent"` removes the user; it then takes only `remove_home`             |
@@ -211,9 +211,10 @@ Some fields work differently on macOS:
 - If creating an account fails partway, mise deletes the half-written record and
   any group memberships it gained, so the next run creates it again. A new
   user's home directory is created before its record. Right before it writes,
-  mise checks again that the record is still missing, that the primary group
-  still has the planned GID, and that every group in `groups` is in the local
-  directory node, which is the only one it edits.
+  mise checks again that the record is still missing, that no other record has
+  taken its UID or GID, that the primary group still has the planned GID, and
+  that every group in `groups` is in the local directory node, which is the only
+  one it edits. Two runs of mise never write accounts at the same time.
 - Removing a user also takes it out of every group that lists it. Removing a
   group fails while it is still a user's primary group.
 - `system`, `exclusive_groups`, `move_home`, and `remove_home` fail on macOS

@@ -98,10 +98,10 @@ pub struct UserTomlConfig {
     /// remove the user from supplementary groups not listed in groups
     #[serde(default)]
     pub exclusive_groups: bool,
-    /// home directory; an absolute path without ':', CR or LF
+    /// home directory; an absolute path without '..', ':', CR or LF
     #[schemars(regex(pattern = r"^/[^:\r\n]*$"))]
     pub home: Option<PathBuf>,
-    /// login shell; an absolute path without ':', CR or LF
+    /// login shell; an absolute path without '..', ':', CR or LF
     #[schemars(regex(pattern = r"^/[^:\r\n]*$"))]
     pub shell: Option<PathBuf>,
     /// comment (GECOS) field, or RealName on macOS, without ':', CR or LF

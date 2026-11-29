@@ -42,6 +42,8 @@ impl Platform {
 /// Home directory of a macOS user that declares none, as for Apple's own
 /// service accounts.
 const MACOS_NO_HOME: &str = "/var/empty";
+/// Held by the privileged helper while it checks and writes macOS accounts.
+const MACOS_ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
 
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
@@ -191,6 +193,8 @@ trait MacosDirectory {
     /// The PrimaryGroupID of a group in the local node, or None when the
     /// local node has no such group.
     fn group_gid(&self, group: &str) -> Result<Option<u32>>;
+    /// Records under `kind` (`/Users` or `/Groups`) whose `attribute` is `id`.
+    fn id_holders(&self, kind: &str, attribute: &str, id: u32) -> Result<Vec<String>>;
 }
 
 /// Checks the helper makes right before it writes, so that a change made
@@ -199,6 +203,25 @@ trait MacosDirectory {
 fn check_new_record(directory: &dyn MacosDirectory, path: &str) -> Result<()> {
     if directory.record_exists(path)? {
         bail!("{path} was created after mise planned this run; run mise bootstrap again");
+    }
+    Ok(())
+}
+
+/// `dscl` lets two records share an ID, so check right before creating one
+/// that no record took its ID since planning.
+fn check_free_id(
+    directory: &dyn MacosDirectory,
+    kind: &str,
+    attribute: &str,
+    id: u32,
+    name: &str,
+) -> Result<()> {
+    let holders = directory.id_holders(kind, attribute, id)?;
+    if !holders.is_empty() {
+        bail!(
+            "{attribute} {id} for {kind}/{name} now belongs to {}, so it was not created; run mise bootstrap again",
+            holders.join(", ")
+        );
     }
     Ok(())
 }
@@ -1007,6 +1030,14 @@ fn validate_account_path(name: &str, field: &str, path: &std::path::Path) -> Res
     if !path.is_absolute() {
         bail!("bootstrap user '{name}' {field} must be an absolute path");
     }
+    // A `..` makes the path name a different directory than it appears to,
+    // and the home's parent would then be the home itself.
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        bail!("bootstrap user '{name}' {field} must not contain '..'");
+    }
     if path
         .to_string_lossy()
         .chars()
@@ -1154,6 +1185,14 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     if plan.platform != Platform::current() {
         bail!("account plan is for {:?}, not this host", plan.platform);
     }
+    // Hold a lock while checking and writing, so two runs of mise cannot both
+    // see an ID as free and then both write it.
+    let _lock = match plan.platform {
+        Platform::Macos => {
+            Some(mise_util::lock_file::LockFile::at(Path::new(MACOS_ACCOUNTS_LOCK)).lock()?)
+        }
+        Platform::Linux => None,
+    };
     let result = plan
         .actions
         .into_iter()
@@ -1339,6 +1378,7 @@ impl AccountAction {
                     gid.ok_or_else(|| eyre!("bootstrap group '{name}' needs gid on macOS"))?;
                 let record = format!("/Groups/{name}");
                 check_new_record(directory, &record)?;
+                check_free_id(directory, "/Groups", "PrimaryGroupID", gid, &name)?;
                 steps.push(dscl(&["-create", &record]));
                 steps.push(dscl(&[
                     "-create",
@@ -1379,6 +1419,7 @@ impl AccountAction {
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let record = format!("/Users/{name}");
                 check_new_record(directory, &record)?;
+                check_free_id(directory, "/Users", "UniqueID", uid, &name)?;
                 check_primary_gid(directory, &name, &group, gid)?;
                 check_local_groups(directory, &name, &groups)?;
                 let home_path = home.clone().unwrap_or_else(|| PathBuf::from(MACOS_NO_HOME));
@@ -1620,6 +1661,11 @@ impl MacosDirectory for DsclDirectory {
         Ok(parse_dscl_search(&output))
     }
 
+    fn id_holders(&self, kind: &str, attribute: &str, id: u32) -> Result<Vec<String>> {
+        let output = dscl_read(&["-search", kind, attribute, &id.to_string()])?;
+        Ok(parse_dscl_search(&output))
+    }
+
     fn record_exists(&self, path: &str) -> Result<bool> {
         Ok(dscl_read_record(path, "RecordName")?.is_some())
     }
@@ -1783,6 +1829,8 @@ mod tests {
         /// The gid of every group the fake knows; None for a group outside
         /// the local node.
         group_gid: Option<u32>,
+        /// Records that hold any ID asked about.
+        id_holders: Vec<&'static str>,
     }
 
     impl MacosDirectory for FakeDirectory {
@@ -1801,6 +1849,14 @@ mod tests {
         fn group_gid(&self, _group: &str) -> Result<Option<u32>> {
             Ok(self.group_gid)
         }
+
+        fn id_holders(&self, _kind: &str, _attribute: &str, _id: u32) -> Result<Vec<String>> {
+            Ok(self
+                .id_holders
+                .iter()
+                .map(|name| name.to_string())
+                .collect())
+        }
     }
 
     const EMPTY_DIRECTORY: FakeDirectory = FakeDirectory {
@@ -1808,6 +1864,7 @@ mod tests {
         memberships: vec![],
         existing_records: vec![],
         group_gid: Some(450),
+        id_holders: vec![],
     };
 
     #[test]
@@ -2380,12 +2437,56 @@ mod tests {
             group_gid: None,
             ..EMPTY_DIRECTORY
         };
-        let error = action.macos_steps(&not_local).unwrap_err();
+        let error = action.clone().macos_steps(&not_local).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("not in the local directory node")
         );
+
+        // dscl would let two records share the ID, so one taken since
+        // planning stops the create.
+        let id_taken = FakeDirectory {
+            id_holders: vec!["other"],
+            ..EMPTY_DIRECTORY
+        };
+        let error = action.macos_steps(&id_taken).unwrap_err().to_string();
+        assert!(
+            error.contains("UniqueID 450 for /Users/example now belongs to other"),
+            "{error}"
+        );
+        let group = AccountAction::CreateGroup {
+            name: "example".to_string(),
+            gid: Some(450),
+            system: false,
+        };
+        let error = group.macos_steps(&id_taken).unwrap_err().to_string();
+        assert!(
+            error.contains("PrimaryGroupID 450 for /Groups/example now belongs to other"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn account_paths_must_not_climb() {
+        assert!(validate_account_path("example", "home", Path::new("/opt/ci/home/")).is_ok());
+        let error = validate_account_path("example", "home", Path::new("/opt/ci/home/.."))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must not contain '..'"), "{error}");
+    }
+
+    #[test]
+    fn create_home_accepts_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("parent/home/");
+        let home = PathBuf::from(format!("{}/", home.display()));
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        create_home(&home, uid, gid).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
