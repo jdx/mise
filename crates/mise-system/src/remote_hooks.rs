@@ -193,7 +193,7 @@ impl ControllerHooks {
         // post-host hook still runs, never started for the hooks: it gets
         // neither of them.
         if mise_util::cancel::is_cancelled() {
-            return Err(mise_util::exit::request(130));
+            return Err(mise_util::exit::request(interrupt_code()));
         }
         let result = match self
             .run_phase(Phase::PreHost, Some(host), vec![], prefix)
@@ -205,9 +205,9 @@ impl ControllerHooks {
         // an interrupted host stops the others before its post-host hook runs:
         // `run_hosts` only sees the interrupt once this returns
         if let Err(error) = &result
-            && is_interrupt(error)
+            && let Some(code) = interrupt_code_of(error)
         {
-            mise_util::cancel::note_signal();
+            note_interrupt(code);
         }
         if self.post_host.is_empty() {
             return result;
@@ -299,10 +299,31 @@ impl ControllerHooks {
 /// apply also returns an exit request for an ordinary failed command, such as
 /// `ssh` exiting with 1, and that one must not stop the other hosts.
 fn is_interrupt(error: &eyre::Report) -> bool {
-    matches!(
-        mise_util::exit::requested_exit_code(error),
-        Some(129 | 130 | 143)
-    )
+    interrupt_code_of(error).is_some()
+}
+
+fn interrupt_code_of(error: &eyre::Report) -> Option<i32> {
+    mise_util::exit::requested_exit_code(error).filter(|code| matches!(code, 129 | 130 | 143))
+}
+
+/// The exit code of the first interrupt the hooks saw, so a host refused
+/// after it reports the same one: a SIGTERM run ends with 143, not 130.
+static INTERRUPT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Stop the run: no host or `pre-*` hook starts after this.
+fn note_interrupt(code: i32) {
+    use std::sync::atomic::Ordering;
+    let _ = INTERRUPT_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+    mise_util::cancel::note_signal();
+}
+
+/// The code to stop with once the run is cancelled; 130 when mise's own Ctrl-C
+/// handler, not a hook, saw the interrupt.
+fn interrupt_code() -> i32 {
+    match INTERRUPT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => 130,
+        code => code,
+    }
 }
 
 fn outcome_name(success: bool) -> String {
@@ -339,7 +360,7 @@ async fn run_command(
 ) -> Result<()> {
     use std::process::Stdio;
     if !cleanup && mise_util::cancel::is_cancelled() {
-        return Err(mise_util::exit::request(130));
+        return Err(mise_util::exit::request(interrupt_code()));
     }
     let shell = mise_util::shells::default_inline_shell(&mise_settings::Settings::get())?;
     let Some((program, shell_args)) = shell.split_first() else {
@@ -397,7 +418,7 @@ async fn run_command(
             status = &mut wait => return check_status(command, status?),
         };
         // other hosts must not start while this one's cleanup runs
-        mise_util::cancel::note_signal();
+        note_interrupt(code);
         let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
         // The signal is passed on (to the hook's own group, when it has one),
         // and the hook gets time to stop, with its commands, before a cleanup
@@ -471,7 +492,7 @@ fn check_status(command: &str, status: std::process::ExitStatus) -> Result<()> {
             _ => None,
         };
         if let Some(code) = code {
-            mise_util::cancel::note_signal();
+            note_interrupt(code);
             return Err(mise_util::exit::request(code));
         }
     }
@@ -481,9 +502,9 @@ fn check_status(command: &str, status: std::process::ExitStatus) -> Result<()> {
         let code = status
             .code()
             .filter(|code| matches!(code, 129 | 130 | 143))
-            .or_else(|| mise_util::cancel::is_cancelled().then_some(130));
+            .or_else(|| mise_util::cancel::is_cancelled().then(interrupt_code));
         if let Some(code) = code {
-            mise_util::cancel::note_signal();
+            note_interrupt(code);
             return Err(mise_util::exit::request(code));
         }
         let first = command.lines().next().unwrap_or_default();
@@ -640,6 +661,11 @@ mod tests {
             .for_run(false, vec!["good".into(), "bad".into()])
         }
 
+        fn reset_interrupt() {
+            mise_util::cancel::reset();
+            INTERRUPT_CODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn hooks_with(toml: &str) -> ControllerHooks {
             hooks(toml).for_run(false, vec!["good".into()])
         }
@@ -724,7 +750,7 @@ mod tests {
                 "{error:#}"
             );
             assert!(mise_util::cancel::is_cancelled());
-            mise_util::cancel::reset();
+            reset_interrupt();
         }
 
         #[tokio::test]
@@ -743,7 +769,7 @@ mod tests {
                 "{error:#}"
             );
             assert!(mise_util::cancel::is_cancelled());
-            mise_util::cancel::reset();
+            reset_interrupt();
         }
 
         /// With two hosts at a time, a queued host can start while an
@@ -780,7 +806,7 @@ mod tests {
                                 // interrupted early; its post-host takes a while
                                 0 => {
                                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                    Err(mise_util::exit::request(130))
+                                    Err(mise_util::exit::request(143))
                                 }
                                 // finishes while a's post-host runs, freeing a slot for c
                                 _ => {
@@ -793,8 +819,14 @@ mod tests {
                 }
             })
             .await;
-            mise_util::cancel::reset();
-            assert!(result.is_err());
+            reset_interrupt();
+            // c was refused with a's code, not a generic Ctrl-C
+            let error = result.unwrap_err();
+            assert_eq!(
+                mise_util::exit::requested_exit_code(&error),
+                Some(143),
+                "{error:#}"
+            );
             let log = std::fs::read_to_string(&log).unwrap();
             assert!(log.contains("post a") && log.contains("post b"), "{log}");
             assert!(!log.contains(" c"), "{log}");
@@ -821,7 +853,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(mise_util::exit::requested_exit_code(&error), Some(130));
-            mise_util::cancel::reset();
+            reset_interrupt();
         }
 
         #[tokio::test]
@@ -841,7 +873,7 @@ mod tests {
                 nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
             };
             let (result, ()) = tokio::join!(run, signal);
-            mise_util::cancel::reset();
+            reset_interrupt();
             let error = result.unwrap_err();
             assert_eq!(
                 mise_util::exit::requested_exit_code(&error),
