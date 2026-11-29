@@ -51,6 +51,7 @@ pull_run="mise bootstrap pull run --dir '$dir'"
 assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir'" "needs root"
 assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/ops.pub' --dir '$dir' --no-service" "instead of a principal"
 assert_fail "mise bootstrap pull install --repo 'ext::sh -c evil' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service" "remote helpers"
+assert_fail "mise bootstrap pull install --repo 'file:///srv/link/../fleet' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service" "segments, a query, or a fragment"
 assert_fail "mise bootstrap pull install --repo '$repo' --ref 'main:evil' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service" "not a valid branch"
 assert_fail "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --interval 5s" "at least one minute"
 # a relative local path is pinned as an absolute one

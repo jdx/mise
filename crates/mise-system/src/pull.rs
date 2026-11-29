@@ -141,6 +141,7 @@ impl Pin {
 
     pub fn validate(&self) -> Result<()> {
         crate::remote_repository::validate_origin(&self.repository)?;
+        local_repository_path(&self.repository)?;
         validate_ref(&self.git_ref)?;
         if self.allowed_signers_sha256.len() != 64
             || !self
@@ -783,6 +784,21 @@ pub fn local_repository_path(repository: &str) -> Result<Option<PathBuf>> {
         .get(..7)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
     {
+        // Git passes the decoded path on as it is, `..` and all, and follows
+        // links before it applies `..`, while URL parsing drops those
+        // segments: the path checked would not be the path fetched
+        let raw = &repository[7..];
+        let path = raw.find('/').map_or("", |slash| &raw[slash..]);
+        if raw.contains(['?', '#'])
+            || path
+                .split('/')
+                .map(|segment| segment.to_ascii_lowercase().replace("%2e", "."))
+                .any(|segment| segment == "." || segment == "..")
+        {
+            bail!(
+                "{repository}: pin a file URL without `.` or `..` segments, a query, or a fragment"
+            );
+        }
         let url = url::Url::parse(repository)
             .wrap_err_with(|| format!("{repository} is not a valid file URL"))?;
         let path = url
@@ -1417,6 +1433,14 @@ mod tests {
             Some(PathBuf::from("/srv/fleet"))
         );
         assert!(local_repository_path("file://elsewhere/srv/fleet").is_err());
+        for dotted in [
+            "file:///srv/link/../fleet",
+            "file:///srv/./fleet",
+            "file:///srv/link/%2E%2e/fleet",
+            "file:///srv/fleet?x",
+        ] {
+            assert!(local_repository_path(dotted).is_err(), "{dotted}");
+        }
         assert_eq!(path("git@github.com:example/fleet"), None);
         assert_eq!(path(PINNED), None);
     }

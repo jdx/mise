@@ -1031,6 +1031,12 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     let status = child.wait().wrap_err("running mise bootstrap");
     BOOTSTRAP_PID.store(0, std::sync::atomic::Ordering::SeqCst);
     let status = status?;
+    // a task that handled the timeout's SIGTERM may have stopped early and
+    // still exited zero: the commit did not apply, so a later run retries it
+    #[cfg(unix)]
+    if TIMED_OUT.load(std::sync::atomic::Ordering::SeqCst) {
+        bail!("mise bootstrap was stopped before it finished ({status})");
+    }
     if !status.success() {
         bail!(
             "mise bootstrap failed with {status}; its output is in {}",
