@@ -48,7 +48,7 @@ while test "$#" -gt 0; do
   -o | -p | -i | -S)
     shift 2
     ;;
-  -tt)
+  -tt | -T)
     shift
     ;;
   -O)

@@ -12,12 +12,12 @@ description: "Show what applying bootstrap resources would change"
 Show what applying bootstrap resources would change
 
 Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, and Git repositories, in dependency order.
-Hooks are listed with the action `run`, since a command cannot be diffed;
+the firewall, Compose projects, Git repositories, and macOS Spotlight
+indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
-activation, macOS defaults, LaunchAgents, systemd user units, the login
-shell, tools, and the `bootstrap` task are not planned; preview the whole
-run with `mise bootstrap --dry-run`.
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 
 ## Flags
 - **`-J --json`** — Output a stable machine-readable plan in JSON format

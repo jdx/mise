@@ -74,6 +74,13 @@ fn noninteractive_flag(elevator: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `SUDO_ASKPASS` names a helper, so `sudo -A` can get a password
+/// without a terminal. `mise bootstrap remote` sets it on hosts whose sudo it
+/// answers from the controlling machine.
+fn askpass_configured() -> bool {
+    std::env::var_os("SUDO_ASKPASS").is_some_and(|helper| !helper.is_empty())
+}
+
 fn is_sudo(elevator: &str) -> bool {
     std::path::Path::new(elevator)
         .file_name()
@@ -223,10 +230,15 @@ fn build_argv(
     let flag = noninteractive_flag(&elevator);
     let is_run0 = flag == Some("--no-ask-password");
     // sudo has been probed with `sudo -n true` when unattended; without
-    // prompts the real command must not ask either
+    // prompts the real command must not ask either, not even through askpass
     let flag = flag.or_else(|| (is_sudo(&elevator) && prompts_disabled()).then_some("-n"));
+    let askpass =
+        noninteractive && is_sudo(&elevator) && !prompts_disabled() && askpass_configured();
     let mut argv = vec![elevator];
     argv.extend(flag.filter(|_| noninteractive).map(str::to_string));
+    if askpass {
+        argv.push("-A".to_string());
+    }
     if is_run0 {
         // run0 passes env vars itself, so the authorized command stays the
         // program rather than `env`
@@ -246,6 +258,8 @@ fn build_argv(
 /// need sudo themselves. Mirrors [`run`]'s policy without running anything:
 /// - `"interactive"`: sudo may prompt on the controlling TTY (also returned
 ///   when already root — the subprocess won't elevate at euid 0 anyway)
+/// - `"askpass"`: no TTY, but `SUDO_ASKPASS` can answer; the subprocess
+///   uses `sudo -A`
 /// - `"noninteractive"`: no TTY; the subprocess must use `sudo -n` so it
 ///   fails instead of hanging on a password prompt
 /// - `"deny"`: elevation is disabled or sudo is unavailable
@@ -261,6 +275,8 @@ pub fn subprocess_mode() -> &'static str {
         "deny"
     } else if console::user_attended_stderr() {
         "interactive"
+    } else if askpass_configured() {
+        "askpass"
     } else {
         "noninteractive"
     }
@@ -621,14 +637,16 @@ fn check_elevation(elevator: &str, manual_hint: &str, root_hint: &str) -> Result
     }
     if !console::user_attended_stderr() {
         let ok = if is_sudo(elevator) {
-            Command::new(elevator)
-                .args(["-n", "true"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
+            // `-A` is added to the command itself; the helper answers there
+            askpass_configured()
+                || Command::new(elevator)
+                    .args(["-n", "true"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
         } else {
             // doas and run0 get a no-prompt flag on the real command instead
             noninteractive_flag(elevator).is_some()

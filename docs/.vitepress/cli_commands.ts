@@ -58,6 +58,9 @@ export const commands: { [key: string]: Command } = {
       "__inspect-system-files": {
         hide: true,
       },
+      "__install-command-line-tools": {
+        hide: true,
+      },
       "__service-exec": {
         hide: true,
       },
@@ -237,6 +240,17 @@ export const commands: { [key: string]: Command } = {
       macos: {
         hide: false,
         subcommands: {
+          "command-line-tools": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
           defaults: {
             hide: false,
             subcommands: {
@@ -249,6 +263,17 @@ export const commands: { [key: string]: Command } = {
             },
           },
           "launchd-agents": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
+          "launchd-daemons": {
             hide: false,
             subcommands: {
               apply: {
