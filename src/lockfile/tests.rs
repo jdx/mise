@@ -3997,6 +3997,47 @@ fn set_aube_lock_matches_backend() {
     assert!(lockfile.tools["cli"][1].aube.is_some());
 }
 
+/// With embedded aube off, a refresh drops the graphs of the versions it resolved only:
+/// another version, such as one a task file safe mode skipped still pins, keeps its graph.
+#[test]
+fn clear_aube_locks_keeps_other_versions() {
+    let graph = || -> GraphRef<AubeLock> {
+        AubeLock::from_yaml("lockfileVersion: '9.0'\npackages: {}\n")
+            .unwrap()
+            .into()
+    };
+    let with_graph = |version: &str, backend: &str| LockfileTool {
+        aube: Some(graph()),
+        ..basic_tool(version, backend)
+    };
+    let mut legacy = with_graph("2.0.0", "npm:cli");
+    legacy.backend = None;
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "cli".to_string(),
+        vec![
+            with_graph("1.0.0", "npm:cli"),
+            with_graph("2.0.0", "npm:cli"),
+            legacy,
+            with_graph("2.0.0", "npm:@scope/cli"),
+        ],
+    );
+
+    lockfile.clear_aube_locks("cli", "2.0.0", "npm:cli");
+
+    let entries = &lockfile.tools["cli"];
+    assert!(
+        entries[0].aube.is_some(),
+        "an unseen version keeps its graph"
+    );
+    assert!(entries[1].aube.is_none());
+    assert!(
+        entries[2].aube.is_none(),
+        "a legacy entry of the version is cleared"
+    );
+    assert!(entries[3].aube.is_some(), "another backend keeps its graph");
+}
+
 #[test]
 fn test_read_lockfile_at_only_promotes_when_primary_exists() {
     let temp = tempfile::tempdir().unwrap();
