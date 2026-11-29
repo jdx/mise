@@ -515,9 +515,17 @@ pub async fn add_repos_and_hooks(
         let targets: &[ResourceId] = match phase {
             BootstrapHookPhase::PrePackages => &all_packages,
             BootstrapHookPhase::PreRepos => &repos,
-            BootstrapHookPhase::PreDefaults => &macos_host,
             _ => &[],
         };
+        // the defaults step follows every hook up to `pre-defaults`, whether
+        // or not a `pre-defaults` hook is declared
+        if phase == BootstrapHookPhase::PreDefaults
+            && let Some(last) = &previous
+        {
+            for resource in &macos_host {
+                order_after(plan, resource, last)?;
+            }
+        }
         if let Some(last) = previous
             .as_ref()
             .filter(|last| Some(*last) != before_phase.as_ref())
