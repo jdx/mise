@@ -181,7 +181,14 @@ async fn configured_package_closure(
         return Ok(HashSet::new());
     }
     let mut keep = HashSet::new();
-    for rf in resolve::resolve_closure_with_taps(configured, tap_urls, false).await? {
+    for rf in resolve::resolve_closure_with_taps(
+        configured,
+        tap_urls,
+        false,
+        resolve::ClosurePurpose::Keep,
+    )
+    .await?
+    {
         // Older mise wrote a core receipt when tap metadata omitted the tap.
         // Keep that short identity as well as the new qualified identity.
         if rf.tap_inferred {

@@ -152,12 +152,34 @@ pub(super) fn install_deps<'a>(formula: &'a Formula, tag: &str) -> Vec<&'a Strin
     deps
 }
 
-/// The dependencies the closure needs for `formula`. A formula whose current
-/// keg is already installed is neither poured nor built in this run, so like
-/// Homebrew only its runtime dependencies are needed, even when it has no
-/// bottle; otherwise those of [`install_deps`].
-fn closure_deps<'a>(formula: &'a Formula, tag: &str, installed: bool) -> Vec<&'a String> {
-    if installed {
+/// What a resolved closure is for, which decides whether it carries build
+/// dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClosurePurpose {
+    /// Formulae to pour or build: build dependencies of a formula that will
+    /// be built from source in this run.
+    Install,
+    /// Formulae that prune keeps: nothing is built, so like `brew autoremove`
+    /// only runtime dependencies are kept.
+    Keep,
+}
+
+/// Whether only the runtime dependencies of `formula` belong in the closure.
+/// A formula whose current keg is already installed is neither poured nor
+/// built, so like Homebrew it needs no build dependencies, even when it has
+/// no bottle.
+fn runtime_only(
+    purpose: ClosurePurpose,
+    formula: &Formula,
+    keg_installed: impl Fn(&str, &str) -> bool,
+) -> bool {
+    purpose == ClosurePurpose::Keep || current_keg_installed(formula, keg_installed)
+}
+
+/// The dependencies the closure needs for `formula`: its runtime ones when
+/// `runtime_only`, otherwise those of [`install_deps`].
+fn closure_deps<'a>(formula: &'a Formula, tag: &str, runtime_only: bool) -> Vec<&'a String> {
+    if runtime_only {
         runtime_deps(formula, tag)
     } else {
         install_deps(formula, tag)
@@ -176,6 +198,7 @@ pub(super) async fn resolve_closure_with_taps(
     roots: &[PackageRequest],
     configured_taps: &BTreeMap<String, String>,
     provision_ruby: bool,
+    purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
     let mut tap_urls = configured_taps.clone();
     // Keep explicit request URLs available for callers without a tap config.
@@ -196,7 +219,7 @@ pub(super) async fn resolve_closure_with_taps(
             FormulaKey::new(req.name.clone(), tap_name, tap_url)
         })
         .collect::<Vec<_>>();
-    resolve_closure(&roots, &tap_urls, provision_ruby).await
+    resolve_closure(&roots, &tap_urls, provision_ruby, purpose).await
 }
 
 /// Resolve the runtime closure of `roots` into install order (dependencies
@@ -206,6 +229,7 @@ async fn resolve_closure(
     roots: &[FormulaKey],
     tap_urls: &BTreeMap<String, String>,
     provision_ruby: bool,
+    purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
     let host_tag = tag::host_tag();
     let mut formulae: HashMap<FormulaKey, ResolvedFormula> = HashMap::new();
@@ -213,7 +237,7 @@ async fn resolve_closure(
     // occurrences in the dep graph don't re-fetch from the API
     let mut canonical: HashMap<FormulaKey, FormulaKey> = HashMap::new();
     let mut on_request: HashSet<FormulaKey> = HashSet::new();
-    let mut installed: HashSet<FormulaKey> = HashSet::new();
+    let mut runtime_only_keys: HashSet<FormulaKey> = HashSet::new();
     let mut queue: Vec<(FormulaKey, bool)> = roots.iter().cloned().map(|key| (key, true)).collect();
     while !queue.is_empty() {
         // Resolve one dependency frontier at a time. Formulae within the
@@ -300,11 +324,11 @@ async fn resolve_closure(
                     formula.tap.clone_from(&effective_tap_name);
                 }
                 let tag = dep_tag(&formula, &host_tag);
-                let is_installed = current_keg_installed(&formula, super::pour::keg_installed);
-                if is_installed {
-                    installed.insert(canonical_key.clone());
+                let runtime_only = runtime_only(purpose, &formula, super::pour::keg_installed);
+                if runtime_only {
+                    runtime_only_keys.insert(canonical_key.clone());
                 }
-                for dep in closure_deps(&formula, &tag, is_installed) {
+                for dep in closure_deps(&formula, &tag, runtime_only) {
                     queue.push((canonical_key.dependency(dep, tap_urls), false));
                 }
                 entry.insert(ResolvedFormula {
@@ -337,7 +361,7 @@ async fn resolve_closure(
         done: &'a mut HashSet<FormulaKey>,
         visiting: &'a mut Vec<FormulaKey>,
         on_request: &'a HashSet<FormulaKey>,
-        installed: &'a HashSet<FormulaKey>,
+        runtime_only: &'a HashSet<FormulaKey>,
         sorted: &'a mut Vec<ResolvedFormula>,
     }
     fn visit(key: &FormulaKey, ctx: &mut VisitContext<'_>) -> Result<()> {
@@ -355,7 +379,7 @@ async fn resolve_closure(
         };
         ctx.visiting.push(key.clone());
         let tag = dep_tag(&resolved.formula, ctx.host_tag);
-        for dep in closure_deps(&resolved.formula, &tag, ctx.installed.contains(key)) {
+        for dep in closure_deps(&resolved.formula, &tag, ctx.runtime_only.contains(key)) {
             let dep_key = key.dependency(dep, ctx.tap_urls);
             let dep_key = ctx.canonical.get(&dep_key).cloned().unwrap_or(dep_key);
             visit(&dep_key, ctx)?;
@@ -383,7 +407,7 @@ async fn resolve_closure(
         done: &mut done,
         visiting: &mut visiting,
         on_request: &on_request,
-        installed: &installed,
+        runtime_only: &runtime_only_keys,
         sorted: &mut sorted,
     };
     for key in keys {
@@ -696,6 +720,24 @@ mod tests {
         // an upgrade to a new version or revision still has to be installed
         assert!(!current_keg_installed(&formula("1.1.9", 0), keg_installed));
         assert!(!current_keg_installed(&formula("1.1.8", 1), keg_installed));
+    }
+
+    #[test]
+    fn prune_keeps_only_runtime_dependencies_even_before_an_upgrade() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "qmk",
+            "versions": {"stable": "1.1.9"},
+        }))
+        .unwrap();
+        // 1.1.8 is installed, so an install of 1.1.9 has to build it
+        let keg_installed = |_: &str, version: &str| version == "1.1.8";
+
+        assert!(!runtime_only(
+            ClosurePurpose::Install,
+            &formula,
+            keg_installed
+        ));
+        assert!(runtime_only(ClosurePurpose::Keep, &formula, keg_installed));
     }
 
     #[test]
