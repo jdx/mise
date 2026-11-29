@@ -70,6 +70,7 @@ mise_env = ["linux", "cache"]
 | `identity_file`     | A host                         | SSH private key                                                             |
 | `ssh_options`       | A host                         | OpenSSH `-o` options, such as `ServerAliveInterval=30`                      |
 | `tags`              | A host                         | Labels that `--tag` selects                                                 |
+| `vars`              | `[bootstrap.remote]` or a host | Values for the host's templates; see [Per-host values](#per-host-values)    |
 | `source`            | `[bootstrap.remote]` or a host | Local project directory to send                                             |
 | `exclude`           | `[bootstrap.remote]` or a host | Patterns to leave out of what is sent                                       |
 | `copy_link`         | `[bootstrap.remote]` or a host | Symbolic links to send as their targets                                     |
@@ -88,6 +89,8 @@ These rules decide each host's final settings:
   are defaults for the hosts declared in the same config file. A host's own
   value replaces the default, except `copy_link`, which adds to it.
   `install_mise = false` opts one host out of a default.
+- Top-level `vars` are defaults for the hosts declared in the same config
+  file. A host's `vars` replace them key by key.
 - Top-level `exclude` patterns from every loaded config file apply to every
   host, including `--host` targets, so a project can add secret patterns to an
   inventory that lives in global config. A host's `exclude` adds to them.
@@ -105,6 +108,66 @@ These rules decide each host's final settings:
 
 The `mise bootstrap` that runs on a host ignores `[bootstrap.remote]`, so a host
 never bootstraps other hosts.
+
+## Per-host values
+
+Bootstrap templates on a host can read the inventory entry the run was started
+for as <code v-pre>{{ bootstrap.host }}</code>, so one configuration can differ
+per machine where it must. Here two Mac minis log in as different users, and the
+SSH daemon allows only that user:
+
+```toml
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.lan"
+user = "admin"
+tags = ["ci"]
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.lan"
+user = "jdx"
+tags = ["ci"]
+vars = { ssh_port = 2222 }
+
+[bootstrap.files."/etc/ssh/sshd_config.d/100-ci.conf"]
+template = true
+mode = "0644"
+owner = "root"
+content = """
+AllowUsers {{ bootstrap.host.user }}
+{% if bootstrap.host.vars.ssh_port is defined %}Port {{ bootstrap.host.vars.ssh_port }}
+{% endif %}"""
+```
+
+| Value                                                     | On a remote host                                | On a local `mise bootstrap` |
+| --------------------------------------------------------- | ----------------------------------------------- | --------------------------- |
+| <code v-pre>{{ bootstrap.host.name }}</code>              | The inventory name, or the `--host` destination | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.host }}</code>              | The inventory `host`                            | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.hostname }}</code>          | The host's own hostname                         | This machine's hostname     |
+| <code v-pre>{{ bootstrap.host.user }}</code>              | The inventory `user`, or the user mise runs as  | The user mise runs as       |
+| <code v-pre>{{ bootstrap.host.port }}</code>              | The SSH port, when one is set                   | Not set                     |
+| <code v-pre>{{ bootstrap.host.tags }}</code>              | The inventory `tags`                            | An empty list               |
+| <code v-pre>{{ bootstrap.host.vars.&lt;name&gt; }}</code> | The host's `vars` over the top-level `vars`     | Not set                     |
+| <code v-pre>{{ bootstrap.host.remote }}</code>            | `true`                                          | `false`                     |
+
+A `--port` on the command line replaces the inventory port here too, and a
+`--host` destination has no tags or `vars`. `vars` can hold any TOML value. A template that reads a var the host lacks fails to
+render, so a configuration that also runs locally, or on hosts without that
+var, should test it with `is defined` or give a `default(value=...)`.
+
+`bootstrap.host` works in every [bootstrap template](/bootstrap.html#templates):
+file content with `template = true`, hooks, units, agents, Compose projects,
+repository paths, and dotfile templates. Dotfiles built into
+[OCI image](/dev-tools/mise-oci.html) layers are the exception: an image runs on machines
+other than the one that builds it, so it has no `bootstrap.host`. The
+`mise bootstrap` on the host also
+receives the entry as JSON in the `MISE_BOOTSTRAP_HOST` environment variable,
+so hooks and the `bootstrap` task can read it from the environment, for example
+with `jq -r .user`.
+
+mise sends the entry to the host as one quoted word of the remote command, so
+the host's shell never interprets a value. The values are not secret: they are
+visible in the host's process list while the bootstrap runs. Use
+[secret inputs](/bootstrap/secrets.html) for credentials.
 
 ## Select hosts {#selecting-hosts}
 
