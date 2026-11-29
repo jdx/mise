@@ -138,6 +138,8 @@ struct Pending<T> {
     next_check: Instant,
     /// The check that is running now, if one is.
     running: Option<CheckProcess>,
+    /// When the latest check started.
+    check_started: Instant,
     waiting_since: Option<Instant>,
     last_report: Option<Instant>,
 }
@@ -201,6 +203,9 @@ struct Waiter<T> {
     failed: Vec<String>,
     dry_run: bool,
     start: fn(&str) -> Result<Started>,
+    /// When the latest entry finished applying. A check that started before
+    /// then may have passed before that restart and gone stale during it.
+    applied_at: Option<Instant>,
 }
 
 impl<T> Waiter<T> {
@@ -223,6 +228,7 @@ impl<T> Waiter<T> {
                         .unwrap_or_else(|| now + MAX_DURATION),
                     next_check: now,
                     running: None,
+                    check_started: now,
                     waiting_since: None,
                     last_report: None,
                     gated,
@@ -232,20 +238,28 @@ impl<T> Waiter<T> {
             failed: vec![],
             dry_run,
             start,
+            applied_at: None,
         }
     }
 
+    /// Note that an entry [`poll`](Self::poll) released has been applied.
+    fn applied(&mut self) {
+        self.applied_at = Some(Instant::now());
+    }
+
     /// Start the checks that are due, collect the ones that finished, and
-    /// return the entries that may be restarted now. Checks run side by
-    /// side, so a slow one holds up no other entry. A dry run and
-    /// `--force-restart` run no check and release the entries one per call,
-    /// so that a dry run prints what it would wait for just before that
-    /// entry's commands.
-    fn poll(&mut self) -> Result<Vec<T>> {
+    /// return an entry that may be restarted now. Checks run side by side,
+    /// so a slow one holds up no other entry. At most one entry is released
+    /// per call, and only on a check that started after the previous entry
+    /// was applied: a service that was idle before another one's restart
+    /// may have taken new work during it, so its check runs again. A dry run
+    /// and `--force-restart` run no check, so that a dry run prints what it
+    /// would wait for just before that entry's commands.
+    fn poll(&mut self) -> Result<Option<T>> {
         let section = self.section.clone();
         if self.dry_run || forced() {
             if self.pending.is_empty() {
-                return Ok(vec![]);
+                return Ok(None);
             }
             let Gated { name, check, item } = self.pending.remove(0).gated;
             if self.dry_run {
@@ -255,13 +269,13 @@ impl<T> Waiter<T> {
                     "{section}: {name}: --force-restart: restarting without waiting for restart_when"
                 );
             }
-            return Ok(vec![item]);
+            return Ok(Some(item));
         }
-        let mut ready = vec![];
+        let mut ready = None;
         let mut still = vec![];
         for mut pending in std::mem::take(&mut self.pending) {
             let now = Instant::now();
-            let result = match &mut pending.running {
+            let mut result = match &mut pending.running {
                 Some(process) => {
                     let result = process.try_finish()?;
                     if result.is_some() {
@@ -270,6 +284,7 @@ impl<T> Waiter<T> {
                     result
                 }
                 None if pending.next_check <= now => {
+                    pending.check_started = now;
                     match (self.start)(&pending.gated.check.run)? {
                         #[cfg(test)]
                         Started::Done(passed) => Some(passed),
@@ -281,12 +296,27 @@ impl<T> Waiter<T> {
                 }
                 None => None,
             };
+            if result == Some(true)
+                && (ready.is_some()
+                    || self
+                        .applied_at
+                        .is_some_and(|applied| pending.check_started < applied))
+            {
+                // passed, but before a restart that may have changed what
+                // the service is doing: check again now
+                debug!(
+                    "{section}: {}: checking restart_when again",
+                    pending.gated.name
+                );
+                result = None;
+                pending.next_check = now;
+            }
             let Gated { name, check, .. } = &pending.gated;
             if result == Some(true) {
                 if pending.waiting_since.is_some() {
                     info!("{section}: {name}: restart_when passed; restarting it");
                 }
-                ready.push(pending.gated.item);
+                ready = Some(pending.gated.item);
                 continue;
             }
             // Past the deadline the entry times out, whether its last check
@@ -396,8 +426,9 @@ where
 {
     let mut waiter = Waiter::new(section, items, dry_run, start_check);
     loop {
-        for item in waiter.poll()? {
+        if let Some(item) = waiter.poll()? {
             apply(item).await?;
+            waiter.applied();
         }
         match waiter.next_delay() {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -426,8 +457,9 @@ fn blocking_with<T>(
 ) -> Result<Outcome> {
     let mut waiter = Waiter::new(section, items, dry_run, start);
     loop {
-        for item in waiter.poll()? {
+        if let Some(item) = waiter.poll()? {
             apply(item)?;
+            waiter.applied();
         }
         match waiter.next_delay() {
             Some(delay) => std::thread::sleep(delay),
@@ -509,11 +541,19 @@ mod tests {
         }
     }
 
-    /// Passes `ready` at once, `later` from its third run, and never anything else.
+    /// How many times the `counted` check has run.
+    static COUNTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Passes `ready` and `counted` at once, `later` from its third run, and
+    /// never anything else.
     fn fake_check(run: &str) -> Result<Started> {
         static LATER: AtomicUsize = AtomicUsize::new(0);
         Ok(Started::Done(match run {
             "ready" => true,
+            "counted" => {
+                COUNTED.fetch_add(1, Ordering::Relaxed);
+                true
+            }
             "later" => LATER.fetch_add(1, Ordering::Relaxed) >= 2,
             _ => false,
         }))
@@ -581,6 +621,28 @@ mod tests {
         assert_eq!(outcome.unwrap(), Outcome::default());
         // `a` does not wait for `b`
         assert_eq!(applied, ["a", "b"]);
+    }
+
+    #[test]
+    fn checks_again_after_another_entry_restarts() {
+        let mut applied = vec![];
+        let outcome = blocking_with(
+            "test",
+            vec![
+                gated("a", "counted", 5_000, RestartWhenTimeout::Fail),
+                gated("b", "counted", 5_000, RestartWhenTimeout::Fail),
+            ],
+            false,
+            fake_check,
+            &mut |item| {
+                applied.push((item, COUNTED.load(Ordering::Relaxed)));
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.unwrap(), Outcome::default());
+        // both pass at first, but `b` passed before `a` restarted, so `b`
+        // is checked a third time before it restarts
+        assert_eq!(applied, [("a".to_string(), 2), ("b".to_string(), 3)]);
     }
 
     #[test]

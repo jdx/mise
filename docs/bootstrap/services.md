@@ -371,7 +371,9 @@ service that is not running, or that is installed for the first time, is
 applied at once. Every other entry is applied first, and system services wait
 until the user services are applied. The waiting checks then run side by side,
 and each service restarts as soon as its own check passes, so a slow or busy
-service holds up no other.
+service holds up no other. Services restart one at a time: when another
+service restarted after a check passed, mise runs that check again first, so a
+service that took new work in the meantime is not interrupted.
 
 When the timeout passes, mise leaves the service as it is, still running its
 old definition. With `on_timeout = "fail"`, the apply fails after the other
