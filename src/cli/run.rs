@@ -22,7 +22,7 @@ use crate::task::has_any_usage_spec;
 use crate::task::run_report::{RunReport, RunReportWriter, TaskReportStatus};
 use crate::task::task_executor::TaskRunContext;
 use crate::task::task_helpers::task_needs_permit;
-use crate::task::task_list::{GlobalTasks, Picker, get_task_lists};
+use crate::task::task_list::{GlobalTasks, Picker, get_task_lists, resolve_depends};
 use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
@@ -701,7 +701,7 @@ async fn get_affected_task_list(
 
     let args = affected_task_args(args);
     let mut tasks = get_task_lists(config, &args, true, only, None).await?;
-    // Restrict only the task-pattern matches. `Run::run` builds the task graph
+    // Restrict only the task-pattern matches. `Run::run` calls `resolve_depends`
     // after this returns, so prerequisites from unaffected projects remain intact.
     tasks.retain(|task| {
         !task.global
@@ -1258,20 +1258,12 @@ impl Run {
                 &execution_tasks,
             )?);
         }
-        // Taken from the task graph the run schedules, not a separate walk: the
-        // graph renders each task's `{{usage.*}}` dependencies with its usage
-        // values at every depth, so a prerequisite named that way still gets
-        // its tools installed and its daemons started.
-        let resolved_tasks: Vec<Task> = otel::TaskRunTelemetry::phase(
+        let resolved_tasks = otel::TaskRunTelemetry::phase(
             telemetry.as_ref(),
             "resolve tasks",
-            Deps::new(&config, task_list),
+            resolve_depends(&config, task_list),
         )
-        .await?
-        .all_in_creation_order()
-        .into_iter()
-        .cloned()
-        .collect();
+        .await?;
 
         // Collect subdirectory config files from all resolved tasks. In
         // monorepos these come from sub mise.toml files referenced via the
@@ -1402,33 +1394,6 @@ impl Run {
             }
         }
 
-        // Start the daemons these tasks require and wait for pitchfork to
-        // report them ready, before any task body runs. Daemons are a
-        // dependency of the task, so `--skip-deps` skips them too; that is also
-        // what stops a task-backed daemon from starting itself. A dry run still
-        // validates the names.
-        //
-        // This covers the tasks the run resolves up front. A subtask reached
-        // through a `run = [{ task = ... }]` entry is resolved later, inside a
-        // spawned task, and its daemons are not started; see the note in
-        // docs/daemons.md.
-        if !self.skip_deps {
-            otel::TaskRunTelemetry::phase(
-                telemetry.as_ref(),
-                "start daemons",
-                crate::daemons::tasks::start(
-                    &config,
-                    &resolved_tasks,
-                    self.dry_run,
-                    !self.skip_tools,
-                    self.silent
-                        || self.quiet
-                        || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
-                ),
-            )
-            .await?;
-        }
-
         // Hand telemetry to the run before the timeout wrapper so traces are
         // finalized even when the run is cancelled by --timeout:
         // TaskRunTelemetry finishes on drop.
@@ -1508,6 +1473,36 @@ impl Run {
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
         let tasks = self.prepare_tasks(&config, tasks).await?;
+        // Start the daemons these tasks require and wait for pitchfork to
+        // report them ready, before any task body runs. Daemons are a
+        // dependency of the task, so `--skip-deps` skips them too; that is also
+        // what stops a task-backed daemon from starting itself. A dry run still
+        // validates the names.
+        //
+        // The tasks come from the graph the run schedules, which renders each
+        // task's `{{usage.*}}` dependencies at every depth, so a prerequisite
+        // named that way gets its daemons too. The graph is built after tools
+        // are installed and `[deps]` run, so usage that reads their output
+        // still resolves. A subtask reached through a `run = [{ task = ... }]`
+        // entry is resolved later, inside a spawned task, and its daemons are
+        // not started; see the note in docs/daemons.md.
+        if !self.skip_deps {
+            let scheduled: Vec<Task> = tasks.all_in_creation_order().into_iter().cloned().collect();
+            otel::TaskRunTelemetry::phase(
+                self.telemetry.as_ref(),
+                "start daemons",
+                crate::daemons::tasks::start(
+                    &config,
+                    &scheduled,
+                    self.dry_run,
+                    !self.skip_tools,
+                    self.silent
+                        || self.quiet
+                        || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                ),
+            )
+            .await?;
+        }
         if let Some(report) = &self.run_report {
             for task in tasks.all_in_creation_order() {
                 report.schedule(task);
