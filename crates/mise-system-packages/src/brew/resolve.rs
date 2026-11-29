@@ -381,10 +381,12 @@ async fn fetch_formula_with_fallback(
     provision_ruby: bool,
 ) -> Result<(Formula, Option<String>, Option<String>)> {
     if !requested && key.tap_name.is_some() && api::split_tap_name(&key.name).is_none() {
-        // Exact names only: a sibling formula from the same tap 404s here,
-        // and resolving that through the alias index would download it for
-        // nothing. Aliases are resolved by the core fallback below.
-        match api::formula_exact(&key.name).await {
+        // Exact names, and aliases the bulk index on disk already knows
+        // (`pkg-config` for `pkgconf`): a sibling formula from the same tap
+        // 404s here, and resolving that through the alias index would
+        // download it for nothing. Other aliases are resolved by the core
+        // fallback below.
+        match api::formula_exact_or_indexed_alias(&key.name).await {
             Ok(formula) => return Ok((formula, None, None)),
             Err(err) => {
                 debug!(
