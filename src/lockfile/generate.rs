@@ -1458,16 +1458,15 @@ pub async fn populate_aube_locks(
         return Ok(());
     }
     if !crate::backend::npm::NPMBackend::uses_embedded_aube() {
-        let selected_npm_tools: BTreeSet<String> = tools
-            .iter()
-            .filter(|(ba, _)| ba.backend_type() == BackendType::Npm)
-            .map(|(ba, _)| crate::toolset::install_state::state_short(&ba.short).into_owned())
-            .collect();
-        for (short, entries) in &mut lockfile.tools {
-            if selected_npm_tools.contains(short) {
-                for entry in entries {
-                    entry.aube = None;
-                }
+        // Only the versions this run resolved drop their graphs: another version's entry,
+        // such as one a task file safe mode skipped still pins, may be installed with aube.
+        for (ba, tv) in tools {
+            if ba.backend_type() == BackendType::Npm {
+                lockfile.clear_aube_locks(
+                    &crate::toolset::install_state::state_short(&ba.short),
+                    &tv.version,
+                    &ba.stored_full(),
+                );
             }
         }
         return Ok(());

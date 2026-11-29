@@ -548,7 +548,9 @@ impl LockTaskResult {
     /// replaces. Its own variant does. An orphan, which no current request's variant
     /// matches (its download options changed, or a legacy entry recorded none), belongs to
     /// the tool rather than to one request: it loses the platform only when no request of
-    /// its backend still locks it. `locked` is the lockfile after the refresh.
+    /// its backend still locks it, or, when the tool's selected backend changed so that no
+    /// request has its backend, when no request of the tool does. `locked` is the lockfile
+    /// after the refresh.
     fn loses(
         &self,
         tool: &lockfile::LockfileTool,
@@ -559,13 +561,17 @@ impl LockTaskResult {
             return true;
         }
         let tool_requests = || results.iter().filter(|result| result.short == self.short);
+        if tool_requests().any(|result| result.is_variant(tool)) {
+            return false;
+        }
         let compatible =
             |result: &LockTaskResult| is_request_variant(tool, result.backend.as_deref(), None);
-        compatible(self)
-            && !tool_requests().any(|result| result.is_variant(tool))
+        let backend_changed = !tool_requests().any(compatible);
+        let replaces = |result: &LockTaskResult| backend_changed || compatible(result);
+        replaces(self)
             && !tool_requests().any(|result| {
                 result.platform == self.platform
-                    && compatible(result)
+                    && replaces(result)
                     && locked.iter().any(|entry| {
                         result.locks(entry) && entry.platforms.contains_key(&self.platform)
                     })
@@ -2786,18 +2792,22 @@ impl Lock {
             // A platform is lost only from an old pin of the same request: another
             // request's variant can have a build this one never had. An orphan pin
             // belongs to the tool, and loses the platform only when no request of its
-            // backend still locks it.
+            // backend still locks it, or, when the selected backend changed so that no
+            // request has its backend, when no request of the tool does.
             for (key, lacking) in missing {
                 let kept = kept.get(&key).map(Vec::as_slice).unwrap_or_default();
                 let lost_versions = previous_entries
                     .iter()
                     .filter(|tool| {
                         let orphan = !variants.iter().any(|variant| is_variant(tool, variant));
+                        let backend_changed =
+                            !variants.iter().any(|variant| compatible(tool, variant));
+                        let replaces =
+                            |variant: &Variant| backend_changed || compatible(tool, variant);
                         stale.iter().any(|replaced| replaced.is(tool))
                             && tool.platforms.contains_key(&key)
                             && if orphan {
-                                lacking.iter().any(|variant| compatible(tool, variant))
-                                    && !kept.iter().any(|variant| compatible(tool, variant))
+                                lacking.iter().any(replaces) && !kept.iter().any(replaces)
                             } else {
                                 lacking.iter().any(|variant| is_variant(tool, variant))
                             }
@@ -5330,6 +5340,93 @@ mod tests {
         });
         let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
         (generate, merge)
+    }
+
+    /// A bump that also switches the tool's selected backend leaves an old pin no request
+    /// has the backend of: it loses a platform when no request of the tool still locks it.
+    #[test]
+    fn test_platform_regression_judges_a_pin_of_a_replaced_backend() {
+        let cmd = lock_cmd(&[]);
+        let old_backend = "aqua:jdx/dummy";
+        let backend = "github:jdx/dummy";
+        let (ba, tv) = lock_tool_with_options("dummy", backend, "2.0.0", "2.0.0", None);
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let options = tv
+            .backend()
+            .unwrap()
+            .lockfile_options(&tv.request, &windows)
+            .unwrap();
+        let entry = |lockfile: &mut Lockfile, version: &str, backend: &str, platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    &options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            old_backend,
+            &["linux-x64", "windows-x64"],
+        );
+        let tools = vec![(ba, tv)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let check = |new_platforms: &[&str]| {
+            let mut generated = Lockfile::default();
+            entry(&mut generated, "2.0.0", backend, new_platforms);
+            let generate = cmd.generated_platform_regression_errors(
+                &previous,
+                &generated,
+                &tools,
+                &platforms,
+                &stale_versions,
+            );
+            let mut merged = previous.clone();
+            entry(&mut merged, "2.0.0", backend, new_platforms);
+            let results = ["linux-x64", "windows-x64"].map(|platform| LockTaskResult {
+                short: "dummy".to_string(),
+                version: "2.0.0".to_string(),
+                platform: platform.to_string(),
+                backend: Some(backend.to_string()),
+                options: options.clone(),
+                status: if new_platforms.contains(&platform) {
+                    LockTaskStatus::Updated
+                } else {
+                    LockTaskStatus::Unresolved
+                },
+            });
+            let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+            [generate, merge]
+        };
+        for errors in check(&["linux-x64"]) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
+        for errors in check(&["linux-x64", "windows-x64"]) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
     }
 
     #[test]

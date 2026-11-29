@@ -2938,8 +2938,11 @@ vars = { target = "linux" }
         temp_dir.path(),
         &ResolvedTaskConfig::default(),
         &TaskDefinitions::default(),
-        None,
-        None,
+        TaskFileLoad {
+            monorepo_cf: None,
+            rendered_file_tasks: None,
+            global: false,
+        },
     )
     .await?;
     assert_eq!(tasks.len(), 1);
