@@ -514,8 +514,9 @@ fn is_password_refusal(stderr: &str) -> bool {
         let line = line.trim().to_ascii_lowercase();
         line.contains("password is required")
             || line.contains("authentication required")
-            || (line.starts_with("sudo:")
-                && (line.contains("not in the sudoers") || line.contains("is not allowed to")))
+            // sudo before 1.9 prefixes these with `sudo:`, later ones do not
+            || line.contains("is not in the sudoers file")
+            || (line.starts_with("sudo:") && line.contains("is not allowed to"))
             || (line.starts_with("sorry, user ") && line.contains("is not allowed to execute"))
             || line == "doas: operation not permitted"
     })
@@ -676,6 +677,7 @@ mod tests {
         assert!(is_password_refusal(
             "sudo: me is not in the sudoers file.\n"
         ));
+        assert!(is_password_refusal("me is not in the sudoers file.\n"));
         assert!(is_password_refusal(
             "sudo: me is not allowed to run sudo on box.\n"
         ));
