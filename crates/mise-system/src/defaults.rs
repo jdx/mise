@@ -6,7 +6,8 @@
 //! requested with `mise bootstrap macos defaults apply` or `mise bootstrap`.
 
 use indexmap::IndexMap;
-pub use mise_config::defaults::HostScope;
+pub use mise_config::defaults::{DefaultsScope, HostScope};
+use serde::{Deserialize, Serialize};
 
 mod dock;
 
@@ -28,6 +29,8 @@ pub struct DefaultsRequest {
     pub key: String,
     /// Use the current host instead of the any-host preference scope.
     pub host: HostScope,
+    /// The user's own preferences, or the machine-wide ones in /Library/Preferences.
+    pub scope: DefaultsScope,
     /// A nonempty dictionary path, or None to replace the whole preference.
     pub path: Option<Vec<String>>,
     pub value: DefaultsValue,
@@ -49,12 +52,77 @@ impl DefaultsRequest {
     }
 
     pub fn display_domain(&self) -> String {
-        if self.host == HostScope::Current {
-            format!("{} (current host)", self.domain)
-        } else {
-            self.domain.clone()
+        match (self.scope, self.host) {
+            (DefaultsScope::System, _) => format!("{} (system)", self.domain),
+            (DefaultsScope::User, HostScope::Current) => format!("{} (current host)", self.domain),
+            (DefaultsScope::User, HostScope::Any) => self.domain.clone(),
         }
     }
+
+    /// Whether writing this preference needs root.
+    pub fn is_system(&self) -> bool {
+        self.scope == DefaultsScope::System
+    }
+
+    /// Whether an app reads this preference only when it starts, so a write
+    /// takes effect after the app relaunches: the Dock, Finder and menu bar
+    /// domains, and `NSGlobalDomain`, which every app reads at launch. Other
+    /// domains, such as `com.apple.screensaver`, are read when they are used,
+    /// and a machine-wide preference is read by the system, not a running app.
+    pub fn needs_relaunch(&self) -> bool {
+        self.scope == DefaultsScope::User
+            && (canonical_domain(&self.domain) == "NSGlobalDomain"
+                || self.relaunch_process().is_some())
+    }
+
+    /// The process `killall` restarts so it reads this preference.
+    pub fn relaunch_process(&self) -> Option<&'static str> {
+        if self.scope != DefaultsScope::User {
+            return None;
+        }
+        RELAUNCH_PROCESSES
+            .iter()
+            .find(|(domain, _)| *domain == canonical_domain(&self.domain))
+            .map(|(_, process)| *process)
+    }
+}
+
+/// Domains whose process caches preferences until it restarts, and that process.
+const RELAUNCH_PROCESSES: &[(&str, &str)] = &[
+    ("com.apple.dock", "Dock"),
+    ("com.apple.finder", "Finder"),
+    ("com.apple.systemuiserver", "SystemUIServer"),
+    ("com.apple.menuextra.clock", "SystemUIServer"),
+];
+
+/// What to tell the user to relaunch after writing `written`, or None when no
+/// written preference needs a relaunch.
+pub fn relaunch_hint(written: &[DefaultsRequest]) -> Option<String> {
+    let mut processes: Vec<&str> = vec![];
+    for process in written.iter().filter_map(DefaultsRequest::relaunch_process) {
+        if !processes.contains(&process) {
+            processes.push(process);
+        }
+    }
+    if processes.is_empty() {
+        return written
+            .iter()
+            .any(DefaultsRequest::needs_relaunch)
+            .then(|| "relaunch apps to pick up changed global macOS defaults".to_string());
+    }
+    Some(format!(
+        "relaunch apps that read changed macOS defaults (`killall {}`)",
+        processes.join(" ")
+    ))
+}
+
+/// One machine-wide preference for the privileged helper to write: the whole
+/// value of `key`, as an XML property list, already patched where a `path`
+/// selected part of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemPreference {
+    pub key: String,
+    pub xml: String,
 }
 
 impl std::fmt::Display for DefaultsRequest {
@@ -222,7 +290,10 @@ pub async fn status(requests: &[DefaultsRequest]) -> Result<Vec<DefaultsStatus>>
 fn status_sync(requests: &[DefaultsRequest]) -> Result<Vec<DefaultsStatus>> {
     let mut out = vec![];
     for req in requests {
-        let current = read(&req.domain, &req.key, req.host)?;
+        let current = match req.scope {
+            DefaultsScope::User => read(&req.domain, &req.key, req.host)?,
+            DefaultsScope::System => read_system(&req.domain, &req.key)?,
+        };
         let current = selected_value(current.as_ref(), req)?;
         let state = match current {
             Some(current) => {
@@ -255,14 +326,24 @@ pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<()> {
     for req in requests {
         if dry_run {
             if let Some(write_args) = req.value.write_args().filter(|_| req.path.is_none()) {
-                let (domain, host) = command_target(&req.domain, req.host)?;
+                let (domain, host) = match req.scope {
+                    DefaultsScope::User => command_target(&req.domain, req.host)?,
+                    DefaultsScope::System => (system_plist(&req.domain), HostScope::Any),
+                };
                 let mut args = vec![];
+                if req.is_system() {
+                    args.push("defaults".to_string());
+                }
                 if host == HostScope::Current {
                     args.push("-currentHost".to_string());
                 }
                 args.extend(["write".to_string(), domain, req.key.clone()]);
                 args.extend(write_args);
-                miseprintln!("defaults {}", shell_words::join(&args));
+                if req.is_system() {
+                    miseprintln!("sudo {}", shell_words::join(&args));
+                } else {
+                    miseprintln!("defaults {}", shell_words::join(&args));
+                }
             } else {
                 miseprintln!("macOS preference {req}");
             }
@@ -273,13 +354,89 @@ pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<()> {
     if dry_run {
         return Ok(());
     }
-    let requests = requests.to_vec();
-    tokio::task::spawn_blocking(move || write_all(&requests)).await?
+    let (system, user): (Vec<_>, Vec<_>) =
+        requests.iter().cloned().partition(|req| req.is_system());
+    if !user.is_empty() {
+        tokio::task::spawn_blocking(move || write_all(&user)).await??;
+    }
+    if !system.is_empty() {
+        tokio::task::spawn_blocking(move || write_system(&system)).await??;
+    }
+    Ok(())
+}
+
+/// The plist `defaults` names for a machine-wide domain, without `.plist`.
+fn system_plist(domain: &str) -> String {
+    match canonical_domain(domain) {
+        "NSGlobalDomain" => "/Library/Preferences/.GlobalPreferences".to_string(),
+        domain => format!("/Library/Preferences/{domain}"),
+    }
+}
+
+/// Prepare the machine-wide values as the current user, who can read them,
+/// and have the privileged helper write them.
+fn write_system(requests: &[DefaultsRequest]) -> Result<()> {
+    let writes = prepare_writes(requests, |domain, key, _| read_system(domain, key))?;
+    let mut by_domain: IndexMap<String, Vec<SystemPreference>> = IndexMap::new();
+    for ((domain, key, _), value) in writes {
+        let mut xml = Vec::new();
+        plist::to_writer_xml(&mut xml, &value)?;
+        by_domain.entry(domain).or_default().push(SystemPreference {
+            key,
+            xml: String::from_utf8(xml)?,
+        });
+    }
+    let actions =
+        by_domain
+            .into_iter()
+            .map(|(domain, values)| {
+                crate::managed_files::PrivilegedAction::WriteSystemPreferences { domain, values }
+            })
+            .collect();
+    crate::managed_files::PrivilegedPlan { actions }.apply()
+}
+
+/// Write machine-wide preferences. Runs in the privileged helper, as root.
+pub(crate) fn write_system_preferences(domain: &str, values: &[SystemPreference]) -> Result<()> {
+    validate_system_domain(domain)?;
+    let values = values
+        .iter()
+        .map(|value| {
+            Ok((
+                value.key.clone(),
+                plist::Value::from_reader_xml(value.xml.as_bytes())?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_system_values(domain, &values)
+}
+
+/// A machine-wide domain is a bundle identifier or `NSGlobalDomain`, never a path.
+fn validate_system_domain(domain: &str) -> Result<()> {
+    eyre::ensure!(
+        !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.contains('/')
+            && !domain.contains(".."),
+        "invalid system preferences domain: {domain}"
+    );
+    Ok(())
 }
 
 /// Reject conflicting ownership before inspecting or writing preferences.
 fn validate_requests(requests: &[DefaultsRequest]) -> Result<()> {
     for (i, request) in requests.iter().enumerate() {
+        if request.is_system() {
+            eyre::ensure!(
+                request.host == HostScope::Any,
+                "system preferences do not support host = \"current\": {request}"
+            );
+            eyre::ensure!(
+                !request.dock_apps,
+                "Dock applications are per-user preferences: {request}"
+            );
+            validate_system_domain(&request.domain)?;
+        }
         if request.dock_apps {
             dock::paths(&request.value)?;
         }
@@ -293,6 +450,7 @@ fn validate_requests(requests: &[DefaultsRequest]) -> Result<()> {
             if canonical_domain(&request.domain) != canonical_domain(&other.domain)
                 || request.key != other.key
                 || request.host != other.host
+                || request.scope != other.scope
             {
                 continue;
             }
@@ -474,6 +632,27 @@ fn read(_domain: &str, _key: &str, _host: HostScope) -> Result<Option<plist::Val
     Ok(None)
 }
 
+/// Read a machine-wide preference, from /Library/Preferences.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_system(domain: &str, key: &str) -> Result<Option<plist::Value>> {
+    macos::read_system(domain, key)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_system(_domain: &str, _key: &str) -> Result<Option<plist::Value>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn write_system_values(domain: &str, values: &[(String, plist::Value)]) -> Result<()> {
+    macos::write_system(domain, values)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_system_values(_domain: &str, _values: &[(String, plist::Value)]) -> Result<()> {
+    eyre::bail!("system preferences are only supported on macOS")
+}
+
 /// The domain and host scope a `defaults` command needs to reach the plist `apply` writes.
 #[cfg(target_os = "macos")]
 fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> {
@@ -549,8 +728,8 @@ mod macos {
     use core_foundation::string::CFString;
     use core_foundation_sys::preferences::{
         CFPreferencesCopyValue, CFPreferencesSetValue, CFPreferencesSynchronize,
-        kCFPreferencesAnyApplication, kCFPreferencesAnyHost, kCFPreferencesCurrentHost,
-        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyApplication, kCFPreferencesAnyHost, kCFPreferencesAnyUser,
+        kCFPreferencesCurrentHost, kCFPreferencesCurrentUser,
     };
     use core_foundation_sys::propertylist::{
         kCFPropertyListImmutable, kCFPropertyListXMLFormat_v1_0,
@@ -570,9 +749,41 @@ mod macos {
         /// Owns the string `application` points into.
         _application: Option<CFString>,
         application: core_foundation_sys::string::CFStringRef,
+        /// The current user, or any user for the machine-wide preferences.
+        user: core_foundation_sys::string::CFStringRef,
         host: core_foundation_sys::string::CFStringRef,
         /// The sandbox container plist (without `.plist`), if the domain has one.
         container: Option<std::path::PathBuf>,
+    }
+
+    /// The machine-wide preferences of a domain: any user on any host, which
+    /// Core Foundation keeps in /Library/Preferences.
+    fn locate_system(domain: &str) -> Location {
+        let (application, owned) = if canonical_domain(domain) == "NSGlobalDomain" {
+            (unsafe { kCFPreferencesAnyApplication }, None)
+        } else {
+            let application = CFString::new(domain);
+            (application.as_concrete_TypeRef(), Some(application))
+        };
+        Location {
+            _application: owned,
+            application,
+            user: unsafe { kCFPreferencesAnyUser },
+            host: unsafe { kCFPreferencesAnyHost },
+            container: None,
+        }
+    }
+
+    pub(super) fn read_system(domain: &str, key: &str) -> Result<Option<plist::Value>> {
+        read_at(&locate_system(domain), key)
+    }
+
+    pub(super) fn write_system(domain: &str, values: &[(String, plist::Value)]) -> Result<()> {
+        let location = locate_system(domain);
+        for (key, value) in values {
+            set(&location, domain, key, value)?;
+        }
+        synchronize(&location, domain)
     }
 
     fn locate(domain: &str, host: HostScope) -> Result<Location> {
@@ -580,6 +791,7 @@ mod macos {
             return Ok(Location {
                 _application: None,
                 application: unsafe { kCFPreferencesAnyApplication },
+                user: unsafe { kCFPreferencesCurrentUser },
                 host: host_id(host),
                 container: None,
             });
@@ -596,6 +808,7 @@ mod macos {
         Ok(Location {
             application: application.as_concrete_TypeRef(),
             _application: Some(application),
+            user: unsafe { kCFPreferencesCurrentUser },
             host,
             container,
         })
@@ -653,7 +866,7 @@ mod macos {
             CFPreferencesCopyValue(
                 key.as_concrete_TypeRef(),
                 location.application,
-                kCFPreferencesCurrentUser,
+                location.user,
                 location.host,
             )
         };
@@ -684,7 +897,7 @@ mod macos {
                 key.as_concrete_TypeRef(),
                 value.as_CFTypeRef(),
                 location.application,
-                kCFPreferencesCurrentUser,
+                location.user,
                 location.host,
             );
         }
@@ -693,12 +906,7 @@ mod macos {
 
     fn synchronize(location: &Location, domain: &str) -> Result<()> {
         unsafe {
-            if CFPreferencesSynchronize(
-                location.application,
-                kCFPreferencesCurrentUser,
-                location.host,
-            ) == 0
-            {
+            if CFPreferencesSynchronize(location.application, location.user, location.host) == 0 {
                 if location.container.is_some() {
                     eyre::bail!(
                         "failed to synchronize macOS preference domain {domain}; writing a sandboxed app's container may require Full Disk Access for your terminal"
@@ -778,6 +986,68 @@ mod macos {
 mod tests {
     use super::*;
 
+    fn scoped(domain: &str, scope: DefaultsScope, host: HostScope) -> DefaultsRequest {
+        DefaultsRequest {
+            domain: domain.into(),
+            key: "Key".into(),
+            host,
+            scope,
+            path: None,
+            value: DefaultsValue::Bool(true),
+            dock_apps: false,
+        }
+    }
+
+    #[test]
+    fn relaunch_hint_names_only_what_reads_at_launch() {
+        let user = |domain| scoped(domain, DefaultsScope::User, HostScope::Any);
+        assert_eq!(relaunch_hint(&[user("com.apple.screensaver")]), None);
+        assert_eq!(
+            relaunch_hint(&[
+                user("com.apple.dock"),
+                user("com.apple.screensaver"),
+                user("com.apple.finder"),
+                user("com.apple.dock"),
+            ])
+            .as_deref(),
+            Some("relaunch apps that read changed macOS defaults (`killall Dock Finder`)")
+        );
+        assert!(relaunch_hint(&[user("-g")]).is_some());
+        assert_eq!(
+            relaunch_hint(&[scoped(
+                "com.apple.dock",
+                DefaultsScope::System,
+                HostScope::Any
+            )]),
+            None
+        );
+    }
+
+    #[test]
+    fn system_preferences_are_any_host_bundle_domains() {
+        let system = |domain, host| scoped(domain, DefaultsScope::System, host);
+        assert!(validate_requests(&[system("com.apple.loginwindow", HostScope::Any)]).is_ok());
+        assert!(validate_requests(&[system("com.apple.loginwindow", HostScope::Current)]).is_err());
+        assert!(validate_requests(&[system("../etc/passwd", HostScope::Any)]).is_err());
+        assert!(validate_requests(&[system("/tmp/evil", HostScope::Any)]).is_err());
+        // the user and system preferences of a key are separate
+        assert!(
+            validate_requests(&[
+                scoped("com.apple.loginwindow", DefaultsScope::User, HostScope::Any),
+                system("com.apple.loginwindow", HostScope::Any),
+            ])
+            .is_ok()
+        );
+        assert_eq!(
+            system_plist("NSGlobalDomain"),
+            "/Library/Preferences/.GlobalPreferences"
+        );
+        assert_eq!(
+            system_plist("com.apple.loginwindow"),
+            "/Library/Preferences/com.apple.loginwindow"
+        );
+    }
+
     fn val(s: &str) -> toml::Value {
         s.parse().unwrap()
     }
@@ -793,6 +1063,7 @@ mod tests {
             domain: domain.clone(),
             key: "persistent-apps".into(),
             host: HostScope::Any,
+            scope: DefaultsScope::User,
             path: None,
             dock_apps: true,
             value: DefaultsValue::Array(vec![DefaultsValue::Str(app.to_str().unwrap().into())]),
@@ -961,11 +1232,13 @@ mod tests {
             domain: domain.clone(),
             key: "ScopeValue".into(),
             host: HostScope::Any,
+            scope: DefaultsScope::User,
             path: None,
             value: DefaultsValue::Bool(true),
         };
         let host = DefaultsRequest {
             host: HostScope::Current,
+            scope: DefaultsScope::User,
             value: DefaultsValue::from_toml(&val("{ nested = [1, false] }")).unwrap(),
             ..any.clone()
         };
@@ -994,6 +1267,7 @@ mod tests {
             domain: "com.mise.patch-test".into(),
             key: "Shortcuts".into(),
             host: HostScope::Any,
+            scope: DefaultsScope::User,
             path: Some(path.iter().map(|s| s.to_string()).collect()),
             value,
         }
@@ -1107,6 +1381,7 @@ mod tests {
         let any = patch(&["enabled"], DefaultsValue::Bool(false));
         let current = DefaultsRequest {
             host: HostScope::Current,
+            scope: DefaultsScope::User,
             ..any.clone()
         };
         let whole_current = DefaultsRequest {
@@ -1194,6 +1469,7 @@ mod tests {
             DefaultsRequest {
                 dock_apps: false,
                 host: HostScope::Any,
+                scope: DefaultsScope::User,
                 path: None,
                 domain: "NSGlobalDomain".into(),
                 key: "_mise_test_nonexistent_key_42".into(),
@@ -1203,6 +1479,7 @@ mod tests {
             DefaultsRequest {
                 dock_apps: false,
                 host: HostScope::Any,
+                scope: DefaultsScope::User,
                 path: None,
                 domain: "com.mise.nonexistent".into(),
                 key: "TestKey".into(),
@@ -1235,6 +1512,7 @@ mod tests {
         write_all(&[DefaultsRequest {
             dock_apps: false,
             host: HostScope::Any,
+            scope: DefaultsScope::User,
             path: None,
             domain: domain.into(),
             key: key.into(),
@@ -1317,6 +1595,7 @@ mod tests {
         let request = |host| DefaultsRequest {
             dock_apps: false,
             host,
+            scope: DefaultsScope::User,
             path: None,
             domain: domain.clone(),
             key: "Sandboxed".into(),
@@ -1394,6 +1673,7 @@ mod tests {
         let request = DefaultsRequest {
             dock_apps: false,
             host: HostScope::Current,
+            scope: DefaultsScope::User,
             path: None,
             domain: domain.clone(),
             key: "ByHost".into(),

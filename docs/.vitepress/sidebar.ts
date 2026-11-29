@@ -274,6 +274,10 @@ export const sidebar: SidebarItem[] = [
         text: "Platform-specific",
         items: [
           { text: "macOS defaults", link: "/bootstrap/macos-defaults" },
+          {
+            text: "macOS power and host checks",
+            link: "/bootstrap/macos-host",
+          },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd user units", link: "/bootstrap/systemd" },
           {

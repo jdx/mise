@@ -1,0 +1,386 @@
+//! `[bootstrap.settings.macos.expect]`: macOS host state that bootstrap checks
+//! but cannot set, because changing it needs the user's password or a person
+//! at the screen. Status reports drift, and apply fails with how to fix it by
+//! hand.
+
+use eyre::Result;
+use serde::Serialize;
+
+pub use mise_config::bootstrap::{MacosAutoLogin, MacosExpectTomlConfig};
+
+use crate::host::Config;
+use crate::resources::{ResourceAction, ResourceId, ResourcePlan};
+
+/// The result of one check.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExpectStatus {
+    /// The check's key, such as `filevault`.
+    pub name: &'static str,
+    pub expected: String,
+    pub current: String,
+    pub ok: bool,
+    /// What to do by hand when the check fails.
+    pub fix: String,
+}
+
+impl ExpectStatus {
+    pub fn state_str(&self) -> &'static str {
+        if self.ok { "ok" } else { "differs" }
+    }
+
+    /// The check as a plan resource: nothing to do, or an unknown state that
+    /// bootstrap cannot converge.
+    pub fn plan(&self) -> ResourcePlan {
+        ResourcePlan::new(
+            ResourceId::new("expect", self.name),
+            self.current.clone(),
+            self.expected.clone(),
+            if self.ok {
+                ResourceAction::Noop
+            } else {
+                ResourceAction::Unknown
+            },
+        )
+    }
+}
+
+pub fn is_available() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn unavailable_reason() -> String {
+    "only available on macos".to_string()
+}
+
+/// The merged `[bootstrap.settings.macos.expect]`: a more local config sets
+/// each check it declares.
+pub fn from_config(config: &Config) -> MacosExpectTomlConfig {
+    let mut merged = MacosExpectTomlConfig::default();
+    // config_files is ordered local -> global; take the most local value
+    for cf in config.config_files().values() {
+        if let Some(sys) = cf.bootstrap_config() {
+            merged.fill(sys.macos.expect);
+        }
+    }
+    merged
+}
+
+/// The checks `expect` declares, in a fixed order, without their results.
+pub fn names(expect: &MacosExpectTomlConfig) -> Vec<&'static str> {
+    let mut names = vec![];
+    if expect.filevault.is_some() {
+        names.push("filevault");
+    }
+    if expect.auto_login.is_some() {
+        names.push("auto_login");
+    }
+    if expect.screen_lock.is_some() {
+        names.push("screen_lock");
+    }
+    names
+}
+
+/// Run every declared check. Side-effect free.
+pub fn status(expect: &MacosExpectTomlConfig) -> Result<Vec<ExpectStatus>> {
+    let probe = SystemProbe;
+    status_with(expect, &probe)
+}
+
+/// The checks that failed, as one error that says how to fix each, or Ok.
+pub fn ensure(statuses: &[ExpectStatus]) -> Result<()> {
+    let failed = statuses
+        .iter()
+        .filter(|status| !status.ok)
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let lines = failed
+        .iter()
+        .map(|status| {
+            format!(
+                "  {}: expected {}, found {}; fix by hand: {}",
+                status.name, status.expected, status.current, status.fix
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    eyre::bail!(
+        "{} macOS host check(s) in [bootstrap.settings.macos.expect] failed; mise cannot change these:\n{lines}",
+        failed.len()
+    )
+}
+
+/// What the checks read from the host, so tests can supply it.
+trait Probe {
+    /// `fdesetup status`, trimmed.
+    fn filevault(&self) -> Result<String>;
+    /// `autoLoginUser` in /Library/Preferences/com.apple.loginwindow.
+    fn auto_login_user(&self) -> Result<Option<String>>;
+    /// Whether /etc/kcpassword exists.
+    fn kcpassword(&self) -> bool;
+    /// The user running bootstrap.
+    fn user(&self) -> Result<String>;
+    /// `sysadminctl -screenLock status`, without its log prefix.
+    fn screen_lock(&self) -> Result<String>;
+}
+
+fn status_with(expect: &MacosExpectTomlConfig, probe: &impl Probe) -> Result<Vec<ExpectStatus>> {
+    let mut out = vec![];
+    if let Some(expected) = expect.filevault {
+        let current = probe.filevault()?;
+        let on = filevault_is_on(&current);
+        out.push(ExpectStatus {
+            name: "filevault",
+            expected: on_off(expected).into(),
+            current,
+            ok: on == expected,
+            fix: if expected {
+                "turn FileVault on in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup enable`".into()
+            } else {
+                "turn FileVault off in System Settings > Privacy & Security > FileVault, or run `sudo fdesetup disable`, then wait for decryption to finish".into()
+            },
+        });
+    }
+    if let Some(auto_login) = &expect.auto_login {
+        let expected_user = match auto_login {
+            MacosAutoLogin::Enabled(true) => Some(probe.user()?),
+            MacosAutoLogin::Enabled(false) => None,
+            MacosAutoLogin::User(user) => Some(user.clone()),
+        };
+        let current_user = probe.auto_login_user()?;
+        let kcpassword = probe.kcpassword();
+        let current = match (&current_user, kcpassword) {
+            (Some(user), true) => user.clone(),
+            (Some(user), false) => format!("{user} (no /etc/kcpassword)"),
+            (None, _) => "off".to_string(),
+        };
+        let (expected, ok, fix) = match expected_user {
+            Some(user) => (
+                user.clone(),
+                current_user.as_deref() == Some(user.as_str()) && kcpassword,
+                format!(
+                    "in System Settings > Users & Groups, set \"Automatically log in as\" to {user} and enter its password (FileVault must be off)"
+                ),
+            ),
+            None => (
+                "off".to_string(),
+                current_user.is_none(),
+                "in System Settings > Users & Groups, set \"Automatically log in as\" to Off"
+                    .to_string(),
+            ),
+        };
+        out.push(ExpectStatus {
+            name: "auto_login",
+            expected,
+            current,
+            ok,
+            fix,
+        });
+    }
+    if let Some(expected) = expect.screen_lock {
+        let current = probe.screen_lock()?;
+        let on = screen_lock_is_on(&current);
+        out.push(ExpectStatus {
+            name: "screen_lock",
+            expected: on_off(expected).into(),
+            current,
+            ok: on == expected,
+            fix: if expected {
+                "run `sysadminctl -screenLock immediate -password -` as this user, or turn on \"Require password after screen saver begins or display is turned off\" in System Settings > Lock Screen".into()
+            } else {
+                "run `sysadminctl -screenLock off -password -` as this user, or set \"Require password after screen saver begins or display is turned off\" to Never in System Settings > Lock Screen".into()
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+/// FileVault counts as on unless `fdesetup` says it is off and will stay off.
+/// Encryption or decryption in progress counts as on.
+fn filevault_is_on(status: &str) -> bool {
+    !status.starts_with("FileVault is Off") || status.contains("will be enabled")
+}
+
+/// `sysadminctl` says "screenLock is off" when no password is required, and
+/// names the delay otherwise.
+fn screen_lock_is_on(status: &str) -> bool {
+    !status.contains("screenLock is off")
+}
+
+struct SystemProbe;
+
+impl Probe for SystemProbe {
+    fn filevault(&self) -> Result<String> {
+        let output = command("/usr/bin/fdesetup", &["status"])?;
+        Ok(output.lines().next().unwrap_or_default().trim().to_string())
+    }
+
+    fn auto_login_user(&self) -> Result<Option<String>> {
+        Ok(
+            match crate::defaults::read_system("com.apple.loginwindow", "autoLoginUser")? {
+                Some(plist::Value::String(user)) if !user.is_empty() => Some(user),
+                _ => None,
+            },
+        )
+    }
+
+    fn kcpassword(&self) -> bool {
+        std::path::Path::new("/etc/kcpassword").exists()
+    }
+
+    fn user(&self) -> Result<String> {
+        current_user()
+    }
+
+    fn screen_lock(&self) -> Result<String> {
+        // sysadminctl logs to stderr, with an NSLog prefix ending in "] ".
+        let output = command("/usr/sbin/sysadminctl", &["-screenLock", "status"])?;
+        let line = output
+            .lines()
+            .find(|line| line.contains("screenLock"))
+            .unwrap_or_default();
+        Ok(line
+            .rsplit_once("] ")
+            .map(|(_, status)| status)
+            .unwrap_or(line)
+            .trim()
+            .to_string())
+    }
+}
+
+/// A command's stdout and stderr together; the tools above report on either.
+fn command(program: &str, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new(program).args(args).output()?;
+    if !output.status.success() {
+        eyre::bail!(
+            "{program} {} failed with {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(text)
+}
+
+#[cfg(unix)]
+fn current_user() -> Result<String> {
+    let uid = nix::unistd::getuid();
+    nix::unistd::User::from_uid(uid)?
+        .map(|user| user.name)
+        .ok_or_else(|| eyre::eyre!("no user name for uid {uid}"))
+}
+
+#[cfg(not(unix))]
+fn current_user() -> Result<String> {
+    std::env::var("USERNAME").map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeProbe {
+        filevault: &'static str,
+        auto_login_user: Option<&'static str>,
+        kcpassword: bool,
+        screen_lock: &'static str,
+    }
+
+    impl Probe for FakeProbe {
+        fn filevault(&self) -> Result<String> {
+            Ok(self.filevault.into())
+        }
+        fn auto_login_user(&self) -> Result<Option<String>> {
+            Ok(self.auto_login_user.map(Into::into))
+        }
+        fn kcpassword(&self) -> bool {
+            self.kcpassword
+        }
+        fn user(&self) -> Result<String> {
+            Ok("runner".into())
+        }
+        fn screen_lock(&self) -> Result<String> {
+            Ok(self.screen_lock.into())
+        }
+    }
+
+    fn unattended() -> MacosExpectTomlConfig {
+        MacosExpectTomlConfig {
+            filevault: Some(false),
+            auto_login: Some(MacosAutoLogin::Enabled(true)),
+            screen_lock: Some(false),
+        }
+    }
+
+    #[test]
+    fn an_unattended_host_passes() {
+        let probe = FakeProbe {
+            filevault: "FileVault is Off.",
+            auto_login_user: Some("runner"),
+            kcpassword: true,
+            screen_lock: "screenLock is off",
+        };
+        let statuses = status_with(&unattended(), &probe).unwrap();
+        assert!(statuses.iter().all(|status| status.ok), "{statuses:?}");
+        assert!(ensure(&statuses).is_ok());
+    }
+
+    #[test]
+    fn a_default_host_fails_every_check() {
+        let probe = FakeProbe {
+            filevault: "FileVault is On.",
+            auto_login_user: None,
+            kcpassword: false,
+            screen_lock: "screenLock delay is immediate",
+        };
+        let statuses = status_with(&unattended(), &probe).unwrap();
+        assert!(statuses.iter().all(|status| !status.ok), "{statuses:?}");
+        let err = ensure(&statuses).unwrap_err().to_string();
+        assert!(err.contains("3 macOS host check(s)"), "{err}");
+        assert!(
+            err.contains("filevault: expected off, found FileVault is On."),
+            "{err}"
+        );
+        assert!(
+            err.contains("auto_login: expected runner, found off"),
+            "{err}"
+        );
+        assert!(err.contains("fix by hand: "), "{err}");
+    }
+
+    #[test]
+    fn auto_login_needs_kcpassword() {
+        let probe = FakeProbe {
+            filevault: "FileVault is Off.",
+            auto_login_user: Some("runner"),
+            kcpassword: false,
+            screen_lock: "screenLock is off",
+        };
+        let expect = MacosExpectTomlConfig {
+            auto_login: Some(MacosAutoLogin::User("runner".into())),
+            ..Default::default()
+        };
+        let statuses = status_with(&expect, &probe).unwrap();
+        assert!(!statuses[0].ok);
+        assert_eq!(statuses[0].current, "runner (no /etc/kcpassword)");
+    }
+
+    #[test]
+    fn filevault_in_transition() {
+        assert!(filevault_is_on("FileVault is On."));
+        assert!(filevault_is_on(
+            "FileVault is Off, but will be enabled after the next restart."
+        ));
+        assert!(filevault_is_on(
+            "Decryption in progress: Percent completed = 40"
+        ));
+        assert!(!filevault_is_on("FileVault is Off."));
+    }
+}

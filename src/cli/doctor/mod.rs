@@ -791,6 +791,7 @@ impl Doctor {
         &mut self,
         config: &Arc<Config>,
     ) -> Option<SystemDefaultsDiagnosis> {
+        self.check_macos_host(config);
         let defaults = crate::system::defaults_from_config(config);
         if defaults.is_empty() {
             return None;
@@ -825,6 +826,46 @@ impl Doctor {
                     requested,
                     error: err.to_string(),
                 })
+            }
+        }
+    }
+
+    /// Warn about `[bootstrap.settings.macos.power]` drift and failed
+    /// `[bootstrap.settings.macos.expect]` checks.
+    fn check_macos_host(&mut self, config: &Arc<Config>) {
+        use crate::system::{expect, power};
+        if power::is_available() {
+            match power::requests_from_config(config).and_then(|s| power::status(&s)) {
+                Ok(statuses) => {
+                    let differs = statuses
+                        .iter()
+                        .filter(|status| status.state != power::PowerState::Set)
+                        .count();
+                    if differs > 0 {
+                        self.warnings.push(format!(
+                            "{differs} macOS power setting(s) are out of sync, apply them with `mise bootstrap macos defaults apply`"
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to check macOS power settings: {err}")),
+            }
+        }
+        let checks = expect::from_config(config);
+        if expect::is_available() && !checks.is_empty() {
+            match expect::status(&checks) {
+                Ok(statuses) => {
+                    for status in statuses.iter().filter(|status| !status.ok) {
+                        self.warnings.push(format!(
+                            "macOS host check {} failed: expected {}, found {}; fix by hand: {}",
+                            status.name, status.expected, status.current, status.fix
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to run macOS host checks: {err}")),
             }
         }
     }

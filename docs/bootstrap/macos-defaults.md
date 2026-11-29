@@ -241,13 +241,14 @@ defaults read-type com.apple.dock tilesize
 Use `[[bootstrap.settings.macos.defaults_entries]]` when a preference needs a host scope
 or a path inside a dictionary. Each entry takes:
 
-| Field    | Value                                                                                  |
-| -------- | -------------------------------------------------------------------------------------- |
-| `domain` | Preferences domain, such as `"NSGlobalDomain"`; `-g` and `-globalDomain` mean the same |
-| `key`    | Preference key                                                                         |
-| `value`  | Any type in the table above                                                            |
-| `host`   | `"any"` (the default) or `"current"`                                                   |
-| `path`   | List of dictionary keys inside the preference                                          |
+| Field    | Value                                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------ |
+| `domain` | Preferences domain, such as `"NSGlobalDomain"`; `-g` and `-globalDomain` mean the same                             |
+| `key`    | Preference key                                                                                                     |
+| `value`  | Any type in the table above                                                                                        |
+| `host`   | `"any"` (the default) or `"current"`                                                                               |
+| `scope`  | `"user"` (the default) or `"system"`; see [System-wide preferences](/bootstrap/macos-host.html#system-preferences) |
+| `path`   | List of dictionary keys inside the preference                                                                      |
 
 ### Current-host preferences
 
@@ -327,16 +328,19 @@ config.
 
 A value counts as set only when its type matches too: an integer `1` does not
 satisfy `true`, and apply rewrites it as a boolean. Preferences belong to your
-user, so mise never uses `sudo` for them, and system-wide domains written with
-`sudo defaults` are not supported.
+user, so mise never uses `sudo` for them, except for
+[`scope = "system"` entries](/bootstrap/macos-host.html#system-preferences),
+which write the machine-wide preferences in `/Library/Preferences`.
 
 ## Restart affected apps {#app-restarts}
 
 Dock, Finder, and the menu bar read many preferences only when they start, so a
 stored value can match while the app still shows the old behavior. mise does
-not restart them. It prints a reminder after it writes preferences, and
-`mise bootstrap` repeats the reminder in its follow-up summary. Relaunch them
-yourself:
+not restart them. After it writes to `com.apple.dock`, `com.apple.finder`,
+`com.apple.systemuiserver`, `com.apple.menuextra.clock`, or `NSGlobalDomain`, it
+prints a reminder naming what to relaunch, and `mise bootstrap` repeats it in
+its follow-up summary. Other domains, such as `com.apple.screensaver`, get no
+reminder. Relaunch them yourself:
 
 ```sh
 killall Dock Finder SystemUIServer
@@ -387,6 +391,9 @@ and `mise doctor` list the entries as skipped, and `apply` does nothing.
 
 - [Bootstrap](/bootstrap.html#how-it-runs) for where defaults fall in the run
   order.
+- [macOS power and host checks](/bootstrap/macos-host.html) for `pmset`
+  settings, machine-wide preferences, and FileVault, automatic login, and
+  screen lock checks.
 - [macOS LaunchAgents](/bootstrap/launchd.html) for programs that run at login.
 - [Homebrew casks](/bootstrap/packages/brew-cask.html) for the applications you
   pin in the Dock.

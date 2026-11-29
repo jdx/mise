@@ -16,7 +16,9 @@ Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
 `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
 Preferences are written the way `defaults write` writes them. mise does not
 restart apps: Dock, Finder, and some others show a change only after they
-relaunch. Other `[bootstrap.settings.<plugin>]` sections are applied by
+relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+`scope = "system"` preferences in /Library/Preferences, both with sudo, and
+fails when a `[bootstrap.settings.macos.expect]` check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
 bootstrap settings plugins through `mise bootstrap settings`.
 
 ## Flags

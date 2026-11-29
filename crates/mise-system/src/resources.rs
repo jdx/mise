@@ -300,6 +300,20 @@ pub async fn plan(
             plan.add_dependency(&id, dependency)?;
         }
     }
+    // macOS power settings, and the host checks bootstrap cannot converge,
+    // which plan as unknown when they fail.
+    if super::power::is_available() {
+        let settings = super::power::requests_from_config(config)?;
+        for status in super::power::status(&settings)? {
+            plan.insert(status.plan())?;
+        }
+    }
+    let checks = super::expect::from_config(config);
+    if super::expect::is_available() && !checks.is_empty() {
+        for status in super::expect::status(&checks)? {
+            plan.insert(status.plan())?;
+        }
+    }
     // Validate dependency references and cycles even when callers only need JSON.
     plan.output()?;
     Ok(plan)

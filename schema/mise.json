@@ -9678,6 +9678,12 @@
                     "enum": ["any", "current"],
                     "default": "any"
                   },
+                  "scope": {
+                    "type": "string",
+                    "description": "user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo",
+                    "enum": ["user", "system"],
+                    "default": "user"
+                  },
                   "path": {
                     "type": "array",
                     "description": "Dictionary keys below the preference key; omitted to replace the whole value",
@@ -10768,6 +10774,12 @@
                         "enum": ["any", "current"],
                         "default": "any"
                       },
+                      "scope": {
+                        "type": "string",
+                        "description": "user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo",
+                        "enum": ["user", "system"],
+                        "default": "user"
+                      },
                       "path": {
                         "type": "array",
                         "description": "Dictionary keys below the preference key; omitted to replace the whole value",
@@ -10815,6 +10827,51 @@
                     "exclusive": {
                       "type": "boolean",
                       "description": "also remove login items that are not declared (default: false, so apps that register themselves are left alone)"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "power": {
+                  "type": "object",
+                  "description": "machine-wide power settings that `pmset -a` writes, keyed by pmset setting name, such as sleep = 0 or autorestart = true; mise writes only the values that differ, with sudo",
+                  "additionalProperties": {
+                    "description": "a pmset value: minutes or a number for sleep timers, or a boolean for an on/off setting, which mise writes as 1 or 0",
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+                  }
+                },
+                "expect": {
+                  "type": "object",
+                  "description": "host state mise cannot set, because it needs a password or a person; status reports drift and apply fails with how to fix it by hand",
+                  "properties": {
+                    "filevault": {
+                      "type": "boolean",
+                      "description": "whether FileVault disk encryption is on, as `fdesetup status` reports it; false for a machine that must boot unattended"
+                    },
+                    "auto_login": {
+                      "description": "the user macOS logs in automatically at boot: a user name, true for the user running bootstrap, or false for none; a user also needs /etc/kcpassword, which macOS writes when the password is entered in System Settings",
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+                        }
+                      ]
+                    },
+                    "screen_lock": {
+                      "type": "boolean",
+                      "description": "whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap"
                     }
                   },
                   "additionalProperties": false

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# [bootstrap.settings.macos.power], scope = "system" defaults, and
+# [bootstrap.settings.macos.expect]. Nothing here needs root: status and
+# dry runs read the host, and apply stops at the checks.
+require_cmd jq
+
+cat >mise.toml <<'EOF_CONFIG'
+[bootstrap.settings.macos.power]
+sleep = 0
+autorestart = true
+
+[[bootstrap.settings.macos.defaults_entries]]
+domain = "com.mise.e2e-system-scope"
+key = "Enabled"
+scope = "system"
+value = true
+
+[bootstrap.settings.macos.defaults."com.mise.e2e-user-scope"]
+idleTime = 0
+
+[bootstrap.settings.macos.expect]
+auto_login = "mise-e2e-nobody"
+EOF_CONFIG
+
+if [[ $(uname) != Darwin ]]; then
+  assert_contains 'mise bootstrap macos defaults status' 'skipped'
+  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_power.available"' false
+  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_power.entries[1].value"' 1
+  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_expect.entries[0].name"' auto_login
+  assert 'mise bootstrap macos defaults status --json | jq -r ".macos_defaults.entries[0].scope"' system
+  assert_succeed 'mise bootstrap macos defaults apply --yes'
+  exit 0
+fi
+
+assert_contains 'mise bootstrap macos defaults status' 'com.mise.e2e-system-scope (system)'
+assert 'mise bootstrap macos defaults status --json | jq -r ".macos_power.available"' true
+assert 'mise bootstrap macos defaults status --json | jq -r ".macos_expect.entries[0].state"' differs
+assert_contains 'mise bootstrap macos defaults status --json | jq -r ".macos_expect.entries[0].fix"' 'Automatically log in as'
+assert_fail 'mise bootstrap macos defaults status --missing'
+
+mise bootstrap macos defaults apply --dry-run >dry-run.txt 2>&1
+assert_contains 'cat dry-run.txt' 'sudo defaults write /Library/Preferences/com.mise.e2e-system-scope Enabled -bool true'
+assert_contains 'cat dry-run.txt' 'defaults write com.mise.e2e-user-scope idleTime -int 0'
+assert_contains 'cat dry-run.txt' 'auto_login: expected mise-e2e-nobody'
+assert_contains 'mise bootstrap plan --json | jq -r ".resources[] | select(.id.kind == \"expect\") | .action"' unknown
