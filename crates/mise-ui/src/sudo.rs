@@ -508,8 +508,17 @@ impl std::error::Error for PasswordRequired {}
 /// sudo says `a password is required`; doas `Authentication required`; run0
 /// `Interactive authentication required`.
 fn is_password_refusal(stderr: &str) -> bool {
-    let stderr = stderr.to_ascii_lowercase();
-    stderr.contains("password is required") || stderr.contains("authentication required")
+    // doas and sudo also refuse a command no rule allows; only the elevator's
+    // own line counts, so the helper failing with EPERM stays an error
+    stderr.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.contains("password is required")
+            || line.contains("authentication required")
+            || (line.starts_with("sudo:")
+                && (line.contains("not in the sudoers") || line.contains("is not allowed to")))
+            || (line.starts_with("sorry, user ") && line.contains("is not allowed to execute"))
+            || line == "doas: operation not permitted"
+    })
 }
 
 fn attempt<T>(manual_cmd: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -660,8 +669,21 @@ mod tests {
         assert!(is_password_refusal(
             "Interactive authentication required.\n"
         ));
+        assert!(is_password_refusal("doas: Operation not permitted\n"));
+        assert!(is_password_refusal(
+            "Sorry, user me is not allowed to execute '/usr/bin/mise' as root on box.\n"
+        ));
+        assert!(is_password_refusal(
+            "sudo: me is not in the sudoers file.\n"
+        ));
+        assert!(is_password_refusal(
+            "sudo: me is not allowed to run sudo on box.\n"
+        ));
         assert!(!is_password_refusal(
             "mise ERROR failed to inspect /etc/x\n"
+        ));
+        assert!(!is_password_refusal(
+            "mise ERROR /etc/x: Operation not permitted (os error 1)\n"
         ));
     }
 
