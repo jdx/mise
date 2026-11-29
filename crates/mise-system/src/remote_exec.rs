@@ -94,10 +94,11 @@ enum Input {
 }
 
 /// Stdin read once and replayed to each host: a host gets what has been read
-/// so far, then the rest as it arrives. The input is kept in a temporary file,
-/// not in memory, and mise reads more of it only while some host is waiting
-/// for more, so a producer that never stops fills neither memory nor the disk
-/// while the hosts' commands are not reading. A host whose command exits stops
+/// so far, then the rest as it arrives. The input is kept in an unnamed
+/// temporary file, which the OS removes when mise exits, not in memory, and
+/// mise reads more of it only while some host is waiting for more, so a
+/// producer that never stops fills neither memory nor the disk while the
+/// hosts' commands are not reading. A host whose command exits stops
 /// receiving, so an input that never ends holds up no host that does not read it.
 #[derive(Clone)]
 struct SharedStdin {
@@ -105,7 +106,9 @@ struct SharedStdin {
 }
 
 struct Spool {
-    file: tempfile::NamedTempFile,
+    /// Read and written only at explicit offsets, since every host reads
+    /// from its own position in the one handle.
+    file: std::fs::File,
     state: std::sync::Mutex<SpoolState>,
     /// Wakes the reader when a host starts waiting for more input.
     demand: std::sync::Condvar,
@@ -118,6 +121,9 @@ struct SpoolState {
     len: u64,
     /// Hosts that have sent all of the input read so far and want more.
     waiting: usize,
+    /// Why the input could not be kept or replayed. Hosts then got only part
+    /// of it, so the run fails even when their commands succeed.
+    error: Option<String>,
 }
 
 /// A host waiting for more input, counted for as long as it waits, including
@@ -138,11 +144,31 @@ impl Drop for Waiting<'_> {
     }
 }
 
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::write_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_write(file, buf, offset)
+}
+
 impl SharedStdin {
     fn new() -> Result<Self> {
         Ok(Self {
             spool: Arc::new(Spool {
-                file: tempfile::NamedTempFile::new()?,
+                file: tempfile::tempfile()?,
                 state: Default::default(),
                 demand: Default::default(),
                 progress: tokio::sync::watch::Sender::new((0, false)),
@@ -150,15 +176,22 @@ impl SharedStdin {
         })
     }
 
-    fn push(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut file = self.spool.file.as_file();
-        file.write_all(bytes)?;
-        let len = {
-            let mut state = self.spool.state.lock().unwrap();
-            state.len += bytes.len() as u64;
-            state.len
-        };
-        self.spool.progress.send_modify(|progress| progress.0 = len);
+    /// Append `bytes`. Only the stdin reader appends, so the length cannot
+    /// change between reading it and writing at it.
+    fn push(&self, mut bytes: &[u8]) -> std::io::Result<()> {
+        let mut offset = self.spool.state.lock().unwrap().len;
+        while !bytes.is_empty() {
+            let n = write_at(&self.spool.file, bytes, offset)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+            offset += n as u64;
+        }
+        self.spool.state.lock().unwrap().len = offset;
+        self.spool
+            .progress
+            .send_modify(|progress| progress.0 = offset);
         Ok(())
     }
 
@@ -166,6 +199,16 @@ impl SharedStdin {
         self.spool
             .progress
             .send_modify(|progress| progress.1 = true);
+    }
+
+    /// Record why the input is incomplete, and end it.
+    fn fail(&self, error: String) {
+        self.spool.state.lock().unwrap().error.get_or_insert(error);
+        self.end();
+    }
+
+    fn error(&self) -> Option<String> {
+        self.spool.state.lock().unwrap().error.clone()
     }
 
     /// Read this process's stdin on a thread of its own: a thread blocked on a
@@ -190,35 +233,41 @@ impl SharedStdin {
                     );
                 }
                 match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break reader.end(),
                     Ok(n) => {
-                        if reader.push(&buf[..n]).is_err() {
-                            break;
+                        if let Err(error) = reader.push(&buf[..n]) {
+                            break reader
+                                .fail(format!("could not keep stdin for the hosts: {error}"));
                         }
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => break reader.fail(format!("could not read stdin: {error}")),
                 }
             }
-            reader.end();
         });
         Ok(shared)
     }
 
     async fn feed(&self, mut stdin: tokio::process::ChildStdin) {
-        let Ok(mut file) = tokio::fs::File::open(self.spool.file.path()).await else {
-            return;
-        };
         let mut progress = self.spool.progress.subscribe();
         let mut sent = 0;
         let mut buf = vec![0; 64 * 1024];
         loop {
             let (len, ended) = *progress.borrow_and_update();
             if len > sent {
-                let n = usize::try_from(len - sent).map_or(buf.len(), |n| n.min(buf.len()));
+                let want = usize::try_from(len - sent).map_or(buf.len(), |n| n.min(buf.len()));
+                let n = match read_at(&self.spool.file, &mut buf[..want], sent) {
+                    Ok(0) => {
+                        return self.fail("stdin kept for the hosts ended early".to_string());
+                    }
+                    Ok(n) => n,
+                    Err(error) => {
+                        return self.fail(format!("could not replay stdin to a host: {error}"));
+                    }
+                };
                 // a command that does not read its input closes the pipe
                 // early; that is not a failure of the run
-                if file.read_exact(&mut buf[..n]).await.is_err()
-                    || stdin.write_all(&buf[..n]).await.is_err()
-                {
+                if stdin.write_all(&buf[..n]).await.is_err() {
                     return;
                 }
                 sent += n as u64;
@@ -253,7 +302,16 @@ pub async fn exec(hosts: &[RemoteHost], options: &ExecOptions) -> Result<Vec<Hos
     } else {
         Input::Shared(SharedStdin::from_stdin()?)
     };
-    crate::remote::interruptible(exec_with(&ssh, hosts, options, input)).await
+    let shared = match &input {
+        Input::Shared(shared) => Some(shared.clone()),
+        _ => None,
+    };
+    let outcomes = crate::remote::interruptible(exec_with(&ssh, hosts, options, input)).await?;
+    // hosts that got part of the input may still have succeeded
+    if let Some(error) = shared.as_ref().and_then(SharedStdin::error) {
+        bail!("{error}; the hosts may have received incomplete input");
+    }
+    Ok(outcomes)
 }
 
 async fn exec_with(
@@ -530,6 +588,17 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&out)?, "secret\nsecret\n");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_spool_is_reported_not_taken_for_the_end() -> Result<()> {
+        let shared = SharedStdin::new()?;
+        shared.push(b"part")?;
+        shared.fail("disk full".into());
+        shared.fail("later".into());
+        assert_eq!(shared.error().as_deref(), Some("disk full"));
+        assert!(shared.spool.progress.borrow().1);
         Ok(())
     }
 
