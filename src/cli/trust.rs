@@ -161,9 +161,10 @@ impl Trust {
     }
     pub(crate) fn clean() -> Result<()> {
         // The scan asks whether each entry's target exists, which can stall on an offline
-        // network share, so it runs without the trust lock and only the removal holds it. Holding
-        // it there also keeps the removal from taking the temporary file a trust write is about
-        // to rename over a `.hash` sidecar. A state directory where the lock cannot be taken,
+        // network share, so it runs without the trust lock and only the removal holds it, asking
+        // again for the entries the scan found stale and no others. Holding it there also keeps
+        // the removal from taking the temporary file a trust write is about to rename over a
+        // `.hash` sidecar. A state directory where the lock cannot be taken,
         // such as a read-only one, does not stop the prune: it leaves those files alone.
         let stale = Self::stale_in(&dirs::TRUSTED_CONFIGS)?;
         let lock = config_file::lock_trust_records()
@@ -212,27 +213,19 @@ impl Trust {
             let Some(seen) = EntryStamp::of(&path)? else {
                 continue; // gone since the listing
             };
-            let keep = match &seen.target {
-                // `try_exists` rather than `exists`, which reports a metadata error — an
-                // offline network share, a home directory that is not unlocked — as "not
-                // there". Keep the entry when the answer is unknown: prune removes records,
-                // and losing trust for a project that does exist is the costlier mistake.
-                Some(target) => target.try_exists().unwrap_or_else(|err| {
-                    debug!("keeping {}: {err}", display_path(&path));
-                    true
-                }),
-                None => false,
-            };
-            if !keep {
+            if target_is_gone(&path, &seen.target) {
                 stale.push(Stale::Entry(path, seen));
             }
         }
         Ok(stale)
     }
 
-    /// Removes what [`Self::stale_in`] found, with nothing that can stall: an entry only if it is
-    /// still the one the scan judged, so one a `mise trust` replaced since stays, and it goes
-    /// with its metadata. `locked` says whether the caller holds
+    /// Removes what [`Self::stale_in`] found: an entry, with its metadata, only if it and the
+    /// metadata are still what the scan judged and its target is still gone. A `mise trust`
+    /// since the scan replaces the record or, when the record already points at the right path,
+    /// rewrites only its `.hash` and markers; either way the entry stays, as does one whose
+    /// project has come back. Only these entries' targets are looked at again, not every
+    /// entry's. `locked` says whether the caller holds
     /// `config_file::lock_trust_records`, which every write of a `.hash` sidecar holds from
     /// start to rename: with it, a temporary file still there is what a crash left behind and is
     /// removed; without it, it may be a write in progress and is left alone.
@@ -247,6 +240,10 @@ impl Trust {
                 Stale::Entry(path, seen) => {
                     if EntryStamp::of(&path)?.as_ref() != Some(&seen) {
                         debug!("keeping {}: changed since the scan", display_path(&path));
+                        continue;
+                    }
+                    if !target_is_gone(&path, &seen.target) {
+                        debug!("keeping {}: its target is back", display_path(&path));
                         continue;
                     }
                     remove_if_present(&path)?;
@@ -268,20 +265,46 @@ enum Stale {
     HashInWriting(PathBuf),
 }
 
-/// What a trust entry was when the prune scanned it: the path it records and the file itself,
-/// so an entry rewritten since, even with the same path, is told apart. mise writes a record by
-/// renaming a new file over it, which on unix gives it a new inode.
+/// What a trust entry was when the prune scanned it: the path it records, the record file
+/// itself and the metadata beside it, so an entry rewritten since, even with the same path, is
+/// told apart, as is one whose `.hash` or markers alone were. mise writes a record and a `.hash`
+/// by renaming a new file over the old, which on unix gives it a new inode.
 #[derive(Debug, PartialEq)]
 struct EntryStamp {
     target: Option<PathBuf>,
+    record: FileStamp,
+    metadata: [Option<FileStamp>; TRUST_METADATA_EXTENSIONS.len()],
+}
+
+impl EntryStamp {
+    /// The stamp of the entry at `path`, or `None` when there is none. Reads only the entry and
+    /// its metadata, never its target.
+    fn of(path: &Path) -> Result<Option<Self>> {
+        let Some(record) = FileStamp::of(path)? else {
+            return Ok(None);
+        };
+        let mut metadata = [None, None, None];
+        for (stamp, ext) in metadata.iter_mut().zip(TRUST_METADATA_EXTENSIONS) {
+            *stamp = FileStamp::of(&config_file::with_appended_extension(path, ext))?;
+        }
+        Ok(Some(Self {
+            target: file::resolve_symlink(path)?,
+            record,
+            metadata,
+        }))
+    }
+}
+
+/// Which file is at a path, as far as its metadata tells, without following a link.
+#[derive(Debug, PartialEq)]
+struct FileStamp {
     modified: Option<std::time::SystemTime>,
+    len: u64,
     #[cfg(unix)]
     inode: (u64, u64),
 }
 
-impl EntryStamp {
-    /// The stamp of the entry at `path`, or `None` when there is none. Reads only the entry,
-    /// never its target.
+impl FileStamp {
     fn of(path: &Path) -> Result<Option<Self>> {
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -294,11 +317,26 @@ impl EntryStamp {
             (metadata.dev(), metadata.ino())
         };
         Ok(Some(Self {
-            target: file::resolve_symlink(path)?,
             modified: metadata.modified().ok(),
+            len: metadata.len(),
             #[cfg(unix)]
             inode,
         }))
+    }
+}
+
+/// Whether `target`, the path the entry `entry` records, is gone, so the entry can be pruned.
+/// `try_exists` rather than `exists`, which reports a metadata error — an offline network
+/// share, a home directory that is not unlocked — as "not there". Keep the entry when the
+/// answer is unknown: prune removes records, and losing trust for a project that does exist is
+/// the costlier mistake.
+fn target_is_gone(entry: &Path, target: &Option<PathBuf>) -> bool {
+    match target {
+        Some(target) => !target.try_exists().unwrap_or_else(|err| {
+            debug!("keeping {}: {err}", display_path(entry));
+            true
+        }),
+        None => true,
     }
 }
 
@@ -1347,6 +1385,48 @@ mod tests {
         #[cfg(unix)]
         assert!(entry_present(&store.join("rewritten")));
         assert!(!entry_present(&store.join("untouched")));
+    }
+
+    /// A project that comes back between the scan and the removal keeps its entry, and so does
+    /// one `mise trust` approved again meanwhile: the record already pointed at the right path,
+    /// so the trust rewrote only the `.hash` beside it.
+    #[test]
+    fn an_entry_whose_target_or_approval_changed_after_the_scan_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let restored = tmp.path().join("restored-project");
+        let reapproved = tmp.path().join("reapproved-project");
+        for name in ["restored", "reapproved"] {
+            let entry = store.join(name);
+            let target = tmp.path().join(format!("{name}-project"));
+            file::make_symlink_or_file(&target, &entry).unwrap();
+            let hash = config_file::with_appended_extension(&entry, "hash");
+            std::fs::write(hash, "0f").unwrap();
+        }
+        let reapproved_hash =
+            config_file::with_appended_extension(&store.join("reapproved"), "hash");
+
+        let stale = Trust::stale_in(&store).unwrap();
+        assert_eq!(stale.len(), 2);
+        std::fs::create_dir_all(&restored).unwrap();
+        // as `write_trust_hash` writes it: a new file renamed over the old one
+        let new_hash = store.join(".reapproved.hash.Ab12Cd");
+        std::fs::write(&new_hash, "1e1e").unwrap();
+        std::fs::rename(&new_hash, &reapproved_hash).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+
+        assert!(entry_present(&store.join("restored")));
+        assert!(entry_present(&config_file::with_appended_extension(
+            &store.join("restored"),
+            "hash"
+        )));
+        assert!(entry_present(&store.join("reapproved")));
+        assert_eq!(std::fs::read_to_string(&reapproved_hash).unwrap(), "1e1e");
+        assert!(
+            !reapproved.exists(),
+            "kept for its approval, not its target"
+        );
     }
 
     /// A temporary hash file seen by the scan, which runs without the lock, may be a write that
