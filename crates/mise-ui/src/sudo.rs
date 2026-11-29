@@ -351,7 +351,8 @@ pub fn output(program: &str, args: &[String], envs: &[(String, String)]) -> Resu
     ensure_elevation_available(&manual_cmd)?;
     let interactive = !runs_unelevated()
         && Settings::get().system_packages.sudo
-        && console::user_attended_stderr();
+        && console::user_attended_stderr()
+        && !prompts_disabled();
     if interactive && is_sudo(&argv[0]) {
         let _progress_pause = pause_progress_for_child();
         CmdLineRunner::new(&argv[0]).arg("-v").raw(true).execute()?;
@@ -428,22 +429,57 @@ pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Re
     ensure_stdin_elevation_available()?;
     let _progress_pause = pause_progress_for_child();
     log::info!("$ {}", argv.join(" "));
-    let mut child = Command::new(&argv[0])
+    // without prompts, keep the elevator's stderr to tell its refusal apart
+    // from the helper failing; English messages make that refusal matchable
+    let refusal_possible = prompts_disabled() && !runs_unelevated();
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+        .stdout(Stdio::piped());
+    if refusal_possible {
+        command.stderr(Stdio::piped()).env("LC_ALL", "C");
+    } else {
+        command.stderr(Stdio::inherit());
+    }
+    let mut child = command.spawn()?;
     child
         .stdin
         .take()
         .expect("piped stdin is available")
         .write_all(input)?;
     let output = child.wait_with_output()?;
+    if refusal_possible {
+        std::io::stderr().write_all(&output.stderr)?;
+    }
     if !output.status.success() {
+        if refusal_possible && is_password_refusal(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(PasswordRequired.into());
+        }
         bail!("elevated bootstrap helper failed with {}", output.status);
     }
     Ok(output.stdout)
+}
+
+/// The elevator refused to run a command without a password, under
+/// [`prompts_disabled`]. Callers that only inspect report the state as
+/// unknown; any other failure is a real one.
+#[derive(Debug)]
+pub struct PasswordRequired;
+
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("elevation needs a password")
+    }
+}
+
+impl std::error::Error for PasswordRequired {}
+
+/// sudo says `a password is required`; doas `Authentication required`; run0
+/// `Interactive authentication required`.
+fn is_password_refusal(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("password is required") || stderr.contains("authentication required")
 }
 
 fn attempt<T>(manual_cmd: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -585,6 +621,18 @@ mod tests {
             root_fallback("mise install --system", "sudo"),
             "mise install --system"
         );
+    }
+
+    #[test]
+    fn recognizes_password_refusals() {
+        assert!(is_password_refusal("sudo: a password is required\n"));
+        assert!(is_password_refusal("doas: Authentication required\n"));
+        assert!(is_password_refusal(
+            "Interactive authentication required.\n"
+        ));
+        assert!(!is_password_refusal(
+            "mise ERROR failed to inspect /etc/x\n"
+        ));
     }
 
     #[test]

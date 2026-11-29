@@ -1612,8 +1612,7 @@ fn inspect_paths(
     ) {
         Ok(output) => output,
         // `sudo -n` refused the helper even though `sudo -n true` worked
-        Err(error) if crate::sudo::prompts_disabled() => {
-            log::debug!("privileged path inspection without a prompt failed: {error:#}");
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
             for target in targets {
                 match target {
                     Target::File(index) => {

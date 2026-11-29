@@ -242,7 +242,7 @@ pub fn inspect_request(request: &mut FirewallRequest) -> Result<()> {
     ) {
         Ok(output) => output,
         // `sudo -n` refused the helper even though `sudo -n true` worked
-        Err(_) if crate::sudo::prompts_disabled() => {
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
             request.inspection = Some(FirewallInspection {
                 backend: None,
                 managed: false,
