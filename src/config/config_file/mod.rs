@@ -1900,18 +1900,34 @@ fn approval_of(canonical: &Path, hash: &str) -> Result<Option<TrustRecord>> {
 /// rather than among them, so it is never listed as one.
 ///
 /// The lock is not reentrant: nothing that holds it may call another function that takes it.
-fn lock_trust_records() -> Result<fslock::LockFile> {
+pub fn lock_trust_records() -> Result<fslock::LockFile> {
     crate::lock_file::LockFile::at(&dirs::STATE.join("trusted-configs.lock")).lock()
 }
 
 /// Writes the `.hash` sidecar of a record. A reader without the lock, such as the check
 /// [`renew_content_trust`] makes before it takes it, sees the old hash or the new one, never an
 /// empty or partial file: the hash goes to a temporary file beside the sidecar, which is then
-/// renamed over it. That file is named `.<sidecar>.<random>`, so it is never taken for a record
-/// or a sidecar, which are only ever looked up by name; one a crash leaves behind holds no path
-/// and is removed by `mise prune --configs`.
+/// renamed over it. That file is named `.<sidecar>.<random>` (see [`is_trust_hash_in_writing`]),
+/// so it is never taken for a record or a sidecar, which are only ever looked up by name. Every
+/// caller holds [`lock_trust_records`] for the whole write, so one seen by a holder of the lock
+/// is what a crash left behind, which `mise prune --configs` removes.
 fn write_trust_hash(sidecar: &Path, hash: &str) -> Result<()> {
     file::write_atomic(sidecar, hash)
+}
+
+/// Whether `name`, a file name in the trust directory, is the temporary file
+/// [`write_trust_hash`] writes before renaming it over a `.hash` sidecar:
+/// `.<record>.hash.<random>`, the random part letters and digits. No record has such a name:
+/// one ends in `-` and a hex digest, so its last `.`-separated part has a `-` in it, and a
+/// sidecar's stem is a record's name, which does not end in `.hash`.
+pub fn is_trust_hash_in_writing(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(sidecar, random)| {
+            sidecar.ends_with(".hash")
+                && !random.is_empty()
+                && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:

@@ -160,8 +160,14 @@ impl Trust {
         }
     }
     pub(crate) fn clean() -> Result<()> {
-        Self::clean_in(&dirs::TRUSTED_CONFIGS)?;
-        Self::clean_in(&dirs::IGNORED_CONFIGS)
+        // Holding the trust lock keeps this from removing the temporary file a trust write is
+        // about to rename over a `.hash` sidecar. A state directory where the lock cannot be
+        // taken, such as a read-only one, does not stop the prune: it leaves those files alone.
+        let lock = config_file::lock_trust_records()
+            .inspect_err(|err| debug!("pruning trust records without the lock: {err}"));
+        Self::clean_in(&dirs::TRUSTED_CONFIGS, lock.is_ok())?;
+        drop(lock);
+        Self::clean_in(&dirs::IGNORED_CONFIGS, false)
     }
 
     /// Remove the entries whose target is gone.
@@ -183,9 +189,20 @@ impl Trust {
     /// `mark_as_monorepo_root` writes a `.monorepo` marker; those hold a checksum or nothing at
     /// all, not a path, so they are skipped here and removed with the
     /// entry they belong to — the way `config_file::untrust` already removes them all together.
-    fn clean_in(dir: &Path) -> Result<()> {
+    ///
+    /// Nor is the temporary file a trust write renames over a `.hash` sidecar. `locked` says
+    /// whether the caller holds `config_file::lock_trust_records`, which every such write holds
+    /// from start to rename: with it, one found here is what a crash left behind and is removed;
+    /// without it, it may be a write in progress and is left alone.
+    fn clean_in(dir: &Path, locked: bool) -> Result<()> {
         if dir.is_dir() {
             for path in file::ls(dir)? {
+                if is_trust_hash_in_writing(&path) {
+                    if locked {
+                        remove_file(&path)?;
+                    }
+                    continue;
+                }
                 if is_trust_metadata(&path) {
                     continue;
                 }
@@ -217,6 +234,13 @@ impl Trust {
 
 /// The suffixes `config_file` appends to a trust entry for the metadata that belongs to it.
 const TRUST_METADATA_EXTENSIONS: [&str; 3] = ["hash", "monorepo", config_file::ENV_FILE_APPROVAL];
+
+/// Whether a file in the trust directory is the temporary file of a `.hash` sidecar's write.
+fn is_trust_hash_in_writing(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(config_file::is_trust_hash_in_writing)
+}
 
 /// Whether a file in the trust directory is metadata for an entry rather than an entry itself.
 fn is_trust_metadata(path: &Path) -> bool {
@@ -1087,7 +1111,7 @@ mod tests {
         file::make_symlink_or_file(&gone, &store.join("gone")).unwrap();
         std::fs::remove_dir_all(&gone).unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         // The entry whose target is gone goes...
         assert!(
@@ -1114,7 +1138,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
 
         file::make_symlink_or_file(&project, &store.join("dir-target")).unwrap();
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(entry_present(&store.join("dir-target")));
     }
@@ -1122,7 +1146,7 @@ mod tests {
     #[test]
     fn a_store_that_was_never_created_is_not_an_error() {
         let tmp = tempfile::tempdir().unwrap();
-        Trust::clean_in(&tmp.path().join("never-made")).unwrap();
+        Trust::clean_in(&tmp.path().join("never-made"), true).unwrap();
     }
 
     /// A trust entry can have two files beside it: `.hash`, the content-bound trust paranoid mode
@@ -1144,7 +1168,7 @@ mod tests {
         let monorepo = config_file::with_appended_extension(&entry, "monorepo");
         std::fs::write(&monorepo, "").unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(
             entry_present(&entry),
@@ -1178,10 +1202,53 @@ mod tests {
         std::fs::write(&monorepo, "").unwrap();
         std::fs::remove_dir_all(&gone).unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(!entry_present(&entry));
         assert!(!entry_present(&hash));
         assert!(!entry_present(&monorepo));
+    }
+
+    /// The temporary file a trust write renames over a `.hash` sidecar holds a hash, not a path,
+    /// so read as an entry it points nowhere. A prune without the trust lock may be racing that
+    /// write and leaves it; one with the lock, which every such write holds until its rename,
+    /// knows it was left by a crash and removes it.
+    #[test]
+    fn a_hash_being_written_is_pruned_only_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let live = tmp.path().join("live-project");
+        std::fs::create_dir_all(&live).unwrap();
+        // a record name, which ends in `-` and a digest, even with `.hash.` in it
+        let entry = store.join(".config-x.hash.toml-0123abcd");
+        file::make_symlink_or_file(&live, &entry).unwrap();
+        let writing = store.join(".config-x.hash.toml-0123abcd.hash.Ab12Cd");
+        std::fs::write(&writing, "0123456789abcdef").unwrap();
+
+        Trust::clean_in(&store, false).unwrap();
+        assert!(entry_present(&writing), "a write in progress is left alone");
+        assert!(entry_present(&entry), "a record is not a write in progress");
+
+        Trust::clean_in(&store, true).unwrap();
+        assert!(!entry_present(&writing), "under the lock it is a leftover");
+        assert!(entry_present(&entry));
+    }
+
+    #[test]
+    fn only_the_temporary_name_of_a_hash_write_is_taken_for_one() {
+        for name in [".a-b-0f.hash.Ab12Cd", ".0f.hash.x9"] {
+            assert!(config_file::is_trust_hash_in_writing(name), "{name}");
+        }
+        for name in [
+            ".config-x.hash.toml-0f",
+            ".config-x-0f.hash",
+            "a-b-0f.hash.Ab12Cd",
+            ".a-b-0f.monorepo.Ab12Cd",
+            ".a-b-0f.hash.",
+            ".a-b-0f.hash.tmp.12.0",
+        ] {
+            assert!(!config_file::is_trust_hash_in_writing(name), "{name}");
+        }
     }
 }
