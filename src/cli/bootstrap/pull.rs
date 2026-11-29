@@ -533,20 +533,24 @@ impl BootstrapPullUninstall {
             warn!("bootstrap pull: {err:#}");
             problems.push(format!("launchctl bootout system/{}", pull::LAUNCHD_LABEL));
         }
-        // a unit that is not active, such as one whose file a stopped
-        // install never wrote, counts as stopped
+        // A unit that systemd reports as not active, such as one whose file
+        // a stopped install never wrote, counts as stopped. `is-active`
+        // exits 3 for that; any other failure, such as no connection to
+        // systemd, leaves the state unknown and keeps the files.
         let mut stop = |unit: &str, args: &[&str]| {
             if let Err(err) = run_command("systemctl", args) {
-                let active = Command::new("systemctl")
+                let inactive = Command::new("systemctl")
                     .args(["is-active", "--quiet", unit])
                     .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
-                    .is_ok_and(|status| status.success());
-                if active {
+                    .is_ok_and(|status| status.code() == Some(3));
+                if inactive {
+                    debug!("bootstrap pull: {unit} is not active: {err:#}");
+                } else {
                     warn!("bootstrap pull: {err:#}");
                     problems.push(format!("systemctl {}", args.join(" ")));
-                } else {
-                    debug!("bootstrap pull: {unit} is not active: {err:#}");
                 }
             }
         };
@@ -757,8 +761,9 @@ impl BootstrapPullRun {
         state.retry_after = None;
         state.last_error = None;
         let record = last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()));
+        // kept first, so a run after a failed write can still repair it
+        state.good_record = Some(record.clone());
         record.save(paths).map_err(failed)?;
-        state.good_record = Some(record);
         Ok((Outcome::Applied, Some(commit)))
     }
 }
