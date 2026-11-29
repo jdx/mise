@@ -630,24 +630,29 @@ impl UserRequest {
 
     pub(crate) fn plan(&self) -> ResourcePlan {
         let mut plan = self.plan_fields();
-        // The helper adds users only to groups in the local node, so a create
+        // The helper writes only to the local node: it needs the primary
+        // group's GID from there and adds users only to local groups. A create
         // or update that names another group would fail there; say so now.
-        if !self.nonlocal_groups.is_empty()
+        let mut nonlocal: Vec<&String> = vec![];
+        if self.platform == Platform::Macos
+            && self.primary_gid.is_none()
+            && let Some(group) = &self.group
+        {
+            nonlocal.push(group);
+        }
+        nonlocal.extend(&self.nonlocal_groups);
+        if !nonlocal.is_empty()
             && matches!(plan.action, ResourceAction::Create | ResourceAction::Update)
         {
+            let names = nonlocal
+                .iter()
+                .map(|group| format!("group '{group}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let verb = if nonlocal.len() == 1 { "is" } else { "are" };
             plan.current = format!(
-                "{}; {} not in the local directory node",
-                plan.current,
-                self.nonlocal_groups
-                    .iter()
-                    .map(|group| format!("group '{group}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    + if self.nonlocal_groups.len() == 1 {
-                        " is"
-                    } else {
-                        " are"
-                    }
+                "{}; {names} {verb} not in the local directory node",
+                plan.current
             );
             plan.action = ResourceAction::Unknown;
         }
@@ -660,19 +665,6 @@ impl UserRequest {
         match (&self.inspection, self.state) {
             (UserInspection::Missing, AccountState::Absent) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
-            }
-            (UserInspection::Missing, AccountState::Present)
-                if self.platform == Platform::Macos && self.primary_gid.is_none() =>
-            {
-                ResourcePlan::new(
-                    id,
-                    format!(
-                        "absent; group '{}' is not in the local directory node",
-                        self.group.as_deref().unwrap_or_default()
-                    ),
-                    desired,
-                    ResourceAction::Unknown,
-                )
             }
             (UserInspection::Missing, AccountState::Present) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Create)
@@ -2303,6 +2295,7 @@ mod tests {
     #[test]
     fn macos_hidden_is_compared_and_updated() {
         let mut request = user(Platform::Macos, present_user(4450, &[]));
+        request.primary_gid = Some(450);
         assert_eq!(request.plan().action, ResourceAction::Noop);
         request.hidden = Some(false);
         assert_eq!(request.plan().action, ResourceAction::Noop);
@@ -2758,6 +2751,23 @@ mod tests {
         assert_eq!(plan.action, ResourceAction::Unknown);
         assert!(
             plan.current.contains("not in the local directory node"),
+            "{}",
+            plan.current
+        );
+    }
+
+    #[test]
+    fn an_update_with_a_primary_group_outside_the_local_node_is_unknown() {
+        let mut request = user(Platform::Macos, present_user(4450, &[]));
+        request.hidden = Some(true);
+        request.primary_gid = Some(450);
+        assert_eq!(request.plan().action, ResourceAction::Update);
+        request.primary_gid = None;
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Unknown);
+        assert!(
+            plan.current
+                .ends_with("group 'example' is not in the local directory node"),
             "{}",
             plan.current
         );
