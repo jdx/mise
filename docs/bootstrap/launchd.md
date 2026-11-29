@@ -367,6 +367,10 @@ already loaded with a matching plist is reported as `loaded` without checking.
 `requires_paths` is checked only by mise. It is not written to the plist, so
 once the daemon is loaded, launchd keeps running it even if a path goes away.
 
+To run several copies of a daemon, such as one runner per slot with the count
+set per host, declare it once in a
+[`[bootstrap.repeat]`](/bootstrap/repeat.html) block.
+
 ### Remove a daemon
 
 Deleting a declaration leaves the daemon installed and loaded, and

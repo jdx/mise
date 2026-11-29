@@ -36,6 +36,7 @@ pub mod monorepo;
 pub mod oci;
 pub mod packages;
 pub mod remote;
+pub mod repeat;
 pub mod repos;
 pub mod schema;
 pub mod secrets;

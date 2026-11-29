@@ -9627,6 +9627,1533 @@
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
           }
         },
+        "repeat": {
+          "type": "object",
+          "description": "entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars",
+          "additionalProperties": {
+            "type": "object",
+            "description": "entries declared once and applied once for each item of for_each; their keys and strings are templates that can use {{ repeat.item }} and {{ repeat.index }}",
+            "properties": {
+              "for_each": {
+                "description": "the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as \"{{ bootstrap.host.vars.runners | default(value=1) }}\"",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "files": {
+                "type": "object",
+                "description": "Managed system files keyed by absolute target path, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "file whose content, owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
+                  "properties": {
+                    "phase": {
+                      "$ref": "#/$defs/bootstrap_file_phase",
+                      "default": "post-packages"
+                    },
+                    "source": {
+                      "type": "string",
+                      "description": "file to copy the content from; a relative path resolves from the declaring config's directory and ~/ from your home directory"
+                    },
+                    "content": {
+                      "type": "string",
+                      "description": "inline file content; cannot be combined with source"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "block content kept between marker comments named by id, in a file mise does not own; the rest of the file is left alone, a missing file is created with just the block, and the block is appended when its markers are absent. Cannot be combined with source or content, and needs id"
+                    },
+                    "id": {
+                      "type": "string",
+                      "description": "names the block's marker comments, as in \"# >>> mise:<id> >>>\"; required with block"
+                    },
+                    "owner": {
+                      "type": "string",
+                      "description": "user that should own the file; left as it is when unset"
+                    },
+                    "group": {
+                      "type": "string",
+                      "description": "group that should own the file; left as it is when unset"
+                    },
+                    "mode": {
+                      "type": "string",
+                      "description": "octal permissions such as \"0640\"; defaults to \"0644\" for a file with source or content, or one a block creates, otherwise left as it is"
+                    },
+                    "template": {
+                      "type": "boolean",
+                      "description": "render source or content with mise's template engine; without it, template syntax is written unchanged",
+                      "default": false
+                    },
+                    "remove_empty": {
+                      "type": "boolean",
+                      "description": "remove the target when the template renders to empty or whitespace-only content; requires template = true",
+                      "default": false
+                    },
+                    "state": {
+                      "type": "string",
+                      "description": "present creates or updates the file; absent removes it whatever its content",
+                      "enum": ["present", "absent"]
+                    },
+                    "replace": {
+                      "type": "boolean",
+                      "description": "replace a path of another type at the target, such as an empty directory; requires source or content",
+                      "default": false
+                    },
+                    "notify": {
+                      "type": "array",
+                      "description": "system services declared in [bootstrap.services] to reload or restart when mise changes this file",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "os": {
+                      "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                      "$ref": "#/$defs/os_filter"
+                    },
+                    "permissions": {
+                      "type": "string",
+                      "description": "the same as mode, under the name [dotfiles] uses; set only one of the two"
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "required": ["remove_empty"],
+                        "properties": {
+                          "remove_empty": {
+                            "const": true
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": ["template"],
+                        "properties": {
+                          "template": {
+                            "const": true
+                          },
+                          "state": {
+                            "const": "present"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "$comment": "A block edits one marked region of a file mise does not own: it needs an id, takes its body from block alone, and is never removed or replaced.",
+                      "if": {
+                        "required": ["block"]
+                      },
+                      "then": {
+                        "required": ["id"],
+                        "not": {
+                          "anyOf": [
+                            {
+                              "required": ["source"]
+                            },
+                            {
+                              "required": ["content"]
+                            }
+                          ]
+                        },
+                        "properties": {
+                          "state": {
+                            "const": "present"
+                          },
+                          "replace": {
+                            "const": false
+                          },
+                          "remove_empty": {
+                            "const": false
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": ["id"]
+                      },
+                      "then": {
+                        "required": ["block"]
+                      }
+                    },
+                    {
+                      "$comment": "A present file without source, content or block manages only its permissions: it must declare some, and cannot be templated or replaced.",
+                      "if": {
+                        "properties": {
+                          "state": {
+                            "const": "present"
+                          }
+                        },
+                        "not": {
+                          "anyOf": [
+                            {
+                              "required": ["source"]
+                            },
+                            {
+                              "required": ["content"]
+                            },
+                            {
+                              "required": ["block"]
+                            }
+                          ]
+                        }
+                      },
+                      "then": {
+                        "anyOf": [
+                          {
+                            "required": ["mode"]
+                          },
+                          {
+                            "required": ["permissions"]
+                          },
+                          {
+                            "required": ["owner"]
+                          },
+                          {
+                            "required": ["group"]
+                          }
+                        ],
+                        "properties": {
+                          "template": {
+                            "const": false
+                          },
+                          "replace": {
+                            "const": false
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "not": {
+                        "required": ["mode", "permissions"]
+                      }
+                    }
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "directories": {
+                "type": "object",
+                "description": "Managed system directories keyed by absolute target path, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "directory whose owner, group, and mode mise manages, keyed by an absolute or ~/ target path",
+                  "properties": {
+                    "phase": {
+                      "$ref": "#/$defs/bootstrap_file_phase",
+                      "default": "post-packages"
+                    },
+                    "owner": {
+                      "type": "string",
+                      "description": "user that should own the directory; left as it is when unset, and parents mise creates get the system defaults"
+                    },
+                    "group": {
+                      "type": "string",
+                      "description": "group that should own the directory; left as it is when unset, and parents mise creates get the system defaults"
+                    },
+                    "mode": {
+                      "type": "string",
+                      "description": "octal permissions such as \"0755\"; defaults to \"0755\""
+                    },
+                    "state": {
+                      "type": "string",
+                      "description": "present creates the directory with any missing parents; absent removes it, which must then be empty unless recursive is set",
+                      "enum": ["present", "absent"]
+                    },
+                    "recursive": {
+                      "type": "boolean",
+                      "description": "with state = \"absent\", delete the directory and everything in it",
+                      "default": false
+                    },
+                    "replace": {
+                      "type": "boolean",
+                      "description": "replace a path of another type at the target, such as a file",
+                      "default": false
+                    },
+                    "notify": {
+                      "type": "array",
+                      "description": "system services declared in [bootstrap.services] to reload or restart when mise changes this directory",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "os": {
+                      "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                      "$ref": "#/$defs/os_filter"
+                    },
+                    "permissions": {
+                      "type": "string",
+                      "description": "the same as mode, under the name [dotfiles] uses; set only one of the two"
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "not": {
+                        "required": ["mode", "permissions"]
+                      }
+                    }
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "services": {
+                "type": "object",
+                "description": "System services keyed by service name, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "Linux systemd unit that mise starts, stops, enables, or masks (a system unit, or with scope user an existing user unit), or a user service mise defines from command or builtin",
+                  "properties": {
+                    "state": {
+                      "type": "string",
+                      "description": "running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)",
+                      "enum": ["running", "stopped", "absent", "unchanged"],
+                      "default": "running"
+                    },
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "start the service at boot (system scope) or at login (user scope)",
+                      "default": true
+                    },
+                    "masked": {
+                      "type": "boolean",
+                      "description": "System scope only",
+                      "default": false
+                    },
+                    "on_change": {
+                      "type": "string",
+                      "description": "System scope only",
+                      "enum": [
+                        "reload",
+                        "restart",
+                        "reload_or_restart",
+                        "none"
+                      ],
+                      "default": "reload_or_restart"
+                    },
+                    "scope": {
+                      "type": "string",
+                      "description": "Defaults to system; builtin implies user",
+                      "enum": ["system", "user"]
+                    },
+                    "builtin": {
+                      "type": "string",
+                      "description": "A mise-provided user service",
+                      "enum": ["history-watch", "tool-update"]
+                    },
+                    "command": {
+                      "type": "string",
+                      "description": "User service command; mutually exclusive with builtin",
+                      "minLength": 1
+                    },
+                    "description": {
+                      "type": "string",
+                      "description": "text the service manager shows for the service; user scope only"
+                    },
+                    "restart": {
+                      "type": "string",
+                      "description": "when to restart the process after it exits: on-failure, always, or never; on Windows, always and on-failure both retry failed runs only; user scope only",
+                      "enum": ["always", "on-failure", "never"],
+                      "default": "on-failure"
+                    },
+                    "environment": {
+                      "type": "object",
+                      "description": "environment variables for the process; user scope only",
+                      "additionalProperties": {
+                        "type": "string",
+                        "description": "value of the environment variable"
+                      }
+                    },
+                    "working_directory": {
+                      "type": "string",
+                      "description": "directory to run the process in, with ~ expanded; user scope only"
+                    },
+                    "requires_tools": {
+                      "type": "boolean",
+                      "description": "start the service only after `mise bootstrap` installs [tools] and plugin packages; user scope only",
+                      "default": false
+                    }
+                  },
+                  "not": {
+                    "required": ["builtin", "command"]
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "compose": {
+                "type": "object",
+                "description": "Docker Compose projects keyed by project name, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "Docker Compose project that mise brings up, stops, or removes",
+                  "properties": {
+                    "project_dir": {
+                      "type": "string",
+                      "description": "absolute directory containing the Compose project",
+                      "minLength": 1
+                    },
+                    "files": {
+                      "type": "array",
+                      "description": "Compose file paths relative to project_dir unless absolute",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "env_files": {
+                      "type": "array",
+                      "description": "environment file paths relative to project_dir unless absolute",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "project_name": {
+                      "type": "string",
+                      "description": "optional Compose project name"
+                    },
+                    "profiles": {
+                      "type": "array",
+                      "description": "Compose profiles to enable, passed with --profile",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "services": {
+                      "type": "array",
+                      "description": "services to manage; defaults to every service the files and profiles enable",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "oneshot": {
+                      "type": "array",
+                      "description": "services that run once and count as converged after exiting with code 0; when services is set, they must be listed there too",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "state": {
+                      "type": "string",
+                      "description": "running (compose up), stopped (compose stop, keeping containers and data), or absent (compose down)",
+                      "enum": ["running", "stopped", "absent"],
+                      "default": "running"
+                    },
+                    "pull": {
+                      "type": "string",
+                      "description": "image pull policy passed to compose up as --pull",
+                      "enum": ["always", "missing", "never"],
+                      "default": "missing"
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "auto lets Compose decide, always passes --build, never passes --no-build",
+                      "enum": ["auto", "always", "never"],
+                      "default": "auto"
+                    },
+                    "recreate": {
+                      "type": "string",
+                      "description": "auto lets Compose decide, always passes --force-recreate, never passes --no-recreate",
+                      "enum": ["auto", "always", "never"],
+                      "default": "auto"
+                    },
+                    "wait": {
+                      "type": "boolean",
+                      "description": "pass --wait to compose up, so it waits for services to be running and healthy",
+                      "default": true
+                    },
+                    "wait_timeout": {
+                      "type": "integer",
+                      "description": "wait timeout in seconds",
+                      "minimum": 0
+                    },
+                    "timeout": {
+                      "type": "integer",
+                      "description": "Compose shutdown timeout in seconds",
+                      "minimum": 0
+                    },
+                    "remove_orphans": {
+                      "type": "boolean",
+                      "description": "remove containers for services that are no longer in the Compose model",
+                      "default": true
+                    },
+                    "renew_anonymous_volumes": {
+                      "type": "boolean",
+                      "description": "pass --renew-anon-volumes to compose up, recreating anonymous volumes",
+                      "default": false
+                    },
+                    "down_volumes": {
+                      "type": "boolean",
+                      "description": "pass --volumes to compose down, removing the project's volumes",
+                      "default": false
+                    },
+                    "down_images": {
+                      "type": "string",
+                      "description": "images compose down removes, passed as --rmi",
+                      "enum": ["local", "all"]
+                    },
+                    "sudo": {
+                      "type": "boolean",
+                      "description": "run every Compose and engine command through sudo, for a project on the system Docker daemon",
+                      "default": false
+                    },
+                    "command": {
+                      "type": "array",
+                      "description": "standalone Compose command",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "engine_command": {
+                      "type": "array",
+                      "description": "container engine command",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "depends_on": {
+                      "type": "array",
+                      "description": "bootstrap resource dependencies",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": ["project_dir"],
+                  "additionalProperties": false
+                }
+              },
+              "repos": {
+                "type": "object",
+                "description": "git repositories keyed by target path, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "git repository to clone to this path, then keep on ref when one is set",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "description": "git repository URL",
+                      "minLength": 1,
+                      "pattern": ".*\\S.*"
+                    },
+                    "ref": {
+                      "type": "string",
+                      "description": "optional branch, tag, or full commit SHA to check out",
+                      "minLength": 1,
+                      "pattern": ".*\\S.*"
+                    },
+                    "filter": {
+                      "type": "string",
+                      "description": "partial clone filter passed to `git clone --filter`, such as `blob:none`; applies to the first clone only",
+                      "minLength": 1,
+                      "pattern": ".*\\S.*"
+                    },
+                    "depth": {
+                      "type": "integer",
+                      "description": "shallow clone depth passed to `git clone --depth`; applies to the first clone only",
+                      "minimum": 1
+                    },
+                    "submodules": {
+                      "type": "boolean",
+                      "description": "clone with `--recurse-submodules`; applies to the first clone only"
+                    }
+                  },
+                  "required": ["url"],
+                  "additionalProperties": false
+                }
+              },
+              "groups": {
+                "type": "object",
+                "description": "groups keyed by group name, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "local Linux or macOS group that bootstrap creates, updates, or removes",
+                  "properties": {
+                    "state": {
+                      "description": "whether the group should exist",
+                      "enum": ["present", "absent"],
+                      "default": "present"
+                    },
+                    "gid": {
+                      "type": "integer",
+                      "description": "numeric group ID; required to create a group on macOS",
+                      "maximum": 4294967295,
+                      "minimum": 0
+                    },
+                    "system": {
+                      "type": "boolean",
+                      "description": "create a system group",
+                      "default": false
+                    }
+                  },
+                  "if": {
+                    "required": ["state"],
+                    "properties": {
+                      "state": {
+                        "const": "absent"
+                      }
+                    },
+                    "additionalProperties": true
+                  },
+                  "then": {
+                    "properties": {
+                      "gid": false,
+                      "system": {
+                        "const": false
+                      }
+                    },
+                    "additionalProperties": true
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "users": {
+                "type": "object",
+                "description": "users keyed by user name, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "local Linux or macOS user that bootstrap creates, updates, or removes",
+                  "properties": {
+                    "state": {
+                      "description": "whether the user should exist",
+                      "enum": ["present", "absent"],
+                      "default": "present"
+                    },
+                    "uid": {
+                      "type": "integer",
+                      "description": "numeric user ID; required to create a user on macOS",
+                      "maximum": 4294967295,
+                      "minimum": 0
+                    },
+                    "group": {
+                      "type": "string",
+                      "description": "primary group; required for a present user",
+                      "maxLength": 32,
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+                    },
+                    "groups": {
+                      "type": "array",
+                      "description": "supplementary groups",
+                      "items": {
+                        "type": "string",
+                        "maxLength": 32,
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+                      }
+                    },
+                    "exclusive_groups": {
+                      "type": "boolean",
+                      "description": "remove the user from supplementary groups not listed in groups",
+                      "default": false
+                    },
+                    "home": {
+                      "type": "string",
+                      "description": "home directory; an absolute path without '..', ':', CR or LF",
+                      "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
+                    },
+                    "shell": {
+                      "type": "string",
+                      "description": "login shell; an absolute path without '..', ':', CR or LF",
+                      "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
+                    },
+                    "comment": {
+                      "type": "string",
+                      "description": "comment (GECOS) field, or RealName on macOS, without ':', CR or LF",
+                      "pattern": "^[^:\\r\\n]*$"
+                    },
+                    "system": {
+                      "type": "boolean",
+                      "description": "create a system user",
+                      "default": false
+                    },
+                    "create_home": {
+                      "type": "boolean",
+                      "description": "create the home directory"
+                    },
+                    "move_home": {
+                      "type": "boolean",
+                      "description": "move the existing home directory to home",
+                      "default": false
+                    },
+                    "remove_home": {
+                      "type": "boolean",
+                      "description": "remove the home directory when removing the user",
+                      "default": false
+                    },
+                    "hidden": {
+                      "type": "boolean",
+                      "description": "hide the user from the macOS login window and user lists (IsHidden); macOS only"
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "required": ["state"],
+                        "properties": {
+                          "state": {
+                            "const": "absent"
+                          }
+                        },
+                        "additionalProperties": true
+                      },
+                      "then": {
+                        "properties": {
+                          "uid": false,
+                          "group": false,
+                          "groups": false,
+                          "home": false,
+                          "shell": false,
+                          "comment": false,
+                          "create_home": false,
+                          "hidden": false,
+                          "exclusive_groups": {
+                            "const": false
+                          },
+                          "system": {
+                            "const": false
+                          },
+                          "move_home": {
+                            "const": false
+                          }
+                        },
+                        "additionalProperties": true
+                      },
+                      "else": {
+                        "required": ["group"],
+                        "properties": {
+                          "remove_home": {
+                            "const": false
+                          }
+                        },
+                        "additionalProperties": true
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": ["exclusive_groups"],
+                        "properties": {
+                          "exclusive_groups": {
+                            "const": true
+                          }
+                        },
+                        "additionalProperties": true
+                      },
+                      "then": {
+                        "required": ["groups"],
+                        "additionalProperties": true
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": ["move_home"],
+                        "properties": {
+                          "move_home": {
+                            "const": true
+                          }
+                        },
+                        "additionalProperties": true
+                      },
+                      "then": {
+                        "required": ["home"],
+                        "additionalProperties": true
+                      }
+                    }
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "tools": {
+                "type": "object",
+                "description": "tools installed as another account, keyed by account name, one set per item",
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "tools that mise bootstrap installs as another account, with that account's home and environment",
+                  "additionalProperties": false,
+                  "properties": {
+                    "tools": {
+                      "type": "object",
+                      "description": "tools to install for the account, keyed by tool name (options in brackets, as in \"rust[profile=minimal]\"); each value is a version or a list of versions",
+                      "additionalProperties": {
+                        "description": "a version, or a list of versions",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "description": "a version, such as \"1.91.1\", \"stable\" or \"latest\""
+                          },
+                          {
+                            "type": "array",
+                            "description": "several versions to install side by side",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "propertyNames": {
+                        "minLength": 1
+                      }
+                    },
+                    "env": {
+                      "type": "object",
+                      "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "propertyNames": {
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    }
+                  }
+                }
+              },
+              "macos": {
+                "type": "object",
+                "description": "macOS launchd agents and daemons, one set per item",
+                "properties": {
+                  "launchd": {
+                    "type": "object",
+                    "description": "macOS launchd agents and daemons, one set per item",
+                    "properties": {
+                      "agents": {
+                        "type": "object",
+                        "description": "macOS user LaunchAgents keyed by name, one set per item",
+                        "additionalProperties": {
+                          "type": "object",
+                          "description": "macOS LaunchAgent written to ~/Library/LaunchAgents/dev.mise.<name>.plist and loaded for the current user",
+                          "properties": {
+                            "program": {
+                              "type": "string",
+                              "description": "program path for ProgramArguments[0]",
+                              "minLength": 1,
+                              "pattern": ".*\\S.*"
+                            },
+                            "args": {
+                              "type": "array",
+                              "description": "additional ProgramArguments entries",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "run_at_load": {
+                              "type": "boolean",
+                              "description": "write RunAtLoad",
+                              "default": false
+                            },
+                            "keep_alive": {
+                              "type": "boolean",
+                              "description": "write KeepAlive",
+                              "default": false
+                            },
+                            "keep_alive_on_failure": {
+                              "type": "boolean",
+                              "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                              "default": false
+                            },
+                            "start_interval": {
+                              "type": "integer",
+                              "description": "write StartInterval in seconds",
+                              "minimum": 0
+                            },
+                            "throttle_interval": {
+                              "type": "integer",
+                              "description": "write ThrottleInterval in seconds",
+                              "minimum": 0
+                            },
+                            "nice": {
+                              "type": "integer",
+                              "description": "write Nice, the niceness of the process, from -20 to 20",
+                              "minimum": -20,
+                              "maximum": 20
+                            },
+                            "process_type": {
+                              "type": "string",
+                              "description": "write ProcessType, the scheduling band launchd runs the job in",
+                              "enum": [
+                                "Background",
+                                "Standard",
+                                "Adaptive",
+                                "Interactive"
+                              ]
+                            },
+                            "start_calendar_interval": {
+                              "description": "write one or more StartCalendarInterval schedules",
+                              "oneOf": [
+                                {
+                                  "$ref": "#/$defs/launchd_calendar_interval"
+                                },
+                                {
+                                  "type": "array",
+                                  "minItems": 1,
+                                  "items": {
+                                    "$ref": "#/$defs/launchd_calendar_interval"
+                                  }
+                                }
+                              ]
+                            },
+                            "queue_directories": {
+                              "type": "array",
+                              "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "^(?:/|~$|~/|\\{[{%])"
+                              }
+                            },
+                            "launch_events": {
+                              "type": "object",
+                              "description": "write LaunchEvents, keyed by event stream, then event name, with launchd's case-sensitive property names",
+                              "additionalProperties": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/macos_defaults_value"
+                                  }
+                                }
+                              }
+                            },
+                            "environment": {
+                              "type": "object",
+                              "description": "environment variables for EnvironmentVariables",
+                              "additionalProperties": {
+                                "type": "string",
+                                "description": "value of the environment variable"
+                              }
+                            },
+                            "working_directory": {
+                              "type": "string",
+                              "description": "write WorkingDirectory"
+                            },
+                            "stdout_path": {
+                              "type": "string",
+                              "description": "write StandardOutPath"
+                            },
+                            "stderr_path": {
+                              "type": "string",
+                              "description": "write StandardErrorPath"
+                            },
+                            "soft_resource_limits": {
+                              "description": "write SoftResourceLimits, the resource limits the program starts with and may raise up to the hard limits",
+                              "$ref": "#/$defs/launchd_resource_limits"
+                            },
+                            "hard_resource_limits": {
+                              "description": "write HardResourceLimits, the ceilings the program cannot raise its soft limits above",
+                              "$ref": "#/$defs/launchd_resource_limits"
+                            },
+                            "kickstart": {
+                              "type": "boolean",
+                              "description": "run `launchctl kickstart` after loading the job",
+                              "default": false
+                            }
+                          },
+                          "required": ["program"],
+                          "not": {
+                            "required": ["keep_alive", "keep_alive_on_failure"],
+                            "properties": {
+                              "keep_alive": {
+                                "const": true
+                              },
+                              "keep_alive_on_failure": {
+                                "const": true
+                              }
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "daemons": {
+                        "type": "object",
+                        "description": "macOS system LaunchDaemons keyed by name, one set per item; the label is dev.mise.<name>",
+                        "additionalProperties": {
+                          "type": "object",
+                          "description": "macOS LaunchDaemon written to /Library/LaunchDaemons/dev.mise.<name>.plist (root:wheel, 0644) and loaded into the system domain; it runs at boot without a login",
+                          "properties": {
+                            "user": {
+                              "type": "string",
+                              "description": "write UserName, the account the daemon runs as; root when unset",
+                              "minLength": 1
+                            },
+                            "group": {
+                              "type": "string",
+                              "description": "write GroupName, the group the daemon runs as; the user's primary group when unset",
+                              "minLength": 1
+                            },
+                            "requires_paths": {
+                              "type": "array",
+                              "description": "absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "^(?:/|\\{[{%])"
+                              }
+                            },
+                            "program": {
+                              "type": "string",
+                              "description": "program path for ProgramArguments[0]",
+                              "minLength": 1,
+                              "pattern": ".*\\S.*"
+                            },
+                            "args": {
+                              "type": "array",
+                              "description": "additional ProgramArguments entries",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "run_at_load": {
+                              "type": "boolean",
+                              "description": "write RunAtLoad",
+                              "default": false
+                            },
+                            "keep_alive": {
+                              "type": "boolean",
+                              "description": "write KeepAlive",
+                              "default": false
+                            },
+                            "keep_alive_on_failure": {
+                              "type": "boolean",
+                              "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                              "default": false
+                            },
+                            "start_interval": {
+                              "type": "integer",
+                              "description": "write StartInterval in seconds",
+                              "minimum": 0
+                            },
+                            "throttle_interval": {
+                              "type": "integer",
+                              "description": "write ThrottleInterval in seconds",
+                              "minimum": 0
+                            },
+                            "nice": {
+                              "type": "integer",
+                              "description": "write Nice, the niceness of the process, from -20 to 20",
+                              "minimum": -20,
+                              "maximum": 20
+                            },
+                            "process_type": {
+                              "type": "string",
+                              "description": "write ProcessType, the scheduling band launchd runs the job in",
+                              "enum": [
+                                "Background",
+                                "Standard",
+                                "Adaptive",
+                                "Interactive"
+                              ]
+                            },
+                            "start_calendar_interval": {
+                              "description": "write one or more StartCalendarInterval schedules",
+                              "oneOf": [
+                                {
+                                  "$ref": "#/$defs/launchd_calendar_interval"
+                                },
+                                {
+                                  "type": "array",
+                                  "minItems": 1,
+                                  "items": {
+                                    "$ref": "#/$defs/launchd_calendar_interval"
+                                  }
+                                }
+                              ]
+                            },
+                            "queue_directories": {
+                              "type": "array",
+                              "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "^(?:/|~$|~/|\\{[{%])"
+                              }
+                            },
+                            "launch_events": {
+                              "type": "object",
+                              "description": "write LaunchEvents, keyed by event stream, then event name, with launchd's case-sensitive property names",
+                              "additionalProperties": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/macos_defaults_value"
+                                  }
+                                }
+                              }
+                            },
+                            "environment": {
+                              "type": "object",
+                              "description": "environment variables for EnvironmentVariables",
+                              "additionalProperties": {
+                                "type": "string",
+                                "description": "value of the environment variable"
+                              }
+                            },
+                            "working_directory": {
+                              "type": "string",
+                              "description": "write WorkingDirectory"
+                            },
+                            "stdout_path": {
+                              "type": "string",
+                              "description": "write StandardOutPath"
+                            },
+                            "stderr_path": {
+                              "type": "string",
+                              "description": "write StandardErrorPath"
+                            },
+                            "soft_resource_limits": {
+                              "description": "write SoftResourceLimits, the resource limits the program starts with and may raise up to the hard limits",
+                              "$ref": "#/$defs/launchd_resource_limits"
+                            },
+                            "hard_resource_limits": {
+                              "description": "write HardResourceLimits, the ceilings the program cannot raise its soft limits above",
+                              "$ref": "#/$defs/launchd_resource_limits"
+                            },
+                            "kickstart": {
+                              "type": "boolean",
+                              "description": "run `launchctl kickstart` after loading the job",
+                              "default": false
+                            }
+                          },
+                          "required": ["program"],
+                          "not": {
+                            "required": ["keep_alive", "keep_alive_on_failure"],
+                            "properties": {
+                              "keep_alive": {
+                                "const": true
+                              },
+                              "keep_alive_on_failure": {
+                                "const": true
+                              }
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
+              "linux": {
+                "type": "object",
+                "description": "Linux systemd user units, one set per item",
+                "properties": {
+                  "systemd": {
+                    "type": "object",
+                    "description": "systemd user units, one set per item",
+                    "properties": {
+                      "units": {
+                        "type": "object",
+                        "description": "systemd user services and timers keyed by name, one set per item",
+                        "additionalProperties": {
+                          "type": "object",
+                          "description": "systemd user unit written to ~/.config/systemd/user/dev.mise.<name>.service, or .timer when it sets a timer key",
+                          "properties": {
+                            "description": {
+                              "type": "string",
+                              "description": "write Description in the [Unit] section"
+                            },
+                            "after": {
+                              "type": "array",
+                              "description": "write After dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "wants": {
+                              "type": "array",
+                              "description": "write Wants dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "requires": {
+                              "type": "array",
+                              "description": "write Requires dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "before": {
+                              "type": "array",
+                              "description": "write Before ordering in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "binds_to": {
+                              "type": "array",
+                              "description": "write BindsTo dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "part_of": {
+                              "type": "array",
+                              "description": "write PartOf dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "conflicts": {
+                              "type": "array",
+                              "description": "write Conflicts dependencies in the [Unit] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "exec_start_pre": {
+                              "type": "array",
+                              "description": "write one ExecStartPre entry per command in the [Service] section",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": ".*\\S.*"
+                              }
+                            },
+                            "exec_start": {
+                              "type": "string",
+                              "description": "write ExecStart in the [Service] section",
+                              "minLength": 1,
+                              "pattern": ".*\\S.*"
+                            },
+                            "exec_start_post": {
+                              "type": "array",
+                              "description": "write one ExecStartPost entry per command in the [Service] section",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": ".*\\S.*"
+                              }
+                            },
+                            "type": {
+                              "type": "string",
+                              "description": "write Type in the [Service] section",
+                              "enum": [
+                                "simple",
+                                "exec",
+                                "forking",
+                                "oneshot",
+                                "dbus",
+                                "notify",
+                                "notify-reload",
+                                "idle"
+                              ]
+                            },
+                            "remain_after_exit": {
+                              "type": "boolean",
+                              "description": "write RemainAfterExit in the [Service] section"
+                            },
+                            "exec_stop": {
+                              "type": "string",
+                              "description": "write ExecStop in the [Service] section"
+                            },
+                            "exec_stop_post": {
+                              "type": "array",
+                              "description": "write one ExecStopPost entry per command in the [Service] section",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": ".*\\S.*"
+                              }
+                            },
+                            "timeout_start_sec": {
+                              "type": "string",
+                              "description": "write TimeoutStartSec in the [Service] section"
+                            },
+                            "timeout_stop_sec": {
+                              "type": "string",
+                              "description": "write TimeoutStopSec in the [Service] section"
+                            },
+                            "no_new_privileges": {
+                              "type": "boolean",
+                              "description": "write NoNewPrivileges in the [Service] section"
+                            },
+                            "private_tmp": {
+                              "type": "boolean",
+                              "description": "write PrivateTmp in the [Service] section"
+                            },
+                            "environment": {
+                              "type": "object",
+                              "description": "environment variables for Environment entries",
+                              "additionalProperties": {
+                                "type": "string",
+                                "description": "value of the environment variable"
+                              }
+                            },
+                            "environment_file": {
+                              "type": "array",
+                              "description": "write one EnvironmentFile entry per path in the [Service] section",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "nice": {
+                              "type": "integer",
+                              "description": "write Nice in the [Service] section",
+                              "minimum": -20,
+                              "maximum": 19
+                            },
+                            "umask": {
+                              "type": "string",
+                              "description": "write UMask in the [Service] section",
+                              "pattern": "^(?:(?:[0-7]{1,3}|0[0-7]{3})$|\\{[{%])"
+                            },
+                            "working_directory": {
+                              "type": "string",
+                              "description": "write WorkingDirectory in the [Service] section"
+                            },
+                            "restart": {
+                              "type": "string",
+                              "description": "write Restart in the [Service] section"
+                            },
+                            "restart_sec": {
+                              "type": "string",
+                              "description": "write RestartSec in the [Service] section"
+                            },
+                            "standard_output": {
+                              "type": "string",
+                              "description": "write StandardOutput in the [Service] section"
+                            },
+                            "standard_error": {
+                              "type": "string",
+                              "description": "write StandardError in the [Service] section"
+                            },
+                            "on_boot_sec": {
+                              "type": "string",
+                              "description": "write OnBootSec in the [Timer] section"
+                            },
+                            "on_unit_active_sec": {
+                              "type": "string",
+                              "description": "write OnUnitActiveSec in the [Timer] section"
+                            },
+                            "on_unit_inactive_sec": {
+                              "type": "string",
+                              "description": "write OnUnitInactiveSec in the [Timer] section"
+                            },
+                            "on_calendar": {
+                              "type": "string",
+                              "description": "write OnCalendar in the [Timer] section"
+                            },
+                            "randomized_delay_sec": {
+                              "type": "string",
+                              "description": "write RandomizedDelaySec in the [Timer] section"
+                            },
+                            "accuracy_sec": {
+                              "type": "string",
+                              "description": "write AccuracySec in the [Timer] section"
+                            },
+                            "persistent": {
+                              "type": "boolean",
+                              "description": "write Persistent in the [Timer] section"
+                            },
+                            "unit": {
+                              "type": "string",
+                              "description": "write Unit in the [Timer] section"
+                            },
+                            "start": {
+                              "type": "boolean",
+                              "description": "restart the unit after writing it; when false, stop the unit after writing it",
+                              "default": true
+                            },
+                            "wanted_by": {
+                              "type": "array",
+                              "description": "write WantedBy entries in the [Install] section and enable the unit; an empty array disables previous enablement",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "state": {
+                              "type": "string",
+                              "description": "present writes and manages the unit; absent stops, disables, and removes both dev.mise.<name>.service and dev.mise.<name>.timer",
+                              "enum": ["present", "absent"],
+                              "default": "present"
+                            }
+                          },
+                          "oneOf": [
+                            {
+                              "title": "systemd service",
+                              "required": ["exec_start"],
+                              "not": {
+                                "anyOf": [
+                                  {
+                                    "required": ["on_boot_sec"]
+                                  },
+                                  {
+                                    "required": ["on_unit_active_sec"]
+                                  },
+                                  {
+                                    "required": ["on_unit_inactive_sec"]
+                                  },
+                                  {
+                                    "required": ["on_calendar"]
+                                  },
+                                  {
+                                    "required": ["randomized_delay_sec"]
+                                  },
+                                  {
+                                    "required": ["accuracy_sec"]
+                                  },
+                                  {
+                                    "required": ["persistent"]
+                                  },
+                                  {
+                                    "required": ["unit"]
+                                  }
+                                ]
+                              },
+                              "properties": {
+                                "state": {
+                                  "const": "present"
+                                }
+                              }
+                            },
+                            {
+                              "title": "systemd timer",
+                              "anyOf": [
+                                {
+                                  "required": ["on_boot_sec"]
+                                },
+                                {
+                                  "required": ["on_unit_active_sec"]
+                                },
+                                {
+                                  "required": ["on_unit_inactive_sec"]
+                                },
+                                {
+                                  "required": ["on_calendar"]
+                                }
+                              ],
+                              "not": {
+                                "anyOf": [
+                                  {
+                                    "required": ["exec_start_pre"],
+                                    "properties": {
+                                      "exec_start_pre": {
+                                        "type": "array",
+                                        "minItems": 1
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "required": ["exec_start"]
+                                  },
+                                  {
+                                    "required": ["exec_start_post"],
+                                    "properties": {
+                                      "exec_start_post": {
+                                        "type": "array",
+                                        "minItems": 1
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "required": ["type"]
+                                  },
+                                  {
+                                    "required": ["remain_after_exit"]
+                                  },
+                                  {
+                                    "required": ["exec_stop"]
+                                  },
+                                  {
+                                    "required": ["exec_stop_post"],
+                                    "properties": {
+                                      "exec_stop_post": {
+                                        "type": "array",
+                                        "minItems": 1
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "required": ["timeout_start_sec"]
+                                  },
+                                  {
+                                    "required": ["timeout_stop_sec"]
+                                  },
+                                  {
+                                    "required": ["no_new_privileges"]
+                                  },
+                                  {
+                                    "required": ["private_tmp"]
+                                  },
+                                  {
+                                    "required": ["environment"],
+                                    "properties": {
+                                      "environment": {
+                                        "type": "object",
+                                        "minProperties": 1
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "required": ["environment_file"],
+                                    "properties": {
+                                      "environment_file": {
+                                        "type": "array",
+                                        "minItems": 1
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "required": ["nice"]
+                                  },
+                                  {
+                                    "required": ["umask"]
+                                  },
+                                  {
+                                    "required": ["working_directory"]
+                                  },
+                                  {
+                                    "required": ["restart"]
+                                  },
+                                  {
+                                    "required": ["restart_sec"]
+                                  },
+                                  {
+                                    "required": ["standard_output"]
+                                  },
+                                  {
+                                    "required": ["standard_error"]
+                                  }
+                                ]
+                              },
+                              "properties": {
+                                "state": {
+                                  "const": "present"
+                                }
+                              }
+                            },
+                            {
+                              "title": "absent systemd unit",
+                              "required": ["state"],
+                              "properties": {
+                                "state": {
+                                  "const": "absent"
+                                }
+                              }
+                            }
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": ["for_each"],
+            "additionalProperties": false
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          }
+        },
         "repos": {
           "type": "object",
           "description": "git repositories to clone or update with `mise bootstrap repos apply`, keyed by target path",

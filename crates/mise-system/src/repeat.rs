@@ -1,0 +1,560 @@
+//! `[bootstrap.repeat.<name>]`: one set of entries declared once and expanded per item.
+//!
+//! A block's `for_each` gives the items: a number N (the items 1 to N), an array, or a
+//! template that renders to either, usually from the host's inventory vars. For each item
+//! mise renders the block's keys and strings with `repeat.item` and `repeat.index` added to
+//! the bootstrap template context, then parses the copy as `[bootstrap]` and adds its entries
+//! to the declaring file's own. Everything after that (merging across files, plan, apply,
+//! status, the last-applied record) sees ordinary entries, so an item that goes away is the
+//! same as a static entry deleted from the file.
+//!
+//! A file's `content` and `block` are not rendered here: they keep their own `template = true`
+//! rule, so literal `{{ ... }}` payloads stay untouched, and a templated one renders with the
+//! copy's `repeat` when the file is applied.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+use eyre::{Result, bail, eyre};
+use indexmap::IndexMap;
+use mise_config::bootstrap::BootstrapTomlConfig;
+use mise_config::repeat::RepeatTomlConfig;
+use mise_util::tera::{TeraEngine, contains_template_syntax, get_tera_without_exec};
+use tera::Context;
+
+/// The most items one block may expand to, so a mistyped count fails instead of declaring
+/// a million files.
+const MAX_ITEMS: usize = 1000;
+
+/// `bootstrap` with each `[bootstrap.repeat]` block replaced by the entries it expands to.
+///
+/// A block that cannot be expanded warns and adds nothing, like any other invalid entry.
+pub fn expand(bootstrap: BootstrapTomlConfig, config_path: &Path) -> BootstrapTomlConfig {
+    if bootstrap.repeat.is_empty() {
+        return bootstrap;
+    }
+    let mut ctx = crate::host::loaded_config()
+        .map(|config| config.bootstrap_tera_ctx(config_path).clone())
+        .unwrap_or_default();
+    if ctx.get("config_root").is_none() {
+        let config_root = crate::host::config_root(config_path);
+        ctx.insert("config_root", &config_root.to_string_lossy());
+    }
+    crate::host_context::insert(&mut ctx);
+    let (bootstrap, warnings) = expand_with(bootstrap, &ctx, config_path);
+    for warning in warnings {
+        warn_once(warning);
+    }
+    bootstrap
+}
+
+/// Every view of a config file expands it again, so report each problem once.
+fn warn_once(message: String) {
+    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut warned = WARNED.lock().unwrap();
+    if warned
+        .get_or_insert_with(HashSet::new)
+        .insert(message.clone())
+    {
+        warn!("{message}");
+    }
+}
+
+/// [`expand`] against an explicit context, returning the warnings instead of printing them.
+fn expand_with(
+    mut bootstrap: BootstrapTomlConfig,
+    ctx: &Context,
+    config_path: &Path,
+) -> (BootstrapTomlConfig, Vec<String>) {
+    let display = mise_util::file::display_path(config_path);
+    let mut warnings = vec![];
+    for (name, block) in std::mem::take(&mut bootstrap.repeat) {
+        let mut unknown = vec![];
+        match expand_block(&name, &block, ctx, config_path, &mut unknown) {
+            Ok(generated) => {
+                for field in unknown {
+                    warnings.push(format!(
+                        "unknown field in {display}: bootstrap.repeat.{name}.{field}"
+                    ));
+                }
+                for key in add_entries(&mut bootstrap, generated) {
+                    warnings.push(format!(
+                        "[bootstrap.repeat.{name}] in {display}: {key} is also declared outside \
+                         the block; keeping that declaration"
+                    ));
+                }
+            }
+            Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
+        }
+    }
+    (bootstrap, warnings)
+}
+
+/// Render and parse one copy of the block per item, all of them together.
+fn expand_block(
+    name: &str,
+    block: &RepeatTomlConfig,
+    ctx: &Context,
+    config_path: &Path,
+    unknown: &mut Vec<String>,
+) -> Result<BootstrapTomlConfig> {
+    let mut tera = get_tera_without_exec(config_path.parent());
+    let items = items(&block.for_each, &mut tera, ctx, config_path)?;
+    let body = block.body();
+    let mut out = BootstrapTomlConfig::default();
+    for (index, item) in items.into_iter().enumerate() {
+        let repeat = serde_json::json!({ "name": name, "item": item, "index": index });
+        let mut item_ctx = ctx.clone();
+        item_ctx.insert("repeat", &repeat);
+        let mut copy = body.clone();
+        render_body(&mut copy, &mut tera, &item_ctx, config_path)
+            .map_err(|err| eyre!("item {item}: {err}"))?;
+        let mut parsed: BootstrapTomlConfig =
+            serde_ignored::deserialize(toml::Value::Table(copy), |path| {
+                let path = path.to_string();
+                if !unknown.contains(&path) {
+                    unknown.push(path);
+                }
+            })
+            .map_err(|err| eyre!("item {item}: {err}"))?;
+        // a file's content renders when it is applied, in its own context
+        for file in parsed.files.values_mut() {
+            file.repeat = Some(repeat.clone());
+        }
+        if let Some(key) = add_entries(&mut out, parsed).first() {
+            bail!(
+                "item {item} declares {key} again; use {{{{ repeat.item }}}} or \
+                 {{{{ repeat.index }}}} in the key, or declare it outside the block"
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The items `for_each` names.
+fn items(
+    for_each: &toml::Value,
+    tera: &mut TeraEngine,
+    ctx: &Context,
+    config_path: &Path,
+) -> Result<Vec<serde_json::Value>> {
+    let items = match for_each {
+        toml::Value::Integer(n) => count(*n)?,
+        toml::Value::Array(items) => items
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<_, _>>()?,
+        toml::Value::String(s) => {
+            let rendered = if contains_template_syntax(s) {
+                crate::host::render_config_str(tera, s, ctx, config_path)
+                    .map_err(|err| eyre!("failed to render for_each: {err}"))?
+            } else {
+                s.clone()
+            };
+            let rendered = rendered.trim();
+            match serde_json::from_str(rendered) {
+                _ if rendered.is_empty() => vec![],
+                Ok(serde_json::Value::Number(n)) if n.as_i64().is_some() => {
+                    count(n.as_i64().unwrap_or_default())?
+                }
+                Ok(serde_json::Value::Array(items)) => items,
+                _ => bail!(
+                    "for_each rendered {rendered:?}, which is not a whole number or a JSON \
+                     array; pipe a list through json_encode(), such as \
+                     {{{{ bootstrap.host.vars.names | json_encode() }}}}"
+                ),
+            }
+        }
+        other => bail!(
+            "for_each must be a number, an array, or a template, not {}",
+            other.type_str()
+        ),
+    };
+    if items.len() > MAX_ITEMS {
+        bail!(
+            "for_each names {} items; a block expands to at most {MAX_ITEMS}",
+            items.len()
+        );
+    }
+    Ok(items)
+}
+
+fn count(n: i64) -> Result<Vec<serde_json::Value>> {
+    if n < 0 {
+        bail!("for_each is {n}; a count cannot be negative");
+    }
+    if n as u64 > MAX_ITEMS as u64 {
+        bail!("for_each is {n}; a block expands to at most {MAX_ITEMS} items");
+    }
+    Ok((1..=n).map(serde_json::Value::from).collect())
+}
+
+/// Render every key and string of one copy, except a file's `content` and `block`: they keep
+/// their own `template = true` rule and see `repeat` when the file is applied.
+fn render_body(
+    body: &mut toml::Table,
+    tera: &mut TeraEngine,
+    ctx: &Context,
+    config_path: &Path,
+) -> Result<()> {
+    let files = body.remove("files");
+    render_table(body, tera, ctx, config_path)?;
+    let Some(toml::Value::Table(files)) = files else {
+        return Ok(());
+    };
+    let mut rendered = toml::Table::new();
+    for (key, mut entry) in files {
+        let key = render_str(&key, tera, ctx, config_path)?;
+        if let toml::Value::Table(entry) = &mut entry {
+            let kept: Vec<_> = ["content", "block"]
+                .into_iter()
+                .filter_map(|field| entry.remove(field).map(|value| (field, value)))
+                .collect();
+            render_table(entry, tera, ctx, config_path)?;
+            for (field, value) in kept {
+                entry.insert(field.into(), value);
+            }
+        }
+        if rendered.insert(key.clone(), entry).is_some() {
+            bail!("two keys render to {key:?}");
+        }
+    }
+    body.insert("files".into(), toml::Value::Table(rendered));
+    Ok(())
+}
+
+fn render_table(
+    table: &mut toml::Table,
+    tera: &mut TeraEngine,
+    ctx: &Context,
+    config_path: &Path,
+) -> Result<()> {
+    let mut rendered = toml::Table::new();
+    for (key, mut value) in std::mem::take(table) {
+        let new_key = render_str(&key, tera, ctx, config_path)?;
+        render_value(&mut value, tera, ctx, config_path)?;
+        if rendered.insert(new_key.clone(), value).is_some() {
+            bail!("two keys render to {new_key:?}");
+        }
+    }
+    *table = rendered;
+    Ok(())
+}
+
+fn render_value(
+    value: &mut toml::Value,
+    tera: &mut TeraEngine,
+    ctx: &Context,
+    config_path: &Path,
+) -> Result<()> {
+    match value {
+        toml::Value::String(s) => *s = render_str(s, tera, ctx, config_path)?,
+        toml::Value::Array(values) => {
+            for value in values {
+                render_value(value, tera, ctx, config_path)?;
+            }
+        }
+        toml::Value::Table(table) => render_table(table, tera, ctx, config_path)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn render_str(s: &str, tera: &mut TeraEngine, ctx: &Context, config_path: &Path) -> Result<String> {
+    if !contains_template_syntax(s) {
+        return Ok(s.to_string());
+    }
+    crate::host::render_config_str(tera, s, ctx, config_path)
+        .map_err(|err| eyre!("failed to render {s:?}: {err}"))
+}
+
+/// Add the entries of `new` to `own`, keeping `own`'s where both declare a key. Returns the
+/// keys both declared, such as `files."/etc/motd"`.
+fn add_entries(own: &mut BootstrapTomlConfig, new: BootstrapTomlConfig) -> Vec<String> {
+    fn add<V>(
+        section: &str,
+        own: &mut IndexMap<String, V>,
+        new: IndexMap<String, V>,
+        both: &mut Vec<String>,
+    ) {
+        for (key, value) in new {
+            match own.entry(key) {
+                indexmap::map::Entry::Occupied(entry) => {
+                    both.push(format!("{section}.{:?}", entry.key()));
+                }
+                indexmap::map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+            }
+        }
+    }
+    let mut both = vec![];
+    add("files", &mut own.files, new.files, &mut both);
+    add(
+        "directories",
+        &mut own.directories,
+        new.directories,
+        &mut both,
+    );
+    add("services", &mut own.services, new.services, &mut both);
+    add("compose", &mut own.compose, new.compose, &mut both);
+    add("repos", &mut own.repos, new.repos, &mut both);
+    add("groups", &mut own.groups, new.groups, &mut both);
+    add("users", &mut own.users, new.users, &mut both);
+    add("tools", &mut own.tools, new.tools, &mut both);
+    add(
+        "macos.launchd.agents",
+        &mut own.macos.launchd.agents,
+        new.macos.launchd.agents,
+        &mut both,
+    );
+    add(
+        "macos.launchd.daemons",
+        &mut own.macos.launchd.daemons,
+        new.macos.launchd.daemons,
+        &mut both,
+    );
+    add(
+        "linux.systemd.units",
+        &mut own.linux.systemd.units,
+        new.linux.systemd.units,
+        &mut both,
+    );
+    both
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bootstrap(toml: &str) -> BootstrapTomlConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn ctx(runners: Option<i64>) -> Context {
+        let mut ctx = Context::new();
+        ctx.insert("config_root", "/home/u/proj");
+        let vars = runners.map_or(
+            serde_json::json!({}),
+            |n| serde_json::json!({ "runners": n }),
+        );
+        ctx.insert(
+            "bootstrap",
+            &serde_json::json!({ "host": { "name": "mini-1", "vars": vars } }),
+        );
+        ctx
+    }
+
+    fn expand_ok(toml: &str, ctx: &Context) -> BootstrapTomlConfig {
+        let (out, warnings) =
+            expand_with(bootstrap(toml), ctx, Path::new("/home/u/proj/mise.toml"));
+        assert_eq!(warnings, Vec::<String>::new());
+        out
+    }
+
+    fn expand_err(toml: &str, ctx: &Context) -> String {
+        let (out, warnings) =
+            expand_with(bootstrap(toml), ctx, Path::new("/home/u/proj/mise.toml"));
+        assert!(out.files.is_empty() && out.directories.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        warnings[0].clone()
+    }
+
+    const RUNNERS: &str = r#"
+        [repeat.runners]
+        for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+        [repeat.runners.macos.launchd.daemons."ci.actions-runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+        user = "mise-ci"
+        program = "/opt/mise-ci/actions-runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+        environment = { HOME = "/opt/mise-ci/home/{{ repeat.item }}" }
+
+        [repeat.runners.directories."/opt/mise-ci/actions-runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+        owner = "mise-ci"
+    "#;
+
+    #[test]
+    fn a_count_from_host_vars_names_one_entry_per_item() {
+        let out = expand_ok(RUNNERS, &ctx(Some(3)));
+        assert!(out.repeat.is_empty());
+        assert_eq!(
+            out.macos.launchd.daemons.keys().collect::<Vec<_>>(),
+            [
+                "ci.actions-runner",
+                "ci.actions-runner-2",
+                "ci.actions-runner-3"
+            ]
+        );
+        assert_eq!(
+            out.directories.keys().collect::<Vec<_>>(),
+            [
+                "/opt/mise-ci/actions-runner",
+                "/opt/mise-ci/actions-runner-2",
+                "/opt/mise-ci/actions-runner-3"
+            ]
+        );
+        // the copies are still raw: their own render finds no template syntax left
+        let third = &out.macos.launchd.daemons["ci.actions-runner-3"];
+        assert_eq!(
+            third.job.program.as_deref(),
+            Some("/opt/mise-ci/actions-runner-3/run.sh")
+        );
+        assert_eq!(
+            third.raw["environment"]["HOME"].as_str(),
+            Some("/opt/mise-ci/home/3")
+        );
+    }
+
+    #[test]
+    fn a_lower_count_declares_fewer_entries() {
+        let out = expand_ok(RUNNERS, &ctx(Some(2)));
+        assert_eq!(out.macos.launchd.daemons.len(), 2);
+        let out = expand_ok(RUNNERS, &ctx(None));
+        assert_eq!(
+            out.macos.launchd.daemons.keys().collect::<Vec<_>>(),
+            ["ci.actions-runner"]
+        );
+        let out = expand_ok(RUNNERS, &ctx(Some(0)));
+        assert!(out.macos.launchd.daemons.is_empty());
+        assert!(out.directories.is_empty());
+    }
+
+    #[test]
+    fn an_array_gives_each_item_and_its_index() {
+        let out = expand_ok(
+            r#"
+            [repeat.sites]
+            for_each = [{ name = "a", port = 8001 }, { name = "b", port = 8002 }]
+            [repeat.sites.files."/etc/sites/{{ repeat.item.name }}.conf"]
+            mode = "06{{ repeat.index }}0"
+            template = true
+            content = "listen {{ repeat.item.port }}"
+            "#,
+            &ctx(None),
+        );
+        let a = &out.files["/etc/sites/a.conf"];
+        assert_eq!(a.mode.as_deref(), Some("0600"));
+        // content waits for apply, with this copy's item
+        assert_eq!(a.content.as_deref(), Some("listen {{ repeat.item.port }}"));
+        assert_eq!(a.repeat.as_ref().unwrap()["item"]["port"], 8001);
+        assert_eq!(out.files["/etc/sites/b.conf"].mode.as_deref(), Some("0610"));
+    }
+
+    #[test]
+    fn a_json_list_from_a_template_is_the_items() {
+        let mut ctx = ctx(None);
+        ctx.insert(
+            "bootstrap",
+            &serde_json::json!({ "host": { "vars": { "users": ["ci1", "ci2"] } } }),
+        );
+        let out = expand_ok(
+            r#"
+            [repeat.accounts]
+            for_each = "{{ bootstrap.host.vars.users | json_encode() }}"
+            [repeat.accounts.users."{{ repeat.item }}"]
+            group = "staff"
+            "#,
+            &ctx,
+        );
+        assert_eq!(out.users.keys().collect::<Vec<_>>(), ["ci1", "ci2"]);
+    }
+
+    #[test]
+    fn a_copy_never_replaces_an_entry_declared_outside_the_block() {
+        let (out, warnings) = expand_with(
+            bootstrap(
+                r#"
+                [directories."/srv/2"]
+                mode = "0700"
+                [repeat.dirs]
+                for_each = 2
+                [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+                mode = "0755"
+                "#,
+            ),
+            &ctx(None),
+            Path::new("/home/u/proj/mise.toml"),
+        );
+        assert_eq!(out.directories["/srv/1"].mode.as_deref(), Some("0755"));
+        assert_eq!(out.directories["/srv/2"].mode.as_deref(), Some("0700"));
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(r#"directories."/srv/2" is also declared"#),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_that_does_not_change_per_item_is_an_error() {
+        let err = expand_err(
+            r#"
+            [repeat.dirs]
+            for_each = 2
+            [repeat.dirs.directories."/srv/shared"]
+            "#,
+            &ctx(None),
+        );
+        assert!(
+            err.contains(r#"item 2 declares directories."/srv/shared" again"#),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn for_each_must_name_a_count_or_a_list() {
+        for (for_each, message) in [
+            (r#""three""#, "not a whole number or a JSON array"),
+            ("-1", "cannot be negative"),
+            ("100000", "at most 1000"),
+            ("true", "must be a number, an array, or a template"),
+            (r#""{{ nope }}""#, "failed to render for_each"),
+        ] {
+            let err = expand_err(
+                &format!(
+                    "[repeat.dirs]\nfor_each = {for_each}\n[repeat.dirs.directories.\"/srv/{{{{ repeat.item }}}}\"]\n"
+                ),
+                &ctx(None),
+            );
+            assert!(err.contains(message), "{for_each}: {err}");
+            assert!(err.starts_with("[bootstrap.repeat.dirs] in "), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_copy_names_the_item() {
+        let err = expand_err(
+            r#"
+            [repeat.dirs]
+            for_each = 1
+            [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+            mode = 755
+            "#,
+            &ctx(None),
+        );
+        assert!(err.contains("item 1:"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_copy_warns() {
+        let (out, warnings) = expand_with(
+            bootstrap(
+                r#"
+                [repeat.dirs]
+                for_each = 2
+                [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+                moed = "0755"
+                "#,
+            ),
+            &ctx(None),
+            Path::new("/home/u/proj/mise.toml"),
+        );
+        assert_eq!(out.directories.len(), 2);
+        // one per copy, each naming the key it has there
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("bootstrap.repeat.dirs.directories./srv/1.moed"),
+            "{warnings:?}"
+        );
+    }
+}

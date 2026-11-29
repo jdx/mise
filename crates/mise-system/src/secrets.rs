@@ -223,8 +223,9 @@ impl SecretValues {
         base: &Path,
         target: &Path,
         config_path: &Path,
+        repeat: Option<&serde_json::Value>,
     ) -> Result<String> {
-        self.render_inner(Some((config, config_path)), input, base, target)
+        self.render_inner(Some((config, config_path)), input, base, target, repeat)
     }
 
     pub(crate) fn render_dotfile(
@@ -337,6 +338,7 @@ impl SecretValues {
         input: &str,
         base: &Path,
         target: &Path,
+        repeat: Option<&serde_json::Value>,
     ) -> Result<String> {
         let mut tera = get_tera_v2(Some(base));
         let used = self.register_v2(&mut tera, None);
@@ -351,6 +353,9 @@ impl SecretValues {
         context.insert("config_root", &base.to_string_lossy());
         context.insert("target", &target.to_string_lossy());
         crate::host_context::insert(&mut context);
+        if let Some(repeat) = repeat {
+            context.insert("repeat", repeat);
+        }
         let rendered = match config {
             Some((_, config_path)) => crate::host::render_config_str(
                 &mut TeraEngine::V2(Box::new(tera)),
@@ -1117,6 +1122,7 @@ mod tests {
                     "token={{ secret(name=\"token\") }}",
                     Path::new("/tmp"),
                     Path::new("/etc/example"),
+                    None,
                 )
                 .unwrap(),
             "token=sensitive"
@@ -1128,6 +1134,7 @@ mod tests {
                     "{{ secret(name=\"missing\") }}",
                     Path::new("/tmp"),
                     Path::new("/etc/example"),
+                    None,
                 )
                 .is_err()
         );
@@ -1158,7 +1165,13 @@ mod tests {
         };
         assert_eq!(
             values
-                .render_inner(None, "literal", Path::new("/tmp"), Path::new("/etc/static"))
+                .render_inner(
+                    None,
+                    "literal",
+                    Path::new("/tmp"),
+                    Path::new("/etc/static"),
+                    None
+                )
                 .unwrap(),
             "literal"
         );
@@ -1169,6 +1182,7 @@ mod tests {
                     "{{ secret(name=\"token\") }}",
                     Path::new("/tmp"),
                     Path::new("/etc/secret"),
+                    None,
                 )
                 .is_err()
         );

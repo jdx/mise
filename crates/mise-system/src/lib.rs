@@ -108,6 +108,7 @@ pub mod remote_fleet;
 pub mod remote_repository;
 pub mod remote_status;
 pub mod remote_sudo;
+pub mod repeat;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;
@@ -223,6 +224,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
+        fill(&mut self.repeat, lower.repeat);
         fill(&mut self.apt.sources, lower.apt.sources);
         fill(&mut self.dnf.repos, lower.dnf.repos);
         fill(&mut self.mise_shell_activate, lower.mise_shell_activate);
