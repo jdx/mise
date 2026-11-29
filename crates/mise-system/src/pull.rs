@@ -1550,7 +1550,8 @@ mod tests {
             git_ref: "main".into(),
             env: Some(vec!["mac-ci".into()]),
             interval_secs: 1800,
-            mise_bin: "/usr/local/bin/mise".into(),
+            // absolute on every platform, which validate requires
+            mise_bin: std::env::current_exe().unwrap(),
             allowed_signers_sha256: signers_digest("x"),
         };
         let text = toml::to_string(&pin).unwrap();
