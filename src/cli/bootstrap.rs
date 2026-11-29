@@ -2490,7 +2490,7 @@ impl Bootstrap {
 
         if skip.contains(&BootstrapPart::Ssh) {
             debug!("bootstrap: ssh skipped");
-        } else if system::ssh::configured(&config) {
+        } else if system::ssh::configured(&config)? {
             info!("bootstrap: ssh");
             let requests = system::ssh::requests_from_config(&config)?;
             system::ssh::apply(&requests, self.dry_run, self.yes, false)?;

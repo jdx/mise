@@ -163,8 +163,10 @@ missing newline at the end of a file that lacks one, so an appended key is
 never glued onto the last line. `mise bootstrap ssh status` warns about a line
 that already holds two keys run together, since only the first of them works.
 
-For your own user, mise writes under `$HOME` as you, without sudo. For another
-user, it writes under the home directory the account database names, as that
+For your own user, mise writes under `$HOME` as you, without sudo. That holds
+for `~/.ssh/config` too. When `$HOME` belongs to someone else, as it can under
+sudo, mise uses the home directory the account database names for you instead,
+so root never writes its files into another user's home. For another user, it writes under the home directory the account database names, as that
 user's owner and primary group. That change runs as root: through sudo unless
 mise already runs as root, as with [system files](/bootstrap/files.html#how-mise-applies-changes).
 Reading another user's file to compare it also uses sudo. The user must exist;

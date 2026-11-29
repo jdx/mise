@@ -125,6 +125,37 @@ keys = []
 EOF
 assert_fail_contains "mise bootstrap ssh status" "user 'no-such-user-mise-e2e' does not exist"
 
+# a user [bootstrap.users] creates in the same run: a preview plans it
+if [[ "$(uname -s)" == "Linux" ]]; then
+  cat <<EOF >mise.toml
+[bootstrap.users.mise-e2e-new]
+group = "mise-e2e-new"
+
+[bootstrap.ssh.authorized_keys.mise-e2e-new]
+keys = ["$A jdx@secretive"]
+EOF
+  assert_contains "mise bootstrap ssh status" "user not created yet"
+  assert_contains "mise bootstrap ssh apply --dry-run" "once [bootstrap.users] creates the account"
+fi
+
+# a key blob with no key in it is rejected
+cat <<'EOF' >mise.toml
+[bootstrap.ssh.authorized_keys.nobody-mise-e2e]
+keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"]
+EOF
+assert_fail_contains "mise bootstrap ssh status" "truncated or malformed"
+
+# with no ~/.ssh at all, apply creates it
+rm -rf "$HOME/.ssh"
+cat <<EOF >mise.toml
+[bootstrap.ssh.authorized_keys.$ME]
+keys = ["$A jdx@secretive"]
+EOF
+assert_contains "mise bootstrap ssh status" "absent"
+assert_succeed "mise bootstrap ssh apply --yes"
+assert "cat '$keys'" "$A jdx@secretive"
+assert "mode_of '$HOME/.ssh'" "700"
+
 # --- ~/.ssh/config ----------------------------------------------------------
 
 config="$HOME/.ssh/config"
