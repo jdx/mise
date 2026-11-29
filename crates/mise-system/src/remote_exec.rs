@@ -511,9 +511,9 @@ async fn run_host(
             () = feed => unreachable!("feeding never finishes on its own"),
         }
     };
-    let (copied, status) = tokio::join!(copy, wait);
-    copied?;
-    let status = status?;
+    // an error copying output ends this host at once rather than after its
+    // command finishes; dropping the child then stops `ssh` (`kill_on_drop`)
+    let ((), status) = tokio::try_join!(copy, wait)?;
     Ok(HostOutcome {
         name: host.name.clone(),
         code: status.code(),
