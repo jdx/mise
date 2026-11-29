@@ -238,9 +238,9 @@ fn validate_options(options: &str, line: &str, allow_unknown: bool) -> Result<()
                 abbreviate(line)
             );
         }
+        // sshd allows a trailing comma: the options end at the blank after it
         match rest.strip_prefix(',') {
-            Some(next) if !next.is_empty() => rest = next,
-            Some(_) => bail!("trailing comma in the options of: {}", abbreviate(line)),
+            Some(next) => rest = next,
             None if rest.is_empty() => {}
             None => bail!("malformed options in: {}", abbreviate(line)),
         }
@@ -1624,6 +1624,10 @@ mod tests {
             format!("{broken}{ED25519}\n")
         );
         assert!(parse_existing_line(&format!("future=\"x, y\",no-pty {ED25519}")).is_ok());
+        // sshd accepts a trailing comma after the last option
+        let trailing = format!("from=\"10.0.0.0/8\", {ED25519}\n{ECDSA} bamboo\n");
+        assert_eq!(parse_existing(&trailing).1, 0);
+        assert_eq!(ensure_content(Some(&trailing), &declared), trailing);
         assert!(parse_key_line(&format!("future-option {ED25519}")).is_err());
         // nothing missing: the file is left exactly as it is
         let same = format!("{ED25519} renamed comment\n{ECDSA}");
@@ -1696,7 +1700,6 @@ mod tests {
             "no-ptty",
             "from=10.0.0.0/8",
             "no-pty=\"x\"",
-            "no-pty,",
             "from=\"10.0.0.0/8",
         ] {
             assert!(
