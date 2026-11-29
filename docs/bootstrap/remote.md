@@ -406,6 +406,10 @@ For each host, mise:
 5. Runs `mise bootstrap` from the staged project or the adopted configuration.
    From the staged project, config search stops at the staging directory, so
    a `mise.toml` that another user left in the target's `/tmp` is not loaded.
+   Hooks and tasks start in the staged project, which only the SSH user can
+   read; see [Run commands as another account](#run-commands-as-another-account).
+   With `--adopt`, a real run starts them in the host's global configuration
+   directory instead.
 6. Removes the staging directory, even after a failed bootstrap, unless you
    pass `--keep-staging`.
 
@@ -414,3 +418,45 @@ nobody is at the terminal, mise sets `BatchMode=yes`, so a password prompt fails
 instead of hanging. In an attended terminal, the bootstrap gets a TTY, so SSH,
 sudo, confirmation, and `--prompt-secrets` prompts work. mise never relaxes
 OpenSSH's host-key checks.
+
+### Run commands as another account
+
+The staging directory is private to the SSH user (mode `0700`). Without
+`--adopt`, hooks and the `bootstrap` task start in the staged project inside
+it. With `--adopt`, a real run starts them in the host's global configuration
+directory, which is usually private to the SSH user as well. A command that a
+hook or task runs as another account, such as `sudo -u mise-ci ...`, starts in
+a directory that account cannot read. Many programs fail there. On macOS,
+`rustup-init` stops with:
+
+```text
+error: Unable to proceed. Could not locate working directory.: Permission denied (os error 13)
+```
+
+Change to a directory the other account can read before switching. In a hook,
+`cd` first:
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "cd / && sudo -u mise-ci -H rustup-init -y"
+```
+
+A task can set [`dir`](/tasks/task-configuration.html#dir) instead:
+
+```toml
+[tasks.bootstrap]
+dir = "/"
+run = "sudo -u mise-ci -H rustup-init -y"
+```
+
+A command that needs files from the project, such as a script the task runs,
+cannot read them as the other account either. Copy what it needs to a place
+that account can read, or run it as the SSH user.
+
+mise keeps the staging directory private on purpose. It sits in the host's
+shared `/tmp` and holds the staged configuration, the files it uses, a setup
+preview that can hold decrypted configuration, and whatever hooks and tasks
+write into the project while they run. Opening it to other accounts would
+open all of that to every account on the host, not only the one a command
+switches to. `--exclude` keeps files out of the archive, but it cannot cover
+what the bootstrap writes there.
