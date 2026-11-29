@@ -95,7 +95,7 @@ slow-timeout = { period = "5s", terminate-after = 4 }
 # brew shim walking a fake post-install, and a child whose pipes outlive its
 # deadline. On the self-hosted Mac minis every first exec of a new file is
 # checked by macOS (about 25ms each, against 4ms for a repeat), so they take
-# 0.15-0.3s on the Namespace runner but sometimes pass the 1s ceiling there.
+# 0.15-0.3s on the Namespace runner but sometimes pass 1s on the Mac minis.
 [[profile.ci.overrides]]
 filter = '(package(mise) & test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)) | (package(mise-system-packages) & test(brew::source::tests::shim_skips_macho_calls_in_post_install)) | (package(mise-util) & test(cmd::tests::test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed))'
 slow-timeout = { period = "500ms", terminate-after = 4 }
