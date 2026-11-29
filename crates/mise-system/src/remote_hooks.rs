@@ -100,12 +100,6 @@ impl ControllerHooks {
     ) -> Result<Self> {
         let mut hooks = Self::default();
         for (path, table) in tables {
-            for phase in table.unknown.keys() {
-                warn!(
-                    "[bootstrap.remote.hooks] in {} has an unknown phase '{phase}'; the phases are pre-run, post-run, pre-host, and post-host",
-                    path.display()
-                );
-            }
             for (phase, hook, list) in [
                 (Phase::PreRun, table.pre_run, &mut hooks.pre_run),
                 (Phase::PostRun, table.post_run, &mut hooks.post_run),
@@ -424,18 +418,23 @@ async fn run_command(
         // other hosts must not start while this one's cleanup runs
         note_interrupt(code);
         let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
-        // The signal is passed on (to the hook's group, when it has one), and
-        // the hook gets time to stop, with its commands, before a cleanup hook
-        // can start changing the same things.
+        // SIGTERM and SIGHUP are passed on (to the hook's group, when it has
+        // one). SIGINT is not: mise's Ctrl-C handler already passes it to
+        // every tracked child, this hook included, or knows the terminal's
+        // Ctrl-C reached it, and a second one can cut short its shutdown.
+        // Then the hook gets time to stop, with its commands, before a cleanup
+        // hook can start changing the same things.
         #[cfg(unix)]
         if let Some(pid) = pid {
             use nix::sys::signal::Signal;
             let signal = match code {
-                129 => Signal::SIGHUP,
-                143 => Signal::SIGTERM,
-                _ => Signal::SIGINT,
+                129 => Some(Signal::SIGHUP),
+                143 => Some(Signal::SIGTERM),
+                _ => None,
             };
-            mise_util::cmd::signal_child_tree(pid, signal);
+            if let Some(signal) = signal {
+                mise_util::cmd::signal_child_tree(pid, signal);
+            }
         }
         let stopped = tokio::time::timeout_at(deadline, &mut wait).await.is_ok();
         // the shell can exit before the commands it started
@@ -611,13 +610,6 @@ mod tests {
         assert!(
             toml::from_str::<RemoteHooksTomlConfig>("[post-run]\ncommand = \"echo\"\n").is_err()
         );
-    }
-
-    #[test]
-    fn unknown_phases_are_kept_apart() {
-        let table: RemoteHooksTomlConfig = toml::from_str(r#"pre_run = "echo""#).unwrap();
-        assert!(table.pre_run.is_none());
-        assert!(table.unknown.contains_key("pre_run"));
     }
 
     #[test]

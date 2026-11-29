@@ -48,7 +48,7 @@ pub struct RemoteTomlConfig {
 
 // Typed so that a malformed hook fails the config instead of being skipped: a
 // `post-run` that silently never runs could leave the fleet switched off. A
-// phase this mise does not know lands in `unknown`, and the run warns about it.
+// phase this mise does not know gets mise's unknown-key warning.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[schemars(extend("additionalProperties" = false))]
 pub struct RemoteHooksTomlConfig {
@@ -66,9 +66,6 @@ pub struct RemoteHooksTomlConfig {
     /// is `success` or `failure`
     #[serde(rename = "post-host")]
     pub post_host: Option<RemoteHookTomlConfig>,
-    #[serde(flatten)]
-    #[schemars(skip)]
-    pub unknown: IndexMap<String, toml::Value>,
 }
 
 // `"cmd"`, `["cmd", ...]` or `{ run = ..., description = "..." }`, like `[bootstrap.hooks]`.
@@ -120,9 +117,6 @@ impl RemoteHooksTomlConfig {
         merge(&mut self.post_run, lower.post_run);
         merge(&mut self.pre_host, lower.pre_host);
         merge(&mut self.post_host, lower.post_host);
-        for (phase, value) in lower.unknown {
-            self.unknown.entry(phase).or_insert(value);
-        }
     }
 }
 

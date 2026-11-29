@@ -430,8 +430,9 @@ group of its own, as task commands do, so mise signals and waits for every
 command in it; when mise itself runs inside a mise task, the hook stays in that
 task's group, so stopping the task stops the hook too. A hook
 that has the terminal stays in the terminal's process group so it can read
-input: a Ctrl-C there reaches its commands, but a signal sent only to mise is
-passed on to the hook's shell alone. Then the `post-host` hooks of hosts that had
+input: a Ctrl-C there reaches its commands, but a SIGTERM or SIGHUP sent only to
+mise is passed on to the hook's shell alone. Each hook gets one SIGINT per
+Ctrl-C, so a trap that cleans up is not cut short by a second one. Then the `post-host` hooks of hosts that had
 started and the `post-run` hook still run. Press Ctrl-C again to stop those
 too. A hook that is killed by one of those signals, or exits with 129,
 130, or 143, stops the run the same way.
