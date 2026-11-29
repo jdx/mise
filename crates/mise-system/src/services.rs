@@ -70,11 +70,6 @@ struct ServiceAction {
     dependency_changed: bool,
     notified: bool,
     active: bool,
-    /// The unit has `restart_when` and this action was not gated, because it
-    /// would not interrupt the unit when planned. If the unit is found
-    /// active after `daemon-reload`, the change waits for a later apply.
-    #[serde(default)]
-    hold_if_interrupting: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -296,7 +291,6 @@ impl ServiceRequest {
                 dependency_changed,
                 notified,
                 active: self.is_active(),
-                hold_if_interrupting: false,
             })),
             ResourceAction::Unknown if change.provides_unit && missing => Ok(Some(ServiceAction {
                 unit: self.unit.clone(),
@@ -308,7 +302,6 @@ impl ServiceRequest {
                 dependency_changed,
                 notified,
                 active: false,
-                hold_if_interrupting: false,
             })),
             ResourceAction::Unknown => bail!(
                 "refusing unsafe change to bootstrap service '{}'; inspect `mise bootstrap plan`",
@@ -375,7 +368,6 @@ impl ServiceRequest {
         })
     }
 
-    #[cfg(test)]
     fn commands_after_reload(&self, notified: bool) -> Result<Vec<Vec<String>>> {
         Ok(self
             .action_after_reload(notified)?
@@ -444,8 +436,10 @@ pub fn apply_with_notifications(
 ) -> Result<GatedServices> {
     let mut actions = vec![];
     let mut unknown = vec![];
-    // the check each action waits for, by unit, with the entry that set it
-    let mut gates: IndexMap<String, (String, crate::restart_gate::RestartWhen)> = IndexMap::new();
+    // the check each action waits for, by manager and unit, with the entry
+    // that set it
+    let mut gates: IndexMap<(bool, String), (String, crate::restart_gate::RestartWhen)> =
+        IndexMap::new();
     for request in requests {
         let change = notifications.change_for(request);
         let plan = request.plan_with_change(change);
@@ -453,23 +447,22 @@ pub fn apply_with_notifications(
             unknown.push(plan);
             continue;
         }
-        if let Some(mut action) = request.action(change)? {
-            if let Some(check) = &request.restart_when {
-                if action.interrupts() {
-                    if let Some((other, existing)) = gates.get(&action.unit)
-                        && existing != check
-                    {
-                        bail!(
-                            "services: '{other}' and '{}' both manage {} with a different \
-                             restart_when; give them the same check or remove one",
-                            request.name,
-                            action.unit
-                        );
-                    }
-                    gates.insert(action.unit.clone(), (request.name.clone(), check.clone()));
-                } else {
-                    action.hold_if_interrupting = true;
+        if let Some(action) = request.action(change)? {
+            if let Some(check) = &request.restart_when
+                && action.interrupts()
+            {
+                let key = (action.user, action.unit.clone());
+                if let Some((other, existing)) = gates.get(&key)
+                    && existing != check
+                {
+                    bail!(
+                        "services: '{other}' and '{}' both manage {} with a different \
+                         restart_when; give them the same check or remove one",
+                        request.name,
+                        action.unit
+                    );
                 }
+                gates.insert(key, (request.name.clone(), check.clone()));
             }
             actions.push(action);
         }
@@ -485,7 +478,7 @@ pub fn apply_with_notifications(
             }
         }
         for action in &actions {
-            if let Some((_, check)) = gates.get(&action.unit) {
+            if let Some((_, check)) = gates.get(&(action.user, action.unit.clone())) {
                 miseprintln!(
                     "wait {} before restarting {}",
                     check.describe(),
@@ -537,7 +530,7 @@ pub fn apply_with_notifications(
     // its check passes, after the others.
     let (gated, actions): (Vec<_>, Vec<_>) = actions
         .into_iter()
-        .partition(|action| gates.contains_key(&action.unit));
+        .partition(|action| gates.contains_key(&(action.user, action.unit.clone())));
     if !actions.is_empty() {
         apply_now(actions)?;
         info!("services: applied changes");
@@ -549,7 +542,7 @@ pub fn apply_with_notifications(
         .into_iter()
         .map(|action| crate::restart_gate::Gated {
             name: action.unit.clone(),
-            check: gates[&action.unit].1.clone(),
+            check: gates[&(action.user, action.unit.clone())].1.clone(),
             item: action,
         })
         .collect::<Vec<_>>();
@@ -619,20 +612,7 @@ fn apply_actions_with(
     for action in actions {
         let mut request = ServiceRequest::from_action(action);
         request.inspection = Some(inspect_service(systemctl, &request.unit, user));
-        let Some(refreshed) = request.action_after_reload(action.notified)? else {
-            continue;
-        };
-        if action.hold_if_interrupting && refreshed.interrupts() {
-            // it started after it was planned, so the change would interrupt
-            // it without its restart_when check
-            warn!(
-                "services: {} became active before it was changed; NOT restarted, a later apply \
-                 waits for its restart_when check",
-                action.unit
-            );
-            continue;
-        }
-        commands.push(refreshed.commands());
+        commands.push(request.commands_after_reload(action.notified)?);
     }
     for service_commands in commands {
         for command in service_commands {
@@ -870,43 +850,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn holds_a_change_that_would_interrupt_a_unit_that_started_after_planning() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("calls");
-        let systemctl = dir.path().join("systemctl");
-        // the unit was inactive when planned, and is active after the reload
-        std::fs::write(
-            &systemctl,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$2\" = show ]; then\n  printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\nNeedDaemonReload=no\\n'\nfi\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let action = |hold_if_interrupting| ServiceAction {
-            unit: "worker.service".to_string(),
-            state: ServiceState::Running,
-            enabled: true,
-            masked: false,
-            on_change: ServiceChangeAction::Restart,
-            user: true,
-            dependency_changed: true,
-            notified: true,
-            active: false,
-            hold_if_interrupting,
-        };
-        apply_actions_with(&systemctl, &[action(true)], true).unwrap();
-        let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(!calls.contains("restart"), "{calls}");
-        apply_actions_with(&systemctl, &[action(false)], true).unwrap();
-        let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(calls.contains("--user restart worker.service"), "{calls}");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn applies_a_user_unit_through_the_user_manager() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -931,7 +874,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            hold_if_interrupting: false,
         };
         apply_actions_with(&systemctl, &[action], true).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
@@ -1050,7 +992,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            hold_if_interrupting: false,
         };
         assert_eq!(
             masked.commands(),
@@ -1070,7 +1011,6 @@ mod tests {
             dependency_changed: false,
             notified: false,
             active: false,
-            hold_if_interrupting: false,
         };
         assert_eq!(
             running.commands(),
@@ -1085,7 +1025,6 @@ mod tests {
             dependency_changed: true,
             notified: true,
             active: true,
-            hold_if_interrupting: false,
             ..running
         };
         assert_eq!(

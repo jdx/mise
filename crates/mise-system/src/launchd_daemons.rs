@@ -474,18 +474,6 @@ async fn apply_one(
                         if !launchd::target_is_loaded(&request.target()).await? {
                             return Err(err);
                         }
-                        // Replacing it stops it, which waits for its check.
-                        if !checked
-                            && request.job.restart_when.is_some()
-                            && launchd::target_is_running(&request.target()).await?
-                        {
-                            bail!(
-                                "{err}\n{} was loaded by something else while it was applied, and \
-                                 is running; it is not replaced before its restart_when check \
-                                 passes, so apply again",
-                                request.target()
-                            );
-                        }
                         unload(request).await?;
                         launchctl_elevated(&args)?;
                     }
