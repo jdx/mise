@@ -842,7 +842,7 @@ exec "$MISE_BIN" tool-stub "$0" "$@"
         if paranoid {
             trust_check(&real_stub)?;
         }
-        let content = file::read_to_string(&real_stub)?;
+        let content = file::read_config_to_string(&real_stub)?;
         // The check above hashed the stub as it was then. The text used is this read, so that
         // is the text whose trust counts.
         if paranoid && !Settings::safe_mode() && !is_path_trusted_for_content(&real_stub, &content)
@@ -1036,7 +1036,7 @@ struct SidecarLock {
 /// resolved the version and platforms. Writing then would silently drop an edit saved during
 /// that wait, and would record lock data for text that was never checked.
 fn ensure_unchanged(path: &Path, checked: &str) -> Result<()> {
-    if file::read_to_string(path)? != checked {
+    if file::read_config_to_string(path)? != checked {
         bail!(
             "tool stub {} changed while it was being locked; nothing was written\n\
             hint: run the command again",
@@ -1249,6 +1249,28 @@ mod tests {
             err.to_string()
                 .contains("changed while it was being locked")
         );
+    }
+
+    /// The recheck runs with the lockfile lock held, so a pipe put at the stub's path must
+    /// fail it at once instead of holding the lock while it waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_the_stub_fails_the_check_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("t");
+        nix::unistd::mkfifo(
+            &stub,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ensure_unchanged(&stub, "version = \"1\"\n").is_err());
+        });
+        let failed = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("checking the stub blocked on a pipe");
+        assert!(failed);
     }
 
     #[test]
