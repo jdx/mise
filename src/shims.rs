@@ -1124,7 +1124,7 @@ async fn tracked_command_wrappers(
         // Tools may fail to resolve here (e.g. templates that need that
         // project's env); the explicit wrappers above are kept regardless.
         match cf.to_tool_request_set() {
-            Ok(set) => request_sets.push(set),
+            Ok(set) => request_sets.push((path, set)),
             Err(err) => {
                 debug!("ignoring tools of {}: {err:#}", display_path(path));
                 unknown.get_or_insert_with(|| path.clone());
@@ -1144,14 +1144,20 @@ async fn tracked_command_wrappers(
         .chain(
             request_sets
                 .iter()
-                .flat_map(|set| set.tools.values().flatten()),
+                .flat_map(|(_, set)| set.tools.values().flatten()),
         )
         .find(|tool| is_mbx(tool) && tool.is_os_supported());
-    for set in &request_sets {
+    for (path, set) in &request_sets {
         let own: Vec<&crate::toolset::ToolRequest> = set.tools.values().flatten().collect();
         let requests = own.iter().copied().chain(mbx_request);
+        // Its `mr-boxington` may come from a config this process cannot see, so
+        // whether it wants `cargo` is unknown.
         if let Err(err) = crate::config::command_wrapper::add_rust_wrapper(&mut out, requests) {
-            debug!("skipping tracked rust wrapper: {err:#}");
+            debug!(
+                "skipping tracked rust wrapper of {}: {err:#}",
+                display_path(path)
+            );
+            unknown.get_or_insert_with(|| (*path).clone());
         }
     }
     Ok(TrackedWrappers {
