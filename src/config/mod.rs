@@ -4892,6 +4892,7 @@ pub fn resolve_target_config_path(opts: ConfigPathOptions) -> Result<PathBuf> {
             config_file::absolutize_as_opened(path)?
         } else {
             config_file::refuse_parent_dir_out_of_link("write", path)?;
+            config_file::refuse_parent_dir_out_of_file_for_write(path)?;
             path.absolutize()?.to_path_buf()
         };
         if path.is_file() {

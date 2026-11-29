@@ -2250,13 +2250,7 @@ pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
                 if config_root::is_link(&resolved) {
                     resolved = std::fs::canonicalize(&resolved)?;
                 }
-                if resolved.exists() && !resolved.is_dir() {
-                    bail!(
-                        "{} is not a directory, so {} cannot be opened",
-                        style::display_path_escaped(&resolved),
-                        style::display_path_escaped(path)
-                    );
-                }
+                refuse_parent_dir_out_of_file(&resolved, path)?;
                 resolved.pop();
             }
             std::path::Component::CurDir => {}
@@ -2264,6 +2258,38 @@ pub fn absolutize_as_opened(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+/// Refuses to name `path` when the `..` that follows `dir` in it goes up from an existing file
+/// rather than a directory. The system fails to open such a path, so neither a read nor a write
+/// gives it the file the components spell with the `..` dropped.
+fn refuse_parent_dir_out_of_file(dir: &Path, path: &Path) -> Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        bail!(
+            "{} is not a directory, so {} cannot be opened",
+            style::display_path_escaped(dir),
+            style::display_path_escaped(path)
+        );
+    }
+    Ok(())
+}
+
+/// Refuses to write `path` when a `..` in it goes up from an existing file, as
+/// [`absolutize_as_opened`] refuses to read it. Run after [`refuse_parent_dir_out_of_link`], so
+/// no link is left before a `..` and each directory above one is the one its name gives.
+pub fn refuse_parent_dir_out_of_file_for_write(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                refuse_parent_dir_out_of_file(&prefix, path)?;
+                prefix.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => prefix.push(component),
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to write task script `script`, found in a task directory of config root `root`,
@@ -4446,5 +4472,12 @@ mod hashed_path_filename_tests {
                 "{path}: {err}"
             );
         }
+        // and a write refuses the same path through a plain file, while a `..` after a
+        // directory or a missing name is still fine
+        let err = refuse_parent_dir_out_of_file_for_write(&proj.join("plain/file.toml/../x.toml"))
+            .unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+        refuse_parent_dir_out_of_file_for_write(&proj.join("plain/../x.toml")).unwrap();
+        refuse_parent_dir_out_of_file_for_write(&proj.join("missing/../x.toml")).unwrap();
     }
 }
