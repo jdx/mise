@@ -353,13 +353,24 @@ impl RemoteHost {
     }
 }
 
+/// What one host's run gets besides the shared options, when several hosts run.
+#[derive(Debug, Default)]
+pub struct HostRun {
+    /// Prefix every output line with this, and run without a terminal on the
+    /// host: other hosts' output may be on the same screen.
+    pub prefix: Option<String>,
+    /// The checked sudo password, to answer the host's sudo with
+    pub sudo_password: Option<super::remote_sudo::Password>,
+}
+
 pub async fn run(
     host: &RemoteHost,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
+    fleet: HostRun,
 ) -> Result<()> {
-    run_inner(host, options, artifacts, repository).await
+    run_inner(host, options, artifacts, repository, fleet).await
 }
 
 /// Observe cancellation inside resource ownership, so cleanup can still be awaited.
@@ -382,8 +393,9 @@ pub async fn interruptible<T>(
 async fn run_inner(
     host: &RemoteHost,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
+    fleet: HostRun,
 ) -> Result<()> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
@@ -406,6 +418,7 @@ async fn run_inner(
         control_path: control_directory
             .as_ref()
             .map(|directory| directory.path().join("control")),
+        prefix: fleet.prefix,
     };
     info!("bootstrap remote {} ({})", host.name, host.destination());
     let mut staging = None;
@@ -424,6 +437,7 @@ async fn run_inner(
             options,
             artifacts,
             repository,
+            fleet.sudo_password,
         )
         .await
     })
@@ -507,8 +521,9 @@ async fn run_staged(
     tar: &Path,
     staging: &str,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
+    sudo_password: Option<super::remote_sudo::Password>,
 ) -> Result<()> {
     let project = format!("{staging}/project");
     let preview_setup = options.dry_run
@@ -532,6 +547,16 @@ async fn run_staged(
         Some(scope) => Some(start_relay(session, staging, scope.clone()).await?),
         None => None,
     };
+    // before the repository is installed, which can already need sudo
+    #[cfg(unix)]
+    let sudo = match sudo_password {
+        Some(password) => start_sudo_answers(session, staging, &mise, password).await?,
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if sudo_password.is_some() {
+        bail!("answering sudo on remote hosts requires Linux or macOS");
+    }
     let project = if let Some(repository) = repository {
         let bundle = format!("{staging}/repository.bundle");
         session
@@ -609,6 +634,10 @@ async fn run_staged(
         }
     }
     argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
+    #[cfg(unix)]
+    if let Some((_, env)) = &sudo {
+        argv.extend(env.iter().cloned());
+    }
     if repository.is_none() || preview_setup {
         // The staging directory sits in the target's shared /tmp, so config
         // search stops there: a mise.toml another user left above it is never
@@ -695,6 +724,126 @@ async fn start_relay(
     Ok(relay)
 }
 
+/// Set up the host to answer its sudo from `password` for the rest of the
+/// run (see [`super::remote_sudo`]): returns the server, which must live as
+/// long as the run, and the environment for the bootstrap. `None` when the
+/// host has no sudo.
+#[cfg(unix)]
+async fn start_sudo_answers(
+    session: &SshSession<'_>,
+    staging: &str,
+    mise: &str,
+    password: super::remote_sudo::Password,
+) -> Result<Option<(super::remote_sudo::PasswordServer, Vec<String>)>> {
+    use super::remote_sudo;
+    let located = session
+        .output_async(&["sh", "-c", remote_sudo::LOCATE_SCRIPT])
+        .await?;
+    let mut lines = located.lines();
+    let (Some(sudo), path) = (lines.next(), lines.next().unwrap_or_default()) else {
+        return Ok(None);
+    };
+    let setup = remote_sudo::remote_setup(staging, mise, sudo, path)?;
+    session
+        .status_async(&["sh", "-c", &setup.script], false)
+        .await?;
+    let server = remote_sudo::PasswordServer::start(&session.host.name, password)?;
+    let control = session
+        .control_path
+        .as_ref()
+        .ok_or_else(|| eyre!("answering sudo requires an owned SSH control connection"))?;
+    let status = tokio::process::Command::new(&session.ssh)
+        .kill_on_drop(true)
+        .arg("-S")
+        .arg(control)
+        .args(["-O", "forward", "-o", "ExitOnForwardFailure=yes", "-R"])
+        .arg(format!("{}:{}", setup.socket, server.socket().display()))
+        .arg(session.host.destination())
+        .stdout(Stdio::null())
+        .status()
+        .await?;
+    if !status.success() {
+        bail!("forwarding the sudo socket to {} failed", session.host.name);
+    }
+    Ok(Some((server, setup.env)))
+}
+
+/// Find out what `host`'s sudo needs and get its password up front
+/// ([`super::remote_sudo::prepare`]), over a connection of its own.
+pub async fn prepare_sudo(
+    host: &RemoteHost,
+    connect_timeout: u16,
+    source: &super::remote_sudo::PasswordSource,
+) -> Result<super::remote_sudo::Access> {
+    let session = SshSession {
+        relay: false,
+        ssh: mise_util::file::which_spawnable("ssh")
+            .ok_or_else(|| eyre!("required command 'ssh' not found"))?,
+        host,
+        connect_timeout,
+        control_path: None,
+        prefix: None,
+    };
+    let probe = SshSudoProbe(&session);
+    interruptible(super::remote_sudo::prepare(
+        &probe,
+        &host.name,
+        &host.destination(),
+        source,
+        console::user_attended_stderr(),
+    ))
+    .await
+}
+
+struct SshSudoProbe<'a>(&'a SshSession<'a>);
+
+impl super::remote_sudo::SudoProbe for SshSudoProbe<'_> {
+    async fn passwordless(&self) -> Result<bool> {
+        let args = self.0.args(
+            false,
+            &["sh", "-c", super::remote_sudo::PASSWORDLESS_SCRIPT],
+        );
+        let status = tokio::process::Command::new(&self.0.ssh)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(255) | None => bail!("could not connect to {}", self.0.host.name),
+            Some(_) => Ok(false),
+        }
+    }
+
+    async fn accepts(&self, password: &str) -> Result<bool> {
+        use tokio::io::AsyncWriteExt as _;
+        let args = self.0.args(false, super::remote_sudo::CHECK_PASSWORD_ARGV);
+        let mut child = tokio::process::Command::new(&self.0.ssh)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        // sudo exits without reading when it is misconfigured; that shows in
+        // its status, not here
+        let _ = stdin
+            .write_all(super::remote_sudo::password_input(password).as_bytes())
+            .await;
+        drop(stdin);
+        let status = child.wait().await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(255) | None => bail!("could not connect to {}", self.0.host.name),
+            Some(_) => Ok(false),
+        }
+    }
+}
+
 #[cfg(unix)]
 pub async fn ssh(
     host: &RemoteHost,
@@ -711,6 +860,7 @@ pub async fn ssh(
         relay: true,
         connect_timeout: 10,
         control_path: Some(directory.path().join("control")),
+        prefix: None,
     };
     let mut staging = None;
     let result = interruptible(async {
@@ -731,7 +881,7 @@ pub async fn ssh(
             staging,
             &project,
             false,
-            &mut RemoteArtifactResolver::default(),
+            &tokio::sync::Mutex::new(RemoteArtifactResolver::default()),
         )
         .await?;
         let _relay = start_relay(&session, staging, scope).await?;
@@ -1178,7 +1328,7 @@ async fn provision_mise(
     staging: &str,
     project: &str,
     dry_run: bool,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
 ) -> Result<String> {
     if let Some(remote_mise) = &session.host.remote_mise {
         let remote_mise = resolve_configured_remote_mise(session, remote_mise, project)
@@ -1243,7 +1393,11 @@ async fn provision_mise(
         if local_incompatibility.is_none() {
             local
         } else {
+            // one download serves every host of the platform, so hosts
+            // running at the same time wait for the first
             artifacts
+                .lock()
+                .await
                 .resolve(&platform, &local)
                 .await
                 .wrap_err_with(|| {
@@ -2255,10 +2409,16 @@ struct SshSession<'a> {
     host: &'a RemoteHost,
     connect_timeout: u16,
     control_path: Option<PathBuf>,
+    /// Prefix every line of a command's output with this, and never give the
+    /// host the terminal: other hosts may be writing to it too
+    prefix: Option<String>,
 }
 
 impl SshSession<'_> {
     async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
+        if let Some(prefix) = &self.prefix {
+            return self.prefixed_status_async(remote_argv, prefix).await;
+        }
         let mut command = tokio::process::Command::new(&self.ssh);
         command.args(self.args(tty, remote_argv)).kill_on_drop(true);
         #[cfg(unix)]
@@ -2270,6 +2430,40 @@ impl SshSession<'_> {
         }
         Ok(())
     }
+    /// [`Self::status_async`] with no terminal and no input, each output line
+    /// prefixed.
+    async fn prefixed_status_async(&self, remote_argv: &[&str], prefix: &str) -> Result<()> {
+        use super::remote_fleet::{Stream, copy_prefixed};
+        let mut child = tokio::process::Command::new(&self.ssh)
+            .args(self.args(false, remote_argv))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (out, err, status) = tokio::join!(
+            copy_prefixed(stdout, prefix, Stream::Stdout),
+            copy_prefixed(stderr, prefix, Stream::Stderr),
+            child.wait(),
+        );
+        out?;
+        err?;
+        let status = status?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            if let Some(signal) = status.signal() {
+                return Err(mise_util::exit::request(128 + signal));
+            }
+        }
+        if !status.success() {
+            return Err(mise_util::exit::request(status.code().unwrap_or(255)));
+        }
+        Ok(())
+    }
+
     fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
@@ -2634,6 +2828,7 @@ mod tests {
             host: &host,
             connect_timeout: 5,
             control_path: None,
+            prefix: None,
         };
         for (script, limit_hit) in [
             ("head -c 3000000 /dev/zero", true),

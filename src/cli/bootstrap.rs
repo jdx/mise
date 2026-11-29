@@ -1269,6 +1269,10 @@ struct BootstrapComposeStatus {
         help = "Bootstrap every inventory host and stop at the first failure"
     ),
     example(
+        "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2",
+        help = "Ask each host's sudo password up front, then run four hosts at a time"
+    ),
+    example(
         "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise",
         help = "Leave mise installed on the host after the run"
     ),
@@ -1289,6 +1293,16 @@ struct BootstrapRemote {
     /// Select every inventory host
     #[usage(long)]
     all: bool,
+
+    /// Ask for each target's sudo password once, before anything changes there
+    ///
+    /// mise checks each target's sudo first. For a target whose sudo needs a
+    /// password, it asks here, one target at a time, checks the password on
+    /// the target, and then answers every sudo of that target's run with it:
+    /// hooks, steps, and task commands. Targets whose sudo needs no password
+    /// are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+    #[usage(long, conflicts = "sudo_askpass")]
+    ask_sudo_password: bool,
 
     /// Shell command, run on each target, that installs mise and puts it on PATH
     #[usage(
@@ -1314,8 +1328,8 @@ struct BootstrapRemote {
     #[usage(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 
-    /// Stop after the first failed target
-    #[usage(long)]
+    /// Stop after the first failed target (the same as `--max-failures 1`)
+    #[usage(long, conflicts = "max_failures")]
     fail_fast: bool,
 
     /// Overwrite files on each target that conflict with whole-file dotfile entries
@@ -1355,6 +1369,13 @@ struct BootstrapRemote {
     #[usage(long)]
     keep_staging: bool,
 
+    /// Start no more targets once this many have failed
+    ///
+    /// Targets already running finish. Without it, every selected target runs
+    /// whatever happens to the others.
+    #[usage(long, value_name = "N")]
+    max_failures: Option<usize>,
+
     /// Upload this local mise executable, for platforms without an official release binary
     #[usage(
         long,
@@ -1380,6 +1401,13 @@ struct BootstrapRemote {
         conflicts = "skip"
     )]
     only: Vec<BootstrapPartArg>,
+
+    /// Run up to this many targets at the same time
+    ///
+    /// Targets start in inventory order. With more than one target, each output
+    /// line starts with the target's name.
+    #[usage(long, value_name = "N", default_value_t = 1, default = "1")]
+    parallel: usize,
 
     /// SSH port, overriding the inventory and SSH config
     #[usage(long)]
@@ -1415,6 +1443,15 @@ struct BootstrapRemote {
     /// OpenSSH `-o` option; repeat for multiple options
     #[usage(long, value_name = "OPTION")]
     ssh_option: Vec<String>,
+
+    /// Shell command, run here, that prints a target's sudo password
+    ///
+    /// Like `--ask-sudo-password`, but for runs without a terminal: the command
+    /// runs once for each target whose sudo needs a password, with
+    /// `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION`
+    /// to its `[user@]host`, and the first line it prints is the password.
+    #[usage(long, value_name = "COMMAND")]
+    sudo_askpass: Option<String>,
 
     /// Select configured hosts with this tag; repeat to match any tag
     #[usage(long, value_name = "TAG")]
@@ -4613,6 +4650,18 @@ impl BootstrapRemote {
         if self.connect_timeout == 0 {
             bail!("--connect-timeout must be greater than zero");
         }
+        let fleet = remote_schedule(self.parallel, self.max_failures, self.fail_fast)?;
+        let attended = console::user_attended_stderr();
+        let sudo_source = if self.ask_sudo_password {
+            Some(system::remote_sudo::PasswordSource::Prompt)
+        } else {
+            self.sudo_askpass
+                .clone()
+                .map(system::remote_sudo::PasswordSource::Command)
+        };
+        if sudo_source.is_some() && !cfg!(unix) {
+            bail!("answering sudo on remote hosts requires Linux or macOS");
+        }
         let config = Config::get().await?;
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
@@ -4634,6 +4683,14 @@ impl BootstrapRemote {
             bail!(
                 "select a remote target by name, --tag, or --all (configured: {})",
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if self.prompt_secrets
+            && selected.len() > 1
+            && (fleet.parallel > 1 || sudo_source.is_some())
+        {
+            bail!(
+                "--prompt-secrets needs the terminal on each target; with several targets, it cannot be combined with --parallel, --ask-sudo-password, or --sudo-askpass"
             );
         }
 
@@ -4695,7 +4752,6 @@ impl BootstrapRemote {
                 configuration_errors.join("\n  ")
             );
         }
-        let mut failures = vec![];
         let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
@@ -4712,27 +4768,86 @@ impl BootstrapRemote {
         } else {
             None
         };
-        let mut artifacts = system::remote::RemoteArtifactResolver::default();
-        for host in selected.values() {
-            if let Err(error) =
-                system::remote::run(host, &options, &mut artifacts, repository.as_ref()).await
-            {
-                if matches!(
-                    crate::exit::requested_exit_code(&error),
-                    Some(129 | 130 | 143)
-                ) {
-                    return Err(error);
+        let hosts = selected.values().collect::<Vec<_>>();
+        let several = hosts.len() > 1;
+        // other hosts may write to the screen at the same time, a password
+        // answers sudo, or nobody is there: the hosts do not get the terminal
+        let prefixed = several && (fleet.parallel > 1 || !attended || sudo_source.is_some());
+        let mut passwords = Vec::with_capacity(hosts.len());
+        for host in &hosts {
+            passwords.push(std::sync::Mutex::new(match &sudo_source {
+                // a dry run changes nothing, so it needs no sudo
+                Some(source) if !self.dry_run => {
+                    match system::remote::prepare_sudo(host, self.connect_timeout, source).await {
+                        Ok(system::remote_sudo::Access::Password(password)) => Ok(Some(password)),
+                        Ok(system::remote_sudo::Access::NoPassword) => Ok(None),
+                        Err(error) if is_interrupt(&error) => return Err(error),
+                        // the host fails when its turn comes, like any other failure
+                        Err(error) => Err(error),
+                    }
                 }
-                error!("remote bootstrap failed on {}: {error:#}", host.name);
-                failures.push(format!("{}: {error:#}", host.name));
-                if self.fail_fast {
-                    break;
-                }
-            }
+                _ => Ok(None),
+            }));
         }
+        let names = hosts
+            .iter()
+            .map(|host| host.name.clone())
+            .collect::<Vec<_>>();
+        let width = system::remote_fleet::prefix_width(names.iter().map(String::as_str));
+        let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
+        let outcomes = system::remote_fleet::run_hosts(&names, fleet, is_interrupt, |index| {
+            let host = hosts[index];
+            let password = std::mem::replace(&mut *passwords[index].lock().unwrap(), Ok(None));
+            let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
+            async move {
+                let result = match password {
+                    Ok(sudo_password) => {
+                        let run = system::remote::HostRun {
+                            prefix: prefixed
+                                .then(|| system::remote_fleet::host_prefix(&host.name, width)),
+                            sudo_password,
+                        };
+                        system::remote::run(host, options, artifacts, repository, run).await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = &result
+                    && !is_interrupt(error)
+                {
+                    error!("remote bootstrap failed on {}: {error:#}", host.name);
+                }
+                result
+            }
+        })
+        .await?;
+        if several {
+            let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
+            for row in system::remote_fleet::summary_rows(&outcomes, |()| None) {
+                table.add_row(row.to_vec());
+            }
+            table.print()?;
+        }
+        let failures = outcomes
+            .iter()
+            .filter_map(|outcome| match &outcome.result {
+                system::remote_fleet::HostResult::Failed(error) => {
+                    Some(format!("{}: {error}", outcome.name))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let skipped = outcomes
+            .iter()
+            .filter(|outcome| outcome.result == system::remote_fleet::HostResult::Skipped)
+            .count();
         if !failures.is_empty() {
+            let skipped = if skipped > 0 {
+                format!(" ({skipped} target(s) not started)")
+            } else {
+                String::new()
+            };
             bail!(
-                "remote bootstrap failed on {} target(s):\n  {}",
+                "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
             );
@@ -4740,6 +4855,35 @@ impl BootstrapRemote {
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }
+}
+
+/// An exit the user asked for (Ctrl-C, TERM, HUP): it ends the whole run
+/// instead of counting as one host's failure.
+fn is_interrupt(error: &eyre::Report) -> bool {
+    matches!(
+        crate::exit::requested_exit_code(error),
+        Some(129 | 130 | 143)
+    )
+}
+
+/// The schedule `--parallel`, `--max-failures`, and `--fail-fast` ask for.
+fn remote_schedule(
+    parallel: usize,
+    max_failures: Option<usize>,
+    fail_fast: bool,
+) -> Result<system::remote_fleet::Schedule> {
+    if parallel == 0 {
+        bail!("--parallel must be at least 1");
+    }
+    if max_failures == Some(0) {
+        bail!(
+            "--max-failures must be at least 1; use --max-failures 1 to stop at the first failure"
+        );
+    }
+    Ok(system::remote_fleet::Schedule {
+        parallel,
+        max_failures: if fail_fast { Some(1) } else { max_failures },
+    })
 }
 
 fn select_remote_inventory(
@@ -7085,11 +7229,26 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        bootstrap_from_child_args, parse_adopt_source, select_remote_inventory, unapply_child_args,
-        validate_config_dir_arg,
+        bootstrap_from_child_args, parse_adopt_source, remote_schedule, select_remote_inventory,
+        unapply_child_args, validate_config_dir_arg,
     };
     use crate::cli::{Cli, Commands};
     use crate::system::remote;
+
+    #[test]
+    fn remote_schedule_reads_parallel_and_failure_limits() {
+        let schedule = remote_schedule(1, None, false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (1, None));
+        let schedule = remote_schedule(4, Some(2), false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (4, Some(2)));
+        // --fail-fast is --max-failures 1
+        assert_eq!(
+            remote_schedule(1, None, true).unwrap().max_failures,
+            Some(1)
+        );
+        assert!(remote_schedule(0, None, false).is_err());
+        assert!(remote_schedule(1, Some(0), false).is_err());
+    }
 
     #[test]
     fn unavailable_defaults_json_retains_configured_entries() {
