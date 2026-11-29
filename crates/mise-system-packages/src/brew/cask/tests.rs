@@ -11859,6 +11859,10 @@ fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
     std::fs::write(contents.join("MacOS/WhatsApp"), "")?;
     std::fs::write(contents.join("Info.plist"), "")?;
     std::os::unix::fs::symlink("MacOS/WhatsApp", contents.join("link"))?;
+    // A link out of the tree must not carry the chmod to its target.
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, "")?;
+    std::os::unix::fs::symlink(&outside, contents.join("escape"))?;
     let set = |path: &Path, mode: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     };
@@ -11872,6 +11876,7 @@ fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
     }
     set(&contents.join("MacOS/WhatsApp"), 0o777)?;
     set(&contents.join("Info.plist"), 0o664)?;
+    set(&outside, 0o666)?;
 
     clear_shared_write_bits(&root)?;
 
@@ -11893,6 +11898,7 @@ fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
     assert_eq!(mode(&contents)?, 0o755);
     assert_eq!(mode(&contents.join("MacOS/WhatsApp"))?, 0o755);
     assert_eq!(mode(&contents.join("Info.plist"))?, 0o644);
+    assert_eq!(mode(&outside)?, 0o666);
     Ok(())
 }
 
@@ -11905,6 +11911,9 @@ fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = tmp.path().join("WhatsApp.app");
     file::create_dir_all(app.join("Contents"))?;
+    // Fixed modes, so the result does not depend on the process umask.
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o755))?;
     assert_eq!(
         unreadable_app_version_reason(&app),
         "skipped: installed app version is unreadable"
