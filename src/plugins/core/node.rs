@@ -1,5 +1,6 @@
 use crate::args::BackendArg;
 use crate::backend::VersionInfo;
+use crate::backend::static_helpers::{is_lock_url, lock_url, resolve_lock_url, with_login_of};
 use crate::backend::{
     Backend, VersionCacheManager, normalize_idiomatic_contents, platform_target::PlatformTarget,
 };
@@ -216,10 +217,12 @@ impl NodePlugin {
         }
         ctx.pr.next_operation();
         ctx.pr.set_message(format!("extract {tarball_name}"));
-        file::remove_all(&opts.build_dir)?;
+        let staging = opts.staging_dir();
+        file::remove_all(staging)?;
+        file::create_dir_all(staging)?;
         file::untar(
             &opts.source_tarball_path,
-            opts.build_dir.parent().unwrap(),
+            staging,
             ExtractionFormat::TarGz,
             &ExtractOptions {
                 pr: Some(ctx.pr.as_ref()),
@@ -230,6 +233,8 @@ impl NodePlugin {
         self.exec_configure(ctx, opts, tv)?;
         self.exec_make(ctx, opts, tv)?;
         self.exec_make_install(ctx, opts, tv)?;
+        // `always_keep_download` keeps the source tarball, not the build tree made from it
+        file::remove_all(staging)?;
         Ok(())
     }
 
@@ -248,10 +253,9 @@ impl NodePlugin {
             return Ok(());
         }
         let patches = plugins::core::fetch_patch_contents(&sources).await?;
-        file::create_dir_all(&*env::MISE_TMP_DIR)?;
         for (source, patch) in sources.iter().zip(patches) {
             ctx.pr.set_message(format!("patch {source}"));
-            let patch_file = env::MISE_TMP_DIR.join(format!(
+            let patch_file = opts.staging_dir().join(format!(
                 "node-v{}-{}.patch",
                 opts.version,
                 hash::hash_to_str(source)
@@ -284,6 +288,12 @@ impl NodePlugin {
         let settings = Settings::get();
         let platform_key = self.get_platform_key();
         let tarball_name = local.file_name().unwrap().to_string_lossy().to_string();
+        // A lockfile that is not trusted, or one written without URLs, keeps a checksum
+        // without its URL. mise then downloads from the mirror, locked or not, and the
+        // kept checksum still pins the file.
+        let pinned_by_checksum = tv.lock_platforms.get(&platform_key).is_some_and(|info| {
+            info.is_pinned_without_url() && info.install.as_deref() == lockfile_install
+        });
         if local.exists() {
             ctx.pr.set_message(format!("cached {tarball_name}"));
         } else {
@@ -294,7 +304,7 @@ impl NodePlugin {
                 .lock_platforms
                 .get(&platform_key)
                 .filter(|info| {
-                    info.url.as_deref() == Some(url.as_str())
+                    (is_lock_url(info.url.as_deref(), url.as_str()) || pinned_by_checksum)
                         && info.install.as_deref() == lockfile_install
                 })
                 .and_then(|info| info.pin_checksum().cloned());
@@ -302,24 +312,33 @@ impl NodePlugin {
                 .await?;
         }
         ctx.pr.next_operation();
-        let url = url.to_string();
+        // The lockfile names the archive without the login of `node.mirror_url`.
+        let url = lock_url(url.as_str());
+        // A checksum that lost its URL pins the bytes but does not say Node.js
+        // published them: its URL never matches, so SHASUMS256.txt and its
+        // signature are checked as they are without a lockfile.
         let needs_checksum = settings.node.verify
             && tv
                 .lock_platforms
                 .get(&platform_key)
                 .map(|platform_info| {
                     platform_info.checksum.is_none()
-                        || platform_info.url.as_deref() != Some(url.as_str())
+                        || !is_lock_url(platform_info.url.as_deref(), &url)
                         || platform_info.install.as_deref() != lockfile_install
                 })
                 .unwrap_or(true);
+        if needs_checksum && pinned_by_checksum {
+            // The published checksum replaces the pin below, so compare the pin first.
+            self.verify_checksum(ctx, tv, local)?;
+        }
         let checksum = if needs_checksum {
             Some(self.get_checksum(ctx, tv, local, version).await?)
         } else {
             None
         };
         let platform_info = tv.lock_platforms.entry(platform_key).or_default();
-        let artifact_changed = platform_info.url.as_deref() != Some(url.as_str())
+        let artifact_changed = (!is_lock_url(platform_info.url.as_deref(), &url)
+            && !pinned_by_checksum)
             || platform_info.install.as_deref() != lockfile_install;
         if artifact_changed {
             platform_info.checksum = None;
@@ -418,7 +437,12 @@ impl NodePlugin {
         let shasums_url = self.shasums_url(v, tarball_name)?;
         let sig_url = format!("{shasums_url}.sig");
         if let Err(e) = HTTP
-            .download_file(sig_url, &sig_file, Some(ctx.pr.as_ref()))
+            .download_file_limited(
+                sig_url,
+                &sig_file,
+                gpg::MAX_SIGNATURE_BYTES,
+                Some(ctx.pr.as_ref()),
+            )
             .await
         {
             if matches!(http::error_code(&e), Some(404)) {
@@ -632,6 +656,14 @@ impl Backend for NodePlugin {
         &self.ba
     }
 
+    fn option_spec(&self) -> Option<crate::backend::OptionSpec> {
+        Some(crate::backend::OptionSpec::warn_only(&[]))
+    }
+
+    fn resolves_locked_url_from_checksum(&self) -> bool {
+        true
+    }
+
     async fn security_info(&self) -> Vec<crate::backend::SecurityFeature> {
         use crate::backend::SecurityFeature;
 
@@ -717,6 +749,8 @@ impl Backend for NodePlugin {
     async fn _parse_idiomatic_file(&self, path: &Path) -> Result<Vec<String>> {
         let contents = file::read_to_string(path)?;
         let body = normalize_idiomatic_contents(&contents);
+        // Counted before any version is allocated: the file can be megabytes of short lines.
+        crate::config::config_file::ensure_tool_request_count(path, body.lines().count())?;
 
         let versions = body
             .lines()
@@ -946,18 +980,22 @@ impl Backend for NodePlugin {
         // Fetch SHASUMS256.txt to get checksum without downloading the tarball.
         // If the file is absent from SHASUMS in fallback mode, lock the source
         // compile outcome instead of recording a binary URL that install would 404.
-        let checksum = match self.resolve_shasum(&mirror, version, &filename).await {
+        let mut checksum = match self.resolve_shasum(&mirror, version, &filename).await {
             Ok(Some(shasum)) => Some(shasum),
             Ok(None) => {
                 if node_compile != Some(false) && target.os_name() != "windows" {
                     return self.resolve_source_lock_info(version).await;
                 }
-                debug!(
-                    "precompiled node archive {filename} not found in {} and compilation is disabled",
-                    mirror.join(&format!("v{version}/SHASUMS256.txt"))?
-                );
-                return Ok(PlatformInfo::default());
+                // No binary and no source build to fall back on: `mise lock`
+                // lists the platform in `unsupported_platforms`.
+                return Err(eyre::Report::new(crate::errors::Error::UnsupportedTarget(
+                    format!(
+                        "precompiled node archive {filename} not found in {} and compilation is disabled",
+                        lock_url(mirror.join(&format!("v{version}/SHASUMS256.txt"))?.as_str())
+                    ),
+                )));
             }
+            Err(e) if lock_needs_shasum(&settings) => return Err(e),
             Err(e) => {
                 debug!(
                     "Failed to fetch SHASUMS from {}: {e}",
@@ -967,8 +1005,11 @@ impl Backend for NodePlugin {
             }
         };
 
+        let download_url = crate::lockfile::LoginUrl::of(url.as_str());
+        let url = resolve_lock_url(url.as_str(), None, &mut checksum).await?;
         Ok(PlatformInfo {
-            url: Some(url.to_string()),
+            url: Some(url),
+            download_url,
             checksum,
             size: None,
             url_api: None,
@@ -986,8 +1027,13 @@ impl NodePlugin {
         let url = mirror
             .join(&format!("v{version}/{filename}"))
             .map_err(|e| eyre::eyre!("Failed to construct Node.js source URL: {e}"))?;
-        let checksum = match self.resolve_shasum(&mirror, version, &filename).await {
+        let mut checksum = match self.resolve_shasum(&mirror, version, &filename).await {
+            Ok(None) if lock_needs_shasum(&settings) => bail!(
+                "{filename} not found in {}",
+                mirror.join(&format!("v{version}/SHASUMS256.txt"))?
+            ),
             Ok(checksum) => checksum,
+            Err(e) if lock_needs_shasum(&settings) => return Err(e),
             Err(e) => {
                 debug!(
                     "Failed to fetch source SHASUMS from {}: {e}",
@@ -997,10 +1043,13 @@ impl NodePlugin {
             }
         };
 
+        let download_url = crate::lockfile::LoginUrl::of(url.as_str());
+        let url = resolve_lock_url(url.as_str(), None, &mut checksum).await?;
         Ok(PlatformInfo {
             install: Some("source".to_string()),
             checksum,
-            url: Some(url.to_string()),
+            url: Some(url),
+            download_url,
             ..Default::default()
         })
     }
@@ -1026,9 +1075,17 @@ impl NodePlugin {
     }
 
     /// `verify_with_gpg` for the `SHASUMS256.txt` that `mise lock` holds in memory. On an
-    /// error the caller locks the artifact without a checksum, so the install that follows
-    /// checks the signature itself and fails the same way.
+    /// error the caller fails the platform when the lock would otherwise hash the download
+    /// (`lock_needs_shasum`). In `merge` mode it locks the artifact without a checksum, so the
+    /// install that follows checks the signature itself and fails the same way.
     async fn verify_shasums_with_gpg(&self, shasums_url: &Url, shasums: &str) -> Result<()> {
+        // unofficial-builds signs nothing, and `mise lock` records its musl entries from any
+        // host, so a warning here would print on every lock with nothing to act on. An
+        // install from it still warns (`missing_signature`).
+        if !publishes_signatures(shasums_url) {
+            debug!("{shasums_url} is not signed, skipping signature verification");
+            return Ok(());
+        }
         // `mise lock` asks once per target platform; fetch and check each signature once.
         static VERIFIED: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
         let mut verified = VERIFIED.get_or_init(Default::default).lock().await;
@@ -1037,8 +1094,19 @@ impl NodePlugin {
         if verified.get(&key) == Some(&digest) {
             return Ok(());
         }
-        let result = match HTTP.get_bytes(format!("{shasums_url}.sig")).await {
-            Ok(signature) => gpg::verify_node(shasums.as_bytes(), signature.as_ref()),
+        let sig_dir = tempfile::tempdir()?;
+        let sig_file = sig_dir.path().join("SHASUMS256.txt.sig");
+        let result = match HTTP
+            .download_file_limited(
+                format!("{shasums_url}.sig"),
+                &sig_file,
+                gpg::MAX_SIGNATURE_BYTES,
+                None,
+            )
+            .await
+        {
+            Ok(()) => file::read(&sig_file)
+                .and_then(|signature| gpg::verify_node(shasums.as_bytes(), &signature)),
             Err(e) if matches!(http::error_code(&e), Some(404)) => missing_signature(shasums_url),
             Err(e) => Err(e),
         };
@@ -1100,7 +1168,6 @@ impl NodePlugin {
     }
 }
 
-#[derive(Debug)]
 struct BuildOpts {
     version: String,
     path: Vec<PathBuf>,
@@ -1117,7 +1184,36 @@ struct BuildOpts {
     binary_tarball_url: Url,
 }
 
+/// The URLs are written as text: `Url`'s own `Debug` prints the mirror login
+/// as separate fields, which the logger cannot tell from other text, while in
+/// a URL it redacts it.
+impl std::fmt::Debug for BuildOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuildOpts")
+            .field("version", &self.version)
+            .field("path", &self.path)
+            .field("install_path", &self.install_path)
+            .field("build_dir", &self.build_dir)
+            .field("configure_cmd", &self.configure_cmd)
+            .field("make_cmd", &self.make_cmd)
+            .field("make_install_cmd", &self.make_install_cmd)
+            .field("source_tarball_name", &self.source_tarball_name)
+            .field("source_tarball_path", &self.source_tarball_path)
+            .field("source_tarball_url", &self.source_tarball_url.as_str())
+            .field("binary_tarball_name", &self.binary_tarball_name)
+            .field("binary_tarball_path", &self.binary_tarball_path)
+            .field("binary_tarball_url", &self.binary_tarball_url.as_str())
+            .finish()
+    }
+}
+
 impl BuildOpts {
+    /// The directory the source tarball is extracted into, which holds the build tree and the
+    /// patches applied to it and nothing else.
+    fn staging_dir(&self) -> &Path {
+        self.build_dir.parent().unwrap()
+    }
+
     async fn new(ctx: &InstallContext, tv: &ToolVersion) -> Result<Self> {
         let v = &tv.version;
         let install_path = tv.install_path();
@@ -1130,6 +1226,7 @@ impl BuildOpts {
         let binary_tarball_name = format!("{slug}.tar.gz");
 
         let settings = Settings::get();
+        let mirror = settings.node.mirror_url();
         let default_binary_tarball_url = mirror_url_for(&settings.node, &binary_tarball_name)
             .join(&format!("v{v}/{binary_tarball_name}"))?;
         let platform_key = Platform::current().to_key();
@@ -1147,6 +1244,7 @@ impl BuildOpts {
                 .and_then(|pi| pi.url.as_deref())
                 .map(Url::parse)
                 .transpose()?
+                .map(|url| with_login_of(url, &mirror))
                 .unwrap_or(default_binary_tarball_url)
         };
         let binary_tarball_name = binary_tarball_url
@@ -1164,6 +1262,12 @@ impl BuildOpts {
                 .and_then(|pi| pi.url.as_deref())
                 .map(Url::parse)
                 .transpose()?
+                .map(|url| with_login_of(url, &mirror))
+                .or_else(|| {
+                    locked_platform_info
+                        .filter(|pi| pi.is_pinned_without_url())
+                        .map(|_| default_source_tarball_url.clone())
+                })
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "Invalid lockfile entry for node@{v} on platform {platform_key}: install = \"source\" requires url"
@@ -1181,7 +1285,7 @@ impl BuildOpts {
         Ok(Self {
             version: v.clone(),
             path: ctx.ts.list_paths(&ctx.config).await,
-            build_dir: env::MISE_TMP_DIR.join(format!("node-v{v}")),
+            build_dir: source_build_dir(&tv.cache_path(), v),
             configure_cmd: settings.node.configure_cmd(&install_path),
             make_cmd: settings.node.make_cmd(),
             make_install_cmd: settings.node.make_install_cmd(),
@@ -1239,6 +1343,17 @@ fn publishes_signatures(shasums_url: &Url) -> bool {
     shasums_url.host_str() != unofficial.host_str()
 }
 
+/// Whether `mise lock` fails a platform whose checksum `SHASUMS256.txt` did not give.
+///
+/// `lockfile_mode = "generate"` completes an entry that has a URL and no checksum by hashing
+/// what the URL serves, and an install that finds a checksum in the lockfile does not fetch
+/// `SHASUMS256.txt` or its signature. Such an entry would pin a download that the install
+/// refuses. In `merge` mode the entry stays without a checksum and the install verifies the
+/// download itself; with `node.verify = false` the install does not verify it either.
+fn lock_needs_shasum(settings: &Settings) -> bool {
+    settings.node.verify && settings.generate_lockfiles()
+}
+
 fn node_flavor_not_found_message(opts: &BuildOpts) -> Option<String> {
     let settings = Settings::get();
     let flavor = settings.node.flavor.as_deref()?;
@@ -1282,6 +1397,19 @@ fn slug(v: &str) -> String {
     } else {
         format!("node-v{v}-{}-{}", os(), arch(&settings))
     }
+}
+
+/// Where a source build of `v` is extracted and compiled: under the version's cache directory,
+/// which only this user writes to and which every install of the version clears. `MISE_TMP_DIR`
+/// defaults to a fixed name in the system temporary directory, where whoever created it first
+/// can swap the tree between build steps.
+///
+/// Not the download directory: a download is saved there under the last segment of its URL,
+/// which a locked URL can make anything, so any name for the build tree there could be that of
+/// a kept download, which clearing the tree would delete, and a tree a failed build left could
+/// pass for a download.
+fn source_build_dir(cache_path: &Path, v: &str) -> PathBuf {
+    cache_path.join("source-build").join(format!("node-v{v}"))
 }
 
 fn source_tarball_name(v: &str) -> String {
@@ -1344,7 +1472,7 @@ fn lock_pins_precompiled(
 ) -> bool {
     lock_platforms
         .get(platform_key)
-        .filter(|pi| pi.install.is_none() && pi.url.as_deref() == Some(url.as_str()))
+        .filter(|pi| pi.install.is_none() && is_lock_url(pi.url.as_deref(), url.as_str()))
         .is_some_and(|pi| pi.checksum.is_some())
 }
 
@@ -1361,6 +1489,32 @@ mod tests {
     use crate::config::settings::{SettingsNode, SettingsPartial};
     use crate::toolset::ToolSource;
     use confique::Layer;
+
+    #[test]
+    fn build_opts_trace_leaves_out_the_mirror_login() {
+        let url = Url::parse("https://ci:hunter2@mirror.example/v20.0.0/node.tar.gz").unwrap();
+        let opts = BuildOpts {
+            version: "20.0.0".into(),
+            path: vec![],
+            install_path: PathBuf::new(),
+            build_dir: PathBuf::new(),
+            configure_cmd: String::new(),
+            make_cmd: String::new(),
+            make_install_cmd: String::new(),
+            source_tarball_name: String::new(),
+            source_tarball_path: PathBuf::new(),
+            source_tarball_url: url.clone(),
+            binary_tarball_name: String::new(),
+            binary_tarball_path: PathBuf::new(),
+            binary_tarball_url: url,
+        };
+        let logged = mise_util::redactions::redact_output(&format!("{opts:#?}"));
+        assert!(!logged.contains("hunter2"), "{logged}");
+        assert!(
+            logged.contains("mirror.example/v20.0.0/node.tar.gz"),
+            "{logged}"
+        );
+    }
 
     struct NodeEnvResetGuard {
         vars: BTreeMap<String, String>,
@@ -1498,6 +1652,76 @@ mod tests {
     }
 
     #[test]
+    fn test_locked_url_has_no_mirror_credentials() {
+        let mirror = Url::parse("https://ci:token@corp.example/node/").unwrap();
+        let download = mirror
+            .join("v22.0.0/node-v22.0.0-linux-x64.tar.gz")
+            .unwrap();
+        let locked = "https://corp.example/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz";
+        assert_eq!(lock_url(download.as_str()), locked);
+
+        // The recorded URL still describes the archive the mirror login fetches
+        let lock_platforms = BTreeMap::from([(
+            "linux-x64".to_string(),
+            PlatformInfo {
+                url: Some(locked.to_string()),
+                checksum: Some("sha256:abc".to_string()),
+                ..Default::default()
+            },
+        )]);
+        assert!(lock_pins_precompiled(
+            &lock_platforms,
+            "linux-x64",
+            &download
+        ));
+
+        // A locked install gets the login back, on the mirror's server only
+        let locked = Url::parse(locked).unwrap();
+        assert_eq!(with_login_of(locked.clone(), &mirror), download);
+        for other in [
+            "http://corp.example/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz",
+            "https://corp.example:8443/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz",
+            "https://corp.example.evil.test/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz",
+            "https://other@corp.example/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz",
+        ] {
+            let other = Url::parse(other).unwrap();
+            assert_eq!(with_login_of(other.clone(), &mirror), other);
+        }
+        let plain = Url::parse(DEFAULT_NODE_MIRROR_URL).unwrap();
+        assert_eq!(with_login_of(locked.clone(), &plain), locked);
+    }
+
+    #[test]
+    fn test_lock_info_url_has_no_mirror_credentials() {
+        let _guard = crate::test::SettingsGuard::lock();
+        let _env_guard = NodeEnvResetGuard::clear();
+        let mut settings = SettingsPartial::empty();
+        // merge mode does not download the archive for its checksum
+        settings.lockfile_mode = Some("merge".to_string());
+        settings.node.compile = Some(false);
+        // Nothing listens there, so SHASUMS256.txt is not found
+        settings.node.mirror_url = Some("http://ci:token@127.0.0.1:9/node/".to_string());
+        Settings::reset(Some(settings));
+
+        let backend = NodePlugin::new();
+        let request = ToolRequest::new(backend.ba().clone(), "22.0.0", ToolSource::Unknown)
+            .expect("valid node request");
+        let tv = ToolVersion::new(request, "22.0.0".to_string());
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let info = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(backend.resolve_lock_info(&tv, &target))
+            .unwrap();
+
+        assert_eq!(
+            info.url.as_deref(),
+            Some("http://127.0.0.1:9/node/v22.0.0/node-v22.0.0-linux-x64.tar.gz")
+        );
+    }
+
+    #[test]
     fn test_missing_signature_fails_except_on_unofficial_builds() {
         let official = Url::parse("https://nodejs.org/dist/v20.11.0/SHASUMS256.txt").unwrap();
         let err = missing_signature(&official).unwrap_err();
@@ -1541,6 +1765,18 @@ mod tests {
         let musl = mirror_url_for(&node, "node-v24.14.0-linux-x64-musl.tar.gz");
         assert_eq!(glibc.as_str(), "https://corp.example/node/");
         assert_eq!(musl.as_str(), "https://corp.example/node/");
+    }
+
+    /// The source tarball is saved in the download directory under the last segment of its URL,
+    /// which a locked URL can make anything, so the build tree, which is removed before
+    /// extracting and after installing, is in the version's cache directory instead.
+    #[test]
+    fn test_source_build_dir_is_in_the_version_cache() {
+        let cache_path = Path::new("/cache/node/22.0.0");
+        let build_dir = source_build_dir(cache_path, "22.0.0");
+        assert!(build_dir.ends_with("node-v22.0.0"));
+        let staging = build_dir.parent().unwrap();
+        assert_eq!(staging, cache_path.join("source-build"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub(crate) fn entry_rules(schema: &mut Schema) {
         rule_10(),
         rule_11(),
         rule_12(),
+        rule_13(),
     ];
     schema.insert("allOf".into(), rules.into());
     // an encrypted entry is a whole file from a source, never inline content or an edit
@@ -56,6 +57,7 @@ fn rule_0() -> Value {
                 "remove_empty": false,
                 "create_if_missing": false,
                 "relative": false,
+                "main_checkout": false,
                 "dot_prefix": false,
                 "group": false,
                 "depends": false,
@@ -70,9 +72,20 @@ fn rule_0() -> Value {
 
 /// `relative` applies to symlink modes only.
 fn rule_1() -> Value {
+    symlink_only("relative")
+}
+
+/// `main_checkout` applies to symlink modes only.
+fn rule_13() -> Value {
+    symlink_only("main_checkout")
+}
+
+/// A boolean key that only a `symlink` or `symlink-each` entry may set to true; with no mode
+/// it follows `dotfiles.default_mode`, so only the keys of other kinds of entry rule it out.
+fn symlink_only(key: &str) -> Value {
     json!({
         "anyOf": [
-            {"properties": {"relative": {"const": false}}},
+            {"properties": {key: {"const": false}}},
             {"properties": {"mode": {"enum": ["symlink", "symlink-each"]}}, "required": ["mode"]},
             {
                 "properties": {
@@ -325,6 +338,7 @@ fn rule_11() -> Value {
                 "create_if_missing": false,
                 "dot_prefix": {"const": false},
                 "relative": {"const": false},
+                "main_checkout": {"const": false},
                 "encrypt": {"const": false},
                 "merge": false,
                 "format": false,
@@ -340,7 +354,7 @@ fn rule_11() -> Value {
 
 /// `merge`: `true`, or `"missing"`.
 pub(crate) fn merge(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"oneOf": [{"type": "boolean"}, {"const": "missing"}]})
+    json_schema!({"oneOf": [{"type": "boolean"}, {"const": super::MergeSetting::MISSING}]})
 }
 
 /// A variant's `os`: one name or a list of them.
@@ -351,4 +365,75 @@ pub(crate) fn one_or_many_strings(_: &mut SchemaGenerator) -> Schema {
 /// A group entry written as a table, checked when mise expands the group.
 pub(crate) fn any_table(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "object"})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::dotfiles::{DotfileGroupEntryTableDecl, DotfileTableDecl};
+    use crate::schema::property_enum;
+
+    /// The strings a schema names with `const` or `enum`, at any depth.
+    fn strings(schema: &Value, out: &mut BTreeSet<String>) {
+        match schema {
+            Value::Object(object) => {
+                for (keyword, value) in object {
+                    match (keyword.as_str(), value) {
+                        ("const", Value::String(name)) => {
+                            out.insert(name.clone());
+                        }
+                        ("enum", Value::Array(names)) => {
+                            out.extend(names.iter().filter_map(Value::as_str).map(str::to_string));
+                        }
+                        _ => strings(value, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+
+    /// The values the rules name for `key`, wherever a rule constrains it.
+    fn named(rules: &Value, key: &str, out: &mut BTreeSet<String>) {
+        match rules {
+            Value::Object(object) => {
+                if let Some(schema) = object.get("properties").and_then(|keys| keys.get(key)) {
+                    strings(schema, out);
+                }
+                object.values().for_each(|value| named(value, key, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| named(item, key, out)),
+            _ => {}
+        }
+    }
+
+    /// A rule that names a mode or a merge setting the declaration types do not list never
+    /// applies to a value an editor offers.
+    #[test]
+    fn the_rules_name_declared_values() {
+        let mut schema = json_schema!({});
+        entry_rules(&mut schema);
+        let rules = schema.to_value();
+        for key in [
+            "mode", "merge", "format", "manifest", "position", "template",
+        ] {
+            let mut values = BTreeSet::new();
+            named(&rules, key, &mut values);
+            for declared in [
+                property_enum::<DotfileTableDecl>(key),
+                property_enum::<DotfileGroupEntryTableDecl>(key),
+            ] {
+                assert!(
+                    values.is_subset(&declared),
+                    "the rules name {key} values {values:?}, the declaration {declared:?}"
+                );
+            }
+        }
+        let mut modes = BTreeSet::new();
+        named(&rules, "mode", &mut modes);
+        assert!(modes.contains("fnox"), "the rules were not read: {modes:?}");
+    }
 }

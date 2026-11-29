@@ -7,7 +7,7 @@
 
 pub mod completions;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,8 +24,8 @@ use crate::cmd::CmdLineRunner;
 use crate::config::{Config, Settings};
 use crate::file;
 use crate::github;
-use crate::http::{HTTP, HTTP_FETCH};
-use crate::toolset::{ConfigScope, ToolVersion, Toolset, ToolsetBuilder};
+use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
+use crate::toolset::{ConfigScope, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::progress_report::SingleReport;
 
 /// Resources fetched from outside the artifact live here in the install.
@@ -272,8 +272,12 @@ pub(crate) async fn download_file(
     pr: Option<&dyn SingleReport>,
     max_bytes: Option<u64>,
 ) -> Result<()> {
+    let options = DownloadOptions {
+        max_bytes,
+        max_retries: github::release_asset_from_url(url).map(|_| github::BROWSER_ASSET_MAX_RETRIES),
+    };
     let reason = match HTTP
-        .download_file_linked_limited(url, dest, &headers_for(url)?, pin, pr, max_bytes)
+        .download_file_linked_with_options(url, dest, &headers_for(url)?, pin, pr, options)
         .await
     {
         Ok(_) if !downloaded_sign_in_page(url, dest) => return Ok(()),
@@ -283,20 +287,33 @@ pub(crate) async fn download_file(
     let Some(api_url) = retry_url(url, &reason).await else {
         return Err(reason.into_error(url));
     };
-    HTTP.download_file_linked_limited(&api_url, dest, &headers_for(&api_url)?, pin, pr, max_bytes)
-        .await
-        .map(|_| ())
+    HTTP.download_file_linked_with_options(
+        &api_url,
+        dest,
+        &headers_for(&api_url)?,
+        pin,
+        pr,
+        DownloadOptions {
+            max_retries: None,
+            ..options
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Fetch a document a packslip names — a manifest or a signed release list —
-/// with the same fallback [`download_file`] uses.
+/// with the same fallback [`download_file`] uses. It fails once more than
+/// [`MAX_MANIFEST_BYTES`] has arrived.
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
-    let reason = match HTTP_FETCH
+    let mut request = HTTP_FETCH
         .get_text_request(url)
         .headers(&headers_for(url)?)
-        .send()
-        .await
-    {
+        .max_bytes(MAX_MANIFEST_BYTES as usize);
+    if github::release_asset_from_url(url).is_some() {
+        request = request.max_retries(github::BROWSER_ASSET_MAX_RETRIES);
+    }
+    let reason = match request.send().await {
         Ok(text) if !is_sign_in_page(url, text.as_bytes()) => return Ok(text),
         Ok(_) => Unreachable::SignIn,
         Err(err) => Unreachable::Failed(err),
@@ -307,6 +324,7 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
     HTTP_FETCH
         .get_text_request(&api_url)
         .headers(&headers_for(&api_url)?)
+        .max_bytes(MAX_MANIFEST_BYTES as usize)
         .send()
         .await
 }
@@ -690,7 +708,9 @@ fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
 ///
 /// The listings decide how deep the tree goes, so it is walked from a list
 /// of directories still to fetch rather than by recursion, whose nested
-/// futures would all be polled on one stack.
+/// futures would all be polled on one stack. They do not decide how long
+/// the walk runs: it fails once they name more than
+/// [`MAX_REPO_DIR_ENTRIES`] entries.
 async fn fetch_repo_dir(
     repo: &str,
     commit: &str,
@@ -699,14 +719,23 @@ async fn fetch_repo_dir(
     pr: &dyn SingleReport,
 ) -> Result<()> {
     let mut dirs = vec![(rel.to_string(), dest.to_path_buf())];
+    let mut listed = 0;
     while let Some((rel, dest)) = dirs.pop() {
-        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs).await?;
+        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs, &mut listed).await?;
     }
     Ok(())
 }
 
+/// Most entries, files and directories together, the listings of one
+/// [`fetch_repo_dir`] may name. The commit pins the files, not the listings:
+/// a directory one of them invents is never looked up anywhere else, so
+/// without a limit mise-versions could keep the walk going for as long as it
+/// keeps answering. A genuine skill is a handful of files.
+const MAX_REPO_DIR_ENTRIES: usize = 1024;
+
 /// One directory of [`fetch_repo_dir`]: its files are downloaded into
-/// `dest`, and its subdirectories added to `dirs`.
+/// `dest`, and its subdirectories added to `dirs`. `listed` counts the
+/// entries of every directory listed so far.
 async fn fetch_repo_dir_entries(
     repo: &str,
     commit: &str,
@@ -714,8 +743,13 @@ async fn fetch_repo_dir_entries(
     dest: &Path,
     pr: &dyn SingleReport,
     dirs: &mut Vec<(String, PathBuf)>,
+    listed: &mut usize,
 ) -> Result<()> {
     let listing = github::list_repo_dir(repo, commit, rel).await?;
+    *listed += listing.entries.len();
+    if *listed > MAX_REPO_DIR_ENTRIES {
+        bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");
+    }
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
@@ -1090,7 +1124,24 @@ pub(crate) fn skills_of(
 /// The skills of every tool active in the current directory.
 pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
     let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts)
+    skills_of_toolset(config, ts, |_| true)
+}
+
+/// The skills of the active tools, leaving out the tools only the global
+/// config asks for. Those belong in the home directory, so a project's skills
+/// directory does not list them a second time. A tool a project file also
+/// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
+/// selects.
+pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+    let local = ToolsetBuilder::new()
+        .with_scope(ConfigScope::LocalOnly)
+        .without_runtime_env()
+        .build_unresolved(config)?;
+    let ts = config.get_toolset().await?;
+    skills_of_toolset(config, ts, |tv| {
+        matches!(tv.request.source(), ToolSource::Environment(..))
+            || local.versions.keys().any(|ba| ba.short == tv.ba().short)
+    })
 }
 
 /// The skills of the tools the global and system config select, wherever
@@ -1102,12 +1153,19 @@ pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
         .without_runtime_env()
         .build(config)
         .await?;
-    skills_of_toolset(config, &ts)
+    skills_of_toolset(config, &ts, |_| true)
 }
 
-fn skills_of_toolset(config: &Arc<Config>, ts: &Toolset) -> Result<DeclaredSkills> {
+fn skills_of_toolset(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    keep: impl Fn(&ToolVersion) -> bool,
+) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     for (backend, tv) in ts.list_current_installed_versions(config) {
+        if !keep(&tv) {
+            continue;
+        }
         let install_path = tv.install_path();
         let statement = match statement(&install_path) {
             Ok(Some(statement)) => statement,
@@ -1209,7 +1267,7 @@ impl SkillsTarget {
 /// `.agents/skills` is used and `.claude/skills` is linked to it.
 pub fn skills_target(root: &Path) -> SkillsTarget {
     if let Some(dir) = &Settings::get().skills.dir {
-        return SkillsTarget::at(root.join(dir));
+        return SkillsTarget::at(root.join(file::replace_path(dir)));
     }
     let agents = root.join(".agents/skills");
     let claude = root.join(".claude/skills");
@@ -1236,43 +1294,82 @@ pub fn skills_target(root: &Path) -> SkillsTarget {
 /// reported and the tools stay installed. Outside a project root only the
 /// global links are kept up to date.
 pub async fn auto_sync_skills(config: &Arc<Config>) {
-    if let Some(root) = &config.project_root {
-        auto_sync_skills_into(config, root, false).await;
-    }
     // Installing or upgrading a global tool moves its skills too. Where the
     // project and the home directory share one skills directory (a project
-    // rooted at home, or an absolute `skills.dir`), the project sync already
-    // wrote there with a superset, and a second pass would undo or prune it.
-    let shared = config
-        .project_root
-        .as_ref()
-        .is_some_and(|root| skills_target(root).dir == skills_target(&crate::dirs::HOME).dir);
+    // rooted at home, or an absolute `skills.dir`), one pass writes there with
+    // the tools of both, and a second would undo or prune it.
+    let shared = project_shares_home_dir(config);
+    if let Some(root) = &config.project_root {
+        let scope = if shared {
+            SkillsScope::Active
+        } else {
+            SkillsScope::Project
+        };
+        auto_sync_skills_into(config, root, scope).await;
+    }
     if !shared {
         auto_sync_global_skills(config).await;
     }
 }
 
+/// Which tools a sync links the skills of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillsScope {
+    /// Every tool active in the directory, global ones included.
+    Active,
+    /// Only the tools a project config file selects.
+    Project,
+    /// Only the tools the global config selects.
+    Global,
+}
+
 /// [`auto_sync_skills`] for a global change such as `mise use -g`: the links
 /// go under the home directory, as `mise skills sync --global` writes them.
 pub async fn auto_sync_global_skills(config: &Arc<Config>) {
-    auto_sync_skills_into(config, &crate::dirs::HOME, true).await;
+    // A project whose directory is the home one has links for its own tools
+    // there too, which a global-only pass would replace or prune.
+    let scope = if project_shares_home_dir(config) {
+        SkillsScope::Active
+    } else {
+        SkillsScope::Global
+    };
+    auto_sync_skills_into(config, &crate::dirs::HOME, scope).await;
 }
 
-async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, global: bool) {
+fn project_shares_home_dir(config: &Config) -> bool {
+    config.project_root.as_ref().is_some_and(|root| {
+        same_dir(
+            &skills_target(root).dir,
+            &skills_target(&crate::dirs::HOME).dir,
+        )
+    })
+}
+
+/// Whether two skills directories are the same one, through symlinks such as
+/// a home directory reached by its physical path.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsScope) {
     let settings = Settings::get();
     if !settings.skills.auto_sync {
-        if !global {
-            hint_skills(config).await;
+        if scope != SkillsScope::Global {
+            hint_skills(config, scope).await;
         }
         return;
     }
     let target = skills_target(root);
     let dir = target.dir.clone();
     let result = async {
-        let skills = if global {
-            global_skills(config).await?
-        } else {
-            active_skills(config).await?
+        let skills = match scope {
+            SkillsScope::Global => global_skills(config).await?,
+            SkillsScope::Project => project_skills(config).await?,
+            SkillsScope::Active => active_skills(config).await?,
         };
         // Reported, not warned: this runs after every install, and a skill
         // that is missing on purpose must not nag on each one. `mise skills
@@ -1319,11 +1416,15 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, global: bool) 
 /// A tool may ship an agent skill that nothing links anywhere until
 /// `mise skills sync` runs, and with `skills.auto_sync` off nothing ever
 /// says so. Mention it once, and only when there is a skill to link.
-async fn hint_skills(config: &Arc<Config>) {
+async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
     if !crate::hint::hint_would_display("skills") {
         return;
     }
-    let Ok(skills) = active_skills(config).await else {
+    let skills = match scope {
+        SkillsScope::Active => active_skills(config).await,
+        _ => project_skills(config).await,
+    };
+    let Ok(skills) = skills else {
         return;
     };
     if skills.found.is_empty() {
@@ -1600,35 +1701,88 @@ pub(crate) fn completion_sources(
     // Select per identity before considering source order. A completion
     // for one executable must never hide or complete another executable.
     let selected = selected_resources(statement, artifact);
-    completion_sources_among(&selected, statement, install_path, shell, artifact, tool)
+    let by_bin = resources_by_bin(statement, &selected);
+    let described = completion_bin(statement, tool).and_then(|bin| by_bin.get(bin));
+    completion_sources_among(
+        described.map_or(&[], Vec::as_slice),
+        install_path,
+        shell,
+        artifact,
+    )
 }
 
-/// [`completion_sources`] given the statement's [`selected_resources`].
-/// What is selected does not depend on the executable asked about, so a
+/// The statement's [`selected_resources`] under the executable each
+/// describes: the one an entry names or, where it names none, the release's
+/// only one. An entry that describes no executable is left out. Neither the
+/// selection nor the grouping depends on the executable asked about, and the
+/// vendor decides how long the lists of executables and resources are, so a
 /// caller asking about every executable of a release, as the prompt hook
-/// does, selects once rather than once for each.
-pub(crate) fn completion_sources_among(
-    selected: &[&Resource],
-    statement: &Statement,
+/// does, reads them here once rather than once for each.
+pub(crate) fn resources_by_bin<'a>(
+    statement: &'a Statement,
+    selected: &[&'a Resource],
+) -> BTreeMap<&'a str, Vec<&'a Resource>> {
+    let sole_bin = statement.sole_bin();
+    let mut by_bin: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for r in selected {
+        if let Some(bin) = r.bin.as_deref().or(sole_bin) {
+            by_bin.entry(bin).or_default().push(*r);
+        }
+    }
+    by_bin
+}
+
+/// The executables of a release that have a completion for `shell`: the names
+/// `artifact` puts on PATH, or every artifact's when none is selected. What is
+/// selected, and which executable each entry describes, does not depend on
+/// the executable, so both are worked out once for the release, and each name
+/// is asked about once however many entries put it on PATH. The prompt hook
+/// asks this for every installed release on every directory change.
+pub(crate) fn completed_commands<'a>(
+    statement: &'a Statement,
     install_path: &Path,
     shell: &str,
     artifact: Option<&Artifact>,
-    tool: Option<&str>,
+) -> BTreeSet<&'a str> {
+    let selected = selected_resources(statement, artifact);
+    let by_bin = resources_by_bin(statement, &selected);
+    statement
+        .predicate
+        .artifacts
+        .iter()
+        .filter(|candidate| artifact.is_none_or(|selected| candidate.name == selected.name))
+        .flat_map(|a| &a.bin)
+        .map(|bin| bin.name.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        // The name is one of the statement's own, so the entries that
+        // describe it are the ones listed under it.
+        .filter(|name| {
+            by_bin.get(name).is_some_and(|described| {
+                !completion_sources_among(described, install_path, shell, artifact).is_empty()
+            })
+        })
+        .collect()
+}
+
+/// [`completion_sources`] given the resources that describe the executable
+/// asked about, as [`resources_by_bin`] lists them.
+pub(crate) fn completion_sources_among(
+    described: &[&Resource],
+    install_path: &Path,
+    shell: &str,
+    artifact: Option<&Artifact>,
 ) -> Vec<CompletionSource> {
-    let bin = completion_bin(statement, tool);
-    let describes =
-        |r: &&Resource| r.bin.as_deref().or_else(|| statement.sole_bin()) == bin && bin.is_some();
     let completion_entries = applicable(
-        selected.iter().copied().filter(describes).filter(|r| {
+        described.iter().copied().filter(|r| {
             r.kind == "completion"
                 && (r.shell.as_deref() == Some(shell) || r.shells.iter().any(|s| s == shell))
         }),
         artifact,
     );
-    let mut spec_entries: Vec<_> = selected
+    let mut spec_entries: Vec<_> = described
         .iter()
         .copied()
-        .filter(describes)
         .filter(|r| r.kind == "cli-spec")
         .collect();
     // The specification ranks the static sources of a spec as it ranks a
@@ -2157,6 +2311,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fetch_text_refuses_a_document_larger_than_a_manifest() {
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_status(200)
+            .with_body(" ".repeat(MAX_MANIFEST_BYTES as usize + 1))
+            .create_async()
+            .await;
+        let url = format!("{}/packslip.sigstore.json", server.url());
+        let err = fetch_text(&url).await.unwrap_err();
+        assert!(
+            err.to_string().contains("is larger than 4.0 MiB"),
+            "{err:#}"
+        );
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_fetch_text_surfaces_the_failure_of_a_url_with_no_github_fallback() {
         // Nothing but a github.com release download has an API asset endpoint to
         // retry at, so the original error is what the caller sees.
@@ -2222,6 +2395,46 @@ mod tests {
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
     }
 
+    #[tokio::test]
+    async fn test_fetch_repo_dir_stops_when_the_listings_never_end() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        // Every directory holds more directories and never a file, which is
+        // the one thing the commit could contradict.
+        const WIDTH: usize = 32;
+        let body = (0..WIDTH)
+            .map(|i| format!(r#"{{"name":"d{i}","type":"dir"}}"#))
+            .join(",");
+        let listings = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/repos/o/r/contents/skill".into()),
+            )
+            .with_body(format!("[{body}]"))
+            .expect(MAX_REPO_DIR_ENTRIES / WIDTH + 1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        let err = fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("files and directories"),
+            "expected the entry limit, got {err:#}"
+        );
+        listings.assert_async().await;
+    }
+
     #[test]
     fn test_sign_in_page_is_recognized_only_at_a_github_release_url() {
         const RELEASE: &str = "https://github.com/o/r/releases/download/v1/t.tar.gz";
@@ -2259,6 +2472,86 @@ mod tests {
         download_file(&url, &dest, None, None, None).await.unwrap();
         assert_eq!(file::read_to_string(&dest).unwrap(), "payload");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_release_downloads_fall_back_after_one_browser_retry() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(4);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://github.com".to_string() => format!("{}/browser", server.url()),
+            "https://api.github.com".to_string() => format!("{}/api", server.url()),
+        });
+        Settings::reset(Some(settings));
+
+        let repo = format!(
+            "test/packslip-download-fallback-{}",
+            server.socket_address().port()
+        );
+        let files = ["tool.tar.gz", "tool.bash", "packslip.sigstore.json"];
+        let browser = |name: &str| format!("https://github.com/{repo}/releases/download/v1/{name}");
+        let api = |id| format!("https://api.github.com/repos/{repo}/releases/assets/{id}");
+        let metadata = serde_json::json!({
+            "tag_name": "v1",
+            "draft": false,
+            "prerelease": false,
+            "created_at": "2026-11-01T00:00:00Z",
+            "assets": files.iter().enumerate().map(|(id, name)| serde_json::json!({
+                "name": name,
+                "browser_download_url": browser(name),
+                "url": api(id),
+            })).collect::<Vec<_>>(),
+        });
+        let release = server
+            .mock(
+                "GET",
+                format!("/api/repos/{repo}/releases/tags/v1").as_str(),
+            )
+            .with_body(metadata.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (id, name) in files.into_iter().enumerate() {
+            let browser_download = server
+                .mock(
+                    "GET",
+                    format!("/browser/{repo}/releases/download/v1/{name}").as_str(),
+                )
+                .with_status(504)
+                .expect(2)
+                .create_async()
+                .await;
+            let api_download = server
+                .mock(
+                    "GET",
+                    format!("/api/repos/{repo}/releases/assets/{id}").as_str(),
+                )
+                .match_header("accept", "application/octet-stream")
+                .with_body(name)
+                .create_async()
+                .await;
+            let url = browser(name);
+            let content = if name == "packslip.sigstore.json" {
+                fetch_text(&url).await.unwrap()
+            } else {
+                let dest = dir.path().join(name);
+                download_file(&url, &dest, None, None, None).await.unwrap();
+                file::read_to_string(&dest).unwrap()
+            };
+            assert_eq!(content, name);
+            browser_download.assert_async().await;
+            api_download.assert_async().await;
+        }
+        release.assert_async().await;
     }
 
     fn statement_with(resources: &str) -> Statement {
@@ -2385,6 +2678,89 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "selecting {} resources took {:?}",
             entries.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_entry_without_bin_is_not_matched_by_walking_the_executables_again() {
+        // Which executable an entry with no `bin` describes is the same for
+        // every entry, so an answer about one executable reads the list of
+        // executables a fixed number of times, not once per such entry.
+        // Walking the executables for each of these entries costs one answer
+        // ICONS * BINS steps, seconds in a debug build; reading them once
+        // costs milliseconds.
+        const ICONS: usize = 10_000;
+        const BINS: usize = 5_000;
+        let mut entries: Vec<String> = (0..ICONS)
+            .map(|i| format!(r#"{{"kind":"icon","archive":"icons/{i}.png"}}"#))
+            .collect();
+        entries.push(
+            r#"{"kind":"completion","bin":"u","shells":["zsh"],"exec":["u","{shell}"]}"#.into(),
+        );
+        let mut s = statement_with(&format!("[{}]", entries.join(",")));
+        let bins = (0..BINS).map(|i| packslip::model::Bin::new(format!("bin/b{i}")));
+        s.predicate.artifacts[0].bin.extend(bins);
+        s.validate().unwrap();
+        let artifact = &s.predicate.artifacts[0];
+        let root = Path::new("/unused");
+        let started = std::time::Instant::now();
+        let answer = completion_sources(&s, root, "zsh", Some(artifact), Some("u"));
+        let elapsed = started.elapsed();
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "asking about one of {} executables took {elapsed:?}",
+            artifact.bin.len(),
+        );
+    }
+
+    #[test]
+    fn resources_are_listed_under_the_executable_they_describe() {
+        // With several executables an entry without `bin` describes none.
+        let two = statement_with(
+            r#"[{"kind":"icon","archive":"i.png"},{"kind":"completion","bin":"t","shells":["zsh"],"exec":["t","{shell}"]}]"#,
+        );
+        let selected = selected_resources(&two, Some(&two.predicate.artifacts[0]));
+        let by_bin = resources_by_bin(&two, &selected);
+        assert_eq!(by_bin.keys().copied().collect::<Vec<_>>(), ["t"]);
+        assert_eq!(by_bin["t"].len(), 1);
+        assert_eq!(by_bin["t"][0].kind, "completion");
+
+        // With one, it describes that one.
+        let mut one = two.clone();
+        one.predicate.artifacts[0].bin.retain(|bin| bin.name == "t");
+        let selected = selected_resources(&one, Some(&one.predicate.artifacts[0]));
+        let by_bin = resources_by_bin(&one, &selected);
+        assert_eq!(by_bin.keys().copied().collect::<Vec<_>>(), ["t"]);
+        assert_eq!(by_bin["t"].len(), 2);
+    }
+
+    #[test]
+    fn asking_about_every_executable_reads_the_lists_once() {
+        // The vendor decides how many executables and resources a release
+        // lists, and the prompt hook asks about each executable on every
+        // directory change: no answer may cost a scan of either list.
+        const LISTED: usize = 20_000;
+        let mut entries: Vec<String> = (0..LISTED)
+            .map(|i| format!(r#"{{"kind":"icon","archive":"icons/{i}.png"}}"#))
+            .collect();
+        entries.push(
+            r#"{"kind":"completion","bin":"u","shells":["zsh"],"exec":["u","{shell}"]}"#.into(),
+        );
+        let mut s = statement_with(&format!("[{}]", entries.join(",")));
+        let bins = (0..LISTED).map(|i| packslip::model::Bin::new(format!("bin/b{i}")));
+        s.predicate.artifacts[0].bin.extend(bins);
+        s.validate().unwrap();
+        let artifact = &s.predicate.artifacts[0];
+        let root = Path::new("/unused");
+        let started = std::time::Instant::now();
+        let completed = completed_commands(&s, root, "zsh", Some(artifact));
+        assert_eq!(completed.into_iter().collect::<Vec<_>>(), ["u"]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "asking about {} executables took {:?}",
+            artifact.bin.len(),
             started.elapsed()
         );
     }

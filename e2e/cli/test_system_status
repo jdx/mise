@@ -6,6 +6,7 @@ cat <<EOF >mise.toml
 "apk:bc" = { state = "absent" }
 "brew:jq" = "latest"
 "dnf:bc" = "latest"
+"macports:bc" = "latest"
 "mas:497799835" = "latest"
 "pacman:bc" = "latest"
 "zypper:bc" = "latest"
@@ -21,6 +22,10 @@ assert_contains "mise bootstrap packages status --json" '"apk"'
 assert \
   "mise bootstrap packages status --json | jq -r '.apk.packages[] | select(.package == \"bc\") | [.package, .desired_state] | @tsv'" \
   $'bc\tabsent'
+assert_contains "mise bootstrap packages status --json" '"macports"'
+if [[ "$(uname)" != "Darwin" ]]; then
+  assert_fail_contains "mise bootstrap packages apply --manager macports --dry-run --yes" "macports is not available"
+fi
 assert_contains "mise bootstrap packages status --json" '"mas"'
 assert_contains "mise bootstrap packages status --json" '"zypper"'
 if ! command -v zypper >/dev/null || ! command -v rpm >/dev/null; then
@@ -66,14 +71,21 @@ EOF
 assert_succeed "mise bootstrap packages status"
 assert_contains "mise bootstrap packages status 2>&1" "unknown bootstrap package manager"
 
-# the manager prefix is required; entries without one warn but don't fail
-# schema: invalid
+# a key without a prefix picks a manager; with none available it warns but doesn't fail
 cat <<EOF >mise.toml
 [bootstrap.packages]
 "noprefix" = "latest"
 EOF
-assert_succeed "mise bootstrap packages status"
-assert_contains "mise bootstrap packages status 2>&1" "invalid system package spec"
+assert_succeed "MISE_SYSTEM_PACKAGES_PREFER=winget mise bootstrap packages status"
+assert_contains "MISE_SYSTEM_PACKAGES_PREFER=winget mise bootstrap packages status 2>&1" "no package manager is available for 'noprefix'"
+
+# a key with whitespace around a colon-less name is still not a manager:package spec
+# schema: invalid
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"has space" = "latest"
+EOF
+assert_succeed "MISE_SYSTEM_PACKAGES_PREFER=winget mise bootstrap packages status"
 
 # package-level OS selectors are applied before manager resolution
 case "$(uname)" in

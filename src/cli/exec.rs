@@ -10,7 +10,7 @@ use eyre::{Result, eyre};
 use itertools::Itertools;
 
 use crate::args::ToolArg;
-#[cfg(any(test, windows))]
+#[cfg(test)]
 use crate::cmd;
 use crate::config::{Config, Settings};
 use crate::deps::{DepsEngine, DepsOptions};
@@ -34,6 +34,12 @@ use crate::toolset::{InstallOptions, ResolveOptions, ToolVersion, Toolset, Tools
 /// tools are installed first unless the `exec_auto_install` or `auto_install`
 /// setting is off; when you name tools, only those are installed. The --allow-* and
 /// --deny-* flags sandbox the command; see https://mise.jdx.dev/sandboxing.html.
+///
+/// By default, `PATH` entries that come before mise's shims directory stay ahead of mise's
+/// tool directories in the command's environment. `mise exec -- node` looks the
+/// program up with mise's tools first, but a child that searches `PATH` itself,
+/// such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
+/// `activate_aggressive` to put mise's tool directories first for that run.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "x",
@@ -89,6 +95,13 @@ pub(crate) struct Exec {
     #[usage(long, value_name = "HOST", verbatim_doc_comment)]
     pub allow_net: Vec<String>,
 
+    /// Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)
+    ///
+    /// Blocks TCP connections to other ports and creation of other IP sockets.
+    /// Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
+    #[usage(long, value_name = "PORT", verbatim_doc_comment)]
+    pub allow_connect_port: Vec<std::num::NonZeroU16>,
+
     /// Allow reads from PATH (implies --deny-read for everything else)
     #[usage(long, value_name = "PATH", verbatim_doc_comment)]
     pub allow_read: Vec<std::path::PathBuf>,
@@ -96,6 +109,12 @@ pub(crate) struct Exec {
     /// Allow writes to PATH (implies --deny-write for everything else)
     #[usage(long, value_name = "PATH", verbatim_doc_comment)]
     pub allow_write: Vec<std::path::PathBuf>,
+
+    /// Allow connections to the Unix socket at PATH, or to every socket under it if PATH is a directory (implies --deny-unix for every other socket)
+    ///
+    /// Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only.
+    #[usage(long, value_name = "PATH", verbatim_doc_comment)]
+    pub allow_unix: Vec<std::path::PathBuf>,
 
     /// Block reads, writes, network, and env vars
     #[usage(long, verbatim_doc_comment)]
@@ -120,6 +139,10 @@ pub(crate) struct Exec {
     #[usage(long, verbatim_doc_comment)]
     pub deny_write: bool,
 
+    /// Block connections to Unix sockets outside the sandbox (Linux 7.1 or later)
+    #[usage(long, verbatim_doc_comment)]
+    pub deny_unix: bool,
+
     /// Bypass the environment cache and recompute the environment
     #[usage(long)]
     pub fresh_env: bool,
@@ -139,6 +162,11 @@ pub(crate) struct Exec {
     /// [experimental] Give the command every secret the project can inject, except file secrets
     #[usage(long, conflicts = "secrets", verbatim_doc_comment)]
     pub secrets_all: bool,
+
+    /// A native shim is completing a word, which installs nothing. Set before a
+    /// command wrapper rewrites `command`, which moves the completion arguments.
+    #[usage(skip)]
+    pub native_shim_completion: bool,
 }
 
 impl Exec {
@@ -183,6 +211,22 @@ impl Exec {
         } else {
             &shim_task_tools
         };
+        // A named tool the config scopes to another platform with `os` must not reach the backend.
+        // Read the config files, not the merged set: an env var version replaces the entry.
+        for ta in tool_args {
+            let configured = config
+                .config_files
+                .values()
+                .find_map(|cf| {
+                    cf.to_tool_request_set()
+                        .ok()?
+                        .tools
+                        .get(ta.ba.as_ref())
+                        .cloned()
+                })
+                .unwrap_or_default();
+            super::install::check_named_os(ta, configured)?;
+        }
         let build = async |config: &Arc<Config>| {
             ToolsetBuilder::new()
                 .with_args(tool_args)
@@ -202,6 +246,10 @@ impl Exec {
             ts = build(&config).await?;
         }
 
+        self.native_shim_completion = self
+            .command
+            .as_deref()
+            .is_some_and(super::shim::is_native_shim_completion);
         // A native Windows shim runs `mise x -- <name>` rather than mise as `<name>`, so its
         // command wrapper is applied here instead of by `handle_shim`.
         if self.tool.is_empty()
@@ -211,6 +259,14 @@ impl Exec {
                     .await?
         {
             return self.run_with_command_wrapper(config, ts, wrapper_env).await;
+        }
+        // A native shim gets what `which_shim` gives a shim that is mise itself: the tool that
+        // provides the command. The user typed the tool's name, not `mise exec`, so
+        // `run_with_context` leaves the config's other missing tools alone.
+        if self.tool.is_empty()
+            && let Some(command) = &self.command
+        {
+            super::shim::install_native_shim_command(&mut config, &mut ts, command).await?;
         }
 
         self.run_with_context(
@@ -289,9 +345,12 @@ impl Exec {
             // prevent installing things in shims by checking for tty
             // also don't autoinstall if at least 1 tool is specified
             // in that case the user probably just wants that one tool
+            // a shim that is not mise itself runs `mise x -- <tool>` with only
+            // `__MISE_SHIM_PATH` set: the user typed the tool's name, not `mise exec`
             missing_args_only: !self.tool.is_empty()
                 || !Settings::get().exec_auto_install
-                || *env::__MISE_SHIM,
+                || *env::__MISE_SHIM
+                || env::MISE_SHIM_PATH.read().unwrap().is_some(),
             skip_auto_install: !Settings::get().exec_auto_install || !Settings::get().auto_install,
             resolve_options,
             // Running a tool doesn't need the other missing lazy tools resolved after an install.
@@ -336,6 +395,7 @@ impl Exec {
         // would otherwise do this never gets the chance.
         if ts.has_lazy_declarations()
             && !program.contains(['/', '\\'])
+            && !self.native_shim_completion
             && ts.has_missing_lazy_bin_provider(&config, &program).await?
         {
             ts.install_missing_lazy_bin(&mut config, &program).await?;
@@ -363,8 +423,12 @@ impl Exec {
 
         crate::shims::ensure_command_wrapper_shims(&config, &ts)?;
 
-        let (mut env, env_remove) = measure!("env_with_path", {
-            ts.env_with_path_and_removals(&config).await?
+        // `configured_paths` is every directory mise puts ahead of the inherited PATH: `_.path`
+        // entries, the uv venv, tool-added paths and tool bins. The caller's PATH may hold one
+        // without mise's activation state (a scrubbed child of an activated shell), and it must
+        // still beat another tool's bundled binary, such as the npm tool over Node's npm.
+        let (mut env, env_remove, configured_paths) = measure!("env_with_path", {
+            ts.env_with_path_removals_and_paths(&config).await?
         });
         env.extend(wrapper_env);
         // Only this command is for the supervisor's context. A `mise x` the daemon
@@ -404,8 +468,9 @@ impl Exec {
         }
 
         // Ensure MISE_ENV is set in the spawned shell if it was specified via -E flag
-        if !env::MISE_ENV.is_empty() {
-            env.insert("MISE_ENV".to_string(), env::MISE_ENV.join(","));
+        let child_mise_env = env::mise_env_for_child();
+        for (key, value) in &child_mise_env {
+            env.insert(key.to_string(), value.clone());
         }
 
         // Ensure cache key is propagated to subprocesses for env caching
@@ -421,12 +486,11 @@ impl Exec {
         // would outrank the inner toolset's resolved tool. See discussion #9754.
         // Computed after all env modifications so the diff fully describes what
         // mise added (matches task_executor.rs).
-        let removed_mise_env = if !env::MISE_ENV.is_empty() {
-            // Keep explicit -E profiles active if the child shell sources `mise activate`.
-            env.remove("MISE_ENV")
-        } else {
-            None
-        };
+        // Keep the environments active if the child shell sources `mise activate`.
+        let removed_mise_env: Vec<_> = child_mise_env
+            .iter()
+            .filter_map(|(key, _)| env.remove_entry(*key))
+            .collect();
         env.remove("__MISE_DIFF");
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
@@ -437,9 +501,7 @@ impl Exec {
         }
         final_env.extend(env.clone());
         let serialized = EnvDiff::from_final_env(&env::PRISTINE_ENV, &final_env).serialize();
-        if let Some(mise_env) = removed_mise_env {
-            env.insert("MISE_ENV".to_string(), mise_env);
-        }
+        env.extend(removed_mise_env);
         if let Some(marker) = active_wrappers_marker {
             env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.to_string(), marker);
         }
@@ -455,12 +517,17 @@ impl Exec {
                 deny_read: self.deny_read,
                 deny_write: self.deny_write,
                 deny_net: self.deny_net,
+                deny_unix: self.deny_unix,
                 deny_env: self.deny_env,
                 deny_process: false,
                 deny_temp_write: false,
+                deny_temp_read: false,
                 allow_read: self.allow_read,
                 allow_write: self.allow_write,
+                allow_list_dirs: vec![],
                 allow_net: self.allow_net,
+                allow_connect_port: self.allow_connect_port,
+                allow_unix: self.allow_unix,
                 allow_env: self.allow_env,
                 pass_through_env: vec![],
                 cache_env: vec![],
@@ -469,6 +536,7 @@ impl Exec {
         );
         let project_roots: Vec<&std::path::Path> =
             config.project_root.as_deref().into_iter().collect();
+        sandbox.validate_connect_ports()?;
         sandbox.resolve_paths(&project_roots)?;
 
         // Only when asked: `mise x` hands the command nothing by default, and fnox never
@@ -561,6 +629,9 @@ impl Exec {
             args.insert(0, "-C".into());
         }
 
+        // The shim of a wrapper this config does not have is another project's. Looking the
+        // program up without it finds what `mise x` runs when that shim was never written.
+        let skip_wrapper_dirs = !config_wraps_command(&config, &ts, &program)?;
         time!("exec");
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
@@ -572,7 +643,11 @@ impl Exec {
             env_remove,
             &sandbox,
             self.c.is_some(),
-            &scrub_on_failure,
+            &ExecExtras {
+                scrub_on_failure: &scrub_on_failure,
+                configured_paths: &configured_paths,
+                skip_wrapper_dirs,
+            },
         )
         .await
     }
@@ -677,33 +752,21 @@ async fn warn_if_command_falls_back(
     // A command wrapper configured for this command runs in place of any tool's binary. Its
     // shim may not exist yet, so read the configuration. The wrapper of a command that is
     // already running does not apply: that command runs the real tool.
-    let name = crate::shims::command_name_without_exe_suffix(program);
-    if !crate::shims::is_active_command_wrapper(name) {
-        let wrappers = crate::config::load_command_wrappers(
-            &config.config_files,
-            ts.versions.values().flat_map(|versions| &versions.requests),
-        )?;
-        if wrappers
-            .keys()
-            .any(|wrapper| crate::shims::command_names_eq(wrapper, name))
-        {
-            return Ok(vec![]);
-        }
+    if !crate::shims::is_active_command_wrapper(crate::shims::command_name_without_exe_suffix(
+        program,
+    )) && config_wraps_command(config, ts, program)?
+    {
+        return Ok(vec![]);
     }
-    // A `_.path` entry that the inherited PATH lacks is searched ahead of every tool path, so it
-    // supplies the command whether or not the tool is installed. An inherited entry is searched
-    // after the tool paths, as in `exec_program`. Entries declared with `tools = true` resolve
-    // only with the full tool environment and are not consulted here.
+    // A `_.path` entry is searched ahead of every tool path, even when the inherited PATH already
+    // has it, so it supplies the command whether or not the tool is installed. Entries declared
+    // with `tools = true` resolve only with the full tool environment and are not consulted here.
     let path_dirs = config
         .path_dirs()
         .await?
         .iter()
         .filter(|dir| {
-            !env::PATH
-                .iter()
-                .any(|inherited| crate::file::paths_eq(inherited, dir))
-                && !crate::file::is_mise_shims_dir(dir)
-                && !crate::file::is_command_wrapper_dir(dir)
+            !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
         })
         .collect_vec();
     if !path_dirs.is_empty()
@@ -742,6 +805,18 @@ async fn warn_if_command_falls_back(
 /// Removes `keys` from mise's own environment. `exec_program` writes the whole child
 /// environment into the process before it execs, and mise keeps running when that fails
 /// (it builds a toolset for the error hint, which can spawn processes).
+/// Whether the config has a command wrapper for `program`.
+fn config_wraps_command(config: &Config, ts: &Toolset, program: &str) -> Result<bool> {
+    let name = crate::shims::command_name_without_exe_suffix(program);
+    let wrappers = crate::config::load_command_wrappers(
+        &config.config_files,
+        ts.versions.values().flat_map(|versions| &versions.requests),
+    )?;
+    Ok(wrappers
+        .keys()
+        .any(|wrapper| crate::shims::same_command_name(wrapper, name)))
+}
+
 fn scrub_env(keys: &[String]) {
     for key in keys {
         env::remove_var(key);
@@ -759,6 +834,20 @@ impl Drop for ScrubOnDrop<'_> {
     }
 }
 
+/// What `exec_program` needs besides the command and its environment.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ExecExtras<'a> {
+    /// Variable names to take back out of mise's own environment when the exec fails.
+    pub scrub_on_failure: &'a [String],
+    /// Every directory mise puts ahead of the inherited PATH: `_.path` entries, the uv venv,
+    /// tool-added paths and tool bins. The caller's PATH may already hold them, but they still
+    /// rank as mise-added when the program is resolved.
+    pub configured_paths: &'a [std::path::PathBuf],
+    /// Leave the command-wrapper directories out of the program lookup: the config has no
+    /// wrapper for the program, so a shim there was left by another project.
+    pub skip_wrapper_dirs: bool,
+}
+
 #[cfg(all(not(test), unix))]
 pub(crate) async fn exec_program<T, U>(
     program: T,
@@ -767,13 +856,18 @@ pub(crate) async fn exec_program<T, U>(
     env_remove: std::collections::BTreeSet<String>,
     sandbox: &SandboxConfig,
     _shell_body_mode: bool,
-    scrub_on_failure: &[String],
+    extras: &ExecExtras<'_>,
 ) -> Result<()>
 where
     T: IntoExecutablePath,
     U: IntoIterator,
     U::Item: Into<OsString>,
 {
+    let ExecExtras {
+        scrub_on_failure,
+        configured_paths,
+        skip_wrapper_dirs,
+    } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
     drop(env::MISE_SHIM_PATH.read().unwrap());
@@ -798,7 +892,8 @@ where
     for (k, v) in env.iter() {
         env::set_var(k, v);
     }
-    let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    // What came from mise's own command line is a lossy copy: the program gets the originals.
+    let args = env::args_as_given(args.into_iter().map(Into::into).collect());
     let program = program.to_executable();
     // Captured before `program` is shadowed by the resolved path, so a failed
     // exec can still name what the user asked for.
@@ -819,13 +914,18 @@ where
             // tool binary, which would cause infinite recursion and E2BIG.
             //
             // User-configured paths (_.path/venv) maintain their position
-            // relative to tool paths since both are "mise-added".
+            // relative to tool paths since both are "mise-added". That holds
+            // even when the caller's PATH already had the directory: the config
+            // put it at the front of the child's PATH, so lookup must too.
             // The child process still inherits the full unmodified PATH.
-            let pristine: std::collections::HashSet<_> = crate::env::PATH.iter().collect();
+            let pristine: std::collections::HashSet<_> = crate::env::PATH
+                .iter()
+                .filter(|p| !configured_paths.contains(p))
+                .collect();
             let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
             let wrappers: Vec<_> = all_paths
                 .iter()
-                .filter(|p| crate::file::is_command_wrapper_dir(p))
+                .filter(|p| !skip_wrapper_dirs && crate::file::is_command_wrapper_dir(p))
                 .cloned()
                 .collect();
             // Mise-added paths first (preserving relative order)
@@ -898,6 +998,9 @@ where
         ));
     }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
+    // `exec()` runs no destructors, so the guard in `main` would never delete them. Before
+    // the sandbox, which can take away mise's own write access to the cache.
+    crate::http::release_invocation_downloads();
     // Apply sandbox (Landlock/seccomp on Linux, sandbox-exec on macOS)
     let args_str: Vec<String> = args
         .iter()
@@ -956,7 +1059,7 @@ pub(crate) async fn exec_program<T, U>(
     env_remove: std::collections::BTreeSet<String>,
     sandbox: &SandboxConfig,
     shell_body_mode: bool,
-    scrub_on_failure: &[String],
+    extras: &ExecExtras<'_>,
 ) -> Result<()>
 where
     T: IntoExecutablePath,
@@ -968,6 +1071,11 @@ where
             "sandbox file, network and process restrictions are not supported on Windows, running without them"
         );
     }
+    let ExecExtras {
+        scrub_on_failure,
+        configured_paths,
+        skip_wrapper_dirs,
+    } = *extras;
     // Capture the marker before deny-env removes variables from the process.
     // The lazy state must retain the dispatching shim for candidate filtering.
     drop(env::MISE_SHIM_PATH.read().unwrap());
@@ -1002,19 +1110,23 @@ where
     // Reorder PATH for program resolution: mise-added paths first, then
     // original system paths (minus shims). See Unix version for full rationale.
     let lookup_path = env.get(&*env::PATH_KEY).map(|path_val| {
+        let normalize = |p: &std::path::Path| {
+            crate::file::replace_path(p)
+                .to_string_lossy()
+                .to_lowercase()
+                .replace('/', "\\")
+        };
+        let configured: std::collections::HashSet<_> =
+            configured_paths.iter().map(|p| normalize(p)).collect();
         let pristine: std::collections::HashSet<_> = crate::env::PATH
             .iter()
-            .map(|p| {
-                crate::file::replace_path(p)
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .replace('/', "\\")
-            })
+            .map(|p| normalize(p))
+            .filter(|p| !configured.contains(p))
             .collect();
         let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
         let wrappers: Vec<_> = all_paths
             .iter()
-            .filter(|p| crate::file::is_command_wrapper_dir(p))
+            .filter(|p| !skip_wrapper_dirs && crate::file::is_command_wrapper_dir(p))
             .cloned()
             .collect();
         let mise_added: Vec<_> = all_paths
@@ -1095,7 +1207,11 @@ where
         // A native shim that finds its own path here was picked instead of the tool.
         env::set_var(env::MISE_SHIM_TARGET_ENV, &program);
     }
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // What came from mise's own command line is a lossy copy: the program gets the originals.
+    let args = env::args_as_given(args.into_iter().map(Into::into).collect());
+
+    // The child can run for as long as it likes, and mise is only waiting for it now.
+    crate::http::release_invocation_downloads();
 
     // Windows does not support exec in the same way as Unix,
     // so we emulate it instead by not handling Ctrl-C and letting
@@ -1115,6 +1231,7 @@ where
             .collect();
         let body = last.to_string_lossy();
         if let Some(mut c) = crate::path::cmd_verbatim_command(prog, &flags, &body) {
+            mise_util::windows_process::disinherit_std_handles();
             match c.status()?.code() {
                 Some(code) => return Err(crate::request_exit(code)),
                 None => return Err(eyre!("command failed: terminated by signal")),
@@ -1132,6 +1249,7 @@ where
         && let Some((switches, command)) = crate::path::positional_cmd_command(&args)
         && let Some(mut c) = crate::path::cmd_verbatim_command(prog, switches, command)
     {
+        mise_util::windows_process::disinherit_std_handles();
         match c.status()?.code() {
             Some(code) => return Err(crate::request_exit(code)),
             None => return Err(eyre!("command failed: terminated by signal")),
@@ -1157,9 +1275,13 @@ where
         };
     }
 
-    let cmd = cmd::cmd(program, args);
-    let res = cmd.unchecked().run()?;
-    match res.status.code() {
+    // Not `duct`: it keeps its own inheritable copies of mise's standard handles while the child
+    // starts, and the child passes them on to any process it detaches, which then holds the
+    // caller's pipe open until it exits (#15582).
+    debug!("$ {} {}", program.display(), args.len());
+    mise_util::windows_process::disinherit_std_handles();
+    let status = std::process::Command::new(&program).args(&args).status()?;
+    match status.code() {
         Some(code) => Err(crate::request_exit(code)),
         None => Err(eyre!("command failed: terminated by signal")),
     }
@@ -1173,13 +1295,21 @@ pub(crate) async fn exec_program<T, U>(
     env_remove: std::collections::BTreeSet<String>,
     _sandbox: &SandboxConfig,
     _shell_body_mode: bool,
-    _scrub_on_failure: &[String],
+    extras: &ExecExtras<'_>,
 ) -> Result<()>
 where
     T: IntoExecutablePath,
     U: IntoIterator,
     U::Item: Into<OsString>,
 {
+    let ExecExtras {
+        scrub_on_failure,
+        configured_paths,
+        skip_wrapper_dirs,
+    } = *extras;
+    trace!(
+        "exec extras: scrub {scrub_on_failure:?}, configured paths {configured_paths:?}, skip wrapper dirs {skip_wrapper_dirs}"
+    );
     let mut cmd = cmd::cmd(program, args);
     for (k, v) in env.iter() {
         cmd = cmd.env(k, v);

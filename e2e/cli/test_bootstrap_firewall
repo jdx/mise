@@ -104,4 +104,12 @@ command = ["sh", "$PWD/fake-compose"]
 EOF
 assert_contains "mise bootstrap --dry-run --yes --skip firewall" "would run"
 assert_contains "mise bootstrap --help" "firewall"
-assert_contains "mise bootstrap firewall --help" "Linux host firewall"
+assert_contains "mise bootstrap firewall --help" "[bootstrap.macos.firewall]"
+
+# The macOS Application Firewall is skipped on Linux, with a warning.
+cat >mise.toml <<'TOML'
+[bootstrap.macos.firewall]
+stealth_mode = true
+TOML
+assert_contains "mise bootstrap plan 2>&1" "ignoring [bootstrap.macos.firewall] on non-macOS host"
+assert_contains "mise bootstrap firewall apply --yes 2>&1" "ignoring [bootstrap.macos.firewall] on non-macOS host"

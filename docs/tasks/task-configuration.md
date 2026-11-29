@@ -17,9 +17,12 @@ properties and values, except `run`, `run_windows` and `file`, since the script
 is the command, and `usage`, since arguments use `#USAGE` lines. mise warns
 about those four and ignores them. A header that sets a property to a value of
 the wrong type gets a warning and that property is ignored, so one broken
-script does not stop the other tasks loading. A bad `confirm` or `deny_*`
-value is an error instead, so a typo cannot remove a confirmation prompt or a
-sandbox restriction.
+script does not stop the other tasks loading. A bad `confirm`, `lock`, `cache`,
+`extends`, `deny_*` or `allow_*` value is an error instead, so a typo cannot
+remove a confirmation prompt, a lock, or a sandbox restriction such as
+`cache.sandbox` or an allow list, which turns on its matching deny.
+A header line that is not valid TOML, such as `#MISE deny_net=` with no value,
+is an error for every property.
 To share properties between tasks, use [task templates](/tasks/templates.html).
 
 ::: warning Experimental
@@ -38,13 +41,13 @@ experimental = true
 | Group                                                     | Properties                                                                                                                                                                                                                     |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [Command](#command)                                       | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends) |
-| [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                                       |
+| [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                      |
 | [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                               |
 | [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools)                                                                                                                    |
 | [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                          |
 | [Execution](#execution)                                   | [`timeout`](#timeout), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                                                                                           |
 | [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                    |
-| [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `allow_read`, `allow_write`, `allow_net`, `allow_env`, `pass_through_env`                                                                                       |
+| [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                            |
 | [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                      |
 
 The rest of the page covers [`[task_config]` options](#task-config-options),
@@ -283,6 +286,31 @@ A task's name takes precedence over an alias, so if a task named `b` exists,
 `mise run b` runs it, even when the alias comes from a parent directory's
 config.
 
+### `tags`
+
+- **Type**: `string | string[]`
+
+Words that say what kind of task this is, such as `build`, `test`, `lint`,
+`format`, or `slow`. `mise run --tag lint` runs every task tagged `lint`,
+`mise tasks ls --tag lint` lists them, and `mise tasks ls --json` includes each
+task's `tags`, so CI scripts and other tools can find a project's checks
+without guessing from task names.
+
+```mise-toml
+[tasks."lint:eslint"]
+tags = "lint"
+run = "eslint ."
+
+[tasks."test:e2e"]
+tags = ["test", "slow"]
+run = "./e2e/run"
+```
+
+mise gives no tag a meaning of its own. A file task sets them with
+`#MISE tags=["test"]`, and a [template](/tasks/templates.html) adds its tags
+to those of every task that extends it. See
+[Select tasks by tag](/tasks/running-tasks.html#select-tasks-by-tag).
+
 ### `hide`
 
 - **Type**: `bool`
@@ -339,11 +367,18 @@ For how mise schedules tasks from these properties, see
 
 ### `depends`
 
-- **Type**: `string | (string | string[] | { task: string, args?: string[], env?: { [key]: string }, optional?: bool })[]`
+- **Type**: `string | (string | string[] | { task?: string, tag?: string | string[], args?: string[], env?: { [key]: string }, optional?: bool })[]`.
+  A table entry needs `task`, `tag`, or both.
 
 Tasks that must finish before this task runs. When several tasks share a
-dependency, it runs once. mise runs whatever it can in parallel, up to
-[`jobs`](/configuration/settings.html#jobs) tasks at a time.
+dependency, it runs once. Two entries share a dependency only when the task
+name, arguments, and `env` all match: `build` and `build --release` are two
+separate runs, including when you run `mise run build --release` and another
+task depends on plain `build`. To get one run, give every dependent the same
+arguments, for example by forwarding them with
+`depends = ['build {% if usage.release %}--release{% endif %}']`. mise runs
+whatever it can in parallel, up to [`jobs`](/configuration/settings.html#jobs)
+tasks at a time.
 
 Each entry is a task name, an alias, or a
 [pattern](/tasks/running-tasks.html#wildcards) such as `lint:*`, optionally
@@ -378,6 +413,13 @@ depends = [
 ]
 run = "npm test"
 ```
+
+This task renders the templates in those values, and the dependency gets the
+result as text: a value such as <code v-pre>"{{ cwd }}"</code> stays the
+directory name even when the name looks like a template. The same holds for
+the `env` of a `run` entry and for the env a task passes to the tasks its
+`run` entries start. `$VAR` references in a `VAR=value` prefix or an entry's
+`env` table are expanded once, in the task that receives them.
 
 #### Passing parent task arguments to dependencies
 
@@ -415,6 +457,34 @@ depends = [
   { task = "//...:test:*", optional = true },
 ]
 ```
+
+#### Dependencies by tag
+
+Use `tag` in a table entry to depend on every task in the loaded configs that
+has a [tag](#tags), whatever its name. It does not load other monorepo
+projects to look for tagged tasks. A remote task counts only when the tags are
+in its `mise.toml` entry, not in the `#MISE` header of the file. A list selects
+the tasks that have any of the tags.
+
+```toml
+[tasks.clippy]
+tags = "lint"
+run = "cargo clippy"
+
+[tasks.shellcheck]
+tags = "lint"
+run = "shellcheck scripts/*.sh"
+
+[tasks.ci]
+depends = [{ tag = "lint" }, { tag = ["test", "slow"] }]
+```
+
+With a `task` as well, the entry keeps only the matching tasks that have the
+tag, like `mise run --tag lint 'check:*'`. It fails when no task is selected,
+unless `optional = true`. A task never depends on itself, so a task tagged
+`lint` can sit in a `{ tag = "lint" }` entry of its own. `tag` also works in
+[`depends_post`](/tasks/task-configuration.html#depends-post) and
+[`wait_for`](/tasks/task-configuration.html#wait-for).
 
 ### `depends_post`
 
@@ -575,8 +645,8 @@ secrets = ["DEPLOY_KEY", "DATABASE_URL"]
 run = "./deploy.sh"
 ```
 
-mise releases before 2026.10.4 reject this field, so set
-`min_version = "2026.10.4"` if older clients read the config.
+`secrets` needs mise 2026.10.4 or later. Set `min_version = "2026.10.4"` if
+older clients read the config.
 
 mise redacts the values from the task's output and ignores `--raw` for the
 task. Set [`raw`](#raw) or [`interactive`](#interactive) on the task itself to
@@ -586,11 +656,9 @@ because cached logs or outputs could contain them. Freshness checks still
 apply.
 
 `secrets` is not allowed in task templates or `monorepo.task_defaults`. It is
-not available to tasks defined in global or system config or in a config file
-in or above your home directory, to remote tasks, or to tasks started by hooks,
-`watch_files`, daemons, or `mise bootstrap`. Grant
-secrets to a global or remote task for one run with `mise run --secrets KEY` or
-`mise run --secrets-all`.
+not available to remote tasks, or to tasks started by hooks, `watch_files`,
+daemons, or `mise bootstrap`. Grant secrets to a remote task for one run with
+`mise run --secrets KEY` or `mise run --secrets-all`.
 
 ### `tools`
 
@@ -732,6 +800,42 @@ entry can include a file that an earlier `!` excluded. For example,
 `*.test.ts` file except `src/keep.test.ts`. To match a literal path that starts
 with `!`, escape it as `\!` (`"\\!important.txt"` in a TOML basic string).
 
+To keep freshness checks fast, mise does not walk into a directory when no source
+can come from it. That covers a directory that fails a leading component of a
+pattern (`packages/*/node_modules` for `packages/*/src/**/*`), and one that a `!`
+entry ending in `/**` excludes (`!**/node_modules/**`). This is conservative: any
+positive entry after the `!` entry, even an unrelated one, turns that skipping
+off, and `task_source_files()` still walks excluded directories. An entry
+without the trailing `/**`, such as `!**/node_modules`, excludes only the paths it
+matches, so files below them can still be sources and mise still walks them.
+
+#### Excluding files git ignores
+
+The entry `!@gitignore` excludes the files git ignores from what the entries
+before it matched, such as installed dependencies, build output, and editor
+caches. Like a `!` pattern, it is evaluated in order, so a later entry can
+include an ignored path again. That matters when one task's ignored output is
+another task's input:
+
+```mise-toml
+[tasks.build]
+sources = ["pkg/**", "!@gitignore", "pkg/dist/**"]
+run = "npm run build"
+```
+
+Here a file under `pkg/` is a source unless git ignores it, and every file
+under `pkg/dist/` is a source even though `.gitignore` lists `dist/`. A file git
+tracks stays a source even when an ignore rule matches it.
+
+mise reads the repository's own rules: every `.gitignore` in the work tree and
+`.git/info/exclude`. It leaves out your global excludes file
+(`core.excludesFile`), so the same files count as sources on every machine.
+Inside a submodule, that submodule's own rules and tracked files apply, as in
+git. Files inside `.git` are always excluded. Outside a git work tree, the entry
+excludes nothing. mise still walks ignored directories to find the files in
+them, so add `!**/node_modules/**` as well to skip a large directory.
+`mise watch` ignores what git ignores already; see [`watch`](#watch).
+
 #### Dependency invalidation
 
 When a dependency with `sources` runs or restores its outputs, every task that
@@ -793,9 +897,9 @@ directories without VCS ignores can add a lot of filesystem scanning.
 
 ### `cache` <Badge type="warning" text="experimental" />
 
-- **Type**: `{ enabled?: bool, audit?: bool, env?: string[], command_inputs?: string[] }`
+- **Type**: `{ enabled?: bool, audit?: bool, sandbox?: bool, env?: string[], command_inputs?: string[] }`
 - **Default**: [`task_config.cache`](#task_config.cache) if set, otherwise
-  `{ enabled = false, audit = false, env = [], command_inputs = [] }`
+  `{ enabled = false, audit = false, sandbox = false, env = [], command_inputs = [] }`
 
 Cache a successful run's outputs and logs, and restore them when the same
 inputs come back. See [Task caching](/tasks/caching.html) for requirements,
@@ -808,6 +912,9 @@ share results between machines.
 - `command_inputs`: commands whose output becomes part of the cache key.
 - `audit`: on Linux with `strace`, report project files the task read or wrote
   outside its declared sources and outputs.
+- `sandbox`: on Linux, run the task in a
+  [sandbox derived from its sources and outputs](/tasks/caching.html#cache-sandbox),
+  so that reads and writes outside them fail.
 
 ```mise-toml
 [tasks.build]
@@ -851,7 +958,7 @@ Windows at once. The run-wide timeout does not stop the processes of
 
 ### `lock`
 
-- **Type**: `boolean | string | string[]`
+- **Type**: `bool | string | { name, count?, if_pool? } | (string | { name, count?, if_pool? })[]`
 - **Default**: unset
 
 Resources the task holds while its commands run. A run that needs a lock
@@ -875,23 +982,53 @@ lock = true
 
 - A name is shared by every task on this machine that names it, in any project.
   Pick a specific name, such as `shop-test-db` rather than `db`.
+- A name can use [templates](/templates.html), so <code v-pre>lock = "{{config_root}}/package-lock.json"</code>
+  is shared only by tasks of that project, not by every project on the machine.
 - `true` lets one run of the task at a time across every worktree of its
   repository. Another repository with a task of the same name is not affected.
+- `{ name = "...", count = N }` takes N slots of a lock that has several, for a
+  resource that is limited rather than unique, such as the cores or memory of a
+  machine. See [Locks with several slots](#locks-with-several-slots).
+- `{ name = "...", if_pool = true }` takes the lock only on a machine whose
+  [`task.lock_pools`](/configuration/settings.html#task.lock_pools) declares that
+  name, and runs without it elsewhere. Use it to join a pool such as
+  `xcode = "2"` where a machine has one, without making every other machine
+  take turns on a single exclusive lock. It combines with `count`.
 - `false` or an empty list takes no lock, for example to turn off a lock a
   template sets.
 
+A lock name cannot contain a comma or end in `:` and a number, because
+`MISE_TASK_LOCKS` joins names with commas and numbers a lock's slots that way.
+
 A task takes its locks after its dependencies finish and once mise has decided
 it must run: a task skipped by `skip_if` or fresh `sources`, or restored from
-the [cache](/tasks/task-configuration.html#cache), never waits. It holds them until its last command ends,
-including tasks its `run` entries start, and releases them however it ends.
-Several names are taken in sorted order. While a task waits, it gives up its
-`--jobs` slot so other tasks in the run keep going, and mise says who holds the
-lock:
+the [cache](/tasks/task-configuration.html#cache), never waits. It holds them
+until its last command ends, including tasks its `run` entries start, and
+releases them however it ends. Several names are taken in sorted order. Two
+tasks in the same `mise run` that name the same lock also run one after the
+other.
+
+Locks are files under `$MISE_STATE_DIR/task-locks` held with an operating-system
+file lock, so a lock is released as soon as the mise process holding it exits,
+even if it is killed. A command the task left running in the background does
+not keep the lock.
+
+If each worktree can have its own copy of a resource, prefer that to a lock:
+[daemons](/daemons/worktrees.html) give each worktree its own ports and data.
+
+#### Waiting for a lock
+
+While a task waits, it gives up its `--jobs` slot so other tasks in the run keep
+going, and mise says who holds the lock:
 
 ```text
 [test] waiting for lock test-db, held by test in ~/src/shop-pr-42 (pid 4121, for 2m10s)
 [test] got lock test-db after 3m02s
 ```
+
+A task's [`timeout`](#timeout) starts once it holds its locks. To limit the
+wait, set [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout)
+or pass `mise run --lock-timeout 5m`; the task then fails and names the holder.
 
 A task holds its locks, its `--jobs` slot and its share of the terminal
 together, taking all of them or none, and keeps them until it ends. Tasks that
@@ -903,11 +1040,7 @@ terminal with other tasks, so the tasks it starts cannot prompt for
 [secrets](/tasks/task-configuration.html#secrets), and an interactive task
 started from it fails; set `interactive = true` on the locked task instead.
 
-Two tasks in the same `mise run` that name the same lock also run one after the
-other. A task's [`timeout`](#timeout) starts once it holds its locks. To limit
-the wait, set
-[`task.lock_timeout`](/configuration/settings.html#task.lock_timeout) or pass
-`mise run --lock-timeout 5m`; the task then fails and names the holder.
+#### Locks in nested tasks
 
 The task's commands see the locks it holds in `MISE_TASK_LOCKS`. A task started
 under it, through a nested `mise run` or a `{ task = ... }` entry, already holds
@@ -915,13 +1048,46 @@ those locks and does not wait on its parent. It can add locks of its own only if
 they sort after the ones it inherits; otherwise it fails and asks you to add the
 lock to the parent, so two runs can never each hold a lock the other waits for.
 
-Locks are files under `$MISE_STATE_DIR/task-locks` held with an operating-system
-file lock, so a lock is released as soon as the mise process holding it exits,
-even if it is killed. A command the task left running in the background does
-not keep the lock.
+#### Locks with several slots
 
-If each worktree can have its own copy of a resource, prefer that to a lock:
-[daemons](/daemons/worktrees.html) give each worktree its own ports and data.
+A lock is a pool of slots. By default a name has one, so one run holds it at a
+time. Set [`task.lock_pools`](/configuration/settings.html#task.lock_pools) once
+per machine to give a name more, and let each task take the share it needs:
+
+```toml
+# ~/.config/mise/config.toml
+[settings.task.lock_pools]
+cpu = "8"
+```
+
+```toml
+[tasks.lint]
+run = "..."
+lock = "cpu" # one slot
+
+[tasks.test]
+run = "..."
+lock = [{ name = "cpu", count = 4 }, "test-db"]
+```
+
+Here `lint` and `test` run together while their shares fit in the 8 slots, and
+a run that does not fit waits. A task takes all `count` slots or none, so two
+waiters never each hold part of what the other needs, and a task that does not
+fit leaves room for a smaller one that does. A `count` above the pool's slots
+takes all of them. Waiting tasks are not queued, so a steady stream of small
+tasks can keep a large one waiting; give the large one the whole pool if that
+matters.
+
+`MISE_TASK_LOCKS` lists the slots a task holds, for example
+`cpu,cpu:2,cpu:5,cpu:6`: the first slot is the bare name and the others add
+`:N`. A task can use the numbers to pick a resource no other running task has,
+such as a test database or a port. A nested task that needs no more slots than
+its parent holds shares them; one that needs more fails, because two parents
+could each wait for the slots the other holds.
+
+Set the number of slots in one place per machine, normally the global config,
+not in each project: runs that disagree on how many slots a pool has can exceed
+the smaller number between them.
 
 ### `raw`
 
@@ -957,7 +1123,7 @@ further: it makes every task raw and runs one task at a time.
 
 ### `output`
 
-- **Type**: `"prefix" | "interleave" | "keep-order" | "replacing" | "timed" | "quiet" | "silent"`
+- **Type**: `"prefix" | "interleave" | "keep-order" | "replacing" | "summary" | "timed" | "quiet" | "silent"`
 - **Default**: the [`task.output`](/configuration/settings.html#task.output)
   setting
 
@@ -968,8 +1134,8 @@ the task-name prefixes and hides mise's own messages. The `quiet` and `silent`
 values bundle a style with that verbosity and remain for compatibility.
 
 ::: warning Deprecated
-The `quiet` output value is deprecated. Warnings begin in mise `2026.9.3`, and
-support will be removed in `2027.9.3`. Use `output = "interleave"` with
+The `quiet` output value is deprecated: mise warns when a task uses it, and
+mise `2027.9.3` removes it. Use `output = "interleave"` with
 `quiet = true` instead. For a global default, set `task.output = "interleave"`
 and `task.quiet = true` under `[settings]`.
 :::
@@ -1000,18 +1166,20 @@ the matching restriction. Relative paths resolve from the task's working
 directory. Support and implicit exceptions differ by platform; see
 [Sandboxing](/sandboxing.html).
 
-| Property                                                        | Type       | Effect                                                                                                                                                     |
-| --------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `deny_all`                                                      | `bool`     | Block filesystem reads and writes, network access, and inherited environment variables. `allow_*` entries add exceptions.                                  |
-| `deny_read`                                                     | `bool`     | Block filesystem reads, except the system and mise paths the task needs to run.                                                                            |
-| `deny_write`                                                    | `bool`     | Block filesystem writes, except implicitly writable paths such as the temporary directory.                                                                 |
-| `deny_net`                                                      | `bool`     | Block network access.                                                                                                                                      |
-| `deny_env`                                                      | `bool`     | Drop inherited environment variables except `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `COLORTERM`, and `LANG`.                                              |
-| `allow_read`                                                    | `string[]` | Allow reads from these paths and block other reads.                                                                                                        |
-| `allow_write`                                                   | `string[]` | Allow writes to these paths, which also become readable, and block other writes.                                                                           |
-| `allow_net`                                                     | `string[]` | Not supported: on Linux and macOS a task that sets it fails before it runs. See [access to particular hosts](/sandboxing.html#access-to-particular-hosts). |
-| `allow_env`                                                     | `string[]` | Keep these inherited variables, with `*` wildcards such as `MYAPP_*`, and drop the others.                                                                 |
-| `pass_through_env` <Badge type="warning" text="experimental" /> | `string[]` | Keep these inherited variables, with `*` wildcards, when environment inheritance is denied, without adding their values to the task cache key.             |
+| Property                                                        | Type       | Effect                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deny_all`                                                      | `bool`     | Block filesystem reads and writes, network access, and inherited environment variables. `allow_*` entries add exceptions.                                                                                                                                             |
+| `deny_read`                                                     | `bool`     | Block filesystem reads, except the system and mise paths the task needs to run.                                                                                                                                                                                       |
+| `deny_write`                                                    | `bool`     | Block filesystem writes, except implicitly writable paths such as the temporary directory.                                                                                                                                                                            |
+| `deny_net`                                                      | `bool`     | Block network access.                                                                                                                                                                                                                                                 |
+| `deny_env`                                                      | `bool`     | Drop inherited environment variables except `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `COLORTERM`, and `LANG`.                                                                                                                                                         |
+| `deny_unix`                                                     | `bool`     | Block connections to Unix sockets except those in `allow_unix`. Abstract sockets created inside the sandbox stay reachable. Needs Linux 7.1 or later: older kernels and macOS fail before the task runs, and Windows warns and runs the task without the restriction. |
+| `allow_read`                                                    | `string[]` | Allow reads from these paths and block other reads.                                                                                                                                                                                                                   |
+| `allow_write`                                                   | `string[]` | Allow writes to these paths, which also become readable, and block other writes.                                                                                                                                                                                      |
+| `allow_net`                                                     | `string[]` | Not supported: on Linux and macOS a task that sets it fails before it runs. See [access to particular hosts](/sandboxing.html#access-to-particular-hosts).                                                                                                            |
+| `allow_unix`                                                    | `string[]` | Allow connections to these sockets, or to every socket under these directories, and block other Unix sockets. Same platform support as `deny_unix`.                                                                                                                   |
+| `allow_env`                                                     | `string[]` | Keep these inherited variables, with `*` wildcards such as `MYAPP_*`, and drop the others.                                                                                                                                                                            |
+| `pass_through_env` <Badge type="warning" text="experimental" /> | `string[]` | Keep these inherited variables, with `*` wildcards, when environment inheritance is denied, without adding their values to the task cache key.                                                                                                                        |
 
 The `deny_*` properties default to `false` and the lists to `[]`.
 
@@ -1028,14 +1196,15 @@ allow_env = ["NODE_*"]
 through `deny_env`, `deny_all`, `allow_env`, or an equivalent CLI flag or
 setting. Use it for values such as short-lived credentials that must not affect
 the cache key, and not for values that change generated outputs or logs. Use
-[`cache.env`](/tasks/task-configuration.html#cache) when a change to a variable should invalidate the cache.
-See [environment variables and cache keys](/tasks/caching.html#environment-variables-and-cache-keys).
+[`cache.env`](/tasks/task-configuration.html#cache) when a change to a variable
+should invalidate the cache. See
+[environment variables and cache keys](/tasks/caching.html#environment-variables-and-cache-keys).
 
 ## Deprecated
 
 ### `rust_cache` <Badge type="danger" text="deprecated" />
 
-- **Type**: `bool | { enabled?: bool }`
+- **Type**: `bool | { enabled?: bool, verify?: bool }`
 - **Default**: `false`
 
 No longer does anything. An enabled value prints a migration warning, and mise
@@ -1122,8 +1291,8 @@ installation, or tasks from another config root.
 
 The TOML task files and task directories to load for this config root. The
 list replaces the default task directories rather than adding to them. Entries
-can be paths, glob patterns, `git::` URLs, or `oci::` references, and mise
-renders them as Tera templates.
+can be paths, glob patterns, `git::` URLs, `oci::` references, or `zip::`
+URLs, and mise renders them as Tera templates.
 
 ```toml
 [task_config]
@@ -1135,8 +1304,9 @@ includes = [
 
 See [Task discovery and precedence](/tasks/task-discovery.html#include-task-files-and-directories)
 for which list applies, how to override included tasks, and
-[remote git](/tasks/task-discovery.html#remote-git-includes) and
-[OCI](/tasks/task-discovery.html#remote-oci-includes) includes.
+[remote git](/tasks/task-discovery.html#remote-git-includes),
+[OCI](/tasks/task-discovery.html#remote-oci-includes) and
+[zip](/tasks/task-discovery.html#remote-zip-includes) includes.
 
 ### `task_config.excludes` {#task_config.excludes}
 
@@ -1225,8 +1395,9 @@ task's `sources` stay relative to the task's directory.
 - **Default**: `[]`
 
 Names of inherited environment variables that mise adds to the cache key of
-every task under this config root that has a [`cache`](/tasks/task-configuration.html#cache) configuration.
-They add to each task's `cache.env` rather than replacing it.
+every task under this config root that has a
+[`cache`](/tasks/task-configuration.html#cache) configuration. They add to each
+task's `cache.env` rather than replacing it.
 
 ```toml
 [task_config]
@@ -1285,6 +1456,10 @@ defaults, and environment variables.
 | [`task.timings`](/configuration/settings.html#task.timings)                                                                                                                                                                                                           | Print each task's elapsed time when it finishes.                                      |
 | [`task.show_full_cmd`](/configuration/settings.html#task.show_full_cmd)                                                                                                                                                                                               | Print full command lines instead of truncating them.                                  |
 | [`task.timeout`](/configuration/settings.html#task.timeout)                                                                                                                                                                                                           | A time limit for a whole `mise run`.                                                  |
+| [`task.lock_pools`](/configuration/settings.html#task.lock_pools)                                                                                                                                                                                                     | How many slots each named [`lock`](#lock) has.                                        |
+| [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout)                                                                                                                                                                                                 | How long a task waits for a lock before it fails.                                     |
+| [`task.history`](/configuration/settings.html#task.history), [`task.history_limit`](/configuration/settings.html#task.history_limit)                                                                                                                                  | Record runs for [`mise tasks history`](/cli/tasks/history.html), and how many.        |
+| [`task.logs`](/configuration/settings.html#task.logs)                                                                                                                                                                                                                 | Keep the output of each task's last run for [`mise tasks log`](/cli/tasks/log.html).  |
 | [`task.skip`](/configuration/settings.html#task.skip)                                                                                                                                                                                                                 | Tasks that `mise run` skips.                                                          |
 | [`task.skip_depends`](/configuration/settings.html#task.skip_depends)                                                                                                                                                                                                 | Run only the named tasks, without their dependencies.                                 |
 | [`task.run_auto_install`](/configuration/settings.html#task.run_auto_install)                                                                                                                                                                                         | Install missing tools before tasks run.                                               |

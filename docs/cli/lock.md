@@ -37,6 +37,12 @@ also updates the request in mise.toml to match.
 
   **Environment Variable:** `MISE_JOBS`
 - **`-n --dry-run`** — Show what would change, without writing anything
+
+  Resolves every tool on every platform as `mise lock` would, then lists
+  each platform entry as a new entry, a version change, a new platform,
+  the fields it would fill or change (such as a missing checksum), or
+  unchanged. Like `mise lock`, it may download artifacts to compute
+  checksums.
 - **`-p --platform <PLATFORM>`** — Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`
 
   Defaults to the `lockfile_platforms` setting plus the current platform when
@@ -74,8 +80,8 @@ also updates the request in mise.toml to match.
   mise keeps an existing lockfile at its format version during normal updates,
   so collaborators on an older mise can still read it. This flag rewrites it in
   the newest format, which adds request bindings, dependency-graph sidecars,
-  and packslip repository IDs. It processes every configured tool and cannot be
-  combined with tool arguments. See
+  packslip repository IDs, and npm source repositories. It processes every
+  configured tool and cannot be combined with tool arguments. See
   <https://mise.jdx.dev/dev-tools/mise-lock-reference.html#format-versions>.
 - **`--sidecars`** — List native dependency sidecars instead of updating lockfiles
 
@@ -89,6 +95,22 @@ also updates the request in mise.toml to match.
   and absolute otherwise, such as the sidecars of a symlinked lockfile.
   Combine with `--json` for machine-readable output, or with `--local`
   and `--global` to choose the lockfiles.
+- **`--check`** — Check that the lockfile is up to date, without changing it
+
+  Reads each lockfile in scope and fails, listing each problem, when a
+  locked install (`mise install --locked`) would reject it: a configured
+  tool or tool stub whose request no longer matches a locked version, a
+  platform entry without the URL or checksum the install needs, or a
+  dependency graph that is missing, was edited, or does not describe the
+  locked package. It checks the platforms `mise lock` would lock (see
+  `--platform`) and the scopes `locked_scopes` enforces. It runs offline
+  and writes nothing: remote task includes are skipped, and a remote
+  config include is read from its cache, failing when it was never
+  fetched. Each platform entry lists the provenance type recorded when
+  the lockfile was generated (such as `github-attestations`), `checksum
+  only`, or `none`. A locked install may check only the recorded checksum
+  (see `locked_verify_provenance`). Combine with `--json` for one object
+  per platform entry.
 - **`-h --help`** — Print help
 
 ## Examples

@@ -72,7 +72,7 @@ pages. Keep the README short enough for someone deciding whether to try mise.
 - Use a small observable result, such as printing an environment variable. Avoid live deployment as a first example.
 - Distinguish version requests from exact pins and lockfile resolutions. Avoid output that becomes stale with each release.
 - Keep platform-specific commands in labeled code groups. Use `mise exec` or `mise run` when activation is unnecessary.
-- Use `packslip`, `aqua`, or `github` backends in examples, not the deprecated `ubi`.
+- Use `packslip`, `aqua`, or `github` backends in examples.
 
 Use descriptive headings and link text. Internal website links start at the
 docs root and end in `.html`, for example `/dev-tools/backends/github.html`, or
@@ -104,6 +104,29 @@ It leaves out blocks titled with a file that is not a mise config, such as
 other block that is not a whole mise config, such as an excerpt or a registry
 file, and `<!-- schema: invalid -->` above an example of a mistake, which the
 schema must then reject.
+
+The `docs_show_commands_that_exist` unit test
+(`cargo test -p mise --bin mise docs_commands`) walks every `mise ...` command
+in a shell block, a block with no language or an inline code span through the
+usage spec and fails on a subcommand or flag mise does not have. A command is
+read where `mise` starts it, also behind a prompt, `sudo` or `env`; a `mise`
+that another program is handed as an argument is not. Give a block
+of output the `text` language. The test checks nothing on Windows, where it
+still reports a pass, so run it on Linux or macOS. It does not check values, so
+placeholders such as `<tool>` are fine. Text that starts with `mise` and is not
+a command to type, such as a message mise prints or the `mise <task>`
+shorthand, needs `<!-- cli: skip -->`: on its own line above a fenced block or
+a heading, or directly after the inline code with no space between.
+
+The `quoted_messages_are_in_the_source` unit test reads `docs/errors.md` and
+fails when a message it quotes is no longer in the Rust source: every code
+span in a heading, and every code span in the body that is not a single word,
+a mise command line, or a config line. Write the parts that vary as
+`<placeholders>`, keep each code span on one line, and update the page when a
+message is reworded. For a message the test cannot find because mise builds it
+from several strings or a dependency words it, add
+``<!-- errors: unchecked `the message as quoted`: reason -->`` on its own
+line. The test does not find messages that are missing from the page.
 
 ## Voice and style
 

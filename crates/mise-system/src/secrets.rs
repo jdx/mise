@@ -14,7 +14,7 @@ use crate::resources::ResourceOrigin;
 pub use mise_config::secrets::{SecretOptionsTomlConfig, SecretTomlConfig};
 use mise_util::env_diff::EnvMap;
 use mise_util::tera::{
-    BASE_CONTEXT, TeraEngine, get_tera, get_tera_for_oci, get_tera_v2, render_str, render_str_v2,
+    BASE_CONTEXT, TeraEngine, get_tera, get_tera_for_oci, get_tera_v2, render_str_v2,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,12 +257,9 @@ impl SecretValues {
             TeraEngine::V2(tera) => self.register_v2(tera, deferred),
             TeraEngine::V1(tera) => self.register_v1(tera, deferred),
         };
-        let rendered = crate::host::render_config_str(
-            &mut tera,
-            input,
-            config.bootstrap_tera_ctx(config_path),
-            config_path,
-        );
+        let mut context = config.bootstrap_tera_ctx(config_path).clone();
+        crate::host_context::insert(&mut context);
+        let rendered = crate::host::render_config_str(&mut tera, input, &context, config_path);
         self.finish_render(Some(config), used, rendered)
     }
 
@@ -288,7 +285,8 @@ impl SecretValues {
         }
         let mut context = config.bootstrap_tera_ctx(config_path).clone();
         context.remove("env");
-        render_str(&mut tera, input, &context).map_err(Into::into)
+        // the operator's dotfiles keep their vars in safe mode, as they do at apply time
+        crate::host::render_config_str(&mut tera, input, &context, config_path).map_err(Into::into)
     }
 
     fn render_inner(
@@ -310,6 +308,7 @@ impl SecretValues {
         }
         context.insert("config_root", &base.to_string_lossy());
         context.insert("target", &target.to_string_lossy());
+        crate::host_context::insert(&mut context);
         let rendered = match config {
             Some((_, config_path)) => crate::host::render_config_str(
                 &mut TeraEngine::V2(Box::new(tera)),

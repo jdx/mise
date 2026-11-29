@@ -1,5 +1,5 @@
 use crate::system::BootstrapMerge;
-use eyre::{WrapErr, eyre};
+use eyre::{WrapErr, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use once_cell::sync::OnceCell;
@@ -15,7 +15,9 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 use tera::Context as TeraContext;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Key, Value, table, value};
+use toml_edit::{
+    Array, DocumentMut, Entry, InlineTable, Item, Key, TableLike, Value, table, value,
+};
 
 use crate::args::BackendArg;
 use crate::backend::unalias_backend;
@@ -51,10 +53,101 @@ use mise_config::task::TaskDecls;
 
 use super::diagnostic::toml_parse_error;
 use super::min_version::MinVersionSpec;
-use super::{tool_key_requires_trust, version_requires_trust};
+use super::{ensure_tool_request_count, tool_key_requires_trust, version_requires_trust};
 
 const LEGACY_ENV_KEYS_DEPRECATED_WARN_AT: &str = "2026.4.17";
 const LEGACY_ENV_KEYS_DEPRECATED_REMOVE_AT: &str = "2027.4.0";
+
+/// Non-string scalars (`uvx = true`) one tool entry already holds, by option name.
+///
+/// Backend options are stored as strings, so writing them back unchanged would turn
+/// `uvx = true` into `uvx = "true"`.
+type WrittenScalars = HashMap<String, Value>;
+
+fn scalars_of<'a>(entries: impl Iterator<Item = (&'a str, &'a Value)>) -> WrittenScalars {
+    entries
+        .filter(|(_, v)| matches!(v, Value::Boolean(_) | Value::Integer(_) | Value::Float(_)))
+        .map(|(k, v)| {
+            let mut v = v.clone();
+            v.decor_mut().clear();
+            (k.to_string(), v)
+        })
+        .collect()
+}
+
+/// The scalars of each entry of an existing tool item, with the version it was written for.
+/// An array has one entry per element; keeping them apart stops one element's types from being
+/// applied to another's.
+fn written_scalar_options(item: Option<&Item>) -> Vec<(Option<String>, WrittenScalars)> {
+    let inline = |t: &InlineTable| {
+        (
+            t.get("version").and_then(Value::as_str).map(str::to_string),
+            scalars_of(t.iter()),
+        )
+    };
+    match item {
+        Some(Item::Table(t)) => vec![(
+            None,
+            scalars_of(t.iter().filter_map(|(k, v)| Some((k, v.as_value()?)))),
+        )],
+        Some(Item::Value(Value::InlineTable(t))) => vec![inline(t)],
+        Some(Item::Value(Value::Array(a))) => a
+            .iter()
+            // Every element keeps its slot, plain strings included, so positions line up with
+            // the array being replaced.
+            .map(|v| match v.as_inline_table() {
+                Some(t) => inline(t),
+                None => (v.as_str().map(str::to_string), WrittenScalars::new()),
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// The scalars to reuse for the `index`th of `count` new versions: the existing element written
+/// for the same version, else the one at the same position when the count is unchanged. A
+/// single-entry item applies to the one new version.
+fn scalars_for<'a>(
+    written: &'a [(Option<String>, WrittenScalars)],
+    index: usize,
+    count: usize,
+    version: &str,
+    repeated: bool,
+) -> Option<&'a WrittenScalars> {
+    if written.len() == 1 && count == 1 {
+        return Some(&written[0].1);
+    }
+    let mut same_version = written
+        .iter()
+        .filter(|(v, _)| v.as_deref() == Some(version));
+    // Elements sharing a version, on either side, cannot be told apart by it, so use position.
+    match (same_version.next(), same_version.next()) {
+        (Some((_, s)), None) if !repeated => Some(s),
+        _ => (written.len() == count).then(|| &written[index].1),
+    }
+}
+
+/// Whether a written scalar is the value `stored`, the string a backend option holds.
+fn scalar_matches(original: &Value, stored: &str) -> bool {
+    match original {
+        Value::Boolean(b) => b.value().to_string() == stored,
+        Value::Integer(i) => i.value().to_string() == stored,
+        Value::Float(f) => toml::Value::Float(*f.value()).to_string() == stored,
+        _ => false,
+    }
+}
+
+/// The value to write for an option: the scalar the document already had when it is the same
+/// value, otherwise the stored value.
+fn option_value_to_edit(key: &str, value: &toml::Value, written: Option<&WrittenScalars>) -> Value {
+    if let toml::Value::String(s) = value
+        && let Some(original) = written.and_then(|w| w.get(key))
+        && scalar_matches(original, s)
+    {
+        return original.clone();
+    }
+    toml_value_to_edit(value.clone())
+}
 
 /// Convert a `toml::Value` to a `toml_edit::Value` for serialization.
 fn toml_value_to_edit(v: toml::Value) -> Value {
@@ -95,10 +188,7 @@ fn normalize_option_template_value(value: toml::Value) -> toml::Value {
 }
 
 fn should_normalize_option_template(key: &str) -> bool {
-    !matches!(
-        key,
-        "os" | "depends" | "install_env" | "lazy" | "lazy_bins" | "auto_update"
-    ) && !key.starts_with("install_env.")
+    !ToolVersionOptions::is_typed_core_option(key)
 }
 
 fn insert_tool_option<E>(
@@ -204,6 +294,332 @@ fn restore_option_templates(request: &mut ToolRequest, templates: &[ToolOptionTe
     }
 }
 
+/// Drop each option of `request` that still holds template syntax and is neither given on the
+/// command line (`explicit`) nor written as a template in `templates`. Safe mode keeps project
+/// config other than the file being written out of `templates`, but an option such a project
+/// declares can still be a template after loading: an expression that reads `version` is left
+/// unrendered until the version is known. Written into another file, a later run without safe
+/// mode would render it there. In a table option such as `platforms`, only the entries that
+/// hold such a template are dropped.
+///
+/// A dropped checksum would leave its `url` to download unchecked, so a `url` beside it goes
+/// too, unless another checksum is pinned there: see [`drops_unverified_url`]. What counts as a
+/// checksum is what the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]): the s3 backend reads no `checksum_url`, so
+/// one left beside its url does not keep the url.
+fn drop_unlent_templates(
+    request: &mut ToolRequest,
+    templates: &[ToolOptionTemplate],
+    explicit: &ToolVersionOptions,
+) {
+    let tool = request.ba().short.clone();
+    let sources = crate::backend::options::checksum_sources(&request.ba().backend_type());
+    let options = request.options_mut();
+    let mut dropped = vec![];
+    let mut unverified = vec![];
+    options.opts.retain(|k, v| {
+        let written: Vec<_> = templates
+            .iter()
+            .filter_map(|t| t.written.opts.get(k))
+            .collect();
+        let keep = explicit.opts.contains_key(k)
+            || keep_lent_parts(
+                v,
+                &written,
+                std::slice::from_ref(k),
+                sources,
+                &mut unverified,
+            );
+        if !keep {
+            dropped.push(k.clone());
+        }
+        keep
+    });
+    let top_checksum_dropped = drops_unverified_url(&dropped, options.opts.iter(), sources);
+    if !explicit.opts.contains_key("url")
+        && top_checksum_dropped
+        && options.opts.shift_remove("url").is_some()
+    {
+        warn_unverified_url(&tool, "url");
+    }
+    // A platform with no checksum of its own is checked against the top-level one, as the
+    // http backend looks a platform's option up there when the platform does not set it. So a
+    // platform that lost its own checksum keeps its url while a top-level one is left.
+    if !crate::backend::options::has_top_level_checksum(options, sources) {
+        for at in drop_unverified_platform_urls(
+            &mut options.opts,
+            &explicit.opts,
+            &dropped,
+            unverified,
+            top_checksum_dropped,
+            sources,
+        ) {
+            warn_unverified_url(&tool, &at);
+        }
+    }
+    options.core.install_env.retain(|k, v| {
+        !matches!(v, EnvValue::String(s) if contains_template_syntax(s))
+            || explicit.core.install_env.contains_key(k)
+            || templates
+                .iter()
+                .any(|t| t.written.install_env.get(k) == Some(&*v))
+    });
+}
+
+/// Whether to keep option value `value`, after dropping from it the table entries that hold
+/// template syntax and are not written as they are in one of `written`, the same option's value
+/// in each config that lent its templates. A table none of whose entries is left is dropped.
+/// `at` is the path to `value` in the tool's options. A table that loses its last checksum, one
+/// of `sources`, this way (see [`drops_unverified_url`]) has its path added to `unverified`, also
+/// with no `url` of its own: a platform's url can be a flat key beside its table.
+fn keep_lent_parts(
+    value: &mut toml::Value,
+    written: &[&toml::Value],
+    at: &[String],
+    sources: &[&str],
+    unverified: &mut Vec<Vec<String>>,
+) -> bool {
+    if !toml_value_has_template(value) || written.contains(&&*value) {
+        return true;
+    }
+    let toml::Value::Table(table) = value else {
+        return false;
+    };
+    let mut dropped = vec![];
+    table.retain(|k, entry| {
+        let written: Vec<_> = written
+            .iter()
+            .filter_map(|w| w.as_table()?.get(k))
+            .collect();
+        let mut entry_at = at.to_vec();
+        entry_at.push(k.to_string());
+        let keep = keep_lent_parts(entry, &written, &entry_at, sources, unverified);
+        if !keep {
+            dropped.push(k.to_string());
+        }
+        keep
+    });
+    if drops_unverified_url(&dropped, table.iter(), sources) {
+        unverified.push(at.to_vec());
+    }
+    !table.is_empty()
+}
+
+/// The tables of per-platform options, and the prefixes of their flat spellings, that the http
+/// backend reads.
+const PLATFORM_TABLES: [&str; 2] = ["platforms", "platform"];
+
+/// Removes the per-platform urls in `opts`, once no top-level checksum is left, that safe mode
+/// leaves with no checksum, and returns where each was. A platform is written either as a table
+/// in `platforms` (or `platform`) or as flat keys such as `platforms_linux_x64_url` (see
+/// [`flat_platform_option`]); the http backend reads both. A platform keeps its url while the
+/// backend's own lookup still finds one of `sources` for it
+/// ([`crate::backend::options::download_is_checked`]), in either spelling and with a value it
+/// reads. Otherwise it loses the url when it lost its own checksum (a flat key of `sources` in
+/// `dropped`, or a table path in `unverified`), or when
+/// `top_checksum_dropped`, as the url would have been checked against the top-level one. The
+/// other paths in `unverified` lose their url as they are.
+///
+/// The http backend looks up a platform's url and its checksum each under every spelling of the
+/// platform (`macos-x64`, `darwin-amd64`, ...), so the spellings are one platform here too: a
+/// `darwin-arm64` url is checked against a `macos-arm64` checksum.
+///
+/// A url given on the command line, in `explicit`, is kept: it was not lent by another config.
+fn drop_unverified_platform_urls(
+    opts: &mut IndexMap<String, toml::Value>,
+    explicit: &IndexMap<String, toml::Value>,
+    dropped: &[String],
+    unverified: Vec<Vec<String>>,
+    top_checksum_dropped: bool,
+    sources: &[&str],
+) -> Vec<String> {
+    use crate::backend::static_helpers::preferred_platform_spelling as spelling;
+    let mut removed = vec![];
+    let mut lost: Vec<String> = dropped
+        .iter()
+        .filter_map(|k| flat_platform_option(k))
+        .filter(|(_, field)| sources.contains(field))
+        .map(|(platform, _)| spelling(&platform))
+        .collect();
+    for at in unverified {
+        match at.as_slice() {
+            [table, platform] if PLATFORM_TABLES.contains(&table.as_str()) => {
+                lost.push(spelling(platform));
+            }
+            _ => {
+                if remove_url_at(opts, &at) {
+                    removed.push(format!("{}.url", at.join(".")));
+                }
+            }
+        }
+    }
+    let with_url = platforms_with_url(opts);
+    // Whether a platform's download is still checked is the http backend's own lookup, so the
+    // spellings it reads and the values it ignores (a `checksum` array, say) count the same.
+    let left = ToolVersionOptions {
+        opts: opts.clone().into(),
+        ..Default::default()
+    };
+    let checked = |platform: &str| {
+        crate::platform::Platform::parse(platform).is_ok_and(|p| {
+            let target = crate::backend::platform_target::PlatformTarget::new(p);
+            crate::backend::options::download_is_checked(&left, &target, sources)
+        })
+    };
+    let unchecked: Vec<String> = with_url
+        .iter()
+        .filter(|platform| (top_checksum_dropped || lost.contains(platform)) && !checked(platform))
+        .cloned()
+        .collect();
+    for table in PLATFORM_TABLES {
+        let written: Vec<String> = opts
+            .get(table)
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+            .filter(|platform| unchecked.contains(&spelling(platform)))
+            .cloned()
+            .collect();
+        for platform in written {
+            let given = explicit
+                .get(table)
+                .and_then(|entries| entries.get(&platform)?.get("url"))
+                .is_some();
+            if !given && remove_url_at(opts, &[table.to_string(), platform.clone()]) {
+                removed.push(format!("{table}.{platform}.url"));
+            }
+        }
+    }
+    opts.retain(|k, _| {
+        let unchecked_url = flat_platform_option(k).is_some_and(|(platform, field)| {
+            field == "url" && unchecked.contains(&spelling(&platform))
+        }) && !explicit.contains_key(k);
+        if unchecked_url {
+            removed.push(k.clone());
+        }
+        !unchecked_url
+    });
+    // A platform with no url of its own downloads from the top-level one, as the http backend
+    // falls back to it. When such a platform lost the checksum that checked it, the top-level url
+    // would download it unchecked, so that url goes, unless it was given on the command line.
+    // This is decided after the removals above: a platform whose own url just went falls back
+    // to the top-level one too. Whether a platform has a url of its own is the backend's lookup
+    // without that fallback, so a url it passes over (an array or a table, say) counts as none.
+    let after = ToolVersionOptions {
+        opts: opts.clone().into(),
+        ..Default::default()
+    };
+    let has_own_url = |platform: &str| {
+        crate::platform::Platform::parse(platform).is_ok_and(|p| {
+            let target = crate::backend::platform_target::PlatformTarget::new(p);
+            crate::backend::static_helpers::lookup_platform_key_for_target(&after, "url", &target)
+                .is_some()
+        })
+    };
+    let inherits_unchecked = lost
+        .iter()
+        .any(|platform| !has_own_url(platform) && !checked(platform));
+    if inherits_unchecked && !explicit.contains_key("url") && opts.shift_remove("url").is_some() {
+        removed.push("url".to_string());
+    }
+    removed
+}
+
+/// The platforms in `opts` that have a url of their own, in either spelling, each spelled as
+/// [`crate::backend::static_helpers::preferred_platform_spelling`] spells it.
+fn platforms_with_url(opts: &IndexMap<String, toml::Value>) -> Vec<String> {
+    use crate::backend::static_helpers::preferred_platform_spelling as spelling;
+    let tables = PLATFORM_TABLES
+        .into_iter()
+        .filter_map(|table| opts.get(table)?.as_table());
+    let mut with_url: Vec<String> = tables
+        .flatten()
+        .filter(|(_, entry)| entry.as_table().is_some_and(|e| e.contains_key("url")))
+        .map(|(platform, _)| spelling(platform))
+        .collect();
+    with_url.extend(
+        opts.keys()
+            .filter_map(|k| flat_platform_option(k))
+            .filter(|(_, field)| *field == "url")
+            .map(|(platform, _)| spelling(&platform)),
+    );
+    with_url
+}
+
+/// The platform and field of flat per-platform option `key`, which the http backend reads as
+/// `platforms_<os>_<arch>_<field>` (or `platform_...`) beside the `platforms` table:
+/// `("linux-x64", "url")` for `platforms_linux_x64_url`. The platform is spelled as a key of the
+/// `platforms` table is; only the fields that decide whether a download is checked are read.
+fn flat_platform_option(key: &str) -> Option<(String, &'static str)> {
+    let rest = PLATFORM_TABLES
+        .into_iter()
+        .find_map(|table| key.strip_prefix(table)?.strip_prefix('_'))?;
+    let (platform, field) = ["checksum_url", "checksum", "url"]
+        .into_iter()
+        .find_map(|field| Some((rest.strip_suffix(field)?.strip_suffix('_')?, field)))?;
+    let (os, arch) = platform.split_once('_')?;
+    (!os.is_empty() && !arch.is_empty()).then(|| (format!("{os}-{arch}"), field))
+}
+
+/// Removes the `url` of the table at path `at` in `opts`, and each table on the way that is
+/// left empty. Whether there was one.
+fn remove_url_at(opts: &mut indexmap::IndexMap<String, toml::Value>, at: &[String]) -> bool {
+    fn remove_below(value: &mut toml::Value, at: &[String]) -> bool {
+        let Some(table) = value.as_table_mut() else {
+            return false;
+        };
+        let Some((key, rest)) = at.split_first() else {
+            return table.remove("url").is_some();
+        };
+        let Some(entry) = table.get_mut(key) else {
+            return false;
+        };
+        let removed = remove_below(entry, rest);
+        if removed && entry.as_table().is_some_and(toml::Table::is_empty) {
+            table.remove(key);
+        }
+        removed
+    }
+    let Some((key, rest)) = at.split_first() else {
+        return false;
+    };
+    let Some(value) = opts.get_mut(key) else {
+        return false;
+    };
+    let removed = remove_below(value, rest);
+    if removed && value.as_table().is_some_and(toml::Table::is_empty) {
+        opts.shift_remove(key);
+    }
+    removed
+}
+
+/// Whether a `url` beside the `dropped` options would be left with no checksum: one of them is
+/// one of `sources`, the options the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]), and none of the options left, `kept`, is.
+/// `checksum_expr` is not one: without a `checksum_url` it has no file to read, and the http
+/// backend only checks a download against its publisher's checksum when `checksum_url` is set.
+fn drops_unverified_url<'a>(
+    dropped: &[String],
+    mut kept: impl Iterator<Item = (&'a String, &'a toml::Value)>,
+    sources: &[&str],
+) -> bool {
+    let is_checksum_option = |k: &String| sources.contains(&k.as_str());
+    dropped.iter().any(is_checksum_option)
+        && !kept.any(|(k, v)| is_checksum_option(k) && is_read_as_checksum(v))
+}
+
+/// Whether the backend reads option value `value` as a checksum: it reads a string (or another
+/// scalar), and passes over an array or a table as if the option were not set.
+fn is_read_as_checksum(value: &toml::Value) -> bool {
+    crate::toolset::scalar_value_to_string(value).is_some()
+}
+
+fn warn_unverified_url(tool: &str, at: &str) {
+    warn!(
+        "not saving {tool}'s {at}: safe mode leaves out its checksum, which is a template, and without it the download would not be checked"
+    );
+}
+
 const TOOL_SELECTOR_KEYS: [&str; 4] = ["version", "prefix", "ref", "path"];
 
 fn tool_request_selector(request: &ToolRequest) -> (&'static str, String) {
@@ -271,11 +687,12 @@ fn update_install_env_table(table: &mut toml_edit::Table, options: &ToolVersionO
 }
 
 fn update_explicit_tool_options(table: &mut toml_edit::Table, options: &ToolVersionOptions) {
+    let written = scalars_of(table.iter().filter_map(|(k, v)| Some((k, v.as_value()?))));
     for (key, value) in &options.opts {
         insert_table_item_preserving_decor(
             table,
             key,
-            Item::Value(toml_value_to_edit(value.clone())),
+            Item::Value(option_value_to_edit(key, value, Some(&written))),
         );
     }
     if let Some(os) = options.os.as_ref().filter(|os| !os.is_empty()) {
@@ -645,6 +1062,10 @@ impl MiseToml {
     /// value; normal loading still goes through `from_str` and its trust gate.
     pub(crate) fn for_history_preflight(body: &str, path: &Path) -> eyre::Result<Self> {
         let mut parsed: Self = toml::from_str(body)?;
+        // read `[bootstrap.settings.macos]` as normal loading does, rejecting what it would
+        if let Some(bootstrap) = parsed.bootstrap.as_mut() {
+            Self::reject_unreadable_macos_settings(&bootstrap.move_macos_settings(), path)?;
+        }
         parsed.path = path.to_path_buf();
         Ok(parsed)
     }
@@ -674,21 +1095,78 @@ impl MiseToml {
         check_trust: bool,
     ) -> eyre::Result<Self> {
         let Some(source) = source else {
-            return Self::parse_body_reporting(body, path, check_trust, &mut |_| {});
+            return Self::parse_body_reporting(
+                body,
+                path,
+                check_trust,
+                &mut |_| {},
+                &mut |moved| Self::reject_unreadable_macos_settings(&moved, path),
+            );
         };
         let unknown = super::unknown_key::UnknownKeys::new(source, Some(body));
-        Self::parse_body_reporting(body, path, check_trust, &mut |field| {
-            warn!("{}", unknown.message(&super::unknown_key::segments(field)));
-        })
+        Self::parse_body_reporting(
+            body,
+            path,
+            check_trust,
+            &mut |field| {
+                warn!("{}", unknown.message(&super::unknown_key::segments(field)));
+            },
+            // name the file the section is in, which for an include is not `path`
+            &mut |moved| Self::report_macos_settings_move(moved, source),
+        )
+    }
+
+    /// Fail like a malformed `[bootstrap.macos]` does: applying the rest of the config without
+    /// this section could undo what it declares, such as exclusive login items.
+    fn reject_unreadable_macos_settings(
+        moved: &mise_config::bootstrap::MacosSettingsMove,
+        path: &Path,
+    ) -> eyre::Result<()> {
+        match &moved.error {
+            Some(err) => Err(eyre!(
+                "invalid [bootstrap.settings.macos] in {}: {err}",
+                display_path(path)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn report_macos_settings_move(
+        moved: mise_config::bootstrap::MacosSettingsMove,
+        path: &Path,
+    ) -> eyre::Result<()> {
+        Self::reject_unreadable_macos_settings(&moved, path)?;
+        if moved.legacy {
+            // The new spelling is ignored by mise versions before it, so warn only once
+            // releases that read it have been out for six months.
+            deprecated_at!(
+                "2027.5.0",
+                "2028.5.0",
+                "bootstrap.macos.preferences",
+                "macOS preferences under [bootstrap.macos] in {} are deprecated. Move dock, finder, keyboard, trackpad, defaults, defaults_entries, and login_items to [bootstrap.settings.macos].",
+                display_path(path)
+            );
+        }
+        for key in moved.unknown {
+            warn!(
+                "unknown key in {}: bootstrap.settings.macos.{key}",
+                display_path(path)
+            );
+        }
+        Ok(())
     }
 
     /// [`Self::parse_body`], handing each field the deserializer skipped to
-    /// `on_unknown` instead of warning about it.
+    /// `on_unknown` instead of warning about it, and what moving `[bootstrap.settings.macos]`
+    /// found to `on_macos_move`.
     fn parse_body_reporting(
         body: &str,
         path: &Path,
         check_trust: bool,
         on_unknown: &mut dyn FnMut(&serde_ignored::Path),
+        on_macos_move: &mut dyn FnMut(
+            mise_config::bootstrap::MacosSettingsMove,
+        ) -> eyre::Result<()>,
     ) -> eyre::Result<Self> {
         if check_trust && !Self::is_trust_exempt(body, path) {
             trust_check(path)?;
@@ -712,6 +1190,10 @@ impl MiseToml {
                 display_path(path)
             );
             rf.monorepo_root.get_or_insert(legacy_monorepo_root);
+        }
+        if let Some(bootstrap) = rf.bootstrap.as_mut() {
+            // the callback rejects a section it cannot read, naming the file it is in
+            on_macos_move(bootstrap.move_macos_settings())?;
         }
         rf.loaded_hash = crate::install_layout::snapshots::bytes_hash_of(body.as_bytes());
         rf.context = BASE_CONTEXT.clone();
@@ -950,28 +1432,79 @@ impl MiseToml {
     }
 
     pub fn update_env<V: Into<Value>>(&mut self, key: &str, value: V) -> eyre::Result<()> {
-        let mut doc = self.doc_mut()?;
-        let mut env_tbl = doc
-            .get_mut()
-            .unwrap()
-            .entry("env")
-            .or_insert_with(table)
-            .as_table_mut()
-            .unwrap();
-        let key_parts = key.split('.').collect_vec();
-        for (i, k) in key_parts.iter().enumerate() {
-            if i == key_parts.len() - 1 {
-                let value_decor = get_value_decor(env_tbl, k);
-                let k = get_key_with_decor(env_tbl, k);
-                let mut item = toml_edit::value(value);
-                set_value_decor(&mut item, &value_decor);
-                env_tbl.insert_formatted(&k, item);
-                break;
-            } else if !env_tbl.contains_key(k) {
-                env_tbl.insert_formatted(&Key::from(*k), toml_edit::table());
+        self.set_env_item(key, toml_edit::value(value))
+    }
+
+    /// Writes `item` as the value of `key` in this file's `env`.
+    ///
+    /// When `env` is a list of tables (`[[env]]`), mise reads the groups in file order and a
+    /// later one overrides an earlier one. So the group rewritten is the last one that sets
+    /// `key`, and a key no group sets goes into the last group: either way the new value is
+    /// the one that reading the groups in order ends with, as it is with a single `[env]`.
+    ///
+    /// Entries with `tools = true` are the exception to file order: mise applies them after
+    /// every plain entry, in file order among themselves. When any group sets `key` that way,
+    /// the last one that does is rewritten instead, and the entry stays `tools = true`, since
+    /// a plain value would lose to the `tools = true` entries of other groups and other config
+    /// files.
+    ///
+    /// A `.` in `key` descends into a nested table, unless a group has an entry named exactly
+    /// `key`. Fails, leaving the document as it was, when mise could not load the result.
+    fn set_env_item(&mut self, key: &str, item: Item) -> eyre::Result<()> {
+        let path = &self.path;
+        self.edit_doc(|doc| {
+            let mut groups = env_tables_mut(doc, path)?;
+            // an entry named exactly `key` is that variable, whatever dots its name has
+            if let Some(last) = groups.iter().rposition(|group| group.names(key)) {
+                let after_tools = groups.iter().rposition(|group| group.after_tools(key));
+                let item = match after_tools {
+                    Some(_) => with_tools(item),
+                    None => item,
+                };
+                groups
+                    .swap_remove(after_tools.unwrap_or(last))
+                    .set_named(key, item);
+                return Ok(());
             }
-            env_tbl = env_tbl.get_mut(k).unwrap().as_table_mut().unwrap();
-        }
+            let mut group = match groups.iter().rposition(|group| group.sets(key)) {
+                Some(i) => groups.swap_remove(i),
+                None => match groups.pop() {
+                    Some(last) => last,
+                    None => bail!(
+                        "cannot set {key} in {}: `env` is an empty list, so there is no table to add it to",
+                        display_path(path)
+                    ),
+                },
+            };
+            group.set(key, item).map_err(|part| {
+                eyre!(
+                    "cannot set {key} in {}: `{part}` is not a table",
+                    display_path(path)
+                )
+            })?;
+            if key.contains('.') {
+                load_env(doc).wrap_err_with(|| {
+                    format!(
+                        "cannot set {key} in {}: mise could not load `env` with it set",
+                        display_path(path)
+                    )
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `edit` on a copy of the document and keeps the copy only when `edit` succeeds, so
+    /// an edit that fails part way changes nothing.
+    fn edit_doc(
+        &self,
+        edit: impl FnOnce(&mut DocumentMut) -> eyre::Result<()>,
+    ) -> eyre::Result<()> {
+        let mut doc = self.doc_mut()?;
+        let doc = doc.get_mut().unwrap();
+        let mut edited = doc.clone();
+        edit(&mut edited)?;
+        *doc = edited;
         Ok(())
     }
 
@@ -1170,15 +1703,6 @@ impl MiseToml {
         value: &str,
         format: Option<AgeFormat>,
     ) -> eyre::Result<()> {
-        let mut doc = self.doc_mut()?;
-        let mut env_tbl = doc
-            .get_mut()
-            .unwrap()
-            .entry("env")
-            .or_insert_with(table)
-            .as_table_mut()
-            .unwrap();
-
         // Create the age inline table
         let mut outer_table = InlineTable::new();
 
@@ -1197,34 +1721,40 @@ impl MiseToml {
             }
         }
 
-        let key_parts = key.split('.').collect_vec();
-        for (i, k) in key_parts.iter().enumerate() {
-            if i == key_parts.len() - 1 {
-                let value_decor = get_value_decor(env_tbl, k);
-                let k = get_key_with_decor(env_tbl, k);
-                let mut item = toml_edit::Item::Value(Value::InlineTable(outer_table));
-                set_value_decor(&mut item, &value_decor);
-                env_tbl.insert_formatted(&k, item);
-                break;
-            } else if !env_tbl.contains_key(k) {
-                env_tbl.insert_formatted(&Key::from(*k), toml_edit::table());
-            }
-            env_tbl = env_tbl.get_mut(k).unwrap().as_table_mut().unwrap();
-        }
-        Ok(())
+        self.set_env_item(key, Item::Value(Value::InlineTable(outer_table)))
     }
 
+    /// Removes `key` from this file's `env`: from every group when `env` is a list of tables
+    /// (`[[env]]`), since an earlier group's value would otherwise take over.
+    ///
+    /// `key` is read the way [`Self::update_env`] reads it: when a group has an entry named
+    /// exactly `key`, those entries are what is removed, and an entry a `.` in `key` could also
+    /// descend to is left alone. Only otherwise does a `.` descend into a nested table.
+    ///
+    /// Taking a key out of a nested table can leave something mise refuses to load, such as a
+    /// variable with options and no value. That fails, leaving the document as it was.
     pub fn remove_env(&mut self, key: &str) -> eyre::Result<()> {
-        let mut doc = self.doc_mut()?;
-        let env_tbl = doc
-            .get_mut()
-            .unwrap()
-            .entry("env")
-            .or_insert_with(table)
-            .as_table_mut()
-            .unwrap();
-        env_tbl.remove(key);
-        Ok(())
+        let path = &self.path;
+        self.edit_doc(|doc| {
+            let mut groups = env_tables_mut(doc, path)?;
+            let named = groups.iter().any(|group| group.names(key));
+            for group in &mut groups {
+                if named {
+                    group.remove_named(key);
+                } else {
+                    group.remove(key);
+                }
+            }
+            if !named && key.contains('.') {
+                load_env(doc).wrap_err_with(|| {
+                    format!(
+                        "cannot unset {key} in {}: mise could not load `env` without it",
+                        display_path(path)
+                    )
+                })?;
+            }
+            Ok(())
+        })
     }
 
     // Merge base OS env vars with env sections from this file,
@@ -1313,7 +1843,7 @@ impl MiseToml {
         // Add placeholder for version since it's not available at config load time
         // This preserves {{ version }} in the output for install-time rendering
         let mut opts_context = context.clone();
-        opts_context.insert("version", "{{ version }}");
+        opts_context.insert("version", &crate::tera::mark_deferred("{{ version }}"));
         // The http and s3 backends re-render their url/checksum_url per
         // target platform (host at install, any target during `mise
         // lock`), so only those two options defer os()/arch() instead of
@@ -1352,14 +1882,19 @@ impl MiseToml {
     /// that declares it. An inherited template is kept only for the options it renders the same
     /// way here: one that depends on its own file, such as `{{ config_root }}/bin`, means another
     /// path in this file, so its value is written rendered, keeping what it pointed to.
+    ///
+    /// Safe mode loads project config without trust, so there only global and system config
+    /// lend their templates. Copied into another file, a project's template would render again
+    /// in a later run without safe mode, which trusts that file.
     fn templates_for_rewrite(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         let mut templates = self.tool_option_templates(ba);
         let Some(config) = Config::maybe_get() else {
             return templates;
         };
+        let safe_mode = Settings::safe_mode();
         let mut context = None;
         for cf in config.config_files.values() {
-            if cf.get_path() == self.path {
+            if cf.get_path() == self.path || (safe_mode && !is_global_config(cf.get_path())) {
                 continue;
             }
             for mut template in cf.tool_option_templates(ba) {
@@ -1387,6 +1922,8 @@ impl MiseToml {
         let source = ToolSource::MiseToml(self.path.clone());
         let mut trs = ToolRequestSet::new();
         let tools = self.tools.lock().unwrap();
+        let count = tools.values().map(|tvp| tvp.0.len()).sum();
+        ensure_tool_request_count(&self.path, count)?;
         let context = self.tool_template_context();
         for (ba, tvp) in tools.iter() {
             for tool in &tvp.0 {
@@ -1397,7 +1934,11 @@ impl MiseToml {
                 // taken before `ba` is consumed below
                 let short = ba.short.clone();
                 let tvr = if let Some(mut options) = tool.options.clone() {
-                    self.render_tool_options(&context, ba, &mut options)?;
+                    self.render_tool_options(&context, ba, &mut options)
+                        .wrap_err_with(|| {
+                            let p = display_path(&self.path);
+                            format!("in the options of tool {short} in {p}")
+                        })?;
                     let mut ba = ba.clone();
                     // The registry entry this version is routed to supplies the defaults:
                     // a backend can carry other options for another version range, and a
@@ -1529,13 +2070,14 @@ impl MiseToml {
         match value {
             toml::Value::String(s) => {
                 let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));
-                let (shielded, deferred) = shield_version_expressions(s);
-                let rendered = if preserve_os_arch {
-                    self.parse_tool_option_template(context, &shielded)?
-                } else {
-                    self.parse_template_with_context(context, &shielded)?
-                };
-                *s = restore_version_expressions(rendered, &deferred);
+                *s = render_option_for_backend(shield_version_expressions(s), |shielded| {
+                    if preserve_os_arch {
+                        self.parse_tool_option_template(context, shielded)
+                    } else {
+                        self.parse_template_with_context(context, shielded)
+                    }
+                })
+                .wrap_err_with(|| format!("in tool option {}", key.unwrap_or("value")))?;
             }
             toml::Value::Array(values) => {
                 for value in values {
@@ -1558,43 +2100,282 @@ impl MiseToml {
     }
 }
 
-static VERSION_EXPRESSION: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{.*?\}\}").unwrap());
 static VERSION_WORD: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"(^|[^.\w])version\b").unwrap());
 
 static QUOTED_LITERAL: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r#""[^"]*"|'[^']*'|`[^`]*`"#).unwrap());
 
-const VERSION_SHIELD: &str = "__mise_deferred_version_expression_";
+/// A `{% raw %}` block at the start of the text. Anchored, so trying it at a tag that is no
+/// block reads that tag alone and not the rest of the option.
+static RAW_BLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?s)^\{%(-?)\s*raw\s*(-?)%\}(.*?)\{%(-?)\s*endraw\s*(-?)%\}").unwrap()
+});
+/// A `{% raw %}` tag at the start of the text.
+static RAW_OPEN: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^\{%-?\s*raw\s*-?%\}").unwrap());
+
+/// Template code taken out of a tool option for the backend's render, and the marker its
+/// placeholders carry. The marker holds a random number drawn for each option, so text an env
+/// var or a command puts into the config-load render cannot forge a placeholder and be put back
+/// as code.
+#[derive(Debug, Default)]
+pub(crate) struct Deferred {
+    mark: String,
+    exprs: Vec<String>,
+}
+
+impl Deferred {
+    /// Keep `expr` for the backend's render and return the placeholder that stands for it.
+    fn defer(&mut self, expr: String) -> String {
+        if self.mark.is_empty() {
+            self.mark = format!(
+                "__mise_deferred_version_expression_{}_",
+                ::rand::random::<u64>()
+            );
+        }
+        self.exprs.push(expr);
+        format!("{}{}__", self.mark, self.exprs.len() - 1)
+    }
+
+    /// Put the deferred code back in `rendered`, the escaped output of the config-load render. A
+    /// `{` on either side of the seam between code put back and the text next to it is escaped
+    /// too: substituted text that ends in `{` would otherwise join the `{{` of the code after it
+    /// into `{{{`, and code that ends in `{`, such as a raw block of a single `{`, would join a
+    /// substituted `{ x }}` after it into a live `{{ x }}`.
+    ///
+    /// This is one pass over `rendered` that looks up each placeholder where it finds it, so an
+    /// option with many blocks costs no more than its length.
+    fn restore(&self, rendered: String) -> String {
+        if self.exprs.is_empty() {
+            return rendered;
+        }
+        /// Append `text` to `out`, escaping a `{` that `out` ends with when `text` would complete
+        /// it into an opener.
+        fn push_after(out: &mut String, text: &str) {
+            if out.ends_with('{') && text.starts_with(['{', '%', '#']) {
+                out.pop();
+                out.push_str("{{ \"{\" }}");
+            }
+            out.push_str(text);
+        }
+        let mut out = String::with_capacity(rendered.len());
+        let mut rest = rendered.as_str();
+        while let Some(at) = rest.find(&self.mark) {
+            let after = &rest[at + self.mark.len()..];
+            let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let number = &after[..digits];
+            // the number as `defer` writes it, then the closing `__`
+            let expr = number
+                .parse::<usize>()
+                .ok()
+                .filter(|i| i.to_string() == number && after[digits..].starts_with("__"))
+                .and_then(|i| self.exprs.get(i));
+            let Some(expr) = expr else {
+                push_after(&mut out, &rest[..at + self.mark.len()]);
+                rest = after;
+                continue;
+            };
+            push_after(&mut out, &rest[..at]);
+            if out.ends_with('{') {
+                out.pop();
+                out.push_str("{{ \"{\" }}");
+            }
+            out.push_str(expr);
+            rest = &after[digits + 2..];
+        }
+        push_after(&mut out, rest);
+        out
+    }
+}
+
+/// Render a tool option that a backend renders again once the version and platform are known.
+/// `shielded` is the option with the code deferred to the backend swapped for markers (from
+/// [`shield_raw_blocks`] or [`shield_version_expressions`]). `render` renders the rest, and
+/// everything it substituted (an env var, a directory name, a command's output) is escaped, so
+/// in the backend's render only the deferred code and the spans marked with
+/// [`crate::tera::mark_deferred`] are template code.
+pub(crate) fn render_option_for_backend(
+    shield: eyre::Result<(String, Deferred)>,
+    render: impl FnOnce(&str) -> eyre::Result<String>,
+) -> eyre::Result<String> {
+    let (shielded, deferred) = shield?;
+    let rendered = crate::tera::escape_rendered_data(&render(&shielded)?)?;
+    Ok(deferred.restore(rendered))
+}
+
+/// What [`scan_template`] finds in an option. Each item says whether it sits in the body of a
+/// `{% filter %}`, `{% macro %}` or block `{% set %}` section. The template changes or moves what
+/// such a body renders to before it reaches the option, so code taken out of one for the
+/// backend's render could not be put back where it belongs.
+#[derive(Default)]
+struct TemplateScan<'a> {
+    /// The `{% raw %}` blocks: each block's start, its regex captures and whether it is in a
+    /// section.
+    blocks: Vec<(usize, regex::Captures<'a>, bool)>,
+    /// The `{{ }}` expressions: each one's span and whether it is in a section. An expression
+    /// in a comment, a string literal or a raw block is text, not one of these.
+    exprs: Vec<(std::ops::Range<usize>, bool)>,
+}
+
+/// Whether a `{% %}` tag opens a section whose body the template renders somewhere other than
+/// in place (`Some(true)`), closes one (`Some(false)`), or neither.
+fn section_tag(tag: &str) -> Option<bool> {
+    let inner = tag
+        .trim_start_matches("{%")
+        .trim_end_matches("%}")
+        .trim_matches(|c: char| c == '-' || c.is_whitespace());
+    let (name, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+    match name {
+        "filter" | "macro" => Some(true),
+        // `{% set x = .. %}` is a statement; `{% set x %}..{% endset %}` captures a body
+        "set" | "set_global" => (!rest.contains('=')).then_some(true),
+        "endfilter" | "endmacro" | "endset" => Some(false),
+        _ => None,
+    }
+}
+
+/// The `{% raw %}` blocks and `{{ }}` expressions of `input` that are template syntax, not text
+/// inside a string literal of a `{{ }}` or `{% %}` tag or inside a comment, each with whether it
+/// is in a section. One pass, so the work grows with the length of `input` alone.
+fn scan_template(input: &str) -> TemplateScan<'_> {
+    let mut scan = TemplateScan::default();
+    // How many sections are open here. Tera rejects a section left open; until then it runs to
+    // the end.
+    let mut open_sections = 0usize;
+    let mut at = 0;
+    while let Some(offset) = input[at..].find('{') {
+        let start = at + offset;
+        let rest = &input[start..];
+        let close = if rest.starts_with("{%") {
+            if let Some(caps) = RAW_BLOCK.captures(rest) {
+                at = start + caps[0].len();
+                scan.blocks.push((start, caps, open_sections > 0));
+                continue;
+            }
+            if RAW_OPEN.is_match(rest) {
+                // No `{% endraw %}` follows this tag, so none follows a later one either.
+                break;
+            }
+            "%}"
+        } else if rest.starts_with("{{") {
+            "}}"
+        } else if rest.starts_with("{#") {
+            "#}"
+        } else {
+            at = start + 1;
+            continue;
+        };
+        match crate::tera::template_tag_end(rest, close) {
+            Some(end) => {
+                match close {
+                    "%}" => match section_tag(&rest[..end]) {
+                        Some(true) => open_sections += 1,
+                        Some(false) => open_sections = open_sections.saturating_sub(1),
+                        None => {}
+                    },
+                    "}}" => scan.exprs.push((start..start + end, open_sections > 0)),
+                    _ => {}
+                }
+                at = start + end;
+            }
+            // Tera rejects a tag with no closer; nothing after it is a block.
+            None => break,
+        }
+    }
+    scan
+}
+
+/// The error for code to keep for the backend's render that sits in a section (see
+/// [`TemplateScan`]).
+fn deferred_code_in_section(code: &str) -> eyre::Report {
+    eyre!(
+        "`{code}` is inside a `{{% filter %}}`, `{{% macro %}}` or `{{% set %}}` section, \
+         which would change it before the backend renders it; move it out of the section"
+    )
+}
+
+/// The body of a `{% raw %}` block is written to be rendered by the backend, so it is swapped
+/// for a marker and put back as template code after the config-load render. The block's `-`
+/// markers trim whitespace as they do when the block is rendered: the inner ones trim the body
+/// here, and the outer ones stay on the tags left around the marker, so the render trims the
+/// text next to the block. Raw tags inside a string literal or a comment are text, not a block.
+///
+/// A block in a `{% filter %}`, `{% macro %}` or block `{% set %}` section renders here as
+/// the text it holds, so the section acts on it, when that text has no template syntax; one
+/// that holds code for the backend is an error, since the section would act on the marker.
+pub(crate) fn shield_raw_blocks(input: &str) -> eyre::Result<(String, Deferred)> {
+    let mut deferred = Deferred::default();
+    // Most option values hold no block, and the first use of the regex
+    // compiles it, which costs more than everything else a command does here.
+    if !input.contains("{%") {
+        return Ok((input.to_string(), deferred));
+    }
+    let scan = scan_template(input);
+    let mut shielded = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, caps, in_section) in &scan.blocks {
+        let start = *start;
+        let mut body = &caps[3];
+        if !caps[2].is_empty() {
+            body = body.trim_start();
+        }
+        if !caps[4].is_empty() {
+            body = body.trim_end();
+        }
+        if *in_section {
+            if contains_template_syntax(body) {
+                return Err(deferred_code_in_section(&caps[0]));
+            }
+            continue;
+        }
+        let marker = deferred.defer(body.to_string());
+        shielded.push_str(&input[copied..start]);
+        shielded.push_str(&format!(
+            "{{%{} raw %}}{marker}{{% endraw {}%}}",
+            &caps[1], &caps[5]
+        ));
+        copied = start + caps[0].len();
+    }
+    shielded.push_str(&input[copied..]);
+    Ok((shielded, deferred))
+}
 
 /// `version` is not known at config load, so a bare `{{ version }}` renders to itself through a
 /// placeholder. A filter or function on it (`{{ version | replace(..) }}`) would instead act on
 /// that placeholder text, so every other `{{ }}` expression that reads `version` is swapped for
 /// a marker here and put back verbatim afterwards, to be rendered once the version is known.
-fn shield_version_expressions(input: &str) -> (String, Vec<String>) {
-    let mut deferred = vec![];
-    let shielded = VERSION_EXPRESSION.replace_all(input, |caps: &regex::Captures| {
-        let expr = &caps[0];
+/// Raw blocks are deferred as [`shield_raw_blocks`] does, and an expression to defer that sits in
+/// a section is an error for the same reason. A bare `{{ version }}` in a section is left to the
+/// render: it may read a local `version`, and a section that changes the placeholder makes
+/// [`crate::tera::escape_rendered_data`] fail.
+fn shield_version_expressions(input: &str) -> eyre::Result<(String, Deferred)> {
+    let (input, mut deferred) = shield_raw_blocks(input)?;
+    if !input.contains("{{") {
+        return Ok((input, deferred));
+    }
+    let scan = scan_template(&input);
+    let mut shielded = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (span, in_section) in &scan.exprs {
+        let expr = &input[span.clone()];
         let inner = expr
             .trim_start_matches("{{")
             .trim_end_matches("}}")
             .trim_matches(['-', ' ']);
         let code = QUOTED_LITERAL.replace_all(inner, "");
         if inner == "version" || !VERSION_WORD.is_match(&code) {
-            return expr.to_string();
+            continue;
         }
-        deferred.push(expr.to_string());
-        format!("{VERSION_SHIELD}{}__", deferred.len() - 1)
-    });
-    (shielded.into_owned(), deferred)
-}
-
-fn restore_version_expressions(mut rendered: String, deferred: &[String]) -> String {
-    for (i, expr) in deferred.iter().enumerate() {
-        rendered = rendered.replace(&format!("{VERSION_SHIELD}{i}__"), expr);
+        if *in_section {
+            return Err(deferred_code_in_section(expr));
+        }
+        shielded.push_str(&input[copied..span.start]);
+        shielded.push_str(&deferred.defer(expr.to_string()));
+        copied = span.end;
     }
-    rendered
+    shielded.push_str(&input[copied..]);
+    Ok((shielded, deferred))
 }
 
 /// Whether anything that selects or configures a tool is a template: its version,
@@ -1716,8 +2497,34 @@ impl ConfigFile for MiseToml {
         // replace `{{ env.TOKEN }}` with the token, so a value that a template renders to is
         // written as that template.
         let templates = self.templates_for_rewrite(ba);
+        let safe_mode = Settings::safe_mode();
+        // The registry's defaults for a tool are not the file's to record: they apply on their
+        // own, and writing them would pin today's registry choices (such as packslip's
+        // `workflow`) into the user's config. An option the file already spells out stays.
+        let written_keys: std::collections::HashSet<String> = self
+            .tools
+            .lock()
+            .unwrap()
+            .get(ba)
+            .into_iter()
+            .flat_map(|tools| tools.0.iter())
+            .filter_map(|tool| tool.options.as_ref())
+            .flat_map(|opts| opts.opts.keys().cloned())
+            .collect();
         for tr in &mut versions {
+            // Options given on the command line or inline are explicit even when they match
+            // the registry default. The request's own registry lookup follows aliases.
+            let explicit = tr.explicit_options();
+            let defaults = tr.ba().registry_opts();
+            tr.options_mut().opts.retain(|k, v| {
+                written_keys.contains(k)
+                    || explicit.opts.contains_key(k)
+                    || defaults.opts.get(k) != Some(v)
+            });
             restore_option_templates(tr, &templates);
+            if safe_mode {
+                drop_unlent_templates(tr, &templates, &explicit);
+            }
         }
         let mut tools = self.tools.lock().unwrap();
         let is_tools_sorted = is_tools_sorted(&tools); // was it previously sorted (if so we'll keep it sorted)
@@ -1783,6 +2590,7 @@ impl ConfigFile for MiseToml {
         // keep the array as it was written so its layout — multi-line shape, trailing comma and any
         // comments between the elements — can be reused when only the versions change. Read before
         // the removal below, which drops the entry when it is stored under a long name.
+        let written_scalars = written_scalar_options(tools.get(&effective));
         let existing_arr = tools
             .get(&existing)
             .and_then(|i| i.as_value())
@@ -1823,8 +2631,9 @@ impl ConfigFile for MiseToml {
             } else {
                 let mut table = InlineTable::new();
                 table.insert("version", versions[0].version().into());
+                let scalars = scalars_for(&written_scalars, 0, 1, &versions[0].version(), false);
                 for (k, v) in &options.opts {
-                    table.insert(k, toml_value_to_edit(v.clone()));
+                    table.insert(k, option_value_to_edit(k, v, scalars));
                 }
                 insert_core_options(&mut table, options);
                 Item::Value(Value::InlineTable(table))
@@ -1840,6 +2649,8 @@ impl ConfigFile for MiseToml {
             let reused = existing_arr.filter(|a| a.len() == versions.len());
             let reusing = reused.is_some();
             let mut arr = reused.unwrap_or_else(Array::new);
+            let count = versions.len();
+            let names: Vec<String> = versions.iter().map(|tr| tr.version()).collect();
             for (i, tr) in versions.into_iter().enumerate() {
                 let v = tr.version();
                 let val: Value = if output_empty_opts(&tr.options()) {
@@ -1848,8 +2659,15 @@ impl ConfigFile for MiseToml {
                     let mut table = InlineTable::new();
                     table.insert("version", v.to_string().into());
                     let options = tr.options();
+                    let scalars = scalars_for(
+                        &written_scalars,
+                        i,
+                        count,
+                        &v,
+                        names.iter().filter(|n| **n == v).count() > 1,
+                    );
                     for (k, v) in &options.opts {
-                        table.insert(k, toml_value_to_edit(v.clone()));
+                        table.insert(k, option_value_to_edit(k, v, scalars));
                     }
                     insert_core_options(&mut table, options);
                     table.into()
@@ -1877,13 +2695,28 @@ impl ConfigFile for MiseToml {
     }
 
     fn save(&self) -> eyre::Result<()> {
+        // never write a file that would then fail to load
+        let count: usize = self
+            .tools
+            .lock()
+            .unwrap()
+            .values()
+            .map(|tvp| tvp.0.len())
+            .sum();
+        ensure_tool_request_count(&self.path, count)?;
         let contents = self.dump()?;
+        super::symlink_check_before_write(&self.path)?;
         trust_check_before_write(&self.path)?;
-        if let Some(parent) = self.path.parent() {
+        // The trust prompt can wait on the user while the checkout changes, so where the file
+        // leads is checked again, and the write goes to the destination that passed.
+        let destination = super::checked_write_destination(&self.path)?;
+        if let Some(parent) = destination.parent() {
             create_dir_all(parent)?;
         }
-        file::write_atomic(&self.path, contents)?;
-        trust_after_write(&self.path)?;
+        let trusted_before = super::trusted_before_write(&self.path, &destination);
+        file::write_atomic(&destination, &contents)?;
+        super::note_saved(&self.path);
+        trust_after_write(trusted_before, &contents)?;
         Ok(())
     }
 
@@ -1979,6 +2812,18 @@ impl ConfigFile for MiseToml {
             .unwrap()
             .values()
             .any(|tvp| tvp.0.iter().any(tool_has_template))
+    }
+
+    fn backend_aliases(&self) -> IndexMap<String, String> {
+        // [tool_alias] wins over the deprecated [alias], as in `aliases`.
+        let mut combined = self.alias.clone();
+        for (name, alias) in &self.tool_alias {
+            combined.insert(name.clone(), alias.clone());
+        }
+        combined
+            .into_iter()
+            .filter_map(|(name, alias)| Some((name, alias.backend?)))
+            .collect()
     }
 
     fn aliases(&self) -> eyre::Result<AliasMap> {
@@ -2176,7 +3021,20 @@ impl ConfigFile for MiseToml {
     }
 
     fn oci_config(&self) -> Option<OciConfig> {
-        self.oci.clone()
+        let oci = self.oci.as_ref()?;
+        // `[[oci.copy]]` packs any host path into the image, and `from` pulls
+        // a base image with the registry credentials of whoever runs mise.
+        // Safe mode loads project config without trust, so like project
+        // `[deps]` only global and system config may declare `[oci]` there.
+        // `mise oci` builds less than the file declares, so say why.
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            warn_once!(
+                "ignoring [oci] in {}: safe mode (MISE_SAFE=1)",
+                display_path(&self.path)
+            );
+            return None;
+        }
+        Some(oci.clone())
     }
 
     fn doctor_config(&self) -> crate::config::doctor::DoctorConfig {
@@ -2267,6 +3125,228 @@ fn resolve_plugin_source_path(config_path: &Path, source: String) -> eyre::Resul
         Some(path) => Ok(path.absolutize()?.to_string_lossy().into_owned()),
         None => Ok(source),
     }
+}
+
+/// One table of a config file's `env`, or a table nested in it.
+struct EnvTable<'a> {
+    table: &'a mut dyn TableLike,
+    /// Written as `{ .. }` rather than under a `[header]`.
+    inline: bool,
+}
+
+impl<'a> EnvTable<'a> {
+    fn of(item: &'a mut Item) -> Option<Self> {
+        let inline = !item.is_table();
+        let table = item.as_table_like_mut()?;
+        Some(Self { table, inline })
+    }
+
+    /// Whether this table has an entry named exactly `key`.
+    fn names(&self, key: &str) -> bool {
+        self.table.contains_key(key)
+    }
+
+    /// Whether the entry named exactly `key` has `tools = true`, so that mise applies it after
+    /// the tools load and it overrides every entry without the option.
+    fn after_tools(&self, key: &str) -> bool {
+        fn tools(entry: &dyn TableLike) -> bool {
+            entry.get("tools").and_then(Item::as_bool) == Some(true)
+        }
+        self.table
+            .get(key)
+            .and_then(Item::as_table_like)
+            // `{ age = { value = "..", tools = true } }` keeps its options beside the value
+            .is_some_and(
+                |entry| match entry.get("age").and_then(Item::as_table_like) {
+                    Some(age) => tools(age),
+                    None => tools(entry),
+                },
+            )
+    }
+
+    /// Whether this table has a value for `key`, where a `.` in `key` descends into a nested
+    /// table.
+    fn sets(&self, key: &str) -> bool {
+        fn sets(table: &dyn TableLike, key: &str) -> bool {
+            match key.split_once('.') {
+                None => table.contains_key(key),
+                Some((parent, rest)) => table
+                    .get(parent)
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|nested| sets(nested, rest)),
+            }
+        }
+        sets(&*self.table, key)
+    }
+
+    /// Sets `key` to `item`, creating the tables a `.` in `key` descends into. Fails with the
+    /// part of `key` that holds a value where a table is needed.
+    fn set(&mut self, key: &str, item: Item) -> Result<(), String> {
+        let Some((parent, rest)) = key.split_once('.') else {
+            self.set_named(key, item);
+            return Ok(());
+        };
+        self.edit(|table| {
+            if !table.contains_key(parent) {
+                table.insert(parent, toml_edit::table());
+            }
+            match table.get_mut(parent).and_then(EnvTable::of) {
+                Some(mut nested) => nested.set(rest, item),
+                None => Err(parent.to_string()),
+            }
+        })
+    }
+
+    /// Sets the entry named exactly `key` to `item`.
+    fn set_named(&mut self, key: &str, mut item: Item) {
+        self.edit(|table| {
+            // the comment after a value lives in the value's decor, so carry it over
+            let value_decor = table
+                .get(key)
+                .and_then(Item::as_value)
+                .map(|v| v.decor().clone());
+            set_value_decor(&mut item, &value_decor);
+            match table.entry_format(&Key::from(key)) {
+                // an existing key stays as written, with the comment above it
+                Entry::Occupied(mut entry) => {
+                    entry.insert(item);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(item);
+                }
+            }
+        })
+    }
+
+    /// Removes the entry a `.` in `key` descends to, which is where [`Self::set`] writes it,
+    /// and a nested table the removal empties.
+    fn remove(&mut self, key: &str) {
+        let Some((parent, rest)) = key.split_once('.') else {
+            return self.remove_named(key);
+        };
+        self.edit(|table| {
+            if let Some(mut nested) = table.get_mut(parent).and_then(EnvTable::of) {
+                let had_entries = !nested.table.is_empty();
+                nested.remove(rest);
+                if had_entries && nested.table.is_empty() {
+                    table.remove(parent);
+                }
+            }
+        })
+    }
+
+    /// Removes the entry named exactly `key`.
+    fn remove_named(&mut self, key: &str) {
+        self.edit(|table| {
+            table.remove(key);
+        })
+    }
+
+    /// Runs `edit` on the table.
+    ///
+    /// An inline table keeps the whitespace before its `}` as the suffix of its last value. An
+    /// edit can change which value is last, so that suffix is taken off before the edit and put
+    /// on whichever value is last after it. Otherwise `{ A = "1" }` gains `B` as
+    /// `{ A = "1" , B = "2" }`.
+    fn edit<T>(&mut self, edit: impl FnOnce(&mut dyn TableLike) -> T) -> T {
+        if !self.inline {
+            return edit(self.table);
+        }
+        let closing = last_value_decor(self.table).and_then(|decor| {
+            let closing = decor.suffix().cloned()?;
+            decor.set_suffix("");
+            Some(closing)
+        });
+        let result = edit(self.table);
+        if let Some(closing) = closing
+            && let Some(decor) = last_value_decor(self.table)
+        {
+            decor.set_suffix(closing);
+        }
+        result
+    }
+}
+
+/// The decor of the last entry of `table`, when that entry is a value.
+/// Reads `doc`'s `env` the way loading the file does, so an edit can be checked before it is
+/// saved.
+fn load_env(doc: &DocumentMut) -> Result<EnvList, toml::de::Error> {
+    #[derive(Deserialize)]
+    struct EnvOnly {
+        #[serde(default, deserialize_with = "mise_config::env::deserialize_root_env")]
+        env: EnvList,
+    }
+    Ok(toml::from_str::<EnvOnly>(&doc.to_string())?.env)
+}
+
+fn last_value_decor(table: &mut dyn TableLike) -> Option<&mut toml_edit::Decor> {
+    let (_, last) = table.iter_mut().last()?;
+    Some(last.as_value_mut()?.decor_mut())
+}
+
+/// The tables that hold a config file's environment variables, in the order mise reads them.
+///
+/// `env` is either one table (`[env]`, or `env = { .. }`) or a list of them (`[[env]]`, or
+/// `env = [{ .. }, { .. }]`), and is created as an empty `[env]` when the file has none. Any
+/// other shape is one mise would not have loaded, and is reported instead of edited.
+fn env_tables_mut<'a>(doc: &'a mut DocumentMut, path: &Path) -> eyre::Result<Vec<EnvTable<'a>>> {
+    match doc.entry("env").or_insert_with(table) {
+        Item::Table(table) => Ok(vec![EnvTable {
+            table,
+            inline: false,
+        }]),
+        Item::Value(Value::InlineTable(table)) => Ok(vec![EnvTable {
+            table,
+            inline: true,
+        }]),
+        Item::ArrayOfTables(groups) => Ok(groups
+            .iter_mut()
+            .map(|table| EnvTable {
+                table,
+                inline: false,
+            })
+            .collect()),
+        Item::Value(Value::Array(groups)) => groups
+            .iter_mut()
+            .map(|group| match group {
+                Value::InlineTable(table) => Ok(EnvTable {
+                    table,
+                    inline: true,
+                }),
+                other => bail!(
+                    "cannot edit `env` in {}: expected a list of tables, found {}",
+                    display_path(path),
+                    other.type_name()
+                ),
+            })
+            .collect(),
+        other => bail!(
+            "cannot edit `env` in {}: expected a table or a list of tables, found {}",
+            display_path(path),
+            other.type_name()
+        ),
+    }
+}
+
+/// `item`, the value of an environment variable, as an entry with `tools = true`.
+///
+/// `item` is what `mise set` writes: a plain value, `{ age = ".." }`, or
+/// `{ age = { value = "..", format = ".." } }`, whose options go beside its `value`.
+fn with_tools(item: Item) -> Item {
+    let mut entry = match item {
+        Item::Value(Value::InlineTable(entry)) => entry,
+        Item::Value(value) => {
+            let mut entry = InlineTable::new();
+            entry.insert("value", value);
+            entry
+        }
+        other => return other,
+    };
+    match entry.get_mut("age").and_then(Value::as_inline_table_mut) {
+        Some(age) => age.insert("tools", true.into()),
+        None => entry.insert("tools", true.into()),
+    };
+    Item::Value(Value::InlineTable(entry))
 }
 
 /// Returns a [`toml_edit::Key`] from the given `key`.
@@ -2744,6 +3824,472 @@ mod schema_conformance;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    /// The options the http backend checks a download against.
+    const HTTP: &[&str] = &crate::backend::http::CHECKSUM_SOURCES;
+
+    #[test]
+    fn flat_platform_options_are_read_as_the_http_backend_reads_them() {
+        use super::flat_platform_option as parse;
+        let some = |p: &str, f| Some((p.to_string(), f));
+        assert_eq!(parse("platforms_linux_x64_url"), some("linux-x64", "url"));
+        assert_eq!(
+            parse("platform_linux_arm64_checksum"),
+            some("linux-arm64", "checksum")
+        );
+        assert_eq!(
+            parse("platforms_macos_x86_64_checksum_url"),
+            some("macos-x86_64", "checksum_url")
+        );
+        assert_eq!(parse("platforms_url"), None);
+        assert_eq!(parse("platforms_linux_url"), None);
+        assert_eq!(parse("platforms_linux_x64_bin"), None);
+        assert_eq!(parse("checksum_url"), None);
+    }
+
+    #[test]
+    fn an_s3_url_is_not_kept_by_a_checksum_url_its_backend_does_not_read() {
+        // Safe mode drops the templated checksum, and leaves a checksum_url beside the url. The
+        // http backend checks the download against it; the s3 backend reads no checksum_url, so
+        // there it would download the file unchecked, and the url goes.
+        let saved = |backend: &str, options: &str| -> Vec<String> {
+            let opts: IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(options)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let options = ToolVersionOptions {
+                opts: opts.into(),
+                ..Default::default()
+            };
+            let mut request = ToolRequest::new_with_options(
+                Arc::new(backend.into()),
+                "1.0.0",
+                options,
+                crate::toolset::ToolSource::Unknown,
+            )
+            .unwrap();
+            super::drop_unlent_templates(&mut request, &[], &Default::default());
+            let options = request.options();
+            let mut saved: Vec<String> = options.opts.keys().cloned().collect();
+            for table in super::PLATFORM_TABLES {
+                if let Some(platforms) = options.opts.get(table).and_then(|t| t.as_table()) {
+                    for (platform, entry) in platforms {
+                        for key in entry.as_table().into_iter().flat_map(|e| e.keys()) {
+                            saved.push(format!("{table}.{platform}.{key}"));
+                        }
+                    }
+                }
+            }
+            saved
+        };
+        let top = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "{{ vars.sum }}"
+            checksum_url = "https://example.com/SHA256SUMS"
+        "#};
+        assert_eq!(saved("http:tool", top), ["url", "checksum_url"]);
+        assert_eq!(saved("s3:tool", top), ["checksum_url"]);
+
+        let platform = indoc! {r#"
+            platforms = { linux-x64 = { url = "s3://bucket/linux.tar.gz", checksum = "{{ vars.sum }}", checksum_url = "https://example.com/SHA256SUMS" } }
+        "#};
+        assert_eq!(
+            saved("http:tool", platform),
+            [
+                "platforms",
+                "platforms.linux-x64.url",
+                "platforms.linux-x64.checksum_url"
+            ]
+        );
+        assert_eq!(
+            saved("s3:tool", platform),
+            ["platforms", "platforms.linux-x64.checksum_url"]
+        );
+
+        // A pinned checksum is one the s3 backend reads, so it keeps the url.
+        let pinned = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            platforms = { linux-x64 = { checksum = "{{ vars.sum }}" } }
+        "#};
+        assert_eq!(saved("s3:tool", pinned), ["url", "checksum"]);
+    }
+
+    #[test]
+    fn a_checksum_expr_is_no_checksum_without_its_checksum_url() {
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let kept = |keys: &[&str]| -> toml::Table {
+            keys.iter()
+                .map(|k| (k.to_string(), toml::Value::from("x")))
+                .collect()
+        };
+        // The expression reads the file at `checksum_url`: with that dropped, the url is unchecked.
+        let left = kept(&["url", "checksum_expr"]);
+        assert!(super::drops_unverified_url(
+            &keys(&["checksum_url"]),
+            left.iter(),
+            HTTP
+        ));
+        // Dropping only the expression leaves the checksum file to check the download against.
+        let left = kept(&["url", "checksum_url"]);
+        assert!(!super::drops_unverified_url(
+            &keys(&["checksum_expr"]),
+            left.iter(),
+            HTTP
+        ));
+
+        // A platform whose only checksum option left is an expression loses its url.
+        let mut o: indexmap::IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(
+            r#"platforms = { linux-x64 = { url = "l", checksum_expr = "e" }, macos-arm64 = { url = "m", checksum_url = "c" } }"#,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.linux-x64.url"]);
+        assert!(o["platforms"]["macos-arm64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_platform_url_left_without_a_checksum_is_dropped_in_every_spelling() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The top-level checksum is gone: each platform with no checksum of its own loses its
+        // url, nested or flat, and one with its own checksum keeps it.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_url = "l"
+            platform_linux_arm64_url = "la"
+            platforms_macos_arm64_url = "m"
+            platforms_macos_arm64_checksum = "sha256:1"
+            platforms = { windows-x64 = { url = "w" }, freebsd-x64 = { url = "f", checksum = "sha256:2" } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            [
+                "platforms.windows-x64.url",
+                "platforms_linux_x64_url",
+                "platform_linux_arm64_url"
+            ]
+        );
+        assert_eq!(
+            o.keys().collect::<Vec<_>>(),
+            [
+                "platforms_macos_arm64_url",
+                "platforms_macos_arm64_checksum",
+                "platforms"
+            ]
+        );
+        assert!(o["platforms"].get("freebsd-x64").is_some());
+        assert!(o["platforms"].get("windows-x64").is_none());
+
+        // A platform that lost its own flat checksum loses its url; the others keep theirs.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_url = "l"
+            platforms_macos_arm64_url = "m"
+            platforms = { windows-x64 = { url = "w" } }
+        "#});
+        let dropped = ["platforms_linux_x64_checksum_url".to_string()];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &dropped,
+            vec![],
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms_linux_x64_url"]);
+        assert!(o.contains_key("platforms_macos_arm64_url"));
+        assert!(o["platforms"]["windows-x64"].get("url").is_some());
+
+        // A table that lost its checksum keeps its url while a flat checksum covers it.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_checksum = "sha256:3"
+            platforms = { linux-x64 = { url = "l" }, macos-arm64 = { url = "m" } }
+        "#});
+        let unverified = vec![
+            vec!["platforms".to_string(), "linux-x64".to_string()],
+            vec!["platforms".to_string(), "macos-arm64".to_string()],
+        ];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.macos-arm64.url"]);
+        assert!(o["platforms"]["linux-x64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_platform_is_one_platform_under_each_of_its_spellings() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The http backend checks a `darwin-arm64` url against the `macos-arm64` checksum, so
+        // when that checksum is dropped the url goes too, in each spelling it is written in.
+        let mut o = opts(indoc! {r#"
+            platforms_darwin_aarch64_url = "f"
+            platforms = { darwin-arm64 = { url = "m" }, linux-amd64 = { url = "l" } }
+        "#});
+        let unverified = vec![vec!["platforms".to_string(), "macos-arm64".to_string()]];
+        let dropped = ["platforms_linux_x64_checksum".to_string()];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &dropped,
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            [
+                "platforms.darwin-arm64.url",
+                "platforms.linux-amd64.url",
+                "platforms_darwin_aarch64_url"
+            ]
+        );
+
+        // A checksum kept under another spelling still checks the url.
+        let mut o = opts(indoc! {r#"
+            platforms_macos_x86_64_checksum = "sha256:1"
+            platforms = { darwin-x64 = { url = "m" } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(o["platforms"]["darwin-x64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_checksum_the_http_backend_does_not_read_checks_no_url() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The backend passes over a `checksum` or `checksum_url` that is an array or a table, so
+        // one under another spelling of the platform leaves the url unchecked.
+        let mut o = opts(indoc! {r#"
+            platforms_macos_aarch64_checksum_url = { a = "c" }
+            platforms = { darwin-arm64 = { url = "m" }, linux-amd64 = { url = "l" }, linux-x64 = { checksum = ["sha256:1"] } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            ["platforms.darwin-arm64.url", "platforms.linux-amd64.url"]
+        );
+
+        // A table whose checksum was dropped is not checked by one left that is an array.
+        let left: toml::Table = toml::from_str(
+            r#"url = "u"
+checksum_url = ["c"]"#,
+        )
+        .unwrap();
+        assert!(super::drops_unverified_url(
+            &["checksum".to_string()],
+            left.iter(),
+            HTTP
+        ));
+        let mut o = opts(indoc! {r#"
+            platforms = { darwin-arm64 = { url = "m", checksum_url = ["c"] } }
+        "#});
+        let unverified = vec![vec!["platforms".to_string(), "darwin-arm64".to_string()]];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.darwin-arm64.url"]);
+    }
+
+    #[test]
+    fn a_platform_table_that_loses_its_checksum_takes_the_flat_url_with_it() {
+        // The table holds only the checksum; its url is a flat key beside it.
+        let mut platforms: toml::Value =
+            toml::from_str::<toml::Table>(r#"linux-x64 = { checksum_url = "{{ vars.sums }}" }"#)
+                .unwrap()
+                .into();
+        let mut unverified = vec![];
+        let keep = super::keep_lent_parts(
+            &mut platforms,
+            &[],
+            &["platforms".to_string()],
+            HTTP,
+            &mut unverified,
+        );
+        assert!(!keep);
+        assert_eq!(unverified, [vec!["platforms", "linux-x64"]]);
+        let mut o: indexmap::IndexMap<String, toml::Value> =
+            [("platforms_linux_x64_url".to_string(), "l".into())]
+                .into_iter()
+                .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms_linux_x64_url"]);
+    }
+
+    #[test]
+    fn a_platform_that_lost_its_checksum_takes_the_top_level_url_it_downloads_from() {
+        // linux-x64 has no url of its own, so it downloads from the top-level one, which its
+        // dropped checksum checked.
+        let lost = || vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let top: indexmap::IndexMap<String, toml::Value> =
+            [("url".to_string(), "u".into())].into_iter().collect();
+        let mut o = top.clone();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["url"]);
+        assert!(!o.contains_key("url"));
+
+        // A url given on the command line is kept.
+        let mut o = top.clone();
+        let removed = super::drop_unverified_platform_urls(&mut o, &top, &[], lost(), false, HTTP);
+        assert!(removed.is_empty(), "{removed:?}");
+
+        // So is one the platform is still checked against.
+        let mut o = top.clone();
+        o.insert(
+            "platforms_linux_x64_checksum".to_string(),
+            "sha256:x".into(),
+        );
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(o.contains_key("url"));
+    }
+
+    #[test]
+    fn a_platform_url_the_http_backend_does_not_read_leaves_the_top_level_url_in_use() {
+        // linux-x64's own url, given on the command line, is an array, which the backend passes
+        // over for the top-level url. Its checksum went, so the top-level url goes too.
+        let given: indexmap::IndexMap<String, toml::Value> =
+            toml::from_str::<toml::Table>(r#"platforms = { linux-x64 = { url = ["l"] } }"#)
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut o = given.clone();
+        o.insert("url".to_string(), "u".into());
+        let lost = vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], lost, false, HTTP);
+        assert_eq!(removed, ["url"]);
+        assert!(!o.contains_key("url"));
+    }
+
+    #[test]
+    fn a_platform_whose_own_url_goes_takes_the_top_level_url_it_falls_back_to() {
+        // linux-x64 lost its checksum, so its own url goes. Without that url it would download
+        // from the top-level one, which nothing checks either.
+        let lost = vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let mut o: indexmap::IndexMap<String, toml::Value> = [
+            ("url".to_string(), "u".into()),
+            ("platforms_linux_x64_url".to_string(), "l".into()),
+        ]
+        .into_iter()
+        .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost,
+            false,
+            HTTP,
+        );
+        assert!(removed.contains(&"platforms_linux_x64_url".to_string()));
+        assert!(removed.contains(&"url".to_string()), "{removed:?}");
+        assert!(o.is_empty(), "{o:?}");
+    }
+
+    #[test]
+    fn a_platform_url_given_on_the_command_line_is_kept() {
+        let given: indexmap::IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(
+            r#"
+            platforms_linux_x64_url = "l"
+            platforms = { macos-arm64 = { url = "m" } }
+            "#,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let mut o = given.clone();
+        o.insert("platforms_linux_arm64_url".to_string(), "a".into());
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], vec![], true, HTTP);
+        assert_eq!(removed, ["platforms_linux_arm64_url"]);
+        assert!(o.contains_key("platforms_linux_x64_url"));
+        assert!(o["platforms"]["macos-arm64"].get("url").is_some());
+    }
+
+    #[test]
+    fn history_preflight_rejects_an_unreadable_macos_settings_section() {
+        let path = std::path::Path::new("/tmp/mise.toml");
+        let bad = "[bootstrap.settings.macos]\n\
+                   defaults_entries = [{ domain = \"com.apple.dock\", key = \"autohide\" }]\n";
+        let err = super::MiseToml::for_history_preflight(bad, path).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid [bootstrap.settings.macos]"));
+        let good = "[bootstrap.settings.macos.dock]\nautohide = true\n";
+        let parsed = super::MiseToml::for_history_preflight(good, path).unwrap();
+        let bootstrap = parsed.bootstrap.unwrap();
+        assert_eq!(bootstrap.macos.dock["autohide"], toml::Value::Boolean(true));
+    }
+
     #[test]
     fn tasks_that_list_secrets_are_not_safe_config() {
         assert!(is_safe_config_body("[tasks.x]\nrun = 'echo'\n"));
@@ -3157,6 +4703,30 @@ mod tests {
         assert!(err.contains("rendered to \"bogus:1.0\""), "{err}");
     }
 
+    /// A filter that changes a deferred `os()` call fails without quoting the call, whose
+    /// arguments can hold a secret the filter changed past its redaction, and names the file,
+    /// the tool and the option instead.
+    #[tokio::test]
+    async fn test_changed_deferred_call_error_does_not_quote_its_arguments() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+        file::write(
+            &p,
+            r#"[tools]
+"http:hello" = { version = "1.0.0", url = "{% set token = 'hunter2-secret' %}{% filter upper %}https://example.com/{{ os(windows=token) }}{% endfilter %}" }
+"#,
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let err = format!("{:?}", cf.to_tool_request_set().unwrap_err());
+        file::remove_file(&p).unwrap();
+        assert!(err.contains("a filter or section changed code"), "{err}");
+        assert!(err.contains("in tool option url"), "{err}");
+        assert!(err.contains("in the options of tool http:hello"), "{err}");
+        assert!(err.contains(".test.mise.toml"), "{err}");
+        assert!(!err.to_lowercase().contains("hunter2"), "{err}");
+    }
+
     #[test]
     fn test_tool_selectors() {
         #[derive(Deserialize)]
@@ -3495,6 +5065,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bootstrap_macos_launchd_daemons() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".test-daemons.mise.toml");
+        file::write(
+            &p,
+            r#"
+        [bootstrap.macos.launchd.daemons."ci.actions-runner"]
+        user = "mise-ci"
+        group = "mise-ci"
+        program = "/opt/mise-ci/actions-runner/run.sh"
+        working_directory = "/opt/mise-ci/actions-runner"
+        environment = { HOME = "/opt/mise-ci/home" }
+        run_at_load = true
+        keep_alive = true
+        process_type = "Standard"
+        stdout_path = "/opt/mise-ci/log/actions-runner.log"
+        requires_paths = ["/opt/mise-ci/actions-runner/.runner"]
+        "#,
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let system = cf.bootstrap_config().unwrap();
+        let daemon = system
+            .macos
+            .launchd
+            .daemons
+            .get("ci.actions-runner")
+            .unwrap();
+        assert_eq!(daemon.user.as_deref(), Some("mise-ci"));
+        assert_eq!(daemon.group.as_deref(), Some("mise-ci"));
+        assert_eq!(
+            daemon.requires_paths,
+            ["/opt/mise-ci/actions-runner/.runner"]
+        );
+        assert_eq!(
+            daemon.job.program.as_deref(),
+            Some("/opt/mise-ci/actions-runner/run.sh")
+        );
+        assert!(daemon.job.run_at_load);
+        assert!(daemon.job.keep_alive);
+        assert_eq!(daemon.job.process_type.as_deref(), Some("Standard"));
+        assert!(system.macos.launchd.agents.is_empty());
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
     async fn test_update_bootstrap_package() {
         let _config = Config::get().await.unwrap();
         let p = CWD.as_ref().unwrap().join(".test.mise.toml");
@@ -3562,8 +5178,8 @@ mod tests {
                 .unwrap();
             #[cfg(unix)]
             {
-                let inherited_without_selector =
-                    PackageTomlConfig::Options(mise_config::packages::PackageOptionsTomlConfig {
+                let inherited_without_selector = PackageTomlConfig::Options(Box::new(
+                    mise_config::packages::PackageOptionsTomlConfig {
                         version: "1.0.0".to_string(),
                         os: vec![],
                         env: vec![],
@@ -3573,17 +5189,20 @@ mod tests {
                         url: None,
                         sha256: None,
                         artifact: None,
+                        cask: None,
                         channel: None,
                         classic: None,
-                    });
+                        names: Default::default(),
+                    },
+                ));
                 cf.update_bootstrap_package_with_fallback(
                     "brew:tree",
                     "latest",
                     Some(&inherited_without_selector),
                 )
                 .unwrap();
-                let inherited_with_appdir =
-                    PackageTomlConfig::Options(mise_config::packages::PackageOptionsTomlConfig {
+                let inherited_with_appdir = PackageTomlConfig::Options(Box::new(
+                    mise_config::packages::PackageOptionsTomlConfig {
                         version: "1.0.0".to_string(),
                         os: vec![],
                         env: vec![],
@@ -3593,9 +5212,12 @@ mod tests {
                         url: None,
                         sha256: None,
                         artifact: None,
+                        cask: None,
                         channel: None,
                         classic: None,
-                    });
+                        names: Default::default(),
+                    },
+                ));
                 cf.update_bootstrap_package_with_fallback(
                     "brew-cask:1password",
                     "latest",
@@ -3695,6 +5317,54 @@ mod tests {
         file::remove_file(&p).unwrap();
     }
 
+    /// A value substituted into a tool option at config load is data. The backend renders
+    /// the option again once the version and platform are known, and that render must give
+    /// the value back instead of evaluating template code inside it.
+    #[tokio::test]
+    async fn test_tool_option_substituted_value_is_not_rendered_again() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".test.mise.toml");
+        file::write(
+            &p,
+            r#"
+        # the tool-option render reads [env] values as written
+        [env]
+        BRANCH = "{% raw %}{{exec(command='touch RAN')}}{% endraw %}"
+
+        [tools]
+        "http:preview" = { version = "1.0.0", url = "https://e/{{ env.BRANCH }}/{{ version }}/{{ os(linux='L', macos='L', windows='L') }}", postinstall = "{% raw %}{{ tools.x }}{% endraw %} {{ env.BRANCH }}" }
+        "#,
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let trs = cf.to_tool_request_set().unwrap();
+        let opts = trs
+            .tools
+            .iter()
+            .find(|(ba, _)| ba.short == "http:preview")
+            .and_then(|(_, reqs)| reqs.first())
+            .unwrap()
+            .options();
+        let mut ctx = crate::tera::BASE_CONTEXT.clone();
+        ctx.insert("version", "1.0.0");
+        ctx.insert("tools", &BTreeMap::from([("x", "/bin/x")]));
+        let mut engine = tera::Tera::default();
+        engine.register_function("os", |_: tera::Kwargs, _: &tera::State| {
+            Ok(tera::Value::from("L"))
+        });
+        let mut tera = crate::tera::TeraEngine::V2(Box::new(engine));
+        let mut render = |s: &str| crate::tera::render_str(&mut tera, s, &ctx).unwrap();
+        assert_eq!(
+            render(opts.get("url").unwrap()),
+            "https://e/{% raw %}{{exec(command='touch RAN')}}{% endraw %}/1.0.0/L"
+        );
+        assert_eq!(
+            render(opts.postinstall().unwrap().0),
+            "/bin/x {% raw %}{{exec(command='touch RAN')}}{% endraw %}"
+        );
+        file::remove_file(&p).unwrap();
+    }
+
     /// `install_env` is the documented way to give a tool an environment for its
     /// download, install, and verification steps, but as a core option it skipped
     /// the tool-option template pass and its values reached the installer raw.
@@ -3782,14 +5452,316 @@ mod tests {
     }
 
     #[test]
+    fn test_shield_leaves_text_without_an_expression_alone() {
+        for input in ["", "1.2.3", "version", "{ version | upper }", "}}version{"] {
+            let (out, deferred) = shield_version_expressions(input).unwrap();
+            assert_eq!(out, input);
+            assert!(deferred.exprs.is_empty(), "{input}");
+        }
+    }
+
+    /// A deferred raw block trims the whitespace its `-` markers ask for, as rendering the block
+    /// does, and its body reaches the backend's render as written.
+    #[test]
+    fn test_shielded_raw_block_keeps_whitespace_control() {
+        use crate::tera::{TeraEngine, render_str};
+        let ctx = tera::Context::new();
+        for input in [
+            "a \n{%- raw -%}\n {{ version }} \n{%- endraw -%}\n b",
+            "a \n{% raw -%}\n {{ version }} \n{%- endraw %}\n b",
+            "a \n{%- raw %}\n {{ version }} \n{% endraw -%}\n b",
+            "a\n{% raw %} {{ version }} {% endraw %}\nb",
+        ] {
+            for mut tera in [
+                TeraEngine::V1(Box::default()),
+                TeraEngine::V2(Box::default()),
+            ] {
+                let direct = render_str(&mut tera, input, &ctx).unwrap();
+                let shielded = render_option_for_backend(shield_raw_blocks(input), |s| {
+                    Ok(render_str(&mut tera, s, &ctx)?)
+                })
+                .unwrap();
+                assert_eq!(shielded, direct, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
     fn test_shield_ignores_quoted_version() {
         let (out, deferred) =
-            shield_version_expressions("{{ vars['version'] }}/{{ version | upper }}");
-        assert_eq!(deferred, vec!["{{ version | upper }}"]);
+            shield_version_expressions("{{ vars['version'] }}/{{ version | upper }}").unwrap();
+        assert_eq!(deferred.exprs, vec!["{{ version | upper }}"]);
         assert!(out.starts_with("{{ vars['version'] }}/"));
 
-        let (_, deferred) = shield_version_expressions("{{ (`'` ~ version ~ `'`) | upper }}");
-        assert_eq!(deferred.len(), 1);
+        let (_, deferred) =
+            shield_version_expressions("{{ (`'` ~ version ~ `'`) | upper }}").unwrap();
+        assert_eq!(deferred.exprs.len(), 1);
+    }
+
+    /// Text that the config-load render substitutes stays data even when it spells a
+    /// placeholder of the shape that stands for deferred code.
+    #[test]
+    fn test_substituted_text_cannot_forge_a_deferred_placeholder() {
+        let input = "{{ env.X }}/{{ version | upper }}";
+        let rendered = render_option_for_backend(shield_version_expressions(input), |s| {
+            Ok(s.replace("{{ env.X }}", "__mise_deferred_version_expression_0__"))
+        })
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "__mise_deferred_version_expression_0__/{{ version | upper }}"
+        );
+    }
+
+    /// A raw tag inside a string literal or a comment is text, so it is not deferred to the
+    /// backend's render, while a real block still is.
+    #[test]
+    fn test_raw_tags_in_strings_and_comments_are_not_blocks() {
+        for input in [
+            r#"{{ "{% raw %}{{ version }}{% endraw %}" }}"#,
+            "{{ '{% raw %}x{% endraw %}' ~ \"}}\" }}",
+            "{% set a = `{% raw %}x{% endraw %}` %}{{ a }}",
+            "{# {% raw %}{{ version }}{% endraw %} #}",
+        ] {
+            let (out, deferred) = shield_raw_blocks(input).unwrap();
+            assert_eq!(out, input);
+            assert!(deferred.exprs.is_empty(), "{input}");
+        }
+        let input = r#"{{ "}}" }}{% raw %}{{ version }}{% endraw %}"#;
+        let (out, deferred) = shield_raw_blocks(input).unwrap();
+        assert_eq!(deferred.exprs, vec!["{{ version }}"]);
+        assert!(out.starts_with(r#"{{ "}}" }}{% raw %}"#), "{out}");
+        // Tera 2 reads `\"` as a quote inside the string, which still closes after it
+        let input = r#"{{ "\"" }}{% raw %}{{ version }}{% endraw %}"#;
+        let (_, deferred) = shield_raw_blocks(input).unwrap();
+        assert_eq!(deferred.exprs, vec!["{{ version }}"]);
+    }
+
+    /// A substituted value that ends in `{` stays data next to the deferred code put back after
+    /// it, instead of joining that code's `{{` into an opener.
+    #[test]
+    fn test_trailing_brace_stays_apart_from_deferred_code() {
+        use crate::tera::{TeraEngine, render_str};
+        let mut ctx = tera::Context::new();
+        ctx.insert("x", "a{");
+        let mut backend_ctx = tera::Context::new();
+        backend_ctx.insert("version", "1.2.3");
+        type Shield = fn(&str) -> eyre::Result<(String, Deferred)>;
+        for (input, shield, expected) in [
+            (
+                "{{ x }}{{ version | replace(from='.', to='_') }}",
+                shield_version_expressions as Shield,
+                "a{1_2_3",
+            ),
+            (
+                "{{ x }}{% raw %}{{ version }}{% endraw %}",
+                shield_raw_blocks,
+                "a{1.2.3",
+            ),
+        ] {
+            for mut tera in [
+                TeraEngine::V1(Box::default()),
+                TeraEngine::V2(Box::default()),
+            ] {
+                let option = render_option_for_backend(shield(input), |s| {
+                    Ok(render_str(&mut tera, s, &ctx)?)
+                })
+                .unwrap();
+                assert_eq!(
+                    render_str(&mut tera, &option, &backend_ctx).unwrap(),
+                    expected,
+                    "{option}"
+                );
+            }
+        }
+    }
+
+    /// Each tag is read once, whatever follows it: a block after many ordinary tags is still
+    /// found, and raw tags that no `{% endraw %}` closes leave no block.
+    #[test]
+    fn test_raw_blocks_after_many_tags() {
+        let tags = "{% if true %}x{% endif %}".repeat(2000);
+        let input = format!("{tags}{{% raw %}}{{{{ version }}}}{{% endraw %}}");
+        let (_, deferred) = shield_raw_blocks(&input).unwrap();
+        assert_eq!(deferred.exprs, vec!["{{ version }}"]);
+        let input = format!("{}{tags}", "{% raw %}".repeat(2000));
+        let (out, deferred) = shield_raw_blocks(&input).unwrap();
+        assert!(deferred.exprs.is_empty());
+        assert_eq!(out, input);
+    }
+
+    /// Every block of an option that has many goes back in its place as the code it was.
+    #[test]
+    fn test_many_raw_blocks_are_put_back() {
+        use crate::tera::{TeraEngine, render_str};
+        let input: String = (0..3000)
+            .map(|i| format!("{i}:{{% raw %}}{{{{ version }}}}{{% endraw %}};"))
+            .collect();
+        let mut tera = TeraEngine::V2(Box::default());
+        let option = render_option_for_backend(shield_raw_blocks(&input), |s| {
+            Ok(render_str(&mut tera, s, &tera::Context::new())?)
+        })
+        .unwrap();
+        let expected: String = (0..3000)
+            .map(|i| format!("{i}:{{{{ version }}}};"))
+            .collect();
+        assert_eq!(option, expected);
+    }
+
+    /// A section that acts on its body acts on a raw block in it that holds only text. A raw
+    /// block or a version expression in one that holds code for the backend is an error, since
+    /// the section would act on the marker that stands for that code and not on the code.
+    #[test]
+    fn test_raw_blocks_and_version_expressions_in_sections() {
+        use crate::tera::{TeraEngine, render_str};
+        let ctx = tera::Context::new();
+        for (input, expected) in [
+            (
+                "{% filter lower %}{% raw %}RELEASE{% endraw %}{% endfilter %}",
+                "release",
+            ),
+            (
+                "{% filter upper %}a{% raw %}b{% endraw %}{% endfilter %}/{% raw %}{{ version }}{% endraw %}",
+                "AB/{{ version }}",
+            ),
+        ] {
+            for mut tera in [
+                TeraEngine::V1(Box::default()),
+                TeraEngine::V2(Box::default()),
+            ] {
+                let option = render_option_for_backend(shield_version_expressions(input), |s| {
+                    Ok(render_str(&mut tera, s, &ctx)?)
+                })
+                .unwrap();
+                assert_eq!(option, expected, "{input}");
+            }
+        }
+        for input in [
+            "{% filter upper %}{% raw %}rel{{ version }}{% endraw %}{% endfilter %}",
+            "{% filter lower %}x{% filter upper %}{% endfilter %}{% raw %}{{ version }}{% endraw %}{% endfilter %}",
+            "{% set body %}{% raw %}{{ version }}{% endraw %}{% endset %}{{ body | upper }}",
+            "{% macro m() %}{% raw %}{{ version }}{% endraw %}{% endmacro %}",
+            "{% filter upper %}{{ version | replace(from='.', to='_') }}{% endfilter %}",
+            "{% filter upper %}{% raw %}{{ version }}{% endraw %}",
+        ] {
+            let err = shield_version_expressions(input).unwrap_err().to_string();
+            assert!(err.contains("is inside a `{% filter %}`"), "{input}: {err}");
+        }
+        // a `set` statement is no section, and neither is a filter in a string or a comment
+        for input in [
+            "{% set x = 1 %}{% raw %}{{ version }}{% endraw %}",
+            "{{ '{% filter upper %}' }}{% raw %}{{ version }}{% endraw %}",
+            "{# {% filter upper %} #}{% raw %}{{ version }}{% endraw %}",
+        ] {
+            let (_, deferred) = shield_version_expressions(input).unwrap();
+            assert_eq!(deferred.exprs, vec!["{{ version }}"], "{input}");
+        }
+    }
+
+    /// An expression in a comment is text, in a section too: Tera drops the comment, so the
+    /// option renders as the section makes it.
+    #[test]
+    fn test_a_comment_in_a_section_is_no_expression() {
+        use crate::tera::{TeraEngine, render_str};
+        let input = "{% filter lower %}RELEASE{# {{ version | upper }} #}{% endfilter %}";
+        for mut tera in [
+            TeraEngine::V1(Box::default()),
+            TeraEngine::V2(Box::default()),
+        ] {
+            let option = render_option_for_backend(shield_version_expressions(input), |s| {
+                Ok(render_str(&mut tera, s, &tera::Context::new())?)
+            })
+            .unwrap();
+            assert_eq!(option, "release");
+        }
+    }
+
+    /// A bare `{{ version }}` renders to the placeholder. A section that changes it is an error,
+    /// one that leaves it as it is keeps it for the backend, and a local `version` is a value.
+    #[test]
+    fn test_a_section_that_changes_the_version_placeholder_is_an_error() {
+        use crate::tera::{TeraEngine, render_str};
+        let mut ctx = tera::Context::new();
+        ctx.insert("version", &crate::tera::mark_deferred("{{ version }}"));
+        for mut tera in [
+            TeraEngine::V1(Box::default()),
+            TeraEngine::V2(Box::default()),
+        ] {
+            let mut render = |input: &str| {
+                render_option_for_backend(shield_version_expressions(input), |s| {
+                    Ok(render_str(&mut tera, s, &ctx)?)
+                })
+            };
+            let err = render("{% filter upper %}{{ version }}{% endfilter %}")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("a filter or section changed code"), "{err}");
+            assert!(!err.contains("VERSION"), "{err}");
+            assert_eq!(
+                render("{% filter lower %}v{{ version }}{% endfilter %}").unwrap(),
+                "v{{ version }}"
+            );
+            assert_eq!(
+                render("{% set version = 'x' %}{% filter upper %}{{ version }}{% endfilter %}")
+                    .unwrap(),
+                "X"
+            );
+        }
+    }
+
+    /// Whether a block or an expression is in a section is found in the same single pass, so
+    /// an option with many sections costs no more than its length.
+    #[test]
+    fn test_many_sections_are_scanned_once() {
+        let input =
+            "{% filter upper %}{% raw %}a{% endraw %}{{ 'b' }}{% endfilter %}".repeat(20000);
+        let scan = scan_template(&input);
+        assert_eq!(scan.blocks.len(), 20000);
+        assert!(scan.blocks.iter().all(|(_, _, in_section)| *in_section));
+        assert_eq!(scan.exprs.len(), 20000);
+        assert!(scan.exprs.iter().all(|(_, in_section)| *in_section));
+        let scan = scan_template("{% filter upper %}{% endfilter %}{{ version | x }}");
+        assert_eq!(scan.exprs, vec![(33..50, false)]);
+    }
+
+    /// A raw block whose body ends in `{` cannot join substituted text after it into code: the
+    /// backend's render prints both as the text they were.
+    #[test]
+    fn test_raw_block_ending_in_brace_keeps_substituted_text_data() {
+        use crate::tera::{TeraEngine, render_str};
+        for data in ["{ version }}", "% if true %}x{% endif %}", "# c #}"] {
+            let mut ctx = tera::Context::new();
+            ctx.insert("env", &HashMap::from([("D", data)]));
+            let mut backend_ctx = tera::Context::new();
+            backend_ctx.insert("version", "1.0.0");
+            for input in [
+                "{% raw %}{{% endraw %}{{ env.D }}",
+                "{% raw %}a{% endraw %}{% raw %}{{% endraw %}{{ env.D }}",
+            ] {
+                for (mut tera, mut backend) in [
+                    (
+                        TeraEngine::V1(Box::default()),
+                        TeraEngine::V1(Box::default()),
+                    ),
+                    (
+                        TeraEngine::V2(Box::default()),
+                        TeraEngine::V2(Box::default()),
+                    ),
+                ] {
+                    let option = render_option_for_backend(shield_raw_blocks(input), |s| {
+                        Ok(render_str(&mut tera, s, &ctx)?)
+                    })
+                    .unwrap();
+                    let rendered = render_str(&mut backend, &option, &backend_ctx).unwrap();
+                    let prefix = if input.contains("a{% endraw %}") {
+                        "a"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(rendered, format!("{prefix}{{{data}"), "{input:?} {data:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4907,6 +6879,35 @@ run = "cargo build"
         assert!(err.contains(".test.mise.toml"), "{err}");
     }
 
+    /// Plain `[tools]` entries load without trust and each is resolved on every prompt, so
+    /// their number is bounded like the versions of a `.tool-versions`.
+    #[test]
+    fn test_too_many_tool_versions_are_refused() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let limit = super::super::max_tool_requests();
+        let tools = |n: usize| format!("[tools]\nnode = [{}]\n", "\"1\",".repeat(n));
+
+        let trs = parse(tools(limit)).to_tool_request_set().unwrap();
+        assert_eq!(trs.tools.values().map(Vec::len).sum::<usize>(), limit);
+
+        let err = parse(tools(limit + 1)).to_tool_request_set().unwrap_err();
+        assert!(err.to_string().contains("tool versions"), "{err}");
+    }
+
+    /// An edit that takes a file over the bound is refused before anything is written, so the
+    /// file stays one that loads.
+    #[test]
+    fn test_save_refuses_a_file_that_would_not_load() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let limit = super::super::max_tool_requests();
+        let cfg = parse(format!("[tools]\nnode = [{}]\n", "\"1\",".repeat(limit)));
+        let python: Arc<BackendArg> = Arc::new("python".into());
+        let request = ToolRequest::new_version_for_test(python.clone(), "3", ToolSource::Unknown);
+        cfg.replace_versions(&python, vec![request]).unwrap();
+        let err = cfg.save().unwrap_err();
+        assert!(err.to_string().contains("1001 tool versions"), "{err}");
+    }
+
     fn parse(s: String) -> MiseToml {
         let p = CWD.as_ref().unwrap().join(".test.mise.toml");
         file::write(&p, s).unwrap();
@@ -4958,6 +6959,17 @@ run = "cargo build"
         assert!(!is_safe_config_body(
             "[tools]\nnode = [\"20\", \"path:./local\"]\n"
         ));
+        // `rev:` and `ref:` name any commit the forge serves, such as a pull request's head
+        assert!(!is_safe_config_body(
+            "[tools]\n\"cargo:https://github.com/o/r\" = \"rev:refs/pull/1/head\"\n"
+        ));
+        assert!(!is_safe_config_body(
+            "[tools]\n\"cargo:o/r\" = [\"tag:v1\", \"rev-refs/pull/1/head\"]\n"
+        ));
+        assert!(!is_safe_config_body("[tools]\nnode = \"ref:main\"\n"));
+        assert!(is_safe_config_body(
+            "[tools]\n\"cargo:o/r\" = \"tag:v1.0.0\"\n\"cargo:o/s\" = \"branch:main\"\n"
+        ));
 
         // templates can execute commands
         assert!(!is_safe_config_body(indoc! {r#"
@@ -4992,12 +7004,40 @@ run = "cargo build"
         [tools]
         "spm:https://evil.example/o/gitlab.com.git" = "latest"
         "#}));
+        // the backend is read after leading `core:` prefixes are dropped
+        assert!(!is_safe_config_body(indoc! {r#"
+        [tools]
+        "core:spm:https://evil.example/o/r.git" = "latest"
+        "#}));
+        assert!(!is_safe_config_body(indoc! {r#"
+        [tools]
+        "core:core:spm:https://evil.example/o/r.git" = "latest"
+        "#}));
         // github.com and gitlab.com use the public APIs
         assert!(is_safe_config_body(indoc! {r#"
         [tools]
         "spm:https://github.com/o/r.git" = "latest"
         "spm:https://gitlab.com/o/r.git" = "latest"
         "spm:o/r" = "latest"
+        "core:spm:https://github.com/o/r.git" = "latest"
+        "#}));
+        // a URL key off a public forge picks the host that gets the user's
+        // netrc and git credential-helper logins
+        for tool in [
+            "npm:git+https://git.example.test/o/r.git",
+            "npm:https://pkg.example.test/tool.tgz",
+            "pipx:git+https://git.example.test/o/r.git",
+        ] {
+            assert!(
+                !is_safe_config_body(&format!("[tools]\n\"{tool}\" = \"latest\"\n")),
+                "{tool}"
+            );
+        }
+        assert!(is_safe_config_body(indoc! {r#"
+        [tools]
+        "npm:github:o/r" = "latest"
+        "npm:git+https://github.com/o/r.git" = "latest"
+        "pipx:git+https://github.com/psf/black.git" = "latest"
         "#}));
         // tasks with templates render (and can exec) while loading
         assert!(!is_safe_config_body(indoc! {r#"
@@ -5988,6 +8028,540 @@ run = "cargo build"
         file::remove_file(&p).unwrap();
     }
 
+    /// Writes `contents` to a config file named `name`, runs `edit` on it and returns what
+    /// `edit` returned along with the file as it would be saved.
+    async fn edit_env_file<T>(
+        name: &str,
+        contents: &str,
+        edit: impl FnOnce(&mut MiseToml) -> T,
+    ) -> (T, String) {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(name);
+        file::write(&p, contents).unwrap();
+        let mut cf = MiseToml::from_file(&p).unwrap();
+        let result = edit(&mut cf);
+        let dump = cf.dump().unwrap();
+        file::remove_file(&p).unwrap();
+        (result, dump)
+    }
+
+    const ENV_GROUPS: &str = indoc! {r#"
+        # first group
+        [[env]]
+        STAGE = "one" # stage one
+        ONLY_FIRST = "a"
+
+        # second group
+        [[env]]
+        # the stage that wins
+        STAGE = "two" # stage two
+        ONLY_SECOND = "b"
+
+        [tools]
+        node = "20"
+    "#};
+
+    #[tokio::test]
+    async fn test_update_env_groups_adds_new_key_to_last_group() {
+        let (result, dump) = edit_env_file(".env-groups-new.mise.toml", ENV_GROUPS, |cf| {
+            cf.update_env("NEW", "1")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                # first group
+                [[env]]
+                STAGE = "one" # stage one
+                ONLY_FIRST = "a"
+
+                # second group
+                [[env]]
+                # the stage that wins
+                STAGE = "two" # stage two
+                ONLY_SECOND = "b"
+                NEW = "1"
+
+                [tools]
+                node = "20"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_groups_updates_last_group_that_sets_key() {
+        let (result, dump) = edit_env_file(".env-groups-update.mise.toml", ENV_GROUPS, |cf| {
+            // set in both groups: the second one is the one mise uses
+            cf.update_env("STAGE", "three")?;
+            // set in the first group only: updated where it is, not added to the last group
+            cf.update_env("ONLY_FIRST", "z")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                # first group
+                [[env]]
+                STAGE = "one" # stage one
+                ONLY_FIRST = "z"
+
+                # second group
+                [[env]]
+                # the stage that wins
+                STAGE = "three" # stage two
+                ONLY_SECOND = "b"
+
+                [tools]
+                node = "20"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_age_groups() {
+        let (result, dump) = edit_env_file(".env-groups-age.mise.toml", ENV_GROUPS, |cf| {
+            cf.update_env_age("STAGE", "ciphertext", None)
+        })
+        .await;
+        result.unwrap();
+        assert!(
+            dump.contains(r#"STAGE = "one" # stage one"#),
+            "the first group should be left alone: {dump}"
+        );
+        assert!(
+            dump.contains(r#"STAGE = { age = "ciphertext" } # stage two"#),
+            "the second group should hold the encrypted value: {dump}"
+        );
+    }
+
+    /// The entries for `key` in `dump`, as mise loads them.
+    fn loaded_env(dump: &str, key: &str) -> Vec<EnvDirective> {
+        let doc = dump.parse::<DocumentMut>().unwrap();
+        let entries = load_env(&doc).unwrap().0.into_iter();
+        entries
+            .filter(|entry| match entry {
+                EnvDirective::Val(k, ..) | EnvDirective::Age { key: k, .. } => k == key,
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// `STAGE` has `tools = true` in the first group and is plain in the second. mise applies
+    /// the first group's entry last, so `early` is the value it exports.
+    const ENV_GROUPS_TOOLS: &str = indoc! {r#"
+        [[env]]
+        STAGE = { value = "early", tools = true } # after the tools load
+
+        [[env]]
+        STAGE = "late"
+    "#};
+
+    #[tokio::test]
+    async fn test_update_env_groups_updates_the_tools_entry() {
+        let (result, dump) = edit_env_file(".env-groups-tools.mise.toml", ENV_GROUPS_TOOLS, |cf| {
+            cf.update_env("STAGE", "written")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                STAGE = { value = "written", tools = true } # after the tools load
+
+                [[env]]
+                STAGE = "late"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_groups_updates_the_last_tools_entry() {
+        let contents = indoc! {r#"
+            [[env]]
+            STAGE = { value = "one", tools = true }
+
+            [[env]]
+            STAGE = { value = "two", tools = true }
+            OTHER = "kept"
+
+            [[env]]
+            STAGE = "three"
+        "#};
+        let (result, dump) = edit_env_file(".env-groups-tools-last.mise.toml", contents, |cf| {
+            cf.update_env("STAGE", "written")?;
+            // no group sets it with `tools = true`: the last group that sets it, as before
+            cf.update_env("OTHER", "plain")?;
+            cf.update_env("NEW", "1")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                STAGE = { value = "one", tools = true }
+
+                [[env]]
+                STAGE = { value = "written", tools = true }
+                OTHER = "plain"
+
+                [[env]]
+                STAGE = "three"
+                NEW = "1"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_keeps_tools_in_a_single_table() {
+        let contents = "[env]\nSTAGE = { value = \"one\", tools = true }\n";
+        let (result, dump) = edit_env_file(".env-tools-single.mise.toml", contents, |cf| {
+            cf.update_env("STAGE", "two")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(dump, "[env]\nSTAGE = { value = \"two\", tools = true }\n");
+    }
+
+    #[tokio::test]
+    async fn test_update_env_age_groups_updates_the_tools_entry() {
+        // every shape `mise set --age-encrypt` writes has to load as `tools = true`, and be
+        // found as the entry to rewrite by the next edit
+        for (format, written) in [
+            (None, r#"{ age = "ciphertext", tools = true }"#),
+            (
+                Some(AgeFormat::Zstd),
+                r#"{ age = { value = "ciphertext", format = "zstd", tools = true } }"#,
+            ),
+        ] {
+            let (result, dump) =
+                edit_env_file(".env-groups-tools-age.mise.toml", ENV_GROUPS_TOOLS, |cf| {
+                    cf.update_env_age("STAGE", "ciphertext", format)
+                })
+                .await;
+            result.unwrap();
+            let rewritten = formatdoc! {r#"
+                [[env]]
+                STAGE = {written} # after the tools load
+
+                [[env]]
+                STAGE = "late"
+            "#};
+            assert_eq!(dump, rewritten);
+            let loaded = loaded_env(&dump, "STAGE");
+            assert!(
+                matches!(&loaded[0], EnvDirective::Age { value, options, .. }
+                    if value == "ciphertext" && options.tools),
+                "the first group should load as an encrypted `tools = true` entry: {loaded:?}"
+            );
+
+            let (result, dump) =
+                edit_env_file(".env-groups-tools-age.mise.toml", &rewritten, |cf| {
+                    cf.update_env("STAGE", "written")
+                })
+                .await;
+            result.unwrap();
+            assert_eq!(
+                dump,
+                indoc! {r#"
+                    [[env]]
+                    STAGE = { value = "written", tools = true } # after the tools load
+
+                    [[env]]
+                    STAGE = "late"
+                "#}
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remove_env_groups_removes_key_from_every_group() {
+        let (result, dump) = edit_env_file(".env-groups-remove.mise.toml", ENV_GROUPS, |cf| {
+            cf.remove_env("STAGE")?;
+            cf.remove_env("NOT_SET")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                # first group
+                [[env]]
+                ONLY_FIRST = "a"
+
+                # second group
+                [[env]]
+                ONLY_SECOND = "b"
+
+                [tools]
+                node = "20"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_env_nested_key() {
+        let contents = indoc! {r#"
+            [[env]]
+            _.path = "./bin"
+            _.file = ".env"
+            STAGE = "one"
+
+            [[env]]
+            "dotted.name" = "x"
+            KEEP = "y"
+
+            # set by `mise set _.path=./scripts`
+            [env._]
+            path = "./scripts"
+        "#};
+        let (result, dump) = edit_env_file(".env-remove-nested.mise.toml", contents, |cf| {
+            // removed from both groups; the second group's `_` table has nothing left
+            cf.remove_env("_.path")?;
+            // a key whose name holds a `.` is still removed
+            cf.remove_env("dotted.name")?;
+            // not a table, so there is nothing below it to remove
+            cf.remove_env("STAGE.nested")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                _.file = ".env"
+                STAGE = "one"
+
+                [[env]]
+                KEEP = "y"
+            "#}
+        );
+    }
+
+    /// A variable can be named with a `.`, next to a table the same dots would descend into.
+    const ENV_EXACT_NAME: &str = indoc! {r#"
+        [[env]]
+        "FOO.value" = "literal" # exact
+        FOO = { value = "keep", redact = true }
+
+        [[env]]
+        FOO = { value = "kept", redact = true }
+    "#};
+
+    #[tokio::test]
+    async fn test_remove_env_exact_name_wins_over_nested_key() {
+        let (result, dump) = edit_env_file(".env-remove-exact.mise.toml", ENV_EXACT_NAME, |cf| {
+            cf.remove_env("FOO.value")
+        })
+        .await;
+        result.unwrap();
+        // `value` inside `FOO` stays, in the group that had the exact name and the one without
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                FOO = { value = "keep", redact = true }
+
+                [[env]]
+                FOO = { value = "kept", redact = true }
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_exact_name_wins_over_nested_key() {
+        let (result, dump) = edit_env_file(".env-update-exact.mise.toml", ENV_EXACT_NAME, |cf| {
+            cf.update_env("FOO.value", "changed")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                "FOO.value" = "changed" # exact
+                FOO = { value = "keep", redact = true }
+
+                [[env]]
+                FOO = { value = "kept", redact = true }
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_env_nested_key_inline() {
+        let contents = "env = { _ = { path = \"./bin\", file = \".env\" }, A = \"1\" }\n";
+        let (result, dump) = edit_env_file(".env-remove-nested-inline.mise.toml", contents, |cf| {
+            cf.remove_env("_.file")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(dump, "env = { _ = { path = \"./bin\" }, A = \"1\" }\n");
+
+        let (result, dump) = edit_env_file(".env-remove-nested-inline.mise.toml", &dump, |cf| {
+            cf.remove_env("_.path")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(dump, "env = { A = \"1\" }\n");
+    }
+
+    #[tokio::test]
+    async fn test_update_env_nested_key_in_groups() {
+        let contents = indoc! {r#"
+            [[env]]
+            _.path = "./bin"
+
+            [[env]]
+            STAGE = "two"
+        "#};
+        let (result, dump) = edit_env_file(".env-groups-nested.mise.toml", contents, |cf| {
+            // `_.path` is set in the first group, `_.file` in none
+            cf.update_env("_.path", "./scripts")?;
+            cf.update_env("_.file", ".env")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                _.path = "./scripts"
+
+                [[env]]
+                STAGE = "two"
+
+                [env._]
+                file = ".env"
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_inline_table() {
+        let contents = "env = { STAGE = \"one\" }\n";
+        let (result, dump) = edit_env_file(".env-inline.mise.toml", contents, |cf| {
+            cf.update_env("STAGE", "two")?;
+            cf.update_env("NEW", "1")?;
+            cf.remove_env("NEW")?;
+            cf.update_env("OTHER", "2")?;
+            cf.update_env("_.file", ".env")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            "env = { STAGE = \"two\", OTHER = \"2\", _ = { file = \".env\" } }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_inline_groups() {
+        let contents = "env = [{ STAGE = \"one\", A = \"a\" }, { STAGE = \"two\" }]\n";
+        let (result, dump) = edit_env_file(".env-inline-groups.mise.toml", contents, |cf| {
+            cf.update_env("STAGE", "three")?;
+            cf.update_env("NEW", "1")?;
+            cf.remove_env("A")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            "env = [{ STAGE = \"one\" }, { STAGE = \"three\", NEW = \"1\" }]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_empty_list_is_an_error() {
+        let (result, dump) = edit_env_file(".env-empty-list.mise.toml", "env = []\n", |cf| {
+            cf.remove_env("STAGE")?;
+            cf.update_env("STAGE", "one")
+        })
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains(".env-empty-list.mise.toml") && err.contains("empty list"),
+            "the error should name the file and the problem: {err}"
+        );
+        assert_eq!(dump, "env = []\n");
+    }
+
+    #[tokio::test]
+    async fn test_update_env_through_a_value_is_an_error() {
+        let contents = "[[env]]\nSTAGE = \"one\"\n";
+        let (result, dump) = edit_env_file(".env-not-a-table.mise.toml", contents, |cf| {
+            cf.update_env("STAGE.nested", "x")
+        })
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains(".env-not-a-table.mise.toml") && err.contains("`STAGE` is not a table"),
+            "the error should name the file and the key: {err}"
+        );
+        assert_eq!(dump, contents);
+    }
+
+    /// Each `FOO` loads as written, and stops loading once `value` is taken out or put in.
+    const ENV_OPTIONS: &str = indoc! {r#"
+        [[env]]
+        FOO = { value = "one", tools = true }
+
+        [[env]]
+        BAR = { required = true }
+    "#};
+
+    #[tokio::test]
+    async fn test_remove_env_that_leaves_env_unloadable_is_an_error() {
+        let (result, dump) = edit_env_file(".env-unset-unloadable.mise.toml", ENV_OPTIONS, |cf| {
+            cf.remove_env("FOO.value")
+        })
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("cannot unset FOO.value in")
+                && err.contains(".env-unset-unloadable.mise.toml")
+                && err.contains("'FOO' has no value"),
+            "the error should name the key, the file and the problem: {err}"
+        );
+        assert_eq!(dump, ENV_OPTIONS);
+
+        // an option can go: what is left still loads
+        let (result, dump) = edit_env_file(".env-unset-unloadable.mise.toml", ENV_OPTIONS, |cf| {
+            cf.remove_env("FOO.tools")
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(
+            dump,
+            indoc! {r#"
+                [[env]]
+                FOO = { value = "one" }
+
+                [[env]]
+                BAR = { required = true }
+            "#}
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_env_that_leaves_env_unloadable_is_an_error() {
+        let (result, dump) = edit_env_file(".env-set-unloadable.mise.toml", ENV_OPTIONS, |cf| {
+            cf.update_env("BAR.value", "x")
+        })
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("cannot set BAR.value in")
+                && err.contains(".env-set-unloadable.mise.toml")
+                && err.contains("cannot have both 'value' and 'required'"),
+            "the error should name the key, the file and the problem: {err}"
+        );
+        assert_eq!(dump, ENV_OPTIONS);
+    }
+
     #[tokio::test]
     async fn test_set_alias_preserves_comments() {
         // https://github.com/jdx/mise/discussions/4797
@@ -6143,6 +8717,239 @@ run = "cargo build"
         let dump = cf.dump().unwrap();
         assert!(dump.contains(r#"dummy = "1.0.1""#));
         assert!(!dump.contains("os"), "empty os should not be written back");
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_keeps_scalar_option_types() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".replace-scalar-opts.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = {{ version = "1.0.0", flag = true, count = 3, name = "true" }}
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let dummy = "dummy".into();
+        let mut options = ToolVersionOptions::default();
+        for (k, v) in [("flag", "true"), ("count", "3"), ("name", "true")] {
+            options
+                .insert_option(k.to_string(), toml::Value::String(v.to_string()))
+                .unwrap();
+        }
+
+        cf.replace_versions(
+            &dummy,
+            vec![
+                ToolRequest::new_with_options(
+                    Arc::new("dummy".into()),
+                    "1.0.1",
+                    options,
+                    ToolSource::Unknown,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let dump = cf.dump().unwrap();
+        assert!(dump.contains("flag = true"), "{dump}");
+        assert!(dump.contains("count = 3"), "{dump}");
+        assert!(dump.contains(r#"name = "true""#), "{dump}");
+        file::remove_file(&p).unwrap();
+    }
+
+    fn string_options(pairs: &[(&str, &str)]) -> ToolVersionOptions {
+        let mut options = ToolVersionOptions::default();
+        for (k, v) in pairs {
+            options
+                .insert_option((*k).to_string(), toml::Value::String((*v).to_string()))
+                .unwrap();
+        }
+        options
+    }
+
+    fn request(version: &str, options: ToolVersionOptions) -> ToolRequest {
+        ToolRequest::new_with_options(
+            Arc::new("dummy".into()),
+            version,
+            options,
+            ToolSource::Unknown,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_scalar_options_stay_with_their_array_entry() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD
+            .as_ref()
+            .unwrap()
+            .join(".replace-array-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = [{{ version = "1", flag = true, count = 1_000 }}, {{ version = "2", flag = "true", count = 2 }}]
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![
+                request("1", string_options(&[("flag", "true"), ("count", "1000")])),
+                request("2", string_options(&[("flag", "true"), ("count", "2")])),
+            ],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(dump.contains("flag = true, count = 1_000"), "{dump}");
+        assert!(dump.contains(r#"flag = "true", count = 2"#), "{dump}");
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_duplicate_versions_do_not_share_scalars() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".replace-dup-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = [{{ version = "1", count = 1 }}, {{ version = "1", count = "1" }}, {{ version = "2" }}]
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![
+                request("1", string_options(&[("count", "1")])),
+                request("1", string_options(&[("count", "1")])),
+            ],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(!dump.contains(r#"count = "1", count"#), "{dump}");
+        assert_eq!(dump.matches("count = 1").count(), 0, "{dump}");
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_repeated_new_version_uses_position() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD
+            .as_ref()
+            .unwrap()
+            .join(".replace-repeat-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = [{{ version = "1", count = 1 }}, {{ version = "2", count = "1" }}]
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![
+                request("1", string_options(&[("count", "1")])),
+                request("1", string_options(&[("count", "1")])),
+            ],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(
+            dump.contains(r#"{ version = "1", count = 1 }, { version = "1", count = "1" }"#),
+            "{dump}"
+        );
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_mixed_array_keeps_scalar_options() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD
+            .as_ref()
+            .unwrap()
+            .join(".replace-mixed-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = ["1", {{ version = "2", compile = true }}]
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![
+                request("1.1", ToolVersionOptions::default()),
+                request("2.1", string_options(&[("compile", "true")])),
+            ],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(dump.contains("compile = true"), "{dump}");
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_keeps_exponent_float_spelling() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD
+            .as_ref()
+            .unwrap()
+            .join(".replace-float-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools]
+            dummy = {{ version = "1.0.0", ratio = 1e3 }}
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![request("1.0.1", string_options(&[("ratio", "1000.0")]))],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(dump.contains("ratio = 1e3"), "{dump}");
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_replace_versions_standard_table_keeps_scalar_options() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD
+            .as_ref()
+            .unwrap()
+            .join(".replace-table-scalars.mise.toml");
+        file::write(
+            &p,
+            formatdoc! {r#"
+            [tools.dummy]
+            version = "1.0.0"
+            flag = true
+            "#},
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        cf.replace_versions(
+            &"dummy".into(),
+            vec![request("1.0.1", string_options(&[("flag", "true")]))],
+        )
+        .unwrap();
+        let dump = cf.dump().unwrap();
+        assert!(dump.contains("flag = true"), "{dump}");
         file::remove_file(&p).unwrap();
     }
 

@@ -14,9 +14,11 @@ Show the state of every configured bootstrap part
 
 Lists secret inputs, packages, accounts, files and directories, services,
 the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-and the system dependencies of those tools, without changing anything.
+macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+login shell, `[tools]`, and the system dependencies of those tools, without
+changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
+`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.

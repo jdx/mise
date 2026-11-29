@@ -36,8 +36,19 @@ impl Toolset {
         config: &Arc<Config>,
         bin_name: &str,
     ) -> Result<Option<ToolVersion>> {
+        // Only versions that could provide this bin need the backend-specific
+        // satisfaction check; running it for every tool would spawn e.g. rustup
+        // on each shim call.
+        let may_provide = |tv: &ToolVersion| {
+            tv.request.options().lazy == Some(true)
+                || tv.ba().matches_bin_name(bin_name)
+                || tv
+                    .ba()
+                    .registry_tool()
+                    .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, may_provide)
             .await
             .into_iter()
             .filter_map(|tv| {
@@ -283,7 +294,7 @@ impl Toolset {
     }
 
     /// sets the options on incoming requests to install to whatever is already in the toolset
-    /// this handles the use-case where you run `mise use ubi:cilium/cilium-cli` (without CLi options)
+    /// this handles the use-case where you run `mise use github:cilium/cilium-cli` (without CLi options)
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
@@ -343,6 +354,9 @@ impl Toolset {
         // key, rather than just their backend, so that private runtimes are not
         // returned to callers such as `mise use` and persisted as user tools.
         let private_dependency_keys = self.add_private_install_dependencies(&mut versions)?;
+        for request in &versions {
+            crate::backend::npm::ensure_node_option_unlocked(config, request, opts.locked)?;
+        }
         ensure_compatible_install_requests(&versions)?;
         ensure_safe_install_options(&versions)?;
 
@@ -613,15 +627,14 @@ impl Toolset {
         let mut private_dependency_keys = HashSet::new();
         let mut next = 0;
         while next < versions.len() {
-            // Only the PyPI selector owns a private runtime. Do not inspect
-            // every backend's install metadata here: an ordinary unknown tool
-            // must continue through the installer so its failure is rendered
-            // as `Failed to install <tool>`, rather than escaping this setup
-            // phase without install context.
-            let mut dependencies =
-                crate::backend::pipx::selected_python_dependency(&versions[next])?
-                    .into_iter()
-                    .collect_vec();
+            // Only a runtime selector (pipx `python`, npm `node`) owns a private
+            // runtime. Do not inspect every backend's install metadata here: an
+            // ordinary unknown tool must continue through the installer so its
+            // failure is rendered as `Failed to install <tool>`, rather than
+            // escaping this setup phase without install context.
+            let mut dependencies = crate::backend::selected_runtime_dependency(&versions[next])?
+                .into_iter()
+                .collect_vec();
             // A selector-owned runtime is resolved in the consumer's source
             // scope, but its installer options still come from the effective
             // configured runtime request. Apply those before duplicate and
@@ -904,19 +917,59 @@ impl Toolset {
         if should_refresh_remote_versions(tr, &pre_resolve_backend, &resolve_options) {
             resolve_options.refresh_remote_versions = true;
         }
-        let mut tv = crate::ui::resolve_progress::scope(
+        let resolved = crate::ui::resolve_progress::scope(
             tool_progress.map(|p| p.reporter()),
             tr.resolve(config, &resolve_options),
         )
-        .await?;
+        .await;
+        let kept = installed_version_newer_than_cutoff(
+            config,
+            tr,
+            resolved.as_ref().ok(),
+            &pre_resolve_backend,
+            opts,
+            &resolve_options,
+        )
+        .await;
+        // `latest` under the cutoff names an older release than one already
+        // installed, so installing it would only add a version that `mise prune`
+        // removes. Keep the installed one, as every command that resolves
+        // `latest` without asking the remote does, but only when that resolution
+        // is itself installed: a graph-locked installation a fresh request cannot
+        // reuse would otherwise be installed a second time.
+        let kept_tv = if kept.is_some() {
+            match tr
+                .resolve(
+                    config,
+                    &ResolveOptions {
+                        latest_versions: false,
+                        ..resolve_options.clone()
+                    },
+                )
+                .await
+            {
+                Ok(tv) if pre_resolve_backend.is_version_installed(config, &tv, true) => Some(tv),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut tv = if let Some(tv) = kept_tv {
+            tv
+        } else {
+            resolved?
+        };
         let backend = tv.backend()?;
         backend::ensure_backend_enabled(&backend.get_type())?;
         crate::lockfile::ensure_locked_url_matches_version(
             &tv,
             &backend.get_platform_key_for(&tv),
         )?;
-        tv.ba()
-            .warn_if_locked_backend_superseded(&tv.version, tv.request.lockfile_owner_source());
+        tv.ba().warn_if_locked_backend_superseded(
+            &tv.version,
+            tv.request.lockfile_owner_source(),
+            tv.request.options().opts.contains_key("checksum"),
+        );
         let install_dir = opts.install_dir.clone().or_else(|| {
             opts.scoped_install_dirs
                 .then(|| scope_installs_dir(tr))
@@ -1033,15 +1086,19 @@ impl Toolset {
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
         let mut plugins = IndexSet::new();
+        // Only the registry providers of this bin need the backend-specific
+        // satisfaction check. Running it for every configured tool would spawn
+        // e.g. rustup on each inactive shim call.
+        let provides_bin = |tv: &ToolVersion| {
+            REGISTRY
+                .get(&tv.ba().short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut registry_providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, provides_bin)
             .await
             .into_iter()
-            .filter(|tv| {
-                REGISTRY
-                    .get(&tv.ba().short)
-                    .is_some_and(|tool| tool.provides_bin(bin_name))
-            })
+            .filter(provides_bin)
             .filter(|tv| match &Settings::get().auto_install_disable_tools {
                 Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
                 None => true,
@@ -1085,7 +1142,7 @@ impl Toolset {
         // Install missing versions for backends that provide this bin
         for plugin in plugins {
             let versions = self
-                .list_missing_versions_for_install(config)
+                .list_missing_versions_checking(config, |tv| tv.ba() == &**plugin.ba())
                 .await
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())
@@ -1127,20 +1184,44 @@ impl Toolset {
         config: &Arc<Config>,
         dry_run: bool,
     ) -> Result<()> {
-        Self::ensure_config_plugins_installed_from_urls(config, &config.repo_urls, dry_run).await
+        Self::ensure_config_plugins_installed_from_urls(config, &config.repo_urls, dry_run)
+            .await
+            .map(|_| ())
     }
 
-    /// Install all plugins from an explicit plugin URL map.
+    /// Install the plugins of the [plugins] config section that are missing and
+    /// reload the config if any were installed.
+    ///
+    /// A plugin decides which idiomatic version files map to its tool, and the
+    /// config reads those when it loads. A plugin installed afterwards would
+    /// leave its version files unread until the next run.
+    pub async fn install_config_plugins_and_reload(
+        config: Arc<Config>,
+        dry_run: bool,
+    ) -> Result<Arc<Config>> {
+        let installed =
+            Self::ensure_config_plugins_installed_from_urls(&config, &config.repo_urls, dry_run)
+                .await?;
+        if installed {
+            Config::reset().await
+        } else {
+            Ok(config)
+        }
+    }
+
+    /// Install all plugins from an explicit plugin URL map. Returns whether a
+    /// plugin was installed.
     pub async fn ensure_config_plugins_installed_from_urls(
         config: &Arc<Config>,
         repo_urls: &HashMap<String, String>,
         dry_run: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if repo_urls.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mpr = MultiProgressReport::get();
+        let mut installed = false;
 
         for (plugin_key, url) in repo_urls {
             let (plugin_type, name) = PluginType::from_plugin_entry(plugin_key, url);
@@ -1167,9 +1248,10 @@ impl Toolset {
                 plugin
                     .ensure_installed(config, &mpr, false, dry_run)
                     .await?;
+                installed |= !dry_run && plugin.is_installed();
             }
         }
-        Ok(())
+        Ok(installed)
     }
 }
 
@@ -1200,6 +1282,53 @@ fn ensure_safe_install_options(versions: &[ToolRequest]) -> Result<()> {
         request.ensure_safe_install_options()?;
     }
     Ok(())
+}
+
+/// The installed version to keep when a configured `latest` resolved under a
+/// release-age cutoff would install an older release (or none at all, when the
+/// cutoff hides every release) while an installed version is newer than the
+/// cutoff allows. Versions are never ordered here: the version kept is the one
+/// the installed-only resolution picks, and it counts only when the cutoff
+/// hides it, which makes it newer than anything the cutoff selects.
+async fn installed_version_newer_than_cutoff(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    resolved: Option<&ToolVersion>,
+    backend: &crate::backend::ABackend,
+    opts: &InstallOptions,
+    resolve_options: &ResolveOptions,
+) -> Option<String> {
+    if opts.force
+        || opts.install_dir.is_some()
+        || !resolve_options.latest_versions
+        || matches!(tr.source(), ToolSource::Argument)
+        || !matches!(tr, ToolRequest::Version { version, .. } if version == "latest")
+    {
+        return None;
+    }
+    let before = tr.resolve_options(resolve_options).ok()?.before_date?;
+    if resolved.is_some_and(|tv| backend.list_installed_versions().contains(&tv.version)) {
+        return None;
+    }
+    let kept = backend.latest_installed_version(None).ok()??;
+    let hidden = backend
+        .versions_hidden_by_before_date(config, "latest", before, Some(&tr.options()))
+        .await
+        .ok()?;
+    // A graph-locked installation is listed as `<version>~uv|aube~<16 hex>`;
+    // the remote lists the bare version.
+    let kept_version = kept
+        .rsplit_once('~')
+        .filter(|(_, digest)| digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|(rest, _)| {
+            rest.strip_suffix("~uv")
+                .or_else(|| rest.strip_suffix("~aube"))
+        })
+        .unwrap_or(kept.as_str());
+    hidden
+        .iter()
+        .any(|v| v.version == kept_version)
+        .then_some(kept)
 }
 
 /// Whether install-time resolution should refresh the remote-versions cache

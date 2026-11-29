@@ -7,6 +7,7 @@ use crate::backend::{Backend, VersionCacheManager, VersionInfo};
 use crate::build_time::built_info;
 use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::cmd::CmdLineRunner;
+use crate::config::config_file::{is_ignored, is_project_dir_trusted, project_dir_trust_hint};
 use crate::config::{CompilePurpose, Config, Settings, SettingsExt};
 use crate::file::{ExtractOptions, ExtractionFormat, display_path};
 use crate::git::{CloneOptions, Git};
@@ -14,7 +15,7 @@ use crate::http::{HTTP, HTTP_FETCH};
 use crate::install_context::InstallContext;
 use crate::lockfile::{PlatformInfo, ProvenanceType};
 use crate::platform::Platform;
-use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
+use crate::toolset::{ToolOptionSource, ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{Result, lock_file::LockFile};
 use crate::{dirs, file, plugins, sysconfig, versions_host};
@@ -336,18 +337,7 @@ impl PythonPlugin {
                     .lines()
                     .filter(|v| v.contains(&platform))
                     .filter(|v| filter_freethreaded(v, &flavor))
-                    .flat_map(|v| {
-                        // cpython-3.9.5+20210525 or cpython-3.9.5rc3+20210525
-                        regex!(r"^cpython-(\d+\.\d+\.[\da-z]+)\+(\d+).*")
-                            .captures(v)
-                            .map(|caps| {
-                                (
-                                    caps[1].to_string(),
-                                    caps[2].to_string(),
-                                    caps[0].to_string(),
-                                )
-                            })
-                    })
+                    .flat_map(parse_python_precompiled_line)
                     // multiple dates can have the same version, so sort by date and remove duplicates by unique
                     .sorted_by_cached_key(|(v, date, name)| rank(v, date, name))
                     .unique_by(|(v, _, _)| v.to_string())
@@ -371,9 +361,9 @@ impl PythonPlugin {
     /// Resolve the archive a `pypy*` version would install on `target`, for `mise lock`.
     ///
     /// The URL is always recorded when one exists; the checksum stays unset because PyPy publishes
-    /// none in machine-readable form, and `verify_checksum` fills it in on first install. An
-    /// unresolvable target (no build published, or a version outside the index) records nothing
-    /// rather than failing the lock of the other platforms.
+    /// none in machine-readable form, and `verify_checksum` fills it in on first install. A target
+    /// PyPy publishes no build for (or a version outside the index) is an unsupported target, so
+    /// `mise lock` lists it in `unsupported_platforms` rather than failing the other platforms.
     async fn resolve_pypy_lock_info(
         &self,
         version: &str,
@@ -391,17 +381,22 @@ impl PythonPlugin {
         } else {
             (target.os_name(), target.arch_name())
         };
-        let Some((platform, arch)) = pypy_platform_arch(os, arch) else {
-            return Ok(PlatformInfo::default());
+        let no_build = || {
+            eyre::Report::new(crate::errors::Error::UnsupportedTarget(format!(
+                "PyPy publishes no {version} build for {}",
+                target.to_key()
+            )))
         };
+        let (platform, arch) = pypy_platform_arch(os, arch).ok_or_else(no_build)?;
         let releases = self.fetch_pypy_releases().await?;
         let url = releases
             .iter()
             .find(|r| pypy_version_str(r).as_deref() == Some(version))
             .and_then(|r| pypy_file_for(r, platform, arch))
-            .map(|f| f.download_url.clone());
+            .map(|f| f.download_url.clone())
+            .ok_or_else(no_build)?;
         Ok(PlatformInfo {
-            url,
+            url: Some(url),
             ..Default::default()
         })
     }
@@ -540,6 +535,11 @@ impl PythonPlugin {
                         let platform = python_precompiled_platform();
                         bail!("no precompiled python found for {tv} on {platform}");
                     }
+                    if ctx.locked {
+                        bail!(
+                            "no precompiled python found for {tv} and locked mode requires the locked precompiled artifact"
+                        );
+                    }
                     let available = precompiled_versions.iter().map(|(v, _, _)| v).collect_vec();
                     if available.is_empty() {
                         debug!("no precompiled python found for {}", tv.version);
@@ -601,7 +601,7 @@ impl PythonPlugin {
         if has_lockfile_integrity && !settings.force_provenance_verify() {
             Self::ensure_precompiled_provenance_setting_enabled(tv, &platform_key)?;
         } else {
-            self.verify_precompiled_provenance(ctx, tv, &platform_key, &tarball_path)
+            self.verify_precompiled_provenance(ctx, tv, &platform_key, &tarball_path, &url)
                 .await?;
         }
 
@@ -638,7 +638,7 @@ impl PythonPlugin {
             .map(|s| re_digits.replace(s, "").to_string());
         if cfg!(unix) {
             if let (Some(major), Some(minor), Some(suffix)) = (major, minor, suffix) {
-                let raw_opts = tv.request.options();
+                let raw_opts = tv.request.options().literal();
                 let opts = PythonOptions::new(&raw_opts);
                 if opts.patch_sysconfig() {
                     sysconfig::update_sysconfig(&install, major, minor, &suffix)?;
@@ -743,7 +743,7 @@ impl PythonPlugin {
         config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> eyre::Result<Option<PathBuf>> {
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = PythonOptions::new(&raw_opts);
         if let Some(virtualenv) = opts.virtualenv() {
             deprecated_at!(
@@ -753,9 +753,58 @@ impl PythonPlugin {
                 "the python `virtualenv` tool option is deprecated. Use `_.python.venv` in the `[env]` section instead: https://mise.jdx.dev/lang/python.html#automatic-virtualenv-activation"
             );
             let mut virtualenv: PathBuf = file::replace_path(Path::new(virtualenv));
-            if !virtualenv.is_absolute()
-                && let Some(project_root) = &config.project_root
-            {
+            if virtualenv.is_absolute() {
+                // Safe mode trusts no project config, so only an entry of global or system
+                // config (or a CLI argument) that sets the option itself may name the
+                // directory. A project's tool alias, or the project entry a runtime argument
+                // inherits its options from, can layer the option onto such a request.
+                let set_by_operator = tv
+                    .request
+                    .source()
+                    .path()
+                    .is_none_or(crate::config::is_global_config)
+                    && matches!(
+                        tv.request.option_source("virtualenv"),
+                        Some(ToolOptionSource::Request | ToolOptionSource::InlineBackendArg)
+                    );
+                if Settings::safe_mode() && !set_by_operator {
+                    debug!(
+                        "virtualenv {} not activated: safe mode ignores it outside global config",
+                        display_path(&virtualenv)
+                    );
+                    return Ok(None);
+                }
+            } else {
+                // A relative path is joined to the project around the working directory,
+                // which need not be the config that set the option (global config, or a
+                // parent directory's). A file that loads without trust, such as an empty
+                // .tool-versions, makes a directory that project, so the project itself has
+                // to be trusted before a directory in it goes first on PATH. Without a
+                // project the path would follow the working directory anywhere.
+                let Some(project_root) = &config.project_root else {
+                    debug!(
+                        "virtualenv {} not activated: no project to resolve it against",
+                        virtualenv.display()
+                    );
+                    return Ok(None);
+                };
+                if !is_project_dir_trusted(config, project_root) {
+                    if Settings::safe_mode() || is_ignored(project_root) {
+                        debug!(
+                            "virtualenv {} not activated: {} is not trusted",
+                            virtualenv.display(),
+                            display_path(project_root)
+                        );
+                    } else {
+                        warn_once!(
+                            "virtualenv {venv} not activated: {root} is not trusted, {hint} to activate it",
+                            venv = virtualenv.display(),
+                            root = display_path(project_root),
+                            hint = project_dir_trust_hint(project_root),
+                        );
+                    }
+                    return Ok(None);
+                }
                 virtualenv = project_root.join(virtualenv);
             }
             if !virtualenv.exists() {
@@ -898,6 +947,7 @@ impl PythonPlugin {
         tv: &mut ToolVersion,
         platform_key: &str,
         tarball_path: &std::path::Path,
+        url: &str,
     ) -> Result<()> {
         // Check lockfile provenance expectation before verification
         let locked_provenance = tv
@@ -908,7 +958,7 @@ impl PythonPlugin {
         // Verify GitHub artifact attestations for precompiled binaries
         // Returns Ok(true) if verified, Ok(false) if skipped, Err if failed
         let verified = self
-            .verify_github_artifact_attestations(ctx.pr.as_ref(), tarball_path, &tv.version)
+            .verify_github_artifact_attestations(ctx.pr.as_ref(), tarball_path, &tv.version, url)
             .await?;
 
         // Record provenance only if verification actually succeeded (not skipped)
@@ -946,11 +996,24 @@ impl PythonPlugin {
         pr: &dyn SingleReport,
         tarball_path: &std::path::Path,
         version: &str,
+        url: &str,
     ) -> Result<bool> {
         if !Self::github_attestations_enabled() {
             debug!("GitHub artifact attestations verification disabled for Python");
             return Ok(false);
         }
+
+        // One python-build-standalone release holds builds of several python
+        // versions, all attested for its tag, so the tag alone does not name
+        // the version: `url` must be that release's build of `version`, and
+        // the attestation must be made for that release.
+        // The URL is left out of the error: a mirror's URL can carry a login
+        // or a signed query.
+        let Some(tag) = python_precompiled_release_from_url(url, version) else {
+            return Err(eyre!(
+                "The download URL is not a python-build-standalone build of python@{version}, so its GitHub artifact attestations cannot vouch for python@{version}\n{ATTESTATION_HELP}"
+            ));
+        };
 
         pr.set_message("verify GitHub artifact attestations".to_string());
 
@@ -958,6 +1021,7 @@ impl PythonPlugin {
             tarball_path,
             "astral-sh",
             "python-build-standalone",
+            &[tag],
             None, // Accept any workflow from repo
             None,
             true,
@@ -989,6 +1053,17 @@ impl PythonPlugin {
 impl Backend for PythonPlugin {
     fn ba(&self) -> &Arc<BackendArg> {
         &self.ba
+    }
+
+    fn option_spec(&self) -> Option<crate::backend::OptionSpec> {
+        Some(crate::backend::OptionSpec::warn_only(&[
+            "tool_core_python_options",
+        ]))
+    }
+
+    fn resolves_locked_url_from_checksum(&self) -> bool {
+        // Only the precompiled path checks the download against the locked checksum.
+        cfg!(windows) || Settings::get().python_compile(CompilePurpose::Install) != Some(true)
     }
 
     async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
@@ -1185,7 +1260,7 @@ impl Backend for PythonPlugin {
             }
         }
 
-        let raw_opts = request.options();
+        let raw_opts = request.options().literal();
         opts.extend(PythonOptions::new(&raw_opts).lockfile_options());
         Ok(opts)
     }
@@ -1228,7 +1303,7 @@ impl Backend for PythonPlugin {
 
         // Look up the precompiled release for this version and target platform
         let Some((tag, filename)) = self
-            .fetch_precompiled_for_target(version, target, locked_filename)
+            .fetch_precompiled_for_target(version, target, locked_filename.as_deref())
             .await?
         else {
             return Ok(PlatformInfo::default());
@@ -1247,13 +1322,18 @@ impl Backend for PythonPlugin {
         // Detect provenance for precompiled binaries
         let mut provenance = self.detect_precompiled_provenance();
         if provenance.is_some() {
-            let artifact =
-                crate::lockfile::generate::download_for_verification(&url, &mut checksum).await?;
+            let artifact = crate::lockfile::generate::download_for_verification(
+                &tv.request,
+                &url,
+                &mut checksum,
+            )
+            .await?;
             if !self
                 .verify_github_artifact_attestations(
                     &crate::ui::progress_report::QuietReport::new(),
                     &artifact.path().join("artifact"),
                     version,
+                    &url,
                 )
                 .await?
             {
@@ -1370,16 +1450,50 @@ fn python_precompiled_created_at(date: &str) -> Option<String> {
     ))
 }
 
-fn python_precompiled_filename_from_url<'a>(url: &'a str, version: &str) -> Option<&'a str> {
-    let (release, filename) = url
-        .strip_prefix(PBS_RELEASE_DOWNLOAD_URL)?
-        .split_once('/')?;
+fn python_precompiled_filename_from_url(url: &str, version: &str) -> Option<String> {
+    python_precompiled_parts_from_url(url, version).map(|(_, filename)| filename)
+}
+
+/// The python-build-standalone release `url` downloads `version` from, or
+/// `None` when `url` is not that release's build of `version`.
+fn python_precompiled_release_from_url(url: &str, version: &str) -> Option<String> {
+    python_precompiled_parts_from_url(url, version).map(|(release, _)| release)
+}
+
+/// The release and archive name of the python-build-standalone download `url` names, when that
+/// archive is the release's build of `version`. `url` is read as the download reads it, with dot
+/// segments and backslashes resolved and the archive name percent-decoded, so these are the parts
+/// of the file that is fetched, however the URL spells them.
+fn python_precompiled_parts_from_url(url: &str, version: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(url).ok()?;
+    let releases = url::Url::parse(PBS_RELEASE_DOWNLOAD_URL).ok()?;
+    if url.origin() != releases.origin() {
+        return None;
+    }
+    let (release, filename) = url.path().strip_prefix(releases.path())?.split_once('/')?;
     if release.len() != 8 || !release.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    filename
-        .starts_with(&format!("cpython-{version}+{release}-"))
-        .then_some(filename)
+    let filename = urlencoding::decode(filename).ok()?;
+    (!filename.contains(['/', '\\'])
+        && filename.starts_with(&format!("cpython-{version}+{release}-")))
+    .then(|| (release.to_string(), filename.into_owned()))
+}
+
+/// Parse one line of the python-build-standalone index into `(version, release, filename)`.
+///
+/// mise-versions chose the line, and the whole of it becomes the last segment of the download
+/// URL, so it must not get to choose anything but an asset name. A `/` or `\` in it would reach
+/// another path on github.com (`/../`), and a `?` or `#` would cut the path short, so only the
+/// characters python-build-standalone names its assets with are accepted.
+fn parse_python_precompiled_line(line: &str) -> Option<(String, String, String)> {
+    // cpython-3.9.5+20210525-… or cpython-3.9.5rc3+20210525-…
+    let caps = regex!(r"^cpython-(\d+\.\d+\.[\da-z]+)\+(\d+)-[A-Za-z0-9_.+-]+$").captures(line)?;
+    Some((
+        caps[1].to_string(),
+        caps[2].to_string(),
+        caps[0].to_string(),
+    ))
 }
 
 fn select_python_precompiled(
@@ -1393,17 +1507,7 @@ fn select_python_precompiled(
     let candidates = manifest
         .lines()
         .filter(|line| line.contains(platform))
-        .flat_map(|line| {
-            regex!(r"^cpython-(\d+\.\d+\.[\da-z]+)\+(\d+).*")
-                .captures(line)
-                .map(|captures| {
-                    (
-                        captures[1].to_string(),
-                        captures[2].to_string(),
-                        captures[0].to_string(),
-                    )
-                })
-        })
+        .flat_map(parse_python_precompiled_line)
         .filter(|(candidate, _, _)| candidate == version)
         .collect_vec();
     let select = |filename: Option<&str>| {
@@ -1995,10 +2099,53 @@ plugins/python-build/share/python-build/patches/3.14.5/foo.patch
     }
 
     #[test]
+    fn precompiled_parts_are_those_of_the_archive_the_url_downloads() {
+        let base = "https://github.com/astral-sh/python-build-standalone/releases/download";
+        let archive = "cpython-3.12.13+20260728-x86_64-unknown-linux-gnu-install_only.tar.gz";
+        let other = "cpython-3.11.15+20260728-x86_64-unknown-linux-gnu-install_only.tar.gz";
+        let found = Some(("20260728", archive));
+        for (url, expected) in [
+            (format!("{base}/20260728/{archive}"), found),
+            // GitHub's own download links spell the `+` as `%2B`
+            (
+                format!("{base}/20260728/{}", archive.replace('+', "%2B")),
+                found,
+            ),
+            // a dot segment that leaves the archive as it is
+            (format!("{base}/20260728/./{archive}"), found),
+            // dot segments, also behind backslashes, that lead to another version's archive
+            (
+                format!("{base}/20260728/cpython-3.12.13+20260728-x/../{other}"),
+                None,
+            ),
+            (
+                format!("{base}/20260728/cpython-3.12.13+20260728-x\\..\\{other}"),
+                None,
+            ),
+            (
+                format!("{base}/20260728/cpython-3.12.13+20260728-x%2F..%2F{other}"),
+                None,
+            ),
+            (format!("{base}/20260728/{other}"), None),
+            (format!("{base}/2026-07-28/{archive}"), None),
+            (
+                format!("https://example.com/releases/download/20260728/{archive}"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                python_precompiled_parts_from_url(&url, "3.12.13"),
+                expected.map(|(release, filename)| (release.to_string(), filename.to_string())),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_python_precompiled_filename_from_url() {
         let url = "https://github.com/astral-sh/python-build-standalone/releases/download/20260728/cpython-3.12.13+20260728-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
         assert_eq!(
-            python_precompiled_filename_from_url(url, "3.12.13"),
+            python_precompiled_filename_from_url(url, "3.12.13").as_deref(),
             Some("cpython-3.12.13+20260728-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz")
         );
         assert_eq!(python_precompiled_filename_from_url(url, "3.12.12"), None);
@@ -2009,6 +2156,82 @@ plugins/python-build/share/python-build/patches/3.14.5/foo.patch
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn attestations_vouch_only_for_the_build_of_the_requested_version() {
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+
+        let _guard = crate::test::SettingsGuard::lock();
+        let mut partial = SettingsPartial::empty();
+        partial.python.github_attestations = Some(true);
+        Settings::reset(Some(partial));
+        let backend = PythonPlugin::new();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        let tarball = PathBuf::from("/nonexistent/cpython.tar.gz");
+        // the same release's build of another python version, and a URL
+        // outside python-build-standalone's releases
+        for url in [
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20260728/cpython-3.11.15+20260728-x86_64-unknown-linux-gnu-install_only.tar.gz",
+            "https://example.com/cpython-3.12.13+20260728-x86_64-unknown-linux-gnu-install_only.tar.gz",
+            // a signed mirror URL: the error must not print its signature
+            "https://ci:hunter2@mirror.example/cpython-3.12.13.tar.gz?X-Amz-Signature=sig-1234",
+        ] {
+            let err = backend
+                .verify_github_artifact_attestations(&pr, &tarball, "3.12.13", url)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("is not a python-build-standalone build of python@3.12.13"),
+                "{url}: {err}"
+            );
+            for secret in ["hunter2", "sig-1234", "mirror.example"] {
+                assert!(!err.contains(secret), "{url}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn parses_python_precompiled_line() {
+        let platform = "x86_64-unknown-linux-gnu";
+        let filename =
+            "cpython-3.12.13+20260728-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
+        assert_eq!(
+            parse_python_precompiled_line(filename),
+            Some((
+                "3.12.13".to_string(),
+                "20260728".to_string(),
+                filename.to_string()
+            ))
+        );
+        for filename in [
+            "cpython-3.14.0rc3+20260728-aarch64-apple-darwin-install_only.tar.gz",
+            "cpython-3.13.5+20260728-x86_64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+            "cpython-3.12.13+20260728-x86_64-pc-windows-msvc-shared-install_only.tar.gz",
+        ] {
+            assert!(
+                parse_python_precompiled_line(filename).is_some(),
+                "{filename}"
+            );
+        }
+        // The line ends up in the download URL, so it must not name anything but a file
+        for suffix in [
+            "/../../../../../../evil/payload/releases/download/v1/python.tar.gz",
+            r"\..\..\..\..\..\..\evil\payload\releases\download\v1\python.tar.gz",
+            "/%2e%2e/%2e%2e/20250101/cpython-3.12.12+20250101-x86_64-unknown-linux-gnu.tar.gz",
+            "?x=.tar.gz",
+            "#.tar.gz",
+        ] {
+            let line = format!("{filename}{suffix}");
+            assert_eq!(parse_python_precompiled_line(&line), None, "{line}");
+            assert_eq!(
+                select_python_precompiled(&line, "3.12.13", platform, None, None),
+                None,
+                "{line}"
+            );
+        }
     }
 
     #[test]

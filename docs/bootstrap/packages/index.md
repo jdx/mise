@@ -59,7 +59,8 @@ installs missing packages but does not upgrade installed ones. Run
 
 ## Supported package managers
 
-The `manager:` prefix in each key is required. Each manager's page covers its
+A `manager:` prefix names the manager for a key; a key without one picks a
+manager for you, see [Unprefixed packages](#unprefixed-packages). Each manager's page covers its
 prerequisites, package names, and the commands mise runs.
 
 | Manager                                                     | Runs on                                           | Version pins                                        | `state = "absent"` | Import, prune                             |
@@ -70,10 +71,11 @@ prerequisites, package names, and the commands mise runs.
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
 | [`choco`](/bootstrap/packages/choco.html)                   | Windows with Chocolatey; run elevated             | Yes                                                 | No                 | No                                        |
-| [`dnf`](/bootstrap/packages/dnf.html)                       | Fedora, RHEL, and derivatives                     | Yes                                                 | No                 | No                                        |
+| [`dnf`](/bootstrap/packages/dnf.html)                       | Fedora, RHEL, and derivatives                     | Yes                                                 | Atomic hosts only  | No                                        |
 | [`flatpak`](/bootstrap/packages/flatpak.html)               | Linux with `flatpak`; system-wide installation    | No                                                  | No                 | No                                        |
 | [`flatpak-user`](/bootstrap/packages/flatpak.html)          | Linux with `flatpak`; per-user installation       | No                                                  | No                 | No                                        |
 | [`macos-app`](/bootstrap/packages/macos-app.html)           | macOS                                             | Required                                            | No                 | No                                        |
+| [`macports`](/bootstrap/packages/macports.html)             | macOS with MacPorts                               | No                                                  | Yes                | No                                        |
 | [`mas`](/bootstrap/packages/mas.html)                       | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
 | [`nix`](/bootstrap/packages/nix.html)                       | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
 | [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | No                                        |
@@ -98,19 +100,61 @@ options:
 "brew-cask:slack" = { env = "work" }
 ```
 
+### Unprefixed packages
+
+A key without a `manager:` prefix installs through exactly one manager, so one
+config can serve machines that use different package managers:
+
+```toml
+[bootstrap.packages]
+git = "latest"
+fish = "latest"
+openssl = { names = { apt = "libssl-dev", dnf = "openssl-devel" } }
+```
+
+mise picks the first manager that is available on the machine and not excluded by
+[`system_packages.managers`](/configuration/settings.html#system_packages.managers).
+Without configuration the order is the distribution's own manager (`apt`, `dnf`,
+`pacman`, `zypper`, `apk`), then `brew`, `winget`, `scoop`, and `choco`. So
+`git` uses apt on Ubuntu even though the built-in Homebrew manager also runs
+there, dnf on Fedora, brew on macOS, and winget on Windows. Set
+[`system_packages.prefer`](/configuration/settings.html#system_packages.prefer)
+to change the order; the list names the only managers an unprefixed key may use.
+
+- The choice depends only on which managers are available, never on what their
+  repositories contain. A package that cannot be installed is an error, and mise
+  does not retry with the next manager.
+- The package name is the key, unless `names` gives another for the selected
+  manager, as in `openssl` above.
+- A key with a prefix, such as `"apt:git"`, keeps its manager and ignores
+  `system_packages.prefer`. If an unprefixed key resolves to a package that a
+  prefixed key already declares, such as `git` and `"apt:git"` on Ubuntu, mise
+  warns and uses the prefixed entry.
+- A [package manager plugin](/bootstrap/packages/plugins.html) named in
+  `system_packages.prefer` counts as a candidate even when it cannot run yet.
+  `status` and `apply` report it as unavailable; mise does not choose the next
+  manager.
+- If no candidate is available, mise warns and skips the entry. `status` lists
+  it as `skipped` with the managers it tried, under the manager name `-`, or
+  `unprefixed` in `--json`.
+- Version pins use the selected manager's format, so pin an unprefixed entry only
+  when every candidate accepts the same version string.
+- `MISE_DEBUG=1` logs the selected manager and why.
+
 ### Entry options
 
-| Key                         | Managers                    | Meaning                                                                                                                                                                                                                            |
-| --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`                   | All                         | `"latest"` (the default) or a [version pin](#version-pins) in the manager's own format.                                                                                                                                            |
-| `os`                        | All                         | Install only on these operating systems; see [By operating system](#by-operating-system).                                                                                                                                          |
-| `env`                       | All                         | Install only when one of these [config environments](/configuration/environments.html) is active; see [By config environment](#by-config-environment).                                                                             |
-| `state`                     | pacman, scoop, snap, zypper | `"present"` (the default) or `"absent"`; see [Remove packages](#remove-a-package-declaratively).                                                                                                                                   |
-| `adopt`                     | brew-cask, macos-app        | Take over an identical app that is already installed instead of replacing it; see [brew-cask](/bootstrap/packages/brew-cask.html#adopt-an-existing-app) and [macos-app](/bootstrap/packages/macos-app.html#adopt-an-existing-app). |
-| `appdir`                    | brew-cask                   | Application directory for this cask; see [Application directory](/bootstrap/packages/brew-cask.html#overriding-the-application-directory).                                                                                         |
-| `url`, `sha256`, `artifact` | macos-app                   | The download to install; see [Declare a download](/bootstrap/packages/macos-app.html#declare-a-download).                                                                                                                          |
-| `channel`                   | snap                        | Channel to install from and track, such as `"22/stable"`; see [Channels](/bootstrap/packages/snap.html#channels).                                                                                                                  |
-| `classic`                   | snap                        | Install with classic confinement; see [Classic confinement](/bootstrap/packages/snap.html#classic-confinement).                                                                                                                    |
+| Key                         | Managers                              | Meaning                                                                                                                                                                                                                            |
+| --------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`                   | All                                   | `"latest"` (the default) or a [version pin](#version-pins) in the manager's own format.                                                                                                                                            |
+| `os`                        | All                                   | Install only on these operating systems; see [By operating system](#by-operating-system).                                                                                                                                          |
+| `env`                       | All                                   | Install only when one of these [config environments](/configuration/environments.html) is active; see [By config environment](#by-config-environment).                                                                             |
+| `names`                     | Unprefixed keys                       | Package name per manager, such as `{ apt = "libssl-dev" }`; see [Unprefixed packages](#unprefixed-packages).                                                                                                                       |
+| `state`                     | Managers that can uninstall a package | `"present"` (the default) or `"absent"`; see [Remove packages](#remove-a-package-declaratively).                                                                                                                                   |
+| `adopt`                     | brew-cask, macos-app                  | Take over an identical app that is already installed instead of replacing it; see [brew-cask](/bootstrap/packages/brew-cask.html#adopt-an-existing-app) and [macos-app](/bootstrap/packages/macos-app.html#adopt-an-existing-app). |
+| `appdir`                    | brew-cask                             | Application directory for this cask; see [Application directory](/bootstrap/packages/brew-cask.html#overriding-the-application-directory).                                                                                         |
+| `url`, `sha256`, `artifact` | macos-app                             | The download to install; see [Declare a download](/bootstrap/packages/macos-app.html#declare-a-download).                                                                                                                          |
+| `channel`                   | snap                                  | Channel to install from and track, such as `"22/stable"`; see [Channels](/bootstrap/packages/snap.html#channels).                                                                                                                  |
+| `classic`                   | snap                                  | Install with classic confinement; see [Classic confinement](/bootstrap/packages/snap.html#classic-confinement).                                                                                                                    |
 
 mise warns about and ignores `adopt`, `appdir`, `url`, `sha256`, `artifact`,
 `channel`, and `classic` on managers that do not use them. Any other key makes the config file fail to
@@ -143,7 +187,7 @@ installs both sets of declarations.
 
 Use `os` to restrict an entry to an operating system, or to an OS and
 architecture pair. It takes one value or a list, with the same names as
-[OS-specific tools](/dev-tools/#os-specific-tools), such as `linux`, `macos`,
+[OS-specific tools](/dev-tools/tool-options.html#os-specific-tools), such as `linux`, `macos`,
 `windows`, `unix`, `linux/x64`, and `macos/arm64`:
 
 ```toml
@@ -196,7 +240,10 @@ manager with `--manager` is an error.
 
 ## Remove packages {#remove-a-package-declaratively}
 
-`pacman`, `scoop`, `snap`, and `zypper` accept `state = "absent"`:
+`macports`, `pacman`, `scoop`, `snap`, and `zypper` remove a package declared
+with `state = "absent"`. So does `dnf` on a
+[Fedora Atomic host](/bootstrap/packages/dnf.html#fedora-atomic-hosts) that
+layers packages.
 
 ```toml
 [bootstrap.packages]
@@ -226,11 +273,11 @@ package plugin, and the entry is ignored. This keeps a config readable by mise
 versions that do not have that manager yet.
 
 If two active entries name the same package with different spellings and
-disagree on version or state, mise reports an error. WinGet IDs and Scoop app
-names are case-insensitive, and Scoop ignores the bucket prefix, so
-`scoop:Git` and `scoop:extras/git` are the same app. Spell the key the same way
-in every file so the normal override applies. Entries filtered out by `os` or
-`env` are not checked.
+disagree on version or state, mise reports an error. WinGet IDs, Chocolatey IDs,
+MacPorts port names, and Scoop app names are case-insensitive, and Scoop ignores
+the bucket prefix, so `scoop:Git` and `scoop:extras/git` are the same app. Spell
+the key the same way in every file so the normal override applies. Entries
+filtered out by `os` or `env` are not checked.
 
 ## Commands
 
@@ -250,7 +297,8 @@ mise bootstrap packages status --missing # exit 1 if anything is out of sync
 
 Status does not install anything or use sudo. A package can be
 `installed`, `missing`, `version mismatch`, `needs repair`, `absent`,
-`unexpectedly installed`, or `skipped` when its manager is unavailable.
+`unexpectedly installed`, `skipped` when its manager is unavailable, or `error`
+when its definition cannot be resolved.
 
 ### Apply {#apply-or-record-packages}
 
@@ -267,13 +315,16 @@ mise bootstrap packages apply apt:curl
 `--dry-run` prints the commands without running them. `--manager` limits the
 run to one manager and fails if that manager is unavailable. When one manager
 fails to install or remove a package, the others still run, and the apply
-exits non-zero at the end with one line per failed manager. In an interactive
+exits non-zero at the end with one line per failed manager. A package whose
+definition cannot be resolved, such as a cask from a tap that is down, is reported
+as `error` in `status` and counted as a failure in `apply`; the other packages
+still get their status and are still applied. In an interactive
 terminal, mise asks before it installs or removes anything; `--yes` skips that
 prompt but does not supply a sudo password.
 
 `--update` refreshes the manager's package metadata first, for example with
 `apt-get update`, `apk add --update-cache`, `dnf install --refresh`,
-`pacman -Sy`, `zypper refresh`, `scoop update`, or `winget source update`.
+`pacman -Sy`, `port sync` (before installing), `zypper refresh`, `scoop update`, or `winget source update`.
 `brew`, `brew-cask`, `choco`, `macos-app`, `flatpak`, `mas`, and `snap` ignore it.
 
 Packages named on the command line, such as `apt:curl`, are installed without
@@ -376,7 +427,7 @@ see [Locate an installed formula](/bootstrap/packages/brew.html#locate-an-instal
 
 ## Root privileges and sudo {#sudo}
 
-apk, apt, dnf, pacman, snap, and zypper need root to change packages. When mise is
+apk, apt, dnf, macports, pacman, snap, and zypper need root to change packages. When mise is
 not running as root, it runs their commands through `sudo` and logs each
 command first. In an interactive terminal, sudo can prompt for your password.
 Without a terminal, mise checks for passwordless sudo and, when there is none,

@@ -17,6 +17,38 @@
 # checks for updates, and the second cannot run offline because it has to
 # resolve a tool.
 
+# Variables no measured command inherits: the forge tokens tak removes by
+# default, then the mise overrides that would point a run at the caller's own
+# config, config file names, installs or environment instead of the fixture's.
+# setup.sh removes the same ones before it prepares the large fixture. The large
+# benchmarks set the system directories again, to empty ones in the work
+# directory, so that a machine's `/etc/mise` cannot reach them either.
+[env]
+deny = [
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "MISE_CONFIG_FILE",
+  "MISE_DEFAULT_CONFIG_FILENAME",
+  "MISE_DEFAULT_TOOL_VERSIONS_FILENAME",
+  "MISE_DOWNLOADS_DIR",
+  "MISE_GLOBAL_CONFIG_FILE",
+  "MISE_INSTALL_STORE_DIR",
+  "MISE_OVERRIDE_CONFIG_FILENAMES",
+  "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+  "MISE_PLUGINS_DIR",
+  "MISE_SHARED_INSTALL_DIRS",
+  "MISE_SHIMS_DIR",
+  "MISE_SYSTEM_CONFIG_DIR",
+  "MISE_SYSTEM_CONFIG_FILE",
+  "MISE_SYSTEM_DATA_DIR",
+  "MISE_SYSTEM_DIR",
+  "MISE_SYSTEM_INSTALLS_DIR",
+  "MISE_SYSTEM_PLUGINS_DIRS",
+  "MISE_TMP_DIR",
+  "MISE_ENV",
+  "MISE_PROFILE",
+]
+
 # The fixed cost every invocation pays: process start, dynamic linking, and
 # building the clap command tree. Reading the others against this separates
 # "mise got slower to start" from "this command's path got slower".
@@ -44,3 +76,112 @@ cmd = ["./target/release/mise", "-C", "benchmarks/perf-fixture", "hook-env"]
 [bench.registry]
 cmd = ["./target/release/mise", "registry"]
 runs = 10
+
+# The large benchmarks: a project the size of mise's own, with 29 tools across
+# the aqua, github, packslip, npm and core backends, every one installed, a
+# lockfile covering every platform, a nested config and 47 tasks. The fixture
+# above pins three tools and installs none of them, so it never reaches the
+# work mise does once per installed tool: building install paths, reading the
+# lockfile and install receipts, and listing each tool's bin directories. These
+# do, and that work is most of what a real `env` or `hook-env` costs.
+#
+# `setup.sh` builds the project in `$MISE_PERF_LARGE` (set by the `perf` tasks)
+# with its own HOME and mise directories, and fakes an install of every locked
+# version, so nothing is downloaded and nothing on the machine leaks in. The
+# `large` group holds that setup and environment, and each benchmark names it.
+# MISE_CEILING_PATHS stops mise from reading the configs of whatever directory
+# holds the work directory, and the system directories point at empty ones
+# inside it.
+#
+# `mise x` and the shims end by exec-ing their command, which would leave
+# valgrind no process to count. They set `count_until = "exec"`, so the count
+# stops at the exec and covers mise alone, never the tool it hands over to.
+
+[group.large]
+setup = [
+  "bash",
+  "benchmarks/large-fixture/setup.sh",
+  "target/release/mise",
+  "{{ env.MISE_PERF_LARGE }}",
+]
+
+[group.large.env]
+HOME = "{{ env.MISE_PERF_LARGE }}/home"
+MISE_DATA_DIR = "{{ env.MISE_PERF_LARGE }}/data"
+MISE_INSTALLS_DIR = "{{ env.MISE_PERF_LARGE }}/data/installs"
+MISE_CONFIG_DIR = "{{ env.MISE_PERF_LARGE }}/config"
+MISE_STATE_DIR = "{{ env.MISE_PERF_LARGE }}/state"
+MISE_CACHE_DIR = "{{ env.MISE_PERF_LARGE }}/cache"
+MISE_CEILING_PATHS = "{{ env.MISE_PERF_LARGE }}"
+MISE_SYSTEM_CONFIG_DIR = "{{ env.MISE_PERF_LARGE }}/system/config"
+MISE_SYSTEM_DATA_DIR = "{{ env.MISE_PERF_LARGE }}/system/data"
+MISE_SYSTEM_PLUGINS_DIRS = "{{ env.MISE_PERF_LARGE }}/system/data/plugins"
+
+[bench.env-large]
+cmd = [
+  "./target/release/mise",
+  "-C",
+  "{{ env.MISE_PERF_LARGE }}/project",
+  "env",
+]
+group = "large"
+
+# What every prompt in an activated shell pays when it has to recompute.
+[bench.hook-env-large]
+cmd = [
+  "./target/release/mise",
+  "-C",
+  "{{ env.MISE_PERF_LARGE }}/project",
+  "hook-env",
+  "-s",
+  "bash",
+]
+group = "large"
+
+[bench.ls-large]
+cmd = ["./target/release/mise", "-C", "{{ env.MISE_PERF_LARGE }}/project", "ls"]
+group = "large"
+
+# `mise x`: resolve the toolset, build its environment and PATH, and exec.
+[bench.x-large]
+cmd = [
+  "./target/release/mise",
+  "-C",
+  "{{ env.MISE_PERF_LARGE }}/project",
+  "x",
+  "--",
+  "node",
+]
+group = "large"
+count_until = "exec"
+
+# A shim: what every call to a tool on PATH pays before the tool starts.
+[bench.shim-large]
+cmd = ["{{ env.MISE_PERF_LARGE }}/data/shims/node"]
+dir = "{{ env.MISE_PERF_LARGE }}/project"
+group = "large"
+count_until = "exec"
+
+# Loading every task, as completion and `mise tasks` do.
+[bench.tasks-ls-large]
+cmd = [
+  "./target/release/mise",
+  "-C",
+  "{{ env.MISE_PERF_LARGE }}/project",
+  "tasks",
+  "ls",
+]
+group = "large"
+
+# Planning a run of eight dependent tasks, without running them: everything
+# `mise run` does before its first task starts.
+[bench.run-large]
+cmd = [
+  "./target/release/mise",
+  "-C",
+  "{{ env.MISE_PERF_LARGE }}/project",
+  "run",
+  "--dry-run",
+  "build:step8",
+]
+group = "large"

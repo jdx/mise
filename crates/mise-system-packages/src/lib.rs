@@ -1,4 +1,4 @@
-//! Host package managers (apk, apt, aur, brew, brew-cask, choco, flatpak, flatpak-user, macos-app, mas, scoop, snap, winget, zypper) for the `[bootstrap.packages]` config section.
+//! Host package managers (apk, apt, aur, brew, brew-cask, choco, flatpak, flatpak-user, macos-app, macports, mas, scoop, snap, winget, zypper) for the `[bootstrap.packages]` config section.
 //!
 //! These are host-owned, unversioned packages — deliberately separate from
 //! the `Backend` system, which manages per-project, version-pinned dev tools.
@@ -24,6 +24,7 @@ pub mod dnf;
 pub mod dnf_repos;
 pub(crate) mod flatpak;
 pub mod host;
+pub mod macports;
 pub mod mas;
 pub mod nix;
 pub mod options;
@@ -96,6 +97,12 @@ pub enum PackageState {
     Unavailable {
         reason: String,
     },
+    /// The package's definition could not be fetched or evaluated, such as a
+    /// cask whose tap is down. Its state is unknown, and this one entry must
+    /// not hide the state of the others.
+    Unresolved {
+        reason: String,
+    },
 }
 
 impl PackageState {
@@ -129,6 +136,17 @@ impl PackageState {
             Self::Unavailable { .. } => true,
             _ => false,
         }
+    }
+
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self, Self::Unresolved { .. })
+    }
+
+    pub fn unresolved_reason(&self) -> Option<&str> {
+        if let Self::Unresolved { reason } = self {
+            return Some(reason);
+        }
+        None
     }
 
     pub fn unavailable_reason(&self) -> Option<&str> {
@@ -231,8 +249,9 @@ pub trait SystemPackageManager: Send + Sync {
     ///
     /// This hook is never called for status or dry-run operations. Managers may
     /// use it for mutation prerequisites that their read-only query cannot
-    /// perform, such as accepting repository agreements.
-    async fn prepare_mutation(&self, _pkgs: &[PackageRequest]) -> Result<()> {
+    /// perform, such as accepting repository agreements. With `opts.ask`, a
+    /// manager asks before a change the package prompt does not cover.
+    async fn prepare_mutation(&self, _pkgs: &[PackageRequest], _opts: &InstallOpts) -> Result<()> {
         Ok(())
     }
 
@@ -438,6 +457,7 @@ pub fn builtin_managers() -> Vec<Arc<dyn SystemPackageManager>> {
         Arc::new(dnf::DnfManager::new()),
         Arc::new(flatpak::FlatpakManager::new()),
         Arc::new(flatpak::FlatpakManager::new_user()),
+        Arc::new(macports::MacportsManager),
         Arc::new(mas::MasManager::new()),
         Arc::new(nix::NixManager),
         Arc::new(pacman::PacmanManager::new()),
@@ -616,7 +636,8 @@ mod tests {
 #[cfg(test)]
 mod test_harness {
     //! The tests below mise have no config system to load settings from and no fixture tree, so
-    //! they read the `settings.toml` defaults and use `test/` as the home directory.
+    //! they read the `settings.toml` defaults and use a directory under `test/` as the home
+    //! directory.
 
     mise_util::run_before_main!(init);
 
@@ -633,6 +654,7 @@ mod test_harness {
                 trusted_ancestors(h) && create_private_dir(h).is_ok() && trusted_ancestors(h)
             })
             .unwrap_or(crate_home);
+        let home = mise_util::testing::slot_home(&home);
         create_private_dir(&home).unwrap();
         mise_util::env::set_var("HOME", &home);
         mise_util::testing::enable(home);

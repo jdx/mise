@@ -69,7 +69,9 @@ Reading a var never prompts; an unanswered one uses its `default`. Run
 The optional `ref` is a branch, a tag, or a full commit SHA. An invalid entry
 is reported with a warning and skipped.
 
-`url` and `ref` can use vars and process environment variables (`env.NAME`) too, so one file can serve several branches. Values from a config's `[env]` table are not available, as in checkout paths:
+`url` and `ref` can use vars and process environment variables (`env.NAME`)
+too, so one file can serve several branches. Values from a config's `[env]`
+table are not available, as in checkout paths:
 
 ```toml
 [vars]
@@ -126,6 +128,22 @@ does not match `url`. An empty directory is treated as missing and cloned into.
 
 Pass `--skip-dirty` to skip repositories with local changes, with a warning,
 and update the rest. Conflicts still stop the run before anything changes.
+
+### Checkouts owned by another user
+
+mise leaves Git's [`safe.directory`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory)
+check on, so a checkout that another user owns is a conflict: its
+`.git/config` can name commands that Git runs, such as `core.fsmonitor`. If
+you trust such a checkout, tell Git so once:
+
+```sh
+git config --global --add safe.directory /srv/app
+```
+
+When mise runs as root, a checkout path that crosses a symlink in a directory
+another user can write is a conflict too, as it is for
+[`[bootstrap.files]`](/bootstrap/files.html): that user could point the clone
+or update at a directory of their choosing. Declare the resolved path instead.
 
 ### How origins are matched
 
@@ -215,10 +233,13 @@ match a configured path, as written or expanded.
 
 ## Reference
 
-| Key   | Values                          | Default                         |
-| ----- | ------------------------------- | ------------------------------- |
-| `url` | Repository URL or path          | Required                        |
-| `ref` | Branch, tag, or full commit SHA | None; the checkout is not moved |
+| Key          | Values                                                                           | Default                         |
+| ------------ | -------------------------------------------------------------------------------- | ------------------------------- |
+| `url`        | Repository URL or path                                                           | Required                        |
+| `ref`        | Branch, tag, or full commit SHA                                                  | None; the checkout is not moved |
+| `filter`     | Partial clone filter, such as `"blob:none"`; see [Clone options](#clone-options) | None                            |
+| `depth`      | Number of commits for a shallow clone, at least `1`                              | None; full history              |
+| `submodules` | `true` clones submodules too                                                     | `false`                         |
 
 ## See also
 

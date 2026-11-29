@@ -1,3 +1,4 @@
+use crate::config::config_file::CommandOrigin;
 use crate::config::settings::SettingsPartial;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::task::TaskOutput;
@@ -20,6 +21,10 @@ static CLI_SETTING_PROPS: &[PropMeta] = &[
         cli: &["--no-cache"],
         ..PropMeta::new("task.remote_no_cache", Ty::Bool)
     },
+    PropMeta {
+        cli: &["--check"],
+        ..PropMeta::new("offline", Ty::Bool)
+    },
 ];
 const CLI_SETTINGS_REGISTRY: SettingsRegistry = SettingsRegistry::new(CLI_SETTING_PROPS);
 
@@ -34,12 +39,14 @@ fn command_local_settings(layer: &usage_rs::config::CliLayer) -> Result<Settings
     let mut s = SettingsPartial::empty();
     s.truncate = get_bool("truncate");
     s.task.remote_no_cache = get_bool("task.remote_no_cache");
+    s.offline = get_bool("offline");
     Ok(s)
 }
 
 mod activate;
 pub(crate) use crate::args;
 mod asdf;
+mod audit;
 pub(crate) mod backends;
 mod bin_paths;
 mod bootstrap;
@@ -50,6 +57,8 @@ mod current;
 mod daemons;
 mod deactivate;
 mod direnv;
+#[cfg(test)]
+mod docs_commands;
 mod doctor;
 pub(crate) mod dotfiles;
 mod en;
@@ -93,6 +102,7 @@ mod registry;
 mod render_help;
 mod reshim;
 pub(crate) mod run;
+mod run_at;
 mod search;
 mod secrets;
 #[cfg_attr(not(feature = "self_update"), path = "self_update_stub.rs")]
@@ -329,6 +339,7 @@ pub(crate) enum Commands {
     #[usage(name = "__tool-update", hide = true)]
     ToolUpdate(tool_update::ToolUpdate),
     Asdf(asdf::Asdf),
+    Audit(audit::Audit),
     Backends(backends::Backends),
     BinPaths(bin_paths::BinPaths),
     #[usage(visible_alias = "bs")]
@@ -469,11 +480,25 @@ impl Commands {
         )
     }
 
+    /// Who ran this command, as far as trust is concerned: a shell integration runs some without
+    /// the user typing a mise command, and none of those is consent to trust the project.
+    fn command_origin(&self) -> CommandOrigin {
+        match self {
+            Self::HookEnv(_) => CommandOrigin::PromptHook,
+            Self::Completion(_) | Self::HookNotFound(_) | Self::Usage(_) => {
+                CommandOrigin::ShellIntegration
+            }
+            Self::ToolStub(_) => CommandOrigin::ToolStub,
+            _ => CommandOrigin::Typed,
+        }
+    }
+
     /// Shell integration runs on startup and every prompt, so it must not do
     /// an all-project tracked-config scan or mutate installed tools. Deferred
     /// cleanup will run on the next ordinary command instead. The cleanup also
     /// loads the current directory's config, which `trust` and `untrust` are
-    /// deciding about and so must not load.
+    /// deciding about and so must not load. `lock --check` only reads the
+    /// lockfile, so it must not uninstall tools either.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -487,7 +512,7 @@ impl Commands {
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
                 | Self::Untrust(_)
-        )
+        ) && !matches!(self, Self::Lock(cmd) if cmd.check)
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking a
@@ -520,6 +545,7 @@ impl Commands {
             Self::ToolAlias(cmd) => Box::pin(cmd.run()),
             Self::ToolUpdate(cmd) => Box::pin(cmd.run()),
             Self::Asdf(cmd) => Box::pin(cmd.run()),
+            Self::Audit(cmd) => Box::pin(cmd.run()),
             Self::Backends(cmd) => Box::pin(cmd.run()),
             Self::BinPaths(cmd) => Box::pin(cmd.run()),
             Self::Bootstrap(cmd) => Box::pin(cmd.run()),
@@ -852,6 +878,103 @@ fn escape_task_args(cmd: &usage_rs::Command<'_>, args: &[String]) -> Vec<String>
     result
 }
 
+/// The command line, without the program name, for the `mise` that `mise run --at` starts in
+/// its worktree: `args` (a full `argv`) without the options the parent has acted on. Those are
+/// `--at` and `--at-setup`, and `--cd`, which would send the child back to the user's checkout.
+/// In each `:::` segment, only options before the task name are mise's; the rest belongs to
+/// the task.
+pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
+    let cmd = Cli::command();
+    let args = preprocess_args_for_naked_run(cmd, args);
+    let (flags_with_values, _) = get_all_run_flags(cmd);
+    let takes_value = |flag: &str| flags_with_values.iter().any(|f| f == flag);
+    let mut result = Vec::with_capacity(args.len());
+    // The command path is `run` (`r`), or `tasks run` (`t`/`task`, then `run`/`r`).
+    let mut in_tasks = false;
+    let mut seen_run = false;
+    // Inside a task's own arguments, which run until the next `:::`.
+    let mut in_task = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--" {
+            result.extend_from_slice(&args[i - 1..]);
+            break;
+        }
+        if seen_run && arg == ":::" {
+            in_task = false;
+            result.push(arg.clone());
+            continue;
+        }
+        if in_task {
+            result.push(arg.clone());
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            if seen_run {
+                in_task = true;
+            } else if !in_tasks && matches!(arg.as_str(), "tasks" | "task" | "t") {
+                in_tasks = true;
+            } else {
+                seen_run = true;
+            }
+            result.push(arg.clone());
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (name, attached) = match arg.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (arg.as_str(), false),
+            };
+            let consumed = matches!(name, "--at" | "--at-setup" | "--cd");
+            if !consumed {
+                result.push(arg.clone());
+            }
+            if !attached && i < args.len() {
+                if consumed {
+                    i += 1;
+                } else if takes_value(name) && !args[i].starts_with('-') {
+                    result.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Short flags, alone or clustered (`-q`, `-j4`, `-qC dir`): the first that takes a
+        // value takes the rest of the cluster as it, or else the next argument.
+        let letters = &arg[1..];
+        let mut kept = String::from("-");
+        let mut value_flag = None;
+        for (idx, ch) in letters.char_indices() {
+            if takes_value(&format!("-{ch}")) {
+                value_flag = Some((ch, &letters[idx + ch.len_utf8()..]));
+                break;
+            }
+            kept.push(ch);
+        }
+        match value_flag {
+            None => result.push(arg.clone()),
+            Some(('C', rest)) => {
+                if kept.len() > 1 {
+                    result.push(kept);
+                }
+                if rest.is_empty() {
+                    i += 1;
+                }
+            }
+            Some((_, rest)) => {
+                result.push(arg.clone());
+                if rest.is_empty() && args.get(i).is_some_and(|next| !next.starts_with('-')) {
+                    result.push(args[i].clone());
+                    i += 1;
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Unescape task args that were escaped by escape_task_args
 pub(crate) fn unescape_task_args(args: &[String]) -> Vec<String> {
     args.iter()
@@ -943,8 +1066,10 @@ fn finish_hook_env_fast_exit() {
 /// Hand core the pieces of CLI behavior it calls into (see [`crate::frontend`]).
 pub(crate) fn register_frontend() {
     crate::frontend::register(crate::frontend::Frontend {
-        lockfiles_after_install: |config, installed| {
-            Box::pin(async move { lock::Lock::generate_after_install(config, &installed).await })
+        lockfiles_after_install: |config, installed, mode| {
+            Box::pin(
+                async move { lock::Lock::generate_after_install(config, &installed, mode).await },
+            )
         },
         subcommand_names,
     });
@@ -1036,7 +1161,10 @@ impl Cli {
     }
 
     pub(crate) async fn run(args: &Vec<String>) -> Result<()> {
-        run_with_exit_signal(Self::run_inner(args), ctrlc::exit_signal()).await
+        // Boxed: a command's future is some 80 KB, and held inline it is copied
+        // into the `select!` here and again, twice that size, as `main` hands
+        // its own future to the runtime.
+        run_with_exit_signal(Box::pin(Self::run_inner(args)), ctrlc::exit_signal()).await
     }
 
     async fn run_inner(args: &Vec<String>) -> Result<()> {
@@ -1047,21 +1175,34 @@ impl Cli {
             Settings::init_git_credential()?;
             return token::git_credential::run(&args[4]);
         }
+        // sudo runs the remote bootstrap's askpass helper in this exact form,
+        // from whatever directory a hook is in: a broken project config there
+        // must not keep the password from reaching sudo.
+        if args.len() == 4 && args[1..3] == ["ssh", "--sudo-askpass"] {
+            crate::env::ARGS.write().unwrap().clone_from(args);
+            Settings::init_git_credential()?;
+            return crate::system::remote_sudo::askpass(std::path::Path::new(&args[3])).await;
+        }
         // usage-rs's generated `parse()` intercepts this, but mise never calls
         // `parse()` — it uses `parse_from_argv` after shim/naked-run rewriting.
         // Handle the hidden completion protocol here, before config or tools load.
         // Record ARGS first: an error from this path (a closed stdout, an unreadable
         // spec) still reaches `handle_err`, whose logger setup reads them.
         crate::env::ARGS.write().unwrap().clone_from(args);
-        let completion_argv: Vec<std::ffi::OsString> =
-            args.iter().skip(1).map(std::ffi::OsString::from).collect();
-        if let Some(answer) = completion::usage_spec_request(&completion_argv) {
-            miseprint!("{}", answer?)?;
-            return Ok(());
-        }
-        if let Some(answer) = completion::completion_request(&completion_argv) {
-            miseprint!("{answer}")?;
-            return Ok(());
+        // Only when invoked as mise itself: a shim (`aube`, `pitchfork`, ...) is this same
+        // binary, and its `__complete_word__` request is for the tool behind the shim, which
+        // `handle_shim` forwards to. Answering here would offer mise's own commands instead.
+        if crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME) {
+            let completion_argv: Vec<std::ffi::OsString> =
+                args.iter().skip(1).map(std::ffi::OsString::from).collect();
+            if let Some(answer) = completion::usage_spec_request(&completion_argv) {
+                miseprint!("{}", answer?)?;
+                return Ok(());
+            }
+            if let Some(answer) = completion::completion_request(&completion_argv) {
+                miseprint!("{answer}")?;
+                return Ok(());
+            }
         }
         if is_packages_where_query(args) {
             Settings::select_package_query_sources();
@@ -1132,6 +1273,11 @@ impl Cli {
                     .task
                     .as_deref()
                     .is_some_and(|task| !matches!(task, "help" | "-h" | "--help")),
+        );
+        config_file::set_command_origin(
+            cli.command
+                .as_ref()
+                .map_or(CommandOrigin::Typed, Commands::command_origin),
         );
         // Validate --cd path BEFORE Settings processes it and changes the directory
         validate_cd_path(&cli.cd)?;
@@ -1281,6 +1427,11 @@ impl Cli {
                         args: self.task_args.unwrap_or_default(),
                         args_last: self.task_args_last,
                         all: false,
+                        global: false,
+                        no_global: false,
+                        multi: false,
+                        at: None,
+                        at_setup: None,
                         affected: false,
                         affected_base: None,
                         affected_head: None,
@@ -1289,6 +1440,7 @@ impl Cli {
                         affected_committed: false,
                         affected_uncommitted: false,
                         affected_untracked: false,
+                        tag: vec![],
                         cd: self.cd,
                         continue_on_error: self.continue_on_error,
                         dry_run: self.dry_run,
@@ -1308,6 +1460,7 @@ impl Cli {
                         context_builder: Default::default(),
                         executor: None,
                         telemetry: None,
+                        task_history: None,
                         secrets_denied: None,
                         cli_secrets: None,
                         secrets: vec![],
@@ -1317,6 +1470,11 @@ impl Cli {
                         task_cache_explain: false,
                         task_cache_explain_json: false,
                         task_cache_stats: false,
+                        // `mise run` reads this from its flag; a bare `mise <task>` has none.
+                        report_file: std::env::var_os(crate::task::run_report::REPORT_FILE_ENV)
+                            .filter(|path| !path.is_empty())
+                            .map(PathBuf::from),
+                        run_report: None,
                         timeout: None,
                         lock_timeout: None,
                         skip_deps: false,
@@ -1327,10 +1485,12 @@ impl Cli {
                         deny_read: false,
                         deny_write: false,
                         deny_net: false,
+                        deny_unix: false,
                         deny_env: false,
                         allow_read: vec![],
                         allow_write: vec![],
                         allow_net: vec![],
+                        allow_unix: vec![],
                         allow_env: vec![],
                     })));
                 } else if let Some(cmd) = external::COMMANDS.get(&task) {
@@ -1359,8 +1519,15 @@ async fn run_with_exit_signal<T>(
     exit_signal: impl std::future::Future<Output = i32>,
 ) -> Result<T> {
     tokio::select! {
-        result = command => result,
+        // The exit signal goes first: its first poll installs the SIGINT
+        // handler, and a command polled before that can start a child while
+        // SIGINT is still ignored, as a shell leaves it for `mise run task &`.
+        // The child inherits the ignored signal, a shell cannot trap one that
+        // was ignored when it started, and mise then waits forever for a task
+        // that never sees the Ctrl-C it passes on.
+        biased;
         code = exit_signal => Err(request_exit(code)),
+        result = command => result,
     }
 }
 
@@ -1466,10 +1633,12 @@ fn validate_cd_path(cd: &Option<PathBuf>) -> Result<()> {
 }
 
 /// `args` joined for the debug log. Each argument is redacted on its own:
-/// once joined, a space inside a URL's userinfo looks like an argument break.
+/// once joined, a space inside a URL's userinfo looks like an argument break,
+/// and registered secrets are matched in the argument as written, so one that
+/// is a whole URL is hidden whole.
 fn display_args(args: &[String]) -> String {
     args.iter()
-        .map(|arg| mise_util::redactions::redact_url_userinfo_in_arg(arg))
+        .map(|arg| mise_util::redactions::redact_output_in_arg(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1502,6 +1671,19 @@ mod tests {
             display_args(&args),
             "mise x http:demo[url=https://[redacted]@host/x.tar.gz]@1 https://host:8080 me@example.com"
         );
+    }
+
+    /// A secret that is a whole URL is matched in the argument as written,
+    /// before its query token is marked.
+    #[test]
+    fn display_args_hides_an_argument_that_is_a_registered_url() {
+        let url = "https://debug-args-host-5c1f.example/private?token=T&path=HIDDEN";
+        {
+            let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([url.to_string()]);
+        }
+        let args = ["mise", "x", url].map(str::to_string);
+        assert_eq!(display_args(&args), "mise x [redacted]");
     }
 
     #[test]
@@ -1957,6 +2139,15 @@ mod tests {
     }
 
     #[test]
+    fn lock_check_flag_sets_offline_before_config_loads() {
+        let offline = |args: &[&str]| parse_command_local_settings(args).offline;
+        assert_eq!(offline(&["mise", "lock"]), None);
+        assert_eq!(offline(&["mise", "lock", "--check"]), Some(true));
+        // Another command's `--check` is its own.
+        assert_eq!(offline(&["mise", "fmt", "--check"]), None);
+    }
+
+    #[test]
     fn dry_run_flag_scan_handles_nested_clusters_and_separator() {
         let args = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
 
@@ -2011,6 +2202,23 @@ mod tests {
         assert_eq!(tool_stub.args, ["--version"]);
     }
 
+    /// A stub's shebang runs `mise tool-stub` when the user runs the tool, so running it on a
+    /// terminal is not consent to trust the directory it runs in.
+    #[test]
+    fn tool_stub_is_not_a_typed_command() {
+        for args in [
+            vec!["mise", "tool-stub", "jqstub"],
+            vec!["mise", "-q", "tool-stub", "jqstub", "--version"],
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            let origin = cli.command.as_ref().map(Commands::command_origin);
+            assert_eq!(origin, Some(CommandOrigin::ToolStub), "{args:?}");
+        }
+        let cli = parse_cli(&["mise", "exec", "--", "jq"]).unwrap();
+        let origin = cli.command.as_ref().map(Commands::command_origin);
+        assert_eq!(origin, Some(CommandOrigin::Typed));
+    }
+
     #[test]
     fn trust_commands_do_not_allow_tool_purgatory_auto_prune() {
         for args in [
@@ -2033,6 +2241,19 @@ mod tests {
                 .as_ref()
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         );
+    }
+
+    #[test]
+    fn lock_check_does_not_allow_tool_purgatory_auto_prune() {
+        let allows = |args: &[&str]| {
+            parse_cli(args)
+                .unwrap()
+                .command
+                .as_ref()
+                .is_some_and(Commands::allows_tool_purgatory_auto_prune)
+        };
+        assert!(!allows(&["mise", "lock", "--check"]));
+        assert!(allows(&["mise", "lock"]));
     }
 
     #[test]
@@ -2142,6 +2363,28 @@ mod tests {
 
         assert_eq!(crate::exit::requested_exit_code(&err), Some(42));
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn exit_signal_is_polled_before_the_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The order used to be random, so one pass would prove nothing.
+        for _ in 0..64 {
+            let installed = std::sync::Arc::new(AtomicBool::new(false));
+            let exit_signal = {
+                let installed = installed.clone();
+                async move {
+                    installed.store(true, Ordering::SeqCst);
+                    std::future::pending::<i32>().await
+                }
+            };
+            let command = async move { Ok(installed.load(Ordering::SeqCst)) };
+
+            let handler_was_installed = run_with_exit_signal(command, exit_signal).await.unwrap();
+
+            assert!(handler_was_installed);
+        }
     }
 
     #[test]
@@ -2382,6 +2625,45 @@ mod tests {
         assert_eq!(
             unescape_task_args(&run.args_last),
             ["mise", "x", "node@latest", "--", "npx", "--version"]
+        );
+    }
+
+    #[test]
+    fn test_run_at_child_args_drops_the_options_the_parent_acted_on() {
+        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            run_at_child_args(&args(
+                "mise -C pkg -q run --at main -j 2 --at-setup=true -Cx build --at y ::: lint"
+            )),
+            args("-q run -j 2 build --at y ::: lint")
+        );
+        assert_eq!(
+            run_at_child_args(&args("mise --cd=pkg run --at=HEAD~1 --cd dir -- t --at z")),
+            args("run -- t --at z")
+        );
+        // Every `:::` segment has mise options before its task.
+        assert_eq!(
+            run_at_child_args(&args("mise run hi -C x ::: --at HEAD -j 2 --cd y hi -C z")),
+            args("run hi -C x ::: -j 2 hi -C z")
+        );
+        // A `-C` value is everything after the flag, `=` included; a cluster keeps its others.
+        assert_eq!(
+            run_at_child_args(&args("mise -C/home/u/repo=demo -qCpkg run -vC d -qj4 hi")),
+            args("-q run -v -qj4 hi")
+        );
+        // `tasks run` is the same command, under two words.
+        assert_eq!(
+            run_at_child_args(&args("mise tasks run --at HEAD hi --at x")),
+            args("tasks run hi --at x")
+        );
+        assert_eq!(
+            run_at_child_args(&args("mise t r --at=HEAD -C d hi")),
+            args("t r hi")
+        );
+        // A naked run gains its `run`.
+        assert_eq!(
+            run_at_child_args(&args("mise -q mytask")),
+            args("-q run mytask")
         );
     }
 

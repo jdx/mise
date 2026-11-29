@@ -181,16 +181,194 @@ impl<'a> PipxOptions<'a> {
         Ok(value)
     }
 
+    /// The value of a table-shaped option, accepted as TOML or as a JSON string.
+    fn structured(&self, key: &str) -> Result<Option<toml::Value>> {
+        match self.values.raw().opts.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(value)) => {
+                Ok(Some(serde_json::from_str(value).map_err(|err| {
+                    eyre!("{key} must be valid TOML or JSON: {err}")
+                })?))
+            }
+            Some(value) => Ok(Some(value.clone())),
+        }
+    }
+
+    /// Package indexes for uv (`[[tool.uv.index]]` in the tool's project).
+    fn indexes(&self) -> Result<Vec<toml::Table>> {
+        let Some(value) = self.structured("indexes")? else {
+            return Ok(Vec::new());
+        };
+        let toml::Value::Array(entries) = value else {
+            bail!("indexes must be an array of tables with name and url");
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut indexes = Vec::new();
+        for entry in entries {
+            let toml::Value::Table(entry) = entry else {
+                bail!("indexes must be an array of tables with name and url");
+            };
+            if let Some(key) = entry
+                .keys()
+                .find(|key| !matches!(key.as_str(), "name" | "url" | "explicit" | "exclude-newer"))
+            {
+                bail!(
+                    "indexes entries accept only name, url, explicit and exclude-newer, not {key}"
+                );
+            }
+            let name = entry.get("name").and_then(toml::Value::as_str);
+            let Some(name) = name.filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            }) else {
+                bail!(
+                    "indexes entries need a name of ASCII letters, digits, dashes and underscores"
+                );
+            };
+            if !seen.insert(name.to_string()) {
+                bail!("indexes names must be unique; {name} is repeated");
+            }
+            let url = entry.get("url").and_then(toml::Value::as_str);
+            let Some(url) = url.and_then(|url| url::Url::parse(url).ok()) else {
+                bail!("index {name} needs a url");
+            };
+            if !matches!(url.scheme(), "https" | "http")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+            {
+                bail!(
+                    "index {name} must be a credential-free http(s) url; configure authentication through uv's environment instead"
+                );
+            }
+            if entry.get("explicit").is_some_and(|v| !v.is_bool()) {
+                bail!("index {name}: explicit must be a boolean");
+            }
+            if entry
+                .get("exclude-newer")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                bail!(
+                    "index {name}: exclude-newer only accepts false; set a release-age cutoff with minimum_release_age"
+                );
+            }
+            indexes.push(entry);
+        }
+        Ok(indexes)
+    }
+
+    /// The index each package is pinned to, keyed by normalized package name
+    /// and holding the name as written.
+    fn sources(&self) -> Result<BTreeMap<String, (String, String)>> {
+        let Some(value) = self.structured("sources")? else {
+            return Ok(BTreeMap::new());
+        };
+        let toml::Value::Table(entries) = value else {
+            bail!("sources must be a table of package = {{ index = \"name\" }}");
+        };
+        let indexes = self.indexes()?;
+        let mut sources = BTreeMap::new();
+        for (package, source) in entries {
+            let index = source
+                .as_table()
+                .filter(|table| table.len() == 1)
+                .and_then(|table| table.get("index"))
+                .and_then(toml::Value::as_str);
+            let Some(index) = index else {
+                bail!("source {package} must be a table with only an index name");
+            };
+            if !indexes
+                .iter()
+                .any(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(index))
+            {
+                bail!("source {package} names the index {index}, which indexes does not define");
+            }
+            if sources
+                .insert(
+                    normalize_package_name(&package),
+                    (package.clone(), index.to_string()),
+                )
+                .is_some()
+            {
+                bail!("sources names {package} more than once");
+            }
+        }
+        Ok(sources)
+    }
+
+    fn has_index_options(&self) -> bool {
+        let opts = &self.values.raw().opts;
+        opts.contains_key("indexes") || opts.contains_key("sources")
+    }
+
+    /// The `[tool]` table of the tool's synthetic uv project, when indexes or
+    /// sources are configured.
+    fn uv_project_tool(&self) -> Result<Option<toml::Table>> {
+        let indexes = self.indexes()?;
+        let sources = self.sources()?;
+        if indexes.is_empty() && sources.is_empty() {
+            return Ok(None);
+        }
+        let mut uv = toml::Table::new();
+        if !indexes.is_empty() {
+            uv.insert(
+                "index".into(),
+                toml::Value::Array(indexes.into_iter().map(toml::Value::Table).collect()),
+            );
+        }
+        if !sources.is_empty() {
+            let mut table = toml::Table::new();
+            for (package, index) in sources.into_values() {
+                let mut source = toml::Table::new();
+                source.insert("index".into(), index.into());
+                table.insert(package, source.into());
+            }
+            uv.insert("sources".into(), table.into());
+        }
+        let mut tool = toml::Table::new();
+        tool.insert("uv".into(), uv.into());
+        Ok(Some(tool))
+    }
+
+    /// A uv configuration file repeating the indexes, when one of them sets
+    /// `exclude-newer`.
+    ///
+    /// The lock runs uv with `--no-config`, which keeps the project's
+    /// `[[tool.uv.index]]` URLs but drops their `exclude-newer`, so the cutoff
+    /// would still reject an index that publishes no upload times. uv reads a
+    /// file passed with `--config-file` despite `--no-config`. The file repeats
+    /// every index, in order, so their priority stays the one the project gives.
+    fn uv_config_file(&self) -> Result<Option<toml::Table>> {
+        let indexes = self.indexes()?;
+        if !indexes
+            .iter()
+            .any(|index| index.contains_key("exclude-newer"))
+        {
+            return Ok(None);
+        }
+        let mut config = toml::Table::new();
+        config.insert(
+            "index".into(),
+            toml::Value::Array(indexes.into_iter().map(toml::Value::Table).collect()),
+        );
+        Ok(Some(config))
+    }
+
     fn has_uv_only_options(&self) -> Result<bool> {
         Ok(!self.with()?.is_empty()
             || !self.expose()?.is_empty()
-            || self.dependency_prereleases()?.is_some())
+            || self.dependency_prereleases()?.is_some()
+            || self.has_index_options())
     }
 
     fn validate_semantic(&self) -> Result<()> {
         self.with()?;
         self.exposed_package_names()?;
         self.dependency_prereleases()?;
+        self.indexes()?;
+        self.sources()?;
         self.registry_index_priority()?;
         if self.selected_python()?.is_some() {
             for args in [self.uvx_args(), self.pipx_args()].into_iter().flatten() {
@@ -199,8 +377,18 @@ impl<'a> PipxOptions<'a> {
                 }
             }
         }
+        if self.has_index_options()
+            && [self.uvx_args(), self.pipx_args()]
+                .into_iter()
+                .flatten()
+                .any(|args| !args.trim().is_empty())
+        {
+            bail!("indexes and sources cannot be combined with uvx_args or pipx_args");
+        }
         if self.has_uv_only_options()? && self.uvx_disabled() {
-            bail!("with, expose, and dependency_prereleases cannot be combined with uvx = false");
+            bail!(
+                "with, expose, dependency_prereleases, indexes, and sources cannot be combined with uvx = false"
+            );
         }
         Ok(())
     }
@@ -269,8 +457,16 @@ impl<'a> PipxOptions<'a> {
                 result.insert(key.to_string(), serde_json::to_string(&values)?);
             }
         }
+        for key in ["indexes", "sources"] {
+            if let Some(value) = self.structured(key)? {
+                result.insert(key.to_string(), serde_json::to_string(&value)?);
+            }
+        }
         for key in install_time_option_keys() {
-            if matches!(key.as_str(), "extras" | "with" | "expose") {
+            if matches!(
+                key.as_str(),
+                "extras" | "with" | "expose" | "indexes" | "sources"
+            ) {
                 continue;
             }
             if let Some(value) = self.values.raw().get_string(&key) {
@@ -289,7 +485,7 @@ pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRe
     if request.ba().backend_type() != BackendType::Pipx {
         return Ok(None);
     }
-    let options = request.options();
+    let options = request.options().literal();
     let options = PipxOptions::new(&options);
     options.validate_semantic()?;
     let Some(selector) = options.selected_python()? else {
@@ -305,7 +501,7 @@ pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRe
 }
 
 pub(crate) fn has_selected_python(tv: &ToolVersion) -> Result<bool> {
-    let options = tv.request.options();
+    let options = tv.request.options().literal();
     Ok(PipxOptions::new(&options).selected_python()?.is_some())
 }
 
@@ -366,7 +562,7 @@ impl Backend for PIPXBackend {
     }
 
     fn get_dependencies_for(&self, opts: &ToolVersionOptions) -> eyre::Result<Vec<&str>> {
-        if PipxOptions::new(opts).has_uv_only_options()? {
+        if PipxOptions::new(&opts.literal()).has_uv_only_options()? {
             Ok(vec!["uv", "python"])
         } else {
             self.get_dependencies()
@@ -393,6 +589,37 @@ impl Backend for PIPXBackend {
     /// It doesn't support installing from direct URLs, so lockfile URLs are not applicable.
     fn supports_lockfile_url(&self) -> bool {
         false
+    }
+
+    fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
+        if let Some(lock) = &tv.uv_lock {
+            return self.validate_uv_lock(tv, lock.load()?);
+        }
+        if self.uv_lock_allowed(tv) && self.uv_graph_required(config, tv)? {
+            return Err(self.missing_uv_graph_error(tv));
+        }
+        Ok(())
+    }
+
+    /// A package from another index than PyPI is not the PyPI package of the
+    /// same name, so it has no known advisory source. A git install is looked
+    /// up by its repository either way.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        let Ok(config) = Config::get().await else {
+            return vec![];
+        };
+        let public = match self.tool_name().parse() {
+            Ok(PipxRequest::Git(_)) => true,
+            Ok(PipxRequest::Pypi(_)) => self
+                .get_registry_url(&config)
+                .await
+                .is_ok_and(|url| is_pypi_index(&url)),
+            Err(_) => false,
+        };
+        if !public {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
     async fn remote_version_cache_context(&self, config: &Arc<Config>) -> Result<Option<String>> {
@@ -433,7 +660,7 @@ impl Backend for PIPXBackend {
                             github::list_releases(repo).await?,
                         ))
                     },
-                    Self::versions_from_git_tags,
+                    async |remote| Self::versions_from_git_tags(self.ba(), remote).await,
                 )
                 .await?
             }
@@ -467,12 +694,14 @@ impl Backend for PIPXBackend {
                 return if PipxRequest::github_repo(&source.repo).is_some() {
                     Ok(None)
                 } else {
-                    Self::git_head(&source.remote()).await.map(|version| {
-                        Some(VersionInfo {
-                            version,
-                            ..Default::default()
+                    Self::git_head(self.ba(), &source.remote())
+                        .await
+                        .map(|version| {
+                            Some(VersionInfo {
+                                version,
+                                ..Default::default()
+                            })
                         })
-                    })
                 };
             }
         };
@@ -530,7 +759,7 @@ impl Backend for PIPXBackend {
             return Ok(None);
         }
         match self.tool_name().parse()? {
-            PipxRequest::Git(source) => Self::git_head(&source.remote()).await.map(Some),
+            PipxRequest::Git(source) => Self::git_head(self.ba(), &source.remote()).await.map(Some),
             PipxRequest::Pypi(_) => Ok(None),
         }
     }
@@ -577,17 +806,37 @@ impl Backend for PIPXBackend {
         ctx: &InstallContext,
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         PipxOptions::new(&request_options).validate_semantic()?;
         // An explicit selector is never a graph-only preference. Bind it
         // before any branch that may fall back to version-only uv or pipx so
         // every installer receives the same exact mise-managed executable.
-        if PipxOptions::new(&request_options)
-            .selected_python()?
-            .is_some()
-        {
-            self.bind_uv_python(ctx, &mut tv).await?;
-            reset_selected_python_install_path(&mut tv)?;
+        if let Some(python) = selected_python_dependency(&tv.request)? {
+            if ctx.dry_run {
+                // The install plan checks this runtime separately. Preparing a
+                // preview must work before it or the installer is on disk.
+                let locked = python.lockfile_resolve(&ctx.config)?;
+                if let Some(backend) = locked.as_ref().and_then(|entry| entry.backend.as_ref()) {
+                    let backend = BackendArg::new(python.ba().short.clone(), Some(backend.clone()));
+                    if backend.full_without_opts() != python.ba().full_without_opts() {
+                        bail!(
+                            "selected Python dependency for '{}' is locked to backend '{}', expected '{}'",
+                            tv.request,
+                            backend.full_without_opts(),
+                            python.ba().full_without_opts()
+                        );
+                    }
+                }
+                if ctx.locked && locked.is_none() {
+                    bail!(
+                        "selected Python dependency '{}' is missing from this lockfile; run `mise lock`",
+                        python
+                    );
+                }
+            } else {
+                self.bind_uv_python(ctx, &mut tv).await?;
+                reset_selected_python_install_path(&mut tv)?;
+            }
         }
         if let Some(lock) = &tv.uv_lock {
             let lock = if !ctx.locked && lock.load().is_err() {
@@ -597,52 +846,45 @@ impl Backend for PIPXBackend {
             };
             self.validate_uv_lock(&tv, lock.load()?)?;
             tv.uv_lock = Some(lock);
-        } else if self.uv_lock_allowed(&tv) {
-            let revision = self.uv_lockfile_version(&ctx.config, &tv)?;
-            let graph_required = revision.is_some_and(|v| v >= 2)
-                || (!tv.resolved_from_lockfile() && Settings::get().lockfile_creation_enabled());
-            if graph_required {
-                if !self.uv_lock_options_supported(&tv) {
-                    if ctx.locked {
-                        self.validate_lock_options(&tv)?;
-                    }
+        } else if self.uv_lock_allowed(&tv) && self.uv_graph_required(&ctx.config, &tv)? {
+            if ctx.locked {
+                return Err(self.missing_uv_graph_error(&tv));
+            }
+            if ctx.dry_run {
+                return Ok(tv);
+            }
+            if !self.uv_lock_options_supported(&tv) {
+                warn!(
+                    "{} dependency graph skipped because uvx_args or pipx_args are configured; installing with version-only resolution",
+                    self.ba.short
+                );
+                return Ok(tv);
+            }
+            if self
+                .spawnable_dependency(&ctx.config, Some(&ctx.ts), "uv")
+                .await
+                .is_none()
+            {
+                return Ok(tv);
+            }
+            if let Some(version) = tv.uv_install_path_version().map(str::to_owned) {
+                tv.version = version;
+            }
+            match self.resolve_uv_lock(&ctx.config, &tv).await {
+                Ok(lock) => tv.uv_lock = Some(lock),
+                Err(error) => {
                     warn!(
-                        "{} dependency graph skipped because uvx_args or pipx_args are configured; installing with version-only resolution",
+                        "{} dependency graph unavailable; installing with version-only resolution: {error}",
                         self.ba.short
                     );
                     return Ok(tv);
-                }
-                if ctx.locked {
-                    bail!(
-                        "{} has no uv dependency graph; run `mise lock`",
-                        self.ba.short
-                    );
-                }
-                if self
-                    .spawnable_dependency(&ctx.config, Some(&ctx.ts), "uv")
-                    .await
-                    .is_none()
-                {
-                    return Ok(tv);
-                }
-                if let Some(version) = tv.uv_install_path_version().map(str::to_owned) {
-                    tv.version = version;
-                }
-                match self.resolve_uv_lock(&ctx.config, &tv).await {
-                    Ok(lock) => tv.uv_lock = Some(lock),
-                    Err(error) => {
-                        warn!(
-                            "{} dependency graph unavailable; installing with version-only resolution: {error}",
-                            self.ba.short
-                        );
-                        return Ok(tv);
-                    }
                 }
             }
         }
         // A restored identity carries an empty path placeholder; bind the real
         // interpreter so `uv sync --python` never receives an empty argument.
-        if tv.uv_lock.is_some()
+        if !ctx.dry_run
+            && tv.uv_lock.is_some()
             && tv
                 .uv_python
                 .as_ref()
@@ -676,7 +918,7 @@ impl Backend for PIPXBackend {
         tv: &ToolVersion,
         check_symlink: bool,
     ) -> Result<bool> {
-        let selected_python = PipxOptions::new(&tv.request.options())
+        let selected_python = PipxOptions::new(&tv.request.options().literal())
             .selected_python()?
             .is_some();
         if tv.uv_lock.is_some() {
@@ -691,9 +933,7 @@ impl Backend for PIPXBackend {
                     && self.is_version_installed(config, tv, check_symlink));
             }
         } else if self.uv_lock_allowed(tv) {
-            let revision = self.uv_lockfile_version(config, tv)?;
-            let graph_required = revision.is_some_and(|v| v >= 2)
-                || (!tv.resolved_from_lockfile() && Settings::get().lockfile_creation_enabled());
+            let graph_required = self.uv_graph_required(config, tv)?;
             let locked = config.invocation_locked_for(tv.request.source(), Settings::get().locked)
                 || tv.request.tool_config_locked(config, true);
             if graph_required {
@@ -745,7 +985,7 @@ impl Backend for PIPXBackend {
             return Ok(tv);
         }
 
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let options = PipxOptions::new(&request_options);
 
         // Check if pipx is available (unless uvx is being used)
@@ -763,9 +1003,15 @@ impl Backend for PIPXBackend {
         } else {
             None
         };
+        if options.has_index_options() {
+            bail!(
+                "{} sets indexes or sources, which uv applies only through a dependency graph; run `mise lock` with uv, and do not set uvx_args or pipx_args",
+                self.ba.short
+            );
+        }
         if options.has_uv_only_options()? && uv_program.is_none() {
             bail!(
-                "{} semantic options (`with`, `expose`, and `dependency_prereleases`) require uv; install uv and ensure uvx is enabled",
+                "{} semantic options (`with`, `expose`, `dependency_prereleases`, `indexes`, and `sources`) require uv; install uv and ensure uvx is enabled",
                 self.ba.short
             );
         }
@@ -832,6 +1078,9 @@ impl Backend for PIPXBackend {
         }
 
         let request = self.tool_name().parse::<PipxRequest>()?;
+        if let PipxRequest::Pypi(package) = &request {
+            validate_pypi_version(package, &tv.version)?;
+        }
 
         if let Some(uv_program) = uv_program {
             let package_request = request.uvx_request(&tv.version, &options);
@@ -954,7 +1203,7 @@ impl Backend for PIPXBackend {
         request: &ToolRequest,
         _target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let opts = request.options();
+        let opts = request.options().literal();
         PipxOptions::new(&opts).lockfile_options()
     }
 
@@ -980,6 +1229,28 @@ impl Backend for PIPXBackend {
     }
 }
 
+/// Whether the index `registry_url` names, with its `{}` placeholder, is
+/// PyPI's, in either its JSON or its simple form.
+fn is_pypi_index(registry_url: &str) -> bool {
+    url::Url::parse(&registry_url.replace("{}", "package"))
+        .is_ok_and(|url| url.host_str() == Some("pypi.org"))
+}
+
+/// PEP 503 name normalization, for comparing package names.
+pub(crate) fn normalize_package_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !normalized.ends_with('-') {
+                normalized.push('-');
+            }
+        } else {
+            normalized.push(c.to_ascii_lowercase());
+        }
+    }
+    normalized
+}
+
 /// The `pypi.registry_url` default: PyPI itself.
 const DEFAULT_REGISTRY_URL: &str = "https://pypi.org/pypi/{}/json";
 
@@ -990,6 +1261,8 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "with".into(),
         "expose".into(),
         "dependency_prereleases".into(),
+        "indexes".into(),
+        "sources".into(),
         "package_name".into(),
         "pipx_args".into(),
         "uvx_args".into(),
@@ -1000,7 +1273,8 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
 
 impl PIPXBackend {
     /// Resolves a Git remote's default-branch HEAD to a concrete commit SHA.
-    async fn git_head(remote: &str) -> Result<String> {
+    async fn git_head(ba: &BackendArg, remote: &str) -> Result<String> {
+        super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
         timeout::run_with_timeout_async(
             async || {
                 let output = crate::git::ls_remote(&[], remote, &["HEAD"]).await?;
@@ -1048,11 +1322,19 @@ impl PIPXBackend {
         }
     }
 
-    /// Lists tags from a Git remote while preserving Git's source ordering.
-    async fn versions_from_git_tags(remote: &str) -> Result<Vec<VersionInfo>> {
+    /// Lists tags from a Git remote in Git's version order. `ls-remote` alone
+    /// lists them in text order, so `2026.11.9` would come after `2026.11.13`
+    /// and be taken as `latest`.
+    async fn versions_from_git_tags(ba: &BackendArg, remote: &str) -> Result<Vec<VersionInfo>> {
+        super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
         timeout::run_with_timeout_async(
             async || {
-                let output = crate::git::ls_remote(&["--tags", "--refs"], remote, &[]).await?;
+                let output = crate::git::ls_remote(
+                    &["--tags", "--refs", "--sort=version:refname"],
+                    remote,
+                    &[],
+                )
+                .await?;
                 Ok(Self::versions_from_git_ls_remote(&output))
             },
             Settings::get().fetch_remote_versions_timeout(),
@@ -1376,7 +1658,10 @@ impl PIPXBackend {
     }
 
     async fn get_registry_url(&self, config: &Arc<Config>) -> eyre::Result<String> {
-        let raw_options = config.get_tool_opts_with_overrides(&self.ba).await?;
+        let raw_options = config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal();
         let options = PipxOptions::new(&raw_options);
         let registry_url = options
             .registry_url()
@@ -1467,6 +1752,9 @@ impl PIPXBackend {
             .env("UV_TOOL_DIR", tv.install_path())
             .env("UV_TOOL_BIN_DIR", tv.install_path().join("bin"))
             .env("UV_INDEX", Self::get_index_url()?)
+            // `uv tool install` takes a path as well as a requirement and resolves it from its
+            // working directory, and a shim can start this install inside an untrusted project.
+            .current_dir(tv.install_path())
             .prepend_path(ts.list_paths(config).await)?
             .prepend_path(vec![tv.install_path().join("bin")])?
             .prepend_path(b.dependency_toolset(config).await?.list_paths(config).await)
@@ -1497,6 +1785,10 @@ impl PIPXBackend {
             .env_remove("PIPX_SHARED_LIBS")
             .env("PIPX_HOME", tv.install_path())
             .env("PIPX_BIN_DIR", tv.install_path().join("bin"))
+            // pip installs the project or archive a request names from its working directory
+            // when the request is not a requirement, and a shim can start this install inside an
+            // untrusted project.
+            .current_dir(tv.install_path())
             .prepend_path(ts.list_paths(config).await)?
             .prepend_path(vec![tv.install_path().join("bin")])?
             .prepend_path(b.dependency_toolset(config).await?.list_paths(config).await)
@@ -1574,6 +1866,14 @@ fn uv_args_select_python(args: &[String]) -> bool {
             || a.starts_with("--python=")
             || (a.starts_with("-p") && !a.starts_with("--") && a.len() > 2)
     })
+}
+
+/// The remote git queries for a tool name that is a git source.
+pub(super) fn fetched_url(name: &str) -> Option<String> {
+    match name.parse() {
+        Ok(PipxRequest::Git(source)) => Some(source.remote()),
+        _ => None,
+    }
 }
 
 /// A Git source split into its repository and any pip/uv URL fragment
@@ -1771,6 +2071,32 @@ where
             "expected bool or string for yanked, got {value}"
         ))),
     }
+}
+
+/// Reject a PyPI package version that is not a version.
+///
+/// The version reaches pipx and uv as `<package>==<version>`. When that is not a requirement,
+/// pip takes it for a path: `1.0/x` or `1.0.zip` would install the project or archive of that
+/// name in place of the registry package. A plain tool list sets the version without trust, so
+/// only the characters a PEP 440 version or a `1.*` match needs are accepted, and no archive
+/// file extension.
+fn validate_pypi_version(package: &str, version: &str) -> Result<()> {
+    const ARCHIVE_EXTENSIONS: &[&str] = &[
+        ".zip", ".whl", ".tar", ".gz", ".tgz", ".bz2", ".tbz", ".xz", ".txz", ".lz", ".tlz",
+        ".lzma", ".zst",
+    ];
+    let lower = version.to_ascii_lowercase();
+    let valid = !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_+!*".contains(c))
+        && !ARCHIVE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext));
+    if !valid {
+        bail!(
+            "pypi:{package}: {version:?} is not a PyPI version; set a release version such as 1.2.3 in the config"
+        );
+    }
+    Ok(())
 }
 
 impl FromStr for PipxRequest {
@@ -2005,8 +2331,47 @@ fn stamp_pep440_prerelease(mut version: VersionInfo) -> VersionInfo {
 mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
-        UV_EXCLUDE_NEWER_VERSION, uv_args_select_python,
+        UV_EXCLUDE_NEWER_VERSION, is_pypi_index, uv_args_select_python, validate_pypi_version,
     };
+
+    #[test]
+    fn pypi_version_rejects_paths_and_archives() {
+        for version in [
+            "latest",
+            "2.6.0",
+            "2024.10.5",
+            "24.1.0rc1",
+            "1.0.post1",
+            "1!2.0.dev3",
+            "2.1.0+cu118",
+            "2.*",
+        ] {
+            assert!(validate_pypi_version("ruff", version).is_ok(), "{version}");
+        }
+        for version in [
+            "2.6.0/x",
+            "2.6.0\\x",
+            "2.6.0.zip",
+            "2.6.0.whl",
+            "2.6.0.TAR.GZ",
+            "2.6.0+x.tgz",
+            "2.6.0@https://example.com/x",
+            "2.6.0 @ file:x",
+            "2.6.0,<3",
+            ">=2",
+            "",
+        ] {
+            assert!(validate_pypi_version("ruff", version).is_err(), "{version}");
+        }
+    }
+
+    #[test]
+    fn test_is_pypi_index() {
+        assert!(is_pypi_index("https://pypi.org/pypi/{}/json"));
+        assert!(is_pypi_index("https://pypi.org/simple/{}/"));
+        assert!(!is_pypi_index("https://pypi.example.com/simple/{}/"));
+        assert!(!is_pypi_index("https://test.pypi.org/pypi/{}/json"));
+    }
     use crate::args::BackendArg;
     use crate::backend::{Backend, VersionInfo};
     use crate::config::Config;
@@ -2646,13 +3011,11 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
 
     /// Set the modified time of `backend`'s cached latest releases to `secs` ago.
     fn backdate_cached_latest(backend: &PIPXBackend, secs: u64) {
-        let then = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
-        );
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         for entry in std::fs::read_dir(backend.ba().cache_path()).unwrap() {
             let path = entry.unwrap().path();
             if path.to_string_lossy().contains("latest_version_info_") {
-                filetime::set_file_mtime(&path, then).unwrap();
+                crate::file::set_times(&path, None, Some(then)).unwrap();
             }
         }
     }
@@ -2725,11 +3088,9 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
                     ..Default::default()
                 }))
                 .unwrap();
-            let then = filetime::FileTime::from_system_time(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
-            );
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
             for entry in std::fs::read_dir(dir.path()).unwrap() {
-                filetime::set_file_mtime(entry.unwrap().path(), then).unwrap();
+                crate::file::set_times(&entry.unwrap().path(), None, Some(then)).unwrap();
             }
         };
         let day_ago = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24));
@@ -3082,6 +3443,52 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             toml::Value::Array(vec![toml::Value::Integer(1)]),
         );
         assert!(PipxOptions::new(&opts).validate_semantic().is_err());
+    }
+
+    #[test]
+    fn test_index_exclude_newer_accepts_only_false() {
+        let indexes = |value: &str| {
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert(
+                "indexes".to_string(),
+                toml::Value::String(format!(
+                    r#"[{{"name":"p","url":"https://p.example/simple/","exclude-newer":{value}}}]"#
+                )),
+            );
+            PipxOptions::new(&opts).indexes()
+        };
+        let accepted = indexes("false").unwrap();
+        assert_eq!(accepted[0].get("exclude-newer"), Some(&false.into()));
+        for rejected in ["true", r#""7 days""#] {
+            let err = indexes(rejected).unwrap_err().to_string();
+            assert!(err.contains("minimum_release_age"), "{err}");
+        }
+    }
+
+    #[test]
+    fn uv_config_file_repeats_indexes_only_for_exclude_newer() {
+        let config = |indexes: &str| {
+            let mut opts = ToolVersionOptions::default();
+            opts.opts
+                .insert("indexes".to_string(), toml::Value::String(indexes.into()));
+            PipxOptions::new(&opts).uv_config_file().unwrap()
+        };
+        assert_eq!(
+            config(r#"[{"name":"p","url":"https://p.example/simple/"}]"#),
+            None
+        );
+        let config = config(
+            r#"[{"name":"a","url":"https://a.example/simple/"},{"name":"p","url":"https://p.example/simple/","exclude-newer":false}]"#,
+        )
+        .unwrap();
+        let names = config["index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| index["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["a", "p"]);
+        assert_eq!(config["index"][1].get("exclude-newer"), Some(&false.into()));
     }
 
     #[test]

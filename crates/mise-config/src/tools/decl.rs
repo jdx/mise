@@ -42,6 +42,30 @@ pub struct HttpHeaderValue(pub String);
 #[derive(JsonSchema)]
 pub struct HttpHeaderForwardHosts(pub OneOrManyStrings);
 
+/// a uv package index
+#[derive(JsonSchema)]
+pub struct PypiIndex {
+    /// unique index name: ASCII letters, digits, dashes and underscores
+    pub name: String,
+    /// index url, without credentials
+    pub url: String,
+    /// only use this index for packages pinned to it in sources
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool")]
+    pub explicit: Option<bool>,
+    /// false skips the minimum_release_age cutoff for this index, which serves no upload times
+    #[serde(default, rename = "exclude-newer")]
+    #[schemars(extend("const" = false))]
+    pub exclude_newer: Option<bool>,
+}
+
+/// the index a package is installed from
+#[derive(JsonSchema)]
+pub struct PypiSource {
+    /// name of an entry in indexes
+    pub index: String,
+}
+
 /// value of this aqua registry template variable
 #[derive(JsonSchema)]
 pub struct AquaVarValue(pub String);
@@ -83,10 +107,14 @@ pub struct ToolOptions {
     /// deprecated alias for minimum_release_age
     #[schemars(extend("deprecated" = true))]
     pub install_before: Option<String>,
-    /// ordering applied to remote versions: "source" keeps the backend's order, "semver" sorts semantic versions
+    /// ordering applied to remote versions: "source" keeps the backend's order, "semver" sorts semantic versions, "published_at" sorts by release date on github, gitlab and forgejo tools
     #[serde(default)]
     #[schemars(schema_with = "tool_options_version_order")]
     pub version_order: Option<toml::Value>,
+    /// false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool")]
+    pub bump: Option<bool>,
     /// include pre-release versions when listing versions and resolving latest
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
@@ -136,6 +164,9 @@ pub struct ToolForgeOptions {
     pub rename_exe: Option<RenameExe>,
     /// directory inside the install that contains binaries (tera templated)
     pub bin_path: Option<String>,
+    /// force strict glibc or musl asset selection on linux
+    #[schemars(extend("enum" = ["glibc", "gnu", "musl"]))]
+    pub libc: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -165,31 +196,6 @@ pub struct ToolForgejoOptions {
 }
 
 #[derive(JsonSchema)]
-pub struct ToolUbiOptions {
-    /// name of the executable inside the archive to extract
-    pub exe: Option<String>,
-    /// name to give the extracted executable
-    pub rename_exe: Option<String>,
-    /// substring to match release filenames when several match the os and arch
-    pub matching: Option<String>,
-    /// regex release filenames must match before os and arch matching
-    pub matching_regex: Option<String>,
-    /// forge used to fetch releases and assets
-    #[schemars(extend("enum" = ["github", "gitlab"]))]
-    pub provider: Option<String>,
-    /// provider api base url, for self-hosted instances
-    pub api_url: Option<String>,
-    /// regex release tags must match to be listed as versions
-    pub tag_regex: Option<String>,
-    /// extract every file in the archive instead of only the binary
-    #[serde(default)]
-    #[schemars(schema_with = "refs::tool_bool")]
-    pub extract_all: Option<bool>,
-    /// directory in the install containing binaries, used with extract_all
-    pub bin_path: Option<String>,
-}
-
-#[derive(JsonSchema)]
 pub struct ToolHttpOptions {
     /// download url, tera templated, http(s) or file://; required for each platform
     pub url: Option<String>,
@@ -216,6 +222,8 @@ pub struct ToolHttpOptions {
     pub rename_exe: Option<RenameExe>,
     /// directory inside the install that contains binaries (tera templated)
     pub bin_path: Option<String>,
+    /// only expose these binaries on PATH
+    pub filter_bins: Option<OneOrManyStrings>,
     /// share extracted content between installs with identical artifacts
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
@@ -332,6 +340,8 @@ pub struct ToolNpmOptions {
     pub bun_args: Option<String>,
     /// extra arguments for npm installs (shell-split)
     pub npm_args: Option<String>,
+    /// mise-managed Node version this tool's executables always run on (embedded aube only)
+    pub node: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -345,6 +355,10 @@ pub struct ToolPypiOptions {
     /// uv prerelease policy for dependency resolution (requires uv)
     #[schemars(extend("enum" = ["disallow", "allow", "if-necessary", "explicit"]))]
     pub dependency_prereleases: Option<String>,
+    /// extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph)
+    pub indexes: Option<Vec<PypiIndex>>,
+    /// pin packages to a named entry of indexes: a table of package = { index = "name" } (requires uv and a dependency graph)
+    pub sources: Option<std::collections::BTreeMap<String, PypiSource>>,
     /// mise-managed CPython version for this tool (minor or exact patch)
     pub python: Option<String>,
     /// distribution name for git sources, used to attach extras
@@ -405,6 +419,9 @@ pub struct ToolSpmOptions {
 pub struct ToolPackslipOptions {
     /// publisher-declared alternative build to select, such as fips
     pub variant: Option<String>,
+    /// force strict glibc or musl artifact selection on linux
+    #[schemars(extend("enum" = ["glibc", "gnu", "musl"]))]
+    pub libc: Option<String>,
     /// minisign public key line or path to a .pub file pinning the signer
     pub pubkey: Option<String>,
     /// exact keyless signer certificate identity
@@ -488,7 +505,8 @@ fn tool_options_version_order(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "enum": [
             "source",
-            "semver"
+            "semver",
+            "published_at"
         ]
     })
 }

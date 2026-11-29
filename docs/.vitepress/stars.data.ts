@@ -3,7 +3,7 @@
 export default {
   load() {
     return {
-      stars: "35.7k",
+      stars: "36.6k",
     };
   },
 };

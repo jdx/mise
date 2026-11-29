@@ -84,6 +84,13 @@ module Hardware
   end
 end
 
+class Array
+  def second = self[1]
+  def third = self[2]
+  def fourth = self[3]
+  def fifth = self[4]
+end
+
 class MetadataVersion
   def initialize(value) = @value = value.to_s
   def to_s = @value
@@ -135,13 +142,120 @@ class Requirement
   end
 end
 
+# A tap that ships its own download strategy loads Homebrew's with
+# `require "download_strategy"` and subclasses one of its classes. None of it
+# runs here: mise only records which class a URL names, and downloads a GitHub
+# release asset itself, authenticated with the configured GitHub credentials.
+module Kernel
+  HOMEBREW_INTERNAL_LIBS = %w[download_strategy formula utils utils/github utils/curl utils/formatter].freeze
+  alias_method :mise_original_require, :require
+  def require(name) = HOMEBREW_INTERNAL_LIBS.include?(name.to_s) ? true : mise_original_require(name)
+end
+
+class AbstractDownloadStrategy
+  def initialize(*, **); end
+  def method_missing(*) = nil
+  def respond_to_missing?(*) = true
+
+  class << self
+    def method_missing(*) = nil
+    def respond_to_missing?(*) = true
+  end
+end
+class CurlDownloadStrategy < AbstractDownloadStrategy; end
+class NoUnzipCurlDownloadStrategy < CurlDownloadStrategy; end
+class CurlGitHubPackagesDownloadStrategy < CurlDownloadStrategy; end
+# A tap may define these itself with its own superclass (`class X <
+# CurlDownloadStrategy`), which a predefined class would reject as a superclass
+# mismatch. They are created only when a formula refers to one that no file
+# has defined.
+class Object
+  def self.const_missing(name)
+    case name
+    when :GitHubPrivateRepositoryDownloadStrategy
+      const_set(name, Class.new(CurlDownloadStrategy))
+    when :GitHubPrivateRepositoryReleaseDownloadStrategy
+      const_set(name, Class.new(GitHubPrivateRepositoryDownloadStrategy))
+    else
+      super
+    end
+  end
+end
+class VCSDownloadStrategy < AbstractDownloadStrategy; end
+class GitDownloadStrategy < VCSDownloadStrategy; end
+
+# The name a `using:` option records. Symbols such as `:nounzip` are ordinary
+# Homebrew options, so only a class, which carries behavior mise cannot run,
+# is recorded.
+def download_strategy_name(using) = using.is_a?(Class) ? using.name : nil
+
+# Git URL forms recognized by Homebrew's DownloadStrategyDetector.
+GIT_SOURCE_URL = %r{
+  \A(?:
+    https?://.+\.git\z |
+    https?://(?:git\.sr\.ht|tangled\.sh)/[^/]+/[^/]+\z |
+    git:// |
+    ssh://git
+  )
+}x
+
+# What a formula's `bottle do ... end` block declares: where the bottles are
+# hosted, the rebuild number, and one checksum per platform tag. Anything else
+# in the block (`cellar` aside) carries no metadata mise needs.
+class BottleSpec
+  attr_reader :root_url_value, :root_url_options, :rebuild_value, :cellar_value, :entries, :using_value
+
+  def initialize
+    @rebuild_value = 0
+    @entries = {}
+  end
+
+  # `using:` names a download strategy, recorded separately; any other option
+  # (`headers:`, ...) changes how the bottle is fetched.
+  def root_url(value = nil, positional_options = nil, using: nil, **options)
+    return if value.nil?
+
+    if positional_options.is_a?(Hash)
+      options = positional_options.merge(options)
+      using ||= options.delete(:using)
+    end
+
+    @root_url_value = value.to_s
+    # A symbol such as `:nounzip` is not a strategy mise can run, so it counts
+    # as an unsupported option and the bottle builds from source.
+    options = options.merge(using: using) unless using.nil? || using.is_a?(Class)
+    @root_url_options = options
+    @using_value = download_strategy_name(using)
+  end
+  def rebuild(value = nil) = (@rebuild_value = value.to_i unless value.nil?)
+  def cellar(value = nil) = (@cellar_value = value unless value.nil?)
+
+  # `sha256 cellar: :any, arm64_sonoma: "<hex>"`, or the older
+  # `sha256 "<hex>" => :sonoma`
+  def sha256(spec = nil, **options)
+    spec = options if spec.nil?
+    # No `cellar:` pins the bottle to the platform's default Cellar, which the
+    # empty string stands for.
+    cellar = spec[:cellar] || @cellar_value || ""
+    cellar = ":#{cellar}" if cellar.is_a?(Symbol)
+    spec.each do |key, value|
+      next if key == :cellar
+      tag, digest = value.is_a?(String) ? [key, value] : [value, key]
+      @entries[tag.to_s] = { "cellar" => cellar.to_s, "sha256" => digest }
+    end
+  end
+  def method_missing(*) = nil
+  def respond_to_missing?(*) = true
+end
+
 class Formula
   class << self
-    attr_reader :source_url, :source_sha256, :explicit_version, :revision_value,
+    attr_reader :source_url, :source_using, :source_tag, :source_sha256, :explicit_version, :revision_value,
                 :runtime_dependencies, :build_dependencies, :keg_only_value,
                 :keg_only_reason_value
 
     def unsupported_requirements = (@unsupported_requirements ||= [])
+    attr_reader :bottle_spec
 
     def inherited(subclass)
       Formula.instance_variable_set(:@subclass, subclass)
@@ -152,7 +266,18 @@ class Formula
       subclass.instance_variable_set(:@keg_only_reason_value, nil)
     end
 
-    def url(value = nil, **) = (@source_url = value unless value.nil?)
+    def url(value = nil, using: nil, tag: nil, **)
+      return if value.nil?
+
+      @source_url = value
+      if using == :git || using == GitDownloadStrategy || (using.nil? && GIT_SOURCE_URL.match?(value.to_s))
+        @source_using = ":git"
+        @source_tag = tag
+      else
+        @source_using = download_strategy_name(using)
+        @source_tag = nil
+      end
+    end
     def mirror(*) = nil
     def sha256(value = nil, **) = (@source_sha256 = value if value.is_a?(String))
     def version(value = nil)
@@ -253,7 +378,23 @@ class Formula
 
     def resource(*) = nil
     def patch(*) = nil
-    def bottle(*) = nil
+    # `pour_bottle? only_if: ...` restricts when a bottle may be used; mise does
+    # not evaluate it, so such a formula stays on the source path.
+    def pour_bottle?(*, **) = (@pour_bottle_restricted = true)
+    def pour_bottle_restricted? = @pour_bottle_restricted || false
+
+    def bottle(*, &block)
+      return unless block
+      @bottle_spec ||= BottleSpec.new
+      begin
+        @bottle_spec.instance_exec(&block)
+      rescue StandardError, ScriptError
+        # A block that uses Homebrew-only constants or receivers (`GitHub::...`,
+        # `tap.user`) cannot be evaluated. Declare no bottle, so the formula
+        # still loads and builds from source.
+        @bottle_spec = nil
+      end
+    end
     def head(*) = nil
     def livecheck(*) = nil
     def service(*) = nil
@@ -292,6 +433,12 @@ end
 def version_from_basename(url)
   basename = File.basename(url.to_s).sub(/\.(tar\.(gz|xz|bz2|zst)|tgz|txz|zip|gz)\z/i, "")
   match = basename.match(/(?:^|[-_v])([0-9]+(?:\.[0-9A-Za-z]+)+(?:[-_.][0-9A-Za-z]+)*)/)
+  # Homebrew's stem parsers accept a version with no dots when it ends the
+  # name, e.g. LUFA-210130 or lame-398.
+  # Hyphen-joined numbers, such as a date or 398-1, are one version.
+  match ||= basename.match(/(?:\A|[-_])v?([0-9]{4}-[0-9]{2}-[0-9]{2})\z/)
+  match ||= basename.match(/(?:\A|[-_])v?([0-9]+(?:-[0-9]+)+)\z/)
+  match ||= basename.match(/(?:\A|[-_])v?([0-9]+)\z/)
   match && match[1]
 end
 
@@ -301,13 +448,58 @@ def inferred_version(url)
   version_from_url_path(url) || version_from_basename(url)
 end
 
-eval(STDIN.read.force_encoding("UTF-8"), TOPLEVEL_BINDING, FORMULA_FILE, 1)
+# A formula that reads files from its tap is evaluated under its absolute path
+# in a tap checkout, so `require_relative` resolves next to it.
+eval(STDIN.read.force_encoding("UTF-8"), TOPLEVEL_BINDING, ENV.fetch("MISE_BREW_SOURCE_FILE", FORMULA_FILE), 1)
 klass = Formula.instance_variable_get(:@subclass)
 raise "no Formula subclass found" unless klass
 raise "formula has no stable URL" if klass.source_url.to_s.empty?
-raise "formula has no stable sha256" if klass.source_sha256.to_s.empty?
-version = (klass.explicit_version || inferred_version(klass.source_url)).to_s
+# A Git source has no archive checksum. Rust checks whether it can pour a
+# bottle on this host and rejects Git sources on the build path.
+raise "formula has no stable sha256" if klass.source_using != ":git" && klass.source_sha256.to_s.empty?
+version = (klass.explicit_version || inferred_version(klass.source_tag || klass.source_url)).to_s
 raise "could not infer formula version; add an explicit version declaration" if version.to_s.empty?
+
+# Homebrew's bottle URL rules (Library/Homebrew/bottle.rb): a ghcr.io root is
+# an OCI registry addressed by blob digest, anything else serves one tarball per
+# tag named name-version.tag.bottle[.rebuild].tar.gz.
+def bottle_metadata(klass, version)
+  spec = klass.bottle_spec
+  return {} if spec.nil? || spec.entries.empty?
+  # A pour runs no Ruby, so a formula with a `post_install` hook stays on the
+  # source path, where the shim runs it, rather than appear installed without it.
+  return {} if klass.method_defined?(:post_install)
+  # Likewise for a bottle restriction, declared as `pour_bottle? only_if:` or
+  # as an overriding `pour_bottle?` method.
+  return {} if klass.pour_bottle_restricted? || klass.method_defined?(:pour_bottle?)
+
+  pkg_version = klass.revision_value.to_i > 0 ? "#{version}_#{klass.revision_value}" : version
+  # Homebrew resolves an omitted root through `bottle_domain`, which mise does
+  # not model, so a rootless declaration stays on the source path.
+  return {} if spec.root_url_value.to_s.empty?
+  # Options such as `headers:` change how the bottle is fetched, and mise's
+  # downloader cannot send them, so the formula builds from source.
+  return {} unless spec.root_url_options.to_h.empty?
+
+  root = spec.root_url_value
+  root = root.chomp("/")
+  rebuild = spec.rebuild_value > 0 ? "#{spec.rebuild_value}." : ""
+  files = spec.entries.to_h do |tag, entry|
+    url = if root.start_with?("https://ghcr.io/v2/")
+      image = FORMULA_NAME.tr("@", "/").tr("+", "x")
+      # Homebrew names the registry repository acme/tools for a root of
+      # ghcr.io/v2/acme/homebrew-tools.
+      registry = root.sub(%r{\Ahttps://ghcr\.io/v2/([^/]+)/homebrew-}, 'https://ghcr.io/v2/\1/')
+      "#{registry}/#{image}/blobs/sha256:#{entry["sha256"]}"
+    else
+      "#{root}/#{FORMULA_NAME}-#{pkg_version}.#{tag}.bottle.#{rebuild}tar.gz"
+    end
+    entry = entry.merge("url" => url)
+    entry["using"] = spec.using_value if spec.using_value
+    [tag, entry]
+  end
+  { "stable" => { "files" => files } }
+end
 
 metadata = {
   "name" => FORMULA_NAME,
@@ -318,8 +510,9 @@ metadata = {
   "keg_only_reason" => keg_only_reason_metadata(klass),
   "dependencies" => klass.runtime_dependencies || [],
   "build_dependencies" => klass.build_dependencies || [],
-  "bottle" => {},
-  "urls" => { "stable" => { "url" => klass.source_url, "checksum" => klass.source_sha256 } },
+  "bottle" => bottle_metadata(klass, version),
+  "from_tap_source" => true,
+  "urls" => { "stable" => { "url" => klass.source_url, "checksum" => klass.source_sha256, "using" => klass.source_using }.compact },
   "ruby_source_path" => ENV.fetch("MISE_BREW_SOURCE_PATH"),
   "ruby_source_checksum" => { "sha256" => ENV.fetch("MISE_BREW_SOURCE_CHECKSUM") },
   "tap_git_head" => ENV.fetch("MISE_BREW_TAP_COMMIT"),

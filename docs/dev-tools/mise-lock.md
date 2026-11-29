@@ -185,6 +185,30 @@ lockfile = false
 | Move `mise.lock` to the newest allowed version without installing    | `mise lock --bump node`  |
 | Lock an exact version without changing a prefix request              | `mise lock node@24.11.0` |
 | Install the versions `mise.lock` records                             | `mise install --locked`  |
+| Check that `mise.lock` is up to date, without changing it            | `mise lock --check`      |
+
+### Previewing changes
+
+`mise lock --dry-run` resolves everything a real `mise lock` would and prints
+what it would write to each platform entry, without touching `mise.lock`:
+
+```sh
+# mise.lock has jq 1.7.1 for linux-x64 without a checksum; yq was just added
+mise lock --dry-run --platform linux-x64,macos-arm64
+```
+
+```text
+→ Dry run - would update:
+  ~ jq@1.7.1 for linux-x64 (checksum filled)
+  + jq@1.7.1 for macos-arm64 (new platform)
+  + yq@4.44.1 for linux-x64 (new entry)
+  + yq@4.44.1 for macos-arm64 (new entry)
+→ 4 of 4 platform entries would change
+```
+
+An entry can also show `version change from <old version>`, other fields that
+would be filled or changed (`url changed`), or `unchanged`. A dry run fails
+when the real run would, for example when a version cannot be resolved.
 
 ### Bumping locked versions
 
@@ -280,6 +304,11 @@ update never changes where a locked tool installs from. `mise install` and
 mise WARN  communique is locked to github:jdx/communique, but the registry now installs it from packslip:github.com/jdx/communique. Run `mise backends switch communique` to switch.
 ```
 
+This applies once the project is [trusted](/security.html#configuration-trust).
+Until then mise ignores a lock entry whose backend is not the one the registry
+selects, including one the registry still lists as a fallback, and warns that
+the entry needs trust.
+
 [`mise backends switch`](/cli/backends/switch.html) moves the lock entries to the
 registry's backend at the same versions, records the new backend's checksums and
 URLs, and reinstalls installed versions from it:
@@ -300,15 +329,19 @@ MISE_LOCKED=1 mise install   # the same, set through the environment
 ```
 
 For backends that record download URLs, the entry also needs a URL for the
-current platform. Lockfiles that record only versions still work for most
-backends that record no URL; see [backend support](#backend-support). npm and
-PyPI tools in a format version 2 or newer lockfile also need their
+current platform. For the backends that record no URL, the locked version is
+enough; [backend support](#backend-support) lists both groups. npm and PyPI
+tools in a format version 2 or newer lockfile also need their
 [dependency graph](#dependency-graphs).
 
 Each of those URLs also needs a checksum, or mise fails before downloading,
 naming the tool, platform and URL. `mise lock` records the missing checksums,
-downloading and hashing an artifact when its release publishes none. A
-hand-written entry, or one from
+downloading and hashing an artifact when its release publishes none. When the
+release declares a checksum file, such as one an `aqua:` recipe names, and that
+file cannot be downloaded or does not list the artifact, `mise lock` in generate
+mode fails for that platform instead of hashing the download, as `mise install`
+would refuse it, unless mise verified a signature or attestation for the
+artifact. Merge mode carries on without adding a checksum. A hand-written entry, or one from
 [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), can
 lack one; merge mode does not require it. Set
 [`locked_require_checksum`](/configuration/settings.html#locked_require_checksum)
@@ -359,6 +392,14 @@ The policy covers the tools declared by every config in that root, such as
 `mise.toml` and `mise.local.toml`, each checked against its own lockfile. Tools
 inherited from the global config or a parent config root keep their own
 policy. The policy applies even when `locked_scopes` excludes its scope.
+
+As in locked mode, installing or running tools does not update that root's
+lockfiles: run `mise lock` to record new versions or platforms and prune
+entries of removed tools, or `mise upgrade` to move to newer versions. A
+lockfile shared by several config roots, such as a monorepo lockfile, is left
+alone only when every root that writes it sets `tool_config.locked`; otherwise
+installs still update it, but do not record new versions that a locked root
+pins.
 
 ### Preparing platform entries
 
@@ -413,26 +454,99 @@ In a Dockerfile, copy `mise.lock` with `mise.toml` before `mise install`, and
 See [Continuous integration](/continuous-integration.html) for complete
 workflows.
 
+### Checking the lockfile {#checking-the-lockfile}
+
+`mise lock --check` fails when `mise.lock` is behind `mise.toml`, so a pull
+request that changes one without the other fails in CI instead of at install
+time. It reads only the lockfile: it runs in [offline](/configuration/settings.html#offline)
+mode and writes nothing. For every configured tool, including the tools tasks
+declare and the [tool stubs](/dev-tools/tool-stubs.html) the lockfile lists, on
+each platform `mise lock` would lock, it reports what `mise install --locked`
+would reject:
+
+- a request with no matching locked version, such as `node = "26"` while
+  `mise.lock` still holds 24.11.0 (an update bot that bumps only `mise.toml`)
+- a platform entry without a download URL, with a malformed checksum, without
+  the extra artifacts a GitHub tool's `additional_asset_patterns` download, or
+  without a checksum when
+  [`locked_require_checksum`](/configuration/settings.html#locked_require_checksum)
+  applies
+- a [dependency graph](#dependency-graphs) that a locked install needs and
+  the lockfile does not record, or a sidecar that is missing, was edited, or
+  does not describe the locked package
+
+```sh
+mise lock --check
+```
+
+```text
+✗ ~/src/app/mise.lock has 2 problems
+  yq@4.44.1 for linux-x64: none
+  yq@4.44.1 for macos-arm64: checksum only
+mise ERROR ~/src/app/mise.lock would fail a locked install:
+  - jq@1.6 is not in the lockfile
+  - No lockfile checksum found for yq@4.44.1 on platform linux-x64 (https://github.com/mikefarah/yq/releases/download/v4.44.1/yq_linux_amd64) (--locked mode)
+hint: run `mise lock` to update the lockfile
+```
+
+Each platform entry also shows the [provenance](#provenance-and-security) type
+recorded when the lockfile was generated (`minisign`, `cosign`, `slsa` or
+`github-attestations`), `checksum only`, or `none`. That is what `mise lock`
+verified, not what every install repeats: when an entry records both a checksum
+and provenance, a locked install may check only the checksum unless
+[`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance)
+is set. This is informational; the check does not fail on it.
+
+The platforms are chosen as in
+[Preparing platform entries](#preparing-platform-entries); pass `--platform` to
+choose others. Each platform is checked against the entry a locked install
+there would use, so a tool that locks one entry per Linux distro, such as
+`core:swift`, is checked per distro, and a tool with a per-platform
+`asset_pattern` is checked against the entry locked for that platform even when
+the current platform has none. The Python that a `pipx` tool selects is checked
+with it.
+
+A platform the tool has no build for passes when `mise lock` listed it in the
+entry's [`unsupported_platforms`](/dev-tools/mise-lock-reference.html#tool-entry-fields)
+and you did not name it with `--platform` or `lockfile_platforms`. A named one
+fails with `has no build for platform`; set the tool's `os` option to the
+platforms it supports to skip the others. A platform missing from an entry for
+any other reason, such as a failed download during `mise lock`, fails the
+check.
+
+Like a locked install, the check enforces only the scopes in
+[`locked_scopes`](/configuration/settings.html#locked_scopes) and the tools under
+`tool_config.locked`, and never the global override config. `--json` prints one
+object per platform entry with its `provenance` and `problems`, and still exits
+non-zero when there are any problems.
+
+Remote [task includes](/tasks/task-discovery.html#remote-git-includes)
+(`git::`, `oci::` and `zip::`) are skipped with a warning, because fetching
+them is a network request, so the tools their tasks declare are not checked.
+A remote config [include](/configuration.html#include) is read from its
+cached copy, and the check fails when it was never fetched. Naming a tool that
+is not configured fails, as it does for `mise lock`.
+
 ## Backend support
 
 What a lock entry records depends on the backend. Inspect the generated entry
 for the tool and platform you care about.
 
-| Backend                                                                                            | What `mise.lock` records                                                                                  |
-| -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| aqua, github, gitlab, forgejo, http, s3                                                            | A URL per platform and a checksum where the release provides one or mise can compute it                   |
-| packslip                                                                                           | URL and checksum per platform, and the signer the project committed to; policy is checked at installation |
-| conda                                                                                              | URL and checksum per platform, and the package's dependencies                                             |
-| Core tools that download archives: Bun, Deno, Elixir, Erlang, Go, Java, Node.js, Python, Ruby, Zig | A URL per platform and a checksum where one is available                                                  |
-| core:swift                                                                                         | URL and checksum per platform and Linux distro; locked mode does not require the URL                      |
-| npm (embedded aube) and pypi (uv)                                                                  | The version, plus a [dependency graph](#dependency-graphs) in format version 2 and later                  |
-| cargo, dotnet, gem, go, spinel, core:dotnet, core:rust                                             | The top-level version only; the language's installer resolves dependencies and build inputs               |
-| vfox tool plugins                                                                                  | URLs that the plugin's hooks return, which locked mode requires                                           |
-| asdf and vfox backend plugins                                                                      | The version only; the plugin performs the installation                                                    |
-| spm                                                                                                | The version, and the bundle's URL and checksum when installed from an artifact bundle                     |
+| Backend                                                                                            | What `mise.lock` records                                                                                    |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| aqua, github, gitlab, forgejo, http, s3                                                            | A URL per platform and a checksum where the release provides one or mise can compute it                     |
+| packslip                                                                                           | URL and checksum per platform, and the signer the project committed to; policy is checked at installation   |
+| conda                                                                                              | URL and checksum per platform, and the package's dependencies                                               |
+| Core tools that download archives: Bun, Deno, Elixir, Erlang, Go, Java, Node.js, Python, Ruby, Zig | A URL per platform and a checksum where one is available                                                    |
+| core:swift                                                                                         | URL and checksum per platform and Linux distro; locked mode does not require the URL                        |
+| npm (embedded aube) and pypi (uv)                                                                  | The version, plus a [dependency graph](#dependency-graphs) in format version 2 and later                    |
+| cargo, dotnet, gem, go, spinel, core:dotnet, core:rust                                             | The top-level version only; the language's installer resolves dependencies and build inputs                 |
+| vfox tool plugins                                                                                  | The URL the plugin's hooks return, which locked mode requires, and its checksum, which every install checks |
+| asdf and vfox backend plugins                                                                      | The version only; the plugin performs the installation                                                      |
+| spm                                                                                                | The version, and the bundle's URL and checksum when installed from an artifact bundle                       |
 
 Locked mode does not require a URL for `asdf`, `cargo`, `dotnet`, `gem`, `go`,
-`npm`, `pypi` (`pipx`), `spinel`, `spm`, `ubi`, `core:dotnet`, `core:rust`,
+`npm`, `pypi` (`pipx`), `spinel`, `spm`, `core:dotnet`, `core:rust`,
 `core:swift` and vfox backend plugins. Most of them do not record one; `spm`
 (for an artifact bundle install) and `core:swift` record a URL and checksum,
 and a recorded checksum is still verified. The exemption covers artifact URLs
@@ -535,6 +649,11 @@ repeating the provenance check. That makes the lockfile a trust input: review
 changes to it, and take it only from a trusted project source. Checksums are
 still verified on every download.
 
+The lockfile of a project whose config is not
+[trusted](/security.html#what-needs-trust) is not such an input, and neither is
+a checksum recorded without its URL. Their checksums are still compared with
+every download, but the provenance check runs as it would without a lockfile.
+
 To repeat provenance checks on every install, set
 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance),
 which [paranoid mode](/paranoid.html) also turns on:
@@ -554,6 +673,11 @@ A version recorded in `mise.lock` installs even when it is newer than
 [`minimum_release_age`](/security.html#minimum-release-age); the cutoff applies
 only when mise selects a new version. npm and PyPI tools also apply it when they
 resolve transitive dependencies that the lockfile does not record.
+
+`mise lock --minimum-release-age <date or duration>` sets the cutoff for one
+run, for example `90d` or `2026-06-01`. It filters only requests that are not
+exact, such as `node = "24"` or `latest`, and keeps existing lockfile entries
+that still match their request, so it does not downgrade them.
 
 ## Troubleshooting
 

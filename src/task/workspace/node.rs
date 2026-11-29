@@ -6,6 +6,8 @@ use eyre::{Context, Result};
 use mise_util::yaml::{self, Value};
 use serde::Deserialize;
 
+use crate::config::config_file::diagnostic;
+
 use super::{
     ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProjectGraph,
     WorkspaceProvenance, WorkspaceProvider, WorkspaceTask, WorkspaceTaskSuggestions,
@@ -14,6 +16,14 @@ use super::{
 const PACKAGE_JSON: &str = "package.json";
 const PNPM_LOCKFILE: &str = "pnpm-lock.yaml";
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
+const AUBE_WORKSPACE: &str = "aube-workspace.yaml";
+const SHARED_LOCKFILES: [&str; 5] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
 const TURBO_JSON: &str = "turbo.json";
 
 /// Discovers Node projects from npm, pnpm, Yarn, and Bun workspace definitions.
@@ -23,7 +33,6 @@ pub struct NodeWorkspaceProvider;
 struct WorkspaceDefinition {
     source: &'static str,
     package_manager: Option<String>,
-    include_named_root: bool,
     root_manifest: Option<PackageJson>,
 }
 
@@ -85,8 +94,14 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
             WorkspaceDiscoveryOptions::confined_to_root(),
         )
         .map_err(|error| {
+            let details = error.to_string();
+            let details = match linked_root_file_to_hide(workspace_root, &canonical_root, &details)
+            {
+                Some(path) => format!("{}: {}", path.display(), diagnostic::LINKED_DETAILS_HIDDEN),
+                None => details,
+            };
             eyre::eyre!(
-                "failed to discover Node workspace packages under {}: {error}",
+                "failed to discover Node workspace packages under {}: {details}",
                 workspace_root.display()
             )
         })?
@@ -114,7 +129,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         })
         .collect::<Result<BTreeSet<_>>>()?;
         let mut root_manifest = definition.root_manifest.clone();
-        if definition.include_named_root && root_manifest.is_none() {
+        if root_manifest.is_none() {
             let root_manifest_path = workspace_root.join(PACKAGE_JSON);
             root_manifest = context
                 .is_file(&root_manifest_path)
@@ -122,11 +137,10 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 .transpose()?
                 .flatten();
         }
-        if definition.include_named_root
-            && root_manifest
-                .as_ref()
-                .and_then(|manifest| manifest.name.as_ref())
-                .is_some()
+        if root_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.name.as_ref())
+            .is_some()
         {
             roots.insert(PathBuf::from("."));
         }
@@ -138,10 +152,10 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 let manifest = if root == Path::new(".") {
                     match root_manifest.clone() {
                         Some(manifest) => manifest,
-                        None => read_package_json(context, &manifest_path)?,
+                        None => read_package_json(context, &manifest_path, workspace_root)?,
                     }
                 } else {
-                    read_package_json(context, &manifest_path)?
+                    read_package_json(context, &manifest_path, workspace_root)?
                 };
                 let name = manifest.name.clone().ok_or_else(|| {
                     eyre::eyre!(
@@ -256,11 +270,73 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         after: Option<&str>,
         graph: &WorkspaceProjectGraph,
     ) -> Result<Option<BTreeSet<ProjectId>>> {
-        if lockfile_path != Path::new(PNPM_LOCKFILE) {
-            return Ok(None);
+        if lockfile_path == Path::new(PNPM_LOCKFILE) {
+            return Ok(Some(pnpm_affected_projects(before, after, graph)?));
         }
-        Ok(Some(pnpm_affected_projects(before, after, graph)?))
+        Ok(None)
     }
+}
+
+/// Member `package.json` files of the pnpm or aube workspace rooted at
+/// `workspace_root`, from the `packages` globs of `aube-workspace.yaml` or
+/// `pnpm-workspace.yaml`.
+///
+/// Returns an empty list when the root has neither file or the members cannot
+/// be discovered. The root manifest is not included.
+pub fn workspace_member_manifests(workspace_root: &Path) -> Vec<PathBuf> {
+    let context = WorkspaceDiscoveryContext::new();
+    if ![AUBE_WORKSPACE, PNPM_WORKSPACE]
+        .iter()
+        .any(|name| context.is_file(&workspace_root.join(name)))
+    {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = context.canonicalize(workspace_root) else {
+        return Vec::new();
+    };
+    let Ok(roots) = aube::embed::discover_workspace_packages(
+        &canonical_root,
+        WorkspaceDiscoveryOptions::confined_to_root(),
+    ) else {
+        return Vec::new();
+    };
+    let mut manifests = roots
+        .into_iter()
+        .filter_map(|root| {
+            root.strip_prefix(&canonical_root)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .filter(|relative| {
+            !relative.as_os_str().is_empty()
+                && !relative
+                    .components()
+                    .any(|component| component.as_os_str() == ".git")
+        })
+        .map(|relative| workspace_root.join(relative).join(PACKAGE_JSON))
+        .collect::<Vec<_>>();
+    manifests.sort();
+    manifests
+}
+
+/// Node projects selected by a change to a lockfile that cannot be attributed
+/// to a single package. A named root project owns every file outside the
+/// packages, so without this a change would select only the root and skip the
+/// packages that depend on it. This never reads the lockfile, so binary
+/// lockfiles such as `bun.lockb` are fine. Callers should still treat the path
+/// as an ordinary changed path so `global_inputs` keeps applying to it.
+pub fn shared_lockfile_projects(
+    lockfile_path: &Path,
+    graph: &WorkspaceProjectGraph,
+) -> Option<BTreeSet<ProjectId>> {
+    let has_root_project = graph
+        .projects()
+        .any(|project| project.root == Path::new(".") && project.id.as_str().starts_with("node:"));
+    (has_root_project
+        && SHARED_LOCKFILES
+            .iter()
+            .any(|lockfile| lockfile_path == Path::new(lockfile)))
+    .then(|| node_project_ids(graph))
 }
 
 fn pnpm_affected_projects(
@@ -546,10 +622,49 @@ fn read_turbo_json(
     match mise_util::structured_merge::from_jsonc_str(&contents) {
         Ok(turbo) => Ok(Some(turbo)),
         Err(error) => {
-            warn!("failed to parse optional {}: {error}", path.display());
+            warn!(
+                "failed to parse optional {}: {}",
+                path.display(),
+                diagnostic::hide_linked_details_below(error, &path, workspace_root)
+            );
             Ok(None)
         }
     }
+}
+
+/// The root file whose name must stand in for aube's discovery error, when that error may
+/// quote a file reached through a link.
+///
+/// aube reads the workspace files at the root itself, under `canonical_root`, and its message
+/// starts with the path of the file it could not read or parse, then quotes it. The details are
+/// hidden when that path is a linked file, or when the message names none of the root files and
+/// one of them is linked. A message about the project's own file is kept whole, with its line and
+/// column, even when another root file is linked.
+fn linked_root_file_to_hide(
+    workspace_root: &Path,
+    canonical_root: &Path,
+    message: &str,
+) -> Option<PathBuf> {
+    let files = aube::embed::host()
+        .workspace_yaml
+        .into_iter()
+        .chain([PNPM_WORKSPACE, PACKAGE_JSON])
+        .map(|name| {
+            let at = message.find(&canonical_root.join(name).display().to_string());
+            (workspace_root.join(name), at)
+        })
+        .collect::<Vec<_>>();
+    let linked = |path: &PathBuf| !diagnostic::may_quote(path);
+    // The file the message names first is the one that failed. A path that comes later is
+    // only quoted from it, so it says nothing about which file the error is about.
+    if let Some((path, _)) = files
+        .iter()
+        .filter_map(|(path, at)| at.map(|at| (path, at)))
+        .min_by_key(|(_, at)| *at)
+    {
+        return linked(path).then(|| path.clone());
+    }
+    files.into_iter().map(|(path, _)| path).find(linked)
 }
 
 fn workspace_definition(
@@ -561,7 +676,6 @@ fn workspace_definition(
         return Ok(Some(WorkspaceDefinition {
             source: PNPM_WORKSPACE,
             package_manager: Some("pnpm".to_string()),
-            include_named_root: true,
             root_manifest: None,
         }));
     }
@@ -590,16 +704,20 @@ fn workspace_definition(
             .map(str::to_string),
         context,
     );
-    let include_named_root = package_manager.as_deref() == Some("yarn");
     Ok(Some(WorkspaceDefinition {
         source: PACKAGE_JSON,
         package_manager,
-        include_named_root,
         root_manifest: Some(root_manifest),
     }))
 }
 
-fn read_package_json(context: &WorkspaceDiscoveryContext, path: &Path) -> Result<PackageJson> {
+/// Reads the `package.json` at `path`, found under `root`: a parse error hides the file's
+/// text when `path` or a directory between `root` and it is a link.
+fn read_package_json(
+    context: &WorkspaceDiscoveryContext,
+    path: &Path,
+    root: &Path,
+) -> Result<PackageJson> {
     let contents = context.read_to_string(path).map_err(|error| {
         eyre::eyre!(
             "failed to read Node package manifest {}: {error}",
@@ -608,8 +726,9 @@ fn read_package_json(context: &WorkspaceDiscoveryContext, path: &Path) -> Result
     })?;
     PackageJson::parse(path, contents.to_string()).map_err(|error| {
         eyre::eyre!(
-            "failed to parse Node package manifest {}: {error}",
-            path.display()
+            "failed to parse Node package manifest {}: {}",
+            path.display(),
+            diagnostic::hide_linked_details_below(error, path, root)
         )
     })
 }
@@ -714,6 +833,47 @@ mod tests {
             )
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn lists_workspace_member_manifests() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(PNPM_WORKSPACE),
+            "packages:\n  - packages/*\n  - '!packages/skip'\n",
+        );
+        write(&temp.path().join(PACKAGE_JSON), r#"{"name":"root"}"#);
+        write(
+            &temp.path().join("packages/app/package.json"),
+            r#"{"name":"app"}"#,
+        );
+        write(
+            &temp.path().join("packages/skip/package.json"),
+            r#"{"name":"skip"}"#,
+        );
+        assert_eq!(
+            workspace_member_manifests(temp.path()),
+            vec![temp.path().join("packages/app/package.json")]
+        );
+        assert!(workspace_member_manifests(&temp.path().join("packages/app")).is_empty());
+    }
+
+    #[test]
+    fn lists_aube_workspace_member_manifests() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(AUBE_WORKSPACE),
+            "packages:\n  - packages/*\n",
+        );
+        write(&temp.path().join(PACKAGE_JSON), r#"{"name":"root"}"#);
+        write(
+            &temp.path().join("packages/app/package.json"),
+            r#"{"name":"app"}"#,
+        );
+        assert_eq!(
+            workspace_member_manifests(temp.path()),
+            vec![temp.path().join("packages/app/package.json")]
+        );
     }
 
     #[test]
@@ -892,6 +1052,42 @@ snapshots:
         assert_eq!(
             affected_from_pnpm_lockfile(&graph, before, &after),
             graph.projects().map(|project| project.id.clone()).collect()
+        );
+    }
+
+    #[test]
+    fn shared_lockfiles_select_every_node_project_only_with_a_root_project() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(PACKAGE_JSON),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        );
+        write(
+            &temp.path().join("packages/app/package.json"),
+            r#"{"name":"app"}"#,
+        );
+        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider, temp.path()).unwrap();
+
+        for lockfile in SHARED_LOCKFILES {
+            assert_eq!(
+                shared_lockfile_projects(Path::new(lockfile), &graph),
+                Some(node_project_ids(&graph)),
+                "{lockfile}"
+            );
+        }
+        assert_eq!(
+            shared_lockfile_projects(Path::new("packages/app/yarn.lock"), &graph),
+            None
+        );
+
+        write(
+            &temp.path().join(PACKAGE_JSON),
+            r#"{"workspaces":["packages/*"]}"#,
+        );
+        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider, temp.path()).unwrap();
+        assert_eq!(
+            shared_lockfile_projects(Path::new("yarn.lock"), &graph),
+            None
         );
     }
 
@@ -1238,26 +1434,34 @@ snapshots:
     }
 
     #[test]
-    fn yarn_includes_a_named_root_package() {
-        let temp = tempdir().unwrap();
-        write(
-            &temp.path().join(PACKAGE_JSON),
-            r#"{"name":"root","packageManager":"yarn@4.0.0","workspaces":["packages/*"]}"#,
-        );
-        write(
-            &temp.path().join("packages/app/package.json"),
-            r#"{"name":"app"}"#,
-        );
+    fn includes_a_named_root_package_for_every_package_manager() {
+        for manager in ["npm", "yarn", "bun"] {
+            let temp = tempdir().unwrap();
+            write(
+                &temp.path().join(PACKAGE_JSON),
+                &format!(
+                    r#"{{"name":"root","packageManager":"{manager}@1.0.0","workspaces":["packages/*"],"scripts":{{"build":"tsc"}}}}"#
+                ),
+            );
+            write(
+                &temp.path().join("packages/app/package.json"),
+                r#"{"name":"app"}"#,
+            );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+            let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
 
-        assert_eq!(
-            project_summary(&projects),
-            vec![
-                ("node:root", Path::new("."), Some("yarn")),
-                ("node:app", Path::new("packages/app"), Some("yarn")),
-            ]
-        );
+            assert_eq!(
+                project_summary(&projects),
+                vec![
+                    ("node:root", Path::new("."), Some(manager)),
+                    ("node:app", Path::new("packages/app"), Some(manager)),
+                ]
+            );
+            assert_eq!(
+                projects[0].tasks["build"].command,
+                format!("{manager} run build --")
+            );
+        }
     }
 
     #[test]
@@ -1581,6 +1785,76 @@ snapshots:
         assert!(
             err.to_string()
                 .contains("missing the package.json \"name\"")
+        );
+    }
+
+    /// A project can ship its workspace metadata as a link to a file of the
+    /// user's, and the parser's message quotes what it could not use.
+    #[test]
+    #[cfg(unix)]
+    fn does_not_quote_linked_workspace_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        // resolved, as the working directory mise starts from is
+        let temp = temp.path().canonicalize().unwrap();
+        let (home, root) = (temp.join("home"), temp.join("project"));
+        write(
+            &home.join("key"),
+            "-----BEGIN-----\ns3cr3t\n-----END-----\n",
+        );
+        write(&home.join("token.json"), "\"s3cr3t\"\n");
+        let report = |root: &Path| {
+            let error = NodeWorkspaceProvider.discover(root).unwrap_err();
+            format!("{error:#}")
+        };
+
+        // the project's own file is quoted
+        fs::create_dir_all(&root).unwrap();
+        fs::copy(home.join("key"), root.join(PNPM_WORKSPACE)).unwrap();
+        assert!(report(&root).contains("s3cr3t"));
+
+        // still quoted, under its own name, when another root file is linked
+        symlink(home.join("token.json"), root.join(PACKAGE_JSON)).unwrap();
+        let own_workspace = report(&root);
+        assert!(own_workspace.contains("s3cr3t"), "{own_workspace}");
+        assert!(!own_workspace.contains("details hidden"), "{own_workspace}");
+        fs::remove_file(root.join(PACKAGE_JSON)).unwrap();
+
+        fs::remove_file(root.join(PNPM_WORKSPACE)).unwrap();
+        symlink(home.join("key"), root.join(PNPM_WORKSPACE)).unwrap();
+        let linked_workspace = report(&root);
+        assert!(!linked_workspace.contains("s3cr3t"), "{linked_workspace}");
+        assert!(
+            linked_workspace.contains("details hidden"),
+            "{linked_workspace}"
+        );
+
+        fs::remove_file(root.join(PNPM_WORKSPACE)).unwrap();
+        write(&root.join(PNPM_WORKSPACE), "packages:\n  - packages/*\n");
+        fs::create_dir_all(root.join("packages/app")).unwrap();
+        symlink(
+            home.join("token.json"),
+            root.join("packages/app/package.json"),
+        )
+        .unwrap();
+        let linked_manifest = report(&root);
+        assert!(!linked_manifest.contains("s3cr3t"), "{linked_manifest}");
+        assert!(
+            linked_manifest.contains("details hidden"),
+            "{linked_manifest}"
+        );
+
+        // a regular file behind a directory that links out of the project is not read
+        fs::remove_dir_all(root.join("packages")).unwrap();
+        fs::create_dir_all(home.join("pkgs/app")).unwrap();
+        fs::copy(home.join("token.json"), home.join("pkgs/app/package.json")).unwrap();
+        symlink(home.join("pkgs"), root.join("packages")).unwrap();
+        let linked_dir = report(&root);
+        assert!(!linked_dir.contains("s3cr3t"), "{linked_dir}");
+        assert!(
+            linked_dir.contains("outside the workspace root"),
+            "{linked_dir}"
         );
     }
 }

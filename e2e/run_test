@@ -28,6 +28,21 @@ if [[ -n ${MISE_TEST_PITCHFORK:-} && -f $MISE_TEST_PITCHFORK ]]; then
   MISE_TEST_PITCHFORK="$(realpath "$MISE_TEST_PITCHFORK")"
 fi
 
+# A test that never returns is killed when its time limit is up, so it fails
+# with what it printed instead of holding the run until CI gives up. The limits
+# are in seconds, slow tests have their own, and 0 means no limit.
+E2E_TEST_TIMEOUT_SECONDS="${E2E_TEST_TIMEOUT_SECONDS:-300}"
+E2E_SLOW_TEST_TIMEOUT_SECONDS="${E2E_SLOW_TEST_TIMEOUT_SECONDS:-900}"
+for limit_var in E2E_TEST_TIMEOUT_SECONDS E2E_SLOW_TEST_TIMEOUT_SECONDS; do
+  if [[ ! ${!limit_var} =~ ^(0|[1-9][0-9]*)$ ]]; then
+    err "$limit_var must be a non-negative integer"
+    exit 1
+  fi
+done
+# What this script exits with for a test that ran into its limit, as `timeout`
+# does. run_all_tests does not retry it.
+TIMED_OUT_STATUS=124
+
 setup_isolated_env() {
   # macOS's per-user TMPDIR can exceed Pitchfork's Unix socket path limit.
   # Keep daemon fixtures short while preserving other tests' temporary roots.
@@ -99,7 +114,7 @@ within_isolated_env() {
   # first token variable that *exists* and only then rejects empty values, so an
   # empty MISE_GITHUB_TOKEN means "no token" and hides a real GITHUB_TOKEN (see
   # get_token in src/env.rs). An empty GITHUB_TOKEN is worse than useless on its
-  # own too: the ubi crate reads it directly, sends an empty bearer, and turns
+  # own too: a client that reads it directly sends an empty bearer and turns
   # a request that would have worked unauthenticated into a 401.
   local token_vars=()
   [[ -n ${MISE_GITHUB_TOKEN:-} ]] && token_vars+=(MISE_GITHUB_TOKEN="$MISE_GITHUB_TOKEN")
@@ -146,9 +161,8 @@ within_isolated_env() {
         MISE_TRACE="${MISE_TRACE:-0}" \
         MISE_TRUSTED_CONFIG_PATHS="$TEST_ISOLATED_DIR" \
         MISE_USE_VERSIONS_HOST="${MISE_USE_VERSIONS_HOST:-1}" \
-        MISE_USE_VERSIONS_HOST_TRACK=0 \
         MISE_YES=1 \
-        PATH="${CARGO_TARGET_DIR:-$ROOT/target}/debug:$HOME/mise/bin:$CARGO_HOME/bin:$TEST_HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin" \
+        PATH="$MISE_BIN_DIR:$mise_home_bin$CARGO_HOME/bin:$TEST_HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin" \
         ROOT="$ROOT" \
         RUSTUP_HOME="$RUSTUP_HOME" \
         RUST_BACKTRACE="${RUST_BACKTRACE:-1}" \
@@ -160,8 +174,130 @@ within_isolated_env() {
         TMPDIR="$TEST_TMPDIR" \
         EXCLUDE_FROM_CI="${CI:-}" \
         MISE_E2E_INSIDE_DOCKER="${MISE_E2E_INSIDE_DOCKER:-}" \
+        E2E_ASSERTION_LOG="$E2E_ASSERTION_LOG" \
         "$@"
   ) || return $?
+}
+
+# The test's live processes, as "pid ppid pgid stat elapsed command" lines:
+# everything descended from the test, and everything left in its process group.
+test_processes() {
+  ps -A -o pid= -o ppid= -o pgid= -o stat= -o etime= -o args= 2>/dev/null |
+    awk -v root="$TEST_PID" '
+      $4 !~ /^Z/ { parent[$1] = $2; group[$1] = $3; line[$1] = $0 }
+      END {
+        for (pid in line) {
+          p = pid
+          for (depth = 0; depth < 100 && p != root && (p in parent); depth++) p = parent[p]
+          if (p == root || group[pid] == root) print substr(line[pid], 1, 200)
+        }
+      }' | sort -n || true
+}
+
+# The process groups to signal: the test's own, and those its descendants made.
+# mise gives every task a group of its own, so the test's group alone would
+# leave a `mise run task &` and its children running.
+test_process_groups() {
+  local own
+  own="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ' || true)"
+  {
+    echo "$TEST_PID"
+    test_processes | awk '{ print $3 }'
+  } | awk -v own="${own:-0}" '$1 + 0 > 1 && $1 + 0 != own + 0 && !seen[$1]++' | tr '\n' ' '
+}
+
+# Whether a process of one of the given groups is still alive.
+groups_alive() {
+  ps -A -o pgid= -o stat= 2>/dev/null |
+    awk -v groups="$1" '
+      BEGIN { n = split(groups, list, " "); for (i = 1; i <= n; i++) wanted[list[i]] = 1 }
+      $2 !~ /^Z/ && ($1 in wanted) { found = 1 }
+      END { exit found ? 0 : 1 }'
+}
+
+# Ends the test: SIGTERM so its traps can clean up, then SIGKILL for whatever is
+# left after five seconds. The groups are listed before the first signal,
+# because a child whose parent has died no longer shows up as a descendant.
+stop_test() {
+  local groups group
+  [[ -n ${TEST_PID:-} ]] || return 0
+  groups="$(test_process_groups)"
+  for group in $groups; do
+    kill -TERM -- "-$group" 2>/dev/null || true
+  done
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    groups_alive "$groups" || break
+    sleep 0.5
+  done
+  groups="$groups $(test_process_groups)"
+  for group in $groups; do
+    kill -KILL -- "-$group" 2>/dev/null || true
+  done
+}
+
+# The watchdog and its sleep share a group too, so neither outlives the test.
+stop_watchdog() {
+  [[ -n ${WATCHDOG_PID:-} ]] || return 0
+  kill -KILL -- "-$WATCHDOG_PID" 2>/dev/null || true
+  wait "$WATCHDOG_PID" 2>/dev/null || true
+}
+
+# Runs the test command in the isolated environment, in a process group of its
+# own so that stop_test can end it and everything it started. With a limit, it
+# is killed when it has not finished after $1 seconds, which sets TIMED_OUT; 0
+# means no limit.
+run_with_time_limit() {
+  local limit="$1" status=0
+  shift
+  TIMED_OUT=0
+  WATCHDOG_PID=
+  trap 'TIMED_OUT=1' USR1
+  # The test no longer shares this script's group, so Ctrl-C does not reach it,
+  # and neither does the TERM run_all_tests sends when it is interrupted.
+  trap 'stop_test; stop_watchdog; exit 130' INT
+  trap 'stop_test; stop_watchdog; exit 143' TERM
+  # Job control gives each background job its own process group. That needs no
+  # setsid or timeout, which macOS does not have, and bash 3.2 does it too.
+  set -m
+  within_isolated_env "$@" </dev/null &
+  TEST_PID=$!
+  if [[ $limit != 0 ]]; then
+    # The signal repeats until this script is gone or stops the watchdog, so one
+    # that arrives before `wait` starts, and is lost to it, is sent again.
+    (
+      sleep "$limit"
+      while kill -USR1 $$ 2>/dev/null; do sleep 1; done
+    ) </dev/null >/dev/null 2>&1 &
+    WATCHDOG_PID=$!
+  fi
+  set +m
+
+  # A trapped signal ends `wait` early, so this returns when the test does or
+  # when the watchdog fires, whichever is first.
+  if [[ $TIMED_OUT != 1 ]]; then
+    wait "$TEST_PID" 2>/dev/null || status=$?
+  fi
+  stop_watchdog
+  if [[ $TIMED_OUT == 1 ]] && kill -0 "$TEST_PID" 2>/dev/null; then
+    echo "$TEST is still running after ${limit}s; its processes:" >&2
+    echo "    PID    PPID    PGID STAT     ELAPSED COMMAND" >&2
+    test_processes >&2
+    stop_test
+    wait "$TEST_PID" 2>/dev/null || true
+  else
+    # The signal can land as the test finishes: the interrupted wait then left
+    # the test's real status uncollected, and what is in $status is the signal's.
+    # When the wait already reaped the test, this one fails with 127 and the
+    # status stays.
+    if [[ $TIMED_OUT == 1 ]]; then
+      local collected=0
+      wait "$TEST_PID" 2>/dev/null || collected=$?
+      [[ $collected == 127 ]] || status=$collected
+    fi
+    TIMED_OUT=0
+  fi
+  trap - USR1 INT TERM
+  return "$status"
 }
 
 run_test() {
@@ -171,26 +307,59 @@ run_test() {
     return 1
   fi
 
+  # The tests call `mise` by name, so the binary under test has to be the first
+  # `mise` on PATH.
+  local mise_bin
+  mise_bin="$(resolve_mise_bin)" || return 1
+  MISE_BIN_DIR="$(cd "$(dirname "$mise_bin")" && pwd)"
+  # The release job runs the tarball binary from $HOME/mise/bin; listing that
+  # directory twice would make PATH differ from what mise prints (it dedupes).
+  home_bin_dir="$(cd "$HOME/mise/bin" 2>/dev/null && pwd)" || home_bin_dir="$HOME/mise/bin"
+  mise_home_bin="$home_bin_dir:"
+  [[ $MISE_BIN_DIR == "$home_bin_dir" ]] && mise_home_bin=""
+
   setup_isolated_env
   create_isolated_env
 
   local status=0
 
+  # ok() counts each passing check by appending to this file. It exists before
+  # the test starts and lives outside the test's tree, so the appends change no
+  # directory a test watches (hook-env's fast path checks their mtimes).
+  E2E_ASSERTION_LOG="$(mktemp "${TMPDIR:-/tmp}/mise-e2e-assertions.XXXXXX")"
+
+  local limit="$E2E_TEST_TIMEOUT_SECONDS" limit_var=E2E_TEST_TIMEOUT_SECONDS
+  if [[ $TEST == *_slow ]]; then
+    limit="$E2E_SLOW_TEST_TIMEOUT_SECONDS" limit_var=E2E_SLOW_TEST_TIMEOUT_SECONDS
+  fi
+
   START="$(date +%s)"
   # Check shebang to determine which shell to use
-  local shebang
+  local shebang test_command
   shebang="$(head -n 1 "$TEST_SCRIPT")"
   if [[ $shebang == "#!/usr/bin/env zsh"* ]]; then
-    within_isolated_env zsh -f -euo pipefail -c "source \"$SCRIPT_DIR/assert.sh\" && source \"$TEST_SCRIPT\"" || status=$?
+    test_command=(zsh -f -euo pipefail -c "source \"$SCRIPT_DIR/assert.sh\" && source \"$TEST_SCRIPT\"")
   elif [[ $shebang == "#!/usr/bin/env fish"* ]]; then
-    within_isolated_env fish --no-config "$TEST_SCRIPT" || status=$?
+    test_command=(fish --no-config "$TEST_SCRIPT")
   else
-    within_isolated_env bash --noprofile --norc -euo pipefail -c "source \"$SCRIPT_DIR/assert.sh\" && source \"$TEST_SCRIPT\"" || status=$?
+    test_command=(bash --noprofile --norc -euo pipefail -c "source \"$SCRIPT_DIR/assert.sh\" && source \"$TEST_SCRIPT\"")
   fi
+  run_with_time_limit "$limit" "${test_command[@]}" || status=$?
   END="$(date +%s)"
   DURATION=$((END - START))s
 
   echo "$TEST: $DURATION" >&2
+  if [[ -s $E2E_ASSERTION_LOG ]]; then
+    echo "$TEST: $(wc -l <"$E2E_ASSERTION_LOG" | tr -d ' ') assertions" >&2
+  fi
+  rm -f "$E2E_ASSERTION_LOG"
+
+  if [[ $TIMED_OUT == 1 ]]; then
+    title="E2E test $TEST timed out" err "killed after exceeding its ${limit}s time limit ($limit_var)"
+    echo "Test environment can be examined in $TEST_ISOLATED_DIR" >&2
+    summary "$TEST" "$DURATION" ":x: timed out after ${limit}s"
+    return "$TIMED_OUT_STATUS"
+  fi
 
   # Check if test took >20s and isn't marked as slow
   DURATION_NUM="${DURATION%s}"
@@ -210,6 +379,11 @@ run_test() {
     summary "$TEST" "$DURATION" ":x:"
   fi
 
+  # run_all_tests reads that status as a time limit, so a test that exits with
+  # it on its own (a failed `timeout`) is passed on as a plain failure.
+  if [[ $status == "$TIMED_OUT_STATUS" ]]; then
+    return 1
+  fi
   return "$status"
 }
 
@@ -221,30 +395,96 @@ os() {
   esac
 }
 
-run_in_docker() {
-  local image="${MISE_E2E_DOCKER_IMAGE:-ghcr.io/jdx/mise:e2e}"
-  local mise_bin
-  mise_bin="$(resolve_mise_bin)"
-
-  if ! file "$mise_bin" | grep -q "ELF"; then
-    err "The mise binary at '$mise_bin' is not a Linux ELF. On macOS, set MISE_E2E_BIN to a Linux-compiled mise binary."
-    return 1
+# The options every Docker run of a test shares: its environment, and the mounts
+# that are the same for every test.
+docker_test_args() {
+  local mise_bin="$1"
+  DOCKER_ENV_ARGS=(
+    -e ROOT=/mise-src
+    -e CI="${CI:-}"
+    -e GITHUB_ACTION="${GITHUB_ACTION:-}"
+    -e MISE_DEBUG="${MISE_DEBUG:-0}"
+    -e MISE_TRACE="${MISE_TRACE:-0}"
+    -e MISE_LOG_LEVEL="${MISE_LOG_LEVEL:-}"
+    -e RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
+    -e MISE_E2E_INSIDE_DOCKER=1
+    -e CARGO_TARGET_DIR=/usr/local/lib/mise
+    # The limit applies inside the container, where the test's processes are.
+    -e E2E_TEST_TIMEOUT_SECONDS="$E2E_TEST_TIMEOUT_SECONDS"
+    -e E2E_SLOW_TEST_TIMEOUT_SECONDS="$E2E_SLOW_TEST_TIMEOUT_SECONDS"
+  )
+  # Same rule as the non-docker path: an empty token var is not an absent one.
+  [[ -n ${MISE_GITHUB_TOKEN:-} ]] && DOCKER_ENV_ARGS+=(-e MISE_GITHUB_TOKEN="$MISE_GITHUB_TOKEN")
+  [[ -n ${GITHUB_TOKEN:-} ]] && DOCKER_ENV_ARGS+=(-e GITHUB_TOKEN="$GITHUB_TOKEN")
+  DOCKER_MOUNT_ARGS=(
+    -v "$ROOT:/mise-src:ro"
+    -v "$mise_bin:/usr/local/lib/mise/debug/mise:ro"
+  )
+  # An external binary a test opts into (a pitchfork build) lives on the host, so
+  # it has to be mounted for the variable to mean anything inside the container.
+  # Without this the test would see an unset variable and skip. It is not
+  # mounted at its host path, which is usually below /home or /tmp: the reset
+  # between two tests empties those, and a mounted file cannot be removed.
+  if [[ -n ${MISE_TEST_PITCHFORK:-} && -f $MISE_TEST_PITCHFORK ]]; then
+    local pitchfork=/usr/local/lib/mise-pitchfork/pitchfork
+    DOCKER_MOUNT_ARGS+=(-v "$MISE_TEST_PITCHFORK:$pitchfork:ro")
+    DOCKER_ENV_ARGS+=(-e MISE_TEST_PITCHFORK="$pitchfork")
   fi
+  return 0
+}
 
-  # Bind-mount disk-backed host dirs for /tmp and /root instead of using
-  # `--tmpfs` (which is RAM-backed and capped at ~half of RAM). Multi-GB tool
-  # installs (e.g. swift) do not fit in tmpfs and fail with ENOSPC. On
-  # namespace/GHA runners RUNNER_TEMP lives on the workspace disk.
-  local host_tmp_root="${MISE_E2E_HOST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
-  local host_tmp host_root host_home
-  host_tmp="$(mktemp -d "$host_tmp_root/mise-e2e-tmp.XXXXXX")"
-  host_root="$(mktemp -d "$host_tmp_root/mise-e2e-root.XXXXXX")"
-  host_home="$(mktemp -d "$host_tmp_root/mise-e2e-home.XXXXXX")"
-  chmod 777 "$host_tmp" "$host_root" "$host_home"
+# Creates the three host directories that back /tmp, /root and /home and sets
+# host_tmp, host_root and host_home to them. They are disk-backed host dirs
+# instead of `--tmpfs` (which is RAM-backed and capped at ~half of RAM).
+# Multi-GB tool installs (e.g. swift) do not fit in tmpfs and fail with ENOSPC.
+# On namespace/GHA runners RUNNER_TEMP lives on the workspace disk. With a
+# directory argument they are made inside it.
+docker_make_host_dirs() {
+  local parent="${1:-}"
+  if [[ -z $parent ]]; then
+    local host_tmp_root="${MISE_E2E_HOST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+    host_tmp="$(mktemp -d "$host_tmp_root/mise-e2e-tmp.XXXXXX")"
+    host_root="$(mktemp -d "$host_tmp_root/mise-e2e-root.XXXXXX")"
+    host_home="$(mktemp -d "$host_tmp_root/mise-e2e-home.XXXXXX")"
+  else
+    host_tmp="$parent/tmp"
+    host_root="$parent/root"
+    host_home="$parent/home"
+    mkdir -p "$host_tmp" "$host_root" "$host_home"
+  fi
+  # Writable by every user (tests run as `nobody` too) with the sticky bit,
+  # as a real /tmp is: mise refuses to work as root below a directory any
+  # user can rename entries in. The host user still owns these directories,
+  # so the cleanup can remove what the container created in them.
+  chmod 1777 "$host_tmp" "$host_root" "$host_home"
+}
 
+# Whether the test can run in a container other tests use too: run_all_tests
+# gave it a slot, and it does not need a writable root filesystem, which the
+# next test must not inherit.
+docker_test_can_share_container() {
+  [[ -n ${MISE_E2E_DOCKER_SLOT:-} && -n ${MISE_E2E_DOCKER_SLOT_ROOT:-} ]] || return 1
+  ! grep -q '^# e2e:writable-rootfs' "$TEST_SCRIPT"
+}
+
+# Runs the test in a container of its own that is removed afterwards.
+run_in_docker_container() {
+  local image="$1" mise_bin="$2"
+  local host_tmp host_root host_home own_dir=
   local docker_args=(
     docker run --rm
   )
+  # Killing the `docker run` client does not stop the container. In a run that
+  # reuses containers, this one carries the run's label and its directories are
+  # below the run's own, so that run_all_tests removes both when it is
+  # interrupted, as it does for the containers of its slots.
+  if [[ -n ${MISE_E2E_DOCKER_RUN_ID:-} && -n ${MISE_E2E_DOCKER_SLOT_ROOT:-} ]]; then
+    own_dir="$(mktemp -d "$MISE_E2E_DOCKER_SLOT_ROOT/own.XXXXXX")"
+    docker_make_host_dirs "$own_dir"
+    docker_args+=(--label mise-e2e=1 --label "mise-e2e-run=$MISE_E2E_DOCKER_RUN_ID")
+  else
+    docker_make_host_dirs
+  fi
   # PostgreSQL refuses to initialize or run as root.
   if grep -q '^# e2e:non-root' "$TEST_SCRIPT"; then
     docker_args+=(--user nobody)
@@ -255,43 +495,139 @@ run_in_docker() {
   if ! grep -q '^# e2e:writable-rootfs' "$TEST_SCRIPT"; then
     docker_args+=(--read-only)
   fi
+  docker_test_args "$mise_bin"
   docker_args+=(
     -v "$host_root:/root"
     -v "$host_tmp:/tmp"
     # writable /home so tests can create /home/linuxbrew (rootfs is read-only)
     -v "$host_home:/home"
-    -v "$ROOT:/mise-src:ro"
-    -v "$mise_bin:/usr/local/lib/mise/debug/mise:ro"
-    -e ROOT=/mise-src
-    -e CI="${CI:-}"
-    -e GITHUB_ACTION="${GITHUB_ACTION:-}"
-    -e MISE_DEBUG="${MISE_DEBUG:-0}"
-    -e MISE_TRACE="${MISE_TRACE:-0}"
-    -e MISE_LOG_LEVEL="${MISE_LOG_LEVEL:-}"
-    -e RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
-    -e MISE_E2E_INSIDE_DOCKER=1
-    -e CARGO_TARGET_DIR=/usr/local/lib/mise
+    "${DOCKER_MOUNT_ARGS[@]}"
+    "${DOCKER_ENV_ARGS[@]}"
   )
-  # Same rule as the non-docker path: an empty token var is not an absent one.
-  [[ -n ${MISE_GITHUB_TOKEN:-} ]] && docker_args+=(-e MISE_GITHUB_TOKEN="$MISE_GITHUB_TOKEN")
-  [[ -n ${GITHUB_TOKEN:-} ]] && docker_args+=(-e GITHUB_TOKEN="$GITHUB_TOKEN")
-  # An external binary a test opts into (a pitchfork build) lives on the host, so
-  # it has to be mounted at the same path for the variable to mean anything
-  # inside the container. Without this the test would see an unset variable and
-  # skip.
-  if [[ -n ${MISE_TEST_PITCHFORK:-} && -f $MISE_TEST_PITCHFORK ]]; then
-    docker_args+=(-v "$MISE_TEST_PITCHFORK:$MISE_TEST_PITCHFORK:ro" -e MISE_TEST_PITCHFORK="$MISE_TEST_PITCHFORK")
-  fi
 
   local rc=0
   "${docker_args[@]}" "$image" bash /mise-src/e2e/run_test "$TEST" || rc=$?
-  rm -rf "$host_tmp" "$host_root" "$host_home" 2>/dev/null || true
+  rm -rf "$host_tmp" "$host_root" "$host_home" ${own_dir:+"$own_dir"} 2>/dev/null || true
   return "$rc"
+}
+
+# Runs the test in the container of this scheduler slot, started on first use
+# and kept for the slot's next test. The container has the same read-only root
+# filesystem and the same mounts as one of its own; the test's environment is
+# given to `docker exec`, not to the container. A container whose test failed
+# is thrown away, and so is one that could not be reset.
+run_in_slot_container() {
+  local image="$1" mise_bin="$2"
+  local container slot_dir
+  container="$(docker_slot_container_name "$MISE_E2E_DOCKER_SLOT")"
+  slot_dir="$MISE_E2E_DOCKER_SLOT_ROOT/$MISE_E2E_DOCKER_SLOT"
+  docker_test_args "$mise_bin"
+
+  if [[ ! -f $slot_dir/container ]]; then
+    local host_tmp host_root host_home mounts
+    # New directories for every container, not the slot's last ones: when a
+    # container dies, what its test left in them cannot be removed from inside,
+    # and the host user cannot remove root's files.
+    mkdir -p "$slot_dir"
+    mounts="$(mktemp -d "$slot_dir/mounts.XXXXXX")"
+    docker_make_host_dirs "$mounts"
+    if ! docker run -d --init --read-only \
+      --name "$container" \
+      --label mise-e2e=1 \
+      --label "mise-e2e-run=$MISE_E2E_DOCKER_RUN_ID" \
+      -v "$host_root:/root" \
+      -v "$host_tmp:/tmp" \
+      -v "$host_home:/home" \
+      "${DOCKER_MOUNT_ARGS[@]}" \
+      "$image" bash -c "$(docker_slot_keeper_command)" >/dev/null; then
+      docker_slot_discard "$container" "$slot_dir"
+      err "could not start the e2e container $container"
+      return 1
+    fi
+    # What the reset puts back after each test: the owners of the mount points
+    # and the entries /dev starts with.
+    if ! docker exec "$container" stat -c %u:%g /tmp /home /root >"$slot_dir/owners" ||
+      ! docker exec "$container" ls -A /dev | tr '\n' ' ' >"$slot_dir/dev"; then
+      docker_slot_discard "$container" "$slot_dir"
+      err "could not inspect the e2e container $container"
+      return 1
+    fi
+    : >"$slot_dir/container"
+  fi
+
+  local exec_args=(docker exec)
+  if grep -q '^# e2e:non-root' "$TEST_SCRIPT"; then
+    exec_args+=(--user nobody)
+  fi
+  local rc=0
+  "${exec_args[@]}" "${DOCKER_ENV_ARGS[@]}" -e MISE_E2E_SHARED_CONTAINER=1 \
+    "$container" bash /mise-src/e2e/run_test "$TEST" || rc=$?
+  if [[ $rc != 0 ]]; then
+    docker_slot_discard "$container" "$slot_dir"
+  elif ! docker_slot_reset "$container" "$slot_dir"; then
+    echo "note: could not reset $container; discarding it" >&2
+    docker_slot_discard "$container" "$slot_dir"
+  fi
+  return "$rc"
+}
+
+run_in_docker() {
+  local image mise_bin
+  image="$(docker_e2e_image)"
+  mise_bin="$(resolve_mise_bin)"
+
+  if ! file "$mise_bin" | grep -q "ELF"; then
+    err "The mise binary at '$mise_bin' is not a Linux ELF. On macOS, set MISE_E2E_BIN to a Linux-compiled mise binary."
+    return 1
+  fi
+
+  if docker_test_can_share_container; then
+    run_in_slot_container "$image" "$mise_bin"
+  else
+    run_in_docker_container "$image" "$mise_bin"
+  fi
 }
 
 if [[ ${MISE_E2E_DOCKER:-0} == 1 ]]; then
   as_group "E2E $TEST" run_in_docker
 elif [[ ${MISE_E2E_INSIDE_DOCKER:-0} == 1 ]]; then
+  # In a container the next test uses too, what the test left running is killed
+  # before this script ends. `docker exec` returns when nothing holds the
+  # output of what it ran, or two seconds after that has ended, so a process
+  # that kept the test's output open would cost every such test two seconds;
+  # the reset kills them all anyway. The check for /.dockerenv, which Docker
+  # puts in every container, is there because on a host this would kill every
+  # process the user has.
+  stop_leftover_processes() {
+    [[ ${MISE_E2E_SHARED_CONTAINER:-0} == 1 && -e /.dockerenv ]] || return 0
+    bash -c "$DOCKER_SLOT_KILL_SCRIPT" kill $$ >/dev/null 2>&1 || true
+  }
+  trap stop_leftover_processes EXIT
+  # /tmp, /home and /root are host directories that the host user created (see
+  # run_in_docker), so in the container they belong to that uid. As root, mise
+  # refuses a Homebrew prefix below a directory another user owns, which is
+  # every prefix a test makes under them. Root owns them on a real system, so
+  # give them to root for the test and hand them back for the host's cleanup.
+  # When root cannot change their owner (a user-namespace-remapped daemon, or no
+  # CAP_CHOWN), the test runs with the owners as they are; only tests that need
+  # a root-owned prefix then fail.
+  if [[ $(id -u) == 0 ]]; then
+    mount_dirs=(/tmp /home /root)
+    mount_owners=()
+    for dir in "${mount_dirs[@]}"; do
+      mount_owners+=("$(stat -c %u:%g "$dir")")
+    done
+    restore_mount_owners() {
+      local i
+      for i in "${!mount_dirs[@]}"; do
+        chown "${mount_owners[$i]}" "${mount_dirs[$i]}" 2>/dev/null || true
+      done
+    }
+    trap 'stop_leftover_processes; restore_mount_owners' EXIT
+    if ! chown 0:0 "${mount_dirs[@]}" 2>/dev/null; then
+      echo "note: cannot give ${mount_dirs[*]} to root; running with their owners as they are" >&2
+    fi
+  fi
   run_test
 else
   as_group "E2E $TEST" run_test

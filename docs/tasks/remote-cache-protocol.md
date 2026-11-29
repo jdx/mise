@@ -61,6 +61,11 @@ Requests carry these headers:
 | `mbx-cache-namespace` | The namespace for the operation. Servers must not require it on `GET /v1/capabilities` and `GET /v1/status` |
 | `Authorization`       | `Bearer <token>` when the deployment uses bearer or OIDC tokens                                             |
 
+The mise client also sends `Accept` on every request to the cache service. It
+names the media type of the object the request reads or writes: the
+action-result, client-metadata, or directory media type, or
+`application/octet-stream` for a file blob.
+
 The URL prefix `/v1` is the protocol's major version. Compatible additions are
 advertised as capabilities and do not need a new URL prefix. An incompatible
 wire or integrity change requires a new major version; version 1 must not be
@@ -177,7 +182,9 @@ affect its result. Action schema version 1 defines `task`:
   "outputs": ["target/release/widget"],
   "root": "crates/widget",
   "source_hash": "3efccd93f9ade4f470d8902c431ae261a20c8f38191becd8906d21c4aed4ba8a",
-  "environment": { "PROFILE": "release" },
+  "environment": {
+    "PROFILE": "blake3:f9be0b9cfc027c59b579b9db23e196072ebda7436269e08953299246394d83e2"
+  },
   "vars": {},
   "tools": ["core:rust@1.92.0"],
   "os": "linux",
@@ -192,15 +199,15 @@ affect its result. Action schema version 1 defines `task`:
 | `task`            | string           | The task name                                                                                                                                                |
 | `phase`           | string           | `normal`, or `post` when the task runs as a `depends_post` dependency                                                                                        |
 | `run`             | array            | The task's `run` entries in declaration order. A script is a string; a task reference is an object such as `{ "task": "lint" }` or `{ "tasks": ["a", "b"] }` |
-| `args`            | array of strings | The task's arguments in order                                                                                                                                |
+| `args`            | array of strings | A value digest of each of the task's arguments, in order                                                                                                     |
 | `shell`           | string or null   | The task's shell override                                                                                                                                    |
 | `outputs`         | array of strings | Output patterns in declaration order, including `!` exclusions                                                                                               |
 | `root`            | string           | The task directory relative to the outermost config root; `""` for a task at that root                                                                       |
 | `source_hash`     | string           | A 64-character lowercase hexadecimal BLAKE3 digest over the source paths and contents, with no algorithm prefix                                              |
 | `dependency_keys` | array of strings | Cache keys of cached dependencies, sorted and deduplicated. Omitted when empty                                                                               |
-| `environment`     | object           | Variable name to value, or `null` for an unset variable                                                                                                      |
+| `environment`     | object           | Variable name to the value digest of its value, or `null` for an unset variable                                                                              |
 | `command_inputs`  | array of objects | One `{ "command", "stdout_hash", "stderr_hash" }` object per command input, in declaration order. Omitted when empty                                         |
-| `vars`            | object           | mise variable name to value                                                                                                                                  |
+| `vars`            | object           | mise variable name to the value digest of its value                                                                                                          |
 | `tools`           | array of strings | Resolved tools as `backend:name@version`, sorted                                                                                                             |
 | `os`              | string           | The client's operating system, such as `linux` or `macos`                                                                                                    |
 | `arch`            | string           | The client's architecture, such as `x86_64` or `aarch64`                                                                                                     |
@@ -209,13 +216,26 @@ Version strings are opaque and are never semantically ordered. Every action kind
 defines its own canonical fields and cacheability rules; a server may reject
 kinds it does not advertise.
 
-Secrets must not appear in an action descriptor. mise's client writes the
-resolved values of the task's `env` entries, of every variable named in
-`cache.env` or `task_config.global_env`, and of every mise variable visible to
-the task (config-level `[vars]` as well as task `vars`) into the descriptor
-verbatim, and uploads it to the remote CAS. `redactions` and `redact = true` are
-not applied. Only tasks that receive `secrets` grants are excluded from caching.
-Keep secret values out of those fields for any remotely cached task, and use
+A value digest is the string `blake3:` followed by the 64-character lowercase
+hexadecimal BLAKE3 hash of the value's UTF-8 bytes. The example's `PROFILE` is
+the digest of `release`. `environment` holds the task's own `env` entries and
+every variable named in `cache.env` or `task_config.global_env`; `vars` holds
+every mise variable visible to the task, from config-level `[vars]` and the
+task's `vars`.
+
+A single-task reference in `run` also carries its `args` (an array of strings)
+and `env` (an object of strings) when they are not empty, such as
+`{ "task": "lint", "args": ["--fix"], "env": { "CI": "1" } }`. These are plain
+values, not value digests.
+
+Secrets must not appear in an action descriptor, which the client uploads to
+the remote CAS. The mise client keeps argument and variable values out of it by
+writing value digests, and does not cache a task that receives `secrets`
+grants. It writes `run` entries, including the `args` and `env` of a task
+reference, and command-input text as they are, without applying `redactions`
+or `redact = true`. Value digests are not salted, so anyone who can read the
+descriptor can test a guessed value against one. Keep secrets out of `run`
+entries and command inputs for any remotely cached task, and use
 `pass_through_env` for credentials.
 
 `source_hash` binds the declared source paths and contents without uploading
@@ -255,14 +275,17 @@ path component and must not be empty, `.`, or `..`, contain a slash or NUL, or
 collide with another node. Absolute symlink targets and targets that escape the
 declared output root must be rejected during restoration. A `..` component is
 only allowed at the start of a target: after a named component, which may itself
-be a symlink, it cannot be checked without resolving the tree.
+be a symlink, it cannot be checked without resolving the tree. The mise client
+also refuses to restore a name that contains a backslash.
 
 The portable metadata set is file contents, directory structure, symbolic links,
-executable state, and the portable permission bits in `mode`. Owners, groups,
-timestamps, devices, sockets, FIFOs, platform ACLs, and extended attributes are
-not restored. Hard links may be restored as independent files. A task result
-that contains an unsupported object is not eligible for remote caching; the
-object is never silently changed.
+executable state, and the portable permission bits in `mode`: the read, write,
+and execute bits for user, group, and other (`0o777`). Setuid, setgid, and
+sticky bits are not recorded by a publisher and are ignored by a reader. Owners,
+groups, timestamps, devices, sockets, FIFOs, platform ACLs, and extended
+attributes are not restored. Hard links may be restored as independent files. A
+task result that contains an unsupported object is not eligible for remote
+caching; the object is never silently changed.
 
 ### Action result
 
@@ -343,9 +366,18 @@ a digest header. Servers may honor `Range` and may return a negotiated
 bytes.
 
 A server that advertises delegated transfers may return
-`307 Temporary Redirect` to a short-lived HTTPS URL. The redirect must grant
-access only to the requested immutable object. Clients must not forward the
-cache service's `Authorization` header to the delegated host.
+`307 Temporary Redirect` to a short-lived URL. The `Location` must be an
+absolute HTTPS URL, or an HTTP URL on a loopback development server. The
+redirect must grant access only to the requested immutable object, and the
+delegated host must answer a plain `GET` with the blob. Clients must not forward
+the cache service's `Authorization` header to the delegated host.
+
+The mise client follows a `307` from a blob read whether or not the server
+advertises `delegated_transfers`. It sends the delegated host a `GET` with none
+of the cache's headers (`Authorization`, `mbx-cache-protocol`,
+`mbx-cache-namespace`, `Accept`), and it follows one redirect per read: a
+redirect from the delegated host fails the read. Each retry of a read asks the
+cache service again, so it gets a fresh URL.
 
 Clients verify the complete uncompressed digest before they use downloaded
 content. A mismatch is a cache miss and produces a visible integrity warning.
@@ -395,7 +427,10 @@ and `If-None-Match: *`. The server returns:
 - `413 Content Too Large` when an advertised limit is exceeded.
 
 The mise client uploads every blob with a single `PUT` and treats a `412`
-response like `204`.
+response like `204`. It sends `Content-Length` and
+`Content-Type: application/octet-stream` for every CAS object, including action
+descriptors, client metadata, and directory objects, so a server cannot tell
+the kind of an object from the upload request.
 
 Large or resumable uploads use an upload session:
 
@@ -438,6 +473,15 @@ result, `409 Conflict` when a different result already owns the action key, or
 `412 Precondition Failed` when the immutable precondition is absent or fails.
 Concurrent valid writers may upload identical CAS data, but only one
 action-result commit wins.
+
+The mise client uploads the action descriptor, the client metadata, and every
+directory object and file blob the result references, each digest once, and then
+commits the action result. It treats `412` on the commit like `204`. Any other
+error status, including `409`, produces a warning and leaves the local cache
+entry in place. When it reads a result, it requires `version` 1, an `action`
+equal to the digest it requested, a `metadata` reference, and an `output_root`
+whenever the metadata lists roots; otherwise it warns and uses the local cache
+only.
 
 Ordinary cache writers do not receive delete permission. Administrative deletion
 uses a separately authorized endpoint and must remove the action-result mapping
@@ -485,6 +529,22 @@ contain sensitive values; see
 - `426 Upgrade Required` is a major-version mismatch.
 - `429 Too Many Requests` and `5xx` responses may be retried with bounded
   exponential backoff and jitter, honoring `Retry-After`.
+- A `3xx` response is valid only as the `307` of a
+  [blob read](#read-a-blob). The mise client fails any other request that gets
+  one, including a direct blob upload: it never sends a request body or the
+  cache's credentials to a redirect target.
+
+`Retry-After` is a number of seconds or an HTTP date. The mise client retries
+`408`, `429`, `5xx`, and network failures such as a timeout up to
+[`http_retries`](/configuration/settings.html#http_retries) times. Before each
+retry it waits for its own backoff or for `Retry-After`, whichever is longer.
+The `Retry-After` waits of one request add up to at most 30 seconds: a response
+that asks for more ends the retries, and the request fails.
+
+The network failures the mise client retries are timeouts, connection errors
+other than a failed DNS lookup, and interrupted response bodies. Its own backoff
+is about 200 ms, 1 s, 4 s, and then 15 s between attempts, each scaled by a
+random factor between 0.5 and 1.
 
 Version 1 does not define an error response body; clients act on the status
 code.

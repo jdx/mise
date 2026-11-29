@@ -53,6 +53,15 @@ pub struct Formula {
     /// because the step vocabulary is large and grows with brew
     #[serde(default)]
     pub post_install_steps: Vec<serde_json::Value>,
+    /// set when mise extracted this metadata from a tap's formula source
+    /// rather than reading published Homebrew API JSON; such metadata has no
+    /// per-tag `variations`
+    #[serde(default)]
+    pub from_tap_source: bool,
+    /// custom `Requirement` classes a tap formula names in `depends_on` that
+    /// mise cannot evaluate, so it does not enforce them
+    #[serde(default)]
+    pub unsupported_requirements: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,6 +98,10 @@ pub struct BottleFile {
     pub cellar: String,
     pub url: String,
     pub sha256: String,
+    /// A tap's own download strategy class, which mise cannot run; the
+    /// bottle is fetched as a GitHub release asset instead
+    #[serde(default)]
+    pub using: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -413,5 +426,16 @@ mod tests {
             github_raw_base(url).as_deref(),
             Some("https://raw.githubusercontent.com/acme/homebrew-tools/HEAD")
         );
+    }
+
+    #[test]
+    fn reads_unsupported_requirements_from_tap_metadata() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "splash",
+            "versions": {"stable": "1"},
+            "unsupported_requirements": ["SplashMacOSRequirement"],
+        }))
+        .unwrap();
+        assert_eq!(formula.unsupported_requirements, ["SplashMacOSRequirement"]);
     }
 }

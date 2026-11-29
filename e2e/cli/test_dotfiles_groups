@@ -185,28 +185,36 @@ EOF
 assert_fail_contains "mise dot apply --yes --force" "conflicting"
 assert "cat $DOTS/app/dot-config/app/themes/dark.toml" "dark"
 
-# An entry must lie inside its group's target.
+# An entry cannot take the place of its group's target, or of a directory
+# that contains it.
 cat <<EOF >mise.toml
 [dotfile_groups.app]
 root = "app"
 target = "~/.config"
 
 [dotfile_groups.app.entries]
-"~/.elsewhere" = { mode = "absent" }
+"~" = { mode = "absent" }
 EOF
-assert_contains "mise dot status 2>&1" "must be inside the group's target"
+assert_contains "mise dot status 2>&1" "must not be the group's target or a directory that contains it"
 
-# Every group names its root, and [dotfiles] entries take no group.
+# A group that leaves root out deploys the directory named after it, and
+# [dotfiles] entries take no group.
+mkdir -p "$DOTS/rootless"
+echo "rootless" >"$DOTS/rootless/.rootlessrc"
+echo "notes" >"$DOTS/rootless/NOTES.md"
 cat <<EOF >mise.toml
 [dotfile_groups.rootless]
+exclude = ["*.md"]
 
 [dotfiles]
 "~/.grouped" = { source = "$DOTS/zsh/.zshrc", group = "zsh" }
 EOF
-assert_contains "mise dot status 2>&1" "root is required"
+assert_not_contains "mise dot status 2>&1" "ignoring group"
 assert_fail "test -e $HOME/.grouped"
 assert_succeed "mise dot apply --yes"
 assert_fail "test -e $HOME/.grouped"
+assert "readlink $HOME/.rootlessrc" "$DOTS/rootless/.rootlessrc"
+assert_fail "test -e $HOME/NOTES.md"
 
 # A walking entry with its own source reads like the group's tree
 # (dot_prefix), and a nested entry's source inside it is not walked too.
@@ -228,7 +236,7 @@ assert "cat $HOME/.config/tool/gen.conf" "gen=$HOME"
 assert_fail "test -e $HOME/.config/tool/gen.tmpl"
 assert_fail "test -e $HOME/tooltree"
 
-# A variant cannot deploy an entry outside its group's target.
+# A variant can deploy an entry outside its group's target,
 cat <<EOF >mise.toml
 [dotfile_groups.app]
 root = "app"
@@ -237,10 +245,20 @@ target = "~/.config"
 [dotfile_groups.app.entries]
 "~/.config/tool.conf" = { mode = "absent", variants = [{ os = "linux", target = "~/.elsewhere" }, { default = true }] }
 EOF
-assert_contains "mise dot status 2>&1" "must be inside the group's target"
-# nor onto the group's target itself
+assert_not_contains "mise dot status 2>&1" "ignoring group"
+# but not onto the group's target itself
 sed -i 's|target = "~/.elsewhere"|target = "~/.config"|' mise.toml
-assert_contains "mise dot status 2>&1" "must be inside the group's target"
+assert_contains "mise dot status 2>&1" "must not be the group's target or a directory that contains it"
+# nor through a template that renders to it
+cat <<EOF >mise.toml
+[dotfile_groups.app]
+root = "app"
+target = "~/.config"
+
+[dotfile_groups.app.entries]
+"~/.config/tool.conf" = { mode = "absent", variants = [{ os = "linux", target = "{{ env.HOME }}/.config" }, { default = true }] }
+EOF
+assert_contains "mise dot status 2>&1" "must not be the group's target or a directory that contains it"
 
 # Removal works under a target whose parent directory is a symlink.
 mkdir -p "$HOME/realcfg" "$DOTS/linked"
@@ -258,6 +276,42 @@ assert "cat $HOME/realcfg/single.conf" "single"
 assert_succeed "mise dot unapply --group linked --yes"
 assert_fail "test -e $HOME/realcfg/single.conf"
 
+# Unapplying a group also drops the per-target record its symlink-each
+# links were tracked by, once none of those links is left.
+mkdir -p "$DOTS/stateful/sub"
+echo "a" >"$DOTS/stateful/a.txt"
+echo "b" >"$DOTS/stateful/sub/b.txt"
+cat <<EOF >mise.toml
+[dotfile_groups.stateful]
+root = "stateful"
+target = "~/.stateful"
+mode = "symlink-each"
+EOF
+assert_succeed "mise dot apply --yes"
+assert "readlink '$HOME/.stateful/sub/b.txt'" "$DOTS/stateful/sub/b.txt"
+assert_contains "grep -l 'group = \"stateful\"' '$MISE_STATE_DIR'/dotfiles/*.toml" "dotfiles/"
+assert_succeed "mise dot unapply --group stateful --yes"
+assert_fail "test -e '$HOME/.stateful/a.txt'"
+assert_fail "grep -l 'group = \"stateful\"' '$MISE_STATE_DIR'/dotfiles/*.toml"
+
+# A link another entry now claims is left in place by the group's unapply, so
+# the record that tracks it stays.
+cat <<EOF >mise.toml
+[dotfile_groups.stateful]
+root = "stateful"
+target = "~/.stateful"
+mode = "symlink-each"
+EOF
+assert_succeed "mise dot apply --yes"
+cat <<EOF >mise.toml
+[dotfiles]
+"~/.stateful/a.txt" = { source = "$DOTS/stateful/a.txt", mode = "symlink" }
+EOF
+assert_succeed "mise dot unapply --group stateful --yes"
+assert "readlink '$HOME/.stateful/a.txt'" "$DOTS/stateful/a.txt"
+assert_fail "test -e '$HOME/.stateful/sub/b.txt'"
+assert_contains "grep -l 'group = \"stateful\"' '$MISE_STATE_DIR'/dotfiles/*.toml" "dotfiles/"
+
 # A declared group that fails to expand keeps its files: they are not
 # orphaned, and a prune leaves them.
 mkdir -p "$DOTS/keep"
@@ -270,7 +324,9 @@ assert_succeed "mise dot apply --yes"
 # schema: invalid
 cat <<EOF >mise.toml
 [dotfile_groups.keep]
+mode = "symlinks"
 EOF
+assert_contains "mise dot status 2>&1" "ignoring group"
 assert_not_contains "mise dot status 2>&1" ".keeprc"
 assert_succeed "mise dot apply --prune --yes"
 assert "readlink $HOME/.keeprc" "$DOTS/keep/.keeprc"

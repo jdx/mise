@@ -163,6 +163,18 @@ UV_PROJECT_ENVIRONMENT = "my.venv"
 python.uv_venv_auto = "create|source"
 ```
 
+mise activates a virtualenv inside the project only when the directory that
+contains `uv.lock` is trusted: a trusted mise config file in it, or
+`mise trust <dir>` (in [paranoid mode](/paranoid.html), a trusted mise config
+file in it). `mise trust` on a parent directory does not count. What trusts
+every config file below a directory does: an entry of
+[`trusted_config_paths`](/configuration/settings.html#trusted_config_paths)
+covers the directory it names and those below it, and a trusted
+[monorepo root](/tasks/monorepo.html) covers a project below it that has a mise
+config file (outside paranoid mode). Otherwise mise warns and leaves the
+virtualenv alone. In safe mode it is never activated. A
+`UV_PROJECT_ENVIRONMENT` outside the project is used either way.
+
 The `uv_create_args` and `python_create_args` options of `_.python.venv` do not
 apply here. To pass arguments when mise creates this environment, set
 `python.uv_venv_create_args`.
@@ -186,11 +198,15 @@ for complete project setups.
 
 The `virtualenv` tool option, such as
 `python = { version = "3.14", virtualenv = ".venv" }`, warns since mise 2026.7.0
-and is removed in 2027.7.0. Use `_.python.venv` instead.
+and is removed in 2027.7.0. Use `_.python.venv` instead. A relative path is
+resolved from the project directory and is activated only when that directory
+is trusted, as for uv projects above. In safe mode a project's `virtualenv`
+option is ignored, and an absolute path applies only when it is set in global
+config.
 
 `python.uv_venv_auto = true` warns since mise 2026.7.0 and is removed in
 2027.7.0. Use `"source"` or `"create|source"`. Besides creating and activating
-the environment, `true` exported `UV_PYTHON` set to only the Python version
+the environment, `true` exports `UV_PYTHON` set to only the Python version
 number; use the `UV_PYTHON` recipe above to point uv at mise's interpreter.
 
 ## How mise installs Python {#precompiled-python-binaries}
@@ -362,7 +378,7 @@ version without a precompiled build):
 python = { version = "3.14", install_env = { PYTHON_CONFIGURE_OPTS = "--enable-optimizations" } }
 ```
 
-Other generic options are described in [tool options](/dev-tools/#tool-options).
+Other generic options are described in [tool options](/dev-tools/tool-options.html).
 
 ## Default packages file <Badge type="danger" text="deprecated" /> {#default-python-packages}
 
@@ -372,7 +388,7 @@ with `pip install` into each new Python version. mise warns about this file from
 2026.11.0 and stops reading it in 2027.11.0. Install Python CLIs with the
 [PyPI backend](/dev-tools/backends/pypi.html) instead, for example
 `"pypi:black" = "latest"`, or use a
-[`postinstall`](/dev-tools/#tool-postinstall-commands) command for packages
+[`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) command for packages
 every Python version needs.
 
 ## Settings

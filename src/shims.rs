@@ -9,7 +9,7 @@ use crate::backend::Backend;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
 use crate::file::display_path;
 use crate::lock_file::LockFile;
-use crate::toolset::{ToolVersion, Toolset};
+use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset};
 use crate::{backend, dirs, env, fake_asdf, file};
 use color_eyre::eyre::{Result, bail, eyre};
 use eyre::WrapErr;
@@ -122,11 +122,10 @@ pub fn task_tool_args_from_env() -> Result<Vec<ToolArg>> {
     serde_json::from_str::<Vec<TaskToolArg>>(&serialized)?
         .into_iter()
         .map(|tool| {
-            let input = tool.version.as_ref().map_or_else(
-                || tool.backend.clone(),
-                |version| format!("{}@{version}", tool.backend),
-            );
-            let mut arg: ToolArg = input.parse()?;
+            let mut arg: ToolArg = match &tool.version {
+                Some(version) => ToolArg::from_parts(&tool.backend, version)?,
+                None => tool.backend.parse()?,
+            };
             if !tool.options.is_empty() {
                 Arc::make_mut(&mut arg.ba).set_opts(Some(tool.options));
             }
@@ -276,7 +275,9 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
     if !bins_by_dir.is_empty() {
         // Locating the mise binary walks PATH, so defer it until a declaration
         // actually needs a shim.
-        let mise_bin = mise_bin_for_shims().absolutize()?.into_owned();
+        let Some(mise_bin) = shim_target()? else {
+            return lazy_bins_error.map_or(Ok(()), Err);
+        };
         let excluded = &Settings::get().shims.exclude;
         // Same in-process serialization as `reshim_for`: a bootstrap write that
         // blocks on the shims file lock would starve a reshim in this process
@@ -488,8 +489,9 @@ pub async fn reshim_for(
         })
         .lock();
 
-    let mise_bin = mise_bin_for_shims();
-    let mise_bin = mise_bin.absolutize()?; // relative paths don't work as shims
+    let Some(mise_bin) = shim_target()? else {
+        return Ok(());
+    };
 
     #[cfg(windows)]
     let shim_mode = effective_shim_mode(&mise_bin);
@@ -639,7 +641,15 @@ async fn add_plugin_shims(shims_dir: &Path, scope: ShimScope) -> Result<()> {
     }
     let mut jset = JoinSet::new();
     let excluded = Settings::get().shims.exclude.clone();
-    for plugin in backend::list() {
+    // A plugin of a tool that `enable_tools` or `disable_tools` excludes keeps its shims, as
+    // other excluded tools do (see `get_desired_shims`).
+    let plugins = backend::list()
+        .into_iter()
+        .chain(backend::list_installed_excluded_by_tool_filters())
+        // A backend resolved earlier in this process can be cached in both lists, and two
+        // tasks writing the same plugin's shims would race.
+        .unique_by(|plugin| plugin.id().to_string());
+    for plugin in plugins {
         let shims_dir = shims_dir.to_path_buf();
         let excluded = excluded.clone();
         jset.spawn(async move {
@@ -836,6 +846,55 @@ fn symlink_target_names_mise(path: &Path) -> Result<bool> {
     }))
 }
 
+/// Whether `path` is one of mise's shims, judged by the file itself. The shims directory can be
+/// a shared one such as `~/.local/bin`, so the directory a file is in does not say.
+///
+/// The native launcher of a `mise generate task-stubs` stub is the same executable as an `exe`
+/// shim. It runs its task, not a tool, so it is not a shim.
+pub fn is_shim_file(path: &Path) -> bool {
+    (is_mise_shim(path, &env::MISE_BIN).unwrap_or(false)
+        || symlink_target_names_mise(path).unwrap_or(false))
+        && !is_task_stub_launcher(path)
+}
+
+/// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
+/// copy of `mise-shim.exe`, which tells its two jobs apart by the stub beside it, named as the
+/// launcher is without its extension. This reads the same file, and only for an `.exe`: no other
+/// shim is a launcher, and a `file`-mode `.cmd` shim has its shell script under that name.
+fn is_task_stub_launcher(path: &Path) -> bool {
+    let is_native = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if !is_native || path.is_symlink() {
+        return false;
+    }
+    // A file that fills the limit is not a stub the launcher can run, so it is not read further.
+    let mut contents = String::new();
+    fs::File::open(path.with_extension(""))
+        .and_then(|stub| stub.take(TASK_STUB_MAX_LEN).read_to_string(&mut contents))
+        .is_ok_and(|len| (len as u64) < TASK_STUB_MAX_LEN)
+        && is_generated_task_stub(&contents)
+}
+
+/// More bytes than a task stub the native launcher can run has. The launcher starts
+/// `<mise-bin> run <task>`, and a Windows command line holds 32,767 UTF-16 units. One unit is at
+/// most three bytes of UTF-8 in the stub, or four for a `'` the stub writes as `'\''`. The rest
+/// of the stub is under a hundred bytes.
+const TASK_STUB_MAX_LEN: u64 = 4 * 32_767 + 1024;
+
+/// Whether `contents` is a stub `mise generate task-stubs` wrote.
+pub fn is_generated_task_stub(contents: &str) -> bool {
+    let mut lines = contents.lines();
+    matches!(lines.next(), Some("#!/bin/sh"))
+        && matches!(lines.next(), Some("# generated by mise task-stubs"))
+        && lines
+            .next()
+            .and_then(|line| line.strip_prefix("exec "))
+            .and_then(|line| line.strip_suffix(" \"$@\""))
+            .is_some_and(|line| line.contains(" run "))
+        && lines.next().is_none()
+}
+
 fn is_mise_shim(path: &Path, mise_bin: &Path) -> Result<bool> {
     let dedicated = path.parent().is_some_and(is_dedicated_shims_dir);
     is_mise_shim_in(path, mise_bin, dedicated)
@@ -1009,7 +1068,9 @@ pub fn ensure_command_wrapper_shims(config: &Config, ts: &Toolset) -> Result<()>
     if wrappers.is_empty() {
         return Ok(());
     }
-    let mise_bin = mise_bin_for_shims().absolutize()?.into_owned();
+    let Some(mise_bin) = shim_target()? else {
+        return Ok(());
+    };
     let shims = wrappers
         .keys()
         .flat_map(|name| platform_shim_names(&mise_bin, name))
@@ -1022,16 +1083,30 @@ pub fn ensure_command_wrapper_shims(config: &Config, ts: &Toolset) -> Result<()>
     Ok(())
 }
 
+/// Wrappers defined by tracked configs outside the current directory.
+struct TrackedWrappers {
+    wrappers: IndexMap<String, crate::config::CommandWrapper>,
+    /// A tracked config whose wrappers could not be read: one this process does not trust, or
+    /// one that fails to load. It may want any wrapper, so none may be removed.
+    unknown: Option<PathBuf>,
+}
+
 /// Wrappers defined by tracked configs outside the current directory. Explicit
 /// `[wrappers]` are read per file. The built-in rust wrapper looks at the tool
 /// requests of every config together, since `mr-boxington` may be declared in a
 /// different file (e.g. globally) than `rust`. A tracked config that fails to
-/// load is skipped: it must not break a reshim run from somewhere else.
+/// load is skipped: it must not break a reshim run from somewhere else. It is
+/// reported as `unknown` instead.
 async fn tracked_command_wrappers(
     config: &Config,
     current_requests: Vec<&crate::toolset::ToolRequest>,
-) -> Result<IndexMap<String, crate::config::CommandWrapper>> {
-    let tracked = config.get_tracked_config_files().await?;
+) -> Result<TrackedWrappers> {
+    let tracked = config.get_tracked_config_files_and_unread().await?;
+    let mut unknown = tracked
+        .unread
+        .into_iter()
+        .find(|path| !config.config_files.contains_key(path));
+    let tracked = tracked.files;
     let mut out = IndexMap::new();
     let mut request_sets = vec![];
     for (path, cf) in &tracked {
@@ -1041,13 +1116,19 @@ async fn tracked_command_wrappers(
         let one: ConfigMap = std::iter::once((path.clone(), cf.clone())).collect();
         match load_command_wrappers(&one, std::iter::empty()) {
             Ok(wrappers) => out.extend(wrappers),
-            Err(err) => debug!("skipping wrappers of {}: {err:#}", display_path(path)),
+            Err(err) => {
+                debug!("skipping wrappers of {}: {err:#}", display_path(path));
+                unknown.get_or_insert_with(|| path.clone());
+            }
         }
         // Tools may fail to resolve here (e.g. templates that need that
         // project's env); the explicit wrappers above are kept regardless.
         match cf.to_tool_request_set() {
-            Ok(set) => request_sets.push(set),
-            Err(err) => debug!("ignoring tools of {}: {err:#}", display_path(path)),
+            Ok(set) => request_sets.push((path, set)),
+            Err(err) => {
+                debug!("ignoring tools of {}: {err:#}", display_path(path));
+                unknown.get_or_insert_with(|| path.clone());
+            }
         }
     }
     // `add_rust_wrapper` decides per toolset, so judge each project's own `rust`; only the
@@ -1063,17 +1144,26 @@ async fn tracked_command_wrappers(
         .chain(
             request_sets
                 .iter()
-                .flat_map(|set| set.tools.values().flatten()),
+                .flat_map(|(_, set)| set.tools.values().flatten()),
         )
         .find(|tool| is_mbx(tool) && tool.is_os_supported());
-    for set in &request_sets {
+    for (path, set) in &request_sets {
         let own: Vec<&crate::toolset::ToolRequest> = set.tools.values().flatten().collect();
         let requests = own.iter().copied().chain(mbx_request);
+        // Its `mr-boxington` may come from a config this process cannot see, so
+        // whether it wants `cargo` is unknown.
         if let Err(err) = crate::config::command_wrapper::add_rust_wrapper(&mut out, requests) {
-            debug!("skipping tracked rust wrapper: {err:#}");
+            debug!(
+                "skipping tracked rust wrapper of {}: {err:#}",
+                display_path(path)
+            );
+            unknown.get_or_insert_with(|| (*path).clone());
         }
     }
-    Ok(out)
+    Ok(TrackedWrappers {
+        wrappers: out,
+        unknown,
+    })
 }
 
 async fn sync_command_wrapper_shims(
@@ -1091,15 +1181,15 @@ async fn sync_command_wrapper_shims(
     // behind for a project that is not active falls through to the next PATH
     // entry. Only wrapper names matter here, so the first definition wins.
     validate_wrapper_names(wrappers.keys())?;
-    for (name, wrapper) in tracked_command_wrappers(
+    let tracked = tracked_command_wrappers(
         config,
         ts.versions
             .values()
             .flat_map(|versions| &versions.requests)
             .collect(),
     )
-    .await?
-    {
+    .await?;
+    for (name, wrapper) in tracked.wrappers {
         if wrappers.contains_key(&name) {
             continue;
         }
@@ -1168,6 +1258,19 @@ async fn sync_command_wrapper_shims(
         if let Err(err) = staging.close() {
             warn!("failed to remove wrapper staging directory: {err}");
         }
+    }
+    // A project this process cannot read may be running one of the wrappers it
+    // does not know about: a reshim from another directory, or by a process that
+    // does not share the trust given to that project through
+    // `MISE_TRUSTED_CONFIG_PATHS`, used to delete a running task's `cargo`.
+    // Leaving an unwanted wrapper costs nothing, since a project without it
+    // skips the shim, so keep them all until every tracked config can be read.
+    if let Some(path) = &tracked.unknown {
+        debug!(
+            "keeping every command wrapper: the wrappers of {} are unknown",
+            display_path(path)
+        );
+        return Ok(());
     }
     for shim in actual.difference(&desired) {
         let path = wrappers_dir.join(shim);
@@ -1280,24 +1383,32 @@ pub fn validate_wrapper_names<'a>(names: impl IntoIterator<Item = &'a String>) -
 
 /// The mise executable to re-invoke from a subprocess.
 ///
-/// `current_exe()` is the path mise was launched through on some platforms (macOS), so when a tool
-/// shim triggered the run it names the shim (`jq`), not mise. Fall back to the real mise then.
+/// [`env::MISE_BIN`] already follows a tool shim's link back to mise. A shim it cannot follow (a
+/// Windows hardlink) still names the tool, so look for mise on PATH then.
 pub fn running_mise_bin() -> PathBuf {
-    let is_mise = |p: &Path| {
-        p.file_name()
-            .is_some_and(|n| env::is_mise_binary(&n.to_string_lossy()))
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if is_mise(&exe) {
-            return exe;
-        }
-        // Unix tool shims are symlinks to mise, so resolving one finds it even when no mise is on PATH.
-        let resolved = file::canonicalize_or_self(&exe);
-        if is_mise(&resolved) {
-            return resolved;
-        }
+    let mise_bin = env::MISE_BIN.clone();
+    if env::is_mise_path(&mise_bin) {
+        return mise_bin;
     }
     mise_bin_for_shims()
+}
+
+/// The mise executable to write shims for, made absolute (a relative shim target does not
+/// work), or `None` after a warning when that is not mise.
+///
+/// Every shim runs this path, so a target that is not mise breaks every command at once: a tool
+/// shim as the target makes each shim a link to itself (#15742). Leaving the shims as they are
+/// is better than that.
+fn shim_target() -> Result<Option<PathBuf>> {
+    let mise_bin = mise_bin_for_shims().absolutize()?.into_owned();
+    if env::is_mise_path(&mise_bin) {
+        return Ok(Some(mise_bin));
+    }
+    warn!(
+        "not writing shims: {} is not the mise executable; put mise on PATH and run `mise reshim`",
+        display_path(&mise_bin)
+    );
+    Ok(None)
 }
 
 /// Resolve the mise executable that Unix symlink shims should target.
@@ -1912,8 +2023,141 @@ async fn get_desired_shims(
 ) -> Result<HashSet<String>> {
     let _mise_bin = mise_bin; // used on Windows only
     let mut shims = HashSet::new();
-    for (t, tv) in toolset.list_installed_versions(config).await? {
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    // `enable_tools` and `disable_tools` narrow what this process uses, often only through an
+    // environment variable, but the shims directory serves every process. A tool they exclude
+    // keeps its shims while it is installed, as another project's tools do (#14277, #16069).
+    let mut installed = toolset.list_installed_versions(config).await?;
+    installed.extend(toolset.list_installed_versions_excluded_by_tool_filters()?);
+    for (t, tv) in installed {
+        // The listing names the user's copy of a version installed in both
+        // directories, and the system shims still need its system copy.
+        let tv = match scope {
+            ShimScope::System => {
+                crate::toolset::system_copy_of(&tv, &system_installs).unwrap_or(tv)
+            }
+            ShimScope::User | ShimScope::Both => tv,
+        };
         if !shim_scope_contains_install(scope, &tv.install_path()) {
+            continue;
+        }
+        let bins = list_tool_bins(config, t.clone(), &tv)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Error listing bin paths for {}: {:#}", tv, e);
+                Vec::new()
+            });
+        shims.extend(
+            bins.into_iter()
+                .flat_map(|b| platform_shim_names(_mise_bin, &b)),
+        );
+    }
+    // A `path:` version is an external directory, so it has no install directory for the
+    // listing above to find. Its bins still need shims. Reshim prunes every shim it cannot
+    // account for, so tracked configs outside the current directory count too: a reshim from
+    // project B must not delete the shims of project A's `path:` tools.
+    // Loaded configs count as well as tracked ones: `Toolset::merge` keeps one entry per
+    // backend, so a project's `path:` entry can hide the global config's for the same tool.
+    let mut path_versions = toolset.list_current_versions();
+    let tracked = config
+        .get_tracked_config_files()
+        .await
+        .wrap_err("failed to load tracked configs for path: shims")?;
+    let config_files = config.config_files.iter().chain(
+        tracked
+            .iter()
+            .filter(|(path, _)| !config.config_files.contains_key(*path)),
+    );
+    // Safe mode also ignores every project alias of a tool that global config declares
+    // (see `load_aliases`), so those fall back to the global alias.
+    let global_tools: BTreeSet<String> = if Settings::safe_mode() {
+        config_files
+            .clone()
+            .filter(|(path, _)| crate::config::is_global_config(path))
+            .flat_map(|(_, cf)| cf.tool_backends())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    for (path, cf) in config_files {
+        // A tool whose version uses a template (such as `{{ vars.x }}`) may need the project's
+        // own context; keep the tools that do not, so their shims survive.
+        let set = match cf
+            .to_tool_request_set()
+            .or_else(|_| cf.to_tool_request_set_skipping_templated())
+        {
+            Ok(set) => set,
+            Err(err) => {
+                debug!("ignoring tools of {}: {err:#}", display_path(path));
+                continue;
+            }
+        };
+        let file_aliases = cf.aliases().ok();
+        for request in set.tools.values().flatten() {
+            // An alias such as `node = "local"` can stand for a `path:` version.
+            // A path from a config-level alias is not the request file's to name: the global
+            // config's alias stays valid in safe mode even when a project selects it.
+            let mut global_alias = false;
+            let request = match request {
+                crate::toolset::ToolRequest::Version { version, .. } => request
+                    .backend()
+                    .ok()
+                    .and_then(|b| {
+                        // The project's own aliases first: they are not in the current config.
+                        let own = file_aliases
+                            .as_ref()
+                            .and_then(|a| a.get(&b.ba().short))
+                            .and_then(|a| a.versions.get(version))
+                            .cloned()
+                            // Safe mode ignores a project's `path:` alias (see `load_aliases`),
+                            // so the global alias of the same name applies instead.
+                            .filter(|v| {
+                                !(Settings::safe_mode()
+                                    && !crate::config::is_global_config(path)
+                                    && (global_tools.contains(&b.ba().short)
+                                        || crate::config::config_file::is_path_version(v)))
+                            });
+                        global_alias = own.is_none();
+                        own.or_else(|| config.resolve_static_alias(&b, version).ok().flatten())
+                    })
+                    .filter(|v| v.starts_with("path:"))
+                    // Parsed against the request's source, so `~` and relative paths follow
+                    // that config rather than the current directory.
+                    .and_then(|v| {
+                        crate::toolset::ToolRequest::new(
+                            request.ba().clone(),
+                            &v,
+                            request.source().clone(),
+                        )
+                        .ok()
+                    })
+                    .and_then(|r| match r {
+                        // Keep the original request's options and lockfile scope.
+                        crate::toolset::ToolRequest::Path { path, .. } => {
+                            Some(request.to_path(path))
+                        }
+                        _ => None,
+                    }),
+                crate::toolset::ToolRequest::Path { .. } => Some(request.clone()),
+                _ => None,
+            };
+            let Some(request) = request else { continue };
+            if request.is_os_supported()
+                && (global_alias || !request.ignored_in_safe_mode())
+                && !crate::backend::is_disabled_backend_type(&request.ba().backend_type())
+                && let Ok(backend) = request.backend()
+            {
+                let tv = ToolVersion::new(request.clone(), request.version());
+                path_versions.push((backend, tv));
+            }
+        }
+    }
+    for (t, tv) in path_versions {
+        if !matches!(tv.request, crate::toolset::ToolRequest::Path { .. })
+            || !shim_scope_contains_request(scope, &tv.request)
+            // The current toolset is not filtered by `disable_backends`.
+            || crate::backend::is_disabled_backend_type(&tv.request.ba().backend_type())
+        {
             continue;
         }
         let bins = list_tool_bins(config, t.clone(), &tv)
@@ -2101,6 +2345,16 @@ pub async fn err_no_version_set(
     tvs: Vec<ToolVersion>,
 ) -> Result<PathBuf> {
     if tvs.is_empty() {
+        // A shim left over from an older version: the configured tool may now ship the
+        // executable under another name, which is more useful to say than "invalid shim".
+        if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
+            return Err(eyre!(msg));
+        }
+        if is_active_command_wrapper(bin_name) {
+            return Err(eyre!(
+                reentered_wrapper_message(config, &ts, bin_name).await
+            ));
+        }
         bail!(
             "{bin_name} is not a valid shim. This likely means you uninstalled a tool and the shim does not point to anything. Run `mise use <TOOL>` to reinstall the tool."
         );
@@ -2113,18 +2367,18 @@ pub async fn err_no_version_set(
         .filter(|t| missing_plugins.contains(t.ba()))
         .collect_vec();
     if missing_tools.is_empty() {
-        if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name) {
+        let lacks = active_version_lacks_bin_message(&ts, bin_name, &missing_plugins, &tvs);
+        // Naming the installed version that does provide the executable beats a generic hint.
+        if let Some(msg) = lacks.as_ref().filter(|m| m.contains("is provided by:")) {
+            return Err(eyre!(msg.clone()));
+        }
+        if let Some(msg) = unavailable_configured_tool_message(config, &ts, bin_name).await {
             return Err(eyre!(msg));
         }
-        if let Some(msg) = active_version_lacks_bin_message(&ts, bin_name, &missing_plugins, &tvs) {
+        if let Some(msg) = lacks {
             return Err(eyre!(msg));
         }
-        let mut msg = format!("No version is set for shim: {bin_name}\n");
-        msg.push_str("Set a global default version with one of the following:\n");
-        for tv in tvs {
-            msg.push_str(&format!("mise use -g {}@{}\n", tv.ba(), tv.version));
-        }
-        Err(eyre!(msg.trim().to_string()))
+        Err(eyre!(no_version_message(bin_name, &tvs)))
     } else {
         let mut msg = format!(
             "Tool{} not installed for shim: {}\n",
@@ -2137,6 +2391,188 @@ pub async fn err_no_version_set(
         msg.push_str("Install all missing tools with: mise install\n");
         Err(eyre!(msg.trim().to_string()))
     }
+}
+
+/// Why a wrapped command has nothing to run once its wrapper's command calls it again.
+///
+/// While a wrapper runs, its own shim skips it (`ACTIVE_WRAPPERS_ENV`), so the command has to come
+/// from a tool or from further down PATH. When neither has it, "not a valid shim" blames an
+/// uninstalled tool, but the shim is the wrapper's and is still wanted (#16017).
+async fn reentered_wrapper_message(config: &Arc<Config>, ts: &Toolset, bin_name: &str) -> String {
+    let wrapper = load_command_wrappers(&config.config_files, std::iter::empty())
+        .ok()
+        .and_then(|wrappers| {
+            wrappers
+                .into_iter()
+                .find(|(name, _)| same_command_name(name, bin_name))
+        });
+    let mut msg = match &wrapper {
+        Some((name, wrapper)) => {
+            let source = crate::config::command_wrapper_source(&config.config_files, name)
+                .ok()
+                .flatten()
+                .map(|path| format!(" in {}", display_path(path)))
+                .unwrap_or_default();
+            format!(
+                "[wrappers.{name}]{source} runs `{}`, which ran {bin_name} again",
+                wrapper.command()
+            )
+        }
+        None => format!("the command wrapper for {bin_name} ran {bin_name} again"),
+    };
+    // Only installed versions reach `tvs`, and a configured version that may provide the command
+    // keeps the shim from falling back to PATH, so name it rather than deny it exists.
+    let missing = ts
+        .list_missing_versions(config)
+        .await
+        .into_iter()
+        .filter(|tv| {
+            tv.ba().matches_bin_name(bin_name)
+                || crate::registry::REGISTRY
+                    .get(&tv.ba().short)
+                    .is_some_and(|tool| tool.provides_bin(bin_name))
+        })
+        .map(|tv| format!("{}@{}", tv.ba(), tv.version))
+        .collect_vec();
+    if !missing.is_empty() {
+        msg.push_str(&format!(
+            ", but {} is not installed.\nInstall it with: mise install",
+            missing.join(", ")
+        ));
+        return msg;
+    }
+    msg.push_str(&format!(
+        ", but no configured tool provides {bin_name} and there is no other {bin_name} on PATH."
+    ));
+    let settings = Settings::get();
+    let enable_tools = settings.enable_tools();
+    let disable_tools = settings.disable_tools();
+    let filtered = crate::registry::REGISTRY
+        .values()
+        .unique_by(|rt| rt.short)
+        .filter(|rt| rt.short == bin_name || rt.provides_bin(bin_name))
+        .map(|rt| rt.short.to_string())
+        .filter(|short| {
+            !crate::registry::tool_enabled(enable_tools.as_ref(), &disable_tools, short)
+        })
+        .collect_vec();
+    if !filtered.is_empty() {
+        // enable_tools is authoritative when set, so it is the list that left the tool out.
+        let reason = if enable_tools.is_some() {
+            "is not in enable_tools"
+        } else {
+            "is in disable_tools"
+        };
+        msg.push_str(&format!(
+            "\n{} {reason}, so mise does not install it.",
+            filtered.join(", ")
+        ));
+    }
+    let name = wrapper.as_ref().map_or(bin_name, |(name, _)| name.as_str());
+    msg.push_str(&format!(
+        "\nPut a {bin_name} on PATH for the wrapper to run, or remove [wrappers.{name}]."
+    ));
+    msg
+}
+
+/// The installed version a shim without a configured version should use or suggest: the
+/// backend's own latest installed version of the first tool that provides the executable,
+/// or that tool's last listed version when the backend names none among `tvs`. Ordering is
+/// the backend's call; versions are not assumed to be semver.
+fn preferred_installed_version(tvs: &[ToolVersion]) -> Option<&ToolVersion> {
+    let first = tvs.first()?;
+    let same_tool = tvs.iter().filter(|tv| tv.ba() == first.ba()).collect_vec();
+    let latest = first
+        .backend()
+        .ok()
+        .and_then(|b| b.latest_installed_version(None).ok().flatten());
+    latest
+        .and_then(|v| {
+            same_tool
+                .iter()
+                .find(|tv| tv.version == v || tv.tv_pathname() == v)
+                .copied()
+        })
+        .or_else(|| same_tool.last().copied())
+}
+
+/// One line that names the fix, using an installed version. `--verbose` adds every installed
+/// version that provides the executable.
+fn no_version_message(bin_name: &str, tvs: &[ToolVersion]) -> String {
+    let Some(tv) = preferred_installed_version(tvs) else {
+        return format!("No version is set for shim: {bin_name}");
+    };
+    let (ba, version) = (tv.ba(), &tv.version);
+    let mut msg = format!(
+        "No version is set for shim: {bin_name}. Run `mise use -g {ba}@{version}` to set a default, or `mise x {ba}@{version} -- {bin_name}` to run it once."
+    );
+    if Settings::get().verbose {
+        msg.push_str("\nInstalled versions that provide it:");
+        for tv in tvs {
+            msg.push_str(&format!("\n  {}@{}", tv.ba(), tv.version));
+        }
+        msg.push_str(
+            "\nTo run the latest installed version without configuring one, set `shims.fallback_to_installed = true`.",
+        );
+    }
+    msg
+}
+
+/// With `shims.fallback_to_installed`, the executable of the preferred installed version of a tool
+/// that no config mentions. A tool a config does select is never substituted: a missing or
+/// mismatched configured version must still fail, not run something nobody chose.
+pub async fn installed_fallback_bin(
+    config: &Arc<Config>,
+    ts: &mut Toolset,
+    tvs: &[ToolVersion],
+    shim_name: &str,
+    bin_name: &str,
+) -> Result<Option<PathBuf>> {
+    if !Settings::get().shims.fallback_to_installed {
+        return Ok(None);
+    }
+    // A configured tool that is named like the command owns it, even when its version is missing
+    // and another installed tool (Node for a pinned npm) also ships the executable.
+    if ts
+        .versions
+        .keys()
+        .any(|ba| ba.matches_bin_name(shim_name) || ba.matches_bin_name(bin_name))
+    {
+        return Ok(None);
+    }
+    let unconfigured = tvs
+        .iter()
+        .filter(|tv| !ts.versions.keys().any(|ba| ba.short == tv.ba().short))
+        .cloned()
+        .collect_vec();
+    let Some(tv) = preferred_installed_version(&unconfigured).cloned() else {
+        return Ok(None);
+    };
+    let backend = tv.backend()?;
+    // Run the documented latest or nothing: when the backend's latest installed version lacks the
+    // executable, `preferred_installed_version` picked another one, which nobody chose.
+    // The install directory name counts too: a ref install is `ref:main` in `tv.version` but
+    // `ref-main` on disk, where the backend reads its latest from.
+    let latest = backend.latest_installed_version(None).ok().flatten();
+    let dir_name = tv.tv_pathname();
+    if latest.as_deref() != Some(tv.version.as_str())
+        && latest.as_deref() != Some(dir_name.as_str())
+    {
+        return Ok(None);
+    }
+    let bin = backend_which_shim(backend.as_ref(), config, &tv, shim_name, bin_name).await?;
+    if let Some(bin) = &bin {
+        // Put the chosen version in the toolset so the child gets its environment and PATH.
+        let mut tvl = ToolVersionList::new(tv.request.ba().clone(), ToolSource::Argument);
+        tvl.requests.push(tv.request.clone());
+        tvl.versions.push(tv.clone());
+        ts.versions.insert(tv.request.ba().clone(), tvl);
+        debug!(
+            "shim[{bin_name}] no version configured, using installed {tv} (shims.fallback_to_installed): {}",
+            display_path(bin)
+        );
+    }
+    Ok(bin)
 }
 
 /// A config selects a version of the tool that is installed but does not provide `bin_name`, while
@@ -2199,7 +2635,26 @@ fn active_version_lacks_bin_message(
     Some(msg)
 }
 
-pub fn unavailable_configured_tool_message(
+/// Executables a version's bin dirs hold on disk. `None` when a listing failed, which says nothing
+/// about what the version ships.
+async fn offered_bins(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+) -> Option<BTreeSet<String>> {
+    let mut bins = BTreeSet::new();
+    for dir in backend.list_bin_paths(config, tv).await.ok()? {
+        // Backends list candidate dirs; one that does not exist holds nothing, unlike one that
+        // cannot be read.
+        if dir.parent().is_none() || !dir.exists() {
+            continue;
+        }
+        bins.extend(list_executables_in_dir(&dir).ok()?);
+    }
+    Some(bins)
+}
+
+pub async fn unavailable_configured_tool_message(
     config: &Arc<Config>,
     ts: &Toolset,
     bin_name: &str,
@@ -2210,10 +2665,59 @@ pub fn unavailable_configured_tool_message(
         .filter(|(backend, tv)| {
             tv.ba().matches_bin_name(bin_name) && backend.is_version_installed(config, tv, true)
         })
-        .map(|(_, tv)| tv)
         .collect_vec();
     if versions.is_empty() {
         return None;
+    }
+
+    // Other executables beside a missing one point at a rename (an upstream rename, a registry
+    // alias), where reinstalling yields the same install. The files on disk cannot tell that from
+    // a damaged install, so the message names both rather than promising either.
+    let mut reinstall = vec![];
+    let mut lacking = vec![];
+    for (backend, tv) in versions {
+        match offered_bins(config, &backend, &tv).await {
+            Some(bins) if !bins.is_empty() && !offers_bin(&bins, bin_name) => {
+                lacking.push((tv, bins));
+            }
+            _ => reinstall.push(tv),
+        }
+    }
+
+    if reinstall.is_empty() {
+        let mut msg = String::new();
+        for (tv, bins) in &lacking {
+            msg.push_str(&format!(
+                "{}@{} does not provide {bin_name} (it provides: {})\n",
+                tv.ba(),
+                tv.version,
+                bins.iter().join(", ")
+            ));
+        }
+        let others = ts
+            .list_rtvs_with_bin(config, bin_name)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tv| format!("{}@{}", tv.ba(), tv.version))
+            .collect_vec();
+        if !others.is_empty() {
+            msg.push_str(&format!(
+                "{bin_name} is provided by: {}\n",
+                others.join(", ")
+            ));
+            msg.push_str("Switch to a version that provides it, or if the install is damaged, restore it with:\n");
+        } else {
+            msg.push_str("If the install is damaged, restore it with:\n");
+        }
+        for (tv, _) in &lacking {
+            msg.push_str(&format!(
+                "mise install --force {}@{}\n",
+                tv.ba(),
+                tv.version
+            ));
+        }
+        return Some(msg.trim().to_string());
     }
 
     let mut msg = format!("No executable found for configured tool: {bin_name}\n");
@@ -2221,7 +2725,7 @@ pub fn unavailable_configured_tool_message(
         "The installed version does not provide this executable with its current backend metadata.\n",
     );
     msg.push_str("Reinstall it with:\n");
-    for tv in versions {
+    for tv in reinstall {
         msg.push_str(&format!(
             "mise install --force {}@{}\n",
             tv.ba(),
@@ -2229,6 +2733,15 @@ pub fn unavailable_configured_tool_message(
         ));
     }
     Some(msg.trim().to_string())
+}
+
+/// Whether an executable the install offers answers to `bin_name` the way the real lookup does:
+/// an explicit extension must match exactly, a bare name also matches its Windows extensions.
+fn offers_bin(bins: &BTreeSet<String>, bin_name: &str) -> bool {
+    file::executable_names(bin_name).iter().any(|name| {
+        bins.iter()
+            .any(|b| shim_filename_key(b.clone()) == shim_filename_key(name.clone()))
+    })
 }
 
 /// `mise install <tool>` deliberately writes to no config file, so the tool's
@@ -2601,9 +3114,126 @@ mod tests {
             ts.versions.insert(ba, tvl);
         }
 
-        let msg = unavailable_configured_tool_message(&config, &ts, "codex").unwrap();
+        let msg = unavailable_configured_tool_message(&config, &ts, "codex")
+            .await
+            .unwrap();
         assert!(msg.contains("mise install --force codex@1.0.0"));
         assert!(!msg.contains("node@1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_message_skips_reinstall_when_version_ships_other_bins() {
+        let config = Config::get().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut ts = Toolset::new(ToolSource::Argument);
+
+        let ba = Arc::new(BackendArg::from("codex"));
+        let request = ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request.clone(), "1.0.0".into());
+        let install_path = temp.path().join("codex");
+        let bin_dir = install_path.join("bin");
+        file::create_dir_all(&bin_dir).unwrap();
+        let renamed = bin_dir.join(if cfg!(windows) { "dekit.exe" } else { "dekit" });
+        fs::write(&renamed, "").unwrap();
+        file::make_executable(&renamed).unwrap();
+        tv.install_path = Some(install_path);
+
+        let mut tvl = ToolVersionList::new(ba.clone(), ToolSource::Argument);
+        tvl.requests.push(request);
+        tvl.versions.push(tv);
+        ts.versions.insert(ba, tvl);
+
+        let msg = unavailable_configured_tool_message(&config, &ts, "codex")
+            .await
+            .unwrap();
+        assert!(!msg.contains("No executable found"), "{msg}");
+        assert!(msg.contains("does not provide codex"), "{msg}");
+        assert!(msg.contains("dekit"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_message_keeps_reinstall_when_version_ships_the_bin() {
+        let config = Config::get().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut ts = Toolset::new(ToolSource::Argument);
+
+        let ba = Arc::new(BackendArg::from("codex"));
+        let request = ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request.clone(), "1.0.0".into());
+        let install_path = temp.path().join("codex");
+        let bin_dir = install_path.join("bin");
+        file::create_dir_all(&bin_dir).unwrap();
+        for name in ["codex", "dekit"] {
+            let bin = bin_dir.join(if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            });
+            fs::write(&bin, "").unwrap();
+            file::make_executable(&bin).unwrap();
+        }
+        tv.install_path = Some(install_path);
+
+        let mut tvl = ToolVersionList::new(ba.clone(), ToolSource::Argument);
+        tvl.requests.push(request);
+        tvl.versions.push(tv);
+        ts.versions.insert(ba, tvl);
+
+        // The bin is on disk, so the failure is not a rename and a reinstall is the advice.
+        let msg = unavailable_configured_tool_message(&config, &ts, "codex")
+            .await
+            .unwrap();
+        assert!(msg.contains("mise install --force codex@1.0.0"), "{msg}");
+        assert!(!msg.contains("does not provide codex"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn stale_shim_for_renamed_bin_names_what_the_version_provides() {
+        let config = Config::get().await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut ts = Toolset::new(ToolSource::Argument);
+
+        let ba = Arc::new(BackendArg::from("codex"));
+        let request = ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request.clone(), "1.0.0".into());
+        let install_path = temp.path().join("codex");
+        let bin_dir = install_path.join("bin");
+        file::create_dir_all(&bin_dir).unwrap();
+        let renamed = bin_dir.join(if cfg!(windows) { "dekit.exe" } else { "dekit" });
+        fs::write(&renamed, "").unwrap();
+        file::make_executable(&renamed).unwrap();
+        tv.install_path = Some(install_path);
+
+        let mut tvl = ToolVersionList::new(ba.clone(), ToolSource::Argument);
+        tvl.requests.push(request);
+        tvl.versions.push(tv);
+        ts.versions.insert(ba, tvl);
+
+        // No installed version provides the bin, so the shim has no providers at all.
+        let err = err_no_version_set(&config, ts, "codex", vec![])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not provide codex"), "{err}");
+        assert!(!err.contains("No executable found"), "{err}");
+    }
+
+    #[test]
+    fn no_version_message_is_one_line_without_installed_versions() {
+        let msg = no_version_message("rg", &[]);
+        assert_eq!(msg, "No version is set for shim: rg");
+    }
+
+    #[tokio::test]
+    async fn no_version_message_names_an_installed_version_on_one_line() {
+        let _config = Config::get().await.unwrap();
+        let ba = Arc::new(BackendArg::from("gh"));
+        let request = ToolRequest::new(ba, "1.0.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".into());
+        let msg = no_version_message("gh", &[tv]);
+        assert_eq!(msg.lines().count(), 1, "{msg}");
+        assert!(msg.contains("`mise use -g gh@1.0.0`"), "{msg}");
+        assert!(msg.contains("`mise x gh@1.0.0 -- gh`"), "{msg}");
     }
 
     #[tokio::test]
@@ -3179,6 +3809,60 @@ mod tests {
         std::os::unix::fs::symlink(&mise_bin, &dispatcher).unwrap();
         assert!(is_mise_shim_in(&dispatcher, &mise_bin, true).unwrap());
         assert!(is_current_owned_mise_shim(&dispatcher, &mise_bin).unwrap());
+    }
+
+    #[test]
+    fn a_task_stub_launcher_is_not_a_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a generated shell shim starts with and what a native one holds, so the file reads
+        // as a shim on every platform.
+        let mut shim = GENERATED_SHELL_SHIM_HEADER.as_bytes().to_vec();
+        shim.extend_from_slice(NATIVE_SHIM_MARKER);
+        let launcher = dir.path().join("build.exe");
+        fs::write(&launcher, &shim).unwrap();
+        assert!(is_shim_file(&launcher));
+
+        // A file beside it that mise did not generate does not make it a launcher.
+        let stub = dir.path().join("build");
+        fs::write(&stub, "#!/bin/sh\nexec mise run build \"$@\"\n").unwrap();
+        assert!(is_shim_file(&launcher));
+
+        let generated = "#!/bin/sh\n# generated by mise task-stubs\nexec mise run build \"$@\"\n";
+        fs::write(&stub, generated).unwrap();
+        assert!(!is_shim_file(&launcher));
+
+        // The stub is for the launcher named as it is, and no other file in the directory.
+        let other = dir.path().join("test.exe");
+        fs::write(&other, &shim).unwrap();
+        assert!(is_shim_file(&other));
+
+        // Only an `.exe` is a launcher. A `file`-mode shim keeps its shell script under the name
+        // a stub would have.
+        let cmd = dir.path().join("build.cmd");
+        fs::write(&cmd, &shim).unwrap();
+        assert!(is_shim_file(&cmd));
+
+        // A long path to mise makes a long stub, which the launcher reads all the same.
+        let long = "m".repeat(SHIM_SCRIPT_INSPECTION_LIMIT as usize);
+        let long_path = generated.replace("exec mise", &format!("exec {long}"));
+        fs::write(&stub, long_path).unwrap();
+        assert!(!is_shim_file(&launcher));
+
+        // Only the start of the file is read, and no stub the launcher can run is that long.
+        let limit = TASK_STUB_MAX_LEN as usize;
+        let long = "m".repeat(limit);
+        let too_long = generated.replace("exec mise", &format!("exec {long}"));
+        assert!(is_generated_task_stub(&too_long));
+        fs::write(&stub, too_long).unwrap();
+        assert!(is_shim_file(&launcher));
+
+        // A file that reads as a stub only because the read stopped there is not one.
+        let fill = "m".repeat(limit - generated.len());
+        let cut_short = generated.replace("exec mise", &format!("exec mise{fill}"));
+        assert_eq!(cut_short.len(), limit);
+        assert!(is_generated_task_stub(&cut_short));
+        fs::write(&stub, format!("{cut_short}more\n")).unwrap();
+        assert!(is_shim_file(&launcher));
     }
 
     #[cfg(unix)]

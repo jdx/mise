@@ -54,12 +54,47 @@ pub(crate) fn processes_running_from(
     }
     let candidates = tvs
         .iter()
-        .map(|tv| Candidate {
-            path: tv.install_path(),
-            links_dir: tv.ba().installs_path().to_path_buf(),
+        .map(|tv| {
+            let path = tv.install_path();
+            let links_dirs = links_dirs_of(&path, tv.ba().installs_path());
+            Candidate { path, links_dirs }
         })
         .collect::<Vec<_>>();
     scan(&candidates)
+}
+
+/// The directories holding the runtime links that may point at `install_path`.
+/// A `<tool>/<version>` installation keeps them beside it, which for a system
+/// or shared copy of a version is not the backend's own `installs_path`. The
+/// user's own links are checked too: `mise installs select` can point them at a
+/// system or shared installation.
+fn links_dirs_of(install_path: &Path, backend_links_dir: &Path) -> Vec<PathBuf> {
+    let identity = crate::install_layout::resolver::dir_name_of(install_path).is_some();
+    let own = links_dir_in(install_path, backend_links_dir, identity, |store| {
+        crate::install_layout::resolver::is_primary_store(store)
+    });
+    let mut dirs = vec![own];
+    if dirs[0] != backend_links_dir {
+        dirs.push(backend_links_dir.to_path_buf());
+    }
+    dirs
+}
+
+/// An identity-layout installation sits in an install store. The user's own
+/// store is apart from the installs directory, whose tool directory
+/// (`backend_links_dir`) holds the links; a shared or system root is its own
+/// store, so the links are in that root's directory for the tool.
+fn links_dir_in(
+    install_path: &Path,
+    backend_links_dir: &Path,
+    identity: bool,
+    is_primary_store: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    match (install_path.parent(), backend_links_dir.file_name()) {
+        (Some(parent), _) if !identity => parent.to_path_buf(),
+        (Some(store), Some(tool)) if !is_primary_store(store) => store.join(tool),
+        _ => backend_links_dir.to_path_buf(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -94,9 +129,9 @@ const MAX_LINKS: usize = 8;
 pub(super) struct Candidate {
     /// The version's install directory.
     pub(super) path: PathBuf,
-    /// The directory holding the tool's runtime links, such as `latest` or
+    /// The directories holding the tool's runtime links, such as `latest` or
     /// `20`, which may point at `path`.
-    pub(super) links_dir: PathBuf,
+    pub(super) links_dirs: Vec<PathBuf>,
 }
 
 /// What the platform could read about one process.
@@ -180,7 +215,11 @@ pub(super) fn scan(candidates: &[Candidate]) -> BTreeMap<PathBuf, Vec<RunningPro
         .map(|candidate| Install {
             candidate,
             roots: with_resolved(&candidate.path),
-            links_dirs: with_resolved(&candidate.links_dir),
+            links_dirs: candidate
+                .links_dirs
+                .iter()
+                .flat_map(|dir| with_resolved(dir))
+                .collect(),
         })
         .collect::<Vec<_>>();
     let version_files = VersionFiles::default();
@@ -325,8 +364,6 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, SystemTime};
 
-    use filetime::FileTime;
-
     use super::*;
 
     /// Kills the child when a test ends, including when an assertion fails.
@@ -354,21 +391,54 @@ mod tests {
         panic!("{cmd:?} stayed busy");
     }
 
-    fn system_sleep() -> PathBuf {
-        ["/usr/bin/sleep", "/bin/sleep"]
+    /// Puts a `sleep` program at `dest`. The file keeps the name `sleep`
+    /// because multi-call coreutils and busybox pick the program to run from it.
+    #[cfg(target_os = "linux")]
+    fn put_sleep(dest: &Path) {
+        let system = ["/usr/bin/sleep", "/bin/sleep"]
             .into_iter()
-            .map(PathBuf::from)
+            .map(Path::new)
             .find(|p| p.exists())
-            .expect("sleep binary")
+            .expect("sleep binary");
+        std::fs::copy(system, dest).unwrap();
     }
 
-    /// Copies sleep into `install`. The copy keeps its name because multi-call
-    /// coreutils and busybox pick the program to run from it.
+    /// Compiles a `sleep` program to `dest`.
+    ///
+    /// A copy of `/bin/sleep` will not do on macOS. It is a platform binary
+    /// with launch constraints, so the copy is killed when it starts, and
+    /// syspolicyd then examines the copy in the background. Once the test has
+    /// removed its temporary directory, that examination crashes syspolicyd,
+    /// and while launchd holds off restarting it, every newly written
+    /// executable on the machine waits. The CI Macs ended up with syspolicyd
+    /// in a crash loop and new scripts stalling for 30 seconds or more. A
+    /// program compiled here is an ordinary ad-hoc signed binary, which runs.
+    #[cfg(target_os = "macos")]
+    fn put_sleep(dest: &Path) {
+        use std::io::Write;
+        const SOURCE: &str = "#include <stdlib.h>\n#include <unistd.h>\n\
+            int main(int argc, char **argv) { sleep(argc > 1 ? atoi(argv[1]) : 30); return 0; }\n";
+        let mut cc = Command::new("cc")
+            .args(["-x", "c", "-o"])
+            .arg(dest)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("cc, from the Xcode Command Line Tools");
+        cc.stdin
+            .take()
+            .unwrap()
+            .write_all(SOURCE.as_bytes())
+            .unwrap();
+        assert!(cc.wait().unwrap().success(), "cc failed to build sleep");
+    }
+
+    /// Puts sleep into `install`'s `bin` directory.
     fn install_with_sleep(install: &Path) -> PathBuf {
         let bin = install.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let sleep = bin.join("sleep");
-        std::fs::copy(system_sleep(), &sleep).unwrap();
+        put_sleep(&sleep);
         sleep
     }
 
@@ -388,8 +458,39 @@ mod tests {
     fn candidate(path: &Path) -> Candidate {
         Candidate {
             path: path.to_path_buf(),
-            links_dir: path.parent().unwrap().to_path_buf(),
+            links_dirs: vec![path.parent().unwrap().to_path_buf()],
         }
+    }
+
+    #[test]
+    fn links_dir_of_a_system_copy_is_beside_it() {
+        let user = Path::new("/home/u/.local/share/mise/installs/tiny");
+        let system = Path::new("/usr/local/share/mise/installs/tiny/1.0.0");
+        assert_eq!(
+            links_dirs_of(system, user),
+            [Path::new("/usr/local/share/mise/installs/tiny"), user]
+        );
+        assert_eq!(links_dirs_of(&user.join("1.0.0"), user), [user]);
+    }
+
+    #[test]
+    fn links_dir_of_an_identity_install_is_its_roots_tool_dir() {
+        let user = Path::new("/home/u/.local/share/mise/installs/tiny");
+        let primary = Path::new("/home/u/.local/share/mise/store");
+        let is_primary = |store: &Path| store == primary;
+        assert_eq!(
+            links_dir_in(&primary.join("tiny-1.0.0-abc"), user, true, is_primary),
+            user
+        );
+        assert_eq!(
+            links_dir_in(
+                Path::new("/usr/local/share/mise/installs/tiny-1.0.0-abc"),
+                user,
+                true,
+                is_primary
+            ),
+            Path::new("/usr/local/share/mise/installs/tiny")
+        );
     }
 
     fn pids(found: &BTreeMap<PathBuf, Vec<RunningProcess>>, install: &Path) -> Vec<u32> {
@@ -400,8 +501,7 @@ mod tests {
     }
 
     fn link_written_at(link: &Path, at: SystemTime) {
-        let at = FileTime::from_system_time(at);
-        filetime::set_symlink_file_times(link, at, at).unwrap();
+        crate::file::set_symlink_times(link, Some(at), Some(at)).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -551,7 +651,7 @@ mod tests {
         for version in [&old, &new] {
             let libexec = version.join("libexec");
             std::fs::create_dir_all(&libexec).unwrap();
-            std::fs::copy(system_sleep(), libexec.join("sleep")).unwrap();
+            put_sleep(&libexec.join("sleep"));
             std::fs::create_dir_all(version.join("bin")).unwrap();
             std::os::unix::fs::symlink("../libexec/sleep", version.join("bin/sleep")).unwrap();
         }
@@ -614,7 +714,7 @@ mod windows_tests {
     fn candidate(path: &Path) -> Candidate {
         Candidate {
             path: path.to_path_buf(),
-            links_dir: path.parent().unwrap().to_path_buf(),
+            links_dirs: vec![path.parent().unwrap().to_path_buf()],
         }
     }
 

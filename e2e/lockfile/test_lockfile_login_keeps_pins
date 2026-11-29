@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+
+# An entry an earlier mise wrote with the mirror login in its URL is resolved
+# again and written without the login, and keeps the checksum it pinned:
+# leaving the login out of the URL names the same artifact, so it does not
+# re-pin it. The pin is checked against the artifact first, downloaded with
+# the configured login, as a locked install downloads it; the mirror refuses
+# a download without it.
+
+export MISE_LOCKFILE=1
+export MISE_LOCKFILE_MODE=generate
+
+printf '%s' "payload" >tool.tar.gz
+FIRST_SHA="$(sha256sum tool.tar.gz | cut -d' ' -f1)"
+SECOND_SHA="0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+echo "$FIRST_SHA" >tool.tar.gz.sha256
+start_http_server --handler - <<'PY'
+import base64
+
+LOGIN = "Basic " + base64.b64encode(b"ci:s3cret").decode()
+
+
+class Handler(TestHandler):
+    def refused(self):
+        if self.path.split("?", 1)[0] != "/tool.tar.gz":
+            return False
+        if self.headers.get("Authorization") == LOGIN:
+            return False
+        self.send_response(401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
+    def do_GET(self):
+        if not self.refused():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if not self.refused():
+            super().do_HEAD()
+PY
+cat <<EOF >mise.toml
+[tools."http:loginpins-test"]
+version = "1.0.0"
+url = "http://ci:s3cret@127.0.0.1:$HTTP_PORT/tool.tar.gz"
+checksum_url = "http://127.0.0.1:$HTTP_PORT/tool.tar.gz.sha256"
+EOF
+
+touch mise.lock
+mise lock --platform linux-x64
+assert_contains "cat mise.lock" "checksum = \"sha256:$FIRST_SHA\""
+assert_contains "cat mise.lock" "url = \"http://127.0.0.1:$HTTP_PORT/tool.tar.gz\""
+
+# What an earlier mise wrote: the same entry with the login in its URL.
+sed -i.bak 's|url = "http://127.0.0.1:|url = "http://ci:s3cret@127.0.0.1:|' mise.lock
+assert_contains "cat mise.lock" "ci:s3cret@"
+cp mise.lock mise.lock.login
+
+# The mirror now publishes another checksum for the same URL, which the
+# artifact does not match: the update fails and leaves mise.lock as it was.
+echo "$SECOND_SHA" >tool.tar.gz.sha256
+output="$(quiet_assert_fail "mise lock --platform linux-x64")"
+assert_contains_text "$output" "tool.tar.gz does not match the checksum its release lists"
+assert_not_contains_text "$output" "s3cret"
+assert_succeed "cmp mise.lock mise.lock.login"
+
+# With the mirror's checksum right again, the pin is kept and the login goes.
+echo "$FIRST_SHA" >tool.tar.gz.sha256
+mise lock --platform linux-x64
+assert_not_contains "cat mise.lock" "s3cret"
+assert_contains "cat mise.lock" "url = \"http://127.0.0.1:$HTTP_PORT/tool.tar.gz\""
+assert_contains "cat mise.lock" "checksum = \"sha256:$FIRST_SHA\""

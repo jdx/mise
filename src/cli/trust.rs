@@ -6,22 +6,27 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{Settings, config_file, config_files_in_dir, is_global_config};
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
+use crate::ui::style::display_path_escaped;
 use crate::{config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 use std::sync::Arc;
 
 /// Mark a config file as trusted
 ///
 /// Trust lets mise load the parts of a config file that can run code or change
-/// your environment. Without it, mise prompts, skips the file, or fails with an
+/// your environment. A mise command you type in a terminal, with stdin, stdout
+/// and stderr all on it, trusts the project's config for you and says so, unless
+/// paranoid mode's `config` category is on or the config belongs to another
+/// account. Otherwise mise prompts, skips the file, or fails with an
 /// untrusted-config error when it cannot prompt.
 ///
 /// A file with no template syntax that contains only `min_version`, `[tools]`
 /// entries with plain version strings (or arrays of them), and `[tasks]` in
 /// which no task lists `secrets` does not need trust unless paranoid mode is on.
-/// Commands that run project code (`mise run`, task shorthand such as
-/// `mise build`, `mise install`, `mise exec`, `mise watch`, and
+/// Commands that run project code (`mise run`, the `mise <task>` shorthand,
+/// `mise install`, `mise exec`, `mise watch`, and
 /// `mise daemons start|restart|register`) trust their active config
 /// automatically.
 ///
@@ -31,7 +36,9 @@ use std::sync::Arc;
 /// that file.
 ///
 /// Trusting a config file in a repository's main checkout also trusts the same
-/// path in its git worktrees. Paranoid mode (https://mise.jdx.dev/paranoid.html)
+/// path in its git worktrees. `--worktrees` trusts it in every checkout of the
+/// repository instead, from any of them, which is how worktrees of a bare
+/// repository share trust. Paranoid mode (https://mise.jdx.dev/paranoid.html)
 /// turns off automatic and worktree trust and requires trust, tied to the
 /// file's contents, for every config outside the global and system config.
 /// See https://mise.jdx.dev/security.html#configuration-trust
@@ -45,6 +52,10 @@ use std::sync::Arc;
     example(
         r###"mise trust ~/src/app/mise.toml"###,
         help = r###"Trust a specific file"###
+    ),
+    example(
+        r###"mise trust --worktrees"###,
+        help = r###"Trust the nearest config here in every worktree of this git repository"###
     ),
     example(
         r###"mise trust --show"###,
@@ -78,6 +89,16 @@ pub(crate) struct Trust {
     #[usage(long)]
     untrust: bool,
 
+    /// Trust this config in every checkout of its git repository
+    ///
+    /// Covers the same path in the main checkout and in every linked worktree,
+    /// including worktrees created later and worktrees of a bare repository.
+    /// A config at another path in a worktree still needs its own trust. With
+    /// `--untrust`, removes this grant. Not available in paranoid mode, which
+    /// ties trust to each file's contents.
+    #[usage(long, conflicts = &["all", "ignore", "show"])]
+    worktrees: bool,
+
     /// The config filenames to look for, which in paranoid mode include the
     /// idiomatic version files that need trust there.
     #[usage(skip)]
@@ -87,27 +108,40 @@ pub(crate) struct Trust {
 impl Trust {
     pub(crate) async fn run(mut self) -> Result<()> {
         // Only a command that looks for config itself needs the filenames, and
-        // finding them loads the tool backends.
-        if self.show || self.all || self.config_file.is_none() {
+        // finding them loads the tool backends. Untrusting or ignoring a directory looks for
+        // the project's configs, in paranoid mode its idiomatic version files among them.
+        if self.show
+            || self.all
+            || self.config_file.is_none()
+            || ((self.untrust || self.ignore) && !self.named_file())
+        {
             self.config_filenames = config::trust_config_filenames().await;
         }
         if self.show {
             return self.show();
         }
-        if self.untrust {
-            untrust_config_file(self.config_file()?, &self.config_filenames)
+        if self.worktrees {
+            self.worktrees()
+        } else if self.untrust {
+            untrust_config_file(
+                self.config_file()?,
+                self.named_file(),
+                self.named_dir(),
+                &self.config_filenames,
+            )
         } else if self.ignore {
             self.ignore()
         } else if self.all {
-            while let Some(p) = self.get_next_untrusted() {
-                self.config_file = Some(p);
-                self.trust()?;
-            }
+            // Each is already a trust root, which `trust` would resolve again to a file in it.
+            while self.trust_next_config()? {}
             // Env files need trust whether or not their project's config was already trusted.
             let descendants = self.get_descendants();
+            // Each found config is trusted by the root the scan checked, as the ancestor pass
+            // does. Taking it as a file the user named would, with only `env_files` on, approve
+            // one whose name only a `.miserc.toml` declares as an env file and leave its project
+            // untrusted.
             for p in self.get_untrusted_descendants() {
-                self.config_file = Some(p);
-                self.trust()?;
+                Self::trust_root(&config_trust_root(&p), &p)?;
             }
             Self::trust_env_files().await?;
             Self::trust_descendant_env_files(&descendants)?;
@@ -145,9 +179,10 @@ impl Trust {
     /// delete every entry.
     ///
     /// Not everything in the directory is an entry. `config_file::trust` writes a `.hash` beside
-    /// one in paranoid mode and `mark_as_monorepo_root` writes a `.monorepo` marker; those hold a
-    /// checksum and nothing at all, not a path, so they are skipped here and removed with the
-    /// entry they belong to — the way `config_file::untrust` already removes all three together.
+    /// one in paranoid mode, with an `.env-file` marker for an env file it approves, and
+    /// `mark_as_monorepo_root` writes a `.monorepo` marker; those hold a checksum or nothing at
+    /// all, not a path, so they are skipped here and removed with the
+    /// entry they belong to — the way `config_file::untrust` already removes them all together.
     fn clean_in(dir: &Path) -> Result<()> {
         if dir.is_dir() {
             for path in file::ls(dir)? {
@@ -181,7 +216,7 @@ impl Trust {
 }
 
 /// The suffixes `config_file` appends to a trust entry for the metadata that belongs to it.
-const TRUST_METADATA_EXTENSIONS: [&str; 2] = ["hash", "monorepo"];
+const TRUST_METADATA_EXTENSIONS: [&str; 3] = ["hash", "monorepo", config_file::ENV_FILE_APPROVAL];
 
 /// Whether a file in the trust directory is metadata for an entry rather than an entry itself.
 fn is_trust_metadata(path: &Path) -> bool {
@@ -206,8 +241,208 @@ fn nearest_local_config_file(filenames: &[String]) -> Option<PathBuf> {
         .find(|p| !is_global_config(p))
 }
 
+/// The trust roots `--ignore` and `--untrust` act on for `path`, whose own trust root is `cfr`.
+/// The project's root comes first.
+///
+/// A file the user named stands only for its own root. Otherwise, given a directory or no path, a
+/// project stands for the config roots nested in it, a conf.d folder or `.config/mise`, whichever
+/// of its files was picked: the project's root and each nested root it holds now, including one
+/// whose only configs are for another environment. That way a file the project ships in such a
+/// folder cannot take the refusal for itself and leave the project trusted.
+///
+/// In paranoid mode, where each config is its own trust root, the project stands for each of
+/// its configs on disk instead: those in its nested roots, those for any environment, and the
+/// files in `filenames` there, such as idiomatic version files. A config reached through a link
+/// inside the project is left out, even the one picked: paranoid mode refuses it whatever its
+/// target's record says, and that record is the target's, so acting on it would revoke or ignore
+/// the config in the checkout the link points to. So is a name that is not on disk, such as the
+/// default name picked for a directory whose only config is an idiomatic version file. The list
+/// is empty when nothing else is left.
+///
+/// A picked file that is global config stands only for itself, since its root is the home
+/// directory and a sweep from there would reach the configs of another project. In paranoid
+/// mode the sweep is per file, so it starts from the directory instead, as [`paranoid_project`]
+/// finds it, and leaves the global files out, those of every environment: a directory whose
+/// only config is global config itself still stands for that file.
+fn refused_roots(
+    path: &Path,
+    cfr: &Path,
+    named_file: bool,
+    named_dir: Option<&Path>,
+    filenames: &[String],
+) -> Vec<PathBuf> {
+    if named_file {
+        return vec![cfr.to_path_buf()];
+    }
+    if Settings::get().paranoid.config() {
+        let Some(project) = paranoid_project(path, named_dir) else {
+            return vec![cfr.to_path_buf()];
+        };
+        let roots: Vec<PathBuf> = std::iter::once(cfr.to_path_buf())
+            .chain(config::project_config_files(&project, filenames))
+            .filter(|file| {
+                file.is_file()
+                    && !is_global_config(file)
+                    && !config::is_global_config_for_any_env(file)
+                    && config_file::config_root::linked_project(file).is_none()
+                    && config_file::config_project(file) == project
+            })
+            .unique()
+            .collect();
+        // A directory whose only config is global config itself stands for that file, as it
+        // would named.
+        if roots.is_empty()
+            && is_global_config(path)
+            && config_file::config_root::linked_global_project(path).is_none()
+        {
+            return vec![cfr.to_path_buf()];
+        }
+        return roots;
+    }
+    if is_global_config(path) {
+        return vec![cfr.to_path_buf()];
+    }
+    let mut roots = project_roots(path, cfr);
+    let project = roots[0].clone();
+    for file in config::config_files_in_dir_for_any_env(&project) {
+        if !is_global_config(&file) {
+            let root = config_trust_root(&file);
+            if root.starts_with(&project) {
+                roots.push(root);
+            }
+        }
+    }
+    roots.into_iter().unique().collect()
+}
+
+/// The project whose configs a paranoid untrust or ignore of a directory, or with no path, acts
+/// on, from the file picked there. When that file is a project's link to global config, it is the
+/// project that holds the link. When it is global config itself, such as the config in a dotfiles
+/// checkout that the global config dir links to, it is `named_dir`, the directory the user named,
+/// and no more: naming the global config dir must not reach the home directory's configs. Either
+/// way the project's other configs are found whichever file was picked, and the sweep leaves the
+/// global files out. `None` for global config picked with no directory named.
+fn paranoid_project(path: &Path, named_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(project) = config_file::config_root::linked_global_project(path) {
+        return Some(project);
+    }
+    if is_global_config(path) {
+        return Some(named_dir?.absolutize().ok()?.to_path_buf());
+    }
+    Some(config_file::config_project(path))
+}
+
+/// The error for `mise trust --ignore` of global config, which trust does not apply to.
+fn global_config_ignore_refused(path: &Path) -> eyre::Report {
+    eyre::eyre!(
+        "{} is global config, which cannot be ignored with `mise trust --ignore`. \
+         Use the `ignored_config_paths` setting instead.",
+        display_path_escaped(path)
+    )
+}
+
+/// The project that `path` belongs to, then `cfr` when that is a root nested in it: the roots
+/// that stand for the project itself, without the other roots nested in it.
+fn project_roots(path: &Path, cfr: &Path) -> Vec<PathBuf> {
+    let project =
+        config_file::config_root::nested_root_project(path).unwrap_or_else(|| cfr.to_path_buf());
+    [project, cfr.to_path_buf()].into_iter().unique().collect()
+}
+
+/// The nested roots of the project at `roots[0]` that have a trust record but are not in
+/// `roots`, the roots [`refused_roots`] found from the configs on disk. A nested root whose
+/// configs the checkout lacks, such as one another branch adds, keeps its record, so untrusting
+/// the project removes it as well: otherwise the approval would outlive the project's and count
+/// again once that branch is checked out. An ignore needs no such search, since the project's
+/// ignore already covers the nested roots that arrive later.
+fn recorded_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let project = canonical(&roots[0]);
+    let known: HashSet<PathBuf> = roots.iter().map(|root| canonical(root)).collect();
+    config_file::trusted_paths_below(&project)
+        .into_iter()
+        .filter(|recorded| {
+            // A record names a root, not a config in it, so ask where a config there would go:
+            // the record is a nested root of the project when that root is the recorded path
+            // itself and the project holds it. Both are decided from the recorded path's
+            // components alone: a link that has since replaced the root must not take its record
+            // out of the project, or the approval would outlive the project's and count again
+            // once the directory comes back.
+            let probe = recorded.join("mise.toml");
+            !known.contains(recorded)
+                && config_file::config_root::config_root_by_name(&probe) == *recorded
+                && config_file::config_root::project_by_name(&probe) == project
+        })
+        .collect()
+}
+
+/// The trust root that `mise trust` records for `path`, which `--ignore` and `--untrust` act on.
+/// A directory or no path stands for the project, whichever file in it the names in effect
+/// pick: with only `env_files` on, a name that `.miserc.toml` added would otherwise make that
+/// file its own root and leave the project's record in place.
+fn cli_trust_root(path: &Path, named_file: bool) -> PathBuf {
+    if named_file {
+        config_file::trust_root_for_cli(path)
+    } else {
+        config_trust_root(path)
+    }
+}
+
+/// Whether `mise trust` without a path or with `--all` has to act on the trust root `ctr`, which
+/// loading would refuse. A config paranoid mode reaches through a link inside a project is
+/// judged as loading judges it, by that project, whatever record its target has: when the
+/// project is not trusted (`trusted_config_paths` can trust it), `mise trust` fails on it with
+/// that reason instead of finishing as if nothing were left.
+fn needs_trust(ctr: &Path) -> bool {
+    if config_file::ensure_trust_can_approve(ctr).is_err() {
+        !config_file::is_path_trusted(ctr)
+    } else {
+        !config_file::is_trusted(ctr)
+    }
+}
+
+/// The ignored project that holds the root nested in it where `config` is, which `mise trust` of
+/// that root has to lift as well: `--ignore` of a directory or with no path records the project
+/// alone, and the project's ignore keeps the nested root refused whatever its own record says.
+/// In paranoid mode each file is ignored by itself.
+fn ignored_project(config: &Path) -> Option<PathBuf> {
+    if Settings::get().paranoid.config() || !config_file::project_is_ignored(config) {
+        return None;
+    }
+    config_file::config_root::nested_root_project(config)
+}
+
+/// Warns about each root an untrust or ignore acted on that `trusted_config_paths` still trusts.
+/// A nested root can be listed there without its project. One inside a root already named is
+/// covered by that warning.
+///
+/// The roots come resolved: a recorded one is given as its record holds it, since resolving it
+/// again would follow a link that has since replaced it.
+fn warn_trusted_via_settings(roots: &[PathBuf]) {
+    let mut warned: Vec<PathBuf> = vec![];
+    for root in roots {
+        let root = root.clone();
+        if warned.iter().any(|w| root.starts_with(w))
+            || !Settings::get()
+                .trusted_config_paths()
+                .any(|p| root.starts_with(p))
+        {
+            continue;
+        }
+        warn!(
+            "{} is trusted via settings so it will still be trusted.",
+            display_path_escaped(&root)
+        );
+        warned.push(root);
+    }
+}
+
+/// `named_dir` is the directory the user named, if they named one, which bounds a sweep started
+/// from global config picked there (see [`paranoid_project`]).
 pub(super) fn untrust_config_file(
     config_file: Option<PathBuf>,
+    named_file: bool,
+    named_dir: Option<&Path>,
     filenames: &[String],
 ) -> Result<()> {
     let path = match config_file {
@@ -220,8 +455,44 @@ pub(super) fn untrust_config_file(
             }
         },
     };
-    let cfr = config_file::trust_root_for_cli(&path);
-    config_file::untrust(&cfr)?;
+    let cfr = cli_trust_root(&path, named_file);
+    let roots = refused_roots(&path, &cfr, named_file, named_dir, filenames);
+    // An approval of a config the checkout lacks, such as one only another branch has, goes with
+    // the project's, so it asks again when that branch brings the config back.
+    let recorded: Vec<PathBuf> = if named_file {
+        vec![]
+    } else if Settings::get().paranoid.config() {
+        paranoid_project(&path, named_dir)
+            .map(|project| {
+                config_file::trusted_configs_of_project(&project)
+                    .into_iter()
+                    .filter(|recorded| {
+                        !roots
+                            .iter()
+                            .any(|root| root.canonicalize().is_ok_and(|root| root == *recorded))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if is_global_config(&path) {
+        vec![]
+    } else {
+        recorded_nested_roots(&roots)
+    };
+    // In paranoid mode a project whose only configs are reached through links has none to revoke.
+    if roots.is_empty() && recorded.is_empty() {
+        warn!("No trusted config files found.");
+        return Ok(());
+    }
+    for root in &roots {
+        config_file::untrust(root)?;
+    }
+    // A record holds its path as it was resolved when it was written, and is revoked as it holds
+    // it. Resolving it again would follow a link that has since replaced the config, to the record
+    // of what the link leads to, which can be another checkout's.
+    for identity in &recorded {
+        config_file::untrust_recorded(identity)?;
+    }
     // `mise trust` also approved the file itself when only `env_files` is on.
     if path.is_file()
         && path != cfr
@@ -230,31 +501,89 @@ pub(super) fn untrust_config_file(
     {
         config_file::untrust(&path)?;
     }
-    let cfr = cfr.canonicalize()?;
-    info!("untrusted {}", display_path(&cfr));
-
-    let trusted_via_settings = Settings::get()
-        .trusted_config_paths()
-        .any(|p| cfr.starts_with(p));
-    if trusted_via_settings {
-        warn!(
-            "{} is trusted via settings so it will still be trusted.",
-            display_path(&cfr)
-        );
+    let untrusted: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+        .chain(recorded)
+        .collect();
+    for root in &untrusted {
+        info!("untrusted {}", display_path_escaped(root));
     }
+    warn_trusted_via_settings(&untrusted);
 
+    // Outside paranoid mode the project's root comes first and is on disk.
     if !Settings::get().paranoid.config()
+        && let Some(cfr) = roots.first().and_then(|root| root.canonicalize().ok())
         && let Some(main_path) = crate::git::main_checkout_equivalent(&cfr)
         && config_file::is_trusted(&main_path)
     {
         warn!(
             "{} is a git worktree of {} which is trusted, so it will still be trusted. Untrust that path or use `mise trust --ignore`.",
-            display_path(&cfr),
-            display_path(&main_path)
+            display_path_escaped(&cfr),
+            display_path_escaped(&main_path)
         );
     }
 
+    // A grant for every worktree is recorded on the root `mise trust --worktrees` picked, which can
+    // be the project or one of its nested roots, so each root untrusted here is looked up.
+    if !Settings::get().paranoid.config() {
+        for root in roots
+            .iter()
+            .filter(|root| config_file::is_trusted_in_worktrees(root))
+        {
+            let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            // The command names the root: without a path it would act on the nearest config, whose
+            // root can be another one, such as a nested root left after the project's own config
+            // was removed. The path is absolute, since a quoted `~` would not expand.
+            warn!(
+                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
+                display_path_escaped(&root),
+                shell_arg(&root)
+            );
+        }
+    }
+
     Ok(())
+}
+
+/// `path` as one argument for a command printed to the terminal, decoding back to the same path
+/// when pasted. A plain path is single-quoted, so no part of it, such as a brace expression, is
+/// expanded. A path with a control character or, on Unix, bytes that are not UTF-8 is written in
+/// `$'...'` quoting with a `\xHH` escape for each such byte, which bash and zsh decode to the same
+/// bytes in any locale. Either way the printed command stays terminal-safe.
+fn shell_arg(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    let plain = std::str::from_utf8(&bytes)
+        .ok()
+        .filter(|text| !text.chars().any(char::is_control));
+    if let Some(text) = plain {
+        return format!("'{}'", text.replace('\'', r"'\''"));
+    }
+    let mut quoted = String::from("$'");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => quoted.push_str(r"\\"),
+                '\'' => quoted.push_str(r"\'"),
+                // Each UTF-8 byte gets its own `\xHH`: a `\u` escape decodes per locale, and bash
+                // leaves it as text under `LC_ALL=C`.
+                c if c.is_control() => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        quoted.push_str(&format!(r"\x{byte:02x}"));
+                    }
+                }
+                c => quoted.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!(r"\x{byte:02x}"));
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The config file a user-supplied path refers to, or `None` when none was given.
@@ -277,9 +606,13 @@ pub(super) fn resolve_config_file(config_file: Option<&PathBuf>) -> Result<Optio
             "Path does not exist: {}\n\
              mise resolves this to a trust root before recording anything, and that resolution is \
              lexical — a path that is not there would act on its parent directory instead.",
-            display_path(config_file)
+            display_path_escaped(config_file)
         );
     }
+    // Resolving to a trust root drops a `..` by name, while the system resolves one that goes up
+    // from a link beside where the link leads: the root would be another directory than the one
+    // the path names. Refused in either mode, before a record is written or removed.
+    config_file::refuse_config_through_parent_dir_out_of_link(config_file)?;
     Ok(Some(if config_file.is_dir() {
         config_files_in_dir(config_file)
             .last()
@@ -291,6 +624,70 @@ pub(super) fn resolve_config_file(config_file: Option<&PathBuf>) -> Result<Optio
 }
 
 impl Trust {
+    /// `--worktrees`: trust, or with `--untrust` stop trusting, a config's path in every checkout
+    /// of its git repository.
+    fn worktrees(&self) -> Result<()> {
+        if Settings::get().paranoid.config() {
+            bail!(
+                "`mise trust --worktrees` is not available in paranoid mode, which ties trust to \
+                 each config file's contents. Run `mise trust` in each worktree instead."
+            );
+        }
+        // A config ignored here still counts: it is the one the user means, and
+        // the grant for every worktree is separate from this checkout's ignore.
+        let nearest = || {
+            config::load_config_paths(&self.config_filenames, true)
+                .into_iter()
+                .find(|p| !is_global_config(p))
+        };
+        let path = match self.config_file()? {
+            Some(filename) => filename,
+            None => match nearest() {
+                Some(path) => path,
+                None => bail!("No config file found to trust."),
+            },
+        };
+        if is_global_config(&path) {
+            bail!(
+                "{} is global config, which is always trusted.",
+                display_path_escaped(&path)
+            );
+        }
+        let root = match self.named_dir() {
+            // A grant is recorded on the root it was made for, so naming that directory revokes
+            // it, even when the config picked in it now belongs to a nested root.
+            Some(dir) if self.untrust && config_file::is_trusted_in_worktrees(dir) => {
+                dir.to_path_buf()
+            }
+            _ => config_trust_root(&path),
+        };
+        let shown = display_path_escaped(&root.canonicalize()?);
+        if self.untrust {
+            if config_file::untrust_in_worktrees(&root)? {
+                info!("untrusted {shown} in all worktrees");
+            } else {
+                warn!("{shown} was not trusted in all worktrees.");
+            }
+            if config_file::is_trusted(&root) {
+                warn!(
+                    "{shown} is still trusted here. Run `mise trust --untrust` to remove that too."
+                );
+            }
+            return Ok(());
+        }
+        let Some(repo) = config_file::trust_in_worktrees(&root)? else {
+            bail!(
+                "{shown} is not in a checkout of a git repository. Run `mise trust` without \
+                 --worktrees to trust it here."
+            );
+        };
+        info!(
+            "trusted {shown} in all worktrees of {}",
+            display_path_escaped(&repo)
+        );
+        Ok(())
+    }
+
     fn ignore(&self) -> Result<()> {
         let path = match self.config_file()? {
             Some(filename) => filename,
@@ -303,16 +700,51 @@ impl Trust {
             },
         };
         // Also when the user named the path: a symlink inside a project can resolve to the
-        // global config, and outside paranoid mode its trust root is the home directory.
-        if is_global_config(&path) {
-            bail!(
-                "{} is global config, which cannot be ignored with `mise trust --ignore`. \
-                 Use the `ignored_config_paths` setting instead.",
-                display_path(&path)
-            );
+        // global config, and outside paranoid mode its trust root is the home directory. In
+        // paranoid mode a directory whose picked file is such a link stands for the project that
+        // holds it, whose other configs are ignored.
+        let paranoid = Settings::get().paranoid.config();
+        let project = paranoid
+            .then(|| paranoid_project(&path, self.named_dir()))
+            .flatten();
+        if is_global_config(&path) && (self.named_file() || project.is_none()) {
+            return Err(global_config_ignore_refused(&path));
         }
-        let cfr = config_file::trust_root_for_cli(&path);
-        config_file::add_ignored(cfr.clone())?;
+        let cfr = cli_trust_root(&path, self.named_file());
+        let roots = refused_roots(
+            &path,
+            &cfr,
+            self.named_file(),
+            self.named_dir(),
+            &self.config_filenames,
+        );
+        // A directory whose only config is global config itself stands for that file.
+        if roots.iter().any(|root| is_global_config(root)) {
+            return Err(global_config_ignore_refused(&path));
+        }
+        if roots.is_empty() {
+            warn!(
+                "{} has no config of its own to ignore: paranoid mode refuses a config reached \
+                 through a link in it whatever the link leads to.",
+                display_path_escaped(
+                    &project.unwrap_or_else(|| config_file::config_project(&path))
+                )
+            );
+            return Ok(());
+        }
+        // The project's ignore covers every root nested in it, also one that arrives later
+        // (`project_is_ignored`), so the nested roots get no ignore of their own, the one this
+        // picked file is in included. That keeps the project's ignore apart from one the user
+        // gave a nested root by naming its file: `mise trust` of the project lifts the first and
+        // leaves the second, and a nested root the user approved counts again.
+        let ignored = if self.named_file() || paranoid {
+            roots.clone()
+        } else {
+            project_roots(&path, &cfr)[..1].to_vec()
+        };
+        for root in &ignored {
+            config_file::add_ignored(root.clone())?;
+        }
         // `mise trust` also approved the file itself when only `env_files` is on.
         if path.is_file()
             && path != cfr
@@ -321,31 +753,40 @@ impl Trust {
         {
             config_file::add_ignored(path.clone())?;
         }
-        let cfr = cfr.canonicalize()?;
-        info!("ignored {}", display_path(&cfr));
-
-        let trusted_via_settings = Settings::get()
-            .trusted_config_paths()
-            .any(|p| cfr.starts_with(p));
-        if trusted_via_settings {
-            warn!(
-                "{} is trusted via settings so it will still be trusted.",
-                display_path(&cfr)
-            );
+        for root in &ignored {
+            info!("ignored {}", display_path_escaped(&root.canonicalize()?));
         }
+        let roots: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+            .collect();
+        warn_trusted_via_settings(&roots);
         Ok(())
     }
     fn trust(&self) -> Result<()> {
-        let path = match self.config_file()? {
-            Some(filename) => config_file::trust_root_for_cli(&filename),
+        let (path, found) = match self.config_file()? {
+            // A directory is the project whichever file in it the names in effect pick.
+            Some(filename) => (cli_trust_root(&filename, self.named_file()), filename),
             None => match self.get_next_untrusted() {
-                Some(path) => path,
+                Some(next) => next,
                 None => {
                     warn!("No untrusted config files found.");
                     return Ok(());
                 }
             },
         };
+        // The config found is checked as written, as loading checks it: its trust root has lost
+        // a `..` that goes up from a link.
+        config_file::refuse_config_through_parent_dir_out_of_link(&found)?;
+        config_file::ensure_trust_can_approve(&path)?;
+        // Trusting a project lifts its ignore, which `--ignore` records on the project's root
+        // even when the file picked here lives in a root nested in it.
+        if !self.named_file()
+            && !Settings::get().paranoid.config()
+            && let Some(project) = config_file::config_root::nested_root_project(&found)
+        {
+            config_file::rm_ignored(project)?;
+        }
         config_file::trust(&path)?;
         // With only `env_files` on, a file named like a config may be an env file. Its content
         // hash is checked on its own, so approve it as well as its directory.
@@ -358,18 +799,31 @@ impl Trust {
             config_file::trust(&file)?;
         }
         let cfr = path.canonicalize()?;
-        info!("trusted {}", display_path(&cfr));
+        info!("trusted {}", display_path_escaped(&cfr));
         Ok(())
     }
 
     /// Trusts the nearest untrusted config. Returns whether there was one.
     fn trust_next_config(&self) -> Result<bool> {
-        let Some(path) = self.get_next_untrusted() else {
+        let Some((root, config)) = self.get_next_untrusted() else {
             return Ok(false);
         };
-        config_file::trust(&path)?;
-        info!("trusted {}", display_path(&path.canonicalize()?));
+        Self::trust_root(&root, &config)?;
         Ok(true)
+    }
+
+    /// Trusts the trust root `root` that a scan found untrusted through `config`, and says so.
+    /// When `config` is in a root nested in an ignored project, this lifts the project's ignore,
+    /// which `--ignore` records on the project alone, as naming the project's directory does.
+    fn trust_root(root: &Path, config: &Path) -> Result<()> {
+        config_file::refuse_config_through_parent_dir_out_of_link(config)?;
+        config_file::ensure_trust_can_approve(root)?;
+        if let Some(project) = ignored_project(config) {
+            config_file::rm_ignored(project)?;
+        }
+        config_file::trust(root)?;
+        info!("trusted {}", display_path_escaped(&root.canonicalize()?));
+        Ok(())
     }
 
     /// In paranoid mode, trusts the env files and scripts the trusted configs read, which have
@@ -396,12 +850,13 @@ impl Trust {
             cmd.arg("trust").current_dir(&dir);
             // `-E`/`--env` is not inherited by a child process, but `MISE_ENV` is, and the
             // environment-specific configs it selects can name env files too.
-            if !env::MISE_ENV.is_empty() {
-                cmd.env("MISE_ENV", env::MISE_ENV.join(","));
-            }
+            cmd.envs(env::mise_env_for_child());
             let status = cmd.status()?;
             if !status.success() {
-                warn!("could not trust env files in {}", display_path(&dir));
+                warn!(
+                    "could not trust env files in {}",
+                    display_path_escaped(&dir)
+                );
             }
         }
         Ok(())
@@ -462,8 +917,8 @@ impl Trust {
                 break;
             }
             for path in pending {
-                config_file::trust(&path)?;
-                info!("trusted {}", display_path(&path.canonicalize()?));
+                config_file::trust_env_file(&path)?;
+                info!("trusted {}", display_path_escaped(&path.canonicalize()?));
                 trusted += 1;
             }
         }
@@ -474,13 +929,24 @@ impl Trust {
         resolve_config_file(self.config_file.as_ref())
     }
 
-    fn get_next_untrusted(&self) -> Option<PathBuf> {
+    /// Whether the user named a config file, rather than a directory or nothing.
+    fn named_file(&self) -> bool {
+        self.config_file.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    /// The directory the user named, if they named one.
+    fn named_dir(&self) -> Option<&Path> {
+        self.config_file.as_deref().filter(|p| p.is_dir())
+    }
+
+    /// The nearest trust root that `mise trust` has to act on, with a config found in it.
+    fn get_next_untrusted(&self) -> Option<(PathBuf, PathBuf)> {
         config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
-            .map(|p| config_trust_root(&p))
-            .unique()
-            .find(|ctr| !config_file::is_trusted(ctr))
+            .map(|p| (config_trust_root(&p), p))
+            .unique_by(|(ctr, _)| ctr.clone())
+            .find(|(ctr, p)| needs_trust(ctr) || ignored_project(p).is_some())
     }
 
     /// Untrusted config files in subdirectories of the current directory.
@@ -492,7 +958,7 @@ impl Trust {
     fn get_untrusted_descendants(&self) -> Vec<PathBuf> {
         self.get_descendants()
             .into_iter()
-            .filter(|p| !config_file::is_trusted(&config_trust_root(p)))
+            .filter(|p| needs_trust(&config_trust_root(p)) || ignored_project(p).is_some())
             .collect()
     }
 
@@ -569,9 +1035,19 @@ impl Trust {
         let trusted = config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
-            .map(|p| config_trust_root(&p))
-            .unique()
-            .map(|p| (display_path(&p), config_file::is_trusted(&p)))
+            .unique_by(|p| config_trust_root(p))
+            // The same check as loading: in paranoid mode a linked config's target record does
+            // not count, and `trusted_config_paths` can trust the project that holds the link.
+            // A root nested in an ignored project is ignored with it, whatever its own record.
+            .map(|p| {
+                let root = config_trust_root(&p);
+                let trusted = if config_file::project_is_ignored(&p) {
+                    config_file::is_path_trusted(&p)
+                } else {
+                    !needs_trust(&root)
+                };
+                (display_path_escaped(&root), trusted)
+            })
             .rev()
             .collect::<Vec<_>>();
         if trusted.is_empty() {
@@ -591,6 +1067,27 @@ impl Trust {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_arg_keeps_the_path_literal() {
+        assert_eq!(shell_arg(Path::new("/tmp/plain dir")), "'/tmp/plain dir'");
+        assert_eq!(shell_arg(Path::new("/tmp/app{a,b}")), "'/tmp/app{a,b}'");
+        assert_eq!(shell_arg(Path::new("/tmp/it's")), r"'/tmp/it'\''s'");
+        assert_eq!(shell_arg(Path::new("/tmp/a\nb")), r"$'/tmp/a\x0ab'");
+        assert_eq!(
+            shell_arg(Path::new("/tmp/it's\\\u{1b}")),
+            r"$'/tmp/it\'s\\\x1b'"
+        );
+        assert_eq!(shell_arg(Path::new("/tmp/\u{9b}")), r"$'/tmp/\xc2\x9b'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_arg_keeps_bytes_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xffb\xc3\xa9"));
+        assert_eq!(shell_arg(path), r"$'/tmp/a\xffbé'");
+    }
 
     #[test]
     fn a_path_that_does_not_exist_is_refused_and_named() {
@@ -739,7 +1236,7 @@ mod tests {
     #[test]
     fn a_removed_entry_takes_its_metadata_with_it() {
         // The other side of the check above: skipping metadata must not turn it into litter that
-        // outlives the entry it describes. `config_file::untrust` removes all three together.
+        // outlives the entry it describes. `config_file::untrust` removes them all together.
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("trusted-configs");
         std::fs::create_dir_all(&store).unwrap();

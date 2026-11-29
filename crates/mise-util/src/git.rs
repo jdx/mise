@@ -137,6 +137,7 @@ impl Git {
         let target = checkout_target(gitref);
         let cmd = git_cmd!(
             &self.dir,
+            NO_REPLACE_OBJECTS,
             "-c",
             "advice.detachedHead=false",
             "-c",
@@ -167,6 +168,9 @@ impl Git {
     /// The remote names the refs in a clone, and git does not reject a branch
     /// or tag spelled like an object ID. 64 hex digits in a SHA-1 repository
     /// can only be such a ref, which the remote is free to move.
+    ///
+    /// `HEAD` names the commit, not the files git wrote: the checkout before
+    /// this check passes [`NO_REPLACE_OBJECTS`] so that both are the pin's.
     fn ensure_pinned_commit_checked_out(&self, gitref: &str) -> Result<()> {
         if !looks_like_sha(gitref) {
             return Ok(());
@@ -223,6 +227,7 @@ impl Git {
         };
         exec(git_cmd!(
             &self.dir,
+            NO_REPLACE_OBJECTS,
             "-c",
             "advice.detachedHead=false",
             "-c",
@@ -392,8 +397,10 @@ impl Git {
         let dir = &self.dir;
         if let Ok(repo) = self.repo() {
             let head = repo.head()?;
-            let id = head.id();
-            let sha = id.unwrap().to_string()[..7].to_string();
+            let id = head
+                .id()
+                .ok_or_else(|| eyre::eyre!("repository {} has no commit at HEAD", dir.display()))?;
+            let sha = id.to_string()[..7].to_string();
             debug!("current sha for {dir:?}: {sha}");
             return Ok(sha);
         }
@@ -491,6 +498,63 @@ impl Git {
             .into())
     }
 
+    /// Returns the object ID at `path` in `revision`, such as the commit a submodule's
+    /// gitlink records, or `None` when the revision has nothing there.
+    pub fn object_at(&self, revision: &str, path: &Path) -> Result<Option<String>> {
+        validate_revision("revision", revision)?;
+        let path = path
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let spec = format!("{revision}:{path}");
+        let output = git_cmd!(&self.dir, "rev-parse", "--verify", "--quiet", &spec)
+            .stdout_capture()
+            .stderr_null()
+            .unchecked()
+            .run()
+            .wrap_err_with(|| format!("git rev-parse {spec} failed"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!id.is_empty()).then_some(id))
+    }
+
+    /// Returns the working tree of the repository that has `self.dir` as a submodule, or
+    /// `None` when it is not one.
+    pub fn superproject(&self) -> Result<Option<PathBuf>> {
+        let output = git_cmd_read!(&self.dir, "rev-parse", "--show-superproject-working-tree")?;
+        let output = output.trim_end_matches(['\r', '\n']);
+        Ok((!output.is_empty()).then(|| output.into()))
+    }
+
+    /// Returns the paths of the submodules directly under `self.dir`, initialized or not,
+    /// from `git submodule status`. Its state character compares with the staged gitlink,
+    /// so it is ignored here; callers compare commits themselves.
+    pub fn submodule_paths(&self) -> Result<Vec<PathBuf>> {
+        let output = git_cmd_read!(&self.dir, "submodule", "status")?;
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                // `<state><sha> <path>` and, when Git can describe the commit, ` (<describe>)`.
+                let (_, rest) = line.get(1..)?.split_once(' ')?;
+                let path = match rest.rsplit_once(" (") {
+                    Some((path, describe)) if describe.ends_with(')') => path,
+                    _ => rest,
+                };
+                Some(PathBuf::from(path))
+            })
+            .collect())
+    }
+
+    /// Returns the root of the working tree that contains `self.dir`.
+    pub fn toplevel(&self) -> Result<PathBuf> {
+        Ok(git_cmd_read!(&self.dir, "rev-parse", "--show-toplevel")?
+            .trim_end_matches(['\r', '\n'])
+            .into())
+    }
+
     /// Returns paths changed between the merge base of two revisions.
     ///
     /// Rename detection is disabled so moves report both the old and new path.
@@ -512,6 +576,30 @@ impl Git {
         .stdout_capture()
         .run()
         .wrap_err_with(|| format!("git diff for {range} failed"))?;
+        parse_nul_paths(&output.stdout)
+    }
+
+    /// Returns paths that differ between two trees or commits, compared directly rather
+    /// than from their merge base, so moving back to an ancestor reports what it undoes.
+    ///
+    /// Same path rules as [`Git::changed_paths`].
+    pub fn diff_paths(&self, from: &str, to: &str) -> Result<BTreeSet<PathBuf>> {
+        validate_revisions(from, to)?;
+        let output = git_cmd!(
+            &self.dir,
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--relative",
+            from,
+            to,
+            "--",
+            "."
+        )
+        .stdout_capture()
+        .run()
+        .wrap_err_with(|| format!("git diff {from} {to} failed"))?;
         parse_nul_paths(&output.stdout)
     }
 
@@ -811,6 +899,17 @@ fn remote_ref_kind(output: &str, branch_ref: &str, tag_ref: &str) -> Option<Remo
 fn looks_like_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+/// Git option for checking out a revision in a repository that mise cloned.
+///
+/// A `refs/replace/<id>` ref makes git read another object wherever `<id>` is
+/// asked for, so a checkout of `<id>` writes that object's files and still
+/// records `<id>` in `HEAD`. git does not fetch such refs by default, but the
+/// remote names the refs in a clone: gix creates the ref the remote's `HEAD`
+/// points at, under `refs/replace/` as well. The option is not part of
+/// `git_cmd!`, which also runs in the user's own repositories, where replace
+/// refs are the user's choice.
+const NO_REPLACE_OBJECTS: &str = "--no-replace-objects";
 
 /// The argument to hand `git checkout` for `gitref`.
 ///
@@ -1155,6 +1254,91 @@ fn main_checkout_root(dotgit_file: &Path) -> Option<PathBuf> {
 /// `gitdir`, so a directory the entry does not point at is not that worktree,
 /// whatever its `.git` file says.
 fn registered_main_checkout_root(dotgit_file: &Path) -> Option<PathBuf> {
+    registered_worktree_gitdir(dotgit_file)?;
+    main_checkout_root(dotgit_file)
+}
+
+/// A checkout of a git repository: the repository's shared git dir, and a
+/// path's place within the checkout that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepositoryPath {
+    /// The canonical git dir every checkout of the repository shares: the
+    /// main checkout's `.git`, or the bare repository itself.
+    pub common_dir: PathBuf,
+    /// The path relative to the root of the checkout holding it.
+    pub relative: PathBuf,
+}
+
+/// Where a canonical `path` sits in a git repository, so the same path in
+/// every checkout of that repository has one name: the main checkout and every
+/// linked worktree, including worktrees of a bare repository.
+///
+/// None outside any git repository, and for a checkout that has no claim on
+/// the repository it names. Only the repository can say which directories are
+/// its checkouts: a main checkout's `.git` must be a real directory, not a
+/// link to someone else's repository, and a linked worktree must be the one
+/// its `worktrees/<name>` entry points back at (see
+/// [`registered_worktree_gitdir`]). A copy of a checkout is therefore
+/// never a checkout of the original repository.
+///
+/// Detection is filesystem-only, as in [`main_checkout_equivalent`], and a
+/// submodule is passed over to the checkout that contains it in the same way.
+pub fn repository_path(path: &Path) -> Option<RepositoryPath> {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
+        LazyLock::new(Default::default);
+    for root in path.ancestors() {
+        let dotgit = root.join(".git");
+        let Ok(meta) = dotgit.symlink_metadata() else {
+            continue;
+        };
+        let common_dir = if meta.is_dir() {
+            // The main checkout, or a nested independent repository, which
+            // is a repository of its own. Either way the walk ends here.
+            CACHE
+                .lock()
+                .unwrap()
+                .entry(root.to_path_buf())
+                .or_insert_with(|| {
+                    let common = dotgit.canonicalize().ok()?;
+                    common.join("HEAD").is_file().then_some(common)
+                })
+                .clone()
+        } else if meta.is_file() {
+            if worktree_gitdir(&dotgit).is_some() {
+                CACHE
+                    .lock()
+                    .unwrap()
+                    .entry(root.to_path_buf())
+                    .or_insert_with(|| worktree_common_dir(&registered_worktree_gitdir(&dotgit)?))
+                    .clone()
+            } else if is_submodule_gitdir(&dotgit) {
+                // A submodule belongs to whatever checkout contains it.
+                continue;
+            } else {
+                // A `--separate-git-dir` clone. Its `.git` file may name any
+                // repository, and nothing there points back at it.
+                None
+            }
+        } else {
+            // A `.git` symlink may name any repository, so it names none.
+            None
+        };
+        return Some(RepositoryPath {
+            common_dir: common_dir?,
+            relative: path.strip_prefix(root).ok()?.to_path_buf(),
+        });
+    }
+    None
+}
+
+/// The private git dir of the linked worktree at this `.git` file's
+/// directory, or None unless the repository registered this very directory as
+/// that worktree.
+///
+/// Anyone can write a `.git` file naming an existing `worktrees/<name>` entry
+/// of somebody else's repository; only that repository can make the entry name
+/// the directory back.
+fn registered_worktree_gitdir(dotgit_file: &Path) -> Option<PathBuf> {
     let gitdir = worktree_gitdir(dotgit_file)?;
     let pointer = PathBuf::from(read_pointer_file(&gitdir.join("gitdir"))?.trim());
     // `worktree.useRelativePaths` writes the pointer relative to the entry
@@ -1171,7 +1355,7 @@ fn registered_main_checkout_root(dotgit_file: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    main_checkout_root(dotgit_file)
+    Some(gitdir)
 }
 
 /// A git binary mise can run unattended for its own plumbing, or None.

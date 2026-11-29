@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use eyre::Result;
 
 use crate::backend::backend_type::BackendType;
+use crate::config::config_file::is_project_dir_trusted;
 use crate::config::env_directive::{EnvResolveOptions, EnvResults, ToolsFilter};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
@@ -15,7 +16,7 @@ use crate::path_env::PathEnv;
 use crate::toolset::Toolset;
 use crate::toolset::env_cache::{CachedEnv, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
-use crate::{env, file, github, parallel, uv};
+use crate::{dirs, env, file, github, parallel, uv};
 
 /// PATH with mise-managed install dirs filtered out. mise re-adds the current
 /// toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin` left on PATH
@@ -92,7 +93,13 @@ impl Toolset {
             path_env.mark_managed(farm);
         }
         for p in paths {
-            path_env.add(p);
+            // mise lists the wrapper directory as an entry of its own when the config has
+            // wrappers. A project's commands run with this PATH, so the wrappers lead it.
+            if p == *dirs::COMMAND_WRAPPERS {
+                path_env.add_command_wrappers();
+            } else {
+                path_env.add(p);
+            }
         }
         if shim_boundary.is_none() {
             for dir in shim_farms {
@@ -198,20 +205,28 @@ impl Toolset {
     /// Used during tool installation where tool-dependent env vars
     /// may reference tools that aren't installed yet, and in
     /// dependency_env to avoid triggering module hooks on a partial PATH.
+    ///
+    /// The command-wrapper directory is left out: a wrapper reroutes the commands a project
+    /// runs, not the ones mise runs to install its tools. `[wrappers.cargo]` pointing at `mbx`
+    /// would otherwise take over `cargo install` for a `cargo:` tool. (jdx/mr-boxington#919)
     pub(crate) async fn env_with_path_without_tools(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let (mut env, add_paths) = self.env(config).await?;
-        let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
-        for p in config.path_dirs().await?.clone() {
-            path_env.add(p);
-        }
-        for p in &add_paths {
-            path_env.add(p.clone());
-        }
-        for p in self.list_paths(config).await {
-            path_env.add(p);
-        }
-        for p in config.path_dirs_append().await?.clone() {
-            path_env.add(p);
+        // The inherited PATH goes through `from_iter`, which keeps it behind the directories added
+        // below; only the command-wrapper directory is dropped from every source.
+        let mut path_env = PathEnv::from_iter(
+            pristine_path_without_install_dirs()
+                .into_iter()
+                .filter(|p| !file::is_command_wrapper_dir(p)),
+        );
+        let mut added = config.path_dirs().await?.clone();
+        added.extend(add_paths);
+        added.extend(self.list_paths(config).await);
+        added.extend(config.path_dirs_append().await?.clone());
+        // An entry may hold several PATH components, which `add` splits.
+        for part in added.iter().flat_map(std::env::split_paths) {
+            if !file::is_command_wrapper_dir(&part) {
+                path_env.add(part);
+            }
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
         Ok(env)
@@ -226,13 +241,32 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>)> {
+        let (env, env_remove, _) = self.env_with_path_removals_and_paths(config).await?;
+        Ok((env, env_remove))
+    }
+
+    /// Like `env_with_path_and_removals`, and also returns every directory mise put ahead of
+    /// the inherited PATH (`_.path` entries, the uv venv, tool-added paths, tool bins), from the
+    /// same environment build, so a caller can tell them from inherited ones without building
+    /// the environment again.
+    pub async fn env_with_path_removals_and_paths(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
         if CachedEnv::is_enabled()
-            && let Some((mut cached, env_remove)) = self.try_load_env_cache(config).await?
+            && let Some(cached) = self.try_load_env_cache_full(config).await?
         {
             trace!("env_cache: using cached environment");
-            github::oauth::inject_token_env(&mut cached);
-            return Ok((cached, env_remove));
+            let mut env = cached.env;
+            let added = cached
+                .user_paths
+                .into_iter()
+                .chain(cached.tool_paths)
+                .collect::<Vec<_>>();
+            env.insert(PATH_KEY.to_string(), self.child_path(added.iter().cloned()));
+            github::oauth::inject_token_env(&mut env);
+            return Ok((env, cached.env_remove, added));
         }
 
         let (mut env, env_results) = self.final_env(config).await?;
@@ -264,7 +298,11 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok((env, env_results.env_remove))
+        Ok((
+            env,
+            env_results.env_remove,
+            user_paths.into_iter().chain(tool_paths).collect(),
+        ))
     }
 
     /// Get environment with split paths (user_paths and tool_paths separate)
@@ -358,25 +396,6 @@ impl Toolset {
         Ok(cached)
     }
 
-    /// Try to load environment from cache (returns reconstructed EnvMap)
-    async fn try_load_env_cache(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<Option<(EnvMap, BTreeSet<String>)>> {
-        match self.try_load_env_cache_full(config).await? {
-            Some(cached) => {
-                let mut env = cached.env;
-                // Reconstruct PATH from cached paths
-                env.insert(
-                    PATH_KEY.to_string(),
-                    self.child_path(cached.user_paths.into_iter().chain(cached.tool_paths)),
-                );
-                Ok(Some((env, cached.env_remove)))
-            }
-            None => Ok(None),
-        }
-    }
-
     /// Save environment to cache with split paths
     fn save_env_cache_split(
         &self,
@@ -447,6 +466,7 @@ impl Toolset {
             .config_files
             .iter()
             .flat_map(|(p, cf)| std::iter::once(p.clone()).chain(cf.included_paths()))
+            .chain(config.referenced_config_paths())
             .map(|p| {
                 let mtime = get_file_mtime(&p).unwrap_or(0);
                 (p, mtime)
@@ -477,7 +497,32 @@ impl Toolset {
                     serde_json::to_string(&(tv.version.clone(), tv.request.options()))?,
                 ))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        // A relative python `virtualenv` is activated only when the project is trusted, and
+        // `mise trust` changes none of the files above, so the answer is an input too. The
+        // name holds a space, which no backend id does.
+        let project_trust = config.project_root.as_deref().map(|root| {
+            (
+                "project trust".to_string(),
+                is_project_dir_trusted(config, root).to_string(),
+            )
+        });
+        // A vfox env hook looks in the current directory, and in the one its
+        // `MISE_PROJECT_ROOT` names, only when that directory is trusted. That root need
+        // not be the project root above, and `mise trust --ignore` of a directory below
+        // the project root changes none of the files above either. The root itself is
+        // keyed too: the hook reads it, and pointing `MISE_PROJECT_ROOT` at another
+        // trusted project changes no file either.
+        let (cwd_trust, hook_root) = crate::backend::vfox::env_hook_trust(config);
+        let hook_trust = (
+            "env hook trust".to_string(),
+            format!("{cwd_trust} {hook_root:?}"),
+        );
+        let tool_versions: Vec<(String, String)> = tool_versions
+            .into_iter()
+            .chain(project_trust)
+            .chain([hook_trust])
+            .collect();
 
         // Get settings hash
         let settings_hash = compute_settings_hash();
@@ -492,10 +537,9 @@ impl Toolset {
         // cache entry, which would leak the venv across directories.
         let mut uv_venv_inputs: Vec<(PathBuf, u64)> = Vec::new();
         if Settings::get().python.uv_venv_auto.should_source()
-            && let Some(uv_root) = uv::uv_root()
+            && let Some((uv_root, venv)) = uv::uv_project(config)
         {
             let lock = uv_root.join("uv.lock");
-            let venv = uv::uv_venv_path(config, &uv_root);
             let lock_mtime = get_file_mtime(&lock).unwrap_or(0);
             let venv_mtime = get_file_mtime(&venv).unwrap_or(0);
             uv_venv_inputs.push((lock, lock_mtime));

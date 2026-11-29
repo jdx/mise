@@ -21,6 +21,9 @@ use crate::hooks::backend_list_versions::{
 use crate::hooks::backend_search_tools::BackendSearchToolsContext;
 use crate::hooks::backend_tools::BackendTool;
 use crate::hooks::backend_uninstall::BackendUninstallContext;
+use crate::hooks::bootstrap_settings::{
+    SettingsReadContext, SettingsReadResponse, SettingsWriteContext, SettingsWriteResponse,
+};
 use crate::hooks::env_keys::{EnvKey, EnvKeysContext};
 use crate::hooks::mise_env::{MiseEnvContext, MiseEnvResult};
 use crate::hooks::mise_install_satisfied::{
@@ -65,6 +68,10 @@ pub struct Vfox {
     /// no checksums, attestation always runs regardless of this flag.
     /// Set by the caller when the lockfile already has a provenance entry from a prior install.
     pub skip_verification: bool,
+    /// A checksum the downloaded artifact must match, as `algo:hex` (`sha256` or
+    /// `sha512`). Set by the caller in locked mode from the lockfile, so an artifact
+    /// that differs from the locked one fails even when the plugin supplies no checksum.
+    pub locked_checksum: Option<String>,
     /// Optional environment to set on plugins before executing backend hooks.
     /// When set, `plugin.set_cmd_env()` is called so Lua `cmd.exec()` uses this env
     /// instead of inheriting the process environment. This allows dependency tools'
@@ -76,7 +83,14 @@ pub struct Vfox {
     /// their result. A caller that caches the result uses it to tell when the
     /// result no longer applies.
     pub hook_dependencies: Option<HookDependencyRecorder>,
-    /// Shell command used by Lua `cmd.exec()`.
+    /// Start the commands of every hook, environment hooks such as `EnvKeys`
+    /// included, outside mise's working directory; see
+    /// [`Plugin::detach_cmds_from_cwd`]. mise sets it when the user has not
+    /// trusted that directory, so a hook cannot find the project there.
+    pub detach_cmds: bool,
+    /// Shell command used by Lua `cmd.exec()`, `cmd.stream()` and `os.execute()`.
+    /// `None` uses `sh -c` on Unix and `cmd /C` on Windows. mise leaves it unset so
+    /// a plugin gets the same shell whatever the user's task shell is.
     pub default_inline_shell: Option<Vec<String>>,
     /// Whether the user asked for child stdio to be connected (mise's `raw`
     /// setting). When false, hook children spawned by `cmd.exec`/`os.execute`
@@ -132,6 +146,7 @@ impl std::fmt::Debug for Vfox {
             .field("cache_dir", &self.cache_dir)
             .field("download_dir", &self.download_dir)
             .field("skip_verification", &self.skip_verification)
+            .field("locked_checksum", &self.locked_checksum)
             .field("cmd_env", &self.cmd_env)
             .field("hook_dependencies", &self.hook_dependencies)
             .field("github_token", &self.github_token.as_deref().map(|_| "***"))
@@ -185,9 +200,12 @@ impl Vfox {
         self.url_rewriter = Some(Arc::new(rewriter));
     }
 
+    /// Set the default headers of plugin requests. The resolver gets the URL requested and the
+    /// URL the plugin named before the URL rewriter ran, so it can tell a mirror the rewriter
+    /// chose from a host the plugin asked for.
     pub fn set_http_headers_resolver<F>(&mut self, resolver: F)
     where
-        F: Fn(&Url) -> HeaderMap + Send + Sync + 'static,
+        F: Fn(&Url, &Url) -> HeaderMap + Send + Sync + 'static,
     {
         self.http_headers_resolver = Some(Arc::new(resolver));
     }
@@ -221,7 +239,7 @@ impl Vfox {
     }
 
     pub async fn list_available_versions(&self, sdk: &str) -> Result<Vec<AvailableVersion>> {
-        let sdk = self.get_sdk_with_env(sdk)?;
+        let sdk = self.get_sdk_detached(sdk)?;
         sdk.available_async().await
     }
 
@@ -302,7 +320,20 @@ impl Vfox {
         if let Some(recorder) = &self.hook_dependencies {
             plugin.set_hook_dependencies(recorder.clone());
         }
+        if self.detach_cmds {
+            plugin.detach_cmds_from_cwd()?;
+        }
         self.set_github_token(&plugin)?;
+        Ok(plugin)
+    }
+
+    /// [`Self::get_sdk_with_env`] for a hook that has nothing to do with the
+    /// project mise runs in (listing versions, installing, uninstalling): its
+    /// children start outside mise's working directory; see
+    /// [`Plugin::detach_cmds_from_cwd`].
+    fn get_sdk_detached(&self, name: &str) -> Result<Plugin> {
+        let plugin = self.get_sdk_with_env(name)?;
+        plugin.detach_cmds_from_cwd()?;
         Ok(plugin)
     }
 
@@ -425,8 +456,10 @@ impl Default for Vfox {
             download_dir: home().join(".version-fox/downloads"),
             install_dir: home().join(".version-fox/installs"),
             skip_verification: false,
+            locked_checksum: None,
             cmd_env: None,
             hook_dependencies: None,
+            detach_cmds: false,
             default_inline_shell: None,
             raw_stdio: false,
             terminal_lock: None,

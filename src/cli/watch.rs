@@ -8,7 +8,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::request_exit;
 use crate::task::task_source_checker::task_cwd;
-use crate::task::{Deps, Task};
+use crate::task::{Deps, Task, is_gitignore_entry};
 use crate::toolset::ToolsetBuilder;
 use console::style;
 use eyre::{WrapErr, bail};
@@ -24,6 +24,13 @@ use std::path::{Path, PathBuf};
 /// unless you pass `--skip-deps`. When no selected task declares `sources`,
 /// watchexec watches the current directory. With no task, runs the `default`
 /// task.
+///
+/// Several tasks separated by `:::` share one watcher and one `mise run`. A
+/// change that matches any of their sources runs all of them again, each
+/// subject to its usual up-to-date check, and `--restart` restarts them all. A
+/// change while they are running is ignored unless you set `--restart`,
+/// `--signal` or `--on-busy-update`. To watch tasks independently, run a
+/// separate `mise watch` for each, for example from a wrapper task.
 ///
 /// Choose what to watch with `--watch`, `--exts`, and `--filter`, and use
 /// `--print-events` to see what triggered a run. Arguments for the task go
@@ -155,7 +162,7 @@ impl Watch {
             args.push("default".to_string());
         }
         let tasks =
-            crate::task::task_list::get_task_lists(&config, &args, false, false, false).await?;
+            crate::task::task_list::get_task_lists(&config, &args, false, false, None).await?;
         let watched_tasks = if self.skip_deps {
             tasks.to_vec()
         } else {
@@ -190,7 +197,15 @@ impl Watch {
             // `..` or an absolute path.
             let mut parsed: Vec<Vec<(SourceKind, PathBuf)>> = task_cwds
                 .iter()
-                .map(|(t, cwd)| t.sources.iter().map(|s| parse_source(s, cwd)).collect())
+                .map(|(t, cwd)| {
+                    // watchexec applies the VCS ignores itself, unless a task
+                    // turns them off.
+                    t.sources
+                        .iter()
+                        .filter(|s| !is_gitignore_entry(s))
+                        .map(|s| parse_source(s, cwd))
+                        .collect()
+                })
                 .collect();
             // If no task declared any sources, opt out of source-based
             // watching entirely and let watchexec apply its defaults.
@@ -316,8 +331,8 @@ impl Watch {
         }
         let mut env = ts.env_with_path(&config).await?;
         // Propagate profiles selected with -E/--env to the nested `mise run` command.
-        if !env::MISE_ENV.is_empty() {
-            env.insert("MISE_ENV".to_string(), env::MISE_ENV.join(","));
+        for (key, value) in env::mise_env_for_child() {
+            env.insert(key.to_string(), value);
         }
         if self.once {
             return self.run_once(args, env, &tasks).await;

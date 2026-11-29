@@ -22,6 +22,18 @@ makes `mise bootstrap`, `mise bootstrap plan`, and
 [`mise bootstrap files`](/cli/bootstrap/files.html) fail, so give entries in a
 shared config an [`os` selector](#choose-platforms) such as `unix`.
 
+`[dotfiles]` spells some of the same things differently, because its `mode`
+chooses how a file is deployed:
+
+| To                             | `[bootstrap.files]`              | `[dotfiles]`           |
+| ------------------------------ | -------------------------------- | ---------------------- |
+| Set permissions                | `mode = "0600"` or `permissions` | `permissions = "0600"` |
+| Render a template              | `template = true`                | `mode = "template"`    |
+| Remove the file                | `state = "absent"`               | `mode = "absent"`      |
+| Remove it when it is empty     | `remove_empty = true`            | `remove_empty = true`  |
+| Set an owner or a group        | `owner`, `group`                 | Not available          |
+| Link to a file in a repository | Not available                    | `mode = "symlink"`     |
+
 ## Example
 
 ```toml
@@ -66,8 +78,8 @@ A relative `source` is resolved from the directory that contains the declaring
 config file, and a `source` that starts with `~/` from your home directory.
 
 Targets must be absolute paths or start with `~/`. mise refuses to manage `/`
-itself. A file without `source` or `content` manages only its
-[permissions](#permissions-without-content).
+itself. A file without `source`, `content`, or a [`block`](#blocks) manages
+only its [permissions](#permissions-without-content).
 
 ### Render content as a template
 
@@ -88,7 +100,9 @@ written_to = {{ target }}
 ```
 
 A file template can use `vars`, `env`, <code v-pre>{{ target }}</code> (the
-destination path), and <code v-pre>{{ config_root }}</code>. Here
+destination path), <code v-pre>{{ bootstrap.host }}</code> (the machine being
+set up; see [per-host values](/bootstrap/remote.html#per-host-values)), and
+<code v-pre>{{ config_root }}</code>. Here
 `config_root` is the directory that contains the declaring config file, for
 example `.mise/` for `.mise/config.toml` or `~/.config/mise` for the global
 config. This differs from [systemd units](/bootstrap/systemd.html),
@@ -131,6 +145,45 @@ the template is empty, so status reports the file as `unknown` (not inspected),
 mise leaves the file in place, and apply fails. The entry is still validated as
 a present file, so its parent cannot be a directory declared absent.
 
+## Keep a block in a file something else owns {#blocks}
+
+To manage one part of a file and leave the rest alone, such as a line group in
+`/etc/hosts` or a setting block in `/etc/ssh/sshd_config`, set `block` and an
+`id` instead of `source` or `content`:
+
+```toml
+[bootstrap.files."/etc/hosts"]
+id = "dev"
+block = """
+127.0.0.1 dev.local
+127.0.0.1 api.local
+"""
+```
+
+mise keeps the block between two marker comments named by the `id`:
+
+```text
+# >>> mise:dev >>> managed by mise — do not edit between markers
+127.0.0.1 dev.local
+127.0.0.1 api.local
+# <<< mise:dev <<<
+```
+
+Apply replaces what is between the markers, appends the block when the markers
+are missing, and creates the file with only the block when it does not exist.
+Everything outside the markers stays as it is. An existing file keeps its
+owner and mode unless the entry declares them; without a declared `mode`, a
+file mise creates gets `0644`. Like other system files, the change runs
+through `sudo` only when the current user cannot make it. The
+marker comment is `#` unless the file's extension calls for another, such as
+`//` for `.js` or `--` for `.lua`. Dotfile blocks use the same markers; see
+[block edits](/dotfiles/edits.html#blocks) for the details.
+
+A `block` can use `template = true`, `os`, `notify`, `owner`, `group`, and
+`mode`. It cannot be combined with `source`, `content`, `replace`,
+`remove_empty`, or `state = "absent"`. An entry holds one block, so a file takes
+one block. To remove a block, delete its lines and the markers by hand.
+
 ## Create directories
 
 A declared directory is created with any missing parents, like `mkdir -p`. The
@@ -150,7 +203,7 @@ Set `os` on a file or directory to manage it only on matching machines. It
 takes one selector or a list. A selector is an operating system (`linux`,
 `macos`, or `windows`), or `unix` for every platform except Windows, optionally
 followed by an architecture, such as `linux/x64` or `macos/arm64`. It uses the
-same names as [OS-specific tools](/dev-tools/#os-specific-tools), so aliases
+same names as [OS-specific tools](/dev-tools/tool-options.html#os-specific-tools), so aliases
 such as `darwin`, `win`, and `aarch64` also work.
 
 ```toml
@@ -212,6 +265,40 @@ it; other Unix systems may retry that change through `sudo`. Where root would
 cross an untrusted symlink, as described in
 [How mise applies changes](#how-mise-applies-changes), apply warns and leaves a
 permissions-only file unchanged instead of failing.
+
+## Owners and groups {#owners-and-groups}
+
+`owner` and `group` take a user or group name, or a numeric ID written in
+digits only, such as `owner = "450"`. mise uses a numeric ID as given, like
+`chown 450`, even when no account has that ID.
+
+mise checks that each owner and group exists when the files step runs, after
+the steps and [hooks](/bootstrap.html#hooks) before it, and before it changes
+any path in that step. An account that `[bootstrap.users]`, a system package, or a
+`pre-packages` hook creates can own files in the same run, and so can one from a
+`post-packages` hook when no plugin packages are configured (those move the
+hook after the files step):
+
+```toml
+[bootstrap.hooks]
+pre-packages = "id ci-runner >/dev/null 2>&1 || sudo useradd --system ci-runner"
+
+[bootstrap.directories."/var/lib/ci-runner"]
+owner = "ci-runner"
+mode = "0750"
+```
+
+A name that still does not exist then fails the step, so a typo writes nothing.
+`mise bootstrap --dry-run` installs no package and runs no hook, so when system
+packages or such hooks would run first, it warns about a missing owner or
+group and shows the rest of the plan instead of failing.
+`mise bootstrap files apply` and `files status` check against the accounts
+that exist now. `mise bootstrap plan` does too, except that on Linux it also
+accepts an owner or group that names a `[bootstrap.users]` or
+`[bootstrap.groups]` entry the accounts step would create.
+
+An all-digit `owner` or `group` that is not a usable ID (above `4294967294`)
+fails before any step runs, dry run included.
 
 ## Run files before packages {#files-before-packages}
 
@@ -389,11 +476,14 @@ contents, declare it absent with `recursive = true`.
 | -------------- | ----------- | --------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `source`       | files       | Path to read the content from                                               |                                                           |
 | `content`      | files       | Inline content                                                              |                                                           |
+| `block`        | files       | Content kept between marker comments; needs `id`. See [blocks](#blocks)     |                                                           |
+| `id`           | files       | Name in the block's marker comments, without whitespace; needs `block`      |                                                           |
 | `template`     | files       | `true` renders the content as a template                                    | `false`                                                   |
 | `remove_empty` | files       | `true` removes the target when the template renders empty; needs `template` | `false`                                                   |
-| `owner`        | both        | User name                                                                   | Not managed                                               |
-| `group`        | both        | Group name                                                                  | Not managed                                               |
+| `owner`        | both        | User name or numeric UID                                                    | Not managed                                               |
+| `group`        | both        | Group name or numeric GID                                                   | Not managed                                               |
 | `mode`         | both        | Octal string, such as `"0640"`                                              | `"0644"` for files with content, `"0755"` for directories |
+| `permissions`  | both        | Another name for `mode`, as in `[dotfiles]`; set only one of the two        |                                                           |
 | `state`        | both        | `"present"` or `"absent"`                                                   | `"present"`                                               |
 | `recursive`    | directories | `true` deletes contents; only with `state = "absent"`                       | `false`                                                   |
 | `replace`      | both        | `true` replaces a path of another type                                      | `false`                                                   |
@@ -401,9 +491,9 @@ contents, declare it absent with `recursive = true`.
 | `os`           | both        | Selector or list of selectors                                               | Every platform                                            |
 | `notify`       | both        | Names of system services in `[bootstrap.services]`                          | `[]`                                                      |
 
-An absent file cannot set `source`, `content`, or `remove_empty`. A file
-without `source` or `content` that sets no `mode`, `owner`, or `group` is an
-error.
+An absent file cannot set `source`, `content`, `block`, or `remove_empty`. A
+file without `source`, `content`, or `block` that sets no `mode`, `owner`, or
+`group` is an error.
 
 ### JSON output
 
@@ -418,13 +508,14 @@ as `mise:path-bytes:<base64url>`, so no information is lost.
 
 ## Troubleshooting
 
-| Problem                                                  | What to do                                                                                                                           |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Apply fails because a file's parent does not exist       | Declare the parent in `[bootstrap.directories]`; see [Create directories](#create-directories)                                       |
-| A path shows as `unknown`                                | Read the reason in `mise bootstrap files status`. Set `replace = true` for a wrong type, or declare the resolved path past a symlink |
-| A change that needs root fails without a terminal        | mise uses `sudo` there only when it needs no password. Run mise as root, allow passwordless `sudo`, or apply interactively           |
-| An entry is missing from status                          | Its `os` selector does not match this machine                                                                                        |
-| Bootstrap fails on Windows with "only supported on Unix" | Add `os = "unix"` to entries in configs that Windows machines load                                                                   |
+| Problem                                                   | What to do                                                                                                                             |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Apply fails because a file's parent does not exist        | Declare the parent in `[bootstrap.directories]`; see [Create directories](#create-directories)                                         |
+| A path shows as `unknown`                                 | Read the reason in `mise bootstrap files status`. Set `replace = true` for a wrong type, or declare the resolved path past a symlink   |
+| A change that needs root fails without a terminal         | mise uses `sudo` there only when it needs no password. Run mise as root, allow passwordless `sudo`, or apply interactively             |
+| An entry is missing from status                           | Its `os` selector does not match this machine                                                                                          |
+| Bootstrap fails on Windows with "only supported on Unix"  | Add `os = "unix"` to entries in configs that Windows machines load                                                                     |
+| "user '...' does not exist" for an account a hook creates | Run the whole `mise bootstrap`, or include `packages` in `--only`, so the hook runs first; see [Owners and groups](#owners-and-groups) |
 
 ## See also
 

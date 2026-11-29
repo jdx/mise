@@ -343,6 +343,56 @@ fn test_response_validator_requires_strong_etag_or_last_modified() {
 }
 
 #[test]
+fn test_response_validator_takes_only_a_single_entity_tag() {
+    // Sent back in `If-None-Match`, `*` matches whatever the server holds and
+    // a list matches any of its members: neither names the stored file.
+    for etag in [
+        "*",
+        "\"v1\", \"v2\"",
+        "\"v1\",\"v2\"",
+        "\"v1\" \"v2\"",
+        "unquoted",
+        "\"",
+        "\"open",
+        "W/\"weak\"",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, HeaderValue::from_str(etag).unwrap());
+        assert_eq!(response_validator(&headers), None, "{etag}");
+        // An entry kept before the check existed is not used either.
+        assert!(
+            !DownloadValidator::Etag(etag.to_string()).is_valid(),
+            "{etag}"
+        );
+    }
+    assert!(DownloadValidator::Etag("\"\"".to_string()).is_valid());
+
+    assert!(is_entity_tag("W/\"weak\""));
+    assert!(is_entity_tag("\"strong\""));
+    assert!(!is_entity_tag("*"));
+    assert!(!is_entity_tag("W/*"));
+    assert!(!is_entity_tag("W/\"v1\", \"v2\""));
+    assert!(!is_entity_tag(""));
+}
+
+#[test]
+fn test_response_validator_ignores_a_last_modified_in_the_future() {
+    // Sent back in `If-Modified-Since`, it covers every later change of the file.
+    let value = "Thu, 01 Jan 2099 00:00:00 GMT";
+    let response_date = "Fri, 02 Jan 2099 00:00:00 GMT";
+    let mut headers = HeaderMap::new();
+    headers.insert(LAST_MODIFIED, HeaderValue::from_static(value));
+    headers.insert(DATE, HeaderValue::from_static(response_date));
+    assert_eq!(response_validator(&headers), None);
+    // An entry kept before the check existed is not used either.
+    let kept = DownloadValidator::LastModified {
+        value: value.to_string(),
+        response_date: response_date.to_string(),
+    };
+    assert!(!kept.is_valid());
+}
+
+#[test]
 fn test_cleanup_download_dir_preserves_only_partial_pairs() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("artifact.tar.gz"), b"complete").unwrap();
@@ -357,11 +407,9 @@ fn test_cleanup_download_dir_preserves_only_partial_pairs() {
     let expired_state = dir.path().join(".expired.mise-part.json");
     std::fs::write(&expired_partial, b"expired partial").unwrap();
     std::fs::write(&expired_state, b"expired metadata").unwrap();
-    let expired_time = filetime::FileTime::from_system_time(
-        SystemTime::now() - PARTIAL_DOWNLOAD_MAX_AGE - Duration::from_secs(1),
-    );
-    filetime::set_file_mtime(&expired_partial, expired_time).unwrap();
-    filetime::set_file_mtime(&expired_state, expired_time).unwrap();
+    let expired_time = SystemTime::now() - PARTIAL_DOWNLOAD_MAX_AGE - Duration::from_secs(1);
+    crate::file::set_times(&expired_partial, None, Some(expired_time)).unwrap();
+    crate::file::set_times(&expired_state, None, Some(expired_time)).unwrap();
     std::fs::create_dir(dir.path().join("extracted")).unwrap();
 
     cleanup_download_dir(dir.path()).unwrap();
@@ -667,4 +715,37 @@ async fn test_text_request_allow_html_returns_the_page() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn test_https_fallback_reads_the_credentials_a_retry_settled_on() {
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer token"));
+    let retry_state = new_retry_state(&headers, false);
+    let mut request = headers.clone();
+    request.insert(RANGE, HeaderValue::from_static("bytes=10-"));
+
+    // Nothing changed: the https attempt is the http one.
+    let options = SendOnceOptions::new(Some(retry_state.clone()), true);
+    let (fallback, fallback_options) = https_fallback_attempt(&request, options.clone());
+    assert_eq!(fallback, request);
+    assert!(fallback_options.use_netrc);
+
+    // The http attempt's netrc login earned a 401 and its anonymous retry then
+    // timed out: the https attempt must not send that login again.
+    *retry_state.lock().unwrap() = RetryState {
+        headers: HeaderMap::new(),
+        use_netrc: false,
+        netrc_replacement_only: false,
+    };
+    let (fallback, fallback_options) = https_fallback_attempt(&request, options);
+    assert!(!fallback_options.use_netrc);
+    assert!(!fallback.contains_key(AUTHORIZATION));
+    assert_eq!(fallback.get(RANGE).unwrap(), "bytes=10-");
+
+    // Without a retry state the options are used as given.
+    let options = SendOnceOptions::new(None, true);
+    let (fallback, fallback_options) = https_fallback_attempt(&request, options);
+    assert_eq!(fallback, request);
+    assert!(fallback_options.use_netrc);
 }

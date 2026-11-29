@@ -349,7 +349,7 @@ pub(super) fn extract_archive(
             // A direct pkg download may have an opaque URL path while the response's
             // Content-Disposition and the cask artifact supply its real name. Stage
             // XAR installers under the declared artifact name; other raw downloads
-            // are executable binaries and retain the original URL filename.
+            // are executable binaries and normally retain the URL filename.
             let (stage_filename, executable) = raw_cask_artifact_name(cask, archive, filename)?;
             let dest = extract_dir.join(stage_filename);
             file::copy(archive, &dest)?;
@@ -376,7 +376,44 @@ pub(super) fn extract_archive(
         }
     }
     extract_nested_cask_archives(&extract_dir, pr)?;
+    clear_shared_write_bits(&extract_dir)?;
     Ok(extract_dir)
+}
+
+/// Clears the group and other write bits on everything under `root`, which
+/// mise just extracted. Some vendors ship archives with world-writable entries
+/// (WhatsApp's zip stores its directories as 777), and installing those modes
+/// as-is lets any local process modify the app, and makes mise's own trusted
+/// directory checks refuse to read the bundle on the next upgrade. Clearing
+/// write bits does not change a code signature. Symlinks are skipped: their
+/// mode is not used, and changing it would follow the link.
+#[cfg(unix)]
+pub(super) fn clear_shared_write_bits(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o022 != 0 {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(mode & !0o022))
+                .wrap_err_with(|| {
+                    format!(
+                        "brew-cask: cannot clear write bits on {}",
+                        entry.path().display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn clear_shared_write_bits(_root: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub(super) fn extract_nested_cask_archives(
@@ -623,10 +660,16 @@ pub(super) fn raw_cask_artifact_name(
     // A URL whose path ends in a separator, or only in dot segments that
     // normalization collapses, has no final segment to name the staged file;
     // `extract_dir.join("")` would target the staging directory itself.
-    Ok((
-        archive_filename(&cask.url)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| fallback.to_string()),
-        true,
-    ))
+    let filename = archive_filename(&cask.url).filter(|name| !name.is_empty());
+    if filename.is_none()
+        && let Ok(artifacts) = cask_artifacts(cask)
+        && let [binary] = artifacts.binaries.as_slice()
+        && !binary.source.contains(['/', '\\', '$'])
+        && validate_cask_path_component("binary source", &binary.source).is_ok()
+    {
+        // With no URL filename, a single bare binary declaration supplies an
+        // unambiguous name. Keep metadata paths and templates out of staging.
+        return Ok((binary.source.clone(), true));
+    }
+    Ok((filename.unwrap_or_else(|| fallback.to_string()), true))
 }

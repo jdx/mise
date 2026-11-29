@@ -123,23 +123,6 @@ pub(crate) async fn fetch_checksum_from_file(checksum_url: &str, algo: &str) -> 
     fetch_checksum_from_file_with_headers(checksum_url, algo, &HeaderMap::new()).await
 }
 
-/// The checksum a publisher lists for `filename` in the SHASUMS-style file at `shasums_url`,
-/// for an install that has no checksum pinned. See [`fetch_published_checksum`].
-pub(crate) async fn fetch_published_checksum_from_shasums(
-    shasums_url: &str,
-    filename: &str,
-) -> Result<Option<String>> {
-    let algo = crate::backend::asset_matcher::detect_checksum_algorithm(&get_filename_from_url(
-        shasums_url,
-    ));
-    fetch_published_checksum(shasums_url, |content| {
-        hash::parse_shasums(content)
-            .get(filename)
-            .map(|h| format!("{algo}:{h}"))
-    })
-    .await
-}
-
 /// The checksum a publisher lists in the individual checksum file at `checksum_url`, for an
 /// install that has no checksum pinned. See [`fetch_published_checksum`].
 pub(crate) async fn fetch_published_checksum_from_file(
@@ -180,7 +163,7 @@ async fn fetch_published_checksum(
 }
 
 /// Whether `e` is an HTTP 404 response, by its status rather than its message.
-fn is_not_found(e: &eyre::Report) -> bool {
+pub(crate) fn is_not_found(e: &eyre::Report) -> bool {
     e.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
@@ -227,15 +210,20 @@ pub(crate) fn eval_checksum_expr(
     body: &str,
     vars: &[(&str, &str)],
 ) -> Option<String> {
-    use expr::{Context, Environment, Value};
+    use expr::{Context, Value};
 
+    // `fromJSON(body)` builds the whole document.
+    if let Err(err) = mise_util::http::ensure_json_values_bounded(body.as_bytes()) {
+        debug!("checksum expression not evaluated: {err}");
+        return None;
+    }
     let mut ctx = Context::default();
     ctx.insert("body".to_string(), Value::String(body.to_string()));
     for (key, value) in vars {
         ctx.insert((*key).to_string(), Value::String((*value).to_string()));
     }
 
-    let env = Environment::new();
+    let env = crate::backend::expr_env::environment();
     match env.eval(expr_str, &ctx) {
         Ok(Value::String(s)) => normalize_checksum(&s),
         Ok(other) => {
@@ -284,6 +272,28 @@ fn is_checksum_hex(s: &str, algo: &str) -> bool {
     s.len() == expected_len && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Whether `algorithm` is md5 or sha1. Whoever publishes a file can make a
+/// second one with the same such hash, so it still checks a download but is
+/// never what pins a file in `mise.lock`.
+pub(crate) fn is_weak_checksum_algorithm(algorithm: &str) -> bool {
+    algorithm.eq_ignore_ascii_case("md5") || algorithm.eq_ignore_ascii_case("sha1")
+}
+
+/// [`is_weak_checksum_algorithm`] for a checksum written `algorithm:hash`.
+pub(crate) fn is_weak_checksum(checksum: &str) -> bool {
+    checksum
+        .split_once(':')
+        .is_some_and(|(algorithm, _)| is_weak_checksum_algorithm(algorithm.trim()))
+}
+
+/// Whether `checksum` pins a file in `mise.lock`: `algorithm:hash` with an
+/// algorithm mise checks, other than md5 or sha1. A checksum that does not
+/// (a bare hash names no algorithm, so no download is checked against it) is
+/// replaced by the sha256 of a download checked against it where it can be.
+pub(crate) fn is_strong_pin(checksum: &str) -> bool {
+    crate::hash::is_verifiable_checksum(checksum) && !is_weak_checksum(checksum)
+}
+
 pub(crate) trait VerifiableError: Sized + Send + Sync + 'static {
     fn is_not_found(&self) -> bool;
     fn into_eyre(self) -> eyre::Report;
@@ -291,6 +301,14 @@ pub(crate) trait VerifiableError: Sized + Send + Sync + 'static {
 
 impl VerifiableError for eyre::Report {
     fn is_not_found(&self) -> bool {
+        // The release was found; its checksum could not be read, and the
+        // message may quote that download's 404.
+        if self
+            .chain()
+            .any(|cause| cause.is::<super::asset_matcher::UnverifiableAsset>())
+        {
+            return false;
+        }
         if self.to_string().contains("404") {
             return true;
         }
@@ -306,20 +324,6 @@ impl VerifiableError for eyre::Report {
     fn into_eyre(self) -> eyre::Report {
         self
     }
-}
-
-/// Helper to try both prefixed and non-prefixed tags for a resolver function
-pub(crate) async fn try_with_v_prefix<F, Fut, T, E>(
-    version: &str,
-    version_prefix: Option<&str>,
-    resolver: F,
-) -> Result<T>
-where
-    F: Fn(String) -> Fut,
-    Fut: Future<Output = std::result::Result<T, E>>,
-    E: VerifiableError,
-{
-    try_with_v_prefix_and_repo(version, version_prefix, None, resolver).await
 }
 
 /// Builds the ordered list of tags to try for a requested version.
@@ -424,31 +428,8 @@ fn resolved_tag_key(
     )
 }
 
-/// Helper to try various tag formats for a resolver function
-/// Tries version_prefix (if set), v prefix, and optionally repo@version formats
-pub(crate) async fn try_with_v_prefix_and_repo<F, Fut, T, E>(
-    version: &str,
-    version_prefix: Option<&str>,
-    repo: Option<&str>,
-    resolver: F,
-) -> Result<T>
-where
-    F: Fn(String) -> Fut,
-    Fut: Future<Output = std::result::Result<T, E>>,
-    E: VerifiableError,
-{
-    try_release_tags(version, version_prefix, repo, None, None, resolver).await
-}
-
-/// [`try_with_v_prefix_and_repo`], trying `known_tag` -- the tag a version
-/// list recorded for `version` -- before guessing at spellings. With the
-/// `api_url` that `repo` lives on, a tag that already resolved for this
-/// release earlier in the process goes first.
-///
-/// Those two are hints, not answers: one that fails for any reason -- say its
-/// release lacks the asset this resolver wants -- moves on to the generated
-/// spellings, which keep the old rule of stopping at anything but a 404. If
-/// nothing resolves, the hint's own error is the one reported.
+/// [`try_allowed_release_tags`] over every tag.
+#[cfg(test)]
 pub(crate) async fn try_release_tags<F, Fut, T, E>(
     version: &str,
     version_prefix: Option<&str>,
@@ -474,8 +455,19 @@ where
     .await
 }
 
-/// [`try_release_tags`] over only the tags `allowed` accepts, hints included,
-/// for a tool whose options leave some of a version's spellings unlisted.
+/// Resolves `version` by trying its tag spellings with `resolver`: the
+/// version prefix (if set), a `v` prefix, and `repo@version` forms, over only
+/// the tags `allowed` accepts (hints included), for a tool whose options leave
+/// some of a version's spellings unlisted.
+///
+/// `known_tag` -- the tag a version list recorded for `version` -- goes before
+/// the guessed spellings. With the `api_url` that `repo` lives on, a tag that
+/// already resolved for this release earlier in the process goes first.
+///
+/// Those two are hints, not answers: one that fails for any reason -- say its
+/// release lacks the asset this resolver wants -- moves on to the generated
+/// spellings, which keep the old rule of stopping at anything but a 404. If
+/// nothing resolves, the hint's own error is the one reported.
 pub(crate) async fn try_allowed_release_tags<F, Fut, T, E>(
     version: &str,
     version_prefix: Option<&str>,
@@ -539,31 +531,44 @@ where
 /// Returns all possible aliases for the current platform (os, arch),
 /// with the preferred spelling first (macos/x64, linux/x64, etc).
 pub(crate) fn platform_aliases() -> Vec<(String, String)> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let mut aliases = vec![];
+    os_arch_aliases(std::env::consts::OS, std::env::consts::ARCH)
+}
 
-    // OS aliases
-    let os_aliases = match os {
+/// The spellings an option key may give `os`, the preferred one first.
+fn os_aliases(os: &str) -> Vec<&str> {
+    match os {
         "macos" | "darwin" => vec!["macos", "darwin"],
-        "linux" => vec!["linux"],
-        "windows" => vec!["windows"],
         _ => vec![os],
-    };
+    }
+}
 
-    // Arch aliases
-    let arch_aliases = match arch {
-        "x86_64" | "amd64" => vec!["x64", "amd64", "x86_64"],
-        "aarch64" | "arm64" => vec!["arm64", "aarch64"],
+/// The spellings an option key may give `arch`, the preferred one first.
+fn arch_aliases(arch: &str) -> Vec<&str> {
+    match arch {
+        "x64" | "amd64" | "x86_64" => vec!["x64", "amd64", "x86_64"],
+        "arm64" | "aarch64" => vec!["arm64", "aarch64"],
         _ => vec![arch],
-    };
+    }
+}
 
-    for os in &os_aliases {
-        for arch in &arch_aliases {
+fn os_arch_aliases(os: &str, arch: &str) -> Vec<(String, String)> {
+    let mut aliases = vec![];
+    for os in os_aliases(os) {
+        for arch in arch_aliases(arch) {
             aliases.push((os.to_string(), arch.to_string()));
         }
     }
     aliases
+}
+
+/// The preferred spelling of `platform`, an `os-arch` key such as `darwin-amd64`
+/// (`macos-x64`). The platform option lookups try every spelling of a platform, so
+/// two keys with the same preferred spelling name the same platform.
+pub(crate) fn preferred_platform_spelling(platform: &str) -> String {
+    let Some((os, arch)) = platform.split_once('-') else {
+        return platform.to_string();
+    };
+    format!("{}-{}", os_aliases(os)[0], arch_aliases(arch)[0])
 }
 
 /// Looks up a value in ToolVersionOptions using nested platform key format.
@@ -640,31 +645,7 @@ fn lookup_platform_value_for_aliases<T>(
 
 /// Returns all possible aliases for a given platform target (os, arch).
 fn target_platform_aliases(target: &PlatformTarget) -> Vec<(String, String)> {
-    let os = target.os_name();
-    let arch = target.arch_name();
-    let mut aliases = vec![];
-
-    // OS aliases
-    let os_aliases = match os {
-        "macos" | "darwin" => vec!["macos", "darwin"],
-        "linux" => vec!["linux"],
-        "windows" => vec!["windows"],
-        _ => vec![os],
-    };
-
-    // Arch aliases
-    let arch_aliases = match arch {
-        "x64" | "amd64" | "x86_64" => vec!["x64", "amd64", "x86_64"],
-        "arm64" | "aarch64" => vec!["arm64", "aarch64"],
-        _ => vec![arch],
-    };
-
-    for os in &os_aliases {
-        for arch in &arch_aliases {
-            aliases.push((os.to_string(), arch.to_string()));
-        }
-    }
-    aliases
+    os_arch_aliases(target.os_name(), target.arch_name())
 }
 
 /// Looks up a value in ToolVersionOptions for a specific target platform.
@@ -822,21 +803,111 @@ pub(crate) fn template_string_strict(template: &str, version: Option<&str>) -> R
     Ok(crate::tera::render_str(&mut tera, template, &ctx)?)
 }
 
+/// Rewrite each legacy `{name}` placeholder of `template` as `{{ name }}`, except a name that
+/// `template` also writes as `{{name}}`, for a template that has Tera syntax as well. One Tera
+/// render then substitutes the placeholders and turns the text that the config-load render
+/// escaped back into the data it was, which a plain replace would leave escaped. A `{` just
+/// before a placeholder is escaped, so that it cannot join the new `{{` into `{{{`.
+///
+/// Only the text between template tags is rewritten. A `{name}` inside a tag, such as in the
+/// string argument of `{{ os(macos="t-{version}") }}`, or in a `{% raw %}` block is text that
+/// Tera outputs as it is, and a `{{ name }}` put there would come out as those characters.
+/// `tera_v1` is whether Tera 1 renders the result, whose strings take no `\` escapes, and
+/// not Tera 2; a backend that always renders with one of them passes that one.
+pub(crate) fn legacy_placeholders_as_tera(template: &str, names: &[&str], tera_v1: bool) -> String {
+    let legacy: Vec<(&str, String)> = names
+        .iter()
+        .map(|name| (*name, format!("{{{name}}}")))
+        .filter(|(_, legacy)| {
+            template.contains(legacy.as_str()) && !template.contains(&format!("{{{legacy}}}"))
+        })
+        .collect();
+    if legacy.is_empty() {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = legacy_tag_open(rest, &legacy) {
+        let (text, tag) = rest.split_at(at);
+        out.push_str(&rewrite_legacy_placeholders(text, &legacy));
+        // A raw block is copied whole: what looks like a tag in it, such as an unclosed `{{`,
+        // is text, so the scan goes on after its `{% endraw %}`.
+        let end = crate::tera::raw_block_end(tag).or_else(|| {
+            let close = match tag.as_bytes()[1] {
+                b'{' => "}}",
+                b'%' => "%}",
+                _ => "#}",
+            };
+            crate::tera::template_tag_end_for(tag, close, tera_v1)
+        });
+        let Some(end) = end else {
+            // an unclosed tag runs to the end, as Tera reads it
+            out.push_str(tag);
+            return out;
+        };
+        out.push_str(&tag[..end]);
+        rest = &tag[end..];
+    }
+    out.push_str(&rewrite_legacy_placeholders(rest, &legacy));
+    out
+}
+
+/// Where the first template tag (`{{`, `{%` or `{#`) of `text` opens. A `{` just before a
+/// legacy placeholder is not one: `{{version}` is a `{` and a placeholder, not a tag.
+fn legacy_tag_open(text: &str, legacy: &[(&str, String)]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (0..bytes.len().saturating_sub(1)).find(|&i| {
+        bytes[i] == b'{'
+            && matches!(bytes[i + 1], b'{' | b'%' | b'#')
+            && !legacy
+                .iter()
+                .any(|(_, placeholder)| text[i + 1..].starts_with(placeholder.as_str()))
+    })
+}
+
+/// Rewrite each placeholder in `text`, which holds no template tag, as a Tera expression.
+fn rewrite_legacy_placeholders(text: &str, legacy: &[(&str, String)]) -> String {
+    let mut out = text.to_string();
+    for (name, placeholder) in legacy {
+        if !out.contains(placeholder.as_str()) {
+            continue;
+        }
+        let mut next = String::with_capacity(out.len());
+        let mut pieces = out.split(placeholder.as_str()).peekable();
+        while let Some(piece) = pieces.next() {
+            next.push_str(piece);
+            if pieces.peek().is_some() {
+                if next.ends_with('{') {
+                    next.pop();
+                    next.push_str("{{ \"{\" }}");
+                }
+                next.push_str(&format!("{{{{ {name} }}}}"));
+            }
+        }
+        out = next;
+    }
+    out
+}
+
 fn render_template(template: &str, version: &str, mut tera: crate::tera::TeraEngine) -> String {
     // Check for legacy {version} syntax and emit deprecation warning
-    if template.contains("{version}") && !template.contains("{{version}}") {
+    let legacy = template.contains("{version}") && !template.contains("{{version}}");
+    if legacy {
         deprecated_at!(
             "2026.3.0",
             "2027.3.0",
             "legacy-version-template",
             "Use {{{{ version }}}} instead of {{version}} in URL templates"
         );
-        // Legacy support: replace {version} placeholder
-        return template.replace("{version}", version);
     }
+    let legacy_replace = || template.replace("{version}", version);
 
     if !crate::tera::contains_template_syntax(template) {
-        return template.to_string();
+        return if legacy {
+            legacy_replace()
+        } else {
+            template.to_string()
+        };
     }
 
     // Use Tera rendering for templates
@@ -844,11 +915,20 @@ fn render_template(template: &str, version: &str, mut tera: crate::tera::TeraEng
     let mut ctx = crate::tera::BASE_CONTEXT.clone();
     ctx.insert("version", version);
 
-    match crate::tera::render_str(&mut tera, template, &ctx) {
+    let source = if legacy {
+        legacy_placeholders_as_tera(template, &["version"], tera.is_v1())
+    } else {
+        template.to_string()
+    };
+    match crate::tera::render_str(&mut tera, &source, &ctx) {
         Ok(rendered) => rendered,
         Err(e) => {
             warn!("Failed to render template '{}': {}", template, e);
-            template.to_string()
+            if legacy {
+                legacy_replace()
+            } else {
+                template.to_string()
+            }
         }
     }
 }
@@ -923,6 +1003,10 @@ pub(crate) fn install_artifact(
     layout: ArchiveLayout,
     pr: Option<&dyn SingleReport>,
 ) -> eyre::Result<()> {
+    // `bin_path` is rendered, so it reads the escaped options; every other
+    // option here names a file or a count and reads the plain text.
+    let template_opts = opts;
+    let opts = &opts.literal();
     let install_path = tv.install_path();
     let mut strip_components = lookup_platform_key(opts, "strip_components")
         .or_else(|| opts.get_string("strip_components"))
@@ -937,7 +1021,7 @@ pub(crate) fn install_artifact(
     if let Some(name) = lookup_with_fallback(opts, "rename_exe") {
         ensure_plain_bin_name("rename_exe", &name)?;
     }
-    let bin_path = lookup_with_fallback(opts, "bin_path")
+    let bin_path = lookup_with_fallback(template_opts, "bin_path")
         .map(|template| render_bin_path(&template, tv))
         .transpose()?;
 
@@ -1169,10 +1253,109 @@ pub(crate) fn lock_checksum(
     url: &str,
 ) -> Option<String> {
     let info = tv.lock_platforms.get(platform_key)?;
-    if info.url.as_deref().is_some_and(|locked| locked != url) {
+    if info.url.is_some() && !is_lock_url(info.url.as_deref(), url) {
         return None;
     }
     info.pin_checksum().cloned()
+}
+
+/// `url` as a lockfile records it: without the login that fetches it. The
+/// lockfile is committed, and the login in a mirror setting (`node.mirror_url`,
+/// `go.download_mirror`, `ruby.precompiled_url`) is the user's own.
+pub(crate) fn lock_url(url: &str) -> String {
+    mise_util::redactions::strip_url_credentials_in_value(url).into_owned()
+}
+
+/// Whether the lockfile URL `locked` names the artifact downloaded from `url`.
+/// A login is no part of that, on either side: `url` carries the one in the
+/// user's config, and an existing lockfile entry may carry one too. Neither is
+/// spelling: `https://host:443/a` names the same artifact as `https://host/a`,
+/// which is how a URL with a login put back on is written out.
+pub(crate) fn is_lock_url(locked: Option<&str>, url: &str) -> bool {
+    locked.is_some_and(|locked| {
+        let (locked, url) = (lock_url(locked), lock_url(url));
+        locked == url
+            || matches!(
+                (url::Url::parse(&locked), url::Url::parse(&url)),
+                (Ok(locked), Ok(url)) if locked == url
+            )
+    })
+}
+
+/// A URL from mise.lock as it is downloaded. The lockfile records it without
+/// a login, so an artifact on the server of `base`, the mirror or channel the
+/// user configured (same scheme, host and port), is fetched with the login
+/// configured there. A URL with a login of its own, or on another server,
+/// is returned as it is.
+pub(crate) fn with_login_of(mut url: url::Url, base: &url::Url) -> url::Url {
+    if url.username().is_empty() && url.password().is_none() && url.origin() == base.origin() {
+        let _ = url.set_username(base.username());
+        let _ = url.set_password(base.password());
+    }
+    url
+}
+
+/// [`lock_url`] for a `mise lock` entry of the artifact at `url`. With no
+/// checksum yet, or only an md5 or sha1 one, and lockfile generation on, the
+/// artifact is hashed through `url` itself, checked against the weak checksum
+/// and pinned by its sha256: the recorded URL, without its login, would only
+/// answer with an authentication error when `mise lock` hashed it.
+///
+/// `headers` are sent with that download, as the install sends them; they
+/// are not recorded.
+pub(crate) async fn resolve_lock_url(
+    url: &str,
+    headers: Option<&crate::lockfile::DownloadHeaders>,
+    checksum: &mut Option<String>,
+) -> Result<String> {
+    let lock_url = lock_url(url);
+    if checksum.as_deref().is_none_or(is_weak_checksum)
+        && lock_url != url
+        && crate::config::Settings::get().generate_lockfiles()
+    {
+        crate::lockfile::generate::download_for_strong_checksum(url, headers, checksum).await?;
+    }
+    Ok(lock_url)
+}
+
+/// The locked entry `info`, whose archive `archive` was just downloaded from
+/// `download_url` and verified, as the lockfile update writes it: without the
+/// login an older mise.lock recorded in its URLs, as a fresh install records
+/// them. When the download sent a login, from mise.lock or from the user's
+/// config, and `info` has no sha256, blake3 or sha512 pin, the archive is
+/// pinned by its sha256 now: `mise lock` could not fetch it through the
+/// recorded URL, which has no login. A strong pin is left as it is.
+pub(crate) fn forget_locked_login(
+    info: &mut crate::lockfile::PlatformInfo,
+    download_url: &str,
+    archive: &Path,
+) -> Result<()> {
+    pin_download_with_login(
+        &mut info.checksum,
+        &mut info.checksum_source,
+        download_url,
+        archive,
+    )?;
+    info.url = info.url.as_deref().map(lock_url);
+    info.url_api = info.url_api.as_deref().map(lock_url);
+    Ok(())
+}
+
+/// The pin [`forget_locked_login`] gives an entry, for any lockfile entry's
+/// `checksum` and `checksum_source`: when `download_url` holds a login and
+/// `checksum` is missing or md5 or sha1, it becomes the sha256 of `archive`,
+/// downloaded from there and verified.
+pub(crate) fn pin_download_with_login(
+    checksum: &mut Option<String>,
+    checksum_source: &mut Option<crate::lockfile::ChecksumSource>,
+    download_url: &str,
+    archive: &Path,
+) -> Result<()> {
+    if lock_url(download_url) != download_url && checksum.as_deref().is_none_or(is_weak_checksum) {
+        *checksum = Some(format!("sha256:{}", hash::file_hash_sha256(archive, None)?));
+        *checksum_source = None;
+    }
+    Ok(())
 }
 
 /// The checksum a tool pinned for this platform, in its options or in the
@@ -1182,7 +1365,7 @@ pub(crate) fn pinned_checksum(
     platform_key: &str,
     opts: &crate::toolset::ToolVersionOptions,
 ) -> Option<String> {
-    lookup_with_fallback(opts, "checksum").or_else(|| {
+    lookup_with_fallback(&opts.literal(), "checksum").or_else(|| {
         tv.lock_platforms
             .get(platform_key)
             .and_then(|platform| platform.pin_checksum().cloned())
@@ -1195,6 +1378,7 @@ pub(crate) fn verify_artifact(
     opts: &crate::toolset::ToolVersionOptions,
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
+    let opts = &opts.literal();
     // Check platform-specific checksum first, then fall back to generic
     let checksum = lookup_with_fallback(opts, "checksum");
 
@@ -1340,7 +1524,7 @@ pub(crate) fn rename_executable_in_dir(
                 if *file_name == *tool_name {
                     let target_path_with_extension =
                         keep_required_extensions(dir, &file_name, new_name, target_path);
-                    file::rename(&path, &target_path_with_extension)?;
+                    move_executable(&path, &target_path_with_extension)?;
                     debug!(
                         "Renamed {} to {}",
                         path.display(),
@@ -1358,7 +1542,7 @@ pub(crate) fn rename_executable_in_dir(
             } else {
                 let target_path_with_extension =
                     keep_required_extensions(dir, &file_name, new_name, target_path);
-                file::rename(&path, &target_path_with_extension)?;
+                move_executable(&path, &target_path_with_extension)?;
                 debug!(
                     "Renamed {} to {}",
                     path.display(),
@@ -1374,7 +1558,7 @@ pub(crate) fn rename_executable_in_dir(
         let file_name = path.file_name().unwrap().to_string_lossy();
         let target_path_with_extension =
             keep_required_extensions(dir, &file_name, new_name, target_path.clone());
-        file::rename(&path, &target_path_with_extension)?;
+        move_executable(&path, &target_path_with_extension)?;
         debug!(
             "Renamed {} to {} (fallback)",
             path.display(),
@@ -1400,7 +1584,7 @@ pub(crate) fn rename_executable_in_dir(
                         keep_required_extensions(dir, &file_name, new_name, target_path);
 
                     file::make_executable(&path)?;
-                    file::rename(&path, &target_path_with_extension)?;
+                    move_executable(&path, &target_path_with_extension)?;
                     debug!(
                         "Found and renamed {} to {} (added exec permissions)",
                         path.display(),
@@ -1517,6 +1701,35 @@ fn take_matching(available: &mut Vec<PathBuf>, pattern: &str) -> eyre::Result<Op
     Ok(None)
 }
 
+/// Largest metadata file mise reads whole out of a downloaded archive (a
+/// crate's `Cargo.toml`, an artifact bundle's `info.json`). Parsing one takes
+/// many times its size in memory, and the extraction limit is sized for disk
+/// space, so it does not bound that. Real files of this kind are at most tens
+/// of KiB.
+pub(crate) const ARCHIVE_METADATA_LIMIT: u64 = 1024 * 1024;
+
+/// Reads a metadata file out of an unpacked download, refusing one that is not
+/// a regular file (a shipped link to `/dev/zero` or a pipe) or is larger than
+/// [`ARCHIVE_METADATA_LIMIT`].
+pub(crate) fn read_archive_metadata(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut body = String::new();
+    file::open_regular_file(path)
+        .and_then(|file| {
+            file.take(ARCHIVE_METADATA_LIMIT + 1)
+                .read_to_string(&mut body)
+        })
+        .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
+    if body.len() as u64 > ARCHIVE_METADATA_LIMIT {
+        bail!(
+            "not reading {}: it is larger than {} MiB, the most mise reads from a downloaded package's metadata",
+            file::display_path(path),
+            ARCHIVE_METADATA_LIMIT / 1024 / 1024
+        );
+    }
+    Ok(body)
+}
+
 /// Rejects `bin`/`rename_exe` names that are not plain file names (`../tool`,
 /// `/abs/tool`, `bin/tool`), which would otherwise be joined onto the install
 /// or search directory and place the binary outside it.
@@ -1609,6 +1822,24 @@ fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> eyre
     Ok(())
 }
 
+/// Renames the executable `path` to `target_path` for the `bin` and string
+/// `rename_exe` options. A symlink is only renamed within its own directory:
+/// the archive's links were checked where the archive put them, and from
+/// another directory (out of a `.app` bundle, or into the one a nested `bin`
+/// names) the same relative target names another path, which can be outside the
+/// install directory. Later install steps write and chmod through that path.
+fn move_executable(path: &Path, target_path: &Path) -> eyre::Result<()> {
+    if path.parent() != target_path.parent() && path.is_symlink() {
+        bail!(
+            "cannot move the symlink {} to {}: from there its target would name a different path. \
+             Point `bin` or `rename_exe` at the file the link names instead.",
+            path.display(),
+            target_path.display()
+        );
+    }
+    file::rename(path, target_path)
+}
+
 /// Helper function to rename executable inside a macOS .app bundle
 fn rename_executable_in_app_bundle(
     macos_dir: &Path,
@@ -1622,7 +1853,7 @@ fn rename_executable_in_app_bundle(
             if should_skip_file(&file_name, false) {
                 continue;
             }
-            file::rename(&path, target_path)?;
+            move_executable(&path, target_path)?;
             debug!(
                 "Renamed .app bundle executable {} to {}",
                 path.display(),
@@ -1642,7 +1873,7 @@ fn rename_executable_in_app_bundle(
                 }
                 if file_name.to_lowercase().contains(&tool_name.to_lowercase()) {
                     file::make_executable(&path)?;
-                    file::rename(&path, target_path)?;
+                    move_executable(&path, target_path)?;
                     debug!(
                         "Found and renamed .app bundle file {} to {} (added exec permissions)",
                         path.display(),
@@ -2174,6 +2405,118 @@ mod tests {
     use crate::toolset::ToolVersionOptions;
     use indexmap::IndexMap;
 
+    /// A legacy `{version}` in a URL whose text the config-load render escaped still gets the
+    /// version, and the escaped text renders back to the data it was.
+    #[test]
+    fn test_legacy_version_placeholder_renders_escaped_data_back() {
+        let render =
+            |template: &str| render_template(template, "1.0.0", crate::tera::get_tera(None));
+        let data = crate::tera::escape_template_syntax("a{{b{%c{#d");
+        assert_eq!(
+            render(&format!("file:///srv/{data}/t-{{version}}")),
+            "file:///srv/a{{b{%c{#d/t-1.0.0"
+        );
+        // a `{` of the data just before the placeholder stays a `{`
+        let data = crate::tera::escape_template_syntax("a{{b{");
+        assert_eq!(
+            render(&format!("{data}{{version}}/{{{{ version }}}}")),
+            "a{{b{1.0.0/1.0.0"
+        );
+        assert_eq!(render("x{{version}}"), "x1.0.0");
+        assert_eq!(render("t-{version}.tgz"), "t-1.0.0.tgz");
+        assert_eq!(render("{{ nope( }}-{version}"), "{{ nope( }}-1.0.0");
+    }
+
+    /// Only the text between tags gets the legacy placeholders rewritten: a `{version}` in a
+    /// tag's string argument, a comment or a raw block is text Tera outputs as it is.
+    #[test]
+    fn test_legacy_placeholders_in_tags_are_left_alone() {
+        let names = ["version"];
+        assert_eq!(
+            legacy_placeholders_as_tera(
+                r#"https://e.com/{version}/{{ os(macos="t-{version}") }}"#,
+                &names,
+                false
+            ),
+            r#"https://e.com/{{ version }}/{{ os(macos="t-{version}") }}"#
+        );
+        assert_eq!(
+            legacy_placeholders_as_tera(
+                "{% if true %}{version}{% endif %}{# {version} #}{% raw %}{version}{% endraw %}{version}",
+                &names,
+                false
+            ),
+            "{% if true %}{{ version }}{% endif %}{# {version} #}{% raw %}{version}{% endraw %}{{ version }}"
+        );
+        // a closer inside the string does not end the tag
+        assert_eq!(
+            legacy_placeholders_as_tera(r#"{{ "}}{version}" }}-{version}"#, &names, false),
+            r#"{{ "}}{version}" }}-{{ version }}"#
+        );
+        // a `{` before a placeholder is text, not a tag
+        assert_eq!(
+            legacy_placeholders_as_tera("a{{version}/{% if true %}b{% endif %}", &names, false),
+            r#"a{{ "{" }}{{ version }}/{% if true %}b{% endif %}"#
+        );
+        let render =
+            |template: &str| render_template(template, "1.0.0", crate::tera::get_tera(None));
+        assert_eq!(
+            render(r#"https://e.com/{version}/{{ "t-{version}" }}"#),
+            "https://e.com/1.0.0/t-{version}"
+        );
+    }
+
+    /// A raw block is text up to its `{% endraw %}`, whatever it holds and whichever `-`
+    /// markers its tags have, so an unclosed `{{` in it does not hide the placeholders after it.
+    #[test]
+    fn test_legacy_placeholders_after_a_raw_block_are_rewritten() {
+        let names = ["version"];
+        for (open, close) in [
+            ("{% raw %}", "{% endraw %}"),
+            ("{%raw%}", "{%endraw%}"),
+            ("{%- raw -%}", "{%- endraw -%}"),
+            ("{%- raw %}", "{% endraw -%}"),
+            ("{% raw -%}", "{%- endraw %}"),
+        ] {
+            assert_eq!(
+                legacy_placeholders_as_tera(
+                    &format!("{open}{{{{label {{version}} {{# x{close}-{{version}}"),
+                    &names,
+                    false
+                ),
+                format!("{open}{{{{label {{version}} {{# x{close}-{{{{ version }}}}"),
+                "{open}"
+            );
+        }
+        // an unclosed raw block runs to the end
+        assert_eq!(
+            legacy_placeholders_as_tera("{version}{% raw %}{{label {version}", &names, false),
+            "{{ version }}{% raw %}{{label {version}"
+        );
+        let render =
+            |template: &str| render_template(template, "1.0.0", crate::tera::get_tera(None));
+        assert_eq!(
+            render("{% raw %}{{label{% endraw %}-{version}"),
+            "{{label-1.0.0"
+        );
+    }
+
+    /// Tera 2 lets a `\` escape a quote in a string and Tera 1 does not, so a tag ends where
+    /// the engine that renders the template ends it.
+    #[test]
+    fn test_legacy_placeholder_scan_reads_strings_as_the_engine_does() {
+        let names = ["version"];
+        let template = r#"{{ "a\" }}{version}" }}-{version}"#;
+        assert_eq!(
+            legacy_placeholders_as_tera(template, &names, false),
+            r#"{{ "a\" }}{version}" }}-{{ version }}"#
+        );
+        assert_eq!(
+            legacy_placeholders_as_tera(template, &names, true),
+            r#"{{ "a\" }}{{ version }}" }}-{{ version }}"#
+        );
+    }
+
     #[test]
     fn test_platform_options_only_count_for_the_current_platform() {
         let backend = crate::backend::gem::GemBackend::from_arg("gem:rubocop".into());
@@ -2457,6 +2800,21 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
             eval_checksum_expr(expr, &body, &vars),
             Some(format!("sha256:{SHA256_LOWER}"))
         );
+    }
+
+    #[test]
+    fn test_eval_checksum_expr_bounds_json_nested_in_the_body() {
+        // The checksum comes first, so only the bound on fromJSON stops it.
+        let manifest = |zeros: usize| format!(r#"["{SHA256_LOWER}",{}0]"#, "0,".repeat(zeros));
+        let body = |nested: String| serde_json::json!({ "payload": nested }).to_string();
+        let expr = r#""sha256:" + fromJSON(fromJSON(body).payload)[0]"#;
+        let vars: [(&str, &str); 0] = [];
+        assert_eq!(
+            eval_checksum_expr(expr, &body(manifest(10)), &vars),
+            Some(format!("sha256:{SHA256_LOWER}"))
+        );
+        let oversized = body(manifest(mise_util::http::MAX_JSON_VALUES));
+        assert_eq!(eval_checksum_expr(expr, &oversized, &vars), None);
     }
 
     #[test]
@@ -3658,6 +4016,53 @@ bin = "tool.exe"
         assert!(!extracted.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_executable_in_dir_does_not_move_a_symlink_to_another_directory() {
+        use std::os::unix::fs::symlink;
+
+        // The archive's links are checked where the archive put them. Moved out
+        // of a `.app` bundle, or into the directory a nested `bin` names, the
+        // same relative target names another path, which can be outside the
+        // install directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = tmp.path().join("payload");
+        std::fs::write(&payload, b"x").unwrap();
+        file::make_executable(&payload).unwrap();
+
+        let bundle = tmp.path().join("bundle");
+        let macos = bundle.join("Tool.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        symlink("../../../../payload", macos.join("tool")).unwrap();
+        let err = rename_executable_in_dir(&bundle, "mytool", Some("tool")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(macos.join("tool").is_symlink());
+        assert!(bundle.join("mytool").symlink_metadata().is_err());
+
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir_all(nested.join("bin")).unwrap();
+        symlink("../payload", nested.join("tool")).unwrap();
+        let err = rename_executable_in_dir(&nested, "bin/tool", Some("tool")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(nested.join("bin").join("tool").symlink_metadata().is_err());
+
+        // Renamed within its directory, the link still names the same file.
+        rename_executable_in_dir(&nested, "mytool", Some("tool")).unwrap();
+        assert_eq!(
+            std::fs::read_link(nested.join("mytool")).unwrap(),
+            Path::new("../payload")
+        );
+
+        // A bundle that ships its executable as a file is renamed as before.
+        let app = tmp.path().join("app");
+        let macos = app.join("Tool.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("tool"), b"x").unwrap();
+        file::make_executable(macos.join("tool")).unwrap();
+        rename_executable_in_dir(&app, "mytool", Some("tool")).unwrap();
+        assert!(app.join("mytool").is_file());
+    }
+
     #[test]
     fn test_tag_candidates_reconstructs_a_tag_that_repeats_the_version_prefix() {
         // Tag `a-a-1.2.3` with `version_prefix = "a-"` is listed as `a-1.2.3`,
@@ -3872,14 +4277,16 @@ bin = "tool.exe"
     }
 
     #[tokio::test]
-    async fn test_try_with_v_prefix_finds_a_tag_that_repeats_the_version_prefix() {
+    async fn test_try_release_tags_finds_a_tag_that_repeats_the_version_prefix() {
         // End to end through the resolver: only the real tag resolves, and the
         // version under test is exactly what `mise ls-remote` prints for it.
         let tried = std::sync::Mutex::new(vec![]);
-        let resolved = try_with_v_prefix_and_repo(
+        let resolved = try_release_tags(
             "a-1.2.3",
             Some("a-"),
             Some("test/repo"),
+            None,
+            None,
             |candidate: String| {
                 tried.lock().unwrap().push(candidate.clone());
                 async move {

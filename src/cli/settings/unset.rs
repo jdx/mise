@@ -56,14 +56,20 @@ pub(super) fn unset(key: &str, local: bool, override_file: bool) -> Result<()> {
     } else {
         vec![config::global_config_path()]
     };
-    // Parse and validate every affected layer before changing any of them.
+    // Parse and validate every affected layer, and check where each one leads, before changing
+    // any of them.
     let updates = paths
         .iter()
         .map(|path| remove_from_file(key, path).map(|contents| (path, contents)))
         .collect::<Result<Vec<_>>>()?;
+    for (path, contents) in &updates {
+        if contents.is_some() {
+            crate::config::config_file::symlink_check_before_write(path)?;
+        }
+    }
     for (path, contents) in updates {
         if let Some(contents) = contents {
-            file::write(path, contents)?;
+            super::write_settings_file(path, &contents)?;
         }
     }
     Ok(())
@@ -81,6 +87,29 @@ fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<Stri
                 .and_then(toml_edit::Item::as_table_like_mut)
             {
                 preferred.remove(leaf);
+            }
+            let _: SettingsFile = toml::from_str(&config.to_string())?;
+            return Ok(Some(config.to_string()));
+        }
+
+        if !crate::config::settings::SETTINGS_META.contains_key(key)
+            && let Some((map_key, entry)) = super::map_entry(key)
+        {
+            // One entry of a map setting such as `task.lock_pools.cpu`: leave the others.
+            let (parent_key, child_key) = map_key.split_once('.').unwrap_or(("", map_key));
+            let table: Option<&mut dyn toml_edit::TableLike> = if parent_key.is_empty() {
+                Some(&mut *settings)
+            } else {
+                settings
+                    .get_mut(parent_key)
+                    .and_then(toml_edit::Item::as_table_like_mut)
+            };
+            let removed = table
+                .and_then(|t| t.get_mut(child_key))
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .is_some_and(|map| map.remove(entry).is_some());
+            if !removed {
+                return Ok(None);
             }
             let _: SettingsFile = toml::from_str(&config.to_string())?;
             return Ok(Some(config.to_string()));

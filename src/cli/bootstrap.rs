@@ -11,7 +11,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use usage_rs::spec::ValueEnum;
 
-use super::dotfiles::{Dotfiles, DotfilesApply, prune_orphans, write_and_reload_with};
+use super::dotfiles::{
+    ConfigPass, Dotfiles, DotfilesApply, apply_config_entries, prune_orphans, write_and_reload_with,
+};
 use super::install::Install;
 use super::plugins::install::install_plugin;
 use super::run;
@@ -45,9 +47,10 @@ use crate::ui::table::MiseTable;
 /// 2. `files` with `phase = "pre-packages"`, then built-in `packages`
 /// 3. The remaining `files`, then `services`, `firewall`, and `compose`
 /// 4. `repos`, then `dotfiles`
-/// 5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+/// 5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+///    `macos-launchd-daemons`
 /// 6. `linux-systemd-units`, then `user` (the login shell)
-/// 7. `tools`
+/// 7. `tools`, then `[bootstrap.tools]` for other accounts
 /// 8. Plugin `packages`, then user `services` with `requires_tools = true`
 /// 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 ///
@@ -248,11 +251,22 @@ pub(crate) struct Bootstrap {
     /// In the packages phase, runs the equivalent of `mise bootstrap packages
     /// upgrade` after installing; in the tools phase, runs `mise upgrade`
     /// (without `--bump`) after installing. Package pins and tool version
-    /// ranges are respected. Does not update mise itself, repositories, or
+    /// ranges are respected. Tools in `[bootstrap.tools]` for other accounts
+    /// get no `mise upgrade` pass; they go through `mise install`, which
+    /// installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or
     /// container images, and does not restart services; see `--update` for
     /// repositories and `mise self-update` for mise.
     #[usage(long)]
     upgrade: bool,
+
+    /// Update mise itself first, then run the bootstrap with the new version
+    ///
+    /// Runs `mise self-update`, then runs this bootstrap again in a new
+    /// process, so every phase uses the new mise. If the update fails, nothing
+    /// is applied. Combine it with `--upgrade` to update mise, then every
+    /// package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `--dry-run`, and for a subcommand.
+    #[usage(long)]
+    self_update: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, usage_rs::ValueEnum)]
@@ -270,8 +284,11 @@ enum BootstrapPart {
     Shell,
     #[usage(name = "macos-defaults", alias = "defaults")]
     Defaults,
+    Settings,
     #[usage(name = "macos-launchd-agents", alias = "launchd")]
     Launchd,
+    #[usage(name = "macos-launchd-daemons")]
+    LaunchdDaemons,
     #[usage(name = "linux-systemd-units", alias = "systemd")]
     Systemd,
     User,
@@ -283,7 +300,7 @@ enum BootstrapPart {
 impl BootstrapPart {
     // Keep this in sync with every enum variant. `--only` computes a
     // complement from ALL, so an omitted variant would always run.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::Plugins,
         Self::Packages,
         Self::Accounts,
@@ -295,7 +312,9 @@ impl BootstrapPart {
         Self::Dotfiles,
         Self::Shell,
         Self::Defaults,
+        Self::Settings,
         Self::Launchd,
+        Self::LaunchdDaemons,
         Self::Systemd,
         Self::User,
         Self::Tools,
@@ -372,6 +391,8 @@ type BootstrapPredictionGraph = HashMap<ResourceId, (ResourceAction, Vec<Resourc
 /// Set for a bootstrap that runs after the global config was fast-forwarded,
 /// so that run does not fast-forward it again.
 const CONFIG_UPDATED_ENV: &str = "__MISE_BOOTSTRAP_CONFIG_UPDATED";
+/// Set on the bootstrap `--self-update` starts, which must not update again.
+const SELF_UPDATED_ENV: &str = "__MISE_BOOTSTRAP_SELF_UPDATED";
 
 /// The Git checkout that `mise bootstrap --update` fast-forwards for the
 /// global config: the config directory itself when it is the top of a
@@ -450,6 +471,20 @@ fn rerun_bootstrap_after_config_update() -> Result<()> {
     let status = command.status()?;
     if !status.success() {
         bail!("bootstrap from the updated global config failed with {status}");
+    }
+    Ok(())
+}
+
+fn rerun_bootstrap_with_new_mise() -> Result<()> {
+    let args = crate::env::ARGS.read().unwrap().clone();
+    let mut command = Command::new(&*crate::env::MISE_BIN);
+    command.args(args.iter().skip(1)).env(SELF_UPDATED_ENV, "1");
+    if let Some(cwd) = crate::env::original_cwd() {
+        command.current_dir(cwd);
+    }
+    let status = command.status()?;
+    if !status.success() {
+        bail!("bootstrap with the updated mise failed with {status}");
     }
     Ok(())
 }
@@ -582,6 +617,7 @@ fn bootstrap_resource_is_skipped(resource: &ResourceId, skip: &HashSet<Bootstrap
         "service" => BootstrapPart::Services,
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,
         "user" | "group" => BootstrapPart::Accounts,
+        "repo" => BootstrapPart::Repos,
         _ => return false,
     };
     skip.contains(&part)
@@ -636,6 +672,8 @@ impl Bootstrap {
 enum Commands {
     #[usage(name = "__apply-account-plan", hide = true)]
     ApplyAccountPlan(BootstrapApplyAccountPlan),
+    #[usage(name = "__account-tools-plan", hide = true)]
+    AccountToolsPlan(BootstrapAccountToolsPlan),
     #[usage(name = "__apply-service-plan", hide = true)]
     ApplyServicePlan(BootstrapApplyServicePlan),
     #[usage(name = "__apply-firewall-plan", hide = true)]
@@ -646,6 +684,8 @@ enum Commands {
     InspectSystemFiles(BootstrapInspectSystemFiles),
     #[usage(name = "__inspect-firewall-plan", hide = true)]
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
+    #[usage(name = "__install-command-line-tools", hide = true)]
+    InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
     Accounts(BootstrapAccounts),
@@ -672,6 +712,7 @@ enum Commands {
     Repos(BootstrapRepos),
     Secrets(BootstrapSecrets),
     Services(BootstrapServices),
+    Settings(BootstrapSettings),
     Status(BootstrapStatus),
     #[usage(hide = true)]
     Systemd(BootstrapSystemdCompat),
@@ -683,9 +724,11 @@ enum Commands {
 ///
 /// Lists secret inputs, packages, accounts, files and directories, services,
 /// the firewall, Compose projects, repositories, dotfiles, shell activation,
-/// macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-/// and the system dependencies of those tools, without changing anything.
+/// macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+/// login shell, `[tools]`, and the system dependencies of those tools, without
+/// changing anything.
 /// Checking dotfiles can render trusted templates, which may run `exec()`.
+/// `[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 ///
 /// `--missing` exits with status 1 if anything differs from the config; it
 /// still lists every entry.
@@ -720,10 +763,12 @@ struct BootstrapStatus {
 /// Show what applying bootstrap resources would change
 ///
 /// Covers accounts, packages, files and directories, system and user services,
-/// the firewall, and Compose projects, in dependency order. Repositories,
-/// dotfiles, shell activation, macOS defaults, LaunchAgents, systemd user
-/// units, the login shell, tools, hooks, and the `bootstrap` task are not
-/// planned; preview the whole run with `mise bootstrap --dry-run`.
+/// the firewall, Compose projects, Git repositories, and macOS Spotlight
+/// indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+/// they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
+/// activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+/// units, the login shell, tools, and the `bootstrap` task are not planned;
+/// preview the whole run with `mise bootstrap --dry-run`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -879,6 +924,12 @@ struct BootstrapApplyFirewallPlan {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectFirewallPlan {}
+
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapAccountToolsPlan {}
+
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapInstallCommandLineTools {}
 
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapInspectSystemFiles {}
@@ -1098,13 +1149,13 @@ struct BootstrapServicesStatus {
     missing: bool,
 }
 
-/// Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+/// Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 ///
-/// Works with nftables, firewalld, or UFW, and keeps mise's rules separate from
-/// other host rules. Over SSH, mise refuses a default incoming policy of deny
-/// or reject unless a rule allows the current connection or the config sets
-/// `allow_lockout = true`. Check `apply --dry-run` before applying a policy to
-/// a remote machine.
+/// On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+/// separate from other host rules. On macOS it drives the Application Firewall
+/// with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+/// current connection unless the config sets `allow_lockout = true`. Check
+/// `apply --dry-run` before applying a policy to a remote machine.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1125,7 +1176,7 @@ enum BootstrapFirewallCommands {
     Status(BootstrapFirewallStatus),
 }
 
-/// Apply the firewall from `[bootstrap.linux.firewall]`
+/// Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapFirewallApply {
     /// Show what would change without changing anything
@@ -1137,7 +1188,7 @@ struct BootstrapFirewallApply {
     yes: bool,
 }
 
-/// Show the state of the firewall from `[bootstrap.linux.firewall]`
+/// Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 #[derive(Debug, usage_rs::Args)]
 struct BootstrapFirewallStatus {
     /// Output in JSON format
@@ -1235,6 +1286,10 @@ struct BootstrapComposeStatus {
         help = "Bootstrap every inventory host and stop at the first failure"
     ),
     example(
+        "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2",
+        help = "Ask each host's sudo password up front, then run four hosts at a time"
+    ),
+    example(
         "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise",
         help = "Leave mise installed on the host after the run"
     ),
@@ -1244,6 +1299,9 @@ struct BootstrapComposeStatus {
     )
 )]
 struct BootstrapRemote {
+    #[usage(subcommand)]
+    command: Option<BootstrapRemoteCommands>,
+
     /// Adopt global configuration or shared dotfile history on each target
     #[usage(long, value_name = "GIT_URL|OWNER/REPO", conflicts = ["source", "copy_link", "copy_links", "exclude"])]
     adopt: Option<String>,
@@ -1256,6 +1314,16 @@ struct BootstrapRemote {
     #[usage(long)]
     all: bool,
 
+    /// Ask for each target's sudo password once, before anything changes there
+    ///
+    /// mise checks each target's sudo first. For a target whose sudo needs a
+    /// password, it asks here, one target at a time, checks the password on
+    /// the target, and then answers every sudo of that target's run with it:
+    /// hooks, steps, and task commands. Targets whose sudo needs no password
+    /// are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+    #[usage(long, conflicts = "sudo_askpass")]
+    ask_sudo_password: bool,
+
     /// Shell command, run on each target, that installs mise and puts it on PATH
     #[usage(
         long,
@@ -1264,9 +1332,9 @@ struct BootstrapRemote {
     )]
     bootstrap_command: Option<String>,
 
-    /// SSH connection timeout in seconds
-    #[usage(long, value_name = "SECONDS", default_value_t = 10, default = "10")]
-    connect_timeout: u16,
+    /// SSH connection timeout in seconds (default: 10)
+    #[usage(long, value_name = "SECONDS")]
+    connect_timeout: Option<u16>,
 
     /// Copy the target of this source-relative symbolic link instead of the link; repeat for more
     #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::AnyPath)]
@@ -1280,8 +1348,8 @@ struct BootstrapRemote {
     #[usage(long, value_name = "PATTERN")]
     exclude: Vec<String>,
 
-    /// Stop after the first failed target
-    #[usage(long)]
+    /// Stop after the first failed target (the same as `--max-failures 1`)
+    #[usage(long, conflicts = "max_failures")]
     fail_fast: bool,
 
     /// Overwrite files on each target that conflict with whole-file dotfile entries
@@ -1321,6 +1389,16 @@ struct BootstrapRemote {
     #[usage(long)]
     keep_staging: bool,
 
+    /// Start no more targets once this many have failed
+    ///
+    /// Targets already running finish. Without it, every selected target runs
+    /// whatever happens to the others. A failed sudo check before the run
+    /// (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach
+    /// the limit, the targets that passed their check before then still run,
+    /// and no more start after the first of them fails.
+    #[usage(long, value_name = "N")]
+    max_failures: Option<usize>,
+
     /// Upload this local mise executable, for platforms without an official release binary
     #[usage(
         long,
@@ -1346,6 +1424,13 @@ struct BootstrapRemote {
         conflicts = "skip"
     )]
     only: Vec<BootstrapPartArg>,
+
+    /// Run up to this many targets at the same time (default: 1)
+    ///
+    /// Targets start in inventory order. With more than one target, each output
+    /// line starts with the target's name.
+    #[usage(long, value_name = "N")]
+    parallel: Option<usize>,
 
     /// SSH port, overriding the inventory and SSH config
     #[usage(long)]
@@ -1381,6 +1466,15 @@ struct BootstrapRemote {
     /// OpenSSH `-o` option; repeat for multiple options
     #[usage(long, value_name = "OPTION")]
     ssh_option: Vec<String>,
+
+    /// Shell command, run here, that prints a target's sudo password
+    ///
+    /// Like `--ask-sudo-password`, but for runs without a terminal: the command
+    /// runs once for each target whose sudo needs a password, with
+    /// `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION`
+    /// to its `[user@]host`, and the first line it prints is the password.
+    #[usage(long, value_name = "COMMAND")]
+    sudo_askpass: Option<String>,
 
     /// Select configured hosts with this tag; repeat to match any tag
     #[usage(long, value_name = "TAG")]
@@ -1423,6 +1517,108 @@ struct BootstrapRemote {
     /// End borrowed access after a duration such as `1h`; `0s` lasts the whole run (needs `--github-relay-read-only`)
     #[usage(long, value_name = "DURATION")]
     github_relay_max_duration: Option<String>,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapRemoteCommands {
+    Exec(BootstrapRemoteExec),
+}
+
+/// Run one command on inventory hosts over SSH
+///
+/// Selects hosts from `[bootstrap.remote.hosts]` the same way
+/// `mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
+/// `--host` destination) and connects with the same SSH settings: the host's
+/// user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+/// not needed on the host.
+///
+/// Each word after `--` reaches the remote shell quoted, so arguments arrive as
+/// given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
+/// forwarded, so a secret can be piped in without appearing in the command.
+///
+/// Hosts run one after another unless `--parallel` is given. With more than
+/// one host, each output line starts with the host's name (except with `-t`,
+/// where output goes straight to the terminal), piped stdin is sent to every
+/// host, and a summary lists each host's exit status. With one host, mise exits
+/// with the command's status.
+///
+/// `exec` is a subcommand name, so `mise bootstrap remote exec` never
+/// bootstraps an inventory host named `exec`.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap remote exec mac1 -- uptime",
+        help = "Run a command on one inventory host"
+    ),
+    example(
+        "mise bootstrap remote exec --tag mac-ci --sudo -- launchctl print system/dev.mise.ci.actions-runner",
+        help = "Inspect a LaunchDaemon on every host tagged mac-ci"
+    ),
+    example(
+        "mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all",
+        help = "Allocate a terminal so sudo can ask for a password"
+    ),
+    example(
+        "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'",
+        help = "Pipe a secret to the host without putting it in the command"
+    ),
+    example(
+        "mise bootstrap remote exec --all --parallel -- sw_vers -productVersion",
+        help = "Run on every inventory host at once"
+    )
+)]
+struct BootstrapRemoteExec {
+    /// Inventory host names from `[bootstrap.remote.hosts]`
+    #[usage(value_name = "TARGET")]
+    targets: Vec<String>,
+
+    /// Command and arguments to run on each host, after `--`
+    #[usage(double_dash = "required", required = true)]
+    command: Vec<String>,
+
+    /// Select every inventory host
+    #[usage(long)]
+    all: bool,
+
+    /// Select configured hosts with this tag; repeat to match any tag
+    #[usage(long, value_name = "TAG")]
+    tag: Vec<String>,
+
+    /// SSH destination that is not in the inventory (`[user@]host`); repeat for more
+    #[usage(long, value_name = "[USER@]HOST")]
+    host: Vec<String>,
+
+    /// Run the command with `sudo` on each host
+    #[usage(long)]
+    sudo: bool,
+
+    /// Allocate a terminal on the host, for prompts such as sudo's password
+    ///
+    /// Output is not prefixed with host names, since a prompt needs the
+    /// terminal as it is. Only takes effect when stderr is a terminal.
+    #[usage(long, short = 't', conflicts = "parallel")]
+    tty: bool,
+
+    /// Run on every selected host at once instead of one after another
+    #[usage(long)]
+    parallel: bool,
+
+    /// SSH connection timeout in seconds
+    #[usage(long, value_name = "SECONDS", default_value_t = 10, default = "10")]
+    connect_timeout: u16,
+
+    /// SSH identity file, overriding the inventory and SSH config
+    #[usage(long, short = 'i', value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    identity_file: Option<std::path::PathBuf>,
+
+    /// SSH port, overriding the inventory and SSH config
+    #[usage(long)]
+    port: Option<u16>,
+
+    /// OpenSSH `-o` option; repeat for multiple options
+    #[usage(long, value_name = "OPTION")]
+    ssh_option: Vec<String>,
 }
 
 /// Inspect bootstrap secret inputs without revealing their values
@@ -1468,6 +1664,57 @@ struct BootstrapSecretsStatus {
 struct BootstrapPackages {
     #[usage(subcommand)]
     command: BootstrapPackagesCommands,
+}
+
+/// [experimental] Apply `[bootstrap.settings]` through bootstrap settings plugins
+///
+/// A bootstrap settings plugin reads and writes the settings of one program or
+/// desktop, such as a Linux distro's appearance settings. mise compares the
+/// values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
+/// and asks it to write only the ones that differ.
+/// See https://mise.jdx.dev/bootstrap/settings-plugins.html
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapSettings {
+    #[usage(subcommand)]
+    command: BootstrapSettingsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapSettingsCommands {
+    Apply(BootstrapSettingsApply),
+    Status(BootstrapSettingsStatus),
+}
+
+/// Write the settings that differ from `[bootstrap.settings]`
+///
+/// It does not ask for confirmation.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapSettingsApply {
+    /// Plugins whose sections to apply; all of them by default
+    #[usage(value_name = "PLUGIN")]
+    plugins: Vec<String>,
+
+    /// Show which settings would change without changing them
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show each setting in `[bootstrap.settings]` and its current value
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapSettingsStatus {
+    /// Plugins whose sections to show; all of them by default
+    #[usage(value_name = "PLUGIN")]
+    plugins: Vec<String>,
+
+    /// Exit with status 1 if a setting differs from the config or its plugin cannot run
+    #[usage(long)]
+    missing: bool,
+
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
 }
 
 /// Manage package manager plugins declared in `[bootstrap.plugins]`
@@ -1647,7 +1894,11 @@ struct BootstrapReposStatus {
     missing: bool,
 }
 
-/// Manage macOS preferences and LaunchAgents from `[bootstrap.macos]`
+/// Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+///
+/// Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+/// LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+/// from `[bootstrap.macos] command_line_tools`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 struct BootstrapMacos {
@@ -1657,9 +1908,12 @@ struct BootstrapMacos {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapMacosCommands {
+    CommandLineTools(BootstrapCommandLineTools),
     Defaults(BootstrapMacosDefaults),
     #[usage(name = "launchd-agents", alias = "launchd")]
     LaunchdAgents(BootstrapLaunchd),
+    #[usage(name = "launchd-daemons")]
+    LaunchdDaemons(BootstrapLaunchdDaemons),
 }
 
 /// Manage systemd user units from `[bootstrap.linux.systemd.units]`
@@ -1681,11 +1935,16 @@ enum BootstrapLinuxCommands {
 
 /// Manage macOS preferences such as Dock, Finder, and keyboard settings
 ///
-/// Applies `[bootstrap.macos.defaults]`, `[[bootstrap.macos.defaults_entries]]`,
-/// and the `[bootstrap.macos.dock]`, `finder`, `keyboard`, and `trackpad`
-/// sections. Preferences are written the way `defaults write` writes them.
-/// mise does not restart apps: Dock, Finder, and some others show a change
-/// only after they relaunch.
+/// Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
+/// `keyboard`, `trackpad`, and `login_items` tables, and its
+/// `[[bootstrap.settings.macos.defaults_entries]]` array of tables.
+/// Preferences are written the way `defaults write` writes them. mise does not
+/// restart apps: Dock, Finder, and some others show a change only after they
+/// relaunch. It also turns Spotlight indexing on or off, as
+/// `[bootstrap.settings.macos.spotlight]` declares, with `sudo mdutil -a`, for
+/// the volumes mounted when it runs that Spotlight can index.
+/// Other `[bootstrap.settings.<plugin>]` sections are applied by
+/// bootstrap settings plugins through `mise bootstrap settings`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 struct BootstrapMacosDefaults {
@@ -1738,6 +1997,56 @@ struct BootstrapMacosDefaultsStatus {
     json: bool,
 
     /// Exit with status 1 if any preference differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Install the Xcode Command Line Tools without the GUI dialog
+///
+/// With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+/// installs the tools before system packages when they are missing. These
+/// commands check or install them on their own, whatever the config says.
+///
+/// The tools count as installed when `xcode-select -p` succeeds and
+/// /Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+/// with `softwareupdate`, as root, so it works over SSH where
+/// `xcode-select --install` would open a dialog nobody can click.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapCommandLineTools {
+    #[usage(subcommand)]
+    command: BootstrapCommandLineToolsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapCommandLineToolsCommands {
+    Apply(BootstrapCommandLineToolsApply),
+    Status(BootstrapCommandLineToolsStatus),
+}
+
+/// Install the Xcode Command Line Tools if they are missing
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    example(
+        "mise bootstrap macos command-line-tools apply --dry-run",
+        help = "Say whether the tools would be installed"
+    ),
+    example("mise bootstrap macos command-line-tools apply")
+)]
+struct BootstrapCommandLineToolsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+}
+
+/// Show whether the Xcode Command Line Tools are installed
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapCommandLineToolsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if the tools are not installed
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -1801,6 +2110,50 @@ struct BootstrapLaunchdStatus {
     json: bool,
 
     /// Exit with status 1 if any LaunchAgent differs from the config (all are still listed)
+    #[usage(long, verbatim_doc_comment)]
+    missing: bool,
+}
+
+/// Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+///
+/// Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+/// by root:wheel with mode 0644, and loads it into the system domain, so it
+/// runs at boot without anyone logged in. Writing the plist and running
+/// `launchctl` need root, so mise asks for sudo, but only when a daemon has to
+/// change. A loaded daemon whose plist matches is left alone.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+struct BootstrapLaunchdDaemons {
+    #[usage(subcommand)]
+    command: BootstrapLaunchdDaemonsCommands,
+}
+
+#[derive(Debug, usage_rs::Subcommands)]
+enum BootstrapLaunchdDaemonsCommands {
+    Apply(BootstrapLaunchdDaemonsApply),
+    Status(BootstrapLaunchdDaemonsStatus),
+}
+
+/// Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsApply {
+    /// Show what would change without changing anything
+    #[usage(long, short = 'n')]
+    dry_run: bool,
+
+    /// Skip the confirmation prompt
+    #[usage(long, short)]
+    yes: bool,
+}
+
+/// Show the state of the configured LaunchDaemons
+#[derive(Debug, usage_rs::Args)]
+struct BootstrapLaunchdDaemonsStatus {
+    /// Output in JSON format
+    #[usage(long, short = 'J')]
+    json: bool,
+
+    /// Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
 }
@@ -1999,6 +2352,17 @@ impl Bootstrap {
         if self.save_env && self.command.is_some() {
             bail!("--save-env only applies to a full `mise bootstrap` run, not a subcommand");
         }
+        // The new mise runs everything, so this process updates it and hands
+        // the whole command over. The binary is started by its path: this
+        // process's own executable has just been replaced.
+        if self.self_update
+            && self.command.is_none()
+            && !self.dry_run
+            && std::env::var_os(SELF_UPDATED_ENV).is_none()
+        {
+            super::self_update::update_now().await?;
+            return rerun_bootstrap_with_new_mise();
+        }
         // A full run with --update first fast-forwards a global config that is
         // a Git checkout, or links into one. New commits can change miserc.toml
         // and the environments, which this process has already read, so the
@@ -2032,7 +2396,44 @@ impl Bootstrap {
             }
             return self.run_from().await;
         }
-        if let Some(command) = self.command.take() {
+        if let Some(mut command) = self.command.take() {
+            // `mise bootstrap --dry-run settings apply` must not write settings,
+            // nor `mise bootstrap --dry-run macos launchd-daemons apply` system
+            // files, nor `mise bootstrap --dry-run macos defaults apply`
+            // preferences or Spotlight indexing.
+            if self.dry_run {
+                match &mut command {
+                    Commands::Settings(BootstrapSettings {
+                        command: BootstrapSettingsCommands::Apply(apply),
+                    }) => apply.dry_run = true,
+                    Commands::MacosDefaults(BootstrapMacosDefaultsCompat {
+                        command: BootstrapMacosDefaultsCompatCommands::Apply(apply),
+                    })
+                    | Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::Defaults(BootstrapMacosDefaults {
+                                command: BootstrapMacosDefaultsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    Commands::Macos(BootstrapMacos {
+                        command:
+                            BootstrapMacosCommands::LaunchdDaemons(BootstrapLaunchdDaemons {
+                                command: BootstrapLaunchdDaemonsCommands::Apply(apply),
+                            }),
+                    }) => apply.dry_run = true,
+                    _ => {}
+                }
+            }
+            if self.dry_run
+                && let Commands::Macos(BootstrapMacos {
+                    command:
+                        BootstrapMacosCommands::CommandLineTools(BootstrapCommandLineTools {
+                            command: BootstrapCommandLineToolsCommands::Apply(apply),
+                        }),
+                }) = &mut command
+            {
+                apply.dry_run = true;
+            }
             return command.run().await;
         }
         if self.save_env {
@@ -2102,8 +2503,11 @@ impl Bootstrap {
                 &config, &secrets,
             )?)
         };
+        // Whether an owner or group exists is checked by the files step, after
+        // the accounts, packages, and hooks that run before it may create it.
+        // A bootstrap account that cannot exist by then fails now.
         if let Some((files, directories)) = &managed_system_files {
-            system::managed_files::validate_principals(
+            system::managed_files::validate_account_principals(
                 files,
                 directories,
                 configured_accounts.as_ref(),
@@ -2168,6 +2572,7 @@ impl Bootstrap {
                 &config,
                 &secrets,
                 !skip.contains(&BootstrapPart::Firewall),
+                system::managed_files::PlannedPrincipals::CheckedByFilesStep,
             )
             .await?;
             let output = plan.output()?;
@@ -2216,6 +2621,15 @@ impl Bootstrap {
             false
         };
 
+        // before plugins and packages: brew taps clone with git, and formulae
+        // that build from source need clang
+        if skip.contains(&BootstrapPart::Packages) {
+            debug!("bootstrap: command line tools skipped with packages");
+        } else if cfg!(target_os = "macos") && system::command_line_tools_from_config(&config) {
+            info!("bootstrap: xcode command line tools");
+            system::command_line_tools::apply(self.dry_run)?;
+        }
+
         if skip.contains(&BootstrapPart::Plugins) {
             debug!("bootstrap: package plugins skipped");
         } else {
@@ -2243,6 +2657,7 @@ impl Bootstrap {
                     &directories,
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
+                    system::managed_files::MissingPrincipals::Fail,
                     self.dry_run,
                     self.yes,
                 )?;
@@ -2250,6 +2665,10 @@ impl Bootstrap {
             }
         }
 
+        // Installing a package or running a hook can create an account that
+        // a post-packages file is owned by. A dry run does neither, so it
+        // cannot tell a typo from such an account and only warns.
+        let mut packages_may_create_accounts = false;
         if skip.contains(&BootstrapPart::Packages) {
             debug!("bootstrap: system packages skipped");
         } else {
@@ -2265,6 +2684,7 @@ impl Bootstrap {
                 .into_iter()
                 .filter(|mp| !mp.manager.is_plugin())
                 .collect::<Vec<_>>();
+            let has_system_packages = mgrs.iter().any(|mp| !mp.disabled);
             if mgrs.is_empty() {
                 debug!("bootstrap: no [bootstrap.packages] configured, skipping");
             } else {
@@ -2277,6 +2697,12 @@ impl Bootstrap {
                     .await?;
                 post_packages_ran = true;
             }
+            packages_may_create_accounts = has_system_packages
+                || bootstrap_hooks_enabled()
+                    && hooks.iter().any(|hook| {
+                        hook.phase == BootstrapHookPhase::PrePackages
+                            || (post_packages_ran && hook.phase == BootstrapHookPhase::PostPackages)
+                    });
         }
 
         if skip.contains(&BootstrapPart::Files) {
@@ -2296,11 +2722,17 @@ impl Bootstrap {
                 debug!("bootstrap: no [bootstrap.files] or [bootstrap.directories] configured");
             } else {
                 info!("bootstrap: system files");
+                let missing_principals = if self.dry_run && packages_may_create_accounts {
+                    system::managed_files::MissingPrincipals::MayBeCreatedEarlier
+                } else {
+                    system::managed_files::MissingPrincipals::Fail
+                };
                 let report = system::managed_files::apply_with_accounts(
                     &files,
                     &directories,
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
+                    missing_principals,
                     self.dry_run,
                     self.yes,
                 )?;
@@ -2402,7 +2834,98 @@ impl Bootstrap {
             // is written, so neither the apply nor the prune can change
             // which commands run
             let reload = system::history::config::reload_commands()?;
-            if (!files.is_empty() || !edits.is_empty())
+            // mise's own configuration is written first and read again, so a
+            // rule it adds applies in this run instead of the next one, as in
+            // `mise dot apply`. A dry run previews that write, then plans the
+            // rest against the sources it would write.
+            // the config a dry run simulates after the first pass; the second
+            // pass is simulated on top of it, in the order a real run writes
+            let mut dry_run_base = None;
+            let mut simulated_bodies = DryRunTexts::default();
+            let mut files = files;
+            let mut edits = edits;
+            let config_pass_files = system::files::with_dependencies(&files, |req| {
+                is_config_target(&config, &req.target)
+            });
+            let config_edits = edits
+                .iter()
+                .filter(|req| is_config_target(&config, &req.path))
+                .cloned()
+                .collect::<Vec<_>>();
+            // a dry run reads the live file to check an edit, which the copy
+            // about to replace it may have changed; the edits the new config
+            // keeps are previewed against the simulated one instead
+            let config_pass_edits = if self.dry_run {
+                vec![]
+            } else {
+                config_edits.clone()
+            };
+            if !config_pass_files.is_empty() || !config_edits.is_empty() {
+                let pass = ConfigPass {
+                    reload: &reload,
+                    dry_run: self.dry_run,
+                    files: system::files::ApplyOpts {
+                        dry_run: self.dry_run,
+                        verbose: false,
+                        force: self.force_dotfiles,
+                        force_hint: "use --force-dotfiles or run `mise dot apply --force`",
+                        yes: self.yes,
+                    },
+                    edits: system::edits::ApplyOpts {
+                        part: "dotfiles",
+                        dry_run: self.dry_run,
+                        verbose: false,
+                        yes: self.yes,
+                    },
+                    secrets: &secrets,
+                };
+                let Some(done) =
+                    apply_config_entries(&config, &config_pass_files, &config_pass_edits, &pass)?
+                else {
+                    return Ok(declined());
+                };
+                let apply_config = if self.dry_run {
+                    let simulated =
+                        simulate_dotfiles_dry_run(&config, &files, &edits, &mut simulated_bodies)?;
+                    let simulated = config.with_bootstrap_dry_run_config_files(simulated)?;
+                    dry_run_base = Some(simulated.clone());
+                    simulated
+                } else {
+                    Config::reset().await?
+                };
+                files = system::files::files_from_config(&apply_config)?;
+                edits = system::edits::edits_from_config(&apply_config)?;
+                // a file the first pass wrote is not written again: a config
+                // edit that pass made would otherwise be copied back over.
+                // A dry run wrote nothing, so a planned file that a remaining
+                // entry depends on stays in the plan
+                if self.dry_run {
+                    let pending = files
+                        .iter()
+                        .map(|req| format!("{req:?}"))
+                        .filter(|req| !done.contains(req))
+                        .collect::<HashSet<_>>();
+                    files = system::files::with_dependencies(&files, |req| {
+                        pending.contains(&format!("{req:?}"))
+                    });
+                } else {
+                    files.retain(|req| !done.contains(&format!("{req:?}")));
+                }
+                if !files.is_empty() || !edits.is_empty() {
+                    let apply_config = &apply_config;
+                    // the new config may declare secrets and templates that the
+                    // first one did not
+                    let secrets = system::secrets::resolve(apply_config, self.prompt_secrets)?;
+                    if !self.dry_run {
+                        system::files::preflight_templates(apply_config, &files, &secrets)?;
+                    }
+                    if !write_and_reload_with(&reload, self.dry_run, |written| {
+                        self.apply_dotfiles(apply_config, &files, &edits, &secrets, written)
+                    })? {
+                        return Ok(declined());
+                    }
+                }
+            } else if (!files.is_empty() || !edits.is_empty())
                 && !write_and_reload_with(&reload, self.dry_run, |written| {
                     self.apply_dotfiles(&config, &files, &edits, &secrets, written)
                 })?
@@ -2410,7 +2933,15 @@ impl Bootstrap {
                 return Ok(declined());
             }
             if self.dry_run {
-                let config_files = config_files_after_dotfiles_dry_run(&config, &files, &edits)?;
+                // on top of the first pass's simulation, so what it would write
+                // counts even when the new config no longer lists it, and an
+                // edit it applied is not replayed over a later copy
+                let config_files = simulate_dotfiles_dry_run(
+                    dry_run_base.as_ref().unwrap_or(&config),
+                    &files,
+                    &edits,
+                    &mut simulated_bodies,
+                )?;
                 config = config.with_bootstrap_dry_run_config_files(config_files.clone())?;
                 hooks = system::hooks_from_config(&config);
                 dry_run_config_files = Some(config_files);
@@ -2458,7 +2989,7 @@ impl Bootstrap {
                 .await?;
             let defaults = system::defaults_from_config(&config);
             if defaults.is_empty() {
-                debug!("bootstrap: no [bootstrap.macos.defaults] configured, skipping");
+                debug!("bootstrap: no [bootstrap.settings.macos] preferences configured, skipping");
             } else {
                 info!("bootstrap: system defaults");
                 let requested = defaults.len();
@@ -2483,6 +3014,9 @@ impl Bootstrap {
                     follow_up.add_skipped(format!("macOS login items: skipped ({reason})"));
                 }
             }
+            if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+                follow_up.add_skipped(skipped);
+            }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
         }
@@ -2501,6 +3035,32 @@ impl Bootstrap {
                 if let Some(reason) = report.skipped_reason {
                     follow_up
                         .add_skipped(format!("launchd: {requested} agent(s) skipped ({reason})"));
+                }
+            }
+        }
+
+        if skip.contains(&BootstrapPart::LaunchdDaemons) {
+            debug!("bootstrap: launchd daemons skipped");
+        } else {
+            let daemons = system::launchd_daemons_from_config(&config);
+            if daemons.is_empty() {
+                debug!("bootstrap: no [bootstrap.macos.launchd.daemons] configured, skipping");
+            } else {
+                info!("bootstrap: launchd daemons");
+                let requested = daemons.len();
+                // A daemon's user may come from [bootstrap.users], which
+                // step 1 created, or will create when this is a dry run.
+                let report = install::apply_launchd_daemons_with_report(
+                    daemons,
+                    configured_accounts.as_ref(),
+                    allow_pending_accounts,
+                    self.dry_run,
+                    self.yes,
+                )
+                .await?;
+                if let Some(reason) = report.skipped_reason {
+                    follow_up
+                        .add_skipped(format!("launchd: {requested} daemon(s) skipped ({reason})"));
                 }
             }
         }
@@ -2566,6 +3126,11 @@ impl Bootstrap {
                 info!("bootstrap: upgrading tools");
                 Upgrade::new_bare(self.dry_run, self.yes).run().await?;
             }
+            let account_tools = system::account_tools::requests_from_config(&config)?;
+            if !account_tools.is_empty() {
+                info!("bootstrap: tools for other accounts");
+                system::account_tools::apply(&account_tools, self.dry_run)?;
+            }
             if !self.dry_run {
                 config = Config::reset().await?;
                 hooks = system::hooks_from_config(&config);
@@ -2600,6 +3165,16 @@ impl Bootstrap {
             }
         }
 
+        // Settings plugins run after tools, like package plugins: a plugin's `requires` may be a
+        // tool this run just installed.
+        if skip.contains(&BootstrapPart::Settings) {
+            debug!("bootstrap: settings plugins skipped");
+        } else {
+            for item in apply_bootstrap_settings(&config, &[], self.dry_run).await? {
+                follow_up.add_skipped(item);
+            }
+        }
+
         // resolved again: the run may have installed a durable mise since
         // the requests were first built (a remote-staged bootstrap)
         let late = if services_enabled {
@@ -2621,19 +3196,29 @@ impl Bootstrap {
             debug!("bootstrap: `bootstrap` task skipped");
         } else {
             let tasks = config.tasks().await?;
-            if tasks.iter().any(|(_, t)| {
+            // The name `mise run` is given. A bare `bootstrap` resolves relative to the working
+            // directory, so a monorepo root task is named in full to keep a sub-project's own
+            // `bootstrap` from running in its place.
+            let task_name = if tasks.iter().any(|(_, t)| {
                 t.aliases.iter().any(|a| a == "bootstrap")
                     || (!t.name.contains(':') && t.is_match("bootstrap"))
             }) {
+                Some("bootstrap")
+            } else if tasks.iter().any(|(_, t)| t.name == "//:bootstrap") {
+                Some("//:bootstrap")
+            } else {
+                None
+            };
+            if let Some(task_name) = task_name {
                 // The task `mise run bootstrap` below starts, found the way it finds it, so an
                 // exact name wins over an alias another task declares.
                 let skip_deps = Settings::get().task.skip_depends;
                 let roots = crate::task::task_list::get_task_lists(
                     &config,
-                    &["bootstrap".to_string()],
+                    &[task_name.to_string()],
                     false,
                     skip_deps,
-                    false,
+                    None,
                 )
                 .await?;
                 // Tasks-only config and template-free task files load without trust because
@@ -2656,7 +3241,7 @@ impl Bootstrap {
                 // tasks it actually resolves, templated `run` entries included.
                 config::run_only_trusted_tasks();
                 info!("bootstrap: running `bootstrap` task");
-                self.run_task("bootstrap", skip.contains(&BootstrapPart::Tools))
+                self.run_task(task_name, skip.contains(&BootstrapPart::Tools))
                     .await?;
             } else {
                 debug!("bootstrap: no `bootstrap` task defined, skipping");
@@ -2771,10 +3356,24 @@ impl Bootstrap {
         // process records the bootstrap itself, so it is a generation of its
         // own. A checkout reused as-is changes nothing and records nothing.
         let mutates_checkout = !reuse_checkout || self.update;
-        let generation = if mutates_checkout {
-            Some(OperationScope::begin("bootstrap --from", self.dry_run).await?)
+        // Opening the scope reads the config the existing checkout holds,
+        // which a broken commit stops from loading; the pull is how the fix
+        // arrives. So when only that config fails to load, pull without the
+        // history record, but still under the operation lock. Any other
+        // error opening the scope, such as a lock timeout, stops the run.
+        let (generation, fallback_lock) = if !mutates_checkout {
+            (None, None)
+        } else if reuse_checkout && !self.dry_run && system::host::config().await.is_err() {
+            debug!("bootstrap: pulling the source without a history record");
+            (
+                None,
+                Some(system::history::scope::hold_operation_lock().await?),
+            )
         } else {
-            None
+            (
+                Some(OperationScope::begin("bootstrap --from", self.dry_run).await?),
+                None,
+            )
         };
         let checked_out = checkout_bootstrap_repository(
             &url,
@@ -2796,6 +3395,9 @@ impl Bootstrap {
                 Err(err) => generation.finish(Some(format!("{err:#}")), None),
             }
         }
+        // the child takes the operation lock for its own record, so the
+        // fallback lock must not outlive the checkout
+        drop(fallback_lock);
         if !checked_out? {
             return Ok(());
         }
@@ -2814,10 +3416,28 @@ impl Bootstrap {
             return Ok(false);
         }
         let before = git_stdout(checkout, ["rev-parse", "HEAD"]);
-        let generation = OperationScope::begin("bootstrap --update", false).await?;
+        // Opening the scope reads the config the checkout holds now, which is
+        // the very thing a broken commit stops from loading. The pull is how a
+        // machine gets the fix, so when only that config fails to load, pull
+        // without the history record, but still under the operation lock so
+        // it cannot overlap an operation that holds it. A lock timeout, or any
+        // other error opening the scope, stops the update.
+        let (generation, _lock) = match system::host::config().await {
+            Ok(_) => (
+                Some(OperationScope::begin("bootstrap --update", false).await?),
+                None,
+            ),
+            Err(err) => {
+                debug!("bootstrap: pulling the global config without a history record: {err:#}");
+                (
+                    None,
+                    Some(system::history::scope::hold_operation_lock().await?),
+                )
+            }
+        };
         let pulled = run_bootstrap_git(checkout, ["pull", "--ff-only"]);
-        match &pulled {
-            Ok(()) => {
+        match (&pulled, generation) {
+            (Ok(()), Some(generation)) => {
                 journal::note(format!(
                     "updated the checkout of the global config in {}",
                     checkout.display_user()
@@ -2829,7 +3449,8 @@ impl Bootstrap {
                     }),
                 );
             }
-            Err(err) => generation.finish(Some(format!("{err:#}")), None),
+            (Err(err), Some(generation)) => generation.finish(Some(format!("{err:#}")), None),
+            (_, None) => {}
         }
         pulled.wrap_err_with(|| {
             format!(
@@ -2998,6 +3619,11 @@ impl Bootstrap {
             args: vec![],
             args_last: vec![],
             all: false,
+            global: false,
+            no_global: false,
+            multi: false,
+            at: None,
+            at_setup: None,
             affected: false,
             affected_base: None,
             affected_head: None,
@@ -3006,6 +3632,7 @@ impl Bootstrap {
             affected_committed: false,
             affected_uncommitted: false,
             affected_untracked: false,
+            tag: vec![],
             cd: None,
             continue_on_error: false,
             dry_run: self.dry_run,
@@ -3025,6 +3652,7 @@ impl Bootstrap {
             context_builder: Default::default(),
             executor: None,
             telemetry: None,
+            task_history: None,
             secrets_denied: Some(crate::secrets::SecretsDenied::Bootstrap),
             cli_secrets: None,
             secrets: vec![],
@@ -3034,6 +3662,8 @@ impl Bootstrap {
             task_cache_explain: false,
             task_cache_explain_json: false,
             task_cache_stats: false,
+            report_file: None,
+            run_report: None,
             timeout: None,
             lock_timeout: None,
             skip_deps: false,
@@ -3047,10 +3677,12 @@ impl Bootstrap {
             deny_read: false,
             deny_write: false,
             deny_net: false,
+            deny_unix: false,
             deny_env: false,
             allow_read: vec![],
             allow_write: vec![],
             allow_net: vec![],
+            allow_unix: vec![],
             allow_env: vec![],
         }
         .run()
@@ -3326,9 +3958,32 @@ fn config_files_after_dotfiles_dry_run(
     files: &[FileRequest],
     edits: &[system::edits::EditRequest],
 ) -> Result<config::ConfigMap> {
+    simulate_dotfiles_dry_run(config, files, edits, &mut DryRunTexts::default())
+}
+
+/// What a dry-run simulation knows about each config target: the text it
+/// would write, and the targets whose text is not known because a template
+/// would have to be rendered.
+#[derive(Default)]
+struct DryRunTexts {
+    bodies: indexmap::IndexMap<PathBuf, String>,
+    unavailable: HashSet<PathBuf>,
+}
+
+/// Like `config_files_after_dotfiles_dry_run`, with the simulated text of each
+/// config target kept in `bodies`, so a later pass edits what an earlier one
+/// would have written rather than the file on disk.
+fn simulate_dotfiles_dry_run(
+    config: &Config,
+    files: &[FileRequest],
+    edits: &[system::edits::EditRequest],
+    texts: &mut DryRunTexts,
+) -> Result<config::ConfigMap> {
     let mut config_files = config.config_files.clone();
-    let mut bodies = indexmap::IndexMap::new();
-    let mut unavailable_bodies = HashSet::new();
+    let DryRunTexts {
+        bodies,
+        unavailable: unavailable_bodies,
+    } = texts;
     for file in files {
         if !is_simulated_config_target(config, &file.target) {
             continue;
@@ -3336,23 +3991,38 @@ fn config_files_after_dotfiles_dry_run(
         if file.mode == FileMode::Absent {
             // removed by the apply; a later edit starts from an empty file
             config_files.shift_remove(&file.target);
+            unavailable_bodies.remove(&file.target);
             bodies.insert(file.target.clone(), String::new());
             continue;
         }
         if file.mode != FileMode::Content && !file.source.is_file() {
             continue;
         }
-        if file.mode == FileMode::Template {
-            config_files.shift_remove(&file.target);
-            unavailable_bodies.insert(file.target.clone());
-            debug!(
-                "bootstrap: template config target {} skipped in dry-run config simulation \
-                 because template rendering may execute commands",
-                file.target.display()
-            );
-            continue;
-        }
-        let contents = if file.mode == system::files::FileMode::Content {
+        // a template is rendered only with the renderer that cannot run
+        // commands, read the environment or files, or resolve secrets, so a
+        // preview has no side effects. A template that needs more is not
+        // rendered: its target leaves the simulation, as the file on disk may
+        // be stale
+        let rendered = if file.mode == FileMode::Template {
+            match system::files::render_template_for_oci(config, file) {
+                Ok(body) => Some(body),
+                Err(err) => {
+                    config_files.shift_remove(&file.target);
+                    unavailable_bodies.insert(file.target.clone());
+                    debug!(
+                        "bootstrap: template config target {} not rendered in dry-run config \
+                         simulation: {err}",
+                        file.target.display()
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let contents = if let Some(body) = rendered {
+            Ok(body)
+        } else if file.mode == system::files::FileMode::Content {
             Ok(file.content.clone().expect("inline content"))
         } else {
             crate::file::read_to_string(&file.source)
@@ -3360,6 +4030,7 @@ fn config_files_after_dotfiles_dry_run(
         match contents {
             Ok(body) => match parse_mise_config_body(&file.target, &body) {
                 Ok(cf) => {
+                    unavailable_bodies.remove(&file.target);
                     bodies.insert(file.target.clone(), body);
                     config_files.insert(file.target.clone(), cf);
                 }
@@ -3505,6 +4176,8 @@ impl Commands {
             Self::ApplySystemPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::AccountToolsPlan(cmd) => Box::pin(async move { cmd.run() }),
+            Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
@@ -3538,6 +4211,7 @@ impl Commands {
             Self::Repos(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),
             Self::Services(cmd) => Box::pin(cmd.run()),
+            Self::Settings(cmd) => Box::pin(cmd.run()),
             Self::Status(cmd) => Box::pin(cmd.run()),
             Self::Systemd(cmd) => {
                 warn_legacy_bootstrap_command(
@@ -3557,7 +4231,15 @@ impl BootstrapPlan {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let plan = system::resources::plan(&config, &secrets, true).await?;
+        let mut plan = system::resources::plan(
+            &config,
+            &secrets,
+            true,
+            system::managed_files::PlannedPrincipals::MustExist,
+        )
+        .await?;
+        system::resources::add_repos_and_hooks(&mut plan, &config, bootstrap_hooks_enabled())
+            .await?;
         let output = plan.output()?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&output)?);
@@ -3590,11 +4272,12 @@ impl BootstrapPlan {
             }
             table.print()?;
             miseprintln!(
-                "Plan: {} create, {} update, {} unchanged, {} remove, {} unknown",
+                "Plan: {} create, {} update, {} unchanged, {} remove, {} run, {} unknown",
                 output.summary.create,
                 output.summary.update,
                 output.summary.unchanged,
                 output.summary.remove,
+                output.summary.run,
                 output.summary.unknown,
             );
         }
@@ -3841,9 +4524,21 @@ impl BootstrapApplyFirewallPlan {
     }
 }
 
+impl BootstrapAccountToolsPlan {
+    fn run(self) -> Result<()> {
+        system::account_tools::run_privileged_plan_from_stdin()
+    }
+}
+
 impl BootstrapInspectFirewallPlan {
     fn run(self) -> Result<()> {
         system::firewall::inspect_privileged_plan_from_stdin()
+    }
+}
+
+impl BootstrapInstallCommandLineTools {
+    fn run(self) -> Result<()> {
+        system::command_line_tools::install_privileged()
     }
 }
 
@@ -3951,6 +4646,7 @@ impl BootstrapFilesApply {
             &directories,
             accounts.as_ref(),
             false,
+            system::managed_files::MissingPrincipals::Fail,
             self.dry_run,
             self.yes,
         )?;
@@ -4278,6 +4974,19 @@ impl BootstrapSecrets {
 
 impl BootstrapRemote {
     async fn run(self) -> Result<()> {
+        if let Some(BootstrapRemoteCommands::Exec(_exec)) = &self.command {
+            let flags = self.flags_given();
+            if !flags.is_empty() {
+                bail!(
+                    "{} cannot be used with `mise bootstrap remote exec`; give host selection and SSH options after `exec`",
+                    flags.join(", ")
+                );
+            }
+            let Some(BootstrapRemoteCommands::Exec(exec)) = self.command else {
+                unreachable!("matched above")
+            };
+            return exec.run().await;
+        }
         warn_legacy_part_aliases(&self.only, &self.skip);
         crate::ui::ctrlc::exit_on_ctrl_c(false);
         let relay = crate::github_relay::Scope::from_flags(
@@ -4295,8 +5004,25 @@ impl BootstrapRemote {
         if relay.is_some() && !cfg!(unix) {
             bail!("GitHub relay requires Linux or macOS");
         }
-        if self.connect_timeout == 0 {
+        let connect_timeout = self.connect_timeout.unwrap_or(10);
+        if connect_timeout == 0 {
             bail!("--connect-timeout must be greater than zero");
+        }
+        let fleet = remote_schedule(
+            self.parallel.unwrap_or(1),
+            self.max_failures,
+            self.fail_fast,
+        )?;
+        let attended = console::user_attended_stderr();
+        let sudo_source = if self.ask_sudo_password {
+            Some(system::remote_sudo::PasswordSource::Prompt)
+        } else {
+            self.sudo_askpass
+                .clone()
+                .map(system::remote_sudo::PasswordSource::Command)
+        };
+        if sudo_source.is_some() && !cfg!(unix) {
+            bail!("answering sudo on remote hosts requires Linux or macOS");
         }
         let config = Config::get().await?;
         let config_excludes = system::remote::excludes_from_config(&config);
@@ -4319,6 +5045,15 @@ impl BootstrapRemote {
             bail!(
                 "select a remote target by name, --tag, or --all (configured: {})",
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        // the same rule as the output prefixes below: these hosts get no terminal
+        if self.prompt_secrets
+            && selected.len() > 1
+            && (fleet.parallel > 1 || sudo_source.is_some() || !attended)
+        {
+            bail!(
+                "--prompt-secrets needs the terminal on each target; with several targets, it needs an attended run without --parallel, --ask-sudo-password, or --sudo-askpass"
             );
         }
 
@@ -4356,11 +5091,20 @@ impl BootstrapRemote {
                 .map(|arg| bootstrap_part_name(&arg.part))
                 .collect(),
             keep_staging: self.keep_staging,
-            connect_timeout: self.connect_timeout,
+            connect_timeout,
         };
         let mut configuration_errors = vec![];
         for host in selected.values_mut() {
-            if let Err(error) = host.apply_overrides(&overrides) {
+            let checked = host.apply_overrides(&overrides).and_then(|()| {
+                // before the first connection, so one bad source cannot leave
+                // other hosts half bootstrapped
+                if overrides.from_git || self.yes {
+                    Ok(())
+                } else {
+                    host.check_source()
+                }
+            });
+            if let Err(error) = checked {
                 configuration_errors.push(format!("{}: {error:#}", host.name));
             }
         }
@@ -4371,7 +5115,6 @@ impl BootstrapRemote {
                 configuration_errors.join("\n  ")
             );
         }
-        let mut failures = vec![];
         let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
@@ -4388,27 +5131,141 @@ impl BootstrapRemote {
         } else {
             None
         };
-        let mut artifacts = system::remote::RemoteArtifactResolver::default();
-        for host in selected.values() {
-            if let Err(error) =
-                system::remote::run(host, &options, &mut artifacts, repository.as_ref()).await
+        let hosts = selected.values().collect::<Vec<_>>();
+        let several = hosts.len() > 1;
+        // other hosts may write to the screen at the same time, a password
+        // answers sudo, or nobody is there: the hosts do not get the terminal
+        let prefixed = several && (fleet.parallel > 1 || !attended || sudo_source.is_some());
+        // Sudo is checked on every host, one at a time, before any host starts.
+        // A host that fails the check counts towards --max-failures at once.
+        // Once the limit is reached no later host is asked or started; hosts
+        // checked before then still run (see `remaining_schedule`).
+        let mut prepared = Vec::with_capacity(hosts.len());
+        let mut prepare_failures = 0;
+        for host in &hosts {
+            if fleet
+                .max_failures
+                .is_some_and(|max| prepare_failures >= max)
             {
-                if matches!(
-                    crate::exit::requested_exit_code(&error),
-                    Some(129 | 130 | 143)
-                ) {
-                    return Err(error);
+                prepared.push(None);
+                continue;
+            }
+            let access = match &sudo_source {
+                // a dry run changes nothing, so it needs no sudo
+                Some(source) if !self.dry_run => {
+                    match system::remote::prepare_sudo(host, connect_timeout, source).await {
+                        Ok(system::remote_sudo::Access::Password(password)) => Ok(Some(password)),
+                        Ok(system::remote_sudo::Access::NoPassword) => Ok(None),
+                        Err(error) if is_interrupt(&error) => return Err(error),
+                        Err(error) => {
+                            error!("remote bootstrap failed on {}: {error:#}", host.name);
+                            prepare_failures += 1;
+                            Err(format!("{error:#}"))
+                        }
+                    }
                 }
-                error!("remote bootstrap failed on {}: {error:#}", host.name);
-                failures.push(format!("{}: {error:#}", host.name));
-                if self.fail_fast {
-                    break;
-                }
+                _ => Ok(None),
+            };
+            prepared.push(Some(access));
+        }
+        let remaining = system::remote_fleet::remaining_schedule(fleet, prepare_failures);
+        // the hosts that run, and the checked password of each
+        let mut run_hosts = vec![];
+        let mut passwords = vec![];
+        for (host, access) in hosts.iter().zip(&mut prepared) {
+            if let Some(Ok(password)) = access {
+                run_hosts.push(*host);
+                passwords.push(std::sync::Mutex::new(password.take()));
             }
         }
+        let names = hosts
+            .iter()
+            .map(|host| host.name.clone())
+            .collect::<Vec<_>>();
+        let run_names = run_hosts
+            .iter()
+            .map(|host| host.name.clone())
+            .collect::<Vec<_>>();
+        let width = system::remote_fleet::prefix_width(names.iter().map(String::as_str));
+        let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
+        // with several hosts at once, an SSH prompt (a key passphrase, an
+        // unknown host key) would mix with the others' on this terminal
+        let batch_mode = several && fleet.parallel > 1;
+        let mut ran =
+            system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+                let host = run_hosts[index];
+                let sudo_password = passwords[index].lock().unwrap().take();
+                let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
+                async move {
+                    let run = system::remote::HostRun {
+                        prefix: prefixed
+                            .then(|| system::remote_fleet::host_prefix(&host.name, width)),
+                        sudo_password,
+                        batch_mode,
+                    };
+                    let result =
+                        system::remote::run(host, options, artifacts, repository, run).await;
+                    if let Err(error) = &result
+                        && !is_interrupt(error)
+                    {
+                        error!("remote bootstrap failed on {}: {error:#}", host.name);
+                    }
+                    result
+                }
+            })
+            .await?
+            .into_iter();
+        // every host in order: those that ran, those that failed the sudo
+        // check, and those that never started
+        let outcomes = hosts
+            .iter()
+            .zip(prepared)
+            .map(|(host, access)| match access {
+                Some(Ok(_)) => ran.next().expect("one outcome per run host"),
+                Some(Err(error)) => system::remote_fleet::HostOutcome {
+                    name: host.name.clone(),
+                    result: system::remote_fleet::HostResult::Failed(error),
+                    duration: std::time::Duration::ZERO,
+                    report: None,
+                },
+                _ => system::remote_fleet::HostOutcome {
+                    name: host.name.clone(),
+                    result: system::remote_fleet::HostResult::Skipped,
+                    duration: std::time::Duration::ZERO,
+                    report: None,
+                },
+            })
+            .collect::<Vec<_>>();
+        if several {
+            let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
+            for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
+                changes.map(|changes| changes.to_string())
+            }) {
+                table.add_row(row.to_vec());
+            }
+            table.print()?;
+        }
+        let failures = outcomes
+            .iter()
+            .filter_map(|outcome| match &outcome.result {
+                system::remote_fleet::HostResult::Failed(error) => {
+                    Some(format!("{}: {error}", outcome.name))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let skipped = outcomes
+            .iter()
+            .filter(|outcome| outcome.result == system::remote_fleet::HostResult::Skipped)
+            .count();
         if !failures.is_empty() {
+            let skipped = if skipped > 0 {
+                format!(" ({skipped} target(s) not started)")
+            } else {
+                String::new()
+            };
             bail!(
-                "remote bootstrap failed on {} target(s):\n  {}",
+                "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
             );
@@ -4416,6 +5273,225 @@ impl BootstrapRemote {
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }
+}
+
+impl BootstrapRemote {
+    /// The flags and targets given to `bootstrap remote` itself, for the
+    /// subcommands, which take none of them. The destructuring is exhaustive,
+    /// so a new field has to be listed here.
+    fn flags_given(&self) -> Vec<&'static str> {
+        let Self {
+            command: _,
+            adopt,
+            targets,
+            all,
+            ask_sudo_password,
+            bootstrap_command,
+            connect_timeout,
+            copy_link,
+            copy_links,
+            exclude,
+            fail_fast,
+            force_dotfiles,
+            host,
+            identity_file,
+            dry_run,
+            install_mise,
+            keep_staging,
+            max_failures,
+            mise_bin,
+            no_install_mise,
+            only,
+            parallel,
+            port,
+            prompt_secrets,
+            remote_env,
+            remote_mise,
+            skip,
+            source,
+            ssh_option,
+            sudo_askpass,
+            tag,
+            update,
+            yes,
+            github_relay_read_only,
+            github_relay_repo,
+            github_relay_all_repos,
+            github_relay_log_requests,
+            github_relay_no_log_requests,
+            github_relay_log_format,
+            github_relay_max_duration,
+        } = self;
+        [
+            ("--adopt", adopt.is_some()),
+            ("TARGET", !targets.is_empty()),
+            ("--all", *all),
+            ("--ask-sudo-password", *ask_sudo_password),
+            ("--bootstrap-command", bootstrap_command.is_some()),
+            ("--connect-timeout", connect_timeout.is_some()),
+            ("--copy-link", !copy_link.is_empty()),
+            ("--copy-links", *copy_links),
+            ("--exclude", !exclude.is_empty()),
+            ("--fail-fast", *fail_fast),
+            ("--force-dotfiles", *force_dotfiles),
+            ("--host", !host.is_empty()),
+            ("--identity-file", identity_file.is_some()),
+            ("--dry-run", *dry_run),
+            ("--install-mise", install_mise.is_some()),
+            ("--keep-staging", *keep_staging),
+            ("--max-failures", max_failures.is_some()),
+            ("--mise-bin", mise_bin.is_some()),
+            ("--no-install-mise", *no_install_mise),
+            ("--only", !only.is_empty()),
+            ("--parallel", parallel.is_some()),
+            ("--port", port.is_some()),
+            ("--prompt-secrets", *prompt_secrets),
+            ("--remote-env", remote_env.is_some()),
+            ("--remote-mise", remote_mise.is_some()),
+            ("--skip", !skip.is_empty()),
+            ("--source", source.is_some()),
+            ("--ssh-option", !ssh_option.is_empty()),
+            ("--sudo-askpass", sudo_askpass.is_some()),
+            ("--tag", !tag.is_empty()),
+            ("--update", *update),
+            ("--yes", *yes),
+            ("--github-relay-read-only", *github_relay_read_only),
+            ("--github-relay-repo", !github_relay_repo.is_empty()),
+            ("--github-relay-all-repos", *github_relay_all_repos),
+            ("--github-relay-log-requests", *github_relay_log_requests),
+            (
+                "--github-relay-no-log-requests",
+                *github_relay_no_log_requests,
+            ),
+            (
+                "--github-relay-log-format",
+                github_relay_log_format.is_some(),
+            ),
+            (
+                "--github-relay-max-duration",
+                github_relay_max_duration.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect()
+    }
+}
+
+impl BootstrapRemoteExec {
+    async fn run(self) -> Result<()> {
+        crate::ui::ctrlc::exit_on_ctrl_c(false);
+        if self.connect_timeout == 0 {
+            bail!("--connect-timeout must be greater than zero");
+        }
+        if self.command.is_empty() {
+            bail!("give the command to run after `--`");
+        }
+        let config = Config::get().await?;
+        let inventory = system::remote::hosts_from_config(&config, &[])?;
+        let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
+        let cwd = std::env::current_dir()?;
+        for destination in &self.host {
+            let host = system::remote::ad_hoc_host(destination, cwd.clone(), &[])?;
+            if selected.insert(host.name.clone(), host).is_some() {
+                bail!("remote target '{destination}' was selected more than once");
+            }
+        }
+        if selected.is_empty() {
+            if inventory.is_empty() {
+                bail!(
+                    "no remote targets configured; pass --host [user@]host or add [bootstrap.remote.hosts]"
+                );
+            }
+            bail!(
+                "select a remote target by name, --tag, or --all (configured: {})",
+                inventory.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        let overrides = system::remote_exec::SshOverrides {
+            port: self.port,
+            identity_file: self.identity_file,
+            ssh_options: self.ssh_option,
+        };
+        let mut hosts = vec![];
+        for mut host in selected.into_values() {
+            // only what the connection uses: a bootstrap-only setting such as a
+            // missing `mise_bin` does not stop a command
+            system::remote_exec::apply_ssh_overrides(&mut host, &overrides)
+                .wrap_err_with(|| format!("remote host '{}' is invalid", host.name))?;
+            hosts.push(host);
+        }
+        let options = system::remote_exec::ExecOptions {
+            command: self.command,
+            sudo: self.sudo,
+            tty: self.tty,
+            parallel: self.parallel,
+            connect_timeout: self.connect_timeout,
+        };
+        let report = system::remote_exec::exec(&hosts, &options).await?;
+        let outcomes = &report.outcomes;
+        if let ([outcome], None) = (outcomes.as_slice(), &report.input_error) {
+            if let Some(error) = &outcome.error {
+                bail!("{}: {error}", outcome.name);
+            }
+            return match outcome.code {
+                Some(0) => Ok(()),
+                Some(code) => Err(crate::exit::request(code)),
+                None => bail!("ssh to {} was ended by a signal", outcome.name),
+            };
+        }
+        let failed = outcomes.iter().filter(|o| !o.success()).count();
+        for outcome in outcomes {
+            let status = match (&outcome.error, outcome.code) {
+                (Some(error), _) => error.clone(),
+                (None, Some(0)) => "ok".to_string(),
+                (None, Some(255)) => "exit 255 (ssh failed, or the command exited 255)".to_string(),
+                (None, Some(code)) => format!("exit {code}"),
+                (None, None) => "ended by a signal".to_string(),
+            };
+            if outcome.success() {
+                info!("{}: {status}", outcome.name);
+            } else {
+                error!("{}: {status}", outcome.name);
+            }
+        }
+        if let Some(error) = &report.input_error {
+            bail!("{error}; the hosts may have received incomplete input");
+        }
+        if failed > 0 {
+            bail!("command failed on {failed} of {} host(s)", outcomes.len());
+        }
+        Ok(())
+    }
+}
+
+/// An exit the user asked for (Ctrl-C, TERM, HUP): it ends the whole run
+/// instead of counting as one host's failure.
+fn is_interrupt(error: &eyre::Report) -> bool {
+    matches!(
+        crate::exit::requested_exit_code(error),
+        Some(129 | 130 | 143)
+    )
+}
+
+/// The schedule `--parallel`, `--max-failures`, and `--fail-fast` ask for.
+fn remote_schedule(
+    parallel: usize,
+    max_failures: Option<usize>,
+    fail_fast: bool,
+) -> Result<system::remote_fleet::Schedule> {
+    if parallel == 0 {
+        bail!("--parallel must be at least 1");
+    }
+    if max_failures == Some(0) {
+        bail!(
+            "--max-failures must be at least 1; use --max-failures 1 to stop at the first failure"
+        );
+    }
+    Ok(system::remote_fleet::Schedule {
+        parallel,
+        max_failures: if fail_fast { Some(1) } else { max_failures },
+    })
 }
 
 fn select_remote_inventory(
@@ -4456,6 +5532,7 @@ fn bootstrap_part_name(part: &BootstrapPart) -> String {
         BootstrapPart::Shell => "mise-shell-activate".to_string(),
         BootstrapPart::Defaults => "macos-defaults".to_string(),
         BootstrapPart::Launchd => "macos-launchd-agents".to_string(),
+        BootstrapPart::LaunchdDaemons => "macos-launchd-daemons".to_string(),
         BootstrapPart::Systemd => "linux-systemd-units".to_string(),
         part => format!("{part:?}").to_kebab_case(),
     }
@@ -4574,6 +5651,7 @@ impl BootstrapStatus {
         let mut dotfiles_report = BootstrapStatusReport::new();
         self.collect_dotfiles(config, secrets, &mut dotfiles_report)?;
         self.collect_secrets(&secrets.used_statuses()?, &mut report);
+        self.collect_command_line_tools(config, &mut report);
         self.collect_packages(config, &mut report).await?;
         self.collect_accounts(&accounts, &mut report);
         self.collect_files(files, directories, unavailable_files, &mut report)?;
@@ -4586,9 +5664,11 @@ impl BootstrapStatus {
         self.collect_shell(config, &mut report)?;
         self.collect_defaults(config, &mut report).await?;
         self.collect_launchd(config, &mut report).await?;
+        self.collect_launchd_daemons(config, &mut report).await?;
         self.collect_systemd(config, &mut report).await?;
         self.collect_user(config, &mut report)?;
         self.collect_tools(config, &mut report).await?;
+        self.collect_account_tools(config, &mut report)?;
         self.collect_plugin_deps(config, &mut report).await?;
         Ok(report)
     }
@@ -4608,6 +5688,31 @@ impl BootstrapStatus {
             );
         }
         report.json.insert("secrets".to_string(), json!(statuses));
+    }
+
+    /// Report the Xcode Command Line Tools only on macOS and only when the
+    /// config asks for them, so an unset or false key adds no row.
+    fn collect_command_line_tools(&self, config: &Arc<Config>, report: &mut BootstrapStatusReport) {
+        if !cfg!(target_os = "macos") || !system::command_line_tools_from_config(config) {
+            return;
+        }
+        let installed = system::command_line_tools::is_installed();
+        let state = if installed { "installed" } else { "missing" };
+        report.row(
+            "command-line-tools",
+            "Xcode Command Line Tools",
+            system::command_line_tools::INSTALL_DIR,
+            state,
+            !installed,
+        );
+        report.json.insert(
+            "command_line_tools".to_string(),
+            json!({
+                "installed": installed,
+                "path": system::command_line_tools::INSTALL_DIR,
+                "state": state,
+            }),
+        );
     }
 
     fn collect_accounts(
@@ -4873,6 +5978,9 @@ impl BootstrapStatus {
                     (PackageState::Unavailable { reason }, _) => {
                         ("".to_string(), "skipped", Some(reason.as_str()), false)
                     }
+                    (PackageState::Unresolved { reason }, _) => {
+                        ("".to_string(), "error", Some(reason.as_str()), true)
+                    }
                 };
                 report.row(
                     "packages",
@@ -5121,6 +6229,18 @@ impl BootstrapStatus {
         report: &mut BootstrapStatusReport,
     ) -> Result<()> {
         self.collect_login_items(config, report).await?;
+        let (spotlight_row, spotlight_json) = spotlight_status(config)?;
+        if let Some(row) = spotlight_row {
+            let current = if row.missing {
+                format!("{} (want {})", row.current, row.desired)
+            } else {
+                row.current
+            };
+            report.row("spotlight", "indexing", current, row.state, row.missing);
+        }
+        report
+            .json
+            .insert("macos_spotlight".to_string(), spotlight_json);
         let defaults = system::defaults_from_config(config);
         if defaults.is_empty() {
             report
@@ -5296,6 +6416,63 @@ impl BootstrapStatus {
         Ok(())
     }
 
+    async fn collect_launchd_daemons(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let daemons = system::launchd_daemons_from_config(config);
+        if daemons.is_empty() {
+            report
+                .json
+                .insert("launchd_daemons".to_string(), json!({ "daemons": [] }));
+            return Ok(());
+        }
+        if !system::launchd::is_available() {
+            let reason = system::launchd::unavailable_reason();
+            for req in &daemons {
+                report.row(
+                    "launchd-daemon",
+                    req.name().to_string(),
+                    req.label().to_string(),
+                    format!("skipped ({reason})"),
+                    false,
+                );
+            }
+            report.json.insert(
+                "launchd_daemons".to_string(),
+                json!({
+                    "available": false,
+                    "reason": reason,
+                    "daemons": daemons.iter().map(|req| {
+                        json!({
+                            "name": req.name(),
+                            "label": req.label(),
+                            "state": "skipped",
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+            );
+            return Ok(());
+        }
+        let mut json_entries = vec![];
+        for s in system::launchd_daemons::status(&daemons).await? {
+            report.row(
+                "launchd-daemon",
+                s.request.name().to_string(),
+                s.path.display().to_string(),
+                s.state.to_string(),
+                s.state.is_pending(),
+            );
+            json_entries.push(launchd_daemon_json(&s));
+        }
+        report.json.insert(
+            "launchd_daemons".to_string(),
+            json!({ "available": true, "daemons": json_entries }),
+        );
+        Ok(())
+    }
+
     async fn collect_systemd(
         &self,
         config: &Arc<Config>,
@@ -5420,6 +6597,35 @@ impl BootstrapStatus {
                 "state": json_state,
             }),
         );
+        Ok(())
+    }
+
+    fn collect_account_tools(
+        &self,
+        config: &Arc<Config>,
+        report: &mut BootstrapStatusReport,
+    ) -> Result<()> {
+        let requests = system::account_tools::requests_from_config(config)?;
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let statuses = system::account_tools::inspect(&requests);
+        for status in &statuses {
+            let state = match &status.reason {
+                Some(reason) => format!("{} ({reason})", status.state),
+                None => status.state.to_string(),
+            };
+            report.row(
+                "account-tool",
+                format!("{}: {}", status.account, status.tool),
+                status.path.clone().unwrap_or_default(),
+                state,
+                status.state != system::account_tools::AccountToolState::Installed,
+            );
+        }
+        report
+            .json
+            .insert("account_tools".to_string(), json!(statuses));
         Ok(())
     }
 
@@ -5756,6 +6962,178 @@ impl BootstrapPackages {
     }
 }
 
+/// The `[bootstrap.settings]` sections of `plugins`, or of every plugin when it is empty.
+fn selected_settings_sections(
+    config: &Config,
+    plugins: &[String],
+) -> Result<Vec<system::bootstrap_settings::SettingsSection>> {
+    let sections = system::bootstrap_settings::sections_from_config(config)?;
+    // sections are keyed by the plugin's kebab-case name, so any spelling selects one
+    let ids: Vec<String> = plugins
+        .iter()
+        .map(|name| mise_system::plugin_identity(name))
+        .collect();
+    for (name, id) in plugins.iter().zip(&ids) {
+        if !sections.iter().any(|section| &section.plugin == id) {
+            bail!("no [bootstrap.settings.{name}] section is configured");
+        }
+    }
+    Ok(sections
+        .into_iter()
+        .filter(|section| ids.is_empty() || ids.contains(&section.plugin))
+        .collect())
+}
+
+/// Settings plugins are experimental; the built-in `[bootstrap.settings.git]` is not.
+fn ensure_settings_experimental(
+    sections: &[system::bootstrap_settings::SettingsSection],
+) -> Result<()> {
+    if sections.iter().any(|section| section.is_experimental()) {
+        Settings::get().ensure_experimental(mise_config::experimental::BOOTSTRAP_SETTINGS.what)?;
+    }
+    Ok(())
+}
+
+/// Applies `[bootstrap.settings]`, limited to `plugins` unless it is empty. Returns the
+/// follow-up items: steps a plugin asks the user to take, and each section that could not run.
+async fn apply_bootstrap_settings(
+    config: &Config,
+    plugins: &[String],
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    let sections = selected_settings_sections(config, plugins)?;
+    if sections.is_empty() {
+        debug!("bootstrap: no [bootstrap.settings] configured, skipping");
+        return Ok(vec![]);
+    }
+    ensure_settings_experimental(&sections)?;
+    info!("bootstrap: settings");
+    let mut follow_up = vec![];
+    for section in sections {
+        match system::bootstrap_settings::BootstrapSettingsPlugin::load(&section.plugin).await {
+            Ok(plugin) => {
+                let report = match plugin.apply(&section, dry_run).await {
+                    Ok(report) => report,
+                    // Earlier plugins already wrote their changes, which will match next time,
+                    // so this is the only chance to report the steps they asked for.
+                    Err(err) if !follow_up.is_empty() => {
+                        return Err(err.wrap_err(format!(
+                            "bootstrap settings failed; follow-up from the plugins before it:\n  {}",
+                            follow_up.join("\n  ")
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
+                follow_up.extend(
+                    report
+                        .follow_up
+                        .into_iter()
+                        .map(|item| format!("{}: {item}", section.plugin)),
+                );
+            }
+            Err(reason) => follow_up.push(format!(
+                "[bootstrap.settings.{}]: skipped ({reason})",
+                section.plugin
+            )),
+        }
+    }
+    Ok(follow_up)
+}
+
+impl BootstrapSettings {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapSettingsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapSettingsCommands::Status(cmd) => cmd.run().await,
+        }
+    }
+}
+
+impl BootstrapSettingsApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap("bootstrap settings apply", self.dry_run, self.run_inner()).await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        for item in apply_bootstrap_settings(&config, &self.plugins, self.dry_run).await? {
+            info!("follow-up: {item}");
+        }
+        Ok(())
+    }
+}
+
+impl BootstrapSettingsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let sections = selected_settings_sections(&config, &self.plugins)?;
+        ensure_settings_experimental(&sections)?;
+        let mut any_missing = false;
+        let mut rows = vec![];
+        let mut entries = vec![];
+        for section in &sections {
+            match system::bootstrap_settings::BootstrapSettingsPlugin::load(&section.plugin).await {
+                Ok(plugin) => {
+                    for status in plugin.status(section).await? {
+                        let differs = status.differs();
+                        any_missing |= differs;
+                        let state = if differs { "differs" } else { "set" };
+                        rows.push(vec![
+                            section.plugin.clone(),
+                            status.key.clone(),
+                            status.declared_display(),
+                            status.current_display(),
+                            state.to_string(),
+                        ]);
+                        entries.push(json!({
+                            "plugin": section.plugin,
+                            "key": status.key,
+                            "value": status.declared,
+                            "current": status.current,
+                            "state": state,
+                        }));
+                    }
+                }
+                Err(reason) => {
+                    // A section for another OS is not drift here, so a config can hold every
+                    // platform's sections and still pass `--missing`.
+                    any_missing |= !reason.other_platform;
+                    for (key, value) in &section.values {
+                        let state = format!("skipped ({reason})");
+                        rows.push(vec![
+                            section.plugin.clone(),
+                            key.clone(),
+                            value.to_string(),
+                            String::new(),
+                            state.clone(),
+                        ]);
+                        entries.push(json!({
+                            "plugin": section.plugin,
+                            "key": key,
+                            "value": value,
+                            "current": null,
+                            "state": state,
+                        }));
+                    }
+                }
+            }
+        }
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&entries)?);
+        } else {
+            let mut table = MiseTable::new(false, &["Plugin", "Key", "Value", "Current", "State"]);
+            for row in rows {
+                table.add_row(row);
+            }
+            table.print()?;
+        }
+        if self.missing && any_missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
 impl BootstrapPlugins {
     async fn run(self) -> Result<()> {
         match self.command {
@@ -5783,7 +7161,13 @@ impl BootstrapPluginsStatus {
         let mut any_missing = false;
         let mut table = MiseTable::new(false, &["Plugin", "URL", "State"]);
         for (name, url) in system::plugins_from_config(&config) {
-            let present = installed.get(&name) == Some(&crate::plugins::PluginType::Package);
+            let present = matches!(
+                installed.get(&name),
+                Some(
+                    crate::plugins::PluginType::Package
+                        | crate::plugins::PluginType::BootstrapSettings
+                )
+            );
             any_missing |= !present;
             table.add_row(vec![
                 name,
@@ -5955,9 +7339,61 @@ impl BootstrapReposStatus {
 impl BootstrapMacos {
     async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapMacosCommands::CommandLineTools(cmd) => cmd.run().await,
             BootstrapMacosCommands::Defaults(cmd) => cmd.run().await,
             BootstrapMacosCommands::LaunchdAgents(cmd) => cmd.run().await,
+            BootstrapMacosCommands::LaunchdDaemons(cmd) => cmd.run().await,
         }
+    }
+}
+
+impl BootstrapCommandLineTools {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapCommandLineToolsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapCommandLineToolsCommands::Status(cmd) => cmd.run(),
+        }
+    }
+}
+
+impl BootstrapCommandLineToolsApply {
+    async fn run(self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            bail!("the Xcode Command Line Tools can only be installed on macOS");
+        }
+        let dry_run = self.dry_run;
+        OperationScope::wrap(
+            "bootstrap macos command-line-tools apply",
+            dry_run,
+            async move { system::command_line_tools::apply(dry_run) },
+        )
+        .await
+    }
+}
+
+impl BootstrapCommandLineToolsStatus {
+    fn run(self) -> Result<()> {
+        let installed = system::command_line_tools::is_installed();
+        if self.json {
+            miseprintln!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "installed": installed,
+                    "path": system::command_line_tools::INSTALL_DIR,
+                }))?
+            );
+        } else if installed {
+            miseprintln!(
+                "Xcode Command Line Tools: installed ({})",
+                system::command_line_tools::INSTALL_DIR
+            );
+        } else {
+            miseprintln!("Xcode Command Line Tools: not installed");
+        }
+        if self.missing && !installed {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
     }
 }
 
@@ -6108,6 +7544,123 @@ impl BootstrapLaunchdStatus {
     }
 }
 
+impl BootstrapLaunchdDaemons {
+    async fn run(self) -> Result<()> {
+        match self.command {
+            BootstrapLaunchdDaemonsCommands::Apply(cmd) => cmd.run().await,
+            BootstrapLaunchdDaemonsCommands::Status(cmd) => cmd.run().await,
+        }
+    }
+}
+
+impl BootstrapLaunchdDaemonsApply {
+    async fn run(self) -> Result<()> {
+        OperationScope::wrap(
+            "bootstrap macos launchd-daemons apply",
+            self.dry_run,
+            self.run_inner(),
+        )
+        .await
+    }
+
+    async fn run_inner(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        // This command does not create accounts, so a daemon's user must exist.
+        let accounts = system::accounts::prepare_requests_from_config(&config)?;
+        install::apply_launchd_daemons_with_report(
+            daemons,
+            Some(&accounts),
+            false,
+            self.dry_run,
+            self.yes,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+impl BootstrapLaunchdDaemonsStatus {
+    async fn run(self) -> Result<()> {
+        let config = Config::get().await?;
+        let daemons = system::launchd_daemons_from_config(&config);
+        let mut any_missing = false;
+        let mut rows: Vec<Vec<String>> = vec![];
+        let mut json_out = serde_json::Map::new();
+        if !daemons.is_empty() {
+            if !system::launchd::is_available() {
+                let reason = system::launchd::unavailable_reason();
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": false, "reason": reason }),
+                    );
+                } else {
+                    for req in &daemons {
+                        rows.push(vec![
+                            req.name().to_string(),
+                            req.label().to_string(),
+                            "".to_string(),
+                            format!("skipped ({reason})"),
+                        ]);
+                    }
+                }
+            } else {
+                let mut json_entries = vec![];
+                for s in system::launchd_daemons::status(&daemons).await? {
+                    any_missing |= s.state.is_pending();
+                    if self.json {
+                        json_entries.push(launchd_daemon_json(&s));
+                    } else {
+                        rows.push(vec![
+                            s.request.name().to_string(),
+                            s.request.label().to_string(),
+                            s.path.display().to_string(),
+                            s.state.to_string(),
+                        ]);
+                    }
+                }
+                if self.json {
+                    json_out.insert(
+                        "launchd_daemons".to_string(),
+                        json!({ "available": true, "daemons": json_entries }),
+                    );
+                }
+            }
+        }
+        if self.json {
+            miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
+        } else if rows.is_empty() {
+            info!("nothing configured in [bootstrap.macos.launchd.daemons]");
+        } else {
+            let mut table = MiseTable::new(false, &["Name", "Label", "Path", "State"]);
+            for row in rows {
+                table.add_row(row);
+            }
+            table.print()?;
+        }
+        if self.missing && any_missing {
+            return Err(crate::request_exit(1));
+        }
+        Ok(())
+    }
+}
+
+fn launchd_daemon_json(status: &system::launchd_daemons::LaunchdDaemonStatus) -> serde_json::Value {
+    let waiting_for = match &status.state {
+        system::launchd_daemons::LaunchdDaemonState::Waiting(path) => Some(path),
+        _ => None,
+    };
+    json!({
+        "name": status.request.name(),
+        "label": status.request.label(),
+        "path": status.path,
+        "loaded": status.loaded,
+        "state": status.state.as_str(),
+        "waiting_for": waiting_for,
+    })
+}
+
 impl BootstrapSystemd {
     async fn run(self) -> Result<()> {
         match self.command {
@@ -6245,8 +7798,71 @@ impl BootstrapMacosDefaultsApply {
             self.yes,
         )
         .await?;
+        if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+            debug!("{skipped}");
+        }
         Ok(())
     }
+}
+
+/// The `[bootstrap.settings.macos.spotlight]` row of a status table.
+struct SpotlightRow {
+    desired: String,
+    current: String,
+    state: String,
+    missing: bool,
+}
+
+/// The state of `[bootstrap.settings.macos.spotlight]`: a table row when it
+/// is declared, and the `macos_spotlight` JSON object.
+fn spotlight_status(config: &Arc<Config>) -> Result<(Option<SpotlightRow>, serde_json::Value)> {
+    use crate::system::spotlight;
+    if !spotlight::is_declared(config) {
+        return Ok((None, json!({})));
+    }
+    if !spotlight::is_available() {
+        // skipped here, so roots that disagree are not an error; show the
+        // value only when they agree
+        let indexing = spotlight::indexing_from_config(config).ok().flatten();
+        let reason = spotlight::unavailable_reason();
+        let row = SpotlightRow {
+            desired: indexing
+                .map(spotlight::on_off)
+                .unwrap_or_default()
+                .to_string(),
+            current: String::new(),
+            state: format!("skipped ({reason})"),
+            missing: false,
+        };
+        let json = json!({
+            "available": false,
+            "reason": reason,
+            "indexing": indexing,
+            "state": "skipped",
+        });
+        return Ok((Some(row), json));
+    }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok((None, json!({})));
+    };
+    let status = spotlight::status(indexing)?;
+    let row = SpotlightRow {
+        desired: status.desired(),
+        current: status.current(),
+        state: status.state_str().to_string(),
+        missing: !status.is_set(),
+    };
+    let json = json!({
+        "available": true,
+        "indexing": indexing,
+        "current": status.current(),
+        "state": status.state_str(),
+        "volumes": status.volumes.iter().map(|volume| json!({
+            "volume": volume.volume,
+            "indexing": volume.indexing.describe(),
+        })).collect::<Vec<_>>(),
+    });
+    Ok((Some(row), json))
 }
 
 fn unavailable_defaults_json(
@@ -6338,10 +7954,24 @@ impl BootstrapMacosDefaultsStatus {
                 }
             }
         }
+        let (spotlight_row, spotlight_json) = spotlight_status(&config)?;
+        if let Some(row) = spotlight_row {
+            any_missing |= row.missing;
+            rows.push(vec![
+                "spotlight".to_string(),
+                "indexing".to_string(),
+                row.desired,
+                row.current,
+                row.state,
+            ]);
+            json_out.insert("macos_spotlight".to_string(), spotlight_json);
+        }
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&json_out)?);
         } else if rows.is_empty() {
-            info!("nothing configured in [bootstrap.macos.defaults]");
+            info!(
+                "no macOS defaults configured in [bootstrap.settings.macos]; `mise bootstrap status` shows login items"
+            );
         } else {
             let mut table = MiseTable::new(false, &["Domain", "Key", "Value", "Current", "State"]);
             for row in rows {
@@ -6578,11 +8208,26 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        bootstrap_from_child_args, parse_adopt_source, select_remote_inventory, unapply_child_args,
-        validate_config_dir_arg,
+        bootstrap_from_child_args, parse_adopt_source, remote_schedule, select_remote_inventory,
+        unapply_child_args, validate_config_dir_arg,
     };
     use crate::cli::{Cli, Commands};
     use crate::system::remote;
+
+    #[test]
+    fn remote_schedule_reads_parallel_and_failure_limits() {
+        let schedule = remote_schedule(1, None, false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (1, None));
+        let schedule = remote_schedule(4, Some(2), false).unwrap();
+        assert_eq!((schedule.parallel, schedule.max_failures), (4, Some(2)));
+        // --fail-fast is --max-failures 1
+        assert_eq!(
+            remote_schedule(1, None, true).unwrap().max_failures,
+            Some(1)
+        );
+        assert!(remote_schedule(0, None, false).is_err());
+        assert!(remote_schedule(1, Some(0), false).is_err());
+    }
 
     #[test]
     fn unavailable_defaults_json_retains_configured_entries() {

@@ -1,7 +1,8 @@
-use crate::semver::{chunkify_version, semver_precedence_cmp, split_version_prefix};
-use crate::toolset;
+use crate::semver::{
+    build_metadata_is_older, chunkify_version, semver_precedence_cmp, split_version_prefix,
+};
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, ToolVersion};
-use crate::{Result, backend::ABackend, config::Config};
+use crate::{Result, backend::ABackend, backend::options::VersionOrder, config::Config};
 use serde::Serialize;
 use std::{
     cmp::Ordering,
@@ -46,7 +47,8 @@ impl OutdatedInfo {
         let current = Self::current_version(config, &t, &tv)?;
         let oi = Self {
             source: tv.request.source().clone(),
-            name: tv.ba().short.to_string(),
+            // Only printed, so it leaves out the credentials of a URL.
+            name: crate::toolset::install_state::state_short(&tv.ba().short).into_owned(),
             current,
             requested: tv.request.version(),
             tool_request: tv.request.clone(),
@@ -61,7 +63,7 @@ impl OutdatedInfo {
         Ok(oi)
     }
 
-    fn current_version(
+    pub fn current_version(
         config: &Arc<Config>,
         backend: &ABackend,
         tv: &ToolVersion,
@@ -114,7 +116,14 @@ impl OutdatedInfo {
     ) -> eyre::Result<Option<Self>> {
         let t = tv.backend()?;
         // prefix is something like "temurin-" or "corretto-"
-        let (prefix, prefix_version) = split_version_prefix(&tv.request.version());
+        //
+        // A `prefix:` request is split on the version the user wrote, not on its
+        // `prefix:`-marked display form, which would be split again at the first dot.
+        let request_text = match &tv.request {
+            ToolRequest::Prefix { prefix, .. } => prefix.clone(),
+            request => request.version(),
+        };
+        let (prefix, prefix_version) = split_version_prefix(&request_text);
         let use_backend_latest =
             bump || (opts.inactive && tv.request.source() == &ToolSource::Unknown);
 
@@ -122,10 +131,23 @@ impl OutdatedInfo {
         // the backend's stable-latest shortcut (see `resolved_release_url`).
         let latest_query;
         let latest_result = if use_backend_latest {
-            let prefix = prefixed_latest_query(&prefix, &prefix_version);
+            // A `prefix:` request names the versions it follows, so the bump looks past
+            // them (to the next major, say) instead of narrowing the query to them.
+            let prefix = if matches!(tv.request, ToolRequest::Prefix { .. }) {
+                None
+            } else {
+                prefixed_latest_query(&prefix, &prefix_version)
+            };
             latest_query = prefix.clone().unwrap_or_else(|| "latest".to_string());
             // For bumps and installed-but-inactive tools (`--no-source`), use backend latest.
-            t.latest_version(config, prefix, opts.before_date).await
+            t.latest_version_with_selection_options(
+                config,
+                prefix,
+                &tv.request.options(),
+                opts.before_date,
+                false,
+            )
+            .await
         } else {
             latest_query = tv.request.version();
             tv.latest_version_with_opts(config, opts)
@@ -149,10 +171,16 @@ impl OutdatedInfo {
             oi.tool_request = ToolRequest::new_with_options(backend, &oi.latest, options, source)?;
             oi.tool_request.set_lockfile_scope(lockfile_scope);
         }
+        // Release dates, not version numbers, say which release is newer under
+        // `version_order = "published_at"`, so a differing candidate is an update
+        // even when its version number is lower.
+        let unordered = t.versions_are_unordered(&oi.tool_version.request.version())
+            || t.version_order(&oi.tool_request.options())
+                .is_ok_and(|order| order == VersionOrder::PublishedAt);
         if oi
             .current
             .as_ref()
-            .is_some_and(|c| !toolset::is_outdated_version(c, &oi.latest))
+            .is_some_and(|c| is_up_to_date(unordered, c, &oi.latest))
         {
             // Check if this is a rolling version (like "nightly") with a new checksum
             let rolling_outdated = t
@@ -184,13 +212,13 @@ impl OutdatedInfo {
                 .await;
         }
         if bump {
-            let old = oi.tool_version.request.version();
-            let old = old.strip_prefix(&prefix).unwrap_or(old.as_str());
+            let old = request_text.as_str();
+            let old = old.strip_prefix(&prefix).unwrap_or(old);
             let new = oi.latest.strip_prefix(&prefix).unwrap_or(&oi.latest);
             let bumped_version =
                 bumped_request_version(old, new, || oi.tool_version.request_pinned_this_version());
             if let Some(bumped_version) = bumped_version
-                && bumped_version != oi.tool_version.request.version()
+                && bumped_version != request_text
             {
                 oi.bump = match oi.tool_request.clone() {
                     ToolRequest::Version {
@@ -361,6 +389,7 @@ pub(crate) fn check_semver_bump(old: &str, new: &str) -> Option<String> {
 
 /// Represents a config file update needed when a CLI-specified version doesn't match
 /// the current config prefix.
+#[derive(Clone)]
 pub struct ConfigBump {
     pub tool_name: String,
     pub config_path: std::path::PathBuf,
@@ -412,15 +441,7 @@ pub fn compute_config_bumps_for_paths(
             }
 
             let current_version = requests[0].version();
-            let (prefix, _) = split_version_prefix(&current_version);
-            let old = current_version
-                .strip_prefix(&prefix)
-                .unwrap_or(&current_version);
-
-            if let Some(bumped) = check_semver_bump(old, cli_version)
-                && bumped != old
-            {
-                let new_version = format!("{prefix}{bumped}");
+            if let Some(new_version) = cli_config_bump(&current_version, cli_version) {
                 let new_request = match requests[0].clone() {
                     ToolRequest::Version {
                         version: _,
@@ -442,7 +463,7 @@ pub fn compute_config_bumps_for_paths(
                         source,
                         lockfile_scope,
                     } => ToolRequest::Prefix {
-                        prefix: format!("{prefix}{bumped}"),
+                        prefix: new_version.clone(),
                         backend,
                         options,
                         source,
@@ -463,6 +484,37 @@ pub fn compute_config_bumps_for_paths(
     }
 
     bumps
+}
+
+/// Splits a config request into its vendor prefix and bare version, and bumps
+/// the bare version to the one given on the command line.
+///
+/// The CLI version can carry the vendor prefix too (`java@temurin-27`). It is
+/// bumped bare, or the prefix is taken for the version and written twice
+/// (`temurin-temurin`). A CLI prefix replaces the config's, so `temurin-26`
+/// moves to `temurin-27` and a bare `26` follows `java@temurin-27` to the vendor.
+/// A request with no version in it (`latest`, `nightly`) names a channel and
+/// keeps its name, and a `prefix:` wrapper is not part of the version.
+///
+/// Returns the request that replaces `current`, or `None` when nothing changes.
+fn cli_config_bump(current: &str, cli_version: &str) -> Option<String> {
+    let current = current.strip_prefix("prefix:").unwrap_or(current);
+    let (prefix, old) = split_version_prefix(current);
+    // Nothing to bump: `latest` and a bare vendor (`temurin`) are moving targets,
+    // and bumping one would swap the word for the CLI version.
+    if !request_names_a_version(&old) {
+        return None;
+    }
+    let (cli_prefix, cli_bare) = split_version_prefix(cli_version);
+    let new_prefix = if cli_prefix.is_empty() || matches!(cli_prefix.as_str(), "v" | "V") {
+        prefix.clone()
+    } else {
+        cli_prefix
+    };
+    // A vendor switch at the same version (`temurin-26` to `zulu-26`) is a bump too.
+    let bumped = check_semver_bump(&old, &cli_bare)
+        .or_else(|| (new_prefix != prefix).then(|| old.clone()))?;
+    Some(format!("{new_prefix}{bumped}")).filter(|new| new != current)
 }
 
 /// Apply config bumps by writing the new versions to their config files.
@@ -489,10 +541,23 @@ fn numeric_components(v: &str) -> Option<Vec<u64>> {
     v.split('.').map(|c| c.parse().ok()).collect()
 }
 
+/// Whether `current` needs no update to reach `latest`. Versions with no order
+/// (see `Backend::versions_are_unordered`) are up to date only when equal.
+fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
+    if unordered {
+        current == latest
+    } else {
+        !is_outdated_version(current, latest)
+    }
+}
+
 /// Checks whether the current version is older than a backend-selected candidate.
 /// Uses SemVer precedence when possible, then the general version comparison;
 /// versions that cannot be ordered are considered outdated when they differ.
 pub fn is_outdated_version(current: &str, latest: &str) -> bool {
+    if build_metadata_is_older(current, latest) {
+        return true;
+    }
     if let Some(ordering) = semver_precedence_cmp(current, latest) {
         return ordering == Ordering::Less;
     }
@@ -507,20 +572,64 @@ pub fn is_outdated_version(current: &str, latest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn published_at_treats_a_lower_version_as_an_update() {
+        // Ordered by version, 2.0.0 is current; ordered by publication, 1.9.1 is newer.
+        assert!(is_up_to_date(false, "2.0.0", "1.9.1"));
+        assert!(!is_up_to_date(true, "2.0.0", "1.9.1"));
+        assert!(is_up_to_date(true, "1.9.1", "1.9.1"));
+    }
+
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use test_log::test;
 
     use super::{
-        OutdatedInfo, bumped_request_version, check_semver_bump, is_outdated_version,
-        prefixed_latest_query, request_names_a_version,
+        OutdatedInfo, bumped_request_version, check_semver_bump, cli_config_bump,
+        is_outdated_version, is_up_to_date, prefixed_latest_query, request_names_a_version,
     };
     use crate::args::{BackendArg, BackendResolution};
     use crate::config::Config;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, install_state};
 
+    #[test]
+    fn test_cli_config_bump_keeps_vendor_prefix_once() {
+        let bump = cli_config_bump;
+        assert_eq!(bump("temurin-26", "temurin-27"), Some("temurin-27".into()));
+        assert_eq!(
+            bump("temurin-26", "temurin-27.0.1+0"),
+            Some("temurin-27".into())
+        );
+        assert_eq!(bump("temurin-26", "27"), Some("temurin-27".into()));
+        assert_eq!(bump("26", "27"), Some("27".into()));
+        assert_eq!(bump("temurin-26", "temurin-26.0.1"), None);
+        assert_eq!(bump("1", "v2.0.0"), Some("2".into()));
+        assert_eq!(bump("temurin-26", "zulu-26"), Some("zulu-26".into()));
+        assert_eq!(bump("26", "zulu-26"), Some("zulu-26".into()));
+        // Channels keep their name and a `prefix:` wrapper is not doubled.
+        assert_eq!(bump("latest", "temurin-27"), None);
+        assert_eq!(bump("temurin", "27"), None);
+        assert_eq!(bump("temurin", "temurin-27"), None);
+        assert_eq!(bump("prefix:26", "zulu-26"), Some("zulu-26".into()));
+        assert_eq!(bump("prefix:26", "27"), Some("27".into()));
+        assert_eq!(bump("prefix:26", "26.0.1"), None);
+    }
+
     /// Guards against offering a downgrade when installed versions and backend
     /// candidates use different prefixes, while retaining non-SemVer comparisons.
+    #[test]
+    fn test_is_up_to_date_compares_unordered_versions_for_equality() {
+        // digests sort as versions, so ordering alone misses a change that
+        // lands below the installed one
+        assert!(is_up_to_date(false, "9999999999999999", "1234567890123456"));
+        assert!(!is_up_to_date(true, "9999999999999999", "1234567890123456"));
+        assert!(!is_up_to_date(true, "ffffffffffffffff", "547cf8fe234025d6"));
+        assert!(is_up_to_date(true, "547cf8fe234025d6", "547cf8fe234025d6"));
+        // ordered versions keep their ordering
+        assert!(is_up_to_date(false, "1.2.3", "1.2.3"));
+        assert!(!is_up_to_date(false, "1.2.3", "1.2.4"));
+    }
+
     #[test]
     fn test_is_outdated_version() {
         assert_eq!(is_outdated_version("2026.08.19", "2026.10.21"), true);

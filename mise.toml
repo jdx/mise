@@ -10,6 +10,7 @@ tak = { version = "latest", minimum_release_age = "0s" }
 age = "latest"
 aube = { version = "latest", minimum_release_age = "0s" }
 cargo-binstall = "latest"
+cargo-deny = { version = "latest", lazy = true }
 communique = { version = "latest", minimum_release_age = "0s" }
 cargo-insta = "latest"
 "aqua:nextest-rs/nextest/cargo-nextest" = "latest"
@@ -17,7 +18,6 @@ git-cliff = "latest"
 gh = "latest"
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
-jouet = "0.0.3"
 jq = "latest"
 lua-language-server = "latest"
 stylua = "latest"
@@ -54,7 +54,7 @@ dir = "{{config_root}}"
 # log HTTP warnings and their instruction counts move with whatever the registry
 # happened to answer. Ignoring the repository config keeps its development tools
 # out of the fixture so editing this file does not change a benchmark's input.
-env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml" }
+env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml", MISE_PERF_LARGE = "{{config_root}}/target/perf-large" }
 run = ["mbx build --release", "tak run"]
 
 # Same measurement, appended to refs/notes/tak for this commit. Run by the
@@ -62,7 +62,7 @@ run = ["mbx build --release", "tak run"]
 # locally — nothing leaves the machine until `tak push`.
 [tasks."perf:record"]
 dir = "{{config_root}}"
-env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml" }
+env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml", MISE_PERF_LARGE = "{{config_root}}/target/perf-large" }
 run = ["mbx build --release", "tak run --record"]
 
 # End-to-end task artifact cache phases. The harness generates an isolated

@@ -66,6 +66,7 @@ pub mod backend_type;
 pub(crate) mod cargo;
 pub(crate) mod conda;
 pub(crate) mod dotnet;
+pub(crate) mod expr_env;
 mod external_plugin_cache;
 pub(crate) mod gem;
 pub(crate) mod github;
@@ -85,11 +86,11 @@ pub(crate) mod s3;
 pub(crate) mod spinel;
 pub(crate) mod spm;
 pub mod static_helpers;
-pub(crate) mod ubi;
+pub mod url_logins;
 pub(crate) mod version_list;
 pub(crate) mod vfox;
 
-pub(crate) type ABackend = Arc<dyn Backend>;
+pub type ABackend = Arc<dyn Backend>;
 pub(crate) type BackendMap = BTreeMap<String, ABackend>;
 pub(crate) type BackendList = Vec<ABackend>;
 pub(crate) type IdiomaticVersion = (String, Option<ToolVersionOptions>);
@@ -231,6 +232,15 @@ pub async fn list_remote_versions_across_ranges(
 /// later backend, and platform or settings filtering can select one too. Compare against the declared first backend
 /// rather than the filtered `RegistryTool::backends()` list, so a client-side filter
 /// promoting another backend does not make it inherit the published list.
+/// The runtime a tool's own option selects for it (`python` for pipx, `node` for npm). It is
+/// installed as that tool's private dependency instead of being taken from the active toolset.
+pub(crate) fn selected_runtime_dependency(request: &ToolRequest) -> Result<Option<ToolRequest>> {
+    if let Some(python) = pipx::selected_python_dependency(request)? {
+        return Ok(Some(python));
+    }
+    npm::selected_node_dependency(request)
+}
+
 pub(crate) fn backend_arg_is_preferred_registry_backend(ba: &BackendArg) -> bool {
     let full = ba.full_without_opts();
     REGISTRY
@@ -442,6 +452,38 @@ fn listing_option_digest(opts: &ToolVersionOptions, version_listing_opt_keys: &[
         })
         .collect();
     hash::hash_to_str(&values)
+}
+
+/// Drops the bin paths of `tv` that cannot be an entry of PATH, with a warning.
+///
+/// Backends discover bin paths from what is on disk in the install directory,
+/// and a directory shipped in a tool's archive may have the PATH separator in
+/// its name (`linux:x64/bin`). Such a path cannot go on PATH: joining it fails
+/// for the whole list, and splitting it yields directories the tool never
+/// listed, one of them relative.
+pub(crate) fn retain_path_entries(tv: &ToolVersion, paths: &mut Vec<PathBuf>) {
+    paths.retain(|path| match path_entry_error(path) {
+        None => true,
+        Some(err) => {
+            warn!("ignoring bin path {} of {tv}: {err}", display_path(path));
+            false
+        }
+    });
+}
+
+/// Why `path` cannot be one entry of PATH, if it cannot. Joining is not enough
+/// on Windows: `join_paths` quotes an entry that holds `;` and accepts it, but
+/// what adds the path to PATH later splits it unquoted. So the path must also
+/// split back into exactly itself.
+fn path_entry_error(path: &Path) -> Option<String> {
+    if let Err(err) = std::env::join_paths([path]) {
+        return Some(err.to_string());
+    }
+    let mut entries = std::env::split_paths(path.as_os_str());
+    match (entries.next(), entries.next()) {
+        (Some(only), None) if only == path => None,
+        _ => Some("path contains the PATH separator".to_string()),
+    }
 }
 
 /// Remaps a backend-discovered path from the concrete install dir to the
@@ -722,6 +764,42 @@ pub fn list() -> BackendList {
         .unwrap_or_default()
 }
 
+/// Installed tools that [`list`] leaves out because `enable_tools` or `disable_tools` excludes
+/// them. Those settings narrow what one mise process uses, often only through an environment
+/// variable, while the shims directory serves every process; reshim lists these tools so a
+/// filtered command does not delete their shims. Tools of a disabled backend type stay out.
+pub(crate) fn list_installed_excluded_by_tool_filters() -> BackendList {
+    let settings = Settings::get();
+    let enable_tools = settings.enable_tools();
+    let disable_tools = settings.disable_tools();
+    if enable_tools.is_none() && disable_tools.is_empty() {
+        return vec![];
+    }
+    install_state::list_tools()
+        .values()
+        .filter_map(|ist| {
+            if ist.full.is_some() {
+                return arg_to_backend(ist.clone().into());
+            }
+            // Without manifest metadata an install is listed only through the seed of
+            // `build_tools`: a core tool, or a registry tool with idiomatic files.
+            CORE_PLUGINS.get(&ist.short).cloned().or_else(|| {
+                REGISTRY
+                    .get(ist.short.as_str())
+                    .filter(|rt| !rt.idiomatic_files.is_empty() && rt.is_supported_os())
+                    .and_then(|rt| arg_to_backend(rt.short.into()))
+            })
+        })
+        .filter(|backend| {
+            !tool_enabled(
+                enable_tools.as_ref(),
+                &disable_tools,
+                &backend.id().to_string(),
+            ) && !is_disabled_backend_type(&backend.get_type())
+        })
+        .collect()
+}
+
 /// Backends that can contribute version aliases.
 ///
 /// Only core tools and asdf/vfox plugins override `get_aliases`; every other
@@ -763,7 +841,14 @@ pub fn get(ba: &BackendArg) -> Option<ABackend> {
     if ba.has_registry_version() {
         return arg_to_backend(ba.clone());
     }
-    if (ba.explicit_opts().is_some() || ba.has_explicit_backend())
+    // An explicit backend that does not resolve, such as an unknown or removed
+    // prefix, has no backend. The cached tool with the same short name is a
+    // different backend, and answering with it would install the wrong tool
+    // instead of letting `BackendArg::backend` report the selection.
+    if ba.has_explicit_backend() {
+        return arg_to_backend(ba.clone());
+    }
+    if ba.explicit_opts().is_some()
         && let Some(backend) = arg_to_backend(ba.clone())
     {
         return Some(backend);
@@ -796,30 +881,129 @@ pub(crate) fn remove(short: &str) {
     }
 }
 
+/// Why the `disable_backends` and `enable_backends` settings rule a backend out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendDenial {
+    Disabled,
+    NotEnabled,
+}
+
+/// Whether `disable_backends` or `enable_backends` rules out this backend.
 pub fn is_disabled_backend_type(backend_type: &BackendType) -> bool {
-    if *backend_type == BackendType::Pipx {
-        return is_disabled_backend_name("pypi") || is_disabled_backend_name("pipx");
-    }
-    backend_type
-        .disable_key()
-        .is_some_and(is_disabled_backend_name)
+    backend_type_denial(backend_type).is_some()
 }
 
 pub fn ensure_backend_enabled(backend_type: &BackendType) -> Result<()> {
-    if is_disabled_backend_type(backend_type) {
-        bail!("backend {backend_type} is disabled by disable_backends");
+    match backend_type_denial(backend_type) {
+        Some(BackendDenial::Disabled) => {
+            bail!("backend {backend_type} is disabled by disable_backends")
+        }
+        Some(BackendDenial::NotEnabled) => {
+            bail!("backend {backend_type} is not listed in enable_backends")
+        }
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn is_disabled_backend_name(backend: &str) -> bool {
-    Settings::get()
-        .disable_backends
-        .iter()
-        .any(|disabled| disabled == backend)
+/// Whether the settings allow the backend named `backend`, such as `aqua` or
+/// a vfox backend plugin's name.
+pub fn is_backend_name_allowed(backend: &str) -> bool {
+    backend_name_denial(backend).is_none()
+}
+
+fn backend_type_denial(backend_type: &BackendType) -> Option<BackendDenial> {
+    backend_type.disable_key().and_then(backend_name_denial)
+}
+
+/// For an error about a registry entry none of whose backends `fulls` (such as
+/// `aqua:owner/repo`) can be used: which settings ruled them out, if any did.
+pub fn denied_backends_hint(fulls: &[&str]) -> Option<String> {
+    let mut disabled = vec![];
+    let mut not_enabled = false;
+    for full in fulls {
+        let name = full.split(':').next().unwrap_or(full);
+        match backend_name_denial(name) {
+            Some(BackendDenial::Disabled) if !disabled.contains(&name) => disabled.push(name),
+            Some(BackendDenial::NotEnabled) => not_enabled = true,
+            _ => {}
+        }
+    }
+    let mut reasons = vec![];
+    if not_enabled {
+        let enabled = &Settings::get().enable_backends;
+        reasons.push(format!(
+            "enable_backends allows only {}",
+            enabled.join(", ")
+        ));
+    }
+    if !disabled.is_empty() {
+        reasons.push(format!("disable_backends lists {}", disabled.join(", ")));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+fn backend_name_denial(backend: &str) -> Option<BackendDenial> {
+    let settings = Settings::get();
+    backend_list_denial(
+        backend,
+        &settings.disable_backends,
+        &settings.enable_backends,
+    )
+}
+
+fn backend_list_denial(
+    backend: &str,
+    disabled: &[String],
+    enabled: &[String],
+) -> Option<BackendDenial> {
+    // `pypi` and `pipx` name the same backend
+    let is_pypi = |name: &str| matches!(name, "pypi" | "pipx");
+    let listed = |list: &[String]| {
+        list.iter()
+            .any(|name| name == backend || (is_pypi(name) && is_pypi(backend)))
+    };
+    // `MISE_ENABLE_BACKENDS=` parses to one empty name, which means no allowlist
+    let allowlist = enabled.iter().any(|name| !name.is_empty());
+    if listed(disabled) {
+        Some(BackendDenial::Disabled)
+    } else if allowlist && !listed(enabled) {
+        Some(BackendDenial::NotEnabled)
+    } else {
+        None
+    }
+}
+
+/// The error for a tool `short` (such as `ubi:owner/repo[exe=rg]`) that names a
+/// backend mise has removed, with the backend that replaces it.
+pub fn removed_backend_error(short: &str) -> Option<String> {
+    // The message repeats the identifier, so drop URL credentials from it.
+    let short = install_state::state_short(short);
+    let short = short.as_ref();
+    let (backend, tool) = short.split_once(':')?;
+    if backend != "ubi" {
+        return None;
+    }
+    let tool = crate::args::split_bracketed_opts(tool).map_or(tool, |(name, _)| name);
+    let replacement = if tool.contains("://") {
+        // The http backend downloads its `url` option, not the tool name.
+        format!(
+            "an http: tool that sets url and a version, such as \
+             \"http:<name>\" = {{ version = \"1.0.0\", url = \"{tool}\" }},"
+        )
+    } else {
+        format!("github:{tool} (gitlab:{tool} for a GitLab project)")
+    };
+    Some(format!(
+        "{short}: the ubi backend was removed from mise. Use {replacement} instead. \
+         See https://mise.jdx.dev/dev-tools/backends/ubi.html for how ubi options map to it"
+    ))
 }
 
 pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
+    // `asdf:` selects a backend and names no tool in it. The plugin types assert a name.
+    if ba.tool_name.trim().is_empty() {
+        return None;
+    }
     match ba.backend_type() {
         BackendType::Core => crate::plugins::core::get(&ba),
         BackendType::Aqua => Some(Arc::new(aqua::AquaBackend::from_arg(ba))),
@@ -839,7 +1023,6 @@ pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
         BackendType::Spm => Some(Arc::new(spm::SPMBackend::from_arg(ba))),
         BackendType::Http => Some(Arc::new(http::HttpBackend::from_arg(ba))),
         BackendType::S3 => Some(Arc::new(s3::S3Backend::from_arg(ba))),
-        BackendType::Ubi => Some(Arc::new(ubi::UbiBackend::from_arg(ba))),
         BackendType::Vfox => Some(Arc::new(vfox::VfoxBackend::from_arg(ba, None))),
         BackendType::VfoxBackend(plugin_name) => {
             // The name is joined onto the plugins directory, where its Lua is loaded from.
@@ -865,7 +1048,6 @@ pub(crate) fn install_time_option_keys_for_type(backend_type: &BackendType) -> V
         BackendType::Github | BackendType::Gitlab | BackendType::Forgejo => {
             github::install_time_option_keys()
         }
-        BackendType::Ubi => ubi::install_time_option_keys(),
         BackendType::Cargo => cargo::install_time_option_keys(),
         BackendType::Go => go::install_time_option_keys(),
         BackendType::Npm => npm::install_time_option_keys(),
@@ -892,14 +1074,27 @@ pub(crate) fn is_install_time_option_key_for_type(backend_type: &BackendType, ke
 }
 
 /// The options a backend reads, as documented by the named `schema/mise.json` definitions
-/// (`schema_matches_parser` keeps those in step with the parser). Any other option is an
-/// error, so only a backend whose options are a fixed set should declare one.
+/// (`schema_matches_parser` keeps those in step with the parser). Any other option is
+/// reported at install time, so only a backend whose options are a fixed set should declare
+/// one. [`OptionSpec::new`] and [`OptionSpec::with_platforms`] fail the install;
+/// [`OptionSpec::warn_only`] warns and installs anyway.
 #[derive(Debug, Clone, Copy)]
 pub struct OptionSpec {
     schema_defs: &'static [&'static str],
     /// The schema definitions for the options a platform override may carry. A backend that
     /// has none accepts anything it knows at the top level.
     platform_defs: &'static [&'static str],
+    /// Whether an option the backend does not read is a warning instead of an error.
+    warn_only: bool,
+}
+
+/// An option a backend does not read, as [`OptionSpec::unknown_options`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnknownOption {
+    /// The option as written, with `platforms.` in front when it is inside a platform override.
+    pub(crate) key: String,
+    /// The option the backend reads whose name is closest, if one is close.
+    pub(crate) suggestion: Option<String>,
 }
 
 impl OptionSpec {
@@ -907,6 +1102,7 @@ impl OptionSpec {
         Self {
             schema_defs,
             platform_defs: &[],
+            warn_only: false,
         }
     }
 
@@ -917,6 +1113,17 @@ impl OptionSpec {
         Self {
             schema_defs,
             platform_defs,
+            warn_only: false,
+        }
+    }
+
+    /// For a backend that installed with unread options before it declared its options: an
+    /// option it does not read is a warning, so configs that carried one keep installing.
+    pub const fn warn_only(schema_defs: &'static [&'static str]) -> Self {
+        Self {
+            schema_defs,
+            platform_defs: &[],
+            warn_only: true,
         }
     }
 
@@ -974,6 +1181,41 @@ impl OptionSpec {
             })
     }
 
+    /// The suggestion for a mistyped flat per-platform option: the platform is kept and only
+    /// the option after it is compared, so `platform_linux_x64_ur` suggests
+    /// `platform_linux_x64_url`. An option name may itself contain `_`, so every split after a
+    /// platform is tried, the longest option name first.
+    fn flat_platform_suggestion(
+        key: &str,
+        nearest: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let rest = key
+            .strip_prefix("platforms_")
+            .or_else(|| key.strip_prefix("platform_"))?;
+        let prefix = &key[..key.len() - rest.len()];
+        rest.match_indices('_').find_map(|(at, _)| {
+            let (platform, name) = (&rest[..at], &rest[at + 1..]);
+            if !platform.contains(['_', '-']) {
+                return None;
+            }
+            nearest(name).map(|option| format!("{prefix}{platform}_{option}"))
+        })
+    }
+
+    /// The options a platform override may carry. A backend that declares no platform options
+    /// reads none from a platform override, so only the options every tool shares are accepted
+    /// there.
+    fn platform_known_keys(&self) -> HashSet<String> {
+        if self.platform_defs.is_empty() {
+            Self::shared_keys()
+        } else {
+            self.platform_defs
+                .iter()
+                .flat_map(|def| Self::platform_schema_keys(def))
+                .collect()
+        }
+    }
+
     /// Returns the options that are not known, including those inside `platforms`.
     pub(crate) fn unknown_keys(
         &self,
@@ -981,16 +1223,7 @@ impl OptionSpec {
         opts: &ToolVersionOptions,
     ) -> Vec<String> {
         let known = self.known_keys(backend_type);
-        // A backend that declares no platform options reads none from a platform override, so
-        // only the options every tool shares are accepted there.
-        let platform_known = if self.platform_defs.is_empty() {
-            Self::shared_keys()
-        } else {
-            self.platform_defs
-                .iter()
-                .flat_map(|def| Self::platform_schema_keys(def))
-                .collect()
-        };
+        let platform_known = self.platform_known_keys();
         let mut unknown = vec![];
         for (key, value) in &opts.opts {
             if key == "platforms" || key == "platform" {
@@ -1010,8 +1243,72 @@ impl OptionSpec {
         unknown
     }
 
-    /// Fails on the first unknown option, other than the `allowed` keys, such as the ones a
-    /// tool stub file adds to a tool's options.
+    /// The unknown options, other than the `allowed` keys, such as the ones a tool stub file
+    /// adds to a tool's options. Each comes with the closest option the backend reads where it
+    /// was written: at the top level, or inside a platform override.
+    pub(crate) fn unknown_options(
+        &self,
+        backend_type: &BackendType,
+        opts: &ToolVersionOptions,
+        allowed: &[&str],
+    ) -> Vec<UnknownOption> {
+        // Sorted, so that of two options equally close the same one is always suggested.
+        let sorted = |keys: HashSet<String>| -> Vec<String> {
+            let mut keys: Vec<String> = keys.into_iter().collect();
+            keys.sort();
+            keys
+        };
+        let known = sorted(self.known_keys(backend_type));
+        let platform_known = sorted(self.platform_known_keys());
+        self.unknown_keys(backend_type, opts)
+            .into_iter()
+            .filter_map(|key| {
+                let name = key.rsplit('.').next().unwrap_or(&key);
+                if allowed.contains(&name) {
+                    return None;
+                }
+                let nearest = |name: &str, candidates: &[String]| {
+                    crate::fuzzy::nearest(name, candidates.iter().map(String::as_str))
+                        .map(str::to_string)
+                };
+                let suggestion = if key.starts_with("platforms.") || key.starts_with("platform.") {
+                    nearest(name, &platform_known)
+                } else {
+                    Self::flat_platform_suggestion(&key, |name| nearest(name, &platform_known))
+                        .or_else(|| nearest(name, &known))
+                };
+                Some(UnknownOption { key, suggestion })
+            })
+            .collect()
+    }
+
+    /// What to tell the user about an option `tool` carries that its backend does not read.
+    fn unknown_option_message(
+        &self,
+        tool: &str,
+        backend_type: &BackendType,
+        unknown: &UnknownOption,
+    ) -> String {
+        let UnknownOption { key, suggestion } = unknown;
+        let problem = format!("{tool}: option `{key}` is not used by the {backend_type} backend");
+        if self.warn_only {
+            let hint = suggestion
+                .as_ref()
+                .map(|s| format!(" (did you mean `{s}`?)"))
+                .unwrap_or_default();
+            format!("{problem}, so it has no effect{hint}")
+        } else {
+            let hint = match suggestion {
+                Some(s) => format!("Did you mean `{s}`?"),
+                None => "Remove it, or check the spelling against the backend's documented options"
+                    .to_string(),
+            };
+            format!("{problem}\nhint: {hint}")
+        }
+    }
+
+    /// Reports the unknown options, other than the `allowed` keys: fails on the first one, or
+    /// for a [`warn_only`](Self::warn_only) spec warns about each, once per process.
     pub(crate) fn check(
         &self,
         tool: &str,
@@ -1019,14 +1316,12 @@ impl OptionSpec {
         opts: &ToolVersionOptions,
         allowed: &[&str],
     ) -> eyre::Result<()> {
-        if let Some(key) = self.unknown_keys(backend_type, opts).iter().find(|key| {
-            let name = key.rsplit('.').next().unwrap_or(key);
-            !allowed.contains(&name)
-        }) {
-            bail!(
-                "{tool}: option `{key}` is not used by the {backend_type} backend\n\
-                hint: Remove it, or check the spelling against the backend's documented options"
-            );
+        for unknown in self.unknown_options(backend_type, opts, allowed) {
+            let message = self.unknown_option_message(tool, backend_type, &unknown);
+            if !self.warn_only {
+                bail!(message);
+            }
+            warn_once!("{message}");
         }
         Ok(())
     }
@@ -1267,6 +1562,49 @@ pub(crate) async fn configured_toolset_or_path_which(
     Ok(which_non_pristine_executable(bin))
 }
 
+/// Makes absolute the entries of `env`'s PATH that are one of `tool_paths`, the
+/// bin directories mise put there for a toolset. With a relative `MISE_DATA_DIR`
+/// those are relative to mise's working directory, and a command that starts
+/// somewhere else, as a plugin hook does from the home directory in a directory
+/// the user has not trusted, would not find them. Other relative entries came
+/// from the user's PATH or config and keep the meaning they had. An entry whose
+/// absolute form cannot go on PATH, because the working directory holds the PATH
+/// separator, stays relative: a command in that directory still finds it.
+fn absolutize_path_entries(
+    env: &mut BTreeMap<String, String>,
+    tool_paths: &[PathBuf],
+    absolute: impl Fn(PathBuf) -> std::io::Result<PathBuf>,
+) -> eyre::Result<()> {
+    let relative: HashSet<&Path> = tool_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| path.is_relative())
+        .collect();
+    let Some(path_val) = env.get(&*env::PATH_KEY).filter(|_| !relative.is_empty()) else {
+        return Ok(());
+    };
+    let paths: Vec<PathBuf> = env::split_paths(path_val)
+        .map(|path| {
+            if !relative.contains(path.as_path()) {
+                return path;
+            }
+            match absolute(path.clone()) {
+                Ok(absolute) if env::join_paths([&absolute]).is_ok() => absolute,
+                _ => {
+                    debug!("keeping {} relative on PATH", path.display());
+                    path
+                }
+            }
+        })
+        .collect();
+    let joined = env::join_paths(&paths)?;
+    env.insert(
+        env::PATH_KEY.to_string(),
+        joined.to_string_lossy().into_owned(),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,6 +1614,109 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn removed_ubi_backend_names_its_replacement() {
+        let msg = removed_backend_error("ubi:BurntSushi/ripgrep[exe=rg]").unwrap();
+        assert!(msg.contains("Use github:BurntSushi/ripgrep ("), "{msg}");
+        assert!(
+            msg.contains("gitlab:BurntSushi/ripgrep for a GitLab"),
+            "{msg}"
+        );
+        assert!(msg.contains("/dev-tools/backends/ubi.html"), "{msg}");
+        let msg = removed_backend_error("ubi:https://example.com/tool.tar.gz").unwrap();
+        assert!(
+            msg.contains(r#"url = "https://example.com/tool.tar.gz""#),
+            "{msg}"
+        );
+        assert!(!msg.contains("http:https:"), "{msg}");
+        assert!(!msg.contains("gitlab:"), "{msg}");
+        let msg = removed_backend_error("ubi:https://user:secret@example.com/tool.tar.gz").unwrap();
+        assert!(!msg.contains("secret"), "{msg}");
+        assert_eq!(removed_backend_error("github:BurntSushi/ripgrep"), None);
+        assert_eq!(removed_backend_error("ripgrep"), None);
+    }
+
+    #[test]
+    fn only_the_toolset_paths_are_made_absolute() {
+        let tool = PathBuf::from(".mise/installs/dummy/1.0.0/bin");
+        let user = PathBuf::from("node_modules/.bin");
+        let inherited = std::env::temp_dir();
+        let path = env::join_paths([&tool, &user, &inherited]).unwrap();
+        let mut env = BTreeMap::from([(
+            env::PATH_KEY.to_string(),
+            path.to_string_lossy().into_owned(),
+        )]);
+        absolutize_path_entries(
+            &mut env,
+            &[tool.clone(), inherited.clone()],
+            std::path::absolute,
+        )
+        .unwrap();
+        let paths: Vec<PathBuf> = env::split_paths(&env[&*env::PATH_KEY]).collect();
+        assert_eq!(
+            paths,
+            vec![std::path::absolute(&tool).unwrap(), user, inherited]
+        );
+    }
+
+    #[test]
+    fn a_tool_path_that_cannot_go_on_path_absolute_stays_relative() {
+        let tool = PathBuf::from(".mise/installs/dummy/1.0.0/bin");
+        let mut env = BTreeMap::from([(
+            env::PATH_KEY.to_string(),
+            tool.to_string_lossy().into_owned(),
+        )]);
+        // a working directory that PATH cannot hold: Windows quotes an entry with
+        // a `;` in it, so only a `"` is refused there
+        let sep = if cfg!(windows) { "\"" } else { ":" };
+        let cwd = std::env::temp_dir().join(format!("a{sep}b"));
+        absolutize_path_entries(&mut env, std::slice::from_ref(&tool), |path| {
+            Ok(cwd.join(path))
+        })
+        .unwrap();
+        assert_eq!(env[&*env::PATH_KEY], tool.to_string_lossy());
+    }
+
+    #[test]
+    fn empty_enable_backends_allows_every_backend() {
+        assert_eq!(backend_list_denial("gem", &[], &[]), None);
+        assert_eq!(backend_list_denial("gem", &[], &names(&[""])), None);
+    }
+
+    #[test]
+    fn enable_backends_allows_only_listed_backends() {
+        let enabled = names(&["core", "aqua"]);
+        assert_eq!(backend_list_denial("aqua", &[], &enabled), None);
+        assert_eq!(backend_list_denial("core", &[], &enabled), None);
+        assert_eq!(
+            backend_list_denial("gem", &[], &enabled),
+            Some(BackendDenial::NotEnabled)
+        );
+    }
+
+    #[test]
+    fn disable_backends_applies_on_top_of_enable_backends() {
+        let enabled = names(&["core", "aqua"]);
+        assert_eq!(
+            backend_list_denial("aqua", &names(&["aqua"]), &enabled),
+            Some(BackendDenial::Disabled)
+        );
+    }
+
+    #[test]
+    fn enable_backends_treats_pypi_and_pipx_as_one_backend() {
+        assert_eq!(backend_list_denial("pypi", &[], &names(&["pipx"])), None);
+        assert_eq!(backend_list_denial("pipx", &[], &names(&["pypi"])), None);
+        assert_eq!(
+            backend_list_denial("pipx", &names(&["pypi"]), &[]),
+            Some(BackendDenial::Disabled)
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1447,6 +1888,49 @@ mod tests {
             reader.join().expect("reader panicked during reset");
         }
         assert!(reads_during_reset > 0, "no reader ran while resetting");
+    }
+
+    #[tokio::test]
+    async fn test_get_does_not_answer_an_unresolved_explicit_backend_from_the_cache() {
+        let _settings = crate::test::SettingsGuard::lock();
+        load_tools().await.unwrap();
+        // The core tool is cached under its short name.
+        assert!(get(&BackendArg::from("node")).is_some());
+        let ba = BackendArg::new("node".to_string(), Some("bogus:owner/repo".to_string()));
+        assert!(ba.has_explicit_backend());
+        assert!(
+            get(&ba).is_none(),
+            "an explicit backend that does not resolve got the cached core node"
+        );
+        let Err(err) = ba.backend() else {
+            panic!("an unresolved backend has no backend");
+        };
+        assert_eq!(
+            err.to_string(),
+            "node is set to backend 'bogus:owner/repo', which mise could not resolve"
+        );
+        // The message must not repeat URL credentials.
+        let ba = BackendArg::new(
+            "node".to_string(),
+            Some("bogus:https://user:hunter2@example.com/tool".to_string()),
+        );
+        let Err(err) = ba.backend() else {
+            panic!("an unresolved backend has no backend");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("example.com/tool"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_unresolved_explicit_backend_does_not_take_the_short_names_plugin() {
+        let _settings = crate::test::SettingsGuard::lock();
+        load_tools().await.unwrap();
+        // `tiny` is an installed asdf plugin, which the plain short resolves to.
+        assert_eq!(BackendArg::from("tiny").backend_type(), BackendType::Asdf);
+        let ba = BackendArg::new("tiny".to_string(), Some("bogus:owner/repo".to_string()));
+        assert_eq!(ba.backend_type(), BackendType::Unknown);
+        assert!(get(&ba).is_none());
     }
 
     fn create_test_backend_arg(tool: &str) -> Arc<BackendArg> {
@@ -2185,6 +2669,53 @@ mod tests {
         assert_eq!(tool("packslip:jdx/fnox", true), None);
         // The registry entry itself inherits that option, so it keeps its list.
         assert_eq!(tool("fnox", true), Some("fnox"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_retain_path_entries_drops_path_with_separator() {
+        let backend = BackendArg::new_raw(
+            "path-entries".into(),
+            None,
+            "path-entries".into(),
+            None,
+            BackendResolution::new(false),
+        );
+        let request = ToolRequest::new(Arc::new(backend), "1.0.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".into());
+
+        // `linux:x64` is one directory of the archive, not two PATH entries
+        let with_separator = PathBuf::from("/installs/path-entries/1.0.0/linux:x64/bin");
+        let plain = PathBuf::from("/installs/path-entries/1.0.0/extras/bin");
+        // `;` is an ordinary character of a unix path
+        let with_semicolon = PathBuf::from("/installs/path-entries/1.0.0/linux;x64/bin");
+        let mut paths = vec![with_separator, plain.clone(), with_semicolon.clone()];
+        retain_path_entries(&tv, &mut paths);
+        assert_eq!(paths, vec![plain, with_semicolon]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_retain_path_entries_drops_path_with_separator() {
+        let backend = BackendArg::new_raw(
+            "path-entries".into(),
+            None,
+            "path-entries".into(),
+            None,
+            BackendResolution::new(false),
+        );
+        let request = ToolRequest::new(Arc::new(backend), "1.0.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".into());
+
+        // `join_paths` quotes and accepts this one, but splitting it gives
+        // `C:\install\linux` and a relative `x64\bin`.
+        let with_separator = PathBuf::from(r"C:\install\linux;x64\bin");
+        let quoted = PathBuf::from(r#"C:\install\"linux"\bin"#);
+        // `:` after the drive letter is not a separator on Windows
+        let plain = PathBuf::from(r"C:\install\extras\bin");
+        let mut paths = vec![with_separator, quoted, plain.clone()];
+        retain_path_entries(&tv, &mut paths);
+        assert_eq!(paths, vec![plain]);
     }
 
     #[test]
@@ -2945,7 +3476,7 @@ mod tests {
         let config = Config::get().await.unwrap();
         let before: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         backend
-            .versions_hidden_by_before_date(&config, query, before)
+            .versions_hidden_by_before_date(&config, query, before, None)
             .await
             .unwrap()
             .into_iter()
@@ -3091,6 +3622,73 @@ mod tests {
     }
 }
 
+/// Whether the version `tv` names is still installed somewhere other than
+/// `install_path`: the user's own copy of a version also installed for the
+/// system, or the other way round.
+fn other_copy_remains(tv: &ToolVersion, install_path: &Path) -> bool {
+    let tool_dir = tv.ba().tool_dir_name();
+    let pathname = tv.tv_pathname();
+    let mut version = tv.clone();
+    version.install_path = None;
+    [
+        version.install_path(),
+        dirs::INSTALLS.join(&tool_dir).join(&pathname),
+        Settings::get()
+            .system_installs_dir()
+            .join(&tool_dir)
+            .join(&pathname),
+    ]
+    .into_iter()
+    .any(|path| path != install_path && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()))
+}
+
+/// Names of the cached entries of a version that describe one physical
+/// installation: bin paths and a plugin's `exec-env` can name its path. Each
+/// cache file gets a key suffix (`exec_env-<key>.msgpack.z`, vfox's
+/// `exec_env_<hash>.msgpack.z`), so they are matched by prefix.
+const INSTALL_CACHE_PREFIXES: [&str; 3] = ["bin_paths", "exec_env", "list_bin_paths"];
+
+/// Drops the cached entries that describe one installation of `tv`. The user's
+/// and the system copy of a version share its cache, so these go when either
+/// copy is removed, while the other keeps the rest of the cache.
+fn forget_install_cache(tv: &ToolVersion) {
+    let Ok(entries) = std::fs::read_dir(tv.cache_path()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if INSTALL_CACHE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            let _ = remove_all_with_warning(entry.path());
+        }
+    }
+}
+
+/// Whether uninstalling `install_path` goes through the root helper, as a
+/// version in a root-owned system installs directory does for a normal user.
+/// Backend hooks run as this user then, and cannot change that installation.
+pub(crate) fn removes_with_sudo(install_path: &Path) -> bool {
+    env::install_path_category(install_path) == env::InstallPathCategory::System
+        && crate::tool_purgatory::needs_sudo_to_remove(install_path)
+}
+
+/// Delete a system installation the user cannot write to through `sudo`, the
+/// way `mise install --system` publishes one. Returns false for any other
+/// installation, which the caller deletes itself.
+fn remove_system_install_with_sudo(tv: &ToolVersion, install_path: &Path) -> eyre::Result<bool> {
+    #[cfg(unix)]
+    if removes_with_sudo(install_path) {
+        let manual = format!("mise uninstall {}@{}", tv.ba().short, tv.version);
+        crate::system_install::remove(install_path, &manual)?;
+        return Ok(true);
+    }
+    let _ = (tv, install_path);
+    Ok(false)
+}
+
 fn make_install_dirs(tv: &ToolVersion) -> eyre::Result<()> {
     let _ = remove_all_with_warning(tv.install_path());
     if !Settings::get().always_keep_download {
@@ -3229,6 +3827,13 @@ pub trait Backend: Debug + Send + Sync {
         true
     }
 
+    /// Whether `--locked` requires a lockfile URL for this tool version.
+    /// Defaults to [`Backend::supports_lockfile_url`]; a backend whose releases
+    /// may or may not have a downloadable artifact overrides it.
+    fn requires_lockfile_url(&self, _tv: &ToolVersion) -> bool {
+        self.supports_lockfile_url()
+    }
+
     /// Whether locked mode may resolve the download URL itself when the
     /// lockfile pins only a checksum (see
     /// [`PlatformInfo::is_pinned_without_url`](crate::lockfile::PlatformInfo::is_pinned_without_url)).
@@ -3237,6 +3842,132 @@ pub trait Backend: Debug + Send + Sync {
     /// not pin.
     fn resolves_locked_url_from_checksum(&self) -> bool {
         false
+    }
+
+    /// Why `--locked` would refuse to install `tv` on `platform_key` from
+    /// `locked_platform`, the lockfile's entry for that platform: no URL to
+    /// download, or no checksum to verify the download against. `mise install
+    /// --locked` refuses with this error before downloading anything, and
+    /// `mise lock --check` reports it for every platform.
+    fn locked_entry_error(
+        &self,
+        tv: &ToolVersion,
+        platform_key: &str,
+        locked_platform: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        if locked_platform.is_none() && tv.lock_unsupported_platforms.contains(platform_key) {
+            return Some(eyre!(
+                "{} has no build for platform {}, as mise.lock records; set the tool's `os` option to skip that platform (--locked mode)",
+                tv.style(),
+                platform_key
+            ));
+        }
+        if !self.requires_lockfile_url(tv) {
+            return None;
+        }
+        let has_lockfile_url = locked_platform.is_some_and(|p| {
+            p.url.is_some()
+                || (self.resolves_locked_url_from_checksum() && p.is_pinned_without_url())
+        });
+        if !has_lockfile_url {
+            let hint = if Settings::safe_mode() && !self.resolves_locked_url_from_checksum() {
+                "safe mode ignores the URLs in a project lockfile, and this backend cannot resolve its download from a checksum alone; disable safe mode or locked mode"
+            } else {
+                "Run `mise lock` to generate lockfile URLs, or disable locked mode"
+            };
+            return Some(eyre!(
+                "No lockfile URL found for {} on platform {} (--locked mode)\nhint: {hint}",
+                tv.style(),
+                platform_key
+            ));
+        }
+        // Refuse before downloading, so a lockfile with URLs but no checksums
+        // cannot install whatever those URLs serve. Only merge mode writes
+        // such entries, so the setting goes with it.
+        let settings = Settings::get();
+        let p = locked_platform?;
+        // Each download is verified against `<algorithm>:<digest>`, and a
+        // checksum without the separator, or with an algorithm mise cannot
+        // compute, fails only after downloading.
+        if let Some(checksum) = std::iter::once(p.checksum.as_deref())
+            .chain(p.additional_artifacts.iter().map(|a| a.checksum.as_deref()))
+            .flatten()
+            .find(|c| !crate::hash::is_verifiable_checksum(c))
+        {
+            return Some(eyre!(
+                "Invalid lockfile checksum {checksum:?} for {} on platform {} (--locked mode)\n\
+                hint: Run `mise lock` to record checksums",
+                tv.style(),
+                platform_key,
+            ));
+        }
+        if !settings
+            .locked_require_checksum
+            .unwrap_or(settings.generate_lockfiles())
+        {
+            return None;
+        }
+        let (url, _) = std::iter::once((p.url.as_deref(), &p.checksum))
+            .chain(
+                p.additional_artifacts
+                    .iter()
+                    .map(|a| (Some(a.url.as_str()), &a.checksum)),
+            )
+            .find(|(_, checksum)| checksum.is_none())?;
+        Some(eyre!(
+            "No lockfile checksum found for {} on platform {}{} \
+            (--locked mode)\n\
+            hint: Run `mise lock` to record checksums, or set locked_require_checksum = false",
+            tv.style(),
+            platform_key,
+            url.map(|u| format!(
+                " ({})",
+                crate::install_layout::resolver::redact_credentials(u)
+            ))
+            .unwrap_or_default(),
+        ))
+    }
+
+    /// Why `--locked` would refuse the extra artifacts the lockfile records
+    /// for `target` in `locked_platform`, after [`Self::locked_entry_error`]
+    /// accepted its main one. Only a backend that downloads more than one
+    /// artifact per platform has anything to say.
+    fn locked_artifacts_error(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _locked_platform: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        None
+    }
+
+    /// Why `--locked` would refuse the dependency packages the lockfile records
+    /// beside `locked_platform`, the entry of `tv` on `platform_key`, after
+    /// [`Self::locked_entry_error`] accepted its own artifact. Only a backend
+    /// that downloads its dependencies as separately locked packages has
+    /// anything to say. `mise install --locked` refuses with this error before
+    /// downloading anything, and `mise lock --check` reports it.
+    fn locked_dependencies_error(
+        &self,
+        _config: &Config,
+        _tv: &ToolVersion,
+        _platform_key: &str,
+        _locked_platform: Option<&PlatformInfo>,
+    ) -> Option<eyre::Report> {
+        None
+    }
+
+    /// Why `--locked` would refuse the dependency graph the lockfile records,
+    /// or should record, for `tv`. By default that is a sidecar that is
+    /// missing, unreadable or edited since its digest was recorded. A backend
+    /// that replays a graph also refuses one that is required but absent, or
+    /// that does not describe this package. `mise lock --check` reports this
+    /// for each locked version without installing anything.
+    fn validate_locked_graph(&self, _config: &Config, tv: &ToolVersion) -> Result<()> {
+        match tv.locked_graph_errors().into_iter().next() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Whether this backend's artifact-identity options describe the machine
@@ -3257,6 +3988,11 @@ pub trait Backend: Debug + Send + Sync {
     }
     async fn security_info(&self) -> Vec<SecurityFeature> {
         vec![]
+    }
+    /// The OSV.dev lookups `mise audit` makes for `version` of this tool.
+    /// Empty when mise knows no advisory source for it.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
     fn get_plugin_type(&self) -> Option<PluginType> {
         None
@@ -3335,6 +4071,15 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
     ) -> eyre::Result<(Vec<VersionInfo>, bool)> {
         Ok((self._list_remote_versions(config).await?, false))
+    }
+
+    /// Whether a list `_list_remote_versions` returns in this process may come
+    /// from local metadata of unknown age rather than from the source. Such a
+    /// list is used, but not saved to the remote-version cache: the cache file
+    /// would be dated now and keep the old answer fresh for
+    /// `fetch_remote_versions_cache`.
+    fn remote_versions_may_be_stale(&self) -> bool {
+        false
     }
 
     async fn remote_version_cache_context(&self, _config: &Arc<Config>) -> Result<Option<String>> {
@@ -3486,9 +4231,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        Ok(self
-            .version_order(opts)?
-            .order_by(versions, |version| version.version.as_str()))
+        Ok(self.version_order(opts)?.order_infos(versions))
     }
 
     /// List remote versions while selecting candidates with the active request's options.
@@ -3515,9 +4258,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        Ok(self
-            .version_order(opts)?
-            .order_by(versions, |version| version.version.as_str()))
+        Ok(self.version_order(opts)?.order_infos(versions))
     }
 
     /// Common remote-version listing hook for both config- and request-aware callers.
@@ -3593,7 +4334,10 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         let degraded = std::sync::atomic::AtomicBool::new(false);
+        let fetched = std::sync::atomic::AtomicBool::new(false);
+        let may_be_stale = self.remote_versions_may_be_stale();
         let fetch = || async {
+            fetched.store(true, std::sync::atomic::Ordering::Relaxed);
             trace!("Listing remote versions for {}", ba.to_string());
             // Try versions host first (now returns VersionInfo with timestamps)
             if let Some(tool) = &versions_host_tool {
@@ -3673,9 +4417,22 @@ pub trait Backend: Debug + Send + Sync {
                 &mut remote_versions,
                 [listing_opts, selection_opts],
             );
-            remote_versions.get_or_try_init_async(fetch).await?.clone()
+            if may_be_stale {
+                // A list already in memory or a fresh cache file is used; one
+                // built now from metadata of unknown age is not kept.
+                remote_versions
+                    .get_or_try_init_async_if(fetch, |_| {
+                        !fetched.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .await?
+            } else {
+                remote_versions.get_or_try_init_async(fetch).await?.clone()
+            }
         };
-        if versions.is_empty() || degraded.load(std::sync::atomic::Ordering::Relaxed) {
+        if versions.is_empty()
+            || degraded.load(std::sync::atomic::Ordering::Relaxed)
+            || (refresh && may_be_stale && fetched.load(std::sync::atomic::Ordering::Relaxed))
+        {
             remote_versions.clear()?;
         }
         Ok(filter_cached_prereleases(versions, want_prereleases))
@@ -3877,6 +4634,15 @@ pub trait Backend: Debug + Send + Sync {
         false
     }
 
+    /// Whether a version with at least two dots, such as "1.2.3", names one
+    /// release as written. Prefer-offline commands (`exec`, `hook-env`) then use
+    /// it without listing remote versions when nothing installed matches it.
+    /// Return `false` for a backend whose dotted versions can still be prefixes
+    /// of several releases, so those commands resolve them like `mise install`.
+    fn dotted_version_names_a_release(&self, _version: &str) -> bool {
+        true
+    }
+
     /// Whether `version` names a rolling release channel (e.g. zig's "master")
     /// rather than a concrete version. Cheap (no network). Channels are re-resolved
     /// to a concrete version like "latest" so `mise upgrade`/`outdated` can track
@@ -3924,6 +4690,13 @@ pub trait Backend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Whether the concrete versions of the `request` version have no order, such
+    /// as content digests: a candidate is newer exactly when it differs from the
+    /// installed one, however the two would sort as version strings.
+    fn versions_are_unordered(&self, _request: &str) -> bool {
+        false
+    }
+
     /// Whether a rolling channel must be resolved to a concrete version before it
     /// can be used. Backends that opt in fail in offline mode when neither a lock
     /// entry nor a concrete installed channel build is available.
@@ -3959,11 +4732,11 @@ pub trait Backend: Debug + Send + Sync {
         tv: &ToolVersion,
         check_symlink: bool,
     ) -> bool {
-        let check_path = |install_path: &Path, check_symlink: bool| {
+        let check_path_on_disk = |install_path: &Path, check_symlink: bool, state_key: &str| {
             let is_installed = install_path.exists();
             let is_active_postinstall = is_active_postinstall_install(tv, install_path);
             let is_not_incomplete =
-                !install_state::is_incomplete(tv.ba(), &tv.state_key()) || is_active_postinstall;
+                !install_state::is_incomplete(tv.ba(), state_key) || is_active_postinstall;
             let is_valid_symlink = !check_symlink || !is_runtime_symlink(install_path);
             let is_healthy = is_installed && self.is_install_path_healthy(install_path);
             // An identity-layout installation is complete once its receipt is there;
@@ -3994,6 +4767,23 @@ pub trait Backend: Debug + Send + Sync {
                 trace!("{}", msg);
             }
             installed
+        };
+        let check_path = |install_path: &Path, check_symlink: bool| {
+            // A postinstall hook's own mise sees its unfinished installation
+            // as installed, and only while the hook runs.
+            let state_key = tv.state_key();
+            if *IN_POSTINSTALL_HOOK {
+                return check_path_on_disk(install_path, check_symlink, &state_key);
+            }
+            install_state::installed_check(
+                (
+                    install_path.to_path_buf(),
+                    tv.request.ba().clone(),
+                    state_key.clone(),
+                    check_symlink,
+                ),
+                || check_path_on_disk(install_path, check_symlink, &state_key),
+            )
         };
         match tv.request {
             ToolRequest::System { .. } => true,
@@ -4221,7 +5011,9 @@ pub trait Backend: Debug + Send + Sync {
             }
         };
         let filter = !self.include_prereleases(selection_opts);
-        let versions = self.fuzzy_match_filter(versions, query, filter);
+        let versions = self
+            .match_request(config, versions, query, selection_opts, filter)
+            .await?;
         let mut versions = self.version_order(selection_opts)?.order(versions);
         // Every caller that resolves a request — `latest`, a prefix, a partial
         // version — takes the last entry of this list, so the cutoff has to be
@@ -4239,6 +5031,37 @@ pub trait Backend: Debug + Send + Sync {
         Ok(versions)
     }
 
+    /// The versions a request names by something other than a version prefix, such as a
+    /// Java id converted from `.sdkmanrc`, among those listed for `selection_opts`. `None`
+    /// matches the request as a prefix, with [`Backend::fuzzy_match_filter`].
+    async fn versions_named_by(
+        &self,
+        _config: &Arc<Config>,
+        _query: &str,
+        _selection_opts: &ToolVersionOptions,
+    ) -> eyre::Result<Option<HashSet<String>>> {
+        Ok(None)
+    }
+
+    /// The listed versions a request matches: those [`Backend::versions_named_by`]
+    /// gives, or else those it matches as a prefix.
+    async fn match_request(
+        &self,
+        config: &Arc<Config>,
+        versions: Vec<String>,
+        query: &str,
+        selection_opts: &ToolVersionOptions,
+        filter_prereleases: bool,
+    ) -> eyre::Result<Vec<String>> {
+        let named = self
+            .versions_named_by(config, query, selection_opts)
+            .await?;
+        Ok(match named {
+            Some(named) => versions.into_iter().filter(|v| named.contains(v)).collect(),
+            None => self.fuzzy_match_filter(versions, query, filter_prereleases),
+        })
+    }
+
     /// Remote versions the release-age cutoff excluded, in listing order.
     ///
     /// Resolution calls this only after a filtered listing already failed to
@@ -4251,8 +5074,14 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         query: &str,
         before: Timestamp,
+        selection_opts: Option<&ToolVersionOptions>,
     ) -> eyre::Result<Vec<VersionInfo>> {
-        let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
+        // The active request's options, not the first config entry's: a later
+        // entry can enable prereleases that the first one does not.
+        let opts = match selection_opts {
+            Some(opts) => opts.clone(),
+            None => config.get_tool_opts_with_overrides(self.ba()).await?,
+        };
         let backend = self.ba().full();
         let hidden: Vec<VersionInfo> = self
             .list_remote_versions_with_info_with_selection_options(config, &opts, false)
@@ -4276,11 +5105,14 @@ pub trait Backend: Debug + Send + Sync {
             })
             .collect();
         let matched: HashSet<String> = self
-            .fuzzy_match_filter(
+            .match_request(
+                config,
                 hidden.iter().map(|v| v.version.clone()).collect(),
                 query,
+                &opts,
                 !self.include_prereleases(&opts),
             )
+            .await?
             .into_iter()
             .collect();
         // `latest` resolution falls back to the whole date-filtered list when
@@ -4334,44 +5166,73 @@ pub trait Backend: Debug + Send + Sync {
             .await?;
         if matches.is_empty() && query == "latest" {
             // Fall back to all versions if no match
-            matches = match before_date {
-                Some(before) => {
-                    let versions_with_info = self
-                        .list_remote_versions_with_info_with_selection_options(
-                            config,
-                            selection_opts,
-                            refresh,
-                        )
-                        .await?;
-                    VersionInfo::filter_by_date(versions_with_info, before)
-                        .into_iter()
-                        .map(|v| v.version)
-                        .collect()
-                }
-                None => {
-                    self.list_remote_versions_with_selection_options(
+            matches = self
+                .every_version_for_latest(config, selection_opts, before_date, refresh)
+                .await?;
+        }
+        Ok(find_match_in_list(&matches, query))
+    }
+
+    /// Whether `info`, or its entry in the cached listing, is a rolling channel.
+    async fn is_rolling_listed_version(
+        &self,
+        config: &Arc<Config>,
+        info: &VersionInfo,
+        selection_opts: &ToolVersionOptions,
+    ) -> eyre::Result<bool> {
+        if info.rolling {
+            return Ok(true);
+        }
+        Ok(self
+            .list_remote_versions_with_info_with_selection_options(config, selection_opts, false)
+            .await?
+            .iter()
+            .any(|v| v.rolling && v.version == info.version))
+    }
+
+    /// Every version `latest` may resolve to, in order, when its numeric
+    /// pattern does not describe the tool's releases: the full list after the
+    /// prerelease and release-age filters.
+    async fn every_version_for_latest(
+        &self,
+        config: &Arc<Config>,
+        selection_opts: &ToolVersionOptions,
+        before_date: Option<Timestamp>,
+        refresh: bool,
+    ) -> eyre::Result<Vec<String>> {
+        let versions = match before_date {
+            Some(before) => {
+                let versions_with_info = self
+                    .list_remote_versions_with_info_with_selection_options(
                         config,
                         selection_opts,
                         refresh,
                     )
-                    .await?
-                }
-            };
-            matches = self.version_order(selection_opts)?.order(matches);
-            // `list_versions_matching_with_selection_options` already did this
-            // for the list above; this branch built its own.
-            if let Some(before) = before_date {
-                self.drop_matches_hidden_by_cutoff(
-                    config,
-                    &mut matches,
-                    before,
-                    selection_opts,
-                    query,
-                )
-                .await?;
+                    .await?;
+                VersionInfo::filter_by_date(versions_with_info, before)
+                    .into_iter()
+                    .map(|v| v.version)
+                    .collect()
             }
+            None => {
+                self.list_remote_versions_with_selection_options(config, selection_opts, refresh)
+                    .await?
+            }
+        };
+        let mut versions = self.version_order(selection_opts)?.order(versions);
+        // `list_versions_matching_with_selection_options` does this for the
+        // lists it builds; this one is built here.
+        if let Some(before) = before_date {
+            self.drop_matches_hidden_by_cutoff(
+                config,
+                &mut versions,
+                before,
+                selection_opts,
+                "latest",
+            )
+            .await?;
         }
-        Ok(find_match_in_list(&matches, query))
+        Ok(versions)
     }
 
     /// Drop the candidates a release-age cutoff hides but the listing left undated.
@@ -4610,7 +5471,13 @@ pub trait Backend: Debug + Send + Sync {
         query: &str,
         selection_opts: &ToolVersionOptions,
     ) -> bool {
-        query == "latest" && !self.include_prereleases(selection_opts)
+        // `published_at` picks the release published most recently, which is not
+        // necessarily the one the upstream marks as latest.
+        query == "latest"
+            && !self.include_prereleases(selection_opts)
+            && !self
+                .version_order(selection_opts)
+                .is_ok_and(|order| order == VersionOrder::PublishedAt)
     }
 
     /// Get the latest version using the active request's candidate-selection options.
@@ -4685,6 +5552,56 @@ pub trait Backend: Debug + Send + Sync {
                     };
                     if allowed {
                         return Ok(Some(version));
+                    }
+                    // The `latest` pattern only matches versions that start
+                    // with a digit. When the tool's own latest release does
+                    // not, its releases are named some other way (Odin's
+                    // `dev-2026-11a`), and the numeric matches are whatever
+                    // old releases happened to be numbered: Odin's `0.12.0`
+                    // from 2020. Pick from every version the cutoff allows.
+                    //
+                    // A rolling channel (Rust's `stable` behind a mirror) says
+                    // nothing about how releases are named, and the full list
+                    // would also offer its sibling channels (`beta`, `nightly`).
+                    if !fuzzy_version_matches("latest", &version)
+                        && !self
+                            .is_rolling_listed_version(config, &latest, selection_opts)
+                            .await?
+                    {
+                        // A stable request still leaves out what the shared
+                        // matcher would treat as a pre-release, unless the
+                        // listing says it is not one, and moving channels.
+                        let flagged: HashMap<String, VersionInfo> = self
+                            .list_remote_versions_with_info_with_selection_options(
+                                config,
+                                selection_opts,
+                                fallback_refresh,
+                            )
+                            .await?
+                            .into_iter()
+                            .map(|v| (v.version.clone(), v))
+                            .collect();
+                        let versions: Vec<String> = self
+                            .every_version_for_latest(
+                                config,
+                                selection_opts,
+                                before_date,
+                                fallback_refresh,
+                            )
+                            .await?
+                            .into_iter()
+                            .filter(|v| {
+                                let info = flagged.get(v);
+                                if info.is_some_and(|i| i.rolling) {
+                                    return false;
+                                }
+                                let stable_by_flag =
+                                    info.is_some_and(|i| i.prerelease == Some(false));
+                                (stable_by_flag || !VERSION_REGEX.is_match(v))
+                                    && !self.is_backend_prerelease(v)
+                            })
+                            .collect();
+                        return Ok(find_match_in_list(&versions, resolved_query));
                     }
                 }
                 None => return Ok(Some(version)),
@@ -5046,6 +5963,9 @@ pub trait Backend: Debug + Send + Sync {
         } else {
             self._parse_idiomatic_file_with_options(path).await?
         };
+        // Each version gets its own copy of the options, so a file over the limit is refused
+        // before they are copied.
+        crate::config::config_file::ensure_tool_request_count(path, versions.len())?;
         let options = self.ba().opts();
         versions
             .into_iter()
@@ -5099,6 +6019,11 @@ pub trait Backend: Debug + Send + Sync {
         if normalized.is_empty() {
             return Ok(vec![]);
         }
+        // Counted before any version is allocated: the file can be megabytes of short tokens.
+        crate::config::config_file::ensure_tool_request_count(
+            path,
+            normalized.split_whitespace().count(),
+        )?;
         Ok(normalized
             .split_whitespace()
             .map(|s| s.to_string())
@@ -5133,6 +6058,10 @@ pub trait Backend: Debug + Send + Sync {
         {
             warn_once!("{} is deprecated: {reason}", rt.short);
         }
+        // Toolset installs preflight these options before doing any work, but direct callers
+        // such as `install-into` must be protected here too, before `prepare_install_version`,
+        // which can already run a package manager with the request's `install_env`.
+        tv.request.ensure_safe_install_options()?;
         let graph_install_is_current = !ctx.locked
             && !ctx.force
             && (tv.uv_lock.is_some() || tv.aube_lock.is_some())
@@ -5165,9 +6094,6 @@ pub trait Backend: Debug + Send + Sync {
                 stub_keys,
             )?;
         }
-        // Toolset installs preflight these options before doing any work, but
-        // direct callers such as `install-into` must be protected here too.
-        tv.request.ensure_safe_install_options()?;
 
         // Check for --locked mode: if enabled and no lockfile URL exists, fail early
         // Exempt tool stubs from lockfile requirements since they are ephemeral
@@ -5180,24 +6106,7 @@ pub trait Backend: Debug + Send + Sync {
                 hint: Remove `lockfile = false` or set `lockfile = true`, or disable locked mode"
             );
         }
-        if ctx.locked && self.supports_lockfile_url() {
-            let platform_key = self.get_platform_key_for(&tv);
-            let locked_platform = tv.lock_platforms.get(&platform_key);
-            let has_lockfile_url = locked_platform.is_some_and(|p| {
-                p.url.is_some()
-                    || (self.resolves_locked_url_from_checksum() && p.is_pinned_without_url())
-            });
-            if !has_lockfile_url {
-                bail!(
-                    "No lockfile URL found for {} on platform {} (--locked mode)\n\
-                    hint: Run `mise lock` to generate lockfile URLs, or disable locked mode",
-                    tv.style(),
-                    platform_key
-                );
-            }
-            // Refuse before downloading, so a lockfile with URLs but no
-            // checksums cannot install whatever those URLs serve. Only merge
-            // mode writes such entries, so the setting goes with it.
+        if ctx.locked && self.requires_lockfile_url(&tv) {
             if settings.locked_require_checksum.is_some() {
                 deprecated_at!(
                     "2027.10.0",
@@ -5206,32 +6115,15 @@ pub trait Backend: Debug + Send + Sync {
                     "locked_require_checksum is no longer needed: locked mode always requires a lockfile checksum. Remove the setting."
                 );
             }
-            if settings
-                .locked_require_checksum
-                .unwrap_or(settings.generate_lockfiles())
-                && let Some(p) = locked_platform
+            let platform_key = self.get_platform_key_for(&tv);
+            let locked_platform = tv.lock_platforms.get(&platform_key);
+            if let Some(err) = self
+                .locked_entry_error(&tv, &platform_key, locked_platform)
+                .or_else(|| {
+                    self.locked_dependencies_error(&ctx.config, &tv, &platform_key, locked_platform)
+                })
             {
-                let missing = std::iter::once((p.url.as_deref(), &p.checksum))
-                    .chain(
-                        p.additional_artifacts
-                            .iter()
-                            .map(|a| (Some(a.url.as_str()), &a.checksum)),
-                    )
-                    .find(|(_, checksum)| checksum.is_none());
-                if let Some((url, _)) = missing {
-                    bail!(
-                        "No lockfile checksum found for {} on platform {}{} \
-                        (--locked mode)\n\
-                        hint: Run `mise lock` to record checksums, or set locked_require_checksum = false",
-                        tv.style(),
-                        platform_key,
-                        url.map(|u| format!(
-                            " ({})",
-                            crate::install_layout::resolver::redact_credentials(u)
-                        ))
-                        .unwrap_or_default(),
-                    );
-                }
+                return Err(err);
             }
         }
 
@@ -5318,6 +6210,10 @@ pub trait Backend: Debug + Send + Sync {
                 ctx.pr.set_message(install_lock_wait_message(pid));
             })
         })?);
+        // Another mise may have finished installing while we waited for the lock. The
+        // installed versions this process memoized before then are stale, and the
+        // configured install dependencies of later tools resolve against them.
+        install_state::reset_tools();
 
         let mut install_satisfied = self
             .is_install_satisfied_or_false(&ctx.config, &tv, true)
@@ -5443,10 +6339,6 @@ pub trait Backend: Debug + Send + Sync {
             ctx.pr.next_operation();
         }
 
-        // Track the installation asynchronously (fire-and-forget)
-        // Do this before install so the request has time to complete during installation
-        versions_host::track_install(tv.short(), &tv.ba().full(), &tv.version);
-
         ctx.pr.set_message("install".into());
 
         let old_tv = tv.clone();
@@ -5543,6 +6435,9 @@ pub trait Backend: Debug + Send + Sync {
                 // verification failure is the backend's to track (packslip keeps
                 // a usable binary and marks only its skills incomplete).
                 install_state::clear_incomplete_marker_best_effort(tv.ba(), &tv.state_key());
+                // A scan that ran while the marker was still there skipped this version,
+                // and a reset after `add_tool_version` can have cached that scan.
+                install_state::reset_tools();
                 self.verify_install(&ctx, &tv).await
             }
             Err(err) => Err(err),
@@ -5675,7 +6570,8 @@ pub trait Backend: Debug + Send + Sync {
         // Use the backend's list_bin_paths to get the correct binary directories
         // instead of hardcoding install_path/bin, which may not match the actual
         // binary location for backends like aqua.
-        let bin_paths = self.list_bin_paths(&ctx.config, &tv_exact).await?;
+        let mut bin_paths = self.list_bin_paths(&ctx.config, &tv_exact).await?;
+        retain_path_entries(&tv_exact, &mut bin_paths);
         let mut path_env = PathEnv::new();
         for p in bin_paths {
             path_env.add(p);
@@ -5794,6 +6690,11 @@ pub trait Backend: Debug + Send + Sync {
     }
 
     async fn install_version_(&self, ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion>;
+
+    /// Record provenance for backends that also create links in their version slots.
+    fn record_user_link(&self, _link: &Path) -> Result<()> {
+        Ok(())
+    }
     async fn uninstall_version(
         &self,
         config: &Arc<Config>,
@@ -5845,25 +6746,67 @@ pub trait Backend: Debug + Send + Sync {
         if !dryrun {
             crate::install_layout::resolver::guard_removal(&install_path)?;
         }
-        if !dryrun {
+        let other_copy = other_copy_remains(tv, &install_path);
+        // The marker is per version, shared by the user's and the system copy.
+        // Removing the system copy while the user's stays leaves it as it is:
+        // the listing resolves the version to the user's copy, which marking
+        // would make look uninstalled, and for good if this process is killed.
+        // A user copy being removed is the one readers resolve to, so it is
+        // still marked while it is half deleted.
+        let keep_marker = other_copy
+            && env::install_path_category(&install_path) == env::InstallPathCategory::System;
+        let was_incomplete = !dryrun && install_state::is_incomplete(tv.ba(), &tv.state_key());
+        if !dryrun && !keep_marker {
             // A removal in progress leaves a directory that is not the install it was, which a
             // check that takes no lock must not read as complete; the marker is cleared below.
             install_state::mark_incomplete(tv.ba(), &tv.state_key())?;
         }
-        rmdir(&install_path)?;
+        let removed_with_sudo = if dryrun {
+            false
+        } else {
+            match remove_system_install_with_sudo(tv, &install_path) {
+                Ok(removed) => removed,
+                Err(err) => {
+                    // The root helper moves the installation away before deleting anything,
+                    // so one still in place was not touched (sudo was unavailable or
+                    // refused) and is as complete as it was.
+                    if !keep_marker && !was_incomplete && install_path.exists() {
+                        install_state::clear_incomplete_marker_best_effort(
+                            tv.ba(),
+                            &tv.state_key(),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        if !removed_with_sudo {
+            rmdir(&install_path)?;
+        }
         if !dryrun {
             // Version links into the removed installation, from every tool that
             // linked it. The catalog record stays, so a reinstall lands on the
             // same path.
             crate::install_layout::resolver::unlink_installation(&install_path);
+            // Removing a system copy beside the user's leaves the marker
+            // alone, so nothing else forgets that this path was installed.
+            install_state::forget_installed_checks();
             // The install is gone. The marker is shared by every install of this version, so
             // it must not outlive the removal if the download or cache cleanup below fails.
-            install_state::clear_incomplete_marker(tv.ba(), &tv.state_key())?;
+            if !keep_marker {
+                install_state::clear_incomplete_marker(tv.ba(), &tv.state_key())?;
+            }
         }
-        if !Settings::get().always_keep_download {
-            rmdir(&tv.download_path())?;
+        // The download and cache belong to the version, not to one copy of it, so they
+        // stay while the user's or the system copy of the same version is still there.
+        if !other_copy {
+            if !Settings::get().always_keep_download {
+                rmdir(&tv.download_path())?;
+            }
+            rmdir(&tv.cache_path())?;
+        } else if !dryrun {
+            forget_install_cache(tv);
         }
-        rmdir(&tv.cache_path())?;
         if dryrun {
             if !would_remove.is_empty() {
                 pr.set_message(format!("remove {}", would_remove.join(", ")));
@@ -5980,6 +6923,10 @@ pub trait Backend: Debug + Send + Sync {
                 );
             if install_removed {
                 install_state::clear_incomplete_marker_best_effort(tv.ba(), &tv.state_key());
+                // The per-version cache dir is wiped at the start of every install
+                // attempt, so nothing can resume from it. Like the marker, it stays
+                // while the install dir could not be removed.
+                let _ = remove_all_with_warning(tv.cache_path());
             }
             // Remove parent installs dir if it's now empty (no other versions present)
             let installs_path = &self.ba().installs_path();
@@ -6006,6 +6953,11 @@ pub trait Backend: Debug + Send + Sync {
     fn cleanup_empty_installs_dir(&self) {
         let installs_path = &self.ba().installs_path();
         if file::dir_subdirs(installs_path).is_ok_and(|entries| entries.is_empty()) {
+            // `dir_subdirs` skips links whose target is gone, so the alias links of the
+            // version just removed (`latest`, `5`, `global`) leave the directory looking
+            // empty. Drop them here: once the backend metadata below is gone, nothing
+            // would visit this directory again, and they would stay forever.
+            let _ = crate::runtime_symlinks::remove_missing_symlinks_in_dir(installs_path);
             let _ = file::remove_file(installs_path.join(".mise.backend.toml"));
             if installs_path
                 .read_dir()
@@ -6239,11 +7191,9 @@ pub trait Backend: Debug + Send + Sync {
         // hooks (e.g., MiseEnv Lua hooks). Those modules may depend on tools that
         // are not in the dependency toolset, causing "command not found" errors.
         // The dependency env only needs tool bin paths on PATH, not module outputs.
-        let mut env = self
-            .dependency_toolset(config)
-            .await?
-            .full_env_without_tools(config)
-            .await?;
+        let ts = self.dependency_toolset(config).await?;
+        let mut env = ts.full_env_without_tools(config).await?;
+        absolutize_path_entries(&mut env, &ts.list_paths(config).await, std::path::absolute)?;
 
         // Remove mise shims from PATH to prevent infinite shim recursion when a
         // dependency tool (e.g., go) is configured but not installed. Without this,
@@ -6268,6 +7218,9 @@ pub trait Backend: Debug + Send + Sync {
     ) -> eyre::Result<BTreeMap<String, String>> {
         let dependencies = ctx.dependency_context(&tv.request).await?;
         let mut env = dependencies.base_env_for_install(&ctx.config).await?;
+        // Install hooks also start in the home directory, so a relative
+        // `MISE_DATA_DIR` needs the same fix as `dependency_env`.
+        absolutize_path_entries(&mut env, &dependencies.paths, std::path::absolute)?;
         self.remove_dependency_shims(&mut env)?;
         Ok(env)
     }
@@ -6343,6 +7296,9 @@ pub trait Backend: Debug + Send + Sync {
     /// `use_versions_host` and cache contexts, which callers check themselves.
     fn versions_host_tool(&self) -> std::result::Result<String, String> {
         let ba = self.ba();
+        if mise_util::versions_host::backend_excluded(&ba.full_without_opts()) {
+            return Err("it matches versions_host_exclude".to_string());
+        }
         let tool;
         if let Some(plugin) = self.plugin()
             && let Ok(Some(remote_url)) = plugin.get_remote_url()
@@ -6418,9 +7374,10 @@ pub trait Backend: Debug + Send + Sync {
         // which keeps existing cache entries valid, and only for listings the
         // host would otherwise serve: a context already bypasses the host, and
         // the other listings are always direct, so their one entry is correct.
+        let excluded = mise_util::versions_host::backend_excluded(&self.ba().full_without_opts());
         if context.is_none()
-            && !Settings::get().use_versions_host
-            && self.versions_host_skip_reason().is_none()
+            && ((!Settings::get().use_versions_host && self.versions_host_skip_reason().is_none())
+                || excluded)
         {
             return Ok(Some("direct".to_string()));
         }
@@ -6528,6 +7485,20 @@ pub trait Backend: Debug + Send + Sync {
                 )?;
             } else {
                 bail!("Invalid checksum: {checksum}");
+            }
+            // An md5 or sha1 hash from the release, not from mise.lock, has
+            // checked the download; the lockfile pins it by blake3 instead.
+            // A version read from mise.lock gets the release's hash for a
+            // platform the lockfile had no checksum for.
+            if lockfile_enabled
+                && static_helpers::is_weak_checksum(checksum)
+                && !tv.checksum_is_from_lockfile(&platform_key, checksum)
+            {
+                let hash = hash::file_hash_blake3(file, Some(ctx.pr.as_ref()))?;
+                tv.lock_platforms
+                    .entry(platform_key.clone())
+                    .or_default()
+                    .checksum = Some(format!("blake3:{hash}"));
             }
         } else if lockfile_enabled {
             ctx.pr.set_message(format!("generate checksum {filename}"));
@@ -6710,6 +7681,13 @@ pub trait Backend: Debug + Send + Sync {
         })
     }
 }
+
+/// Whether this mise was started by a postinstall hook, which is told the
+/// installation it belongs to. Read once: mise sets the variable on the hook's
+/// process, never on its own, and the installed check asks several times per
+/// tool.
+static IN_POSTINSTALL_HOOK: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("MISE_TOOL_INSTALL_PATH").is_some());
 
 /// A postinstall hook may invoke mise for the exact installation it is
 /// finishing. That process is entitled to use the path supplied by its parent,
@@ -7066,7 +8044,7 @@ mod latest_version_tests {
         }
 
         /// Declare tool options that shape this backend's version listing, the way the real
-        /// github/spm/ubi/http/s3 backends do.
+        /// github/spm/http/s3 backends do.
         fn with_listing_keys(mut self, listing_keys: &'static [&'static str]) -> Self {
             self.listing_keys = listing_keys;
             self
@@ -7207,6 +8185,82 @@ mod latest_version_tests {
                 .unwrap()
                 .as_deref(),
             Some("2.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_keeps_latest_on_non_numeric_releases() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let dated = |version: &str, created_at: &str| VersionInfo {
+            version: version.to_string(),
+            created_at: Some(created_at.to_string()),
+            ..Default::default()
+        };
+        // Odin numbered its releases until 2020 and names them `dev-*` since.
+        // Its own latest release is too new, and the only numeric one is years
+        // old; `latest` must stay on the newest `dev-*` the cutoff allows.
+        let backend = LatestBackend::new("test-cutoff-non-numeric-latest-rolling-edge")
+            .with_stable_info(dated("dev-2026-11a", "2026-11-03"))
+            .with_remote_versions(vec![
+                dated("0.12.0", "2020-01-18"),
+                dated("dev-2026-09", "2026-09-01"),
+                dated("dev-2026-10", "2026-10-01"),
+                // A pre-release by its name, but the listing says it is not.
+                VersionInfo {
+                    prerelease: Some(false),
+                    ..dated("dev-2026-10-rc", "2026-10-10")
+                },
+                // Unflagged, and a pre-release by its name.
+                dated("1.0.0-rc.1", "2026-10-15"),
+                // A moving channel whose current build the cutoff allows.
+                VersionInfo {
+                    rolling: true,
+                    ..dated("edge", "2026-10-20")
+                },
+                dated("dev-2026-11a", "2026-11-03"),
+            ]);
+        let before = parse_into_timestamp("2026-11-02").unwrap();
+
+        assert_eq!(
+            backend
+                .latest_version(&config, None, Some(before))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("dev-2026-10-rc")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_keeps_latest_off_sibling_channels_of_a_rolling_stable() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let dated = |version: &str, created_at: &str, rolling: bool| VersionInfo {
+            version: version.to_string(),
+            created_at: Some(created_at.to_string()),
+            rolling,
+            ..Default::default()
+        };
+        // Rust behind a mirror: `latest` is the `stable` channel, which the
+        // cutoff hides. `beta` must not take its place.
+        let backend = LatestBackend::new("test-cutoff-rolling-stable-channel")
+            .with_stable_info(dated("stable", "2026-11-03", true))
+            .with_remote_versions(vec![
+                dated("1.90.0", "2026-09-18", false),
+                dated("nightly", "2026-11-03", true),
+                dated("beta", "2026-10-30", true),
+                dated("stable", "2026-11-03", true),
+            ]);
+        let before = parse_into_timestamp("2026-11-02").unwrap();
+
+        assert_eq!(
+            backend
+                .latest_version(&config, None, Some(before))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.90.0")
         );
     }
 
@@ -8330,13 +9384,11 @@ mod latest_version_tests {
                 }])
                 .unwrap();
         }
-        let ten_minutes_ago = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() - std::time::Duration::from_secs(600),
-        );
+        let ten_minutes_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         for entry in fs::read_dir(backend.ba().cache_path()).unwrap() {
             let path = entry.unwrap().path();
             if path.to_string_lossy().contains("remote_versions-") {
-                filetime::set_file_mtime(&path, ten_minutes_ago).unwrap();
+                crate::file::set_times(&path, None, Some(ten_minutes_ago)).unwrap();
             }
         }
         // A separate backend, as in a later command, so nothing is in memory.
@@ -8355,13 +9407,11 @@ mod latest_version_tests {
     /// Set the modified time of `backend`'s cached remote-version lists to
     /// `secs` ago.
     fn backdate_remote_versions(backend: &LatestBackend, secs: u64) {
-        let then = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
-        );
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         for entry in fs::read_dir(backend.ba().cache_path()).unwrap() {
             let path = entry.unwrap().path();
             if path.to_string_lossy().contains("remote_versions-") {
-                filetime::set_file_mtime(&path, then).unwrap();
+                crate::file::set_times(&path, None, Some(then)).unwrap();
             }
         }
     }
@@ -9139,15 +10189,7 @@ pub(crate) fn canonical_backend_full(backend: &str) -> std::borrow::Cow<'_, str>
     }
 }
 
-pub fn unalias_backend(backend: &str) -> std::borrow::Cow<'_, str> {
-    match backend {
-        "dotnet-core" => "dotnet",
-        "nodejs" => "node",
-        "golang" => "go",
-        _ => backend.trim_start_matches("core:"),
-    }
-    .into()
-}
+pub use mise_config::tools::unalias_backend;
 
 #[test]
 fn test_unalias_backend() {
@@ -9526,6 +10568,152 @@ mod option_spec_tests {
     }
 
     #[test]
+    fn the_error_names_the_closest_option() {
+        let spec = OptionSpec::with_platforms(&["tool_forge_options"], &["tool_forge_platforms"]);
+        let err = spec
+            .check(
+                "github:cli/cli",
+                &BackendType::Github,
+                &opts("asset_patern=x"),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "github:cli/cli: option `asset_patern` is not used by the github backend\n\
+            hint: Did you mean `asset_pattern`?"
+        );
+        // Nothing is close to this one, so the hint stays general.
+        let err = spec
+            .check(
+                "github:cli/cli",
+                &BackendType::Github,
+                &opts("nonsense=x"),
+                &[],
+            )
+            .unwrap_err();
+        assert!(err.to_string().ends_with(
+            "hint: Remove it, or check the spelling against the backend's documented options"
+        ));
+    }
+
+    #[test]
+    fn a_flat_platform_option_is_suggested_with_its_platform() {
+        let spec = OptionSpec::with_platforms(&["tool_cargo_options"], &["tool_cargo_platforms"]);
+        let mut o = ToolVersionOptions::default();
+        for key in [
+            "platform_linux_x64_bn",
+            "platforms_macos-arm64_bn",
+            // cargo reads `features` only at the top level, so there is nothing to suggest.
+            "platform_linux_x64_feature",
+        ] {
+            o.opts.insert(key.into(), toml::Value::String("x".into()));
+        }
+        assert_eq!(
+            spec.unknown_options(&BackendType::Cargo, &o, &[]),
+            vec![
+                UnknownOption {
+                    key: "platform_linux_x64_bn".into(),
+                    suggestion: Some("platform_linux_x64_bin".into()),
+                },
+                UnknownOption {
+                    key: "platform_linux_x64_feature".into(),
+                    suggestion: None,
+                },
+                UnknownOption {
+                    key: "platforms_macos-arm64_bn".into(),
+                    suggestion: Some("platforms_macos-arm64_bin".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_platform_option_is_suggested_from_the_platform_options() {
+        let spec = OptionSpec::with_platforms(&["tool_cargo_options"], &["tool_cargo_platforms"]);
+        let mut o = ToolVersionOptions::default();
+        // `features` is one edit from `feature`, but cargo reads it only at the top level.
+        let platform: toml::Table =
+            toml::from_str("[linux-x64]\nfeature = \"x\"\nbn = \"y\"").unwrap();
+        o.opts
+            .insert("platforms".into(), toml::Value::Table(platform));
+        assert_eq!(
+            spec.unknown_options(&BackendType::Cargo, &o, &[]),
+            vec![
+                UnknownOption {
+                    key: "platforms.bn".into(),
+                    suggestion: Some("bin".into()),
+                },
+                UnknownOption {
+                    key: "platforms.feature".into(),
+                    suggestion: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_warn_only_spec_warns_once_and_does_not_fail() {
+        let spec = OptionSpec::warn_only(&["tool_core_python_options"]);
+        let o = opts("virtualenv=.venv,patch_sysconfg=false,postinstal=x,warn_only_test_opt=1");
+        // The tool name is unique to this test: the captured warnings are shared.
+        let tool = "python-warn-only-spec-test";
+        for _ in 0..2 {
+            spec.check(tool, &BackendType::Core, &o, &[]).unwrap();
+        }
+        let warnings: Vec<String> = crate::output::tests::STDERR
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(tool))
+            .map(|line| console::strip_ansi_codes(line).to_string())
+            .collect();
+        assert_eq!(
+            warnings,
+            vec![
+                "mise python-warn-only-spec-test: option `patch_sysconfg` is not used by the core backend, so it has no effect (did you mean `patch_sysconfig`?)",
+                "mise python-warn-only-spec-test: option `postinstal` is not used by the core backend, so it has no effect (did you mean `postinstall`?)",
+                "mise python-warn-only-spec-test: option `warn_only_test_opt` is not used by the core backend, so it has no effect",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_warn_only_spec_allows_stub_keys() {
+        let spec = OptionSpec::warn_only(&[]);
+        assert_eq!(
+            spec.unknown_options(&BackendType::Core, &opts("bin=node,nonsense=1"), &["bin"]),
+            vec![UnknownOption {
+                key: "nonsense".into(),
+                suggestion: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn every_core_tool_option_in_the_schema_is_accepted() {
+        let core_defs: [&'static [&'static str]; 4] = [
+            &["tool_core_python_options"],
+            &["tool_core_java_options"],
+            &["tool_core_rust_options"],
+            &["tool_core_dotnet_options"],
+        ];
+        for defs in core_defs {
+            let documented = OptionSpec::schema_keys(defs[0]);
+            assert!(!documented.is_empty(), "{defs:?}: no schema options");
+            let mut o = ToolVersionOptions::default();
+            for key in documented {
+                o.opts.insert(key, toml::Value::Boolean(true));
+            }
+            assert_eq!(
+                OptionSpec::warn_only(defs).unknown_keys(&BackendType::Core, &o),
+                Vec::<String>::new(),
+                "{defs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_schema_documented_option_is_accepted() {
         for (backend_type, defs) in [
             (BackendType::Cargo, &["tool_cargo_options"][..]),
@@ -9551,7 +10739,6 @@ mod option_spec_tests {
             (BackendType::S3, &["tool_s3_options"]),
             (BackendType::Spinel, &["tool_spinel_options"]),
             (BackendType::Spm, &["tool_spm_options"]),
-            (BackendType::Ubi, &["tool_ubi_options"]),
         ] {
             let documented: Vec<String> = defs
                 .iter()

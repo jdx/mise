@@ -247,7 +247,7 @@ impl Backend for CargoBackend {
 
     async fn install_version_(&self, ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion> {
         let tv = self.install_crate(ctx, tv).await?;
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let opts = CargoOptions::new(&request_options);
         if let Some(rename_exe) = opts.rename_exe() {
             let tool_name = opts.bin().unwrap_or_else(|| self.tool_name());
@@ -261,8 +261,18 @@ impl Backend for CargoBackend {
         request: &ToolRequest,
         target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let opts = request.options();
+        let opts = request.options().literal();
         Ok(CargoOptions::new(&opts).lockfile_options(target))
+    }
+
+    /// A crate from the `cargo.registry_name` registry is not the crates.io
+    /// crate of the same name, so it has no known advisory source. A git
+    /// install is looked up by its repository either way.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        if self.git_url().is_none() && Settings::get().cargo.registry_name.is_some() {
+            return vec![];
+        }
+        crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
     /// `cargo.registry_name` makes `cargo install` take the crate from another registry,
@@ -305,7 +315,7 @@ impl CargoBackend {
         let install_arg = format!("{}@{}", self.tool_name(), tv.version);
 
         let cargo_install_required_options =
-            Self::cargo_install_required_options(&tv.request.options());
+            Self::cargo_install_required_options(&tv.request.options().literal());
         if self.git_url().is_none() && cargo_install_required_options.is_empty() {
             match self.binstall_status(&config, Some(&ctx.ts)).await {
                 BinstallStatus::Enabled(cargo_binstall) => {
@@ -422,7 +432,7 @@ impl CargoBackend {
     }
 
     fn requested_install_state(&self, tv: &ToolVersion) -> CargoInstallState {
-        CargoOptions::new(&tv.request.options()).install_state()
+        CargoOptions::new(&tv.request.options().literal()).install_state()
     }
 
     fn install_state_matches(&self, tv: &ToolVersion) -> bool {
@@ -465,7 +475,7 @@ impl CargoBackend {
         tv: &'a ToolVersion,
         mut cmd: CmdLineRunner<'a>,
     ) -> Result<()> {
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let opts = CargoOptions::new(&request_options);
         if let Some(bin) = opts.bin() {
             cmd = cmd.arg(format!("--bin={bin}"));
@@ -684,6 +694,30 @@ mod tests {
         );
         assert_ne!(identity(None, &[("features", "tls")]), default);
         Settings::reset(None);
+    }
+
+    #[tokio::test]
+    async fn test_advisory_queries_skip_another_registry() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let tv = test_tool_version(dir.path(), ToolVersionOptions::default());
+        let backend = CargoBackend::from_arg("cargo:tool".into());
+        let git = CargoBackend::from_arg("cargo:https://github.com/owner/tool".into());
+
+        assert!(!backend.advisory_queries(&tv).await.is_empty());
+        let mut partial = SettingsPartial::empty();
+        partial.cargo.registry_name = Some("internal".to_string());
+        Settings::reset(Some(partial));
+        let private = backend.advisory_queries(&tv).await;
+        let from_git = git.advisory_queries(&tv).await;
+        Settings::reset(None);
+
+        assert!(private.is_empty(), "{private:?}");
+        assert!(!from_git.is_empty());
     }
 
     #[tokio::test]

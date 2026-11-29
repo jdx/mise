@@ -26,12 +26,15 @@ pub struct RemoteHost {
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
     pub source: PathBuf,
-    pub mise_env: Vec<String>,
+    /// `None` leaves environment selection to the host; `Some(vec![])` selects none.
+    pub mise_env: Option<Vec<String>>,
     pub copy_links: bool,
     pub copy_link: Vec<PathBuf>,
     pub exclude: Vec<String>,
     pub ssh_options: Vec<String>,
     pub tags: IndexSet<String>,
+    /// Values the host's bootstrap templates read as `bootstrap.host.vars`.
+    pub vars: IndexMap<String, serde_json::Value>,
     /// Remote path the provisioned executable is installed to, keeping mise on
     /// the host after the staging directory is removed.
     pub install_mise: Option<String>,
@@ -109,6 +112,7 @@ pub fn hosts_from_config(
         let default_install_mise = remote.install_mise.and_then(InstallMiseTomlConfig::path);
         let default_copy_links = remote.copy_links.unwrap_or(false);
         let default_copy_link = remote.copy_link;
+        let default_vars = remote.vars;
         for (name, host) in remote.hosts {
             if hosts.contains_key(&name) {
                 continue;
@@ -125,6 +129,12 @@ pub fn hosts_from_config(
             exclude.extend(host.exclude);
             let mut copy_link = default_copy_link.clone();
             copy_link.extend(host.copy_link);
+            let mut vars = default_vars.clone();
+            vars.extend(host.vars);
+            let vars = vars
+                .into_iter()
+                .map(|(name, value)| (name, toml_to_json(value)))
+                .collect();
             let host = RemoteHost {
                 name: name.clone(),
                 host: host.host,
@@ -132,14 +142,13 @@ pub fn hosts_from_config(
                 port: host.port,
                 identity_file,
                 source,
-                mise_env: host
-                    .mise_env
-                    .unwrap_or_else(|| default_mise_env.clone().unwrap_or_default()),
+                mise_env: host.mise_env.or_else(|| default_mise_env.clone()),
                 copy_links: host.copy_links.unwrap_or(default_copy_links),
                 copy_link: dedupe_paths(copy_link),
                 exclude: dedupe(exclude),
                 ssh_options: dedupe(host.ssh_options),
                 tags: host.tags.into_iter().collect(),
+                vars,
                 install_mise: match host.install_mise {
                     Some(install_mise) => install_mise.path(),
                     None => default_install_mise.clone(),
@@ -152,6 +161,24 @@ pub fn hosts_from_config(
         }
     }
     Ok(hosts)
+}
+
+/// A TOML value as templates see it. Going through serde would turn a
+/// datetime into toml's private wrapper table, so it becomes its text instead.
+fn toml_to_json(value: toml::Value) -> serde_json::Value {
+    match value {
+        toml::Value::String(s) => s.into(),
+        toml::Value::Integer(i) => i.into(),
+        toml::Value::Float(f) => f.into(),
+        toml::Value::Boolean(b) => b.into(),
+        toml::Value::Datetime(d) => d.to_string().into(),
+        toml::Value::Array(values) => values.into_iter().map(toml_to_json).collect(),
+        toml::Value::Table(table) => table
+            .into_iter()
+            .map(|(key, value)| (key, toml_to_json(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+    }
 }
 
 pub fn excludes_from_config(config: &Config) -> Vec<String> {
@@ -179,7 +206,7 @@ pub fn ad_hoc_host(
         port: None,
         identity_file: None,
         source,
-        mise_env: vec![],
+        mise_env: None,
         copy_links: false,
         copy_link: vec![],
         exclude: dedupe(
@@ -190,6 +217,7 @@ pub fn ad_hoc_host(
         ),
         ssh_options: vec![],
         tags: IndexSet::new(),
+        vars: IndexMap::new(),
         install_mise: None,
         mise_bin: None,
         remote_mise: None,
@@ -205,7 +233,7 @@ impl RemoteHost {
             self.source = absolutize(source)?;
         }
         if let Some(mise_env) = &overrides.mise_env {
-            self.mise_env.clone_from(mise_env);
+            self.mise_env = Some(mise_env.clone());
         }
         if overrides.copy_links {
             self.copy_links = true;
@@ -250,6 +278,19 @@ impl RemoteHost {
             self.install_mise = None;
         }
         self.validate_with_source(!overrides.from_git)
+    }
+
+    /// The inventory entry sent to the host in [`crate::host_context::ENV_VAR`].
+    fn host_context(&self) -> Result<String> {
+        let entry = crate::host_context::HostEntry {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            user: self.user.clone(),
+            port: self.port,
+            tags: self.tags.iter().cloned().collect(),
+            vars: self.vars.clone(),
+        };
+        Ok(serde_json::to_string(&entry)?)
     }
 
     pub(crate) fn destination(&self) -> String {
@@ -334,7 +375,7 @@ impl RemoteHost {
         for exclude in &self.exclude {
             validate_value("archive exclude", exclude)?;
         }
-        for env in &self.mise_env {
+        for env in self.mise_env.iter().flatten() {
             validate_value("mise environment", env)?;
             if env.contains(',') {
                 bail!("remote mise environment cannot contain a comma: {env}");
@@ -354,13 +395,30 @@ impl RemoteHost {
     }
 }
 
+/// What one host's run gets besides the shared options, when several hosts run.
+#[derive(Debug, Default)]
+pub struct HostRun {
+    /// Prefix every output line with this, and run without a terminal on the
+    /// host: other hosts' output may be on the same screen.
+    pub prefix: Option<String>,
+    /// The checked sudo password, to answer the host's sudo with
+    pub sudo_password: Option<super::remote_sudo::Password>,
+    /// Never let SSH prompt (OpenSSH `BatchMode`), even with someone at the
+    /// terminal: other hosts' connections may be prompting at the same time
+    pub batch_mode: bool,
+}
+
+/// Run `mise bootstrap` on `host`. Returns how many resources the run set out
+/// to change, when the host's mise records it (see
+/// [`super::remote_fleet::last_applied_changes`]).
 pub async fn run(
     host: &RemoteHost,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
-) -> Result<()> {
-    run_inner(host, options, artifacts, repository).await
+    fleet: HostRun,
+) -> Result<Option<u64>> {
+    run_inner(host, options, artifacts, repository, fleet).await
 }
 
 /// Observe cancellation inside resource ownership, so cleanup can still be awaited.
@@ -383,9 +441,10 @@ pub async fn interruptible<T>(
 async fn run_inner(
     host: &RemoteHost,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
-) -> Result<()> {
+    fleet: HostRun,
+) -> Result<Option<u64>> {
     let ssh = mise_util::file::which_spawnable("ssh")
         .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
     let tar = mise_util::file::which_spawnable("tar")
@@ -407,6 +466,8 @@ async fn run_inner(
         control_path: control_directory
             .as_ref()
             .map(|directory| directory.path().join("control")),
+        prefix: fleet.prefix,
+        batch_mode: fleet.batch_mode,
     };
     info!("bootstrap remote {} ({})", host.name, host.destination());
     let mut staging = None;
@@ -425,6 +486,7 @@ async fn run_inner(
             options,
             artifacts,
             repository,
+            fleet.sudo_password,
         )
         .await
     })
@@ -434,12 +496,12 @@ async fn run_inner(
 
 // Cleanup deliberately lives outside the interruptible future. Two bounded
 // attempts handle transient failures without blocking a Tokio worker in Drop.
-async fn finish_session(
+async fn finish_session<T>(
     session: &SshSession<'_>,
     staging: Option<&str>,
     retain: bool,
-    mut result: Result<()>,
-) -> Result<()> {
+    mut result: Result<T>,
+) -> Result<T> {
     if let Some(path) = staging {
         if retain {
             warn!("remote staging retained on {}: {path}", session.host.name);
@@ -479,6 +541,14 @@ async fn remote_directory_exists(session: &SshSession<'_>, path: &str) -> Result
     Ok(output.trim() == "yes")
 }
 
+/// Creates the staging directory with `mktemp -d`, so it is mode 0700 and
+/// owned by the SSH user. It stays private on purpose: it sits in the target's
+/// shared `/tmp` and holds the staged project, the bundle, the relay socket, a
+/// setup preview that can hold decrypted configuration, and whatever hooks and
+/// tasks write there. A command that a hook or task runs as another account
+/// cannot use it as its working directory (on macOS, `getcwd` needs read access
+/// to the directory itself, not only search access to its parents), which
+/// `docs/bootstrap/remote.md` documents with the workaround.
 fn staging_creation_script() -> &'static str {
     r#"set -eu
 staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
@@ -500,9 +570,10 @@ async fn run_staged(
     tar: &Path,
     staging: &str,
     options: &RemoteRunOptions,
-    artifacts: &mut RemoteArtifactResolver,
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
     repository: Option<&super::remote_repository::Source>,
-) -> Result<()> {
+    sudo_password: Option<super::remote_sudo::Password>,
+) -> Result<Option<u64>> {
     let project = format!("{staging}/project");
     let preview_setup = options.dry_run
         && match repository {
@@ -513,20 +584,31 @@ async fn run_staged(
             None => false,
         };
     let preview_directory = format!("{staging}/preview");
-    session
-        .status_async(&["mkdir", "-p", &project], false)
-        .await?;
+    session.output_async(&["mkdir", "-p", &project]).await?;
     if repository.is_none() {
         upload_source(session, tar, &project).await?;
     }
-    let mise = provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
+    let provisioned =
+        provision_mise(session, staging, &project, options.dry_run, artifacts).await?;
+    let mise = provisioned.path.clone();
     #[cfg(unix)]
     let relay = match &options.relay {
         Some(scope) => Some(start_relay(session, staging, scope.clone()).await?),
         None => None,
     };
+    // before the repository is installed, which can already need sudo
+    #[cfg(unix)]
+    let sudo = match sudo_password {
+        Some(password) => Some(start_sudo_answers(session, staging, &mise, password).await?),
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if sudo_password.is_some() {
+        bail!("answering sudo on remote hosts requires Linux or macOS");
+    }
     let project = if let Some(repository) = repository {
         let bundle = format!("{staging}/repository.bundle");
+        info!("{}: uploading the setup repository", session.host.name);
         session
             .status_with_stdin_async(
                 &["sh", "-c", &format!("cat > {}", shell_quote(&bundle))],
@@ -570,6 +652,16 @@ async fn run_staged(
         if !path.starts_with('/') || path.contains(['\n', '\r']) {
             bail!("invalid remote global configuration path");
         }
+        // installing the repository can already need sudo
+        #[cfg(unix)]
+        let install = match &sudo {
+            Some((_, env)) => ["env"]
+                .into_iter()
+                .chain(env.iter().map(String::as_str))
+                .chain(install)
+                .collect(),
+            None => install,
+        };
         session.status_async(&install, true).await?;
         if options.dry_run && !preview_setup && !remote_directory_exists(session, &path).await? {
             // nothing was written, so there is no configuration to preview the
@@ -583,7 +675,7 @@ async fn run_staged(
                     "borrowed GitHub access has ended; future private updates require remote credentials or another relay-enabled session"
                 );
             }
-            return Ok(());
+            return Ok(None);
         }
         if preview_setup {
             preview_directory
@@ -593,11 +685,37 @@ async fn run_staged(
     } else {
         project
     };
-    let mut argv = vec![
-        "env".to_string(),
-        format!("MISE_TRUSTED_CONFIG_PATHS={project}"),
-    ];
-    argv.push(format!("MISE_ENV={}", session.host.mise_env.join(",")));
+    let mut argv = vec!["env".to_string()];
+    if session.host.mise_env.is_none() {
+        // Clear inherited values, including the aliases mise falls back to, but let the
+        // host's own miserc choose. `env` only takes -u before NAME=VALUE words.
+        for name in ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"] {
+            argv.extend(["-u".to_string(), name.to_string()]);
+        }
+    }
+    argv.push(format!("MISE_TRUSTED_CONFIG_PATHS={project}"));
+    // One `env` word, quoted with the rest of the command, so no value in the
+    // inventory entry is ever read by the host's shell.
+    argv.push(format!(
+        "{}={}",
+        crate::host_context::ENV_VAR,
+        session.host.host_context()?
+    ));
+    #[cfg(unix)]
+    if let Some((_, env)) = &sudo {
+        argv.extend(env.iter().cloned());
+    }
+    if repository.is_none() || preview_setup {
+        // The staging directory sits in the target's shared /tmp, so config
+        // search stops there: a mise.toml another user left above it is never
+        // loaded. A real repository bootstrap runs in the target's own global
+        // config directory and keeps the target's own ceiling.
+        argv.push(format!("MISE_CEILING_PATHS={staging}"));
+    }
+    if let Some(mise_env) = &session.host.mise_env {
+        // An explicit empty list selects no environments; the empty value masks the aliases.
+        argv.push(format!("MISE_ENV={}", mise_env.join(",")));
+    }
     if preview_setup {
         argv.push(format!("MISE_CONFIG_DIR={project}"));
         argv.push(format!("MISE_GLOBAL_CONFIG_FILE={project}/config.toml"));
@@ -612,7 +730,12 @@ async fn run_staged(
             "--".into(),
         ]);
     }
-    argv.extend([mise, "--cd".to_string(), project, "bootstrap".to_string()]);
+    argv.extend([
+        mise.clone(),
+        "--cd".to_string(),
+        project,
+        "bootstrap".to_string(),
+    ]);
     if options.dry_run {
         argv.push("--dry-run".to_string());
     }
@@ -635,13 +758,52 @@ async fn run_staged(
         argv.extend(["--only".to_string(), part.clone()]);
     }
     let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+    // a record from an earlier run must not be counted as this one's
+    let before = if options.dry_run {
+        None
+    } else {
+        Some(last_applied(session, &mise).await)
+    };
+    info!("{}: running mise bootstrap", session.host.name);
     let result = session.status_async(&argv, true).await;
     if options.relay.is_some() {
         info!(
             "borrowed GitHub access has ended; future private updates require remote credentials or another relay-enabled session"
         );
     }
-    result
+    // after the bootstrap, so a [dotfiles] PATH line it just applied counts
+    hint_when_installed_mise_is_off_login_path(session, &provisioned).await;
+    result?;
+    Ok(match before {
+        Some(before) => super::remote_fleet::last_applied_changes(
+            before.as_deref(),
+            last_applied(session, &mise).await.as_deref(),
+        ),
+        None => None,
+    })
+}
+
+/// The host's last-applied record as JSON (`null` when it has none yet), or
+/// `None` when its mise cannot say (an older mise has no `--last-applied`) or
+/// the query failed.
+async fn last_applied(session: &SshSession<'_>, mise: &str) -> Option<String> {
+    session
+        .output_async(&[
+            mise,
+            "--no-config",
+            "bootstrap",
+            "status",
+            "--last-applied",
+            "--json",
+        ])
+        .await
+        .inspect_err(|error| {
+            debug!(
+                "no last-applied record from {}: {error:#}",
+                session.host.name
+            );
+        })
+        .ok()
 }
 
 #[cfg(unix)]
@@ -673,6 +835,129 @@ async fn start_relay(
     Ok(relay)
 }
 
+/// Set up the host to answer its sudo from `password` for the rest of the
+/// run (see [`super::remote_sudo`]): returns the server, which must live as
+/// long as the run, and the environment for the bootstrap.
+#[cfg(unix)]
+async fn start_sudo_answers(
+    session: &SshSession<'_>,
+    staging: &str,
+    mise: &str,
+    password: super::remote_sudo::Password,
+) -> Result<(super::remote_sudo::PasswordServer, Vec<String>)> {
+    use super::remote_sudo;
+    let located = session
+        .output_async(&["sh", "-c", remote_sudo::LOCATE_SCRIPT])
+        .await?;
+    let mut lines = located.lines();
+    // the password was checked with this host's sudo, so a host where it is
+    // not found now fails before anything changes, instead of running on
+    // without answers
+    let (Some(sudo), path) = (lines.next(), lines.next().unwrap_or_default()) else {
+        bail!("sudo was not found on the host's PATH");
+    };
+    let setup = remote_sudo::remote_setup(staging, mise, sudo, path)?;
+    session
+        .status_async(&["sh", "-c", &setup.script], false)
+        .await?;
+    let server = remote_sudo::PasswordServer::start(&session.host.name, password)?;
+    let control = session
+        .control_path
+        .as_ref()
+        .ok_or_else(|| eyre!("answering sudo requires an owned SSH control connection"))?;
+    let status = tokio::process::Command::new(&session.ssh)
+        .kill_on_drop(true)
+        .arg("-S")
+        .arg(control)
+        .args(["-O", "forward", "-o", "ExitOnForwardFailure=yes", "-R"])
+        .arg(format!("{}:{}", setup.socket, server.socket().display()))
+        .arg(session.host.destination())
+        .stdout(Stdio::null())
+        .status()
+        .await?;
+    if !status.success() {
+        bail!("forwarding the sudo socket to {} failed", session.host.name);
+    }
+    Ok((server, setup.env))
+}
+
+/// Find out what `host`'s sudo needs and get its password up front
+/// ([`super::remote_sudo::prepare`]), over a connection of its own.
+pub async fn prepare_sudo(
+    host: &RemoteHost,
+    connect_timeout: u16,
+    source: &super::remote_sudo::PasswordSource,
+) -> Result<super::remote_sudo::Access> {
+    let session = SshSession {
+        relay: false,
+        ssh: mise_util::file::which_spawnable("ssh")
+            .ok_or_else(|| eyre!("required command 'ssh' not found"))?,
+        host,
+        connect_timeout,
+        control_path: None,
+        prefix: None,
+        batch_mode: false,
+    };
+    let probe = SshSudoProbe(&session);
+    interruptible(super::remote_sudo::prepare(
+        &probe,
+        &host.name,
+        &host.destination(),
+        source,
+        console::user_attended_stderr(),
+    ))
+    .await
+}
+
+struct SshSudoProbe<'a>(&'a SshSession<'a>);
+
+impl super::remote_sudo::SudoProbe for SshSudoProbe<'_> {
+    async fn passwordless(&self) -> Result<bool> {
+        let args = self.0.args(
+            false,
+            &["sh", "-c", super::remote_sudo::PASSWORDLESS_SCRIPT],
+        );
+        let status = tokio::process::Command::new(&self.0.ssh)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(255) | None => bail!("could not connect to {}", self.0.host.name),
+            Some(_) => Ok(false),
+        }
+    }
+
+    async fn accepts(&self, password: &str) -> Result<bool> {
+        use tokio::io::AsyncWriteExt as _;
+        let args = self.0.args(false, super::remote_sudo::CHECK_PASSWORD_ARGV);
+        let mut child = tokio::process::Command::new(&self.0.ssh)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        // sudo exits without reading when it is misconfigured; that shows in
+        // its status, not here
+        let _ = stdin
+            .write_all(super::remote_sudo::password_input(password).as_bytes())
+            .await;
+        drop(stdin);
+        let status = child.wait().await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(255) | None => bail!("could not connect to {}", self.0.host.name),
+            Some(_) => Ok(false),
+        }
+    }
+}
+
 #[cfg(unix)]
 pub async fn ssh(
     host: &RemoteHost,
@@ -689,6 +974,8 @@ pub async fn ssh(
         relay: true,
         connect_timeout: 10,
         control_path: Some(directory.path().join("control")),
+        prefix: None,
+        batch_mode: false,
     };
     let mut staging = None;
     let result = interruptible(async {
@@ -701,17 +988,17 @@ pub async fn ssh(
         staging = Some(path);
         let staging = staging.as_deref().unwrap();
         let project = format!("{staging}/project");
-        session
-            .status_async(&["mkdir", "-p", &project], false)
-            .await?;
-        let mise = provision_mise(
+        session.output_async(&["mkdir", "-p", &project]).await?;
+        let provisioned = provision_mise(
             &session,
             staging,
             &project,
             false,
-            &mut RemoteArtifactResolver::default(),
+            &tokio::sync::Mutex::new(RemoteArtifactResolver::default()),
         )
         .await?;
+        hint_when_installed_mise_is_off_login_path(&session, &provisioned).await;
+        let mise = provisioned.path;
         let _relay = start_relay(&session, staging, scope).await?;
         let mut argv = vec![
             mise,
@@ -733,7 +1020,263 @@ pub async fn ssh(
     result
 }
 
+/// Most an archive may hold before `bootstrap remote` stops to ask. A project
+/// that needs more passes `--yes`.
+const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SOURCE_FILES: u64 = 100_000;
+
+/// Whether `tar --exclude=PATTERN` would skip `relative`. GNU and BSD tar match
+/// an exclude against the member name as archived (`./a/b`) and against every
+/// trailing run of its components (`a/b`, `b`), and `*` matches `/`.
+fn excluded(globs: &globset::GlobSet, relative: &Path) -> bool {
+    let parts: Vec<_> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if globs.is_match(format!("./{}", parts.join("/"))) {
+        return true;
+    }
+    (0..parts.len()).any(|start| globs.is_match(parts[start..].join("/")))
+}
+
+/// Escape the braces of a tar exclude that sit outside a bracket expression,
+/// where they are already literal.
+fn literal_braces(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    // the first `]` of a class (after an optional `!` or `^`) is a member
+    let mut class_start = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+                class_start = false;
+                continue;
+            }
+            '[' if !in_class => {
+                in_class = true;
+                class_start = true;
+                out.push(c);
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    out.extend(chars.next());
+                }
+                continue;
+            }
+            ']' if in_class && !class_start => in_class = false,
+            '{' if !in_class => {
+                out.push_str("[{]");
+                continue;
+            }
+            '}' if !in_class => {
+                out.push_str("[}]");
+                continue;
+            }
+            _ => {}
+        }
+        class_start = false;
+        out.push(c);
+    }
+    out
+}
+
+/// Running totals for [`check_source`].
+struct SourceTally<'a> {
+    bytes: u64,
+    files: u64,
+    top_level: IndexMap<String, u64>,
+    max_bytes: u64,
+    max_files: u64,
+    globs: &'a globset::GlobSet,
+}
+
+impl SourceTally<'_> {
+    /// Count what `tar` would archive below `root`, following links when
+    /// `follow` is set. `name` is the entry of the source `root` is reported
+    /// under, or `None` to name each entry by its own first component.
+    fn walk(
+        &mut self,
+        root: &Path,
+        source: &Path,
+        name: Option<&str>,
+        follow: bool,
+    ) -> Result<bool> {
+        let base = name.map_or(source, |_| root);
+        let archived = |path: &Path| {
+            let relative = path.strip_prefix(base).unwrap_or(path);
+            match name {
+                Some(name) => Path::new(name).join(relative),
+                None => relative.to_path_buf(),
+            }
+        };
+        let globs = self.globs;
+        let walker = walkdir::WalkDir::new(root)
+            .min_depth(1)
+            .follow_links(follow)
+            .into_iter()
+            .filter_entry(|entry| !excluded(globs, &archived(entry.path())));
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // walkdir resolves a link before the exclude filter sees it, so
+                // an excluded broken link surfaces here; tar skips it
+                Err(error)
+                    if error
+                        .path()
+                        .is_some_and(|path| excluded(globs, &archived(path))) =>
+                {
+                    continue;
+                }
+                // tar fails on what it cannot read, so the preflight must too
+                Err(error) => return Err(error).wrap_err("cannot read the remote source"),
+            };
+            let metadata = entry
+                .metadata()
+                .wrap_err_with(|| format!("cannot read {}", entry.path().display()))?;
+            if metadata.is_dir() {
+                continue;
+            }
+            let top = match name {
+                Some(name) => Some(name.to_string()),
+                None => entry
+                    .path()
+                    .strip_prefix(source)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+            };
+            if self.count(top, metadata.len(), false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Count `len` bytes, and a file unless `replaces_link` says the bytes
+    /// replace a link the first walk already counted as a file. True once a
+    /// limit is passed.
+    fn count(&mut self, top: Option<String>, len: u64, replaces_link: bool) -> bool {
+        if !replaces_link {
+            self.files += 1;
+        }
+        self.bytes += len;
+        if let Some(top) = top {
+            *self.top_level.entry(top).or_default() += len;
+        }
+        self.bytes > self.max_bytes || self.files > self.max_files
+    }
+}
+
+/// Refuse a source that cannot be a project directory, and one so large the
+/// archive would look like a hang. Nothing here reads file contents. It counts
+/// what the archive will hold: `copy_links` follows every link and
+/// `copy_link` follows the listed ones.
+fn check_source(host: &RemoteHost, home: &Path, max_bytes: u64, max_files: u64) -> Result<()> {
+    let source = host.source.as_path();
+    let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if canonical == home || canonical.parent().is_none() {
+        bail!(
+            "refusing to send {} to the remote host: it is not a project directory and would include credentials such as ~/.ssh. \
+             Run from your project, pass --source <DIR>, or pass --yes to send it anyway",
+            canonical.display()
+        );
+    }
+    let mut globs = globset::GlobSetBuilder::new();
+    for exclude in &host.exclude {
+        // tar wildcards are `*`, `?` and `[..]`; globset also reads braces as
+        // alternation, which would skip files tar archives
+        if let Ok(glob) = globset::Glob::new(&literal_braces(exclude)) {
+            globs.add(glob);
+        }
+    }
+    let globs = globs.build()?;
+    let mut tally = SourceTally {
+        bytes: 0,
+        files: 0,
+        top_level: IndexMap::new(),
+        max_bytes,
+        max_files,
+        globs: &globs,
+    };
+    let mut exceeded = tally.walk(source, source, None, host.copy_links)?;
+    if !exceeded && !host.copy_links {
+        for link in &host.copy_link {
+            // tar skips the link when it, or a directory above it, is excluded
+            let mut prefix = PathBuf::new();
+            let skipped = link.components().any(|part| {
+                prefix.push(part);
+                excluded(&globs, &prefix)
+            });
+            let Ok(target) = fs::canonicalize(source.join(link)) else {
+                continue;
+            };
+            if skipped {
+                continue;
+            }
+            let name = link.to_string_lossy();
+            let name = name.trim_start_matches("./");
+            exceeded = if target.is_dir() {
+                tally.walk(&target, source, Some(name), false)?
+            } else {
+                let len = fs::metadata(&target).map_or(0, |metadata| metadata.len());
+                tally.count(Some(name.to_string()), len, true)
+            };
+            if exceeded {
+                break;
+            }
+        }
+    }
+    if exceeded {
+        tally.top_level.sort_by(|_, a, _, b| b.cmp(a));
+        let largest = tally
+            .top_level
+            .iter()
+            .take(5)
+            .map(|(name, size)| format!("  {name} ({})", bytesize::ByteSize(*size)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "{} holds more than {} or {} files to send to the remote host, which is too large to be a project. \
+             Largest entries so far:\n{largest}\n\
+             Run from your project, pass --source <DIR>, add `exclude` entries (or --exclude) for what should not be sent, or pass --yes to send it all",
+            source.display(),
+            bytesize::ByteSize(max_bytes),
+            max_files,
+        );
+    }
+    Ok(())
+}
+
+impl RemoteHost {
+    /// Reject a source `bootstrap remote` should not archive. Callers run this
+    /// for every selected host before the first connection, so one bad source
+    /// cannot leave other hosts half bootstrapped.
+    pub fn check_source(&self) -> Result<()> {
+        check_source(
+            self,
+            &mise_util::dirs::HOME,
+            MAX_SOURCE_BYTES,
+            MAX_SOURCE_FILES,
+        )
+    }
+}
+
 async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> Result<()> {
+    info!(
+        "{}: uploading {}",
+        session.host.name,
+        session.host.source.display()
+    );
     let temporary = tempfile::tempdir()?;
     let archive = temporary.path().join("source.tar.gz");
     let archive_source = if session.host.copy_links || session.host.copy_link.is_empty() {
@@ -904,8 +1447,8 @@ async fn provision_mise(
     staging: &str,
     project: &str,
     dry_run: bool,
-    artifacts: &mut RemoteArtifactResolver,
-) -> Result<String> {
+    artifacts: &tokio::sync::Mutex<RemoteArtifactResolver>,
+) -> Result<ProvisionedMise> {
     if let Some(remote_mise) = &session.host.remote_mise {
         let remote_mise = resolve_configured_remote_mise(session, remote_mise, project)
             .await
@@ -915,10 +1458,8 @@ async fn provision_mise(
                     session.host.name
                 )
             })?;
-        session
-            .status_async(&[&remote_mise, "version"], false)
-            .await?;
-        return Ok(remote_mise);
+        report_remote_mise_version(session, &remote_mise).await?;
+        return Ok(ProvisionedMise::existing(remote_mise));
     }
     if let Some(command) = &session.host.bootstrap_command {
         if dry_run {
@@ -928,8 +1469,8 @@ async fn provision_mise(
                     session.host.name
                 )
             })?;
-            session.status_async(&[&mise, "version"], false).await?;
-            return Ok(mise);
+            report_remote_mise_version(session, &mise).await?;
+            return Ok(ProvisionedMise::existing(mise));
         }
         let before = discover_remote_mise_candidates(session).await?;
         let before_identities = remote_mise_candidate_identities(session, &before).await;
@@ -945,8 +1486,8 @@ async fn provision_mise(
         let after_identities = remote_mise_candidate_identities(session, &candidates).await;
         let mise =
             select_bootstrapped_mise(&before, &before_identities, &candidates, &after_identities)?;
-        session.status_async(&[&mise, "version"], false).await?;
-        return Ok(mise);
+        report_remote_mise_version(session, &mise).await?;
+        return Ok(ProvisionedMise::existing(mise));
     }
     let binary = if let Some(binary) = &session.host.mise_bin {
         binary.clone()
@@ -969,7 +1510,11 @@ async fn provision_mise(
         if local_incompatibility.is_none() {
             local
         } else {
+            // one download serves every host of the platform, so hosts
+            // running at the same time wait for the first
             artifacts
+                .lock()
+                .await
                 .resolve(&platform, &local)
                 .await
                 .wrap_err_with(|| {
@@ -983,33 +1528,73 @@ async fn provision_mise(
                 })?
         }
     };
-    let remote = match &session.host.install_mise {
+    let (remote, installed) = match &session.host.install_mise {
         // A dry run stays inside the staging directory it already cleans up.
         Some(install_mise) if dry_run => {
             let target = resolve_remote_install_path(session, install_mise).await?;
-            info!("would install mise to {} on {}", target, session.host.name);
-            stage_mise(session, &binary, staging).await?
+            let expected = mise_util::hash::file_hash_sha256(&binary, None)?;
+            if installed_mise_matches(session, &expected, &target).await? {
+                info!(
+                    "{}: mise is already installed at {target}",
+                    session.host.name
+                );
+                (target, None)
+            } else {
+                info!("{}: would install mise to {target}", session.host.name);
+                (stage_mise(session, &binary, staging).await?, None)
+            }
         }
         Some(install_mise) => {
             let target = resolve_remote_install_path(session, install_mise).await?;
-            install_remote_mise(session, &binary, &target).await?;
-            target
+            let wrote = install_remote_mise(session, &binary, &target).await?;
+            (target, Some(wrote))
         }
-        None => stage_mise(session, &binary, staging).await?,
+        None => (stage_mise(session, &binary, staging).await?, None),
     };
-    session.status_async(&[&remote, "version"], false).await.wrap_err_with(|| {
+    report_remote_mise_version(session, &remote).await.wrap_err_with(|| {
         format!(
             "provisioned mise cannot run on remote host '{}'; set mise_bin, remote_mise, or bootstrap_command",
             session.host.name
         )
     })?;
-    if session.host.install_mise.is_some() && !dry_run {
-        warn_when_installed_mise_is_off_login_path(session, &remote).await;
+    Ok(ProvisionedMise {
+        path: remote,
+        installed,
+    })
+}
+
+/// The mise a remote run uses, and whether it came from `install_mise`.
+struct ProvisionedMise {
+    path: String,
+    /// `Some(true)` when this run wrote the `install_mise` executable,
+    /// `Some(false)` when an identical one was already there.
+    installed: Option<bool>,
+}
+
+impl ProvisionedMise {
+    fn existing(path: String) -> Self {
+        Self {
+            path,
+            installed: None,
+        }
     }
-    Ok(remote)
+}
+
+/// Runs `mise version` on the host, printing the answer as the run's progress
+/// line instead of letting the command write it unlabeled.
+async fn report_remote_mise_version(session: &SshSession<'_>, mise: &str) -> Result<()> {
+    let output = session.output_async(&[mise, "version"]).await?;
+    let version = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    info!("{}: using mise {version}", session.host.name);
+    Ok(())
 }
 
 async fn stage_mise(session: &SshSession<'_>, binary: &Path, staging: &str) -> Result<String> {
+    info!("{}: staging mise", session.host.name);
     let remote = format!("{staging}/mise");
     session.upload_executable(binary, &remote).await?;
     Ok(remote)
@@ -1030,18 +1615,21 @@ async fn resolve_remote_install_path(session: &SshSession<'_>, path: &str) -> Re
 
 /// Installs the provisioned executable at a persistent remote path so the host
 /// keeps a usable mise once the staging directory is removed.
-async fn install_remote_mise(session: &SshSession<'_>, binary: &Path, target: &str) -> Result<()> {
+/// Returns whether it wrote the executable; an identical one is left in place.
+async fn install_remote_mise(
+    session: &SshSession<'_>,
+    binary: &Path,
+    target: &str,
+) -> Result<bool> {
     let expected = mise_util::hash::file_hash_sha256(binary, None)?;
-    if remote_executable_sha256(session, target)
-        .await?
-        .is_some_and(|installed| installed == expected)
-    {
+    if installed_mise_matches(session, &expected, target).await? {
         info!(
-            "mise is already installed at {target} on {}",
+            "{}: mise is already installed at {target}",
             session.host.name
         );
-        return Ok(());
+        return Ok(false);
     }
+    info!("{}: installing mise to {target}", session.host.name);
     let file = File::open(binary)
         .wrap_err_with(|| format!("failed to open mise binary {}", binary.display()))?;
     session
@@ -1060,8 +1648,21 @@ async fn install_remote_mise(session: &SshSession<'_>, binary: &Path, target: &s
             session.host.name
         ),
     }
-    info!("installed mise to {target} on {}", session.host.name);
-    Ok(())
+    info!("{}: installed mise to {target}", session.host.name);
+    Ok(true)
+}
+
+/// Whether `target` on the host already holds an executable with the SHA-256
+/// digest `expected`, the check that lets a run, and its dry run, skip the
+/// upload.
+async fn installed_mise_matches(
+    session: &SshSession<'_>,
+    expected: &str,
+    target: &str,
+) -> Result<bool> {
+    Ok(remote_executable_sha256(session, target)
+        .await?
+        .is_some_and(|installed| installed == expected))
 }
 
 /// Writes beside the target and renames, so a replaced executable is never
@@ -1105,15 +1706,17 @@ fn remote_parent_directory(target: &str) -> &str {
     }
 }
 
-/// `None` when the path is missing or the host cannot compute SHA-256, which
-/// only costs an upload that would otherwise have been skipped.
+/// `None` when the path is missing, is not executable, or the host cannot
+/// compute SHA-256, which only costs an upload that would otherwise have been
+/// skipped. A matching file without the execute bit cannot run, so it is
+/// reported as absent and replaced.
 async fn remote_executable_sha256(
     session: &SshSession<'_>,
     target: &str,
 ) -> Result<Option<String>> {
     let script = format!(
         r#"target={}
-if [ ! -f "$target" ]; then
+if [ ! -f "$target" ] || [ ! -x "$target" ]; then
   exit 0
 fi
 if command -v sha256sum >/dev/null 2>&1; then
@@ -1134,28 +1737,173 @@ fi"#,
     Ok(Some(digest.to_ascii_lowercase()))
 }
 
-/// An installed executable is only reachable later when its directory is on the
-/// login PATH, so report that once instead of leaving a silent surprise.
-async fn warn_when_installed_mise_is_off_login_path(session: &SshSession<'_>, target: &str) {
-    let script = format!(
-        r#"case ":$PATH:" in
-  *:{}:*) printf 'yes\n' ;;
-  *) printf 'no\n' ;;
-esac"#,
-        shell_quote(remote_parent_directory(target))
-    );
-    match session.output_async(&["sh", "-lc", &script]).await {
-        Ok(output) if output.trim() == "no" => warn!(
-            "{target} is not on {}'s login PATH; add {} to PATH",
-            session.host.name,
-            remote_parent_directory(target)
-        ),
-        Ok(_) => {}
-        Err(error) => debug!(
-            "failed to read the login PATH on {}: {error:#}",
-            session.host.name
-        ),
+/// An installed executable is only reachable by name when its directory is on
+/// the login PATH. The check reads PATH from the account's own login shell, as
+/// a new terminal or `ssh host mise` would see it, after the bootstrap has
+/// applied any `[dotfiles]` line that adds the directory. mise warns on the run
+/// that writes the executable, with the `[dotfiles]` entry that fixes it, and
+/// stays quiet on later runs that leave it unchanged.
+async fn hint_when_installed_mise_is_off_login_path(
+    session: &SshSession<'_>,
+    provisioned: &ProvisionedMise,
+) {
+    let Some(installed) = provisioned.installed else {
+        return;
+    };
+    let directory = remote_parent_directory(&provisioned.path);
+    let login = match session
+        .output_async(&["sh", "-c", login_shell_path_script()])
+        .await
+    {
+        Ok(output) => parse_login_shell_path(&output),
+        Err(error) => {
+            debug!(
+                "failed to read the login PATH on {}: {error:#}",
+                session.host.name
+            );
+            return;
+        }
+    };
+    let Some(login) = login else {
+        debug!("{} did not report its login PATH", session.host.name);
+        return;
+    };
+    if login.contains(directory) {
+        return;
     }
+    let message = format!(
+        "{} is not on {}'s login PATH, so `mise` by name does not find it there",
+        provisioned.path, session.host.name
+    );
+    if installed {
+        warn!("{message}; {}", login_path_hint(&login, directory));
+    } else {
+        debug!("{message}");
+    }
+}
+
+/// Prints the login shell's name, home and PATH on marked lines, so output a
+/// startup file prints cannot be mistaken for them. `printf "%s" "$PATH"`
+/// joins PATH with `:` in fish too. HOME and PATH come first, so a shell that
+/// stops on an optional variable still reports them. Unknown shells fall back to `sh`.
+fn login_shell_path_script() -> &'static str {
+    r#"shell=${SHELL:-/bin/sh}
+case "${shell##*/}" in
+  sh | bash | zsh | dash | ksh | fish) ;;
+  *) shell=/bin/sh ;;
+esac
+printf 'mise-login-shell:%s\n' "${shell##*/}"
+# bash reads only the first of these that exists, so name that one
+for file in .bash_profile .bash_login .profile; do
+  if [ -f "$HOME/$file" ]; then
+    printf 'mise-login-bash-file:%s\n' "$file"
+    break
+  fi
+done
+# a startup file may `set -u`, so read the optional variables unset-safe;
+# fish has no `${NAME:-}`, but an unset variable is empty there
+case "${shell##*/}" in
+  fish) optional='"$ZDOTDIR"' xdg='"$XDG_CONFIG_HOME"' ;;
+  *) optional='"${ZDOTDIR:-}"' xdg='"${XDG_CONFIG_HOME:-}"' ;;
+esac
+"$shell" -l -c "printf 'mise-login-home:%s\\n' \"\$HOME\"; printf 'mise-login-path:%s\\n' \"\$PATH\"; printf 'mise-login-zdotdir:%s\\n' $optional; printf 'mise-login-xdg-config:%s\\n' $xdg" </dev/null"#
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LoginShellPath {
+    shell: String,
+    /// The startup file a bash login shell reads, relative to the home directory.
+    bash_file: Option<String>,
+    /// Where zsh reads its startup files when that is not the home directory.
+    zdotdir: Option<String>,
+    /// fish's config directory parent when it is not `~/.config`.
+    xdg_config_home: Option<String>,
+    home: Option<String>,
+    path: String,
+}
+
+impl LoginShellPath {
+    fn contains(&self, directory: &str) -> bool {
+        let directory = directory.trim_end_matches('/');
+        self.path
+            .split(':')
+            .any(|entry| !entry.is_empty() && entry.trim_end_matches('/') == directory)
+    }
+}
+
+fn parse_login_shell_path(output: &str) -> Option<LoginShellPath> {
+    let marked = |marker: &str| {
+        output
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(marker))
+            .map(str::to_string)
+    };
+    Some(LoginShellPath {
+        shell: marked("mise-login-shell:")?,
+        bash_file: marked("mise-login-bash-file:"),
+        zdotdir: marked("mise-login-zdotdir:").filter(|dir| !dir.is_empty()),
+        xdg_config_home: marked("mise-login-xdg-config:").filter(|dir| !dir.is_empty()),
+        home: marked("mise-login-home:").filter(|home| home.starts_with('/') && home.len() > 1),
+        path: marked("mise-login-path:")?,
+    })
+}
+
+/// The `[dotfiles]` line entry, in the startup file the login shell reads,
+/// that puts `directory` on PATH. A directory under the home directory is
+/// written relative to `$HOME`, so the entry also works for other accounts.
+fn login_path_hint(login: &LoginShellPath, directory: &str) -> String {
+    let generic = format!("add {directory} to PATH in the login shell's startup file");
+    // The line goes inside a TOML literal string and a double-quoted shell
+    // word, where a `$` the path already holds would expand.
+    if directory.contains(['\'', '"', '`', '\\', '$']) {
+        return generic;
+    }
+    let home = login.home.as_deref().map(|home| home.trim_end_matches('/'));
+    // a startup directory the hint cannot name with `~/` gets the plain advice
+    let moved = |dir: Option<&str>, default: &str| {
+        dir.is_some_and(|dir| {
+            Some(dir.trim_end_matches('/').to_string())
+                != home.map(|home| format!("{home}{default}"))
+        })
+    };
+    match login.shell.as_str() {
+        "zsh" if moved(login.zdotdir.as_deref(), "") => return generic,
+        "fish" if moved(login.xdg_config_home.as_deref(), "/.config") => return generic,
+        _ => {}
+    }
+    let in_home = login.home.as_deref().and_then(|home| {
+        let rest = directory.strip_prefix(home.trim_end_matches('/'))?;
+        rest.starts_with('/').then(|| format!("$HOME{rest}"))
+    });
+    let shown = in_home.as_deref().unwrap_or(directory);
+    let (file, line, position) = match login.shell.as_str() {
+        // ~/.zshenv runs before ~/.zprofile and ~/.zshrc, where
+        // [bootstrap.mise_shell_activate] calls mise by name
+        "zsh" => ("~/.zshenv", format!(r#"export PATH="{shown}:$PATH""#), ""),
+        "bash" => (
+            match login.bash_file.as_deref() {
+                Some(".bash_login") => "~/.bash_login",
+                Some(".profile") => "~/.profile",
+                _ => "~/.bash_profile",
+            },
+            format!(r#"export PATH="{shown}:$PATH""#),
+            r#", position = "prepend""#,
+        ),
+        "fish" => (
+            "~/.config/fish/config.fish",
+            format!(r#"fish_add_path --path "{shown}""#),
+            r#", position = "prepend""#,
+        ),
+        _ => (
+            "~/.profile",
+            format!(r#"export PATH="{shown}:$PATH""#),
+            r#", position = "prepend""#,
+        ),
+    };
+    format!(
+        "{generic}, for example with this entry in the bootstrap config:\n[dotfiles]\n\"{file}/mise-path\" = {{ line = '{line}'{position} }}"
+    )
 }
 
 async fn resolve_remote_mise(session: &SshSession<'_>) -> Result<String> {
@@ -1469,7 +2217,21 @@ impl RemoteArtifactResolver {
             return Ok(path.clone());
         }
         self.ensure_official_local(local).await?;
-        let checksum = self.manifest().await?.checksum(&asset)?.to_string();
+        let checksum = self
+            .manifest()
+            .await?
+            .checksum(&asset)
+            .wrap_err_with(|| {
+                if platform.os == "freebsd" {
+                    format!(
+                        "FreeBSD builds are best-effort and mise {} shipped without one; set mise_bin, remote_mise, or bootstrap_command",
+                        MISE_VERSION.as_str()
+                    )
+                } else {
+                    format!("no official mise release artifact named {asset}")
+                }
+            })?
+            .to_string();
         if self.directory.is_none() {
             self.directory = Some(tempfile::tempdir()?);
         }
@@ -1587,6 +2349,14 @@ fn release_asset_name(os: &str, arch: &str, libc: Option<LibcFlavor>) -> Result<
             Some(LibcFlavor::Musl) => format!("linux-{release_arch}-musl"),
             None => bail!("Linux release targets require a detected libc family"),
         },
+        // Best-effort release target: only x86_64 is built, and a release
+        // whose FreeBSD build failed has no such artifact.
+        "freebsd" if arch == "x86_64" => {
+            if libc.is_some() {
+                bail!("FreeBSD release targets cannot declare a libc family");
+            }
+            format!("freebsd-{release_arch}")
+        }
         _ => {
             bail!(
                 "mise {} has no official precompiled artifact for {os}/{arch}; set mise_bin, remote_mise, or bootstrap_command",
@@ -1603,7 +2373,7 @@ fn official_release_assets(os: &str, arch: &str) -> Result<Vec<String>> {
             .into_iter()
             .map(|libc| release_asset_name(os, arch, Some(libc)))
             .collect(),
-        "macos" => Ok(vec![release_asset_name(os, arch, None)?]),
+        "macos" | "freebsd" => Ok(vec![release_asset_name(os, arch, None)?]),
         "windows" => {
             let release_arch = match arch {
                 "x86_64" => "x64",
@@ -1953,16 +2723,26 @@ fn parse_libc_flavor(output: &str) -> Option<LibcFlavor> {
     }
 }
 
-struct SshSession<'a> {
-    relay: bool,
-    ssh: PathBuf,
-    host: &'a RemoteHost,
-    connect_timeout: u16,
-    control_path: Option<PathBuf>,
+pub(crate) struct SshSession<'a> {
+    pub(crate) relay: bool,
+    pub(crate) ssh: PathBuf,
+    pub(crate) host: &'a RemoteHost,
+    pub(crate) connect_timeout: u16,
+    pub(crate) control_path: Option<PathBuf>,
+    /// Prefix every line of a command's output with this, and never give the
+    /// host the terminal: other hosts may be writing to it too
+    pub(crate) prefix: Option<String>,
+    /// OpenSSH `BatchMode` even with someone at the terminal
+    pub(crate) batch_mode: bool,
 }
 
 impl SshSession<'_> {
     async fn status_async(&self, remote_argv: &[&str], tty: bool) -> Result<()> {
+        if let Some(prefix) = &self.prefix {
+            return self
+                .prefixed_status_async(remote_argv, prefix, Stdio::null())
+                .await;
+        }
         let mut command = tokio::process::Command::new(&self.ssh);
         command.args(self.args(tty, remote_argv)).kill_on_drop(true);
         #[cfg(unix)]
@@ -1974,7 +2754,50 @@ impl SshSession<'_> {
         }
         Ok(())
     }
-    fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+    /// [`Self::status_async`] with no terminal and `stdin` as input, each
+    /// output line prefixed.
+    async fn prefixed_status_async(
+        &self,
+        remote_argv: &[&str],
+        prefix: &str,
+        stdin: Stdio,
+    ) -> Result<()> {
+        use super::remote_fleet::{Stream, copy_prefixed};
+        let mut child = tokio::process::Command::new(&self.ssh)
+            .args(self.args(false, remote_argv))
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        // the first error returns at once, and dropping the child kills it,
+        // so a host whose output cannot be written does not keep its slot
+        let ((), (), status) = tokio::try_join!(
+            copy_prefixed(stdout, prefix, Stream::Stdout),
+            copy_prefixed(stderr, prefix, Stream::Stderr),
+            child.wait(),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            if let Some(signal) = status.signal() {
+                return Err(mise_util::exit::request(128 + signal));
+            }
+        }
+        if !status.success() {
+            return Err(mise_util::exit::request(status.code().unwrap_or(255)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn args(&self, tty: bool, remote_argv: &[&str]) -> Vec<String> {
+        self.args_for_command(tty, shell_words::join(remote_argv))
+    }
+
+    /// [`Self::args`] with the remote command line already written.
+    pub(crate) fn args_for_command(&self, tty: bool, command: String) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             format!("ConnectTimeout={}", self.connect_timeout),
@@ -1997,11 +2820,15 @@ impl SshSession<'_> {
                 format!("ControlPath={}", control_path.display()),
             ]);
         }
-        if !console::user_attended_stderr() {
+        if self.batch_mode || !console::user_attended_stderr() {
             args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
         }
         if tty && console::user_attended_stderr() {
             args.push("-tt".to_string());
+        } else {
+            // even when the SSH config says `RequestTTY force`: a terminal on
+            // the host would merge its output streams
+            args.push("-T".to_string());
         }
         if let Some(port) = self.host.port {
             args.extend(["-p".to_string(), port.to_string()]);
@@ -2014,24 +2841,87 @@ impl SshSession<'_> {
             args.extend(["-o".to_string(), option.clone()]);
         }
         args.push(self.host.destination());
-        args.push(shell_words::join(remote_argv));
+        args.push(command);
         args
     }
 
+    /// Run a remote command and return its stdout. Every caller expects a
+    /// short answer (a path, a version, a platform), so each stream is read
+    /// only up to [`Self::OUTPUT_LIMIT`]: a host that keeps writing ends the
+    /// command with an error instead of filling memory.
     async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
         let args = self.args(false, remote_argv);
-        info!("$ {} {}", self.ssh.display(), shell_words::join(&args));
-        let output = tokio::process::Command::new(&self.ssh)
+        let shown = self.shown(&args);
+        debug!("$ {shown}");
+        let mut child = tokio::process::Command::new(&self.ssh)
             .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await?;
-        checked_output(output, &self.host.name)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        // a stream over the limit fails its reader, which ends the join at
+        // once, even while the other stream is still open; returning drops the
+        // child, which kills it
+        let (stdout, stderr) = tokio::try_join!(
+            self.read_limited(stdout, Self::OUTPUT_LIMIT),
+            self.read_limited(stderr, Self::OUTPUT_LIMIT),
+        )?;
+        let status = child.wait().await?;
+        checked_output(
+            Output {
+                status,
+                stdout,
+                stderr,
+            },
+            &self.host.name,
+            &shown,
+        )
+    }
+
+    /// The SSH command line as `-v` prints it. Internal commands are only
+    /// shown at debug level, and in the error when one fails.
+    fn shown(&self, args: &[String]) -> String {
+        format!("{} {}", self.ssh.display(), shell_words::join(args))
+    }
+
+    const OUTPUT_LIMIT: u64 = 1024 * 1024;
+
+    /// Read `reader` to its end, failing as soon as it has given more than
+    /// `limit` bytes.
+    async fn read_limited(
+        &self,
+        reader: impl tokio::io::AsyncRead + Unpin,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::new();
+        reader.take(limit + 1).read_to_end(&mut buf).await?;
+        if buf.len() as u64 > limit {
+            bail!(
+                "remote command on '{}' wrote more than {limit} bytes of output",
+                self.host.name
+            );
+        }
+        Ok(buf)
     }
 
     async fn status_with_stdin_async(&self, remote_argv: &[&str], input: File) -> Result<()> {
         let args = self.args(false, remote_argv);
-        info!("$ {} {}", self.ssh.display(), shell_words::join(&args));
+        let shown = self.shown(&args);
+        debug!("$ {shown}");
+        if let Some(prefix) = &self.prefix {
+            // with other hosts on the screen, a remote error (from `tar`, say)
+            // must say which host it came from
+            return self
+                .prefixed_status_async(remote_argv, prefix, Stdio::from(input))
+                .await
+                .wrap_err_with(|| {
+                    format!("remote upload to '{}' failed\n$ {shown}", self.host.name)
+                });
+        }
         let status = tokio::process::Command::new(&self.ssh)
             .args(args)
             .stdin(Stdio::from(input))
@@ -2039,7 +2929,10 @@ impl SshSession<'_> {
             .status()
             .await?;
         if !status.success() {
-            bail!("remote upload to '{}' failed with {status}", self.host.name);
+            bail!(
+                "remote upload to '{}' failed with {status}\n$ {shown}",
+                self.host.name
+            );
         }
         Ok(())
     }
@@ -2101,11 +2994,11 @@ impl SshSession<'_> {
     }
 }
 
-fn checked_output(output: Output, name: &str) -> Result<String> {
+fn checked_output(output: Output, name: &str, shown: &str) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "remote command on '{name}' failed with {}: {}",
+            "remote command on '{name}' failed with {}: {}\n$ {shown}",
             output.status,
             stderr.trim()
         );
@@ -2134,7 +3027,7 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_ssh_atom(kind: &str, value: &str) -> Result<()> {
     validate_value(kind, value)?;
     if value.starts_with('-') || value.chars().any(char::is_whitespace) {
         bail!("invalid remote {kind}: {value}");
@@ -2149,11 +3042,20 @@ fn validate_value(kind: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The remote host prints the staging directory, and the path then goes into
+/// remote shell commands and into the socket paths of OpenSSH's `-R`, which
+/// expands `${VAR}` from mise's own environment and `%` tokens. So only the
+/// characters `mktemp` writes are accepted after the fixed prefix.
 fn validate_staging_path(path: &str) -> Result<()> {
-    if !path.starts_with("/tmp/mise-bootstrap.")
-        || path["/tmp/mise-bootstrap.".len()..].is_empty()
-        || path.chars().any(char::is_whitespace)
-    {
+    let plain = path
+        .strip_prefix("/tmp/mise-bootstrap.")
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        });
+    if !plain {
         bail!("remote mktemp returned an unsafe staging path: {path:?}");
     }
     Ok(())
@@ -2264,6 +3166,250 @@ fn dedupe_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_shell_path_takes_the_last_marked_lines() {
+        let output = "motd mise-login-path:/fake\nmise-login-shell:zsh\nmise-login-path:/early\nmise-login-home:/Users/admin\nmise-login-path:/usr/bin:/Users/admin/.local/bin/\n";
+        let login = parse_login_shell_path(output).unwrap();
+        assert_eq!(login.shell, "zsh");
+        assert_eq!(login.home.as_deref(), Some("/Users/admin"));
+        assert!(login.contains("/Users/admin/.local/bin"));
+        assert!(!login.contains("/Users/admin"));
+        assert_eq!(parse_login_shell_path("mise-login-shell:zsh\n"), None);
+    }
+
+    #[test]
+    fn login_path_hint_names_the_login_shells_startup_file() {
+        let login = |shell: &str, bash_file: Option<&str>| LoginShellPath {
+            shell: shell.to_string(),
+            bash_file: bash_file.map(str::to_string),
+            zdotdir: None,
+            xdg_config_home: None,
+            home: Some("/Users/admin".to_string()),
+            path: "/usr/bin:/bin".to_string(),
+        };
+        let directory = "/Users/admin/.local/bin";
+        let zsh = login_path_hint(&login("zsh", None), directory);
+        assert!(
+            zsh.contains(
+                r#""~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }"#
+            ),
+            "{zsh}"
+        );
+        let bash = login_path_hint(&login("bash", Some(".profile")), directory);
+        assert!(bash.contains(r#""~/.profile/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"', position = "prepend" }"#), "{bash}");
+        let bash = login_path_hint(&login("bash", None), directory);
+        assert!(bash.contains(r#""~/.bash_profile/mise-path""#), "{bash}");
+        let fish = login_path_hint(&login("fish", None), directory);
+        assert!(
+            fish.contains(r#"line = 'fish_add_path --path "$HOME/.local/bin"'"#),
+            "{fish}"
+        );
+        let outside = login_path_hint(&login("sh", None), "/opt/mise bin");
+        assert!(
+            outside.contains(
+                r#""~/.profile/mise-path" = { line = 'export PATH="/opt/mise bin:$PATH"'"#
+            ),
+            "{outside}"
+        );
+        // a value the entry cannot quote gets the plain advice
+        let quoted = login_path_hint(&login("zsh", None), "/opt/it's");
+        assert_eq!(
+            quoted,
+            "add /opt/it's to PATH in the login shell's startup file"
+        );
+    }
+
+    fn source_host(source: &Path, excludes: &[&str]) -> Result<RemoteHost> {
+        let excludes: Vec<String> = excludes.iter().map(|e| e.to_string()).collect();
+        ad_hoc_host("example.test", source.to_path_buf(), &excludes)
+    }
+
+    /// A host that answers a short question with endless output must not
+    /// make mise hold all of it; a normal answer still comes through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_output_is_read_up_to_a_limit() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let host = source_host(temp.path(), &[])?;
+        let ssh = temp.path().join("ssh");
+        let session = SshSession {
+            relay: false,
+            ssh: ssh.clone(),
+            host: &host,
+            connect_timeout: 5,
+            control_path: None,
+            prefix: None,
+            batch_mode: false,
+        };
+        for (script, limit_hit) in [
+            ("head -c 3000000 /dev/zero", true),
+            ("head -c 3000000 /dev/zero >&2", true),
+            // the other stream stays open: the limit must still end it
+            ("head -c 3000000 /dev/zero\nexec sleep 60 >/dev/null", true),
+            (
+                "head -c 3000000 /dev/zero >&2\nexec sleep 60 2>/dev/null",
+                true,
+            ),
+            ("echo /home/me", false),
+        ] {
+            fs::write(&ssh, format!("#!/bin/sh\n{script}\n"))?;
+            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                session.output_async(&["true"]),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{script}: still waiting after the limit"));
+            if limit_hit {
+                let err = result.expect_err(script).to_string();
+                assert!(err.contains("more than 1048576 bytes"), "{script}: {err}");
+            } else {
+                assert_eq!(result?, "/home/me\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_braces_leaves_bracket_expressions_alone() {
+        assert_eq!(literal_braces("{a,b}"), "[{]a,b[}]");
+        assert_eq!(literal_braces("[{]cache"), "[{]cache");
+        assert_eq!(literal_braces("[!}]x{"), "[!}]x[{]");
+        assert_eq!(literal_braces("[]{]{"), "[]{][{]");
+        assert_eq!(literal_braces("\\{x"), "\\{x");
+        assert_eq!(literal_braces("plain*"), "plain*");
+    }
+
+    #[test]
+    fn check_source_refuses_home_and_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let host = source_host(temp.path(), &[])?;
+        let err = check_source(&host, temp.path(), u64::MAX, u64::MAX).unwrap_err();
+        assert!(err.to_string().contains("not a project directory"), "{err}");
+        let host = source_host(Path::new("/"), &[])?;
+        let err = check_source(&host, temp.path(), u64::MAX, u64::MAX).unwrap_err();
+        assert!(err.to_string().contains("not a project directory"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn check_source_stops_at_the_size_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("cache"))?;
+        fs::create_dir_all(source.join("src"))?;
+        fs::write(source.join("cache/blob"), vec![0u8; 4096])?;
+        fs::write(source.join("src/main.rs"), "fn main() {}")?;
+
+        let host = source_host(&source, &[])?;
+        let message = check_source(&host, &home, 1024, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("too large"), "{message}");
+        assert!(message.contains("cache"), "{message}");
+        let err = check_source(&host, &home, u64::MAX, 1).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn check_source_excludes_like_tar() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("cache"))?;
+        fs::create_dir_all(source.join("vendor/cache"))?;
+        fs::write(source.join("cache/blob"), vec![0u8; 4096])?;
+        fs::write(source.join("vendor/cache/blob"), vec![0u8; 4096])?;
+        fs::write(source.join("main.rs"), "fn main() {}")?;
+
+        // a bare name matches at any depth; `./name` and `a/b` match as tar does
+        for excludes in [
+            vec!["cache"],
+            vec!["./cache", "vendor/cache"],
+            vec!["cache/blob"],
+            vec!["*/blob", "blob"],
+        ] {
+            let host = source_host(&source, &excludes)?;
+            check_source(&host, &home, 1024, 100)
+                .map_err(|err| eyre!("exclude {excludes:?} was not honored: {err}"))?;
+        }
+        // braces are literal for tar, so this excludes nothing
+        let host = source_host(&source, &["{cache,vendor}"])?;
+        assert!(check_source(&host, &home, 1024, 100).is_err());
+        // `./cache` is anchored at the source, so the nested copy still counts
+        let host = source_host(&source, &["./cache"])?;
+        assert!(check_source(&host, &home, 1024, 100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_source_counts_linked_directories_the_archive_will_hold() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let source = temp.path().join("source");
+        let shared = temp.path().join("shared");
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&shared)?;
+        fs::write(shared.join("blob"), vec![0u8; 4096])?;
+        fs::write(source.join("main.rs"), "fn main() {}")?;
+        symlink(&shared, source.join("shared"))?;
+
+        // an ordinary link is archived as a link
+        let host = source_host(&source, &[])?;
+        check_source(&host, &home, 1024, 100)?;
+
+        let mut host = source_host(&source, &[])?;
+        host.copy_link = vec![PathBuf::from("shared")];
+        let message = check_source(&host, &home, 1024, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("shared"), "{message}");
+
+        let mut host = source_host(&source, &[])?;
+        host.copy_links = true;
+        assert!(check_source(&host, &home, 1024, 100).is_err());
+
+        // an exclude of the selected link itself skips it
+        let mut host = source_host(&source, &["shared"])?;
+        host.copy_link = vec![PathBuf::from("shared")];
+        check_source(&host, &home, 1024, 100)?;
+
+        // an exclude still applies to the copied directory
+        let mut host = source_host(&source, &["shared"])?;
+        host.copy_links = true;
+        check_source(&host, &home, 1024, 100)?;
+
+        // a linked file counts too, in place of the link itself
+        fs::write(temp.path().join("big.bin"), vec![0u8; 4096])?;
+        symlink(temp.path().join("big.bin"), source.join("big"))?;
+        // main.rs and the big link are two files; the target replaces the link
+        let mut host = source_host(&source, &["shared"])?;
+        host.copy_link = vec![PathBuf::from("big")];
+        check_source(&host, &home, 1 << 20, 2)?;
+        let mut host = source_host(&source, &["shared"])?;
+        host.copy_link = vec![PathBuf::from("big")];
+        let message = check_source(&host, &home, 1024, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("big"), "{message}");
+
+        // an excluded broken link is not an error
+        symlink(temp.path().join("missing"), source.join("dead"))?;
+        let mut host = source_host(&source, &["shared", "big", "dead"])?;
+        host.copy_links = true;
+        check_source(&host, &home, 1 << 20, 100)?;
+        let mut host = source_host(&source, &["shared", "big"])?;
+        host.copy_links = true;
+        assert!(check_source(&host, &home, 1 << 20, 100).is_err());
+        Ok(())
+    }
 
     #[test]
     #[cfg(unix)]
@@ -2442,6 +3588,17 @@ mod tests {
     }
 
     #[test]
+    fn vars_keep_toml_datetimes_as_text() {
+        let table: toml::Table =
+            toml::from_str("day = 2026-11-28\nlist = [1, { at = 07:30:00 }]").unwrap();
+        let json = toml_to_json(toml::Value::Table(table));
+        assert_eq!(
+            json,
+            serde_json::json!({ "day": "2026-11-28", "list": [1, { "at": "07:30:00" }] })
+        );
+    }
+
+    #[test]
     fn parses_ad_hoc_destinations() {
         let source = std::env::current_dir().unwrap();
         let host = ad_hoc_host("ubuntu@example.com", source, &[]).unwrap();
@@ -2473,6 +3630,47 @@ mod tests {
         assert!(validate_staging_path("/tmp/mise-bootstrap.").is_err());
         assert!(validate_staging_path("/tmp/other").is_err());
         assert!(validate_staging_path("/tmp/mise-bootstrap.a b").is_err());
+        assert!(validate_staging_path("/tmp/mise-bootstrap.Ab-1_2.x").is_ok());
+        // ssh expands these in a forwarded socket path, the shell in commands.
+        for suffix in [
+            "${GITHUB_TOKEN}",
+            "$HOME",
+            "%d",
+            "a%%b",
+            "a:b",
+            "a\\b",
+            "[a]",
+            "a/../b",
+            "a\nb",
+            "a;b",
+            "a'b",
+        ] {
+            let path = format!("/tmp/mise-bootstrap.{suffix}");
+            assert!(validate_staging_path(&path).is_err(), "{path:?}");
+        }
+    }
+
+    /// Runs the real script: the staging directory, which is the working
+    /// directory of every hook and task, must be private to the SSH user.
+    #[test]
+    #[cfg(unix)]
+    fn staging_directory_is_private_to_the_ssh_user() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(staging_creation_script())
+            .output()?;
+        assert!(output.status.success(), "{}", combined_output(&output));
+        let staging = String::from_utf8(output.stdout)?.trim().to_string();
+        validate_staging_path(&staging)?;
+        let metadata = fs::metadata(&staging);
+        fs::remove_dir(&staging)?;
+        let metadata = metadata?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        let own = tempfile::NamedTempFile::new()?;
+        assert_eq!(metadata.uid(), own.as_file().metadata()?.uid());
+        Ok(())
     }
 
     #[test]
@@ -2725,7 +3923,12 @@ mod tests {
             format!("mise-v{version}-macos-arm64")
         );
         assert!(release_asset_name("linux", "riscv64", Some(LibcFlavor::Glibc)).is_err());
-        assert!(release_asset_name("freebsd", "x86_64", None).is_err());
+        assert_eq!(
+            release_asset_name("freebsd", "x86_64", None).unwrap(),
+            format!("mise-v{version}-freebsd-x64")
+        );
+        assert!(release_asset_name("freebsd", "aarch64", None).is_err());
+        assert!(release_asset_name("freebsd", "x86_64", Some(LibcFlavor::Glibc)).is_err());
         assert!(release_asset_name("linux", "x86_64", None).is_err());
     }
 
@@ -2770,6 +3973,14 @@ mod tests {
             }
         );
         assert!(parse_remote_platform("Linux\nx86_64\nunknown\n").is_err());
+        assert_eq!(
+            parse_remote_platform("FreeBSD\namd64\nnone\n").unwrap(),
+            RemotePlatform {
+                os: "freebsd".to_string(),
+                arch: "x86_64".to_string(),
+                libc: None,
+            }
+        );
         assert!(parse_remote_platform("Linux\nx86_64\n").is_err());
         assert!(parse_remote_platform("Darwin\narm64\nnone\nextra\n").is_err());
     }

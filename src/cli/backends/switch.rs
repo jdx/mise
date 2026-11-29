@@ -82,7 +82,7 @@ impl BackendsSwitch {
             );
         }
 
-        let missing = self.switch(switches).await?;
+        let missing = Box::pin(self.switch(switches)).await?;
         if !missing.is_empty() {
             bail!(
                 "did not switch {}: the entry is not in that lockfile yet (a legacy monorepo lockfile, for example); run `mise lock` first",
@@ -298,12 +298,16 @@ impl BackendsSwitch {
                 .iter()
                 .map(|short| ToolArg::from_str(short))
                 .collect::<Result<Vec<_>>>()?;
-            Lock {
-                platform: platforms,
-                lockfiles: Some(BTreeSet::from([path.clone()])),
-                ..self.lock(tool)
-            }
-            .run()
+            // Boxed: the `mise lock` future is deep enough that laying it out
+            // inline in this one overflows rustc's query depth on Windows.
+            Box::pin(
+                Lock {
+                    platform: platforms,
+                    lockfiles: Some(BTreeSet::from([path.clone()])),
+                    ..self.lock(tool)
+                }
+                .run(),
+            )
             .await?;
         }
         let missing = needs_platforms
@@ -342,6 +346,7 @@ impl BackendsSwitch {
             minimum_release_age: None,
             upgrade: false,
             sidecars: false,
+            check: false,
             lockfiles: None,
         }
     }
@@ -511,8 +516,9 @@ impl BackendsSwitch {
             ..Default::default()
         };
         let mut ts = config.get_toolset().await?.clone();
-        ts.install_all_versions(&mut config, requests, &opts)
-            .await?;
+        // Boxed like the relock: installing locks the new versions, and that
+        // future laid out inline overflows rustc's query depth on Windows.
+        Box::pin(ts.install_all_versions(&mut config, requests, &opts)).await?;
         Ok(())
     }
 }

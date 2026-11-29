@@ -28,11 +28,13 @@ use crate::config::config_file::{
 use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
 use crate::config::tracking::Tracker;
 use crate::env::{MISE_DEFAULT_CONFIG_FILENAME, MISE_DEFAULT_TOOL_VERSIONS_FILENAME};
+use crate::errors::Untrusted;
 use crate::file::display_path;
 use crate::remote_source::RemoteSource;
 use crate::shorthands::{Shorthands, get_shorthands};
 use crate::task::task_file_providers::{
-    OCI_INCLUDE_PREFIX, TaskFileArtifact, TaskFileProvidersBuilder, validate_remote_git_path,
+    OCI_INCLUDE_PREFIX, TaskFileArtifact, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
+    validate_remote_git_path,
 };
 use crate::task::task_sources::TaskOutputs;
 use crate::task::{
@@ -75,6 +77,36 @@ pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
 
 type AliasMap = IndexMap<String, Alias>;
 pub type ConfigMap = IndexMap<PathBuf, Arc<dyn ConfigFile>>;
+
+/// `warn!` for a problem with a tracked config or stub: see [`report_tracked_problem`].
+macro_rules! tracked_warn {
+    ($($arg:tt)*) => {
+        $crate::config::report_tracked_problem(&format!($($arg)*))
+    };
+}
+pub(crate) use tracked_warn;
+
+/// Whether the config root of the config at `path` sets `tool_config.locked`,
+/// looking the root up among `config_files`. Callers that load more configs
+/// than [`Config`] does, such as the sibling configs of a monorepo lockfile,
+/// pass that larger map.
+pub fn tool_config_locked_in(config_files: &ConfigMap, path: &Path) -> bool {
+    if is_override_config(path) {
+        return false;
+    }
+    let Some(root) = config_files.get(path).map(|cf| cf.config_root()) else {
+        return false;
+    };
+    // The global config root defaults to $HOME, which can also be the
+    // config_root of a local config stored directly in $HOME. Keep those
+    // conceptual roots separate even when their path values coincide.
+    let is_global = is_global_config(path);
+    config_files.values().any(|cf| {
+        is_global_config(cf.get_path()) == is_global
+            && cf.config_root() == root
+            && cf.tool_config().locked
+    })
+}
 pub(crate) type EnvWithSources = IndexMap<String, (String, PathBuf)>;
 type RemoteTaskIncludeKey = (String, Option<String>);
 type RemoteTaskIncludeArtifacts = DashMap<RemoteTaskIncludeKey, Arc<OnceCell<TaskFileArtifact>>>;
@@ -158,7 +190,11 @@ pub struct Config {
     pub repo_urls: HashMap<String, String>,
     pub vars: IndexMap<String, String>,
     pub tera_ctx: tera::Context,
-    pub shorthands: Shorthands,
+    /// Built on first use by [`Self::shorthands`]: most configs never read it.
+    shorthands: std::sync::OnceLock<Shorthands>,
+    /// The settings in effect at load, so a lazily built map matches them even
+    /// if settings are rebuilt later.
+    shorthands_settings: Arc<Settings>,
     pub shell_aliases: EnvWithSources,
     /// Files accessed by tera template functions (read_file, hash_file, etc.)
     /// during shell alias template rendering, used to watch for changes in hook-env.
@@ -182,6 +218,10 @@ pub struct Config {
     /// lookups ask for them hundreds of times per invocation, so derive once
     /// per config.
     lockfile_discovery: std::sync::OnceLock<Arc<crate::lockfile::LockfileDiscovery>>,
+    /// [`Self::monorepo_lockfile_root`], derived once. Finding the monorepo
+    /// config globs every `conf.d` directory, and lockfile lookups ask for
+    /// the root once or more per tool.
+    monorepo_lockfile_root: std::sync::OnceLock<Option<PathBuf>>,
 }
 
 pub use mise_config::alias::Alias;
@@ -215,11 +255,7 @@ impl Config {
     /// Whether invocation-wide locked mode applies to a tool's config scope.
     /// Sources outside configuration files remain locked because they have no
     /// scope that can be excluded.
-    pub(crate) fn invocation_locked_for(
-        &self,
-        source: &ToolSource,
-        invocation_locked: bool,
-    ) -> bool {
+    pub fn invocation_locked_for(&self, source: &ToolSource, invocation_locked: bool) -> bool {
         if !invocation_locked {
             return false;
         }
@@ -247,21 +283,7 @@ impl Config {
         let (ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path)) = source else {
             return false;
         };
-        if is_override_config(path) {
-            return false;
-        }
-        let Some(root) = self.config_files.get(path).map(|cf| cf.config_root()) else {
-            return false;
-        };
-        // The global config root defaults to $HOME, which can also be the
-        // config_root of a local config stored directly in $HOME. Keep those
-        // conceptual roots separate even when their path values coincide.
-        let is_global = is_global_config(path);
-        self.config_files.values().any(|cf| {
-            is_global_config(cf.get_path()) == is_global
-                && cf.config_root() == root
-                && cf.tool_config().locked
-        })
+        tool_config_locked_in(&self.config_files, path)
     }
 
     pub async fn get() -> Result<Arc<Self>> {
@@ -318,6 +340,7 @@ impl Config {
             env: OnceCell::new(),
             env_with_sources: OnceCell::new(),
             shorthands: self.shorthands.clone(),
+            shorthands_settings: self.shorthands_settings.clone(),
             hooks: OnceCell::new(),
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
@@ -333,6 +356,7 @@ impl Config {
             vars: self.vars.clone(),
             vars_results: OnceCell::new(),
             lockfile_discovery: Default::default(),
+            monorepo_lockfile_root: Default::default(),
         })
     }
 
@@ -388,7 +412,8 @@ impl Config {
             bootstrap_dry_run_unresolved_vars: Default::default(),
             env: OnceCell::new(),
             env_with_sources: OnceCell::new(),
-            shorthands: get_shorthands(&Settings::get()),
+            shorthands: Default::default(),
+            shorthands_settings: Settings::get(),
             hooks: OnceCell::new(),
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
@@ -404,6 +429,7 @@ impl Config {
             vars: Default::default(),
             vars_results: OnceCell::new(),
             lockfile_discovery: Default::default(),
+            monorepo_lockfile_root: Default::default(),
         };
         let vars_config = Arc::new(Self {
             tera_ctx: config.tera_ctx.clone(),
@@ -413,6 +439,7 @@ impl Config {
             env: OnceCell::new(),
             env_with_sources: OnceCell::new(),
             shorthands: config.shorthands.clone(),
+            shorthands_settings: config.shorthands_settings.clone(),
             hooks: OnceCell::new(),
             tasks_cache: Arc::new(DashMap::new()),
             workspace_project_graph_cache: Mutex::new(None),
@@ -428,6 +455,7 @@ impl Config {
             vars: config.vars.clone(),
             vars_results: OnceCell::new(),
             lockfile_discovery: Default::default(),
+            monorepo_lockfile_root: Default::default(),
         });
         let vars_results = measure!("config::load vars_results", {
             let results = load_vars(&vars_config).await?;
@@ -475,6 +503,7 @@ impl Config {
             }
         }
 
+        warn_if_use_toml_loads_home_tool_versions(&config);
         if !global_only {
             warn_if_auto_env_files_exist();
             warn_if_monorepo_lockfile_default_changes(&config);
@@ -709,6 +738,19 @@ impl Config {
             .get_or_try_init(|| crate::daemons::glue::load(&self.config_files))
     }
 
+    /// Config files of the projects this config references with `project =`.
+    /// Their ports feed the exported environment, so editing one is an input
+    /// even though none of this config's own files changed.
+    pub fn referenced_config_paths(&self) -> Vec<PathBuf> {
+        let Ok(set) = self.daemons() else {
+            return vec![];
+        };
+        set.references
+            .values()
+            .flat_map(|r| r.inputs.iter().cloned())
+            .collect()
+    }
+
     /// Use `set` as this config's daemons instead of loading them from its files.
     /// A configuration reloaded for one project root still sees a daemon name a
     /// nearer project has taken over, so a caller that already resolved ownership
@@ -851,6 +893,12 @@ impl Config {
         )
     }
 
+    /// The asdf and vfox shorthands, built on first use.
+    pub fn shorthands(&self) -> &Shorthands {
+        self.shorthands
+            .get_or_init(|| get_shorthands(&self.shorthands_settings))
+    }
+
     pub fn get_repo_url(&self, plugin_name: &str) -> Option<String> {
         if let Some(url) = self.repo_urls.get(plugin_name)
             && (Path::new(url).is_absolute()
@@ -887,7 +935,7 @@ impl Config {
             );
         }
 
-        self.shorthands
+        self.shorthands()
             .get(plugin_name)
             .map(|full| registry::full_to_url(&full[0]))
             .or_else(|| {
@@ -1045,7 +1093,9 @@ impl Config {
     /// `[monorepo].config_roots` to match directories, because legacy lockfiles
     /// can exist in roots whose live config is idiomatic-only or was removed.
     pub fn monorepo_lockfile_root(&self) -> Option<PathBuf> {
-        monorepo_lockfile_root_for(&self.config_files)
+        self.monorepo_lockfile_root
+            .get_or_init(|| monorepo_lockfile_root_for(&self.config_files))
+            .clone()
     }
 
     /// Returns true when lockfile creation is enabled by a TOML settings file.
@@ -1256,14 +1306,19 @@ impl Config {
         Ok(map)
     }
 
-    pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {
+    /// An alias that needs no network: a configured or backend-provided one.
+    pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {
         if let Some(plugin_aliases) = self.all_aliases.get(&backend.ba().short)
             && let Some(alias) = plugin_aliases.versions.get(v)
         {
-            return Ok(alias.clone());
+            return Ok(Some(alias.clone()));
         }
-        if let Some(alias) = backend.get_aliases()?.get(v) {
-            return Ok(alias.clone());
+        Ok(backend.get_aliases()?.get(v).cloned())
+    }
+
+    pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {
+        if let Some(alias) = self.resolve_static_alias(backend, v)? {
+            return Ok(alias);
         }
         if let Some(alias) = backend.resolve_dynamic_alias(v).await? {
             return Ok(alias);
@@ -1476,11 +1531,24 @@ impl Config {
     }
 
     pub async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
+        Ok(self.get_tracked_config_files_and_unread().await?.files)
+    }
+
+    /// The tracked configs, and the ones this process could not read. See
+    /// [`TrackedConfigFiles::unread`].
+    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
-    async fn load_tracked_config_files(&self) -> Result<ConfigMap> {
+    async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
+        let mut unread = vec![];
+        // A file that is gone needs nothing kept for it.
+        let mut skip_unread = |path: &PathBuf| {
+            if path.exists() {
+                unread.push(path.clone());
+            }
+        };
         let mut idiomatic_settings_by_root =
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
@@ -1498,6 +1566,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             // A tracked file keeps its original type even when the current
@@ -1514,10 +1583,11 @@ impl Config {
                     let idiomatic_settings = match idiomatic_settings_by_root.get(&config_root) {
                         Some(settings) => settings.clone(),
                         None => {
-                            let settings = settings::IdiomaticVersionFileSettings::resolve_from(
-                                &config_root,
-                                settings::SettingsLoadPolicy::TRUSTED_HIERARCHY,
-                            )?;
+                            let settings =
+                                settings::IdiomaticVersionFileSettings::resolve_from_foreign_root(
+                                    &config_root,
+                                    settings::SettingsLoadPolicy::TRUSTED_HIERARCHY,
+                                )?;
                             idiomatic_settings_by_root.insert(config_root, settings.clone());
                             settings
                         }
@@ -1534,6 +1604,7 @@ impl Config {
                 && !config_file::is_trusted(&trust_root)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
+                skip_unread(&path);
                 continue;
             }
             if matches!(
@@ -1555,19 +1626,61 @@ impl Config {
                 );
                 continue;
             }
-            match config_file::parse_detected(&path, detection).await {
+            // A command can read the tracked configs more than once (an upgrade, then
+            // the reshim after it), and a file that has not changed parses the same,
+            // as long as an idiomatic one is read for the same tools.
+            let backends = match &detection {
+                config_file::ConfigFileDetection::Recognized(
+                    config_file::ConfigFileType::IdiomaticVersion(backends),
+                ) => backends.iter().map(|b| b.id().to_string()).collect(),
+                _ => vec![],
+            };
+            let stamp = std::fs::metadata(&path).ok().map(|m| TrackedStamp {
+                modified: m.modified().ok(),
+                len: m.len(),
+                backends,
+            });
+            let cached = stamp.as_ref().and_then(|stamp| {
+                let parsed = TRACKED_PARSES.lock().unwrap();
+                parsed
+                    .get(&path)
+                    .filter(|(at, _)| at == stamp)
+                    .map(|(_, parsed)| parsed.clone())
+            });
+            let mut parsed = match cached {
+                Some(parsed) => parsed,
+                None => config_file::parse_detected(&path, detection)
+                    .await
+                    .map_err(|err| TrackedFailure {
+                        message: tracked_config_error_message(&path, &err),
+                        reported: false,
+                    }),
+            };
+            match &mut parsed {
                 Ok(cf) => {
-                    config_files.insert(path, cf);
+                    config_files.insert(path.clone(), cf.clone());
                 }
-                Err(err) => {
-                    warn!(
-                        "error loading tracked config file {}: {err:#}",
-                        display_path(&path)
-                    );
+                // Reported once per process, however often it is read: warned
+                // about, or counted into a quiet scan's summary, which points at
+                // `mise prune --dry-run` to name it.
+                Err(failure) if failure.reported => {
+                    debug!("{}", failure.message);
+                    skip_unread(&path);
+                }
+                Err(failure) => {
+                    report_tracked_problem(&failure.message);
+                    failure.reported = true;
+                    skip_unread(&path);
                 }
             }
+            if let Some(stamp) = stamp {
+                TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
         }
-        Ok(config_files)
+        Ok(TrackedConfigFiles {
+            files: config_files,
+            unread,
+        })
     }
 
     pub fn global_config(&self) -> Result<MiseToml> {
@@ -1647,6 +1760,7 @@ impl Config {
                 .config_files
                 .iter()
                 .flat_map(|(p, cf)| std::iter::once(p.clone()).chain(cf.included_paths()))
+                .chain(self.referenced_config_paths())
                 .map(|p| {
                     let mtime = get_file_mtime(&p).unwrap_or(0);
                     (p, mtime)
@@ -1743,11 +1857,25 @@ impl Config {
                 .env_paths
                 .insert(0, dirs::COMMAND_WRAPPERS.clone());
         }
-        for env_file in Settings::get().env_files() {
+        let settings = Settings::get();
+        for env_file in settings.env_files() {
             if env_results.env_files.contains(&env_file) {
                 continue;
             }
-            if !config_file::env_file_trust_check(&env_file)? {
+            // An absolute entry names one file the operator chose, which safe mode keeps. A
+            // relative one is searched for upward from the working directory, so it can be a
+            // file a repository supplies.
+            let named = settings
+                .env_file
+                .iter()
+                .flatten()
+                .any(|name| name.is_absolute() && *name == env_file);
+            let allowed = if named {
+                config_file::named_env_file_trust_check(&env_file, None)?
+            } else {
+                config_file::env_file_trust_check(&env_file)?
+            };
+            if !allowed {
                 // Trusting the file later changes nothing the cache key sees. A file that is not
                 // there has nothing to trust.
                 if env_file.exists() {
@@ -1932,6 +2060,11 @@ impl Config {
                     .map(|p| p.as_path().into()),
             )
             .chain(self.tera_files.iter().map(|p| p.as_path().into()))
+            .chain(
+                self.referenced_config_paths()
+                    .into_iter()
+                    .map(WatchFilePattern::from),
+            )
             .collect())
     }
 
@@ -2562,28 +2695,190 @@ fn shared_config_filenames(
     if !override_config_filenames.is_empty() {
         paths.extend(override_config_filenames.iter().map(escape))
     } else {
-        paths.extend(
-            [
-                ".config/mise/conf.d/*.toml",
-                ".config/mise/conf.d/*/mise.toml",
-                ".config/mise/config.toml",
-                ".config/mise/mise.toml",
-                ".config/mise.toml",
-                ".mise/conf.d/*.toml",
-                ".mise/conf.d/*/mise.toml",
-                ".mise/config.toml",
-                "mise/conf.d/*.toml",
-                "mise/conf.d/*/mise.toml",
-                "mise/config.toml",
-                "mise.toml",
-                &escape(&env::MISE_DEFAULT_CONFIG_FILENAME), // mise.toml
-                ".mise.toml",
-            ]
-            .map(String::from),
-        );
+        let (before_default, after_default) = MISE_CONFIG_FILENAMES.split_at(12);
+        paths.extend(before_default.iter().map(|s| s.to_string()));
+        paths.insert(escape(&env::MISE_DEFAULT_CONFIG_FILENAME)); // mise.toml
+        paths.extend(after_default.iter().map(|s| s.to_string()));
     }
 
     paths
+}
+
+/// mise's own shared config filename patterns, lowest precedence first. The
+/// default config filename goes after the twelfth.
+const MISE_CONFIG_FILENAMES: [&str; 13] = [
+    ".config/mise/conf.d/*.toml",
+    ".config/mise/conf.d/*/mise.toml",
+    ".config/mise/config.toml",
+    ".config/mise/mise.toml",
+    ".config/mise.toml",
+    ".mise/conf.d/*.toml",
+    ".mise/conf.d/*/mise.toml",
+    ".mise/config.toml",
+    "mise/conf.d/*.toml",
+    "mise/conf.d/*/mise.toml",
+    "mise/config.toml",
+    "mise.toml",
+    ".mise.toml",
+];
+
+/// mise's own `.local` config filename patterns, lowest precedence first.
+const LOCAL_CONFIG_FILENAMES: [&str; 10] = [
+    ".config/mise/conf.d/*/mise.local.toml",
+    ".config/mise/config.local.toml",
+    ".config/mise/mise.local.toml",
+    ".config/mise.local.toml",
+    ".mise/conf.d/*/mise.local.toml",
+    ".mise/config.local.toml",
+    "mise/conf.d/*/mise.local.toml",
+    "mise/config.local.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+];
+
+/// The config filenames that the `MISE_OVERRIDE_*_FILENAMES` and `MISE_DEFAULT_*_FILENAME`
+/// environment variables set, without the ones a `.miserc.toml` adds.
+fn user_config_filenames() -> Vec<String> {
+    user_config_filenames_from(|var| std::env::var(var).ok())
+}
+
+/// [`user_config_filenames`] reading the variables through `var`, so tests need no global state.
+/// `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=none` turns `.tool-versions` discovery off, as in
+/// `env::MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`: it names no file, and counting it would let an
+/// env file named `none` trust its directory.
+fn user_config_filenames_from(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut names = vec![];
+    for name in [
+        "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+        "MISE_OVERRIDE_CONFIG_FILENAMES",
+    ] {
+        if let Some(value) = var(name) {
+            if name == "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES" && value == "none" {
+                continue;
+            }
+            names.extend(value.split(':').filter(|s| !s.is_empty()).map(String::from));
+        }
+    }
+    for name in [
+        "MISE_DEFAULT_TOOL_VERSIONS_FILENAME",
+        "MISE_DEFAULT_CONFIG_FILENAME",
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            names.push(value);
+        }
+    }
+    names
+}
+
+/// Whether `path` is found under one of mise's own config filenames, for any environment, or
+/// under a name that the `MISE_OVERRIDE_*_FILENAMES` and `MISE_DEFAULT_*_FILENAME` environment
+/// variables set. A name that only a `.miserc.toml` adds does not count: a project's
+/// `.miserc.toml` loads before anything is trusted, so it must not decide what an approval of a
+/// file covers. Environment files count for every environment, as the trust of their root
+/// covers them (`config_files_in_dir_for_any_env`), not only for the ones `MISE_ENV`, which a
+/// `.miserc.toml` can set, selects.
+///
+/// The search starts in the directory holding `path`, so it covers every directory above the
+/// file whatever directory mise runs in: `mise trust app/.mise/config.staging.toml` from the
+/// parent decides the same as from inside `app`.
+pub(crate) fn has_own_config_filename(path: &Path) -> bool {
+    let start = path
+        .absolutize()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+    has_own_config_filename_from(path, &start, &user_config_filenames())
+}
+
+/// [`has_own_config_filename`] searching from `start` with the operator-set names `user_names`.
+fn has_own_config_filename_from(path: &Path, start: &Path, user_names: &[String]) -> bool {
+    // A name the user set counts wherever the file is: the search below only looks in the
+    // working directory and the ones above it, and would miss `child/project.toml`.
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| user_names.iter().any(|user| user == name))
+    {
+        return true;
+    }
+    let mut names: Vec<String> = [".tool-versions"]
+        .into_iter()
+        .chain(MISE_CONFIG_FILENAMES)
+        .chain(LOCAL_CONFIG_FILENAMES)
+        .map(String::from)
+        .collect();
+    let Ok(path) = path.absolutize() else {
+        return false;
+    };
+    // mise's own names are matched against the path as given first: discovery keeps one path
+    // per file, so with `.mise.toml` linking to `mise.toml` it drops `mise.toml`, which is still
+    // one of mise's own configs.
+    if names.iter().any(|name| path_tail_matches(&path, name)) {
+        return true;
+    }
+    names.extend(user_names.iter().map(|name| glob::Pattern::escape(name)));
+    let is_path = |config: &PathBuf| config.absolutize().is_ok_and(|config| config == path);
+    if load_config_paths_from(start, &names, true)
+        .iter()
+        .any(is_path)
+    {
+        return true;
+    }
+    // Environment files, matched without the `MISE_ENV` filter loading applies, as
+    // `config_files_in_dir_for_any_env` matches them for the trust of their root. With
+    // `env_conf_d` on, loading also skips dotted `conf.d` fragments of other environments.
+    let any_env: Vec<String> = any_env_config_patterns()
+        .into_iter()
+        .chain(
+            [".config/mise", "mise", ".mise"]
+                .into_iter()
+                .map(|prefix| format!("{prefix}/conf.d/*.toml")),
+        )
+        .collect();
+    all_dirs_from(start).unwrap_or_default().iter().any(|dir| {
+        any_env
+            .iter()
+            .any(|pattern| config_glob(dir, pattern).iter().any(is_path))
+    })
+}
+
+/// Whether the last components of `path` match the config filename pattern `pattern`, one
+/// component for each of the pattern's, so `.config/mise/conf.d/*.toml` matches
+/// `app/.config/mise/conf.d/web.toml` and not `app/web.toml`.
+fn path_tail_matches(path: &Path, pattern: &str) -> bool {
+    let Ok(glob) = glob::Pattern::new(pattern) else {
+        return false;
+    };
+    let wanted = Path::new(pattern).components().count();
+    let components: Vec<_> = path.components().collect();
+    if components.len() < wanted {
+        return false;
+    }
+    let tail: PathBuf = components[components.len() - wanted..].iter().collect();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+        ..Default::default()
+    };
+    tail.to_str()
+        .is_some_and(|tail| glob.matches_with(&tail.replace('\\', "/"), options))
+}
+
+/// mise's own environment config filename patterns with the environment left open: they match
+/// `mise.staging.toml`, `.config/mise/config.prod.local.toml` and
+/// `mise/conf.d/web/mise.dev.toml` whatever `MISE_ENV` selects. `conf.d/*.toml` already holds
+/// the dotted `conf.d` fragments.
+fn any_env_config_patterns() -> Vec<String> {
+    [".config/mise", "mise", ".mise"]
+        .into_iter()
+        .flat_map(|prefix| {
+            [
+                format!("{prefix}.*.toml"),
+                format!("{prefix}/config.*.toml"),
+                format!("{prefix}/conf.d/*/mise.*.toml"),
+            ]
+        })
+        .collect()
 }
 /// `.local` override filenames for one directory, lowest precedence first. They
 /// outrank every shared and environment file in the same directory, except the
@@ -2593,18 +2888,7 @@ static LOCAL_OVERRIDE_CONFIG_FILENAMES: Lazy<Vec<&'static str>> = Lazy::new(|| {
     if !env::MISE_OVERRIDE_CONFIG_FILENAMES.is_empty() {
         return vec![];
     }
-    vec![
-        ".config/mise/conf.d/*/mise.local.toml",
-        ".config/mise/config.local.toml",
-        ".config/mise/mise.local.toml",
-        ".config/mise.local.toml",
-        ".mise/conf.d/*/mise.local.toml",
-        ".mise/config.local.toml",
-        "mise/conf.d/*/mise.local.toml",
-        "mise/config.local.toml",
-        "mise.local.toml",
-        ".mise.local.toml",
-    ]
+    LOCAL_CONFIG_FILENAMES.to_vec()
 });
 /// Config filename patterns for a single MISE_ENV environment, in precedence order
 /// (later wins). `local` selects the `mise.{env}.local.toml` family instead of
@@ -2676,16 +2960,13 @@ static TOML_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
         .map(|s| s.to_string())
         .collect()
 });
-static TOML_CONFIG_MATCHERS: Lazy<Vec<globset::GlobMatcher>> = Lazy::new(|| {
+static TOML_CONFIG_MATCHERS: Lazy<Vec<globset::GlobSet>> = Lazy::new(|| {
     TOML_CONFIG_FILENAMES
         .iter()
         .filter_map(|pattern| {
-            globset::GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
+            config_file::compile_path_glob(pattern)
                 .map_err(|e| warn!("failed to compile config glob pattern {pattern}: {e}"))
                 .ok()
-                .map(|glob| glob.compile_matcher())
         })
         .collect()
 });
@@ -2697,20 +2978,15 @@ pub static ALL_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
         .filter(|p| !is_override_config(p))
         .collect()
 });
+/// The config files discovery found but left out because they are ignored.
+///
+/// Decided by [`config_path_is_ignored`], the check discovery itself makes, so a file is listed
+/// here exactly when it is not loaded: `trusted_config_paths` matched against the project that
+/// holds a link, and a global config that the ignore of a home-directory project leaves loaded.
 pub static IGNORED_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
     load_config_paths(&DEFAULT_CONFIG_FILENAMES, true)
         .into_iter()
-        .filter(|p| {
-            let ctr = config_trust_root(p);
-            // The `ignored_config_paths` setting is a hard block; the persisted
-            // ignore list is overridden by `trusted_config_paths`, matching
-            // is_trusted so a settings-trusted config is not reported as ignored.
-            if config_file::is_config_ignored_via_setting(p) {
-                return true;
-            }
-            (config_file::is_persisted_ignored(&ctr) || config_file::is_persisted_ignored(p))
-                && !config_file::is_trusted_via_config_paths(p)
-        })
+        .filter(|p| config_path_is_ignored(p, false))
         .collect()
 });
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -2746,18 +3022,85 @@ pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // only `pattern` is meant to match.
     let full_pattern = Path::new(&glob::Pattern::escape(&dir.to_string_lossy())).join(pattern);
     let full_pattern = full_pattern.to_string_lossy();
+    // Reject a malformed pattern, as `glob::glob` would, so callers can report
+    // it, also when its directory is missing.
+    glob::Pattern::new(full_pattern.as_ref())?;
     let paths = if glob_parent_exists(dir, pattern) {
-        glob::glob(full_pattern.as_ref())?
-            .filter_map(|p| p.ok())
-            .collect_vec()
+        glob_in_dir(dir, pattern)?
     } else {
-        // Still reject a malformed pattern, as `glob::glob` would, so callers
-        // can report it.
-        glob::Pattern::new(full_pattern.as_ref())?;
         vec![]
     };
     results.insert(key, paths.clone());
     Ok(paths)
+}
+
+/// Paths under the literal directory `dir` that match `pattern`, like
+/// `glob::glob(dir/pattern)` with `dir` escaped, in the same order (by name
+/// within each directory, hidden entries included).
+///
+/// `glob::glob` takes one absolute pattern and stats every component of `dir`
+/// again, twice, before it reaches `pattern`. Config discovery and the
+/// hook-env fast path glob in every ancestor of the cwd, whose depth a
+/// checkout decides, so that would cost the cube of the depth on every prompt.
+/// This starts at `dir`: one lookup per literal component and one listing per
+/// directory a wildcard is matched in. `**`, `..` and absolute patterns are
+/// left to `glob::glob`.
+pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let crate_glob = || -> Result<Vec<PathBuf>> {
+        let escaped_dir = glob::Pattern::escape(&dir.to_string_lossy());
+        Ok(
+            glob::glob(&Path::new(&escaped_dir).join(pattern).to_string_lossy())?
+                .flatten()
+                .collect(),
+        )
+    };
+    let mut current = vec![dir.to_path_buf()];
+    // `components` splits on the platform's separators, so a Windows pattern
+    // with backslashes walks the same way as one with slashes.
+    for component in Path::new(pattern).components() {
+        let component = match component {
+            Component::Normal(name) => name.to_string_lossy(),
+            Component::CurDir => continue,
+            _ => return crate_glob(),
+        };
+        let component = component.as_ref();
+        if component.contains("**") {
+            return crate_glob();
+        }
+        if component.contains(['*', '?', '[']) {
+            // `glob::glob` also matches `.` and `..` for a wildcard that starts with a dot,
+            // which a directory listing never returns.
+            if component.starts_with('.') {
+                return crate_glob();
+            }
+            let matcher = glob::Pattern::new(component)?;
+            let mut next = vec![];
+            for base in &current {
+                let Ok(entries) = std::fs::read_dir(base) else {
+                    continue;
+                };
+                let mut names = entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    // as `glob::glob` does, skip a name that is not valid UTF-8
+                    .filter(|name| name.to_str().is_some_and(|name| matcher.matches(name)))
+                    .collect_vec();
+                names.sort();
+                next.extend(names.into_iter().map(|name| base.join(name)));
+            }
+            current = next;
+        } else {
+            for base in &mut current {
+                base.push(component);
+            }
+            current.retain(|p| p.symlink_metadata().is_ok());
+        }
+    }
+    // A trailing separator matches directories only, as with `glob::glob`.
+    if pattern.ends_with(std::path::is_separator) {
+        current.retain(|p| p.is_dir());
+    }
+    Ok(current)
 }
 
 /// Whether the directory spelled out by `pattern` before its first wildcard
@@ -2836,18 +3179,66 @@ fn is_environment_conf_d_file(path: &Path) -> bool {
 }
 
 /// Whether `path` is in the global or system config directory, whose `conf.d`
-/// fragments follow [`env::global_env_conf_d`].
+/// fragments follow [`env::global_env_conf_d`] and whose environment files
+/// follow [`env::MISE_GLOBAL_ENV_WITH_AUTO`].
 fn is_in_global_config_dir(path: &Path) -> bool {
     path.starts_with(*dirs::CONFIG) || path.starts_with(*dirs::SYSTEM_CONFIG)
 }
 
+/// The environments that select the config files beside `path`. Those a
+/// project `.miserc.toml` adds or drops select project files only.
+fn mise_env_with_auto_for(path: &Path) -> &'static [String] {
+    if is_in_global_config_dir(path) {
+        &env::MISE_GLOBAL_ENV_WITH_AUTO
+    } else {
+        &env::MISE_ENV_WITH_AUTO
+    }
+}
+
+/// Whether the walk up from a directory found `path` in the global or system
+/// config directory while a project `.miserc.toml` changed the environments.
+/// The walk reaches `~/.config/mise` from the home directory, or through a
+/// `.config/mise` link a repository ships, and lists its files by the
+/// project's environments and at a project file's rank. Global discovery,
+/// which follows [`env::MISE_GLOBAL_ENV_WITH_AUTO`], lists those files
+/// instead, so with this filter a project can neither add a global environment
+/// file nor push one below global `config.toml`.
+///
+/// A file the walk found by a config filename with a directory in it stays: only
+/// the user's own `.miserc.toml` or environment can list such a name, and no
+/// environment selects the file it names.
+fn is_global_config_found_by_project_envs(path: &Path) -> bool {
+    *env::MISE_GLOBAL_ENV_WITH_AUTO != *env::MISE_ENV_WITH_AUTO
+        && !is_named_by_user_config_filename(path)
+        && (is_global_config(path)
+            || is_in_global_config_dir(path)
+            || path.parent().is_some_and(|dir| {
+                let dir = file::desymlink_path(dir);
+                [*dirs::CONFIG, *dirs::SYSTEM_CONFIG]
+                    .into_iter()
+                    .any(|global| dir.starts_with(file::desymlink_path(global)))
+            }))
+}
+
+/// Whether `path` ends in an `override_config_filenames` or
+/// `override_tool_versions_filenames` entry that has a directory in it. A
+/// project `.miserc.toml` can list only file names there.
+fn is_named_by_user_config_filename(path: &Path) -> bool {
+    env::MISE_OVERRIDE_CONFIG_FILENAMES
+        .iter()
+        .chain(env::MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES.iter().flatten())
+        .filter(|name| Path::new(name).components().count() > 1)
+        .any(|name| path.ends_with(name))
+}
+
 /// The `env_conf_d` setting and decision that apply to `path`.
 fn env_conf_d_for(path: &Path) -> (Option<bool>, bool) {
-    if is_in_global_config_dir(path) {
-        (env::global_env_conf_d_setting(), env::global_env_conf_d())
+    let setting = if is_in_global_config_dir(path) {
+        env::global_env_conf_d_setting()
     } else {
-        (env::env_conf_d_setting(), env::env_conf_d())
-    }
+        env::env_conf_d_setting()
+    };
+    (setting, setting.unwrap_or_else(env::env_conf_d_default))
 }
 
 /// Warn about a dotted `conf.d` fragment whose name will become an environment
@@ -2888,7 +3279,9 @@ fn load_config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
             if is_unconditional_conf_d_pattern(pattern) {
                 !is_environment_conf_d_file(path)
             } else if let Some((environment, _)) = conf_d_file_environment(path) {
-                env::MISE_ENV_WITH_AUTO.iter().any(|env| env == environment)
+                mise_env_with_auto_for(path)
+                    .iter()
+                    .any(|env| env == environment)
             } else {
                 true
             }
@@ -2906,19 +3299,22 @@ pub fn config_files_in_dir(dir: &Path) -> IndexSet<PathBuf> {
 /// [`config_files_in_dir`] plus the files of every `MISE_ENV`, not only the selected ones:
 /// trust recorded for `dir` covers `mise.staging.toml` too, and it loads as soon as that
 /// environment is selected.
-pub(crate) fn config_files_in_dir_for_any_env(dir: &Path) -> IndexSet<PathBuf> {
+pub fn config_files_in_dir_for_any_env(dir: &Path) -> IndexSet<PathBuf> {
     let mut files = config_files_in_dir(dir);
     if env::MISE_OVERRIDE_CONFIG_FILENAMES.is_empty() {
-        for prefix in [".config/mise", "mise", ".mise"] {
-            for pattern in [
-                format!("{prefix}.*.toml"),
-                format!("{prefix}/config.*.toml"),
-                format!("{prefix}/conf.d/*/mise.*.toml"),
-            ] {
-                files.extend(config_glob(dir, &pattern));
-            }
+        for pattern in any_env_config_patterns() {
+            files.extend(config_glob(dir, &pattern));
         }
     }
+    files
+}
+
+/// [`config_files_in_dir_for_any_env`] plus the files in `dir` named in `filenames`, such as the
+/// idiomatic version files that paranoid mode asks trust for: every config of the project at
+/// `dir` that `mise trust` can approve on its own.
+pub fn project_config_files(dir: &Path, filenames: &[String]) -> IndexSet<PathBuf> {
+    let mut files = config_files_in_dir_for_any_env(dir);
+    files.extend(filenames.iter().flat_map(|f| config_glob(dir, f)));
     files
 }
 
@@ -2933,7 +3329,7 @@ pub fn environments_for_config_path(path: &Path) -> Vec<String> {
     let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
         return vec![];
     };
-    env::MISE_ENV_WITH_AUTO
+    mise_env_with_auto_for(path)
         .iter()
         .filter(|environment| {
             ["config", "mise", ".mise"].into_iter().any(|prefix| {
@@ -3060,6 +3456,7 @@ fn loadable_config_files_in_dir(dir: &Path, filenames: &[String]) -> IndexSet<Pa
         .iter()
         .flat_map(|f| load_config_glob(dir, f))
         .filter(|p| !config_path_is_ignored(p, false))
+        .filter(|p| !is_global_config_found_by_project_envs(p))
         .unique_by(|p| file::desymlink_path(p))
         .collect()
 }
@@ -3115,6 +3512,7 @@ fn nearest_local_config_file(start: &Path, filenames: &[String]) -> Option<PathB
             .iter()
             .flat_map(|f| glob(&dir, f).unwrap_or_default())
             .filter(|p| !config_path_is_ignored(p, false))
+            .filter(|p| !is_global_config_found_by_project_envs(p))
             .unique_by(|p| file::desymlink_path(p))
             .collect();
         if let Some(cf) = first_config_file(&files)
@@ -3159,6 +3557,7 @@ fn load_config_paths_from_dirs(
         })
         .collect::<Vec<_>>();
 
+    config_files.retain(|p| !is_global_config_found_by_project_envs(p));
     // rev: these groups are lowest-first, this list is highest-first
     config_files.splice(0..0, override_config_files().into_iter().rev());
     config_files.extend(global_config_files().into_iter().rev());
@@ -3185,10 +3584,16 @@ fn load_config_paths_from_dirs(
 /// Callers pass mise's own config filenames, with the idiomatic filenames
 /// added when they look for those too, so every other entry is idiomatic.
 fn idiomatic_filenames_in(config_filenames: &[String]) -> Vec<&str> {
+    // A set: both lists grow with the selected environments and the override
+    // filenames, so a scan of one per entry of the other is quadratic.
+    let own: HashSet<&str> = DEFAULT_CONFIG_FILENAMES
+        .iter()
+        .map(String::as_str)
+        .collect();
     config_filenames
         .iter()
-        .filter(|f| !DEFAULT_CONFIG_FILENAMES.contains(f))
         .map(String::as_str)
+        .filter(|f| !own.contains(f))
         .collect()
 }
 
@@ -3335,6 +3740,68 @@ fn monorepo_lockfiles_exist(config: &Config, monorepo_config: &ResolvedMonorepoC
     lockfile_paths.iter().any(|path| path.exists())
 }
 
+/// Whether this process is `mise hook-env`, which runs before every prompt.
+/// Matches the subcommand anywhere before `--` rather than guessing its positional
+/// slot (flags with separate values like `--cd /path` would shift it); callers use
+/// this to skip advisory warnings, so erring toward skipping is the safe direction.
+fn running_hook_env() -> bool {
+    env::ARGS
+        .read()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "hook-env")
+}
+
+/// `~/.tool-versions`, which `MISE_USE_TOML=0` adds to the global config files.
+fn home_tool_versions_path() -> PathBuf {
+    dirs::HOME.join(env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str())
+}
+
+/// Whether `MISE_USE_TOML=0` put `~/.tool-versions` among the global config files.
+/// `MISE_GLOBAL_CONFIG_FILE` names the only global config, so the variable does
+/// nothing to the global files when that is set.
+fn use_toml_adds_home_tool_versions() -> bool {
+    !*env::MISE_USE_TOML && env::MISE_GLOBAL_CONFIG_FILE.is_none()
+}
+
+/// Deprecation warning for `MISE_USE_TOML=0`. Call it only where the variable
+/// changed what mise did, so that setting it without effect stays quiet. Shims and
+/// `hook-env` never print it: they run on every command and every prompt.
+pub fn warn_use_toml_disabled() {
+    if *env::IS_RUNNING_AS_SHIM || running_hook_env() {
+        return;
+    }
+    deprecated_at!(
+        "2026.11.0",
+        "2027.11.0",
+        "env.MISE_USE_TOML",
+        "MISE_USE_TOML=0 is deprecated. mise still reads .tool-versions files. To write one, use `mise use --path .tool-versions`; to keep ~/.tool-versions as the global config, set MISE_GLOBAL_CONFIG_FILE=~/.tool-versions."
+    );
+}
+
+/// Warns when `MISE_USE_TOML=0` made `~/.tool-versions` a global config file,
+/// which applies it outside the home directory and ranks it above the global
+/// config directory. Only a file mise loaded counts: `--no-config` and an ignored
+/// path leave the variable without effect.
+fn warn_if_use_toml_loads_home_tool_versions(config: &Config) {
+    if !use_toml_adds_home_tool_versions() {
+        return;
+    }
+    // Discovery from the working directory can list the file under another
+    // spelling of the home directory, such as the target of a symlinked $HOME.
+    let home = home_tool_versions_path();
+    let target = file::desymlink_path_cached(&home);
+    if config
+        .config_files
+        .keys()
+        .any(|path| *path == home || file::desymlink_path_cached(path) == target)
+    {
+        warn_use_toml_disabled();
+    }
+}
+
 /// Phase-2 rollout warning for auto_env: starting with 2026.12.0, tell users about
 /// platform-specific config files (e.g. mise.windows.toml) that mise will begin
 /// loading automatically when auto_env defaults to true in 2027.6.0.
@@ -3353,17 +3820,7 @@ fn warn_if_auto_env_files_exist() {
         return;
     }
     // Skip hook-env to keep the every-prompt path free of extra filesystem checks.
-    // Match the subcommand anywhere before `--` rather than guessing its positional
-    // slot (flags with separate values like `--cd /path` would shift it); the warning
-    // is advisory, so erring toward skipping it is the safe direction.
-    if env::ARGS
-        .read()
-        .unwrap()
-        .iter()
-        .skip(1)
-        .take_while(|a| *a != "--")
-        .any(|a| a == "hook-env")
-    {
+    if running_hook_env() {
         return;
     }
     let found = detect_auto_env_candidate_files();
@@ -3497,6 +3954,7 @@ pub async fn load_config_hierarchy_from_dir(
         })
         .collect::<Vec<_>>();
 
+    config_files.retain(|p| !is_global_config_found_by_project_envs(p));
     // rev: these groups are lowest-first, this list is highest-first
     config_files.splice(0..0, override_config_files().into_iter().rev());
     config_files.extend(global_config_files().into_iter().rev());
@@ -3516,6 +3974,88 @@ pub fn is_global_config(path: &Path) -> bool {
     config_set_contains(&global_config_files(), path)
         || is_override_config(path)
         || is_system_config(path)
+}
+
+/// [`is_global_config`] for a file a write may be about to create.
+///
+/// Discovery lists the global config files that exist, so the `config.toml` that a first
+/// `mise use -g` creates is not among them. A file directly in the global or system config
+/// directory, or in its `conf.d`, is global config by where it is, and so is a folder fragment
+/// in that `conf.d` (see [`global_folder_fragment`]); a file deeper below it is a project like
+/// any other. A directory that `MISE_GLOBAL_CONFIG_FILE` or `MISE_SYSTEM_CONFIG_FILE` replaces
+/// holds no global config, as discovery reads only the file the variable names.
+pub fn is_global_config_write(path: &Path) -> bool {
+    if is_global_config(path) || env::MISE_GLOBAL_CONFIG_FILE.as_deref() == Some(path) {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    global_config_dirs()
+        .flat_map(|dir| [dir.to_path_buf(), dir.join("conf.d")])
+        .any(|dir| file::same_file(parent, &dir))
+        || global_folder_fragment(path).is_some()
+}
+
+/// Whether global or system config discovery loads `path`, or will once it exists, for some
+/// environment: a discovered global file, the file `MISE_GLOBAL_CONFIG_FILE` names, an override
+/// file, a file [`is_global_config_for_any_env`] recognizes by its name (`config.toml`,
+/// `mise.prod.local.toml`, any `conf.d/*.toml`, ...), or a folder fragment, also in a folder
+/// linked into `conf.d`. Unlike [`is_global_config_write`], which goes by directory so that a
+/// write there never records trust for the home directory, a file in the global config
+/// directory that discovery would never load is not global config.
+pub fn is_global_config_by_name(path: &Path) -> bool {
+    is_global_config(path)
+        || env::MISE_GLOBAL_CONFIG_FILE.as_deref() == Some(path)
+        || is_global_config_for_any_env(path)
+        || global_folder_fragment(path).is_some()
+}
+
+/// The global and system config directories that discovery reads, as
+/// [`is_global_config_for_any_env`] has them: one that `MISE_GLOBAL_CONFIG_FILE` or
+/// `MISE_SYSTEM_CONFIG_FILE` replaces is left out.
+fn global_config_dirs() -> impl Iterator<Item = &'static Path> {
+    [
+        env::MISE_GLOBAL_CONFIG_FILE
+            .is_none()
+            .then_some(*dirs::CONFIG),
+        env::MISE_SYSTEM_CONFIG_FILE
+            .is_none()
+            .then_some(*dirs::SYSTEM_CONFIG),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The spelling in the global or system config directory of `path`, when `path` is a folder
+/// fragment there, one that discovery would load from a folder of `conf.d`, whether or not the
+/// file or its folder exists yet. The folder is found as an entry of `conf.d` that `path`'s
+/// directory resolves to, so a link to the folder, or a folder the user linked into `conf.d`,
+/// is spelled as discovery spells it; a folder that does not exist yet is spelled in `conf.d`.
+fn global_folder_fragment(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let dir = path.parent()?;
+    let real_dir = dir.canonicalize().ok();
+    global_config_dirs()
+        .find_map(|config| {
+            let conf_d = config.join("conf.d");
+            let folder = match &real_dir {
+                Some(real) => std::fs::read_dir(&conf_d)
+                    .ok()?
+                    .flatten()
+                    .map(|entry| conf_d.join(entry.file_name()))
+                    .find(|folder| folder.canonicalize().is_ok_and(|c| c == *real))?,
+                None => {
+                    let folder_name = dir.file_name()?;
+                    if !file::same_file(dir.parent()?, &conf_d) {
+                        return None;
+                    }
+                    conf_d.join(folder_name)
+                }
+            };
+            Some(folder.join(name))
+        })
+        .filter(|file| is_conf_d_folder_file(file))
 }
 
 /// Whether `path` is one of the global override files, which outrank all project config.
@@ -3548,9 +4088,206 @@ pub fn is_override_config(path: &Path) -> bool {
 /// config spelled where discovery found it is not, and neither is a real file
 /// the user linked into their global config (a dotfiles checkout): that file
 /// is global config because the user made it so.
-pub(crate) fn is_project_link_to_global_config(path: &Path) -> bool {
+pub fn is_project_link_to_global_config(path: &Path) -> bool {
     discovered_global_config(path)
         .is_some_and(|global| global != path && !path.canonicalize().is_ok_and(|real| real == path))
+}
+
+/// Whether writing `path` would reach global or system config through a link a project placed:
+/// a project file linked to a global config file, or a project's `.mise` or `.config` linked to
+/// the global config directory, where the file need not exist yet.
+///
+/// What decides is where each link on the way to the file is placed and what it stands for, not
+/// where the file finally lands: two spellings of global config resolve to the same file whoever
+/// placed the link between them, and the user's global config directory may itself link into a
+/// dotfiles checkout anywhere. A link that global config's own spelling also passes through is
+/// the user's layout (a linked `~/.config`). Any other link is the user's own only when it is
+/// another name for a directory above the global config directory, placed in such a directory
+/// itself, and not below the directory the path spells as its project: a linked `/home`, or a
+/// link to the home directory placed beside it (see [`is_alias_above_global_config_dir`]). A
+/// link to the global config directory itself (`~/cfg` or a project's `.mise`), one below the
+/// project directory, or one placed in a directory that does not hold global config, such as a
+/// checkout's `home` linked to the home directory, is a project's link to global config.
+pub fn write_reaches_global_config_through_link(path: &Path) -> bool {
+    let Some(global) = global_config_spelling(path) else {
+        return false;
+    };
+    if global == path || resolve_for_write(path).is_none_or(|real| real == path) {
+        return false;
+    }
+    let users_links = link_placements(&global)
+        .map(|(_, placement)| placement)
+        .collect::<Vec<_>>();
+    let project = config_file::config_root::spelled_project(path);
+    link_placements(path).any(|(spelled, placement)| {
+        let below_project = spelled.starts_with(&project) && spelled != project;
+        !users_links.contains(&placement)
+            && (below_project
+                || !is_alias_above_global_config_dir(spelled, &placement.0, path, &global))
+    })
+}
+
+/// Whether `link`, a symlink on `path` placed in `link_dir` (resolved), is another name for a
+/// directory above the directory of `global`, the spelling of the global config file `path`
+/// reaches, and is placed in such a directory too: `/usr/home` for `/home`, or `~/../linkhome`
+/// for `~`. The rest of `path` below the link must spell the global config file as `global`
+/// does below that directory, so the link stands above the global config directory, which is
+/// compared as spelled, before any link the two paths share is followed.
+fn is_alias_above_global_config_dir(
+    link: &Path,
+    link_dir: &Path,
+    path: &Path,
+    global: &Path,
+) -> bool {
+    let (Ok(rest), Ok(target)) = (path.strip_prefix(link), link.canonicalize()) else {
+        return false;
+    };
+    let Some(config_dir) = global.parent().map(|dir| match dir.parent() {
+        Some(owner) if dir.ends_with("conf.d") => owner,
+        _ => dir,
+    }) else {
+        return false;
+    };
+    let (mut placed_above, mut stands_above) = (false, false);
+    for holder in config_dir.ancestors().skip(1) {
+        let Ok(resolved) = holder.canonicalize() else {
+            continue;
+        };
+        placed_above |= resolved == link_dir;
+        stands_above |= resolved == target && global.strip_prefix(holder).is_ok_and(|r| r == rest);
+    }
+    placed_above && stands_above
+}
+
+/// The links (symlinks, and junctions on Windows) `path` passes through on the way to its file,
+/// the file itself included: each as spelled in `path`, with where it is placed, the directory
+/// that holds it (resolved) and its name there.
+fn link_placements(
+    path: &Path,
+) -> impl Iterator<Item = (&Path, (PathBuf, std::ffi::OsString))> + '_ {
+    path.ancestors()
+        .filter(|p| config_file::config_root::is_link(p))
+        .filter_map(|p| {
+            let dir = p.parent()?.canonicalize().ok()?;
+            Some((p, (dir, p.file_name()?.to_os_string())))
+        })
+}
+
+/// Where global or system config is spelled for a file `path` resolves to: where discovery
+/// found it, or for a file that does not exist yet, the global or system config directory (or
+/// its `conf.d`, or a folder fragment's folder there) that `path`'s directory resolves to.
+fn global_config_spelling(path: &Path) -> Option<PathBuf> {
+    if let Some(global) = discovered_global_config(path) {
+        return Some(global);
+    }
+    // A file that does not exist yet can still be a link, as `~/mise.toml` linked to a missing
+    // `~/.config/mise/config.toml` is: the write creates the file the link leads to, so that is
+    // the one compared with the global config directories.
+    let real = resolve_for_write(path)?;
+    // Discovery's lookup reuses resolutions made earlier in the command, so a file that has
+    // become a link to the configured global or system config file since then is compared with
+    // those files here, resolved again.
+    if let Some(configured) = [
+        env::MISE_GLOBAL_CONFIG_FILE.as_deref(),
+        env::MISE_SYSTEM_CONFIG_FILE.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|configured| file::same_file(configured, &real))
+    {
+        return Some(configured.to_path_buf());
+    }
+    let dir = real.parent()?;
+    let name = real.file_name()?;
+    // The config directory, or its `conf.d`, may not exist yet either, as when it is inside the
+    // project and the write would create it, so it is resolved through the part of it that
+    // exists, the way `dir` is.
+    global_config_dirs()
+        .flat_map(|config| [config.to_path_buf(), config.join("conf.d")])
+        .find(|candidate| file::same_file(candidate, dir))
+        .map(|candidate| candidate.join(name))
+        .or_else(|| global_folder_fragment(&real))
+}
+
+/// `path` with every link resolved, for a file that may not exist yet: its own link, if it is a
+/// dangling one, and then its directory, through the part of it that exists, so a folder of
+/// `conf.d` that the write would create is compared where the write creates it. A directory that
+/// is itself a dangling link, as a project's `.mise` linked to a global config directory that
+/// does not exist yet, is followed the way the write follows it (see
+/// [`config_file::checked_write_destination`]), which creates the directory the link names. So is
+/// a dangling link further up, as that `.mise` is for a `conf.d` below it.
+fn resolve_for_write(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let target = crate::file::atomic_write_target(path).ok()?;
+    Some(resolve_missing_dir(target.parent()?).join(target.file_name()?))
+}
+
+/// `dir` resolved through the part of it that exists, and then through each dangling link where
+/// that part ends, so a directory below a link to a directory that does not exist yet is the one
+/// the link names. Link chains are followed as far as the OS follows them.
+fn resolve_missing_dir(dir: &Path) -> PathBuf {
+    let mut resolved = file::desymlink_path(dir);
+    for _ in 0..40 {
+        let Some(link) = resolved
+            .ancestors()
+            .find(|dir| dir.parent().is_some_and(|parent| parent.exists()) && !dir.exists())
+            .filter(|missing| missing.is_symlink())
+        else {
+            break;
+        };
+        let (Ok(target), Some(parent), Ok(rest)) = (
+            std::fs::read_link(link),
+            link.parent(),
+            resolved.strip_prefix(link),
+        ) else {
+            break;
+        };
+        resolved = file::desymlink_path(&parent.join(target).join(rest));
+    }
+    resolved
+}
+
+/// Whether global or system config discovery loads `path` from its config
+/// directory, followed through links to it such as a dotfiles checkout that the
+/// global config dir links to, for some environment: a `config.staging.toml`
+/// there is global config as soon as staging is selected, so a project's trust
+/// must not reach it while staging is not. Other files below the directory,
+/// such as a checkout's own `.mise/config.toml`, are project config. Only the
+/// directory is resolved, so a project's own link to a global file does not
+/// count. A directory that `MISE_GLOBAL_CONFIG_FILE` or
+/// `MISE_SYSTEM_CONFIG_FILE` replaces holds no global config.
+pub fn is_global_config_for_any_env(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let path = file::desymlink_path_cached(dir).join(name);
+    // The environment that could select the file is the rest of its name after the first dot, as
+    // in `config.prod.eu.toml` or `conf.d/node.prod.eu.local.toml`, with or without `.local`.
+    let environments: Vec<String> = name
+        .to_str()
+        .and_then(|name| name.strip_suffix(".toml"))
+        .and_then(|stem| stem.split_once('.'))
+        .map(|(_, rest)| {
+            [Some(rest), rest.strip_suffix(".local")]
+                .into_iter()
+                .flatten()
+                .filter(|environment| !environment.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let incoming = [path.clone()].into_iter().collect();
+    [
+        (env::MISE_GLOBAL_CONFIG_FILE.is_none()).then_some(*dirs::CONFIG),
+        (env::MISE_SYSTEM_CONFIG_FILE.is_none()).then_some(*dirs::SYSTEM_CONFIG),
+    ]
+    .into_iter()
+    .flatten()
+    .map(file::desymlink_path_cached)
+    .filter(|global| path.starts_with(global))
+    .any(|global| config_files_for_envs(&global, &incoming, &environments).contains(&path))
 }
 
 /// The path global or system config discovery found `path` at, if `path` is
@@ -3712,8 +4449,14 @@ pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool
     // config there, so ignoring that project must not drop the global config
     // and the global-only settings it holds.
     let ctr_ignored = !is_global_config(path) && config_file::is_persisted_ignored(&ctr);
-    if ctr_ignored || config_file::is_persisted_ignored(path) {
-        return !config_file::is_trusted_via_config_paths(path);
+    if ctr_ignored
+        || config_file::is_persisted_ignored(path)
+        || config_file::project_is_ignored(path)
+    {
+        // Config reached through a link in a project is trusted as that project, so the setting
+        // is matched against the project, as loading it does, not where the link leads.
+        let project = config_file::config_root::linked_project(path);
+        return !config_file::is_trusted_via_config_paths(project.as_deref().unwrap_or(path));
     }
     false
 }
@@ -3738,7 +4481,7 @@ pub(crate) fn global_config_files() -> IndexSet<PathBuf> {
     if !*env::MISE_USE_TOML {
         // only add ~/.tool-versions if MISE_CONFIG_FILE is not set
         // because that's how the user overrides the default
-        config_files.insert(dirs::HOME.join(env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str()));
+        config_files.insert(home_tool_versions_path());
     };
     *g = Some(config_files.clone());
     config_files
@@ -3762,7 +4505,7 @@ pub(crate) fn override_config_files() -> IndexSet<PathBuf> {
     }
     let mut files = vec![dirs::CONFIG.join("config.override.toml")];
     files.extend(
-        env::MISE_ENV_WITH_AUTO
+        env::MISE_GLOBAL_ENV_WITH_AUTO
             .iter()
             .map(|environment| dirs::CONFIG.join(format!("config.{environment}.override.toml"))),
     );
@@ -3795,6 +4538,15 @@ fn config_files_from_dir(dir: &Path) -> IndexSet<PathBuf> {
 pub(crate) fn config_files_with_incoming(
     dir: &Path,
     incoming: &std::collections::BTreeSet<PathBuf>,
+) -> IndexSet<PathBuf> {
+    config_files_for_envs(dir, incoming, &env::MISE_GLOBAL_ENV_WITH_AUTO)
+}
+
+/// [`config_files_with_incoming`] for the given environments instead of the selected ones.
+fn config_files_for_envs(
+    dir: &Path,
+    incoming: &std::collections::BTreeSet<PathBuf>,
+    environments: &[String],
 ) -> IndexSet<PathBuf> {
     let mut files = IndexSet::new();
     let env_conf_d = env::global_env_conf_d();
@@ -3846,7 +4598,7 @@ pub(crate) fn config_files_with_incoming(
     }
     files.extend(conf_folder_files("mise.toml"));
     files.extend([dir.join("config.toml"), dir.join("mise.toml")]);
-    for environment in &*env::MISE_ENV_WITH_AUTO {
+    for environment in environments {
         if env_conf_d {
             files.extend(conf_d_environment_candidates(
                 &conf_files,
@@ -3862,7 +4614,7 @@ pub(crate) fn config_files_with_incoming(
     }
     files.extend(conf_folder_files("mise.local.toml"));
     files.extend([dir.join("config.local.toml"), dir.join("mise.local.toml")]);
-    for environment in &*env::MISE_ENV_WITH_AUTO {
+    for environment in environments {
         if env_conf_d {
             files.extend(conf_d_environment_candidates(
                 &conf_files,
@@ -3915,7 +4667,7 @@ fn conf_d_environment_candidates(
 /// target: with no `config.toml` yet, `mise use -g` creates one rather than putting a
 /// machine-local tool into an environment module.
 fn global_write_candidates() -> IndexSet<PathBuf> {
-    let envs = &*env::MISE_ENV_WITH_AUTO;
+    let envs = &*env::MISE_GLOBAL_ENV_WITH_AUTO;
     global_config_files()
         .into_iter()
         .filter(|p| !is_active_env_config_file(p, envs))
@@ -3946,10 +4698,15 @@ fn is_active_env_config_file(path: &Path, envs: &[String]) -> bool {
 /// See: https://github.com/jdx/mise/discussions/8236
 pub fn global_config_path() -> PathBuf {
     let files = global_write_candidates();
-    first_config_file(&files)
+    let path = first_config_file(&files)
         .cloned()
         .or_else(|| env::MISE_GLOBAL_CONFIG_FILE.clone())
-        .unwrap_or_else(|| dirs::CONFIG.join("config.toml"))
+        .unwrap_or_else(|| dirs::CONFIG.join("config.toml"));
+    // Without MISE_USE_TOML=0 this would be a TOML file in the config directory.
+    if use_toml_adds_home_tool_versions() && path == home_tool_versions_path() {
+        warn_use_toml_disabled();
+    }
+    path
 }
 
 /// The shared global config file: where declarations meant for every
@@ -4068,6 +4825,9 @@ pub struct ConfigPathOptions {
     /// different files in one atomic config edit. Callers set this only for
     /// section-aware global writes, after checking the requested entries.
     pub has_new_global_entries: bool,
+    /// The caller only reads the file, so a `..` that goes up from a link in `path` is not
+    /// refused: that check guards writes, and is made for every caller that leaves this unset.
+    pub read_only: bool,
 }
 
 fn configured_global_write_path(section: GlobalWriteSection) -> Result<Option<PathBuf>> {
@@ -4125,7 +4885,15 @@ pub fn resolve_target_config_path(opts: ConfigPathOptions) -> Result<PathBuf> {
     // resolve correctly against the cwd for reads, but it silently disables the monorepo lockfile
     // redirection in `lockfile::lockfile_path_for_config`, which compares against an absolute root.
     if let Some(ref path) = opts.path {
-        let path = path.absolutize()?.to_path_buf();
+        // Absolutizing drops a `..` by name, so one that goes up from a link is refused first:
+        // the system resolves it beside where the link leads, a different file from the one
+        // the absolute path names. A caller that only reads gets the file the system opens.
+        let path = if opts.read_only {
+            config_file::absolutize_as_opened(path)?
+        } else {
+            config_file::refuse_parent_dir_out_of_link("write", path)?;
+            path.absolutize()?.to_path_buf()
+        };
         if path.is_file() {
             return Ok(path);
         } else if path.is_dir() {
@@ -4213,18 +4981,28 @@ fn resolve_global_write_path(opts: &ConfigPathOptions) -> Result<PathBuf> {
             }
             return Ok(path.clone());
         }
-        let path = configured_global_write_path(section)?.unwrap_or_else(global_config_path);
-        let key = section.setting_name().trim_start_matches("settings.");
-        if let Some(ignored) = settings::ignored_write_target(key) {
-            warn!(
-                "{key} in {} is ignored because it only applies from global config; writing to {}",
-                display_path(&ignored),
-                display_path(&path)
-            );
-        }
-        return Ok(path);
+        return global_section_write_path(section, global_config_path);
     }
     Ok(global_config_path())
+}
+
+/// The global file where a new `section` entry goes: the section's `write_targets`
+/// file when it is set, otherwise `default`. Warns when a non-global config set the
+/// target, since that file is ignored.
+pub fn global_section_write_path(
+    section: GlobalWriteSection,
+    default: impl FnOnce() -> PathBuf,
+) -> Result<PathBuf> {
+    let path = configured_global_write_path(section)?.unwrap_or_else(default);
+    let key = section.setting_name().trim_start_matches("settings.");
+    if let Some(ignored) = settings::ignored_write_target(key) {
+        warn!(
+            "{key} in {} is ignored because it only applies from global config; writing to {}",
+            display_path(&ignored),
+            display_path(&path)
+        );
+    }
+    Ok(path)
 }
 
 /// Whether `err` is the untrusted-config error for a config the user has just
@@ -4232,12 +5010,12 @@ fn resolve_global_write_path(opts: &ConfigPathOptions) -> Result<PathBuf> {
 fn declined_trust_prompt(path: &Path, err: &eyre::Report) -> bool {
     matches!(
         err.downcast_ref::<crate::errors::Error>(),
-        Some(crate::errors::Error::UntrustedConfig(_))
+        Some(crate::errors::Error::UntrustedConfig(..))
     ) && (config_file::is_ignored(&config_trust_root(path)) || config_file::is_ignored(path))
 }
 
 static SKIP_UNTRUSTED_CONFIGS: AtomicBool = AtomicBool::new(false);
-static SKIPPED_UNTRUSTED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static SKIPPED_UNTRUSTED_CONFIGS: Mutex<Vec<(PathBuf, Untrusted)>> = Mutex::new(Vec::new());
 
 /// Makes config loading skip untrusted config files instead of failing, so the
 /// remaining (e.g. global) configs still apply. Used by `hook-env`, where entering
@@ -4252,15 +5030,37 @@ pub(crate) fn skip_untrusted_path(path: &Path) -> bool {
         return false;
     }
     debug!("skipping untrusted file: {}", display_path(path));
-    let mut skipped = SKIPPED_UNTRUSTED_CONFIGS.lock().unwrap();
-    if !skipped.iter().any(|p| p == path) {
-        skipped.push(path.to_path_buf());
-    }
+    record_skipped_untrusted(path, &Untrusted::NotTrusted);
     true
+}
+
+/// Why `err` refused a config, when it is the untrusted-config error.
+fn untrusted_reason(err: &eyre::Report) -> Option<&Untrusted> {
+    match err.downcast_ref::<crate::errors::Error>() {
+        Some(crate::errors::Error::UntrustedConfig(_, why)) => Some(why),
+        _ => None,
+    }
+}
+
+fn record_skipped_untrusted(path: &Path, why: &Untrusted) {
+    let mut skipped = SKIPPED_UNTRUSTED_CONFIGS.lock().unwrap();
+    if !skipped.iter().any(|(p, _)| p == path) {
+        skipped.push((path.to_path_buf(), why.clone()));
+    }
 }
 
 /// Untrusted config files skipped so far when [`skip_untrusted_configs`] is active.
 pub fn skipped_untrusted_configs() -> Vec<PathBuf> {
+    SKIPPED_UNTRUSTED_CONFIGS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// [`skipped_untrusted_configs`] with the reason each one was refused.
+pub fn skipped_untrusted_configs_with_reasons() -> Vec<(PathBuf, Untrusted)> {
     SKIPPED_UNTRUSTED_CONFIGS.lock().unwrap().clone()
 }
 
@@ -4307,22 +5107,18 @@ async fn load_all_config_files(
                 }
                 Err(err)
                     if SKIP_UNTRUSTED_CONFIGS.load(Ordering::Relaxed)
-                        && matches!(
-                            err.downcast_ref::<crate::errors::Error>(),
-                            Some(crate::errors::Error::UntrustedConfig(_))
-                        ) =>
+                        && untrusted_reason(&err).is_some() =>
                 {
                     debug!("skipping untrusted config file: {}", display_path(f));
-                    let mut skipped = SKIPPED_UNTRUSTED_CONFIGS.lock().unwrap();
-                    if !skipped.contains(f) {
-                        skipped.push(f.clone());
+                    if let Some(why) = untrusted_reason(&err) {
+                        record_skipped_untrusted(f, why);
                     }
                     continue;
                 }
                 Err(err) => {
                     return Err(err.wrap_err(format!(
                         "error parsing config file: {}",
-                        style::ebold(display_path(f))
+                        style::ebold(style::display_path_escaped(f))
                     )));
                 }
             };
@@ -4368,7 +5164,7 @@ pub async fn load_config_files_from_paths(
             Err(err) => {
                 return Err(err.wrap_err(format!(
                     "error parsing config file: {}",
-                    style::ebold(display_path(f))
+                    style::ebold(style::display_path_escaped(f))
                 )));
             }
         };
@@ -4437,10 +5233,23 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             .flat_map(|cf| cf.tool_backends())
             .collect()
     };
-    let global_tools = declared_tools(true);
+    let mut global_tools = declared_tools(true);
     let mut project_tools = declared_tools(false);
+    let mut global_alias_tools = BTreeSet::new();
+    // The URLs those global tool keys and backend aliases fetch: a tool whose
+    // name global config declares is vouched for only at the URL it declares,
+    // not at the one an older install or a project alias saved for the name.
+    let login_url = |tool: &str| {
+        let tool = crate::args::split_bracketed_opts(tool).map_or(tool, |(name, _)| name);
+        crate::backend::url_logins::tool_key_login_url_without_credentials(tool)
+    };
+    let mut global_urls = global_tools
+        .iter()
+        .filter_map(|tool| login_url(tool))
+        .collect::<BTreeSet<_>>();
 
-    for config_file in config_files.values() {
+    // Iterate in reverse order (global -> local) so the closest config wins.
+    for config_file in config_files.values().rev() {
         let project = safe_mode && !is_global_config(config_file.get_path());
         let ignore_path_versions = project;
         for (plugin, plugin_aliases) in config_file.aliases()? {
@@ -4453,6 +5262,12 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
             }
             if project {
                 project_tools.insert(plugin.clone());
+            } else if safe_mode && plugin_aliases.backend.is_some() {
+                // Only an alias that maps the tool to a backend chose where it
+                // is fetched from; one that only maps versions vouches for no
+                // remote.
+                global_alias_tools.insert(plugin.clone());
+                global_urls.extend(plugin_aliases.backend.as_deref().and_then(login_url));
             }
             if safe_mode
                 && let Some(backend) = &plugin_aliases.backend
@@ -4468,7 +5283,7 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
                 alias.backend = Some(full);
             }
             for (from, to) in plugin_aliases.versions {
-                if ignore_path_versions && config_file::version_requires_trust(&to) {
+                if ignore_path_versions && config_file::is_path_version(&to) {
                     debug!(
                         "ignoring tool alias version {from} = {to} in {}: safe mode (MISE_SAFE=1)",
                         display_path(config_file.get_path())
@@ -4481,6 +5296,9 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
     }
     trace!("load_aliases: {}", aliases.len());
     record_safe_mode_project_tools(project_tools);
+    global_tools.extend(global_alias_tools);
+    record_safe_mode_global_tools(global_tools);
+    record_safe_mode_global_tool_urls(global_urls);
 
     Ok(aliases)
 }
@@ -4488,8 +5306,14 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
 /// Adds to the tools recorded for [`is_safe_mode_project_tool`], never replaces
 /// them: a later load of global config alone (such as the global runtime's) must
 /// not drop the project tools of the main one.
-fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
+pub(crate) fn record_safe_mode_project_tools(tools: BTreeSet<String>) {
     SAFE_MODE_PROJECT_TOOLS.lock().unwrap().extend(tools);
+}
+
+/// Adds to the tools recorded for [`is_safe_mode_global_tool`], as
+/// [`record_safe_mode_project_tools`] does for project tools.
+pub(crate) fn record_safe_mode_global_tools(tools: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOLS.lock().unwrap().extend(tools);
 }
 
 #[cfg(test)]
@@ -4504,20 +5328,80 @@ mod safe_mode_project_tools_tests {
             "http:project-only-tool"
         )));
     }
+
+    #[test]
+    fn only_a_tool_global_config_declares_is_a_global_tool() {
+        record_safe_mode_global_tools(BTreeSet::from(["http:global-declared-tool".to_string()]));
+        assert!(is_safe_mode_global_tool(&BackendArg::from(
+            "http:global-declared-tool"
+        )));
+        assert!(!is_safe_mode_global_tool(&BackendArg::from(
+            "http:inactive-undeclared-tool"
+        )));
+    }
+
+    #[test]
+    fn a_global_request_for_a_project_tool_is_not_a_global_config_tool() {
+        record_safe_mode_project_tools(BTreeSet::from(
+            ["http:project-and-global-tool".to_string()],
+        ));
+        let request = |tool: &str| {
+            crate::toolset::ToolRequest::new(
+                Arc::new(BackendArg::from(tool)),
+                "1.0.0",
+                ToolSource::MiseToml(global_config_path()),
+            )
+            .unwrap()
+        };
+        assert!(!request("http:project-and-global-tool").is_global_config_tool());
+        assert!(request("http:global-only-tool").is_global_config_tool());
+    }
 }
 
 /// The tools that project config declares or aliases, recorded in safe mode by
-/// [`load_aliases`]; see [`is_safe_mode_project_tool`].
+/// [`load_aliases`], and the tools of project tasks, recorded as their tools are
+/// read; see [`is_safe_mode_project_tool`].
 static SAFE_MODE_PROJECT_TOOLS: std::sync::Mutex<BTreeSet<String>> =
     std::sync::Mutex::new(BTreeSet::new());
 
 /// Whether, in safe mode, project config declares or aliases `ba`, so that its
 /// options (and the hosts they name) come from config nobody reviewed. A tool
 /// that a project and global config both declare counts, since the project's
-/// entry takes precedence.
+/// entry takes precedence. So does one a project declares by the backend that a
+/// global `[tool_alias]` resolves `ba` to, whether or not that alias carries
+/// options: the project's entry supplies options to the alias either way.
 pub(crate) fn is_safe_mode_project_tool(ba: &BackendArg) -> bool {
     let tools = SAFE_MODE_PROJECT_TOOLS.lock().unwrap();
-    tools.contains(&ba.short) || tools.contains(&ba.full())
+    tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
+}
+
+/// The tools that global or system config declares or aliases, recorded in safe
+/// mode by [`load_aliases`]; see [`is_safe_mode_global_tool`].
+static SAFE_MODE_GLOBAL_TOOLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether, in safe mode, global or system config declares or aliases `ba`.
+/// Work that runs outside a tool's request (`mise outdated --inactive`, say)
+/// has only this to tell an operator's tool from one nobody asked for.
+pub(crate) fn is_safe_mode_global_tool(ba: &BackendArg) -> bool {
+    let tools = SAFE_MODE_GLOBAL_TOOLS.lock().unwrap();
+    tools.contains(&ba.short) || tools.contains(&ba.full_without_opts())
+}
+
+/// The URLs that tool keys and backend aliases of global or system config
+/// fetch, recorded in safe mode by [`load_aliases`].
+static SAFE_MODE_GLOBAL_TOOL_URLS: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Adds to the URLs recorded for [`is_safe_mode_global_tool_url`].
+pub(crate) fn record_safe_mode_global_tool_urls(urls: BTreeSet<String>) {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().extend(urls);
+}
+
+/// Whether, in safe mode, a tool key or backend alias of global or system
+/// config fetches `url`.
+pub(crate) fn is_safe_mode_global_tool_url(url: &str) -> bool {
+    SAFE_MODE_GLOBAL_TOOL_URLS.lock().unwrap().contains(url)
 }
 
 fn load_shell_aliases(config_files: &ConfigMap) -> Result<EnvWithSources> {
@@ -5065,7 +5949,7 @@ impl ResolvedTaskEnvironment {
         if self.global_env.is_empty() && self.global_pass_through_env.is_empty() {
             return Ok(());
         }
-        Settings::get().ensure_experimental("global task environment configuration")?;
+        Settings::get().ensure_experimental(mise_config::experimental::TASK_GLOBAL_ENV.what)?;
 
         if let Some(cache) = &mut task.cache {
             cache.env.extend(self.global_env.iter().cloned());
@@ -5177,6 +6061,9 @@ impl ResolvedTaskInputs {
 }
 
 fn anchor_task_input(root: &Path, input: &str) -> String {
+    if crate::task::is_gitignore_entry(input) {
+        return input.to_string();
+    }
     let (exclude, input) = input
         .strip_prefix('!')
         .map(|input| (true, input))
@@ -5273,7 +6160,7 @@ async fn apply_task_config_inputs(
     if task_inputs.is_empty() && !has_group_references {
         return Ok(());
     }
-    Settings::get().ensure_experimental("task input groups")?;
+    Settings::get().ensure_experimental(mise_config::experimental::TASK_INPUT_GROUPS.what)?;
 
     let tera_ctx = task.tera_ctx(config).await?;
     let global_inputs = match &task_inputs.global_inputs {
@@ -5514,7 +6401,72 @@ pub(crate) fn is_global_task_include_path(path: &Path) -> bool {
         dirs::SYSTEM_CONFIG.join("tasks"),
     ]
     .iter()
-    .any(|prefix| file::path_starts_with_resolved(path, prefix))
+    .any(|dir| path_is_spelled_in_dir(path, dir))
+}
+
+/// Whether `path`, as written, names something inside `dir`. Links on the way to `dir` itself are
+/// followed, so `dir` reached under another spelling (a linked home or config directory) still
+/// counts, but links in `path` below that are not: a project file that links into `dir` is still
+/// the project's file.
+///
+/// A `..` that goes up from a link in `path` makes it name no directory: the system opens it
+/// beside where the link leads, while its components, once the `..` is dropped by name, can spell
+/// `dir`. A project's `linked/../../.config/mise/tasks` is not the global task directory.
+fn path_is_spelled_in_dir(path: &Path, dir: &Path) -> bool {
+    if !matches!(config_file::link_left_through_parent_dir(path), Ok(None)) {
+        return false;
+    }
+    let Ok(path) = path.absolutize() else {
+        return false;
+    };
+    let Ok(dir) = dir.absolutize() else {
+        return false;
+    };
+    dir_spellings(&dir)
+        .iter()
+        .any(|spelling| path.starts_with(spelling))
+}
+
+/// The ways of writing `dir`: as given, with any set of the links on the way to it followed,
+/// and fully resolved. Following only some of them matters as much as following all: on macOS
+/// every temporary directory is below the `/var` -> `/private/var` link, so a linked home in one
+/// is written `/var/.../real-home` as often as `/private/var/.../real-home`.
+fn dir_spellings(dir: &Path) -> Vec<PathBuf> {
+    // Bounds the walk for links that lead to each other.
+    const MAX_SPELLINGS: usize = 64;
+    let mut spellings = vec![dir.to_path_buf()];
+    let mut next = 0;
+    while next < spellings.len() && spellings.len() < MAX_SPELLINGS {
+        let spelling = spellings[next].clone();
+        next += 1;
+        for ancestor in spelling.ancestors() {
+            let is_link = ancestor
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink());
+            let Some(target) = is_link.then(|| std::fs::read_link(ancestor).ok()).flatten() else {
+                continue;
+            };
+            let target = match ancestor.parent() {
+                Some(parent) if target.is_relative() => parent.join(target),
+                _ => target,
+            };
+            let Ok(target) = target.absolutize() else {
+                continue;
+            };
+            let rest = spelling.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            let followed = target.join(rest);
+            if !spellings.contains(&followed) {
+                spellings.push(followed);
+            }
+        }
+    }
+    if let Ok(resolved) = dir.canonicalize() {
+        let resolved = dunce::simplified(&resolved).to_path_buf();
+        if !spellings.contains(&resolved) {
+            spellings.push(resolved);
+        }
+    }
+    spellings
 }
 
 #[async_backtrace::framed]
@@ -5565,6 +6517,7 @@ pub async fn generate_lockfiles_after_changes(
         Box::pin(crate::frontend::generate_lockfiles_after_install(
             config.clone(),
             new_versions,
+            lockfile_update_mode,
         ))
         .await?;
     }
@@ -5659,9 +6612,18 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
     } else {
         lockfile::snapshot_pre_install_platforms(config, ts, new_versions)
     };
+    let tool_config_locked =
+        lockfile::tool_config_locked_lockfiles(config, lockfile_update_mode).await;
     let has_deferred_provenance = measure!("updating lockfiles", {
-        lockfile::update_lockfiles(config, ts, new_versions, lockfile_update_mode)
-            .wrap_err("failed to update lockfiles")?
+        lockfile::update_lockfiles(
+            config,
+            ts,
+            new_versions,
+            lockfile_update_mode,
+            &tool_config_locked,
+        )
+        .await
+        .wrap_err("failed to update lockfiles")?
     });
     if !new_versions.is_empty() || has_deferred_provenance {
         measure!("auto-locking platforms", {
@@ -5671,6 +6633,7 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
                 new_versions,
                 &pre_install_platforms,
                 lockfile_update_mode,
+                &tool_config_locked,
             )
             .await
             .wrap_err("failed to auto-lock platforms")?;
@@ -5903,6 +6866,12 @@ async fn load_local_tasks_with_context(
                     hierarchy_dirs.reverse();
                     for hierarchy_dir in hierarchy_dirs {
                         for config_path in config_paths_in_dir(&hierarchy_dir) {
+                            // an ignored subproject is left out, as config discovery leaves it
+                            // out. This runs first so an ignored link does not mark its target as
+                            // seen and hide the config of the project it points into.
+                            if config_path_is_ignored(&config_path, false) {
+                                continue;
+                            }
                             if !seen_config_paths.insert(file::desymlink_path(&config_path)) {
                                 continue;
                             }
@@ -5927,6 +6896,12 @@ async fn load_local_tasks_with_context(
                     let configs = configs_at_root(&subdir, &hierarchy_configs);
                     let cascaded_task_config =
                         cascaded_task_config_for_dir(&subdir, &hierarchy_configs)?;
+                    let templates = with_project_templates(
+                        &templates,
+                        &subdir,
+                        &hierarchy_configs,
+                        &config.config_files,
+                    );
 
                     if found_config {
                         if configs.is_empty() {
@@ -5975,6 +6950,43 @@ async fn load_local_tasks_with_context(
     }
 
     Ok(tasks)
+}
+
+/// Layer the templates a monorepo project's own config files define over `base`.
+///
+/// `base` holds the templates of the configs loaded for the current directory, which may
+/// not include a sibling project's. Without this, a task in `/foo` that extends a template
+/// defined in `/foo/mise.toml` fails to resolve when mise runs from `/bar`.
+fn with_project_templates(
+    base: &TaskDefinitions,
+    project_dir: &Path,
+    project_configs: &ConfigMap,
+    loaded_configs: &ConfigMap,
+) -> TaskDefinitions {
+    // Highest precedence first, as `collect_task_definitions` expects: the project's own
+    // directory, then each ancestor up to the monorepo root.
+    let mut ordered = ConfigMap::new();
+    for dir in project_dir.ancestors() {
+        for cf in configs_at_root(dir, project_configs) {
+            ordered
+                .entry(cf.get_path().to_path_buf())
+                .or_insert_with(|| cf.clone());
+        }
+    }
+    let mut definitions = base.clone();
+    definitions
+        .templates
+        .extend(collect_task_definitions(&ordered, None).templates);
+    // Global override files outrank all project config, so they keep the final say.
+    let overrides = loaded_configs
+        .iter()
+        .filter(|(path, _)| is_override_config(path))
+        .map(|(path, cf)| (path.clone(), cf.clone()))
+        .collect::<ConfigMap>();
+    definitions
+        .templates
+        .extend(collect_task_definitions(&overrides, None).templates);
+    definitions
 }
 
 /// Expand [monorepo].config_roots patterns to actual directories.
@@ -7138,10 +8150,16 @@ async fn load_tasks_includes(
                     let mut tera = crate::tera::get_tera(Some(config_root.as_ref()));
                     let tera_ctx = task.tera_ctx(&config).await?;
                     // A broken template stays raw so `Task::dir` reports it for this task only.
-                    render_str(&mut tera, dir, &tera_ctx).unwrap_or_else(|err| {
-                        debug!("failed to render task_config dir {dir:?}: {err:#}");
-                        dir.clone()
-                    })
+                    match render_str(&mut tera, dir, &tera_ctx) {
+                        Ok(rendered) => {
+                            task.dir_rendered = true;
+                            rendered
+                        }
+                        Err(err) => {
+                            debug!("failed to render task_config dir {dir:?}: {err:#}");
+                            dir.clone()
+                        }
+                    }
                 } else {
                     dir.clone()
                 });
@@ -7170,9 +8188,20 @@ fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
     })
 }
 
+static SKIP_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
+
+/// Makes task loading skip, from now on in this process, the includes it would fetch from a
+/// remote source. For a command that promises to read only local files, such as
+/// `mise lock --check`.
+pub fn skip_remote_task_includes() {
+    SKIP_REMOTE_TASK_INCLUDES.store(true, Ordering::Relaxed);
+}
+
 /// Includes that are fetched from a remote source instead of read from disk.
 fn is_remote_task_include(include: &str) -> bool {
-    include.starts_with("git::") || include.starts_with(OCI_INCLUDE_PREFIX)
+    include.starts_with("git::")
+        || include.starts_with(OCI_INCLUDE_PREFIX)
+        || include.starts_with(ZIP_INCLUDE_PREFIX)
 }
 
 async fn resolve_oci_url_to_path(oci_url: &str) -> Result<TaskFileArtifact> {
@@ -7555,11 +8584,24 @@ fn cascaded_task_config_for_dir(
     dir: &Path,
     config_files: &ConfigMap,
 ) -> Result<Option<CascadedTaskConfig>> {
+    // This runs once per directory and checks every config file's root, so with many
+    // configs (e.g. `mise prune`/`upgrade` scanning every tracked project) it is
+    // quadratic in `realpath` calls unless the resolutions are cached.
+    let dir_resolved = file::desymlink_path_cached(dir);
     let mut roots = config_files
         .values()
-        .filter(|cf| !is_global_config(cf.get_path()))
-        .map(|cf| cf.config_root())
-        .filter(|root| !file::same_file(root, dir) && file::path_starts_with_resolved(dir, root))
+        .map(|cf| (cf, cf.config_root()))
+        .filter(|(_, root)| {
+            if root == dir {
+                return false;
+            }
+            let root_resolved = file::desymlink_path_cached(root);
+            root_resolved != dir_resolved
+                && (dir.starts_with(root) || dir_resolved.starts_with(&root_resolved))
+        })
+        // Last, because it is the costliest check and few roots get this far.
+        .filter(|(cf, _)| !is_global_config(cf.get_path()))
+        .map(|(_, root)| root)
         .unique()
         .collect::<Vec<_>>();
     roots.sort_by_key(|root| root.components().count());
@@ -7965,12 +9007,20 @@ async fn load_task_sources_from_configs(
         None
     };
     for include in &includes {
+        if is_remote_task_include(include) && SKIP_REMOTE_TASK_INCLUDES.load(Ordering::Relaxed) {
+            warn_once!(
+                "skipping remote task include `{include}`: this command reads only local files, so it does not see the tasks it defines"
+            );
+            continue;
+        }
         // A remote include is experimental. Without it, skip just that include so
         // the config's other tasks still list, complete and run.
         let remote_source = if include.starts_with("git::") {
             Some("a `git::` source")
         } else if include.starts_with(OCI_INCLUDE_PREFIX) {
             Some("an `oci::` source")
+        } else if include.starts_with(ZIP_INCLUDE_PREFIX) {
+            Some("a `zip::` source")
         } else {
             None
         };
@@ -7982,9 +9032,13 @@ async fn load_task_sources_from_configs(
             );
             continue;
         }
+        if remote_source.is_some() && !is_global {
+            ensure_remote_task_source_pinned(include)?;
+        }
         let artifacts = if include.starts_with("git::") {
             vec![resolve_git_url_to_path(include).await?]
-        } else if include.starts_with(OCI_INCLUDE_PREFIX) {
+        } else if include.starts_with(OCI_INCLUDE_PREFIX) || include.starts_with(ZIP_INCLUDE_PREFIX)
+        {
             vec![resolve_oci_url_to_path(include).await?]
         } else {
             expand_task_include(&resolve_dir, include)
@@ -8047,6 +9101,23 @@ fn trust_check_task_include(path: &Path, require_trust: bool) -> Result<()> {
     }
     if require_trust && !is_global_task_include_path(path) && task_include_requires_trust(path) {
         trust_check(path)?;
+    }
+    Ok(())
+}
+
+/// Paranoid mode binds a project config's trust to its content, so a remote task file or task
+/// include it names must be pinned the way a remote config include must be: the config's hash
+/// then covers what is fetched. A source that can move is refused before anything is fetched.
+/// Safe mode, where trust is not asked for, keeps its own rules.
+pub(crate) fn ensure_remote_task_source_pinned(source: &str) -> Result<()> {
+    if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
+        && !Settings::safe_mode()
+        && !remote_include::is_pinned(source)
+    {
+        bail!(
+            "paranoid mode binds trust to content, so a remote task source must be a git:: URL \
+             pinned to a commit sha or an oci:: reference pinned to a digest: {source}"
+        );
     }
     Ok(())
 }
@@ -8349,24 +9420,100 @@ mod write_target_tests {
     }
 }
 
-/// The tools that the tasks of one config file scope to themselves: concrete requests, plus the
-/// tools whose version is a template. A template can only be rendered in the context of the
-/// project, which a prune run from elsewhere does not have.
-///
-/// The tasks are the config's inline ones and those its project's task includes add (see
-/// [`included_task_definitions`]). Each task is resolved the way `mise run` resolves it, with
-/// `extends` templates merged in. A tool that fails to parse is skipped without hiding the
-/// others.
-pub(crate) fn task_tool_requests(
-    config: &Arc<Config>,
-    tracked: &ConfigMap,
-    cf: &Arc<dyn ConfigFile>,
-    workspace_graphs: &mut WorkspaceGraphCache,
-) -> (Vec<crate::toolset::ToolRequest>, Vec<String>) {
-    // Templates come from this project: the tracked configs under the same roots and the
-    // directories above it, plus the global configs, never from the directory prune happens to
-    // run in. A nearer root wins. Configs that share a root have a precedence that only a full
-    // load knows, so every one of them counts and the versions of all candidates are kept.
+/// The tracked configs by the directories a lookup for a project can reach them from, so a
+/// scan of every tracked project reads the few configs at and above each one rather than
+/// comparing each project with every tracked config.
+pub(crate) struct TrackedProjects<'a> {
+    tracked: &'a ConfigMap,
+    /// The root of each tracked config, by its position in `tracked`.
+    roots: Vec<PathBuf>,
+    /// Tracked global configs, which every project sees.
+    globals: Vec<usize>,
+    by_dir: HashMap<PathBuf, Vec<usize>>,
+}
+
+impl<'a> TrackedProjects<'a> {
+    pub(crate) fn new(tracked: &'a ConfigMap) -> Self {
+        let names = DEFAULT_CONFIG_FILENAMES
+            .iter()
+            .filter_map(|name| {
+                let pattern = glob::Pattern::new(name).ok()?;
+                Some((Path::new(name).components().count(), pattern))
+            })
+            .collect::<Vec<_>>();
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        let mut index = Self {
+            tracked,
+            roots: Vec::with_capacity(tracked.len()),
+            globals: vec![],
+            by_dir: HashMap::new(),
+        };
+        for (i, path) in tracked.keys().enumerate() {
+            let root = config_file::config_root::config_root(path);
+            index.roots.push(root.clone());
+            if is_global_config(path) {
+                index.globals.push(i);
+                continue;
+            }
+            // A project's layers and cascaded task config come from the configs whose root is
+            // its root or above, as given or with symlinks resolved.
+            let mut dirs = vec![file::desymlink_path_cached(&root), root];
+            // `configs_at_root` finds a config by the directory its file name is joined to.
+            let components = path.components().collect::<Vec<_>>();
+            for (count, pattern) in &names {
+                let Some(split) = components.len().checked_sub(*count).filter(|s| *s > 0) else {
+                    continue;
+                };
+                let name = components[split..].iter().collect::<PathBuf>();
+                if pattern.matches_path_with(&name, options) {
+                    dirs.push(components[..split].iter().collect());
+                }
+            }
+            for dir in dirs.into_iter().unique() {
+                index.by_dir.entry(dir).or_default().push(i);
+            }
+        }
+        index
+    }
+
+    /// The tracked configs that the lookups for the project of `cf` can reach, in tracked
+    /// order: the global ones, `cf`, and those at and above its root.
+    pub(crate) fn around(&self, cf: &Arc<dyn ConfigFile>) -> ConfigMap {
+        let dir = config_file::config_root::config_root(cf.get_path());
+        let resolved = file::desymlink_path_cached(&dir);
+        let mut found = self.globals.iter().copied().collect::<BTreeSet<_>>();
+        found.extend(self.tracked.get_index_of(cf.get_path()));
+        for ancestor in dir.ancestors().chain(resolved.ancestors()) {
+            found.extend(self.by_dir.get(ancestor).into_iter().flatten());
+        }
+        // The cascade reads the configs at each root it found, which a root reached only with
+        // symlinks resolved is not an ancestor of as given.
+        let roots = found.iter().map(|&i| &self.roots[i]).collect::<Vec<_>>();
+        let at_roots = roots
+            .into_iter()
+            .flat_map(|root| self.by_dir.get(root).into_iter().flatten())
+            .copied()
+            .collect::<Vec<_>>();
+        found.extend(at_roots);
+        found
+            .into_iter()
+            .filter_map(|i| self.tracked.get_index(i))
+            .map(|(path, cf)| (path.clone(), Arc::clone(cf)))
+            .collect()
+    }
+}
+
+/// The configs a project's templates and aliases come from, nearest root last: the global
+/// configs as one layer, then the tracked configs under the same roots and the directories above
+/// `cf`, never those of the directory prune happens to run in.
+fn project_config_layers<'a>(
+    config: &'a Arc<Config>,
+    tracked: &'a ConfigMap,
+    cf: &'a Arc<dyn ConfigFile>,
+) -> BTreeMap<(bool, usize), Vec<&'a Arc<dyn ConfigFile>>> {
     let dir = config_file::config_root::config_root(cf.get_path());
     let globals = config
         .config_files
@@ -8397,6 +9544,71 @@ pub(crate) fn task_tool_requests(
         };
         layers.entry(key).or_default().push(other);
     }
+    layers
+}
+
+/// The backends each `[tool_alias]` of a project stands for, by alias name.
+fn project_tool_aliases(
+    config: &Arc<Config>,
+    layers: &BTreeMap<(bool, usize), Vec<&Arc<dyn ConfigFile>>>,
+) -> HashMap<String, Vec<String>> {
+    // A task tool can name a `[tool_alias]` of its project, which the config of the directory
+    // prune runs from does not have. The aliases come from the same layers as the templates,
+    // the project's own config last, and only the backend an alias stands for matters here.
+    // Configs that share a root have a precedence only a full load knows, so every backend one
+    // of them gives an alias counts, and a nearer layer replaces the candidates of a farther one.
+    // In safe mode a project cannot alias a tool that global config declares, as in
+    // `load_aliases`.
+    let global_tools: BTreeSet<String> = if Settings::safe_mode() {
+        config
+            .config_files
+            .values()
+            .filter(|other| is_global_config(other.get_path()))
+            .flat_map(|other| other.tool_backends())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut tool_aliases: HashMap<String, Vec<String>> = HashMap::new();
+    for layer in layers.values() {
+        let mut named: HashMap<String, Vec<String>> = HashMap::new();
+        for other in layer {
+            let project = !global_tools.is_empty() && !is_global_config(other.get_path());
+            for (name, backend) in other.backend_aliases() {
+                if project && global_tools.contains(&name) {
+                    continue;
+                }
+                let candidates = named.entry(name).or_default();
+                if !candidates.contains(&backend) {
+                    candidates.push(backend);
+                }
+            }
+        }
+        tool_aliases.extend(named);
+    }
+    tool_aliases
+}
+
+/// The tools that the tasks of one config file scope to themselves: concrete requests, plus the
+/// tools whose version is a template. A template can only be rendered in the context of the
+/// project, which a prune run from elsewhere does not have.
+///
+/// The tasks are the config's inline ones and those its project's task includes add (see
+/// [`included_task_definitions`]). Each task is resolved the way `mise run` resolves it, with
+/// `extends` templates merged in. A tool that fails to parse is skipped without hiding the
+/// others.
+pub(crate) fn task_tool_requests(
+    config: &Arc<Config>,
+    tracked: &ConfigMap,
+    cf: &Arc<dyn ConfigFile>,
+    workspace_graphs: &mut WorkspaceGraphCache,
+) -> (Vec<crate::toolset::ToolRequest>, Vec<String>) {
+    // Templates come from this project: the tracked configs under the same roots and the
+    // directories above it, plus the global configs, never from the directory prune happens to
+    // run in. A nearer root wins. Configs that share a root have a precedence that only a full
+    // load knows, so every one of them counts and the versions of all candidates are kept.
+    let dir = config_file::config_root::config_root(cf.get_path());
+    let layers = project_config_layers(config, tracked, cf);
     let tasks = cf
         .tasks()
         .into_iter()
@@ -8421,6 +9633,7 @@ pub(crate) fn task_tool_requests(
     };
     let mut requests = vec![];
     let mut templated = vec![];
+    let tool_aliases = project_tool_aliases(config, &layers);
     for (mut task, source) in tasks {
         if task.config_root.is_none() {
             task.config_root = Some(dir.clone());
@@ -8451,7 +9664,7 @@ pub(crate) fn task_tool_requests(
                     }
                 }
                 if candidates.is_empty() {
-                    warn!(
+                    tracked_warn!(
                         "task {} in {} extends template {name}, which was not found",
                         task.name,
                         display_path(&source)
@@ -8467,9 +9680,32 @@ pub(crate) fn task_tool_requests(
                     templated.push(tool.clone());
                     continue;
                 }
-                match value.to_tool_arg(tool) {
-                    Ok(arg) => requests.extend(arg.tvr),
-                    Err(err) => warn!(
+                let request = value.to_tool_arg(tool).and_then(|arg| {
+                    // The request keeps the name the task uses, which names its install
+                    // directory, and takes the backend and options of the alias.
+                    match tool_aliases.get(tool) {
+                        Some(candidates) => candidates
+                            .iter()
+                            .map(|full| {
+                                let version = arg
+                                    .tvr
+                                    .as_ref()
+                                    .map_or_else(String::new, |tvr| tvr.version());
+                                aliased_tool_request(
+                                    tool,
+                                    full,
+                                    arg.ba.explicit_opts(),
+                                    &version,
+                                    ToolSource::Argument,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>(),
+                        None => Ok(arg.tvr.into_iter().collect()),
+                    }
+                });
+                match request {
+                    Ok(tvrs) => requests.extend(tvrs),
+                    Err(err) => tracked_warn!(
                         "error loading tool {tool} of task {} in {}: {err:#}",
                         task.name,
                         display_path(&source)
@@ -8479,6 +9715,109 @@ pub(crate) fn task_tool_requests(
         }
     }
     (requests, templated)
+}
+
+/// The request for the tool `tool` at `version`, routed to the `full` backend that a
+/// `[tool_alias]` gives it. The `written` options, those on the task or in `[tools]`, win over
+/// those of the alias.
+fn aliased_tool_request(
+    tool: &str,
+    full: &str,
+    written: Option<&crate::toolset::ToolVersionOptions>,
+    version: &str,
+    source: ToolSource,
+) -> Result<crate::toolset::ToolRequest> {
+    // A bare registry name (`llama.cpp`) stands for the backend the registry gives it.
+    // It is looked up in the registry itself: `BackendArg::full` would first consult the aliases
+    // of the directory prune runs from.
+    let (name, inline) = split_bracketed_opts(full).map_or((full, None), |(n, o)| (n, Some(o)));
+    let name = backend::unalias_backend(name);
+    let target = if name.contains(':') {
+        None
+    } else {
+        crate::registry::REGISTRY.get(name.as_ref()).and_then(|rt| {
+            // The backend the registry serves this version with, as for any other request.
+            let for_version = (!version.is_empty())
+                .then(|| rt.backends_for_version(Some(version)))
+                .and_then(|backends| backends.first().cloned());
+            for_version.or_else(|| rt.backends_for_version(None).first().cloned())
+        })
+    };
+    let mut backend = BackendArg::new(
+        tool.to_string(),
+        Some(target.map_or_else(|| name.to_string(), |t| t.to_string())),
+    );
+    let mut options = backend.explicit_opts().cloned().unwrap_or_default();
+    if let Some(inline) = inline {
+        options.apply_overrides(&crate::toolset::parse_tool_options(inline));
+    }
+    if let Some(written) = written {
+        options.apply_overrides(written);
+    }
+    if !options.is_empty() {
+        backend.set_opts(Some(options));
+    }
+    crate::toolset::ToolRequest::new(Arc::new(backend), version, source)
+}
+
+/// `requests`, the `[tools]` of the tracked config `cf`, with each tool its project names through
+/// a `[tool_alias]` routed to the backend the alias stands for. The config of the directory prune
+/// runs from does not have the project's aliases, so it could not resolve them. A request keeps
+/// the name the project uses, which names its install directory. One that fails to route is
+/// kept as it is.
+pub(crate) fn route_project_tool_aliases(
+    config: &Arc<Config>,
+    tracked: &ConfigMap,
+    cf: &Arc<dyn ConfigFile>,
+    requests: crate::toolset::ToolRequestSet,
+) -> crate::toolset::ToolRequestSet {
+    let layers = project_config_layers(config, tracked, cf);
+    let tool_aliases = project_tool_aliases(config, &layers);
+    if tool_aliases.is_empty() {
+        return requests;
+    }
+    let mut routed = crate::toolset::ToolRequestSet::new();
+    for (ba, list) in &requests.tools {
+        let source = requests
+            .sources
+            .get(ba)
+            .cloned()
+            .unwrap_or_else(|| cf.source());
+        for tvr in list {
+            let aliased = tool_aliases.get(&ba.short).map(|candidates| {
+                candidates
+                    .iter()
+                    .map(|full| {
+                        aliased_tool_request(
+                            &ba.short,
+                            full,
+                            tvr.ba().explicit_opts(),
+                            &tvr.version(),
+                            tvr.source().clone(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+            match aliased {
+                Some(Ok(tvrs)) => {
+                    for tvr in tvrs {
+                        routed.add_version(tvr, &source);
+                    }
+                }
+                Some(Err(err)) => {
+                    tracked_warn!(
+                        "error routing alias {} of {}: {err:#}",
+                        ba.short,
+                        display_path(cf.get_path())
+                    );
+                    routed.add_version(tvr.clone(), &source);
+                }
+                None => routed.add_version(tvr.clone(), &source),
+            }
+        }
+    }
+    routed.unknown_tools = requests.unknown_tools;
+    routed
 }
 
 /// Workspace project graphs by monorepo root, discovered once per prune run and shared by the
@@ -8505,7 +9844,7 @@ fn project_workspace_task_defaults(
             |root| match discover_workspace_project_graph(config_files) {
                 Ok(graph) => Some(Arc::new(graph)),
                 Err(err) => {
-                    warn!(
+                    tracked_warn!(
                         "error discovering the workspace projects of {}: {err:#}",
                         display_path(root)
                     );
@@ -8536,14 +9875,14 @@ fn included_task_definitions(
     config_files: &ConfigMap,
 ) -> Vec<(Task, PathBuf)> {
     let includes = task_includes_for_dir(dir, config_files).unwrap_or_else(|err| {
-        warn!(
+        tracked_warn!(
             "error loading task includes of {}: {err:#}",
             display_path(dir)
         );
         vec![]
     });
     let excludes = task_excludes_for_dir(dir, config_files).unwrap_or_else(|err| {
-        warn!(
+        tracked_warn!(
             "error loading task excludes of {}: {err:#}",
             display_path(dir)
         );
@@ -8557,7 +9896,7 @@ fn included_task_definitions(
                 Ok(Some(own_excludes)) => resolve_task_excludes(&root, &own_excludes),
                 Ok(None) => excludes.clone(),
                 Err(err) => {
-                    warn!(
+                    tracked_warn!(
                         "error loading task excludes of {}: {err:#}",
                         display_path(cf.get_path())
                     );
@@ -8572,7 +9911,7 @@ fn included_task_definitions(
             groups.push((own, own_excludes));
         }
         Ok(None) => {}
-        Err(err) => warn!(
+        Err(err) => tracked_warn!(
             "error loading task includes of {}: {err:#}",
             display_path(cf.get_path())
         ),
@@ -8610,7 +9949,7 @@ fn included_task_definitions(
                         })
                         .collect(),
                     Err(err) => {
-                        warn!(
+                        tracked_warn!(
                             "error reading task directory {}: {err:#}",
                             display_path(&include)
                         );
@@ -8629,7 +9968,12 @@ fn included_task_definitions(
                 }
                 let loaded = if is_toml(&path) {
                     file::read_config_to_string(&path).and_then(|raw| {
-                        Ok(toml::from_str::<Tasks>(&raw)?
+                        Ok(toml::from_str::<Tasks>(&raw)
+                            .map_err(|err| {
+                                config_file::diagnostic::hide_linked_source_below(
+                                    err, &raw, &path, dir,
+                                )
+                            })?
                             .0
                             .into_iter()
                             .map(|(name, mut task)| {
@@ -8643,10 +9987,94 @@ fn included_task_definitions(
                 };
                 match loaded {
                     Ok(loaded) => tasks.extend(loaded.into_iter().map(|task| (task, path.clone()))),
-                    Err(err) => warn!("error loading task file {}: {err:#}", display_path(&path)),
+                    Err(err) => {
+                        tracked_warn!("error loading task file {}: {err:#}", display_path(&path))
+                    }
                 }
             }
         }
     }
     tasks
+}
+
+/// The tracked configs this process has parsed, by path, with the state they were read in.
+/// The tracked configs a command loaded.
+pub(crate) struct TrackedConfigFiles {
+    pub(crate) files: ConfigMap,
+    /// Tracked configs that exist but that this process could not read: untrusted here (a
+    /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
+    /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
+    /// config wants must leave things alone while any is listed.
+    pub(crate) unread: Vec<PathBuf>,
+}
+
+type TrackedParse = (
+    TrackedStamp,
+    std::result::Result<Arc<dyn ConfigFile>, TrackedFailure>,
+);
+
+/// What a tracked config's parse depends on: the file, and for an idiomatic version
+/// file the tools detection let read it.
+#[derive(PartialEq)]
+struct TrackedStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    backends: Vec<String>,
+}
+
+/// A tracked config that failed to parse, and whether this process has reported it.
+#[derive(Clone)]
+struct TrackedFailure {
+    message: String,
+    reported: bool,
+}
+static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
+    Lazy::new(Default::default);
+
+/// Runs `future` with problems in tracked configs and stubs demoted to debug output.
+/// Returns its result and how many problems there were. A command uses it while it
+/// scans every tracked config for something the user did not ask about directly
+/// (which old versions an upgrade may remove, the deferred tool-purgatory cleanup).
+pub async fn with_quiet_tracked_config_errors<T>(
+    future: impl std::future::Future<Output = T>,
+) -> (T, usize) {
+    mise_util::quiet_problems::scope(future).await
+}
+
+/// Reports a tracked config that could not be loaded.
+pub(crate) fn report_tracked_config_error(path: &Path, err: &eyre::Report) {
+    report_tracked_problem(&tracked_config_error_message(path, err));
+}
+
+fn tracked_config_error_message(path: &Path, err: &eyre::Report) -> String {
+    format!(
+        "error loading tracked config file {}: {err:#}",
+        display_path(path)
+    )
+}
+
+/// Whether problems with tracked configs are being counted rather than shown, see
+/// [`with_quiet_tracked_config_errors`]. Counts the problem when they are.
+pub(crate) fn count_quiet_tracked_problem() -> bool {
+    mise_util::quiet_problems::count()
+}
+
+/// Warns about a problem with a tracked config or stub, or counts it and logs it at
+/// debug level inside [`with_quiet_tracked_config_errors`].
+pub(crate) fn report_tracked_problem(message: &str) {
+    if count_quiet_tracked_problem() {
+        debug!("{message}");
+    } else {
+        warn!("{message}");
+    }
+}
+
+/// The warning for the problems [`with_quiet_tracked_config_errors`] counted while doing
+/// `what`.
+pub fn warn_quiet_tracked_problems(count: usize, what: &str) {
+    if count > 0 {
+        warn!(
+            "{what} ignored {count} problem(s) with tracked configs; run `mise prune --dry-run` to see them"
+        );
+    }
 }

@@ -3,7 +3,6 @@ use crate::dirs::CACHE;
 use crate::file::{display_path, remove_all_with_retry};
 use crate::toolset::env_cache::CachedEnv;
 use eyre::Result;
-use filetime::set_file_times;
 use itertools::Itertools;
 use walkdir::WalkDir;
 
@@ -43,14 +42,17 @@ impl CacheClear {
     pub(super) async fn run(self) -> Result<()> {
         if let Some(task_name) = &self.task {
             let (config, tasks) = super::task::resolve_tasks(task_name).await?;
-            let mut entries = 0;
-            let mut size_bytes = 0_u64;
+            let mut roots = Vec::new();
             for task in &tasks {
-                let root = crate::task::task_source_checker::task_cwd(task, &config).await?;
-                let result = crate::task::task_cache::clear_task_cache(task, &root)?;
-                entries += result.entries;
-                size_bytes = size_bytes.saturating_add(result.size_bytes);
+                roots.push(crate::task::task_source_checker::task_cwd(task, &config).await?);
             }
+            let requested = tasks
+                .iter()
+                .zip(&roots)
+                .map(|(task, root)| (task, root.as_path()))
+                .collect_vec();
+            let result = crate::task::task_cache::clear_task_caches(&requested)?;
+            let (entries, size_bytes) = (result.entries, result.size_bytes);
             info!(
                 "task cache cleared for {}: {} entries, {}",
                 tasks.iter().map(|task| &task.display_name).join(", "),
@@ -83,11 +85,8 @@ impl CacheClear {
                         .filter_map(|e| e.ok())
                         .filter(|e| e.file_type().is_file() || e.file_type().is_dir());
                     for e in files {
-                        set_file_times(
-                            e.path(),
-                            filetime::FileTime::zero(),
-                            filetime::FileTime::zero(),
-                        )?;
+                        let epoch = Some(std::time::UNIX_EPOCH);
+                        crate::file::set_times(e.path(), epoch, epoch)?;
                     }
                 }
             }

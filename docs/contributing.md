@@ -1,52 +1,46 @@
 ---
-description: "Propose, build, test, and submit changes to mise, from a first checkout to CLI help, settings, and docs."
+description: "Find where to report bugs and request changes, since mise accepts no external pull requests, and how to build, test, and document mise."
 outline: [2, 3]
 ---
 
 # Contributing
 
-mise welcomes bug fixes, documentation improvements, and registry entries for
-widely used tools. Agree on the direction of anything larger before you write
-code. Report bugs in [Issues](https://github.com/jdx/mise/issues), and bring
-questions and ideas to [Discussions](https://github.com/jdx/mise/discussions).
+mise does not accept external pull requests, and GitHub does not let anyone
+outside the maintainer team create one. Report bugs in
+[Issues](https://github.com/jdx/mise/issues), and bring questions, ideas, and
+feature requests to [Discussions](https://github.com/jdx/mise/discussions).
 
-## Community participation {#community-participation}
+Ordinary bug reports in Issues or Discussions are only for problems you ran
+into while using mise. Say what you were trying to do, what you ran, the relevant
+config, and what happened. Reports found by reading the source or by having an
+agent search the code will be closed.
 
-Using AI to help write a Discussion, Issue, reply, or pull request is fine.
-Review it before you post it, and end it with a disclosure line in this form:
+For security issues, including ones you find by reviewing the source, follow
+[Reporting a vulnerability](https://mise.jdx.dev/security.html#reporting-a-vulnerability) instead.
+
+Using AI to help write a Discussion, Issue, or reply is fine. Review it before
+you post it, and end it with a disclosure line in this form:
 
 ```text
 *AI-assisted — Tool: <tool>; model: <provider>/<model>; version: <version-or-unavailable>.*
 ```
 
+The rest of this page is the maintainer's reference for building, testing, and
+documenting mise. It is also useful if you want to build from source.
+
 ## Before you open a pull request {#before-you-open-a-pull-request}
 
-mise has a specific scope and design taste. Unless a change is obvious, propose
-it in a [Discussion](https://github.com/jdx/mise/discussions) or on
-[Discord](https://discord.gg/mABnUDvP57) before you write it. PRs that skip this
-step are often rejected or need to change significantly.
+For the maintainer's PRs, and agents that open them:
 
-If I am on the fence about a contribution, I will probably reject it for that
-reason alone; otherwise mise would suffer from feature bloat. I may also reject
-a PR if its quality does not give me confidence that the contributor can get it
-across the finish line. I do not have time to coach contributors, and I get
-hundreds of PRs a week across my projects, so a rejection may be brief.
-
-Check these before you ask for a review:
-
-1. The direction was agreed in a Discussion or on Discord, unless the change is
-   obvious.
-2. CI passes, including [Clippy](#clippy), which `mise run lint` does not run.
-3. The title follows the [title format](#pull-request-titles-and-descriptions).
-4. The description explains the user-visible change. It feeds the release
+1. CI passes, including [Clippy](#clippy), which `mise run lint` runs and the
+   pre-commit hook does not.
+2. The title follows the [title format](#pull-request-titles-and-descriptions),
+   and the description explains the user-visible change. Both feed the release
    notes.
-5. Every automated AI review comment is addressed.
-6. Generated files and snapshots are committed with the change that produced
+3. Every automated AI review comment is addressed.
+4. Generated files and snapshots are committed with the change that produced
    them. See [generated files](/architecture.html#generated-files).
-7. User-facing changes include documentation.
-
-If CI is failing, the title is wrong, or an AI review comment is still open,
-assume I will wait before I look at the PR.
+5. User-facing changes include documentation.
 
 ## Set up a checkout {#set-up-a-checkout}
 
@@ -58,9 +52,9 @@ assume I will wait before I look at the PR.
 - Git and a C toolchain.
 - clang and libclang. `mise run build` builds with `--all-features`, which
   generates `aws-lc-sys` bindings with bindgen.
-- On Linux and macOS, OpenSSL and its headers, plus `pkg-config` on Linux.
-  `--all-features` also turns on the optional `openssl` dependency, which links
-  the system OpenSSL.
+- On Linux, OpenSSL and its headers, plus `pkg-config`. The default
+  `native-tls` feature links the system OpenSSL; on macOS it uses Apple's
+  Security framework instead.
 - For E2E tests: Bash, plus zsh, fish, python3, and jq for the tests
   that use them.
 
@@ -70,9 +64,8 @@ On Debian and Ubuntu:
 sudo apt-get install -y build-essential pkg-config libssl-dev clang libclang-dev
 ```
 
-On macOS, install the Xcode Command Line Tools with `xcode-select --install`,
-and OpenSSL with `brew install openssl@3`. On Windows, `mise run build` builds
-with the default features only.
+On macOS, install the Xcode Command Line Tools with `xcode-select --install`.
+On Windows, `mise run build` builds with the default features only.
 
 ### Clone and build {#clone-and-build}
 
@@ -156,10 +149,11 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 | Task                          | Alias           | What it does                                                         |
 | ----------------------------- | --------------- | -------------------------------------------------------------------- |
 | `mise run build`              | `b`             | Debug build, with all features except on Windows                     |
-| `mise run lint`               |                 | hk checks; does not run Clippy                                       |
+| `mise run lint`               |                 | hk checks and [Clippy](#clippy) (`lint:clippy`)                      |
 | `mise run lint-fix`           | `fix`, `format` | Applies hk's fixes                                                   |
-| `mise run test:unit`          |                 | `cargo test --all-features`                                          |
+| `mise run test:unit`          |                 | `cargo test --all-features --workspace`                              |
 | `mise run test:e2e <pattern>` | `e`, `e2e`      | Builds, then runs the [E2E tests](#e2e-tests) you select             |
+| `mise run test:crates-standalone` |             | `cargo check` on each workspace crate by itself, as crates.io builds it |
 | `mise run snapshots`          |                 | Accepts changed insta snapshots and deletes unreferenced ones        |
 | `mise run render`             |                 | Regenerates every [generated file](/architecture.html#generated-files) |
 | `mise run docs`               |                 | Starts the docs dev server                                           |
@@ -167,16 +161,17 @@ is defined. Tasks come from `tasks.toml`, file tasks under `xtasks/`, and the
 | `mise run perf`               |                 | Release build plus instruction-count benchmarks                      |
 | `mise run clean`              |                 | `cargo clean`                                                        |
 
-`mise run test` (alias `t`) runs the unit tests, then `test:e2e` with no
-arguments, which selects no E2E tests; run `mise run test:e2e --all` for the
-suite. `mise run ci` runs `lint-fix`, `build`, and `test`, which is not what CI
-runs. `mise run release-plz` refuses to run outside GitHub Actions.
+`mise run test` (alias `t`) runs the unit tests, then `mise run test:e2e --all`,
+which is every E2E test except the `*_slow` ones. `mise run ci` runs
+`lint-fix`, `build`, and `test`, which is not what CI runs.
+`mise run release-plz` refuses to run outside GitHub Actions.
 
 ## Linting and formatting {#linting-and-formatting}
 
 [`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) configures oxfmt,
-markdownlint, taplo, ShellCheck, shfmt, stylua, lua-language-server,
-`cargo fmt`, `cargo check`, and JSON schema validation.
+markdownlint, taplo, tombi, ShellCheck, shfmt, stylua, lua-language-server,
+jactionlint, `cargo fmt`, `cargo check`, JSON schema validation, and a check
+that `docs/public/llms.txt` matches the docs.
 
 ```sh
 mise run lint               # check every file
@@ -185,19 +180,30 @@ mise exec -- hk check --pr  # check only the files your branch changed
 ```
 
 `hk install --mise` runs the same fixes as a Git pre-commit hook and stashes
-unstaged changes while it runs. On Windows, `lint-fix` runs only Clippy,
-oxfmt, and `cargo fmt`.
+unstaged changes while it runs. The hook runs the hk steps only, not Clippy.
+On Windows, `lint-fix` runs only Clippy, oxfmt, and `cargo fmt`.
 
 ### Clippy {#clippy}
 
-CI runs Clippy with warnings denied, and `mise run lint` does not run it.
-Before you push Rust changes, run:
+CI runs Clippy with warnings denied. `mise run lint` runs the same commands
+through the `lint:clippy` task; the pre-commit hook does not, because they take
+minutes. Before you push Rust changes, run `mise run lint`, or Clippy alone:
 
 ```sh
-cargo clippy --workspace --all-features --all-targets -- -D warnings
+mise run lint:clippy
 ```
 
-CI also runs Clippy with the default features and on Windows. Fix a warning by
+On Linux and macOS it runs the two commands of the CI lint job:
+
+```sh
+cargo clippy --ignore-rust-version -- -D warnings
+cargo clippy --all-features --all-targets --ignore-rust-version -- -D warnings
+```
+
+On Windows it runs the command of the CI `windows-lint` job,
+`cargo clippy --workspace --all-targets --ignore-rust-version -- -D warnings`.
+`#[cfg]` hides Windows-only code from Clippy on Linux, so only CI checks it
+unless you run the task on Windows. Fix a warning by
 changing the code. Do not add `#[allow(clippy::...)]`, `#[expect(clippy::...)]`,
 a Cargo lint level set to `allow`, or `-A clippy::...`. If the fix needs a
 preparatory refactor, put the refactor in its own PR first. `clippy.toml`
@@ -219,11 +225,17 @@ cargo test --all-features module_name -- --nocapture
 mise --cd crates/vfox run test   # the vfox crate
 ```
 
-Unit tests run one at a time in a shared process: `.cargo/config.toml` sets
-`RUST_TEST_THREADS=1`. `mise::testing::init` in `src/testing.rs` sets up the
-shared fixture directories under `test/` and the process environment. The
-library's tests call it from `src/test.rs`, and the binary's tests from the
-`test` module in `src/main.rs`. When a test changes settings or environment
+With `cargo test`, unit tests run one at a time in a shared process:
+`.cargo/config.toml` sets `RUST_TEST_THREADS=1`. `mise::testing::init` in
+`src/testing.rs` copies the fixtures under `test/` into the home directory the
+tests use, `test/home/0`, and sets up the process environment. The library's
+tests call it from `src/test.rs`, and the binary's tests from the `test` module
+in `src/main.rs`.
+
+`cargo nextest run --all-features` is faster: it runs every test in its own
+process, one per CPU at a time. Each of those processes uses its own home
+directory, `test/home/<slot>`, so tests that run at the same time do not share
+files. When a test changes settings or environment
 variables, use the existing guards, such as `SettingsGuard` and `EnvVarGuard`,
 so the change cannot leak into a later test.
 
@@ -261,19 +273,44 @@ The wrapper reduces each argument to its file name and does not anchor the
 pattern. `e2e/cli/test_version` therefore also runs `test_version_order`,
 `test_version_range`, and `test_version_update_hint`, and `e2e/tasks` runs every
 test whose name contains `tasks`, not the tests in that directory. With no
-arguments, it runs nothing. Check the `Running test:` lines to see which tests
-ran.
+arguments, it runs nothing, and an argument that matches no test fails with
+`No test matches`. Check the `PASS:` lines to see which tests ran.
+
+A passing test prints one line, with its time and the number of assertions
+that passed: `PASS: cli/test_version (2s, 4 assertions)`. A failing test prints
+everything it wrote, and the run ends with `E2E: ran 3 tests (2 passed, 1
+failed), skipped 0 tests` and the failed tests' names. Set
+`E2E_SHOW_PASSING_LOGS=1` to see passing tests' output too. Output is printed
+in the order the tests were given, each once it and the tests before it have
+finished, not as it runs.
 
 `--all` runs up to four tests at a time; set `E2E_JOBS` to change that, or to
 run selected tests in parallel. `TEST_TRANCHE` and `TEST_TRANCHE_COUNT` split
 the full suite, as CI does.
 
+A test that has not finished after 300 seconds (900 for a `*_slow` test) is
+killed with every process it started, and fails with the output it had
+written and a list of the processes that were still running. Set
+`E2E_TEST_TIMEOUT_SECONDS` or `E2E_SLOW_TEST_TIMEOUT_SECONDS` to change a
+limit, or to `0` to turn it off. A test runs in its own process group with no
+standard input, so that interrupting the run can stop it. `E2E_MAX_ATTEMPTS` retries a failing test, as CI
+does, but not one that timed out.
+
 Each test runs in a fresh working directory with its own `HOME`, mise
 directories, and trusted config path, with `MISE_EXPERIMENTAL=1` set and your
-`target/debug` first on `PATH`. The host still has to provide the shells,
-compilers, and services a test uses. `MISE_E2E_DOCKER=1` runs each test inside
+`target/debug` first on `PATH`. The tests run that debug build and nothing
+else: if `target/debug/mise` is missing, the run fails and tells you to run
+`mise run build`. To test another binary on purpose, such as a release build,
+set `MISE_E2E_BIN` to its path; the file must be named `mise`.
+
+The host still has to provide the shells, compilers, and services a test uses.
+`MISE_E2E_DOCKER=1` runs each test inside
 `ghcr.io/jdx/mise:e2e`, the image CI runs the E2E tests in, which has those
-packages; it needs a Linux build of mise. Set `MISE_GITHUB_TOKEN` or
+packages; it needs a Linux build of mise. Tests that run one after the other
+share a container: the harness kills what the last test left running and
+empties `/tmp`, `/root` and `/home` before the next one, and removes the
+container when a test fails. `MISE_E2E_DOCKER_REUSE=0` gives every test a
+container of its own. Set `MISE_GITHUB_TOKEN` or
 `GITHUB_TOKEN` for tests that call the GitHub API; the harness passes them
 through. When a test fails, the harness keeps its directory and prints the
 path.
@@ -420,8 +457,9 @@ mise run render:help         # docs/.vitepress/cli_commands.ts
 mise run test:unit
 ```
 
-`render:usage` deletes `docs/cli/` before it writes it again. If it fails
-partway, run `git restore docs/cli` before you retry.
+`render:usage` builds the pages in a scratch directory and replaces `docs/cli/`
+only when every step has passed, so a run that fails leaves `docs/cli/` as it
+was.
 
 ### Writing CLI help {#writing-cli-help}
 
@@ -517,13 +555,28 @@ Run `mise run render:llms` after you change a page title, a page's lead, or the
 page list, and again after you rebase. It builds mise and renders the CLI pages
 first; when only Markdown pages changed,
 `mise exec node -- node docs/.vitepress/llms.ts` writes just the index.
+`mise run lint` fails when the index is out of date, and `mise run lint-fix`
+rewrites it.
+
+A unit test checks the commands the docs show:
+`cargo test -p mise --bin mise docs_commands` walks every `mise ...` command in
+a shell block, a block with no language or an inline code span in `docs/` and
+`README.md` through the usage spec, and fails on a subcommand or flag mise does
+not have. A command is read where `mise` starts it, also behind a prompt,
+`sudo` or `env`; a `mise` that another program is handed as an argument is
+not. Give a block of output the `text` language. The test checks nothing
+on Windows, where it still reports a pass, so run it on Linux or macOS. Text that starts
+with `mise` and is not a command to type, such as a message mise prints, needs
+a `<!-- cli: skip -->` comment: on its own line above a fenced block or a
+heading, or directly after the inline code with no space between. For a page under
+`docs/cli/`, fix the command's help text and run `mise run render`.
 
 ## Pull request titles and descriptions {#pull-request-titles-and-descriptions}
 
 PR titles follow [Conventional Commits](https://www.conventionalcommits.org/).
-The `conventional-commits` workflow checks the title when a PR is opened,
-edited, reopened, or updated. PRs are squash-merged, so CI does not check
-intermediate commit messages, though they should use the same format.
+CI does not check the title, so follow the format yourself. PRs are squash-merged,
+so intermediate commit messages are not checked either, though they should use
+the same format.
 
 ```text
 <type>[(scope)][!]: <description>
@@ -546,8 +599,8 @@ intermediate commit messages, though they should use the same format.
 
 Scope a change by the command it affects (`install`, `use`, `exec`,
 `activate`) or by subsystem (`config`, `backend`, `env`, `task`, `vfox`,
-`python`, `github`, `schema`, `doctor`, `shim`, `deps`, `ci`). Use `task`, not
-`run`, for the task runner.
+`python`, `github`, `release`, `completions`, `http`, `schema`, `doctor`,
+`shim`, `core`, `deps`, `ci`). Use `task`, not `run`, for the task runner.
 
 Start the description with a lowercase letter or an acronym such as `CLI` or
 `PGO`, in the imperative mood: "add", not "added". Mark a breaking change with
@@ -603,13 +656,14 @@ rather than `"1.2.3"`, and `"0.12"` for a pre-1.0 crate. A routine update
 changes only `Cargo.lock`. Run `cargo update -p <crate> --precise <version>`,
 and drop unrelated changes from the lockfile.
 
-CI checks dependencies with these tools, which the project's `mise.toml` does
-not install. See
+CI checks dependencies with these tools. `mise.toml` lists cargo-deny as a
+lazy tool, so `mise x` installs it the first time you run it; install
+cargo-machete and cargo-msrv yourself. See
 [test-impl.yml](https://github.com/jdx/mise/blob/main/.github/workflows/test-impl.yml)
 for the exact flags.
 
 ```sh
-cargo deny check               # advisories, licenses, and allowed sources
+mise x -- cargo-deny check       # advisories, bans, licenses, and allowed sources
 cargo machete --with-metadata  # unused dependencies
 cargo msrv verify              # the minimum supported Rust version
 ```
@@ -619,15 +673,15 @@ cargo msrv verify              # the minimum supported Rust version
 ## Adding tools to the registry {#adding-tools}
 
 New shorthands are for tools that are already widely used, normally with
-thousands of GitHub stars, and most proposals are declined. Read
-[Adding tools to the registry](/contributing/registry.html) before you open a
-PR. It covers the popularity bar, the
+thousands of GitHub stars, and most proposals are declined. Request a
+new tool in a [Discussion](https://github.com/jdx/mise/discussions); do not
+send a PR. [Adding tools to the registry](/contributing/registry.html) covers the popularity bar, the
 [backend acceptance tiers](/contributing/registry.html#backend-acceptance-tiers),
 the entry format, and [tool tests](/contributing/registry.html#tool-testing).
 
 ## Adding a backend {#adding-backends}
 
-Most contributors want to [add a tool](/contributing/registry.html), not a
+Most requests are for a [new tool](/contributing/registry.html), not a
 backend. New backends are rarely accepted into core, because each one is
 permanent maintenance; one might be accepted for a major package manager that
 would add a lot to mise. Check first whether an existing backend, such as
@@ -679,8 +733,8 @@ See [Backends](/dev-tools/backends/) for how mise picks a backend.
 ## CI and releases {#ci-and-releases}
 
 CI builds and tests on Linux, macOS, and Windows, runs the full E2E suite on
-Linux in parallel tranches, and checks Clippy, dependencies, the minimum Rust
-version, and the PR title. A change under `registry/` also runs
+Linux in parallel tranches, and checks Clippy, dependencies, and the minimum
+Rust version. A change under `registry/` also runs
 `mise test-tool` for the entries it adds or changes.
 
 mise versions are CalVer (`YYYY.M.PATCH`) and releases are automated. The

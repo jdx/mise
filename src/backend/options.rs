@@ -1,8 +1,11 @@
+use crate::backend::VersionInfo;
+use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     list_available_platforms_with_key, lookup_platform_key_for_target, lookup_platform_value,
     lookup_platform_value_for_target, lookup_with_fallback,
 };
+use crate::backend::{http, s3};
 use crate::toolset::ToolVersionOptions;
 use eyre::{Result, bail};
 
@@ -12,6 +15,10 @@ pub enum VersionOrder {
     #[default]
     Source,
     Semver,
+    /// Oldest to newest by release date, so the last entry is the release
+    /// published most recently whatever its version. Only for backends whose
+    /// listing carries a release date.
+    PublishedAt,
 }
 
 impl VersionOrder {
@@ -20,15 +27,34 @@ impl VersionOrder {
         Self::from_options_or(options, Self::Source)
     }
 
+    /// For a backend whose listing has no release dates: `published_at` is an error.
     pub(crate) fn from_options_or(options: &ToolVersionOptions, default: Self) -> Result<Self> {
+        Self::parse(options, default, false)
+    }
+
+    /// For a backend whose listing carries release dates, so `published_at` is allowed.
+    pub(crate) fn from_dated_options_or(
+        options: &ToolVersionOptions,
+        default: Self,
+    ) -> Result<Self> {
+        Self::parse(options, default, true)
+    }
+
+    fn parse(options: &ToolVersionOptions, default: Self, dated: bool) -> Result<Self> {
+        let expected = if dated {
+            "version_order must be \"source\", \"semver\" or \"published_at\""
+        } else {
+            "version_order must be \"source\" or \"semver\""
+        };
         match options.opts.get("version_order") {
             None => Ok(default),
             Some(toml::Value::String(value)) => match value.as_str() {
                 "source" => Ok(Self::Source),
                 "semver" => Ok(Self::Semver),
-                _ => bail!("version_order must be \"source\" or \"semver\""),
+                "published_at" if dated => Ok(Self::PublishedAt),
+                _ => bail!(expected),
             },
-            Some(_) => bail!("version_order must be \"source\" or \"semver\""),
+            Some(_) => bail!(expected),
         }
     }
 
@@ -36,11 +62,26 @@ impl VersionOrder {
         self.order_by(versions, String::as_str)
     }
 
+    /// Orders a listing that carries release dates. Releases without a usable
+    /// date sort before every dated one, in their source order, so they never
+    /// win `latest` over a release with a known date.
+    pub(crate) fn order_infos(self, versions: Vec<VersionInfo>) -> Vec<VersionInfo> {
+        if self != Self::PublishedAt {
+            return self.order_by(versions, |info| info.version.as_str());
+        }
+        let mut versions = versions;
+        // Stable: equal dates keep their source order.
+        versions.sort_by_key(VersionInfo::created_at_timestamp);
+        versions
+    }
+
     pub(crate) fn order_by<T, F>(self, versions: Vec<T>, version: F) -> Vec<T>
     where
         F: for<'a> Fn(&'a T) -> &'a str,
     {
-        if self == Self::Source {
+        // `PublishedAt` is applied to the dated listing by `order_infos`; the
+        // version lists derived from it are already in that order.
+        if self != Self::Semver {
             return versions;
         }
 
@@ -66,6 +107,40 @@ impl VersionOrder {
     }
 }
 
+/// The options a backend of type `backend_type` checks a download from its `url` against, each
+/// read at the top level and per platform: a pinned `checksum` or a `checksum_url` for the http
+/// backend, and only a pinned `checksum` for the s3 backend. Other backends read no `url`, and
+/// get the http backend's.
+pub(crate) fn checksum_sources(backend_type: &BackendType) -> &'static [&'static str] {
+    match backend_type {
+        BackendType::S3 => &s3::CHECKSUM_SOURCES,
+        _ => &http::CHECKSUM_SOURCES,
+    }
+}
+
+/// Whether `opts` give a download for `target` a checksum to check it against, as an install
+/// reads them: one of `sources` (see [`checksum_sources`]) set for the platform under any of its
+/// spellings, or at the top level. These are the lookups the install makes, so only a value it
+/// reads counts: a `checksum` that is an array or a table is no checksum.
+pub(crate) fn download_is_checked(
+    opts: &ToolVersionOptions,
+    target: &PlatformTarget,
+    sources: &[&str],
+) -> bool {
+    let opts = BackendOptions::new(opts);
+    sources
+        .iter()
+        .any(|source| opts.platform_string_for_target(source, target).is_some())
+}
+
+/// Whether `opts` set one of `sources` at the top level that an install reads, which then checks
+/// the download of each platform that does not set one of its own (see [`download_is_checked`]).
+pub(crate) fn has_top_level_checksum(opts: &ToolVersionOptions, sources: &[&str]) -> bool {
+    sources
+        .iter()
+        .any(|source| opts.get_string(source).is_some())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BackendOptions<'a> {
     raw: &'a ToolVersionOptions,
@@ -78,6 +153,22 @@ impl<'a> BackendOptions<'a> {
 
     pub(crate) fn raw(&self) -> &'a ToolVersionOptions {
         self.raw
+    }
+
+    /// The per-tool `libc` option, normalized to `gnu` or `musl`. It makes Linux asset
+    /// selection strict for this tool, like the `libc` setting does for every tool.
+    /// `backend` names the backend in the error for a value it does not accept.
+    pub(crate) fn libc(&self, backend: &str) -> Result<Option<&'static str>> {
+        let Some(value) = self.raw.opts.get("libc") else {
+            return Ok(None);
+        };
+        match value.as_str() {
+            Some("gnu" | "glibc") => Ok(Some("gnu")),
+            Some("musl") => Ok(Some("musl")),
+            _ => bail!(
+                "invalid {backend} `libc` option {value}: expected \"glibc\", \"gnu\", or \"musl\""
+            ),
+        }
     }
 
     /// Returns the option only when the underlying TOML value is a string.
@@ -435,5 +526,43 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn info(version: &str, created_at: Option<&str>) -> VersionInfo {
+        VersionInfo {
+            version: version.into(),
+            created_at: created_at.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_published_at_orders_by_release_date_not_version() {
+        // GitHub lists the stable 0.170.0 ahead of the alpha published after it.
+        let versions = vec![
+            info("0.171.0-alpha.13", Some("2026-11-18T05:47:55Z")),
+            info("0.170.0", Some("2026-11-18T03:40:48Z")),
+            info("0.171.0-alpha.12", Some("2026-11-17T14:26:49Z")),
+            info("undated", None),
+        ];
+        let ordered: Vec<_> = VersionOrder::PublishedAt
+            .order_infos(versions)
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert_eq!(
+            ordered,
+            ["undated", "0.171.0-alpha.12", "0.170.0", "0.171.0-alpha.13"]
+        );
+    }
+
+    #[test]
+    fn test_published_at_is_only_accepted_by_dated_backends() {
+        let opts = crate::toolset::parse_tool_options("version_order=published_at");
+        assert_eq!(
+            VersionOrder::from_dated_options_or(&opts, VersionOrder::Source).unwrap(),
+            VersionOrder::PublishedAt
+        );
+        assert!(VersionOrder::from_options_or(&opts, VersionOrder::Source).is_err());
     }
 }

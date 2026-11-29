@@ -69,6 +69,7 @@ pub(crate) fn parse_version_list(
     // If a JSON path is provided (like ".[].version" or ".versions"), try to use it
     // but fall back to text parsing only when the body is not JSON.
     if let Some(json_path) = version_json_path {
+        mise_util::http::ensure_json_values_bounded(trimmed.as_bytes())?;
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
             parsed_json_path = true;
             if let Ok(extracted) = jq::extract(&json, json_path) {
@@ -98,6 +99,7 @@ pub(crate) fn parse_version_list(
         // Check if it looks like JSON array or object
         if trimmed.starts_with('[') || trimmed.starts_with('{') {
             // Try to parse as JSON
+            mise_util::http::ensure_json_values_bounded(trimmed.as_bytes())?;
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 versions = jq::extract_auto(&json);
             }
@@ -143,6 +145,8 @@ pub(crate) fn parse_version_list(
 /// The previously extracted version list is always injected as a `versions`
 /// variable so the expression can post-process it (e.g. sortVersions).
 fn eval_version_expr(expr_str: &str, body: &str, versions: &[String]) -> Result<Vec<String>> {
+    // `fromJSON(body)` builds the whole document.
+    mise_util::http::ensure_json_values_bounded(body.as_bytes())?;
     let mut ctx = Context::default();
     ctx.insert("body".to_string(), Value::String(body.to_string()));
     ctx.insert("versions".to_string(), string_array(versions));
@@ -157,11 +161,12 @@ fn string_array(items: &[String]) -> Value {
     Value::Array(items.iter().map(|v| Value::String(v.clone())).collect())
 }
 
-/// The expr environment shared by `version_expr` and `version_date_expr`.
+/// The expr environment shared by `version_expr`, `version_date_expr` and
+/// `version_date_next_expr`, with a bounded `fromJSON`. One per evaluation.
 fn expr_environment() -> Environment<'static> {
     use versions::Versioning;
 
-    let mut env = Environment::new();
+    let mut env = crate::backend::expr_env::environment();
     // Add sortVersions function for semver-aware sorting
     env.add_function("sortVersions", |c| {
         if c.args.len() != 1 {
@@ -262,6 +267,7 @@ pub(crate) async fn fetch_date_sources(
 
 /// Evaluate `version_date_next_expr` for one fetched page.
 fn next_date_url(expr_str: &str, body: &str, url: &str) -> Result<Option<String>> {
+    mise_util::http::ensure_json_values_bounded(body.as_bytes())?;
     let mut ctx = Context::default();
     ctx.insert("body".to_string(), Value::String(body.to_string()));
     ctx.insert("url".to_string(), Value::String(url.to_string()));
@@ -285,6 +291,9 @@ pub(crate) fn eval_version_dates(
     bodies: &[String],
     versions: &[String],
 ) -> Result<HashMap<String, String>> {
+    for body in bodies {
+        mise_util::http::ensure_json_values_bounded(body.as_bytes())?;
+    }
     let mut ctx = Context::default();
     ctx.insert(
         "body".to_string(),
@@ -620,6 +629,48 @@ mod tests {
     }
 
     #[test]
+    fn test_julia_version_dates_scale_with_the_document() {
+        // julia's versions.json is keyed by version, with dates on each release's files. The
+        // registry expression must not read the whole document once per version: expr-lang
+        // copies a variable on every read, which makes a long list take minutes.
+        let expr = crate::registry::baked_registry()
+            .get("julia")
+            .unwrap()
+            .backend_options("http:julia", None)
+            .get("version_date_expr")
+            .unwrap()
+            .to_string();
+        let mut releases = vec![
+            r#""1.10.0": {"files": [{"url": "a"}, {"url": "b", "last-modified": "2026-10-15"}]}"#
+                .to_string(),
+            r#""1.9.0": {"files": [{"url": "c"}]}"#.to_string(),
+            r#""1.8.0": {"files": []}"#.to_string(),
+        ];
+        releases
+            .extend((0..3000).map(|n| format!(r#""2.{n}.0": {{"files": [], "stable": true}}"#)));
+        let body = format!("{{{}}}", releases.join(","));
+
+        let start = std::time::Instant::now();
+        let dates = eval_version_dates(
+            &expr,
+            &[body],
+            &strings(&["1.8.0", "1.9.0", "1.10.0", "2.0.0"]),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(dates.len(), 1);
+        assert_eq!(dates["1.10.0"], "2026-10-15");
+        // A linear walk takes tens of milliseconds in a debug build, and the quadratic ones took
+        // seconds or minutes. The budget sits far from both, so a runner that deschedules the
+        // test for a moment does not fail it.
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "3003 versions took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn test_version_dates_from_from_pairs() {
         let dates = eval_version_dates(
             r#"fromPairs([["1.0.0", "2024-01-02"]])"#,
@@ -675,5 +726,42 @@ mod tests {
         assert!(eval_version_dates("\"2024-01-02\"", &[String::new()], &[]).is_err());
         assert!(eval_version_dates("[1, 2]", &[String::new()], &[]).is_err());
         assert!(eval_version_dates("[[1, 2, 3]]", &[String::new()], &[]).is_err());
+    }
+
+    #[test]
+    fn test_expressions_bound_json_nested_in_the_body() {
+        // A small body whose string holds more values than the body may.
+        let nested = format!("[{}0]", "0,".repeat(mise_util::http::MAX_JSON_VALUES));
+        let body = serde_json::json!({ "payload": nested, "next": nested }).to_string();
+        let versions = vec!["1.0.0".to_string()];
+
+        let err =
+            eval_version_expr("fromJSON(fromJSON(body).payload)", &body, &versions).unwrap_err();
+        assert!(
+            err.to_string().contains("values in one expression"),
+            "{err}"
+        );
+        let err =
+            next_date_url("fromJSON(fromJSON(body).next)[0]", &body, "https://x.test").unwrap_err();
+        assert!(
+            err.to_string().contains("values in one expression"),
+            "{err}"
+        );
+        let err = eval_version_dates(
+            "fromJSON(fromJSON(body).payload)",
+            std::slice::from_ref(&body),
+            &versions,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("values in one expression"),
+            "{err}"
+        );
+
+        let body = r#"{"payload": "[\"1.0.0\"]"}"#;
+        assert_eq!(
+            eval_version_expr("fromJSON(fromJSON(body).payload)", body, &versions).unwrap(),
+            versions
+        );
     }
 }

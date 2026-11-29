@@ -1,5 +1,6 @@
 mod archiver;
 mod cache;
+mod checksum;
 mod cmd;
 mod env;
 mod file;
@@ -8,11 +9,14 @@ mod html;
 mod http;
 mod json;
 mod log;
+mod pcall;
+mod popen;
 mod semver;
 mod strings;
 
 pub(crate) use archiver::mod_archiver as archiver;
 pub(crate) use cache::mod_cache as cache;
+pub(crate) use checksum::mod_checksum as checksum;
 pub(crate) use cmd::mod_cmd as cmd;
 pub(crate) use env::mod_env as env;
 pub(crate) use file::mod_file as file;
@@ -22,5 +26,6 @@ pub(crate) use html::mod_html as html;
 pub(crate) use http::mod_http as http;
 pub(crate) use json::mod_json as json;
 pub(crate) use log::mod_log as log;
+pub(crate) use pcall::mod_pcall as pcall;
 pub(crate) use semver::mod_semver as semver;
 pub(crate) use strings::mod_strings as strings;

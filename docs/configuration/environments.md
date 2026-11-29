@@ -66,7 +66,10 @@ env = ["development"]
 ```
 
 Use `.miserc.local.toml` (not committed) for a personal choice, and
-`~/.config/mise/miserc.local.toml` for one machine. See
+`~/.config/mise/miserc.local.toml` for one machine. An environment a project
+`.miserc.toml` selects loads the project's files, not
+`~/.config/mise/config.<env>.toml`; select it with `-E`, `MISE_ENV` or
+`~/.config/mise/miserc.toml` to load that one too. See
 [`.miserc.toml`](/configuration.html#miserc) for every location and how the
 files combine.
 
@@ -87,10 +90,11 @@ env = ["workstation"]
 ```
 
 This machine loads `workstation`, `ssh`, `pac` and `raycast`, in that order, and
-`{{ mise_env }}` holds that list. `-E workstation` and `MISE_ENV=workstation`
-expand the same way. A name that is not a set is an environment, so
-`env = ["workstation", "ci"]` also works. A set expands one level and cannot
-contain another set, and an environment listed twice keeps its first position.
+<code v-pre>{{ mise_env }}</code> holds that list. `-E workstation` and
+`MISE_ENV=workstation` expand the same way. A name that is not a set is an
+environment, so `env = ["workstation", "ci"]` also works. A set expands one
+level and cannot contain another set, and an environment listed twice keeps its
+first position.
 
 A project `.miserc.toml` cannot define a set named like one the system or global
 `miserc.toml` defines, or like an environment it selects.

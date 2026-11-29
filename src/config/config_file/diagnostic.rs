@@ -1,7 +1,8 @@
 #![allow(unused_assignments)] // Fields are read by miette's derive macros at runtime
 
 use crate::dirs;
-use crate::file::display_path;
+use crate::file;
+use crate::ui::style::display_path_escaped;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use thiserror::Error;
 ///
 /// The message deliberately does not name the file. `src` already does, and miette prints it above
 /// the snippet, so repeating it here rendered the same path twice in two different forms -- raw
-/// from `Path::display` in the message, shortened by [`display_path`] in the snippet header. On
+/// from `Path::display` in the message, shortened by [`display_path_escaped`] in the snippet header. On
 /// Windows the duplicate was also the one that wrapped, mid drive letter. Every caller that shows
 /// this error without the snippet names the file itself.
 #[derive(Debug, Error, Diagnostic)]
@@ -107,7 +108,9 @@ impl MiseDiagnostic {
 /// often a job log the project's author can read. Links inside the global and
 /// system config directories are the user's own; those are told apart by
 /// directory because the trust lookups need settings, which are still loading
-/// while `.miserc.toml` is parsed.
+/// while `.miserc.toml` is parsed. A path that names one of those directories
+/// and leaves it again through `..`, as a project's task include can, is not in
+/// it.
 pub(crate) fn may_quote(path: &Path) -> bool {
     may_quote_below(path, path.parent().unwrap_or(path))
 }
@@ -122,10 +125,21 @@ pub(crate) fn may_quote(path: &Path) -> bool {
 /// reaches back to the deepest directory the file shares with the working
 /// directory. The working directory comes from the OS already resolved, so the
 /// directories it shares hold no link the project put there.
+///
+/// A task include can name a file outside `root` by an absolute path, whose
+/// directories a walk down from `root` never reaches, so the walk starts at the
+/// deepest directory the file shares with `root`. A file that shares none with
+/// it is not quoted.
 pub(crate) fn may_quote_below(path: &Path, root: &Path) -> bool {
-    path.starts_with(*dirs::CONFIG)
-        || path.starts_with(*dirs::SYSTEM_CONFIG)
-        || !reached_through_link(path, &discovery_root(path, root))
+    if file::path_stays_within(path, *dirs::CONFIG)
+        || file::path_stays_within(path, *dirs::SYSTEM_CONFIG)
+    {
+        return true;
+    }
+    let Some(root) = root.ancestors().find(|dir| path.starts_with(dir)) else {
+        return false;
+    };
+    !reached_through_link(path, &discovery_root(path, root))
 }
 
 /// The shallower of `root` and the deepest ancestor `path` shares with the
@@ -216,7 +230,7 @@ pub(crate) fn warn_linked_version_file(path: &Path, is_version_file: impl Fn(&Pa
     }
     warn_once!(
         "not reading {}: it is a symlink to a file of another name, and mise reads a linked version file only when the target has the same name",
-        display_path(path)
+        display_path_escaped(path)
     );
 }
 
@@ -227,6 +241,53 @@ fn position(source: &str, offset: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
     (line, column)
+}
+
+/// [`position`] for any number of offsets in one text. An untrusted config can hold any number
+/// of keys to locate, below any number of lines or far into one long line, so each is counted
+/// from the nearest place remembered rather than from the start of the text.
+pub struct Positions<'a> {
+    text: &'a [u8],
+    /// The 0-based line and column of every [`Self::STRIDE`]th byte, and of the end of the text.
+    every_stride: Vec<(usize, usize)>,
+}
+
+impl<'a> Positions<'a> {
+    /// Bytes between the places remembered, and so the most that are read to find a position.
+    const STRIDE: usize = 256;
+
+    pub fn new(text: &'a str) -> Self {
+        let text = text.as_bytes();
+        let mut at = (0, 0);
+        let mut every_stride = vec![at];
+        every_stride.extend(text.chunks(Self::STRIDE).map(|chunk| {
+            at = Self::after(at, chunk);
+            at
+        }));
+        Self { text, every_stride }
+    }
+
+    /// The 1-based line and column of byte `offset`.
+    pub fn line_column(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.text.len());
+        let near = offset / Self::STRIDE;
+        let rest = &self.text[near * Self::STRIDE..offset];
+        let (line, column) = Self::after(self.every_stride[near], rest);
+        (line + 1, column + 1)
+    }
+
+    /// The 0-based line and column after `text`, which starts at the line and column given.
+    fn after((mut line, mut column): (usize, usize), text: &[u8]) -> (usize, usize) {
+        for byte in text {
+            match byte {
+                b'\n' => (line, column) = (line + 1, 0),
+                // a UTF-8 continuation byte is part of the character before it
+                0x80..=0xBF => {}
+                _ => column += 1,
+            }
+        }
+        (line, column)
+    }
 }
 
 /// For callers that report a `toml::de::Error` as is. Its `Display` quotes the
@@ -254,30 +315,113 @@ pub(crate) fn hide_linked_source_below(
 
 /// What a parse error about a linked file says in place of the parser's
 /// message, which can quote the file's text.
-const LINKED_DETAILS_HIDDEN: &str =
+pub(crate) const LINKED_DETAILS_HIDDEN: &str =
     "details hidden because the file is reached through a link out of the project";
+
+/// For callers that report what a JSON or YAML parser says about `path`. Such
+/// a message can quote a value (`invalid type: string "…"`), and a text with no
+/// `key: value` line is one YAML string, so [`LINKED_DETAILS_HIDDEN`] takes its
+/// place unless [`may_quote`] allows `path` to be quoted.
+///
+/// `path` was found under `root`: every directory between them is checked too, see
+/// [`may_quote_below`].
+pub(crate) fn hide_linked_details_below(
+    error: impl fmt::Display,
+    path: &Path,
+    root: &Path,
+) -> String {
+    if may_quote_below(path, root) {
+        error.to_string()
+    } else {
+        LINKED_DETAILS_HIDDEN.to_string()
+    }
+}
+
+/// The most a parse error shows of a config file, in bytes, and of the parser's
+/// message, in characters. Some config files are parsed with no trust decision
+/// behind them (see [`may_quote`]), and `hook-env` reports a broken one at every
+/// prompt, so the file must not decide how much that prints.
+const EXCERPT_MAX: usize = 4096;
+
+/// The most lines a parse error shows of the value it marks, and of the
+/// parser's message. miette prints each line of either on a line of its own.
+const EXCERPT_MAX_LINES: usize = 20;
+
+/// The parser's span, cut at the end of the line it starts on when it covers
+/// more than [`EXCERPT_MAX_LINES`] lines. The span of a value of the wrong type
+/// is the whole value, which can be most of the file, and miette prints every
+/// line a label covers and formats the label again for each of them.
+fn bounded_span(source: &str, span: std::ops::Range<usize>) -> SourceSpan {
+    let start = span.start;
+    let value = source.get(span).unwrap_or_default();
+    let len = match value.lines().nth(EXCERPT_MAX_LINES) {
+        Some(_) => value.lines().next().map_or(0, str::len),
+        None => value.len(),
+    };
+    SourceSpan::from((start, len))
+}
+
+/// The size of what miette quotes for `span`: the lines it covers and the line
+/// on either side of them.
+fn excerpt_len(source: &str, span: &SourceSpan) -> usize {
+    let source = source.as_bytes();
+    let start = span.offset().min(source.len());
+    let end = (start + span.len()).min(source.len());
+    let before = source[..start].rsplit(|b| *b == b'\n').take(2);
+    let after = source[end..].split(|b| *b == b'\n').take(2);
+    before.chain(after).map(<[u8]>::len).sum::<usize>() + span.len()
+}
+
+/// The parser's message, cut to [`EXCERPT_MAX`] characters and
+/// [`EXCERPT_MAX_LINES`] lines. It quotes a value of the wrong type in full,
+/// and a message from a `Deserialize` impl can hold the value's line breaks.
+fn truncate_message(message: &str) -> String {
+    let end = message
+        .char_indices()
+        .nth(EXCERPT_MAX)
+        .map_or(message.len(), |(i, _)| i);
+    let end = message[..end]
+        .match_indices('\n')
+        .nth(EXCERPT_MAX_LINES - 1)
+        .map_or(end, |(i, _)| i);
+    if end == message.len() {
+        return message.to_string();
+    }
+    format!("{}…", &message[..end])
+}
 
 /// Create an eyre error from a toml::de::Error with rich source context.
 pub(crate) fn toml_parse_error(err: &toml::de::Error, source: &str, path: &Path) -> eyre::Report {
-    let message = err.message().to_string();
+    let message = truncate_message(err.message());
 
     // Get the byte span from toml error
     let span = err
         .span()
-        .map(|r| SourceSpan::from((r.start, r.end.saturating_sub(r.start))))
+        .map(|r| bounded_span(source, r))
         .unwrap_or_else(|| SourceSpan::from((0, 0)));
 
     if !may_quote(path) {
         let (line, column) = position(source, span.offset());
         return eyre::eyre!(
             "Invalid TOML in config file {}:{line}:{column}: {LINKED_DETAILS_HIDDEN}",
-            display_path(path)
+            display_path_escaped(path)
+        );
+    }
+
+    // Lines too long to read are not quoted either: miette would print all of
+    // them, and the marker under a line at the same width.
+    if excerpt_len(source, &span) > EXCERPT_MAX {
+        let (line, column) = position(source, span.offset());
+        return eyre::eyre!(
+            "Invalid TOML in config file {}:{line}:{column}: {message}",
+            display_path_escaped(path)
         );
     }
 
     let help = backslash_help(source, &span, &message);
     let diagnostic = TomlParseError {
-        src: NamedSource::new(display_path(path), source.to_string()),
+        // miette prints this name above the snippet, so its control characters are escaped.
+        src: NamedSource::new(display_path_escaped(path), source.to_string()),
         span,
         message,
         help,
@@ -305,6 +449,37 @@ mod tests {
         format!("{rich}\n{:?}", hide_linked_source(err, BODY, path))
     }
 
+    /// A control character in the config's path is escaped in the report, which names the file
+    /// above the snippet.
+    #[test]
+    fn escapes_the_path_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("a\x1b[2Jb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mise.toml");
+        std::fs::write(&path, BODY).unwrap();
+        let report = reports(&path);
+        assert!(!report.contains('\x1b'), "{report:?}");
+        assert!(report.contains("a\\u{1b}[2Jb"), "{report}");
+    }
+
+    /// The path is escaped too when the excerpt is too long to quote and the
+    /// error names the file in its message instead.
+    #[test]
+    fn escapes_the_path_of_an_error_too_long_to_quote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("a\x1b[2Jb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mise.toml");
+        let source = format!("# {}\ntoken s3cr3t\n", "1,".repeat(EXCERPT_MAX));
+        std::fs::write(&path, &source).unwrap();
+        let err = toml::from_str::<toml::Value>(&source).unwrap_err();
+        let report = format!("{:?}", toml_parse_error(&err, &source, &path));
+        assert!(report.contains("Invalid TOML in config file"), "{report}");
+        assert!(!report.contains('\x1b'), "{report:?}");
+        assert!(report.contains("a\\u{1b}[2Jb"), "{report}");
+    }
+
     /// A value error quotes the value, so a linked file's parser message is
     /// withheld too, not only its source excerpt.
     #[test]
@@ -327,6 +502,114 @@ mod tests {
             assert!(!report.contains("s3cr3t"), "{report}");
             assert!(report.contains(LINKED_DETAILS_HIDDEN), "{report}");
         }
+    }
+
+    /// A task include can name a file outside the project by an absolute path:
+    /// the directories it shares with the project are where the check starts.
+    #[test]
+    fn a_file_outside_the_root_is_checked_from_what_it_shares_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (home, project, shared) = (tmp.join("home"), tmp.join("project"), tmp.join("shared"));
+        for dir in [&home, &project, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(shared.join("tasks.toml"), BODY).unwrap();
+        symlink(&home, shared.join("linked")).unwrap();
+
+        assert!(may_quote_below(&shared.join("tasks.toml"), &project));
+        assert!(!may_quote_below(
+            &shared.join("linked/tasks.toml"),
+            &project
+        ));
+        // no directory in common, so where the file comes from is unknown
+        assert!(!may_quote_below(Path::new("tasks.toml"), &project));
+    }
+
+    /// What `main` prints for the parse error in `source`, read as a file with
+    /// one setting, a list of strings. A plain report is formatted with `{:#}`,
+    /// its message and causes: `{:?}` also prints the backtrace eyre captures
+    /// when `RUST_BACKTRACE` is set, which the file has no part in.
+    fn rendered(source: &str) -> String {
+        let err =
+            toml::from_str::<std::collections::HashMap<String, Vec<String>>>(source).unwrap_err();
+        let report = toml_parse_error(&err, source, Path::new("/project/.miserc.toml"));
+        match report.downcast_ref::<MiseDiagnostic>() {
+            Some(diagnostic) => diagnostic.render().to_string(),
+            None => format!("{report:#}"),
+        }
+    }
+
+    /// The span of a value of the wrong type is the whole value, and miette
+    /// prints every line of a span: twenty bytes for an empty one.
+    #[test]
+    fn a_value_over_many_lines_is_marked_on_its_first() {
+        for newline in ["\n", "\r\n"] {
+            let source = format!("env = [[{}]]\n", newline.repeat(10_000));
+            let report = rendered(&source);
+            assert!(report.contains("env = [[\n"), "{report}");
+            assert!(report.contains("invalid type: sequence"), "{report}");
+            assert!(report.len() < 1000, "{} bytes", report.len());
+
+            // one of a few lines is still quoted whole
+            let few = newline.repeat(EXCERPT_MAX_LINES - 1);
+            let report = rendered(&format!("env = [[{few}]]\n"));
+            assert!(report.contains("]]\n"), "{report}");
+            let report = rendered(&format!("env = [[{newline}{few}]]\n"));
+            assert!(!report.contains("]]\n"), "{report}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_is_not_quoted() {
+        // the excerpt is the failing line and the one on either side of it
+        let long = "1,".repeat(EXCERPT_MAX);
+        for source in [
+            format!("env = [[{long}]]\n"),
+            format!("# {long}\nenv = [[]]\n"),
+            format!("env = [[]]\n# {long}\n"),
+        ] {
+            let report = rendered(&source);
+            assert!(report.contains(".miserc.toml:"), "{report}");
+            assert!(report.contains("invalid type: sequence"), "{report}");
+            assert!(report.len() < 1000, "{} bytes", report.len());
+        }
+        // a line further away is not part of it
+        for source in [
+            format!("# {long}\n\nenv = [[]]\n"),
+            format!("env = [[]]\n\n# {long}\n"),
+        ] {
+            let report = rendered(&source);
+            assert!(report.contains("env = [[]]\n"), "{report}");
+            assert!(report.len() < 1000, "{} bytes", report.len());
+        }
+        // a line inside the value is
+        let report = rendered(&format!("env = [[\n{long}\n]]\n"));
+        assert!(
+            report.contains(".miserc.toml:1:8: invalid type"),
+            "{report}"
+        );
+        assert!(report.len() < 1000, "{} bytes", report.len());
+    }
+
+    #[test]
+    fn a_long_message_is_cut() {
+        // `invalid type: string "…"` quotes the value, here one of short lines
+        let value = "é\n".repeat(EXCERPT_MAX);
+        let report = rendered(&format!("env = \"\"\"\n{value}\"\"\"\n"));
+        assert!(report.contains("env = \"\"\"\n"), "{report}");
+        assert!(report.contains("invalid type: string"), "{report}");
+        assert!(report.contains('…'), "{report}");
+        assert!(report.len() < 8 * EXCERPT_MAX, "{} bytes", report.len());
+
+        // a `Deserialize` impl can put the value into its message as it is
+        let message = format!("Illegal Versioning: {value}");
+        let cut = truncate_message(&message);
+        assert_eq!(cut.lines().count(), EXCERPT_MAX_LINES);
+        assert!(cut.ends_with("é…"), "{cut}");
+
+        let short = "invalid type: string \"é\", expected a sequence";
+        assert_eq!(truncate_message(short), short);
     }
 
     #[test]
@@ -381,6 +664,36 @@ mod tests {
         assert!(!may_quote(&custom));
     }
 
+    /// The config directories are exempt by prefix, and a prefix says nothing
+    /// about a path that climbs back out of it.
+    #[test]
+    fn a_path_that_leaves_the_config_dir_through_dot_dot_is_not_the_users_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (home, project) = (tmp.join("home"), tmp.join("project"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(home.join("private.toml"), BODY).unwrap();
+        let linked = project.join("tasks.toml");
+        symlink(home.join("private.toml"), &linked).unwrap();
+
+        // Enough `..` to reach the root from the config directory, wherever
+        // it really is: `..` at the root stays there.
+        let to_root: PathBuf = (0..dirs::CONFIG.components().count() + 16)
+            .map(|_| "..")
+            .collect();
+        let path = dirs::CONFIG
+            .join(to_root)
+            .join(linked.strip_prefix("/").unwrap());
+        assert!(path.starts_with(*dirs::CONFIG) && path.is_symlink());
+
+        assert!(may_quote(&dirs::CONFIG.join("tasks.toml")));
+        assert!(!may_quote(&path));
+        assert!(!may_quote_below(&path, &project));
+        let report = reports(&path);
+        assert!(!report.contains("s3cr3t"), "{report}");
+    }
+
     #[test]
     fn a_version_file_linked_to_another_name_is_not_read() {
         let tmp = tempfile::tempdir().unwrap();
@@ -404,6 +717,27 @@ mod tests {
         assert!(links_to_another_name(&project.join("ok")));
         assert!(!links_to_another_name(&project.join("sub/.tool-versions")));
         assert!(!links_to_another_name(&project.join(".node-version")));
+    }
+
+    #[test]
+    fn positions_are_those_counted_from_the_start() {
+        // Lines longer and shorter than a stride, with characters of several bytes across it.
+        let long = "é😀x".repeat(Positions::STRIDE);
+        let short = "=".repeat(Positions::STRIDE - 1);
+        let text = format!("{long}\n\n{short}\r\nk = 1\n");
+        let positions = Positions::new(&text);
+        for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            assert_eq!(positions.line_column(offset), position(&text, offset));
+        }
+        assert_eq!(Positions::new("").line_column(0), (1, 1));
+        assert_eq!(
+            Positions::new(&short).line_column(usize::MAX),
+            position(&short, short.len())
+        );
+        assert_eq!(
+            Positions::new(&long).line_column(long.len()),
+            position(&long, long.len())
+        );
     }
 
     #[test]

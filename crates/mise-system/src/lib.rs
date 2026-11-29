@@ -12,7 +12,8 @@
 //! `mise dot apply` — `[bootstrap.mise_shell_activate]`
 //! shell activation setup — `[bootstrap.macos.defaults]` — declarative macOS
 //! user defaults — `[bootstrap.macos.launchd.agents]` — declarative macOS
-//! LaunchAgents — `[bootstrap.linux.systemd.units]` — declarative Linux
+//! LaunchAgents — `[bootstrap.macos.launchd.daemons]` — declarative macOS
+//! LaunchDaemons — `[bootstrap.linux.systemd.units]` — declarative Linux
 //! systemd user services — `[bootstrap.user].login_shell` — and
 //! `[bootstrap.hooks]` bootstrap phase hooks.
 //! These are intentionally not part of `[tools]`: they're unversioned,
@@ -48,6 +49,7 @@ use serde::Deserialize;
 use crate::defaults::{DefaultsRequest, DefaultsValue, HostScope, canonical_domain};
 use crate::host::{Config, ConfigMap};
 use crate::launchd::{LaunchdRequest, LaunchdTomlConfig};
+use crate::launchd_daemons::{LaunchdDaemonRequest, LaunchdDaemonTomlConfig};
 use crate::packages::{PackageRequest, SystemPackageManager};
 use crate::repos::{RepoRequest, RepoTomlConfig};
 use crate::shell_activation::{
@@ -57,12 +59,15 @@ use crate::systemd::{SystemdRequest, SystemdTomlConfig};
 use crate::templating::Templated;
 use crate::templating::TemplatedExt;
 
+pub mod account_tools;
 #[cfg(target_os = "linux")]
 pub mod accounts;
 #[cfg(not(target_os = "linux"))]
 #[path = "accounts_non_linux.rs"]
 pub mod accounts;
+pub mod command_line_tools;
 pub mod compose;
+mod created_dirs;
 pub mod defaults;
 pub mod deps;
 pub mod dotfile_groups;
@@ -78,18 +83,26 @@ pub mod git_prerequisites;
 pub mod history;
 pub mod hooks;
 pub mod host;
+pub mod host_context;
 pub mod launchd;
+pub mod launchd_daemons;
 pub mod login_items;
 pub mod login_shell;
+pub mod macos_firewall;
 pub mod managed_files;
 mod package_config;
 pub use mise_system_packages as packages;
 #[cfg(unix)]
-pub use packages::options::AppSpec;
-pub use packages::options::{ManagerPackageOptions, brew_tap_name, validate_app_declaration};
+pub use packages::options::{AppDeclaration, AppSpec};
+pub use packages::options::{
+    ManagerPackageOptions, brew_tap_name, validate_app_cask, validate_app_declaration,
+};
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
 pub mod remote;
+pub mod remote_exec;
+pub mod remote_fleet;
 pub mod remote_repository;
+pub mod remote_sudo;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;
@@ -102,6 +115,7 @@ pub mod services;
 pub mod services;
 pub mod services_common;
 pub mod shell_activation;
+pub mod spotlight;
 pub use mise_ui::sudo;
 pub mod systemd;
 pub(crate) mod templating;
@@ -121,6 +135,49 @@ pub fn plugins_from_config(config: &Config) -> IndexMap<String, String> {
 }
 
 pub use mise_config::dotfiles::DotfilesTomlConfig;
+
+/// Put `higher`'s values over `base`, merging nested tables key by key. A quoted dotted key such as
+/// `"appearance.blur"` means the same setting as `appearance = { blur = .. }`, so it is nested
+/// first, and a higher file's value wins however either file spells it.
+pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
+    merge_nested_tables(base, nest_dotted_keys(higher));
+}
+
+fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
+    for (key, value) in higher {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(lower)), toml::Value::Table(higher)) => {
+                merge_nested_tables(lower, higher)
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// `table` with each quoted dotted key turned into nested tables, merged with the tables the
+/// same file already spells out.
+fn nest_dotted_keys(table: toml::Table) -> toml::Table {
+    let mut out = toml::Table::new();
+    for (key, value) in table {
+        let value = match value {
+            toml::Value::Table(table) => toml::Value::Table(nest_dotted_keys(table)),
+            value => value,
+        };
+        let mut parts = key.split('.').rev();
+        let last = parts.next().unwrap_or_default().to_string();
+        let mut nested = toml::Table::new();
+        nested.insert(last, value);
+        for part in parts {
+            let mut outer = toml::Table::new();
+            outer.insert(part.to_string(), toml::Value::Table(nested));
+            nested = outer;
+        }
+        merge_nested_tables(&mut out, nested);
+    }
+    out
+}
 
 /// Combining a file's `[bootstrap]` with the one it includes; it applies mise's macOS-defaults
 /// normalization, so it lives here rather than with the type.
@@ -152,6 +209,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.secrets, lower.secrets);
         fill(&mut self.groups, lower.groups);
         fill(&mut self.users, lower.users);
+        fill(&mut self.tools, lower.tools);
         fill(&mut self.services, lower.services);
         fill(&mut self.compose, lower.compose);
         fill(&mut self.plugins, lower.plugins);
@@ -162,6 +220,32 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.apt.sources, lower.apt.sources);
         fill(&mut self.dnf.repos, lower.dnf.repos);
         fill(&mut self.mise_shell_activate, lower.mise_shell_activate);
+        // settings tables merge key by key, this file's own values winning, and every spelling
+        // of a plugin's name is the same section
+        for (plugin, shared) in lower.settings {
+            let id = plugin_identity(&plugin);
+            // a Git table key is one Git level, and a subsection such as "git@github.com:" may
+            // hold dots, so Git keys are not split at their dots
+            let merge_settings_table = if id == "git" {
+                merge_nested_tables
+            } else {
+                merge_settings_table
+            };
+            let mut merged = toml::Table::new();
+            merge_settings_table(&mut merged, shared);
+            let own: Vec<String> = self
+                .settings
+                .keys()
+                .filter(|name| plugin_identity(name) == id)
+                .cloned()
+                .collect();
+            for name in own {
+                if let Some(own) = self.settings.shift_remove(&name) {
+                    merge_settings_table(&mut merged, own);
+                }
+            }
+            self.settings.insert(id, merged);
+        }
         // hooks add up across files, the shared commands running first
         for (phase, shared) in lower.hooks {
             match self.hooks.entry(phase) {
@@ -185,6 +269,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         or(&mut self.remote.copy_links, remote.copy_links);
         below(&mut self.remote.copy_link, remote.copy_link);
         below(&mut self.remote.exclude, remote.exclude);
+        fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
 
         let macos = lower.macos;
@@ -233,7 +318,10 @@ impl BootstrapMerge for BootstrapTomlConfig {
                 )))
         });
         below(&mut self.macos.defaults_entries, shared_entries);
+        or(&mut self.macos.command_line_tools, macos.command_line_tools);
         fill(&mut self.macos.launchd.agents, macos.launchd.agents);
+        self.macos.spotlight.indexing = self.macos.spotlight.indexing.or(macos.spotlight.indexing);
+        fill(&mut self.macos.launchd.daemons, macos.launchd.daemons);
         match (&mut self.macos.login_items, macos.login_items) {
             (Some(own), Some(mut lower)) => {
                 lower.apps.append(&mut own.apps);
@@ -245,6 +333,15 @@ impl BootstrapMerge for BootstrapTomlConfig {
         }
 
         or(&mut self.linux.firewall, lower.linux.firewall);
+        // the firewall merges key by key, as it does across config files
+        self.macos.firewall = match (self.macos.firewall.take(), macos.firewall) {
+            (Some(own), Some(lower)) => Some(macos_firewall::merge_toml_config(
+                lower,
+                own,
+                Some(&mise_util::dirs::HOME),
+            )),
+            (own, lower) => own.or(lower),
+        };
         fill(&mut self.linux.systemd.units, lower.linux.systemd.units);
         or(&mut self.user.login_shell, lower.user.login_shell);
         or(&mut self.brew.adopt, lower.brew.adopt);
@@ -280,6 +377,73 @@ pub fn parse_spec(spec: &str) -> eyre::Result<(String, String)> {
             "invalid system package spec '{spec}': expected '<manager>:<package>' (e.g. \"apt:curl\")"
         ),
     }
+}
+
+/// Managers an unprefixed key tries when `system_packages.prefer` is unset: the
+/// distribution's own manager before Homebrew, which also runs on Linux, and
+/// before the Windows ones.
+const DEFAULT_MANAGER_PREFERENCE: &[&str] = &[
+    "apt", "dnf", "pacman", "zypper", "apk", "brew", "winget", "scoop", "choco",
+];
+
+/// Names of the managers an unprefixed key may choose: built-in managers that
+/// can run on this machine, and package manager plugins.
+///
+/// A plugin's binaries can come from mise's global toolset, which only the
+/// async availability check resolves, and selection here is synchronous. A
+/// plugin is therefore a candidate as declared, and `status` and `apply`
+/// report it as unavailable when it cannot run, as for a prefixed entry.
+/// Nothing moves on to the next manager. `system_packages.managers` still
+/// excludes managers.
+fn available_manager_names() -> Vec<String> {
+    let builtin: std::collections::HashSet<String> = packages::builtin_managers()
+        .iter()
+        .map(|manager| manager.name().to_string())
+        .collect();
+    packages::all_managers()
+        .into_iter()
+        .filter(|manager| {
+            package_manager_is_enabled(manager.name())
+                && (manager.is_available() || !builtin.contains(manager.name()))
+        })
+        .map(|manager| manager.name().to_string())
+        .collect()
+}
+
+/// Pick the one manager for a `[bootstrap.packages]` key without a prefix.
+///
+/// The choice depends only on which managers are available, never on the
+/// package repositories, so the same config plans the same way on every
+/// machine with the same managers. A failed install is an error; it does not
+/// move on to the next manager.
+fn resolve_unprefixed(
+    key: &str,
+    package: &PackageTomlConfig,
+    available: &[String],
+) -> eyre::Result<(String, String)> {
+    let settings = mise_settings::Settings::get();
+    let configured = settings.system_packages.prefer.as_deref();
+    let candidates: Vec<&str> = match configured {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => DEFAULT_MANAGER_PREFERENCE.to_vec(),
+    };
+    let Some(manager) = candidates
+        .iter()
+        .find(|name| available.iter().any(|a| a == **name))
+    else {
+        bail!(
+            "no package manager is available for '{key}': tried {}. Prefix the key with a manager such as \"apt:{key}\"",
+            candidates.join(", ")
+        );
+    };
+    let reason = if configured.is_some() {
+        "system_packages.prefer"
+    } else {
+        "default order"
+    };
+    let name = package.name_for(manager).unwrap_or(key);
+    debug!("[bootstrap.packages]: '{key}' uses {manager}:{name} ({reason})");
+    Ok(((*manager).to_string(), name.to_string()))
 }
 
 /// Split a `mise bootstrap packages use` spec `manager:package[@version]` into its parts.
@@ -340,27 +504,35 @@ pub fn parse_use_spec(spec: &str) -> eyre::Result<(String, PackageRequest)> {
 /// settings-excluded managers are hard errors.
 pub fn packages_from_requests(
     by_mgr: IndexMap<String, Vec<PackageRequest>>,
+    config: &Config,
 ) -> eyre::Result<Vec<ManagerPackages>> {
+    let known = all_manager_names();
+    let mut canonical: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
+    for (mgr, requests) in by_mgr {
+        canonical
+            .entry(canonical_manager_name(mgr, &known))
+            .or_default()
+            .extend(requests);
+    }
+    let brew_taps = brew_taps_from_config(config);
+    for mgr in ["brew", "brew-cask"] {
+        if let Some(requests) = canonical.get_mut(mgr) {
+            for request in requests {
+                if let Some(url) = brew_tap_name(&request.name).and_then(|tap| brew_taps.get(tap)) {
+                    request.tap_url = Some(url.clone());
+                }
+            }
+        }
+    }
     resolve_managers(
-        by_mgr,
+        canonical,
         IndexMap::new(),
+        &brew_taps,
         ResolveOpts {
             strict: true,
             applies_together: true,
         },
     )
-}
-
-pub fn attach_brew_tap_urls(config: &Config, by_mgr: &mut IndexMap<String, Vec<PackageRequest>>) {
-    let brew_taps = brew_taps_from_config(config);
-    for mgr in ["brew", "brew-cask"] {
-        if let Some(requests) = by_mgr.get_mut(mgr) {
-            for request in requests {
-                request.tap_url =
-                    brew_tap_name(&request.name).and_then(|tap| brew_taps.get(tap).cloned());
-            }
-        }
-    }
 }
 
 /// Aggregate `[bootstrap.packages]` across all loaded config files.
@@ -373,6 +545,33 @@ pub fn attach_brew_tap_urls(config: &Config, by_mgr: &mut IndexMap<String, Vec<P
 pub fn packages_from_config(config: &Config) -> Result<Vec<ManagerPackages>> {
     let brew_taps = brew_taps_from_config(config);
     packages_from_config_files_with_brew_taps(&config.config_files(), &brew_taps, true)
+}
+
+/// An unprefixed `[bootstrap.packages]` key that no manager can take.
+pub struct UnresolvedPackage {
+    pub key: String,
+    pub reason: String,
+    /// the declared version, `"latest"` when none
+    pub version: String,
+    pub absent: bool,
+}
+
+/// Like [`packages_from_config`], and also the unprefixed keys that no manager
+/// can take on this machine, with why, for `status` to list as skipped. Keys
+/// the platform or config environment disables are not listed. One resolution
+/// pass yields both, so they cannot disagree.
+pub fn packages_and_unresolved_from_config(
+    config: &Config,
+) -> Result<(Vec<ManagerPackages>, Vec<UnresolvedPackage>)> {
+    let brew_taps = brew_taps_from_config(config);
+    let mut unresolved = vec![];
+    let packages = packages_from_config_files_collecting(
+        &config.config_files(),
+        &brew_taps,
+        true,
+        &mut unresolved,
+    )?;
+    Ok((packages, unresolved))
 }
 
 /// Merge raw `[bootstrap.packages]` declarations inherited by `target` without
@@ -428,11 +627,12 @@ pub(crate) fn package_manager_is_enabled(name: &str) -> bool {
 
 /// Aggregate `[bootstrap.packages]` from the current merged config plus every
 /// tracked config file, mirroring the way `mise prune` protects tool versions
-/// still referenced by other projects.
+/// still referenced by other projects. Return the merged brew tap URLs even
+/// when no formula is directly configured.
 #[cfg(unix)]
 pub async fn packages_from_config_and_tracked_config_files(
     config: &Config,
-) -> Result<Vec<ManagerPackages>> {
+) -> Result<(Vec<ManagerPackages>, BTreeMap<String, String>)> {
     let tracked_config_files = config.get_tracked_config_files().await?;
     packages_from_config_files_and_tracked_config_files(
         &config.config_files(),
@@ -457,6 +657,24 @@ pub async fn config_files_declaring_package(
     ))
 }
 
+/// The package `spec` declares for `manager`, if it declares one. An unprefixed
+/// key declares its package for the manager it would select, with `names`
+/// applied.
+#[cfg(unix)]
+fn declared_spec(
+    spec: &str,
+    package: &PackageTomlConfig,
+    manager: &str,
+    available: &[String],
+) -> Option<String> {
+    let (mgr, pkg) = if spec.contains(':') {
+        parse_spec(spec).ok()?
+    } else {
+        resolve_unprefixed(spec, package, available).ok()?
+    };
+    (mgr == manager).then_some(pkg)
+}
+
 #[cfg(unix)]
 fn config_files_declaring_package_in<'a>(
     config_files: impl Iterator<Item = (&'a PathBuf, &'a Arc<dyn crate::host::ConfigFileView>)>,
@@ -465,15 +683,15 @@ fn config_files_declaring_package_in<'a>(
 ) -> Vec<PathBuf> {
     // brew resolves `homebrew/core/<name>` to the bare formula name
     let core_name = format!("homebrew/core/{name}");
+    let available = std::cell::LazyCell::new(available_manager_names);
     let mut paths: Vec<PathBuf> = vec![];
     for (path, cf) in config_files {
         let declares = cf.bootstrap_config().is_some_and(|sys| {
             sys.packages.iter().any(|(spec, package)| {
                 // skipped declarations never reach prune's keep-list
                 package.is_os_supported()
-                    && parse_spec(spec).is_ok_and(|(mgr, pkg)| {
-                        mgr == manager && (pkg == name || (manager == "brew" && pkg == core_name))
-                    })
+                    && declared_spec(spec, package, manager, &available)
+                        .is_some_and(|pkg| pkg == name || (manager == "brew" && pkg == core_name))
             })
         });
         if declares && !paths.contains(path) {
@@ -516,7 +734,7 @@ pub async fn package_requests_for_manager_from_config_and_tracked_config_files(
 fn packages_from_config_files_and_tracked_config_files(
     current_config_files: &ConfigMap,
     tracked_config_files: &ConfigMap,
-) -> Result<Vec<ManagerPackages>> {
+) -> Result<(Vec<ManagerPackages>, BTreeMap<String, String>)> {
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     let mut manager_options = IndexMap::new();
     let current_brew_taps = brew_taps_from_config_files(current_config_files);
@@ -536,14 +754,16 @@ fn packages_from_config_files_and_tracked_config_files(
         packages_from_config_files_with_brew_taps(tracked_config_files, &tracked_brew_taps, false)?,
     );
 
-    resolve_managers(
+    let packages = resolve_managers(
         by_mgr,
         manager_options,
+        &tracked_brew_taps,
         ResolveOpts {
             strict: false,
             applies_together: false,
         },
-    )
+    )?;
+    Ok((packages, tracked_brew_taps.into_iter().collect()))
 }
 
 #[cfg(unix)]
@@ -562,7 +782,7 @@ fn merge_manager_packages(
                 .options
                 .brew_cask_appdir(&request.name)
                 .map(PathBuf::from);
-            let app_spec = mp.options.macos_app_spec(&request.name).cloned();
+            let app_spec = mp.options.macos_app_declaration(&request.name).cloned();
             let snap = match &mp.options {
                 ManagerPackageOptions::Snap { packages } => packages.get(&request.name).cloned(),
                 _ => None,
@@ -650,11 +870,21 @@ fn packages_from_config_files_with_brew_taps(
     brew_taps: &IndexMap<String, String>,
     filter_env: bool,
 ) -> Result<Vec<ManagerPackages>> {
+    packages_from_config_files_collecting(config_files, brew_taps, filter_env, &mut vec![])
+}
+
+fn packages_from_config_files_collecting(
+    config_files: &ConfigMap,
+    brew_taps: &IndexMap<String, String>,
+    filter_env: bool,
+    unresolved: &mut Vec<UnresolvedPackage>,
+) -> Result<Vec<ManagerPackages>> {
     let (requests, options) =
-        package_requests_from_config_files(config_files, brew_taps, filter_env);
+        package_requests_collecting(config_files, brew_taps, filter_env, unresolved);
     resolve_managers(
         requests,
         options,
+        brew_taps,
         ResolveOpts {
             strict: false,
             // `filter_env == false` is the prune union across environments
@@ -667,6 +897,20 @@ fn package_requests_from_config_files(
     config_files: &ConfigMap,
     brew_taps: &IndexMap<String, String>,
     filter_env: bool,
+) -> (
+    IndexMap<String, Vec<PackageRequest>>,
+    IndexMap<String, ManagerPackageOptions>,
+) {
+    package_requests_collecting(config_files, brew_taps, filter_env, &mut vec![])
+}
+
+/// Resolve the declared packages, also pushing each unprefixed key that no
+/// manager can take onto `unresolved`.
+fn package_requests_collecting(
+    config_files: &ConfigMap,
+    brew_taps: &IndexMap<String, String>,
+    filter_env: bool,
+    unresolved: &mut Vec<UnresolvedPackage>,
 ) -> (
     IndexMap<String, Vec<PackageRequest>>,
     IndexMap<String, ManagerPackageOptions>,
@@ -684,11 +928,25 @@ fn package_requests_from_config_files(
     #[cfg(unix)]
     let mut cask_appdirs = BTreeMap::new();
     #[cfg(unix)]
-    let mut app_specs: BTreeMap<String, AppSpec> = BTreeMap::new();
+    let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
     let mut snap_options = BTreeMap::new();
-    for (spec, package) in merged {
+    let available_managers = std::cell::LazyCell::new(available_manager_names);
+    let manager_names = std::cell::LazyCell::new(all_manager_names);
+    // (manager, package) pairs an unprefixed key declared
+    let mut bare_origin: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    // Entries with a prefix go first, so an unprefixed key that resolves to the
+    // same package as one of them yields to it.
+    // Among unprefixed keys, those that install a package go before those that
+    // remove it, so when two disagree the one that installs it wins.
+    let (explicit, mut unprefixed): (Vec<_>, Vec<_>) =
+        merged.into_iter().partition(|(spec, _)| spec.contains(':'));
+    unprefixed.sort_by_key(|(_, package)| {
+        package.desired() == mise_system_packages::PackageDesiredState::Absent
+    });
+    for (spec, package) in explicit.into_iter().chain(unprefixed) {
         if !package.is_os_supported() {
             debug!("[bootstrap.packages]: skipping '{spec}', not enabled for this platform");
             continue;
@@ -697,10 +955,54 @@ fn package_requests_from_config_files(
             debug!("[bootstrap.packages]: skipping '{spec}', not enabled for this environment");
             continue;
         }
-        match parse_spec(&spec) {
+        let parsed = if spec.contains(':') {
+            parse_spec(&spec)
+        } else {
+            resolve_unprefixed(&spec, &package, &available_managers)
+        };
+        match parsed {
             Ok((mgr, name)) => {
+                // Key every request by the manager's own spelling, so status, apply and prune
+                // all find `foo_bar:pkg` under a plugin named `foo-bar`.
+                let mgr = canonical_manager_name(mgr, &manager_names);
                 let version = package.version();
                 let version = (version != "latest").then(|| version.to_string());
+                // Validated before any conflict handling can drop an earlier request
+                let incoming_snap = match snap_options_for(&mgr, &name, &package) {
+                    Ok(options) => options,
+                    Err(err) => {
+                        warn!("[bootstrap.packages]: {err}");
+                        continue;
+                    }
+                };
+                let is_bare = !spec.contains(':');
+                if is_bare {
+                    let key = (mgr.clone(), name.clone());
+                    let existing = by_mgr
+                        .get(&mgr)
+                        .and_then(|requests| requests.iter().find(|r| r.name == name));
+                    if let Some(existing) = existing {
+                        let same = existing.version == version
+                            && existing.desired == package.desired()
+                            && snap_options.get(&name) == incoming_snap.as_ref();
+                        if same {
+                            debug!("[bootstrap.packages]: '{spec}' repeats {mgr}:{name}");
+                        } else if bare_origin.contains(&key) {
+                            // Two unprefixed keys disagree about one package. The one that
+                            // installs it was processed first, and the package is never
+                            // dropped, which would also drop it from prune's keep-list.
+                            warn!(
+                                "[bootstrap.packages]: '{spec}' and another unprefixed entry both resolve to '{mgr}:{name}' with a different state or version; keeping the one that installs it"
+                            );
+                        } else {
+                            warn!(
+                                "[bootstrap.packages]: '{spec}' resolves to '{mgr}:{name}', which another entry already declares; using that entry"
+                            );
+                        }
+                        continue;
+                    }
+                    bare_origin.insert(key);
+                }
                 if let Err(err) = validate_package_name(&mgr, &name) {
                     warn!("[bootstrap.packages]: {err}");
                     continue;
@@ -753,15 +1055,43 @@ fn package_requests_from_config_files(
                 // machines should report a misplaced or incomplete declaration
                 // wherever it is read, not only where macos-app can run.
                 let app_declaration = package.app_fields();
-                if app_declaration.is_some() && mgr != "macos-app" {
+                let app_cask = package.app_cask();
+                if mgr != "macos-app" {
+                    if app_declaration.is_some() {
+                        warn!(
+                            "[bootstrap.packages]: url/sha256/artifact are only supported for macos-app entries; ignoring them for '{spec}'"
+                        );
+                    }
+                    if app_cask.is_some() {
+                        warn!(
+                            "[bootstrap.packages]: cask is only supported for macos-app entries; ignoring it for '{spec}'"
+                        );
+                    }
+                } else if app_cask.is_some() && package.has_app_download_fields() {
                     warn!(
-                        "[bootstrap.packages]: url/sha256/artifact are only supported for macos-app entries; ignoring them for '{spec}'"
-                    );
-                } else if app_declaration.is_none() && mgr == "macos-app" {
-                    warn!(
-                        "[bootstrap.packages]: macos-app entry '{spec}' needs 'url', 'sha256', 'artifact', and 'version'"
+                        "[bootstrap.packages]: macos-app entry '{spec}' sets both 'cask' and url/sha256/artifact; use one or the other"
                     );
                     continue;
+                } else if app_declaration.is_none() && app_cask.is_none() {
+                    warn!(
+                        "[bootstrap.packages]: macos-app entry '{spec}' needs 'cask', or 'url', 'sha256', 'artifact', and 'version'"
+                    );
+                    continue;
+                }
+                if mgr == "macos-app"
+                    && let Some((cask, declared_version)) = app_cask
+                {
+                    if let Err(err) = validate_app_cask(&name, cask, declared_version) {
+                        warn!("[bootstrap.packages]: {err}");
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        app_specs.insert(name.clone(), AppDeclaration::Cask(cask.to_string()));
+                        if adopt_requested.unwrap_or(false) {
+                            app_adopt.insert(name.clone());
+                        }
+                    }
                 }
                 if mgr == "macos-app"
                     && let Some((url, sha256, artifact, declared_version)) = app_declaration
@@ -779,7 +1109,7 @@ fn package_requests_from_config_files(
                     #[cfg(unix)]
                     match AppSpec::parse(&name, url, sha256, artifact, declared_version) {
                         Ok(spec) => {
-                            app_specs.insert(name.clone(), spec);
+                            app_specs.insert(name.clone(), AppDeclaration::Download(spec));
                             if adopt_requested.unwrap_or(false) {
                                 app_adopt.insert(name.clone());
                             }
@@ -790,15 +1120,8 @@ fn package_requests_from_config_files(
                         }
                     }
                 }
-                match snap_options_for(&mgr, &name, &package) {
-                    Ok(Some(options)) => {
-                        snap_options.insert(name.clone(), options);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!("[bootstrap.packages]: {err}");
-                        continue;
-                    }
+                if let Some(options) = incoming_snap {
+                    snap_options.insert(name.clone(), options);
                 }
                 by_mgr.entry(mgr).or_default().push(PackageRequest {
                     name,
@@ -807,7 +1130,18 @@ fn package_requests_from_config_files(
                     desired: package.desired(),
                 });
             }
-            Err(err) => warn!("[bootstrap.packages]: {err}"),
+            Err(err) => {
+                warn!("[bootstrap.packages]: {err}");
+                if !spec.contains(':') {
+                    unresolved.push(UnresolvedPackage {
+                        version: package.version().to_string(),
+                        absent: package.desired()
+                            == mise_system_packages::PackageDesiredState::Absent,
+                        key: spec,
+                        reason: err.to_string(),
+                    });
+                }
+            }
         }
     }
     #[cfg(unix)]
@@ -906,7 +1240,7 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
                         }
                     }
                     _ => warn!(
-                        "[bootstrap.macos.defaults]: expected a table of key/value pairs for domain '{domain}'"
+                        "[bootstrap.settings.macos.defaults]: expected a table of key/value pairs for domain '{domain}'"
                     ),
                 }
             }
@@ -946,7 +1280,7 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
             }),
             None => {
                 warn!(
-                    "[bootstrap.macos.defaults]: unsupported value type for {domain} {key} \
+                    "[bootstrap.settings.macos.defaults]: unsupported value type for {domain} {key} \
                      (expected bool, integer, float, string, array, or table)"
                 );
             }
@@ -997,7 +1331,9 @@ pub fn login_items_from_config(config: &Config) -> login_items::LoginItemsReques
     }
     if invalid && exclusive {
         // an incomplete declaration must not decide which items are undeclared
-        warn!("[bootstrap.macos.login_items]: ignoring exclusive because an entry is invalid");
+        warn!(
+            "[bootstrap.settings.macos.login_items]: ignoring exclusive because an entry is invalid"
+        );
         exclusive = false;
     }
     login_items::LoginItemsRequest {
@@ -1046,6 +1382,47 @@ pub fn launchd_from_config(config: &Config) -> Vec<LaunchdRequest> {
     out
 }
 
+/// Aggregate `[bootstrap.macos.launchd.daemons]` across all loaded config
+/// files, merged like agents: a more local config replaces a daemon's whole
+/// declaration, and an invalid entry warns and is skipped.
+pub fn launchd_daemons_from_config(config: &Config) -> Vec<LaunchdDaemonRequest> {
+    let mut merged: IndexMap<String, (Templated<LaunchdDaemonTomlConfig>, PathBuf)> =
+        IndexMap::new();
+    // config_files is ordered local -> global; reverse for global -> local
+    for (path, cf) in config.config_files().iter().rev() {
+        if let Some(sys) = cf.bootstrap_config() {
+            for (name, mut daemon) in sys.macos.launchd.daemons {
+                // `flatten` hides unknown keys from `Templated`; record them so
+                // rendering drops them, as it does an agent's, instead of failing
+                // on template syntax in a key nothing reads.
+                daemon.ignored = LaunchdDaemonTomlConfig::ignored_fields(&daemon.raw);
+                for field in daemon.ignored_fields() {
+                    warn!(
+                        "unknown field in {}: bootstrap.macos.launchd.daemons.{name}.{field}",
+                        mise_util::file::display_path(path)
+                    );
+                }
+                merged.insert(name, (daemon, path.clone()));
+            }
+        }
+    }
+    let mut out = vec![];
+    for (name, (daemon, config_path)) in merged {
+        let daemon = match daemon.render(config, &config_path) {
+            Ok(daemon) => daemon,
+            Err(err) => {
+                warn!("[bootstrap.macos.launchd.daemons.{name}]: {err}");
+                continue;
+            }
+        };
+        match LaunchdDaemonRequest::from_toml(name, daemon) {
+            Ok(request) => out.push(request),
+            Err(err) => warn!("[bootstrap.macos.launchd.daemons]: {err}"),
+        }
+    }
+    out
+}
+
 /// Render a `[bootstrap.repos]` key, `url`, or `ref` as a template, so a
 /// checkout can use `{{ vars.name }}`, without `exec()` so a preview cannot run
 /// commands. Reading a var never prompts: an unanswered one resolves to
@@ -1059,6 +1436,7 @@ fn render_repo_str(config: &Config, config_path: &Path, path_raw: &str) -> Resul
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
     }
+    crate::host_context::insert(&mut ctx);
     let mut tera = mise_util::tera::get_tera_without_exec(config_path.parent());
     Ok(crate::host::render_config_str(
         &mut tera,
@@ -1208,7 +1586,7 @@ fn insert_friendly_default(
             ..
         } = spec;
         warn!(
-            "[bootstrap.macos.{section}].{key}: unsupported value type \
+            "[bootstrap.settings.macos.{section}].{key}: unsupported value type \
              (expected {expected_type})"
         );
     }
@@ -1235,7 +1613,7 @@ fn insert_friendly_multi_domain_default(
             ..
         } = spec;
         warn!(
-            "[bootstrap.macos.{section}].{key}: unsupported value type \
+            "[bootstrap.settings.macos.{section}].{key}: unsupported value type \
              (expected {expected_type})"
         );
     }
@@ -1319,11 +1697,11 @@ fn merge_dock_defaults(
                     );
                 }
                 toml::Value::String(_) => warn!(
-                    "[bootstrap.macos.dock].orientation: invalid value \
+                    "[bootstrap.settings.macos.dock].orientation: invalid value \
                      (expected bottom, left, or right)"
                 ),
                 _ => warn!(
-                    "[bootstrap.macos.dock].orientation: unsupported value type (expected string)"
+                    "[bootstrap.settings.macos.dock].orientation: unsupported value type (expected string)"
                 ),
             },
             "tilesize" => insert_friendly_default(
@@ -1386,7 +1764,7 @@ fn merge_dock_defaults(
                 },
                 value.clone(),
             ),
-            _ => warn!("[bootstrap.macos.dock].{key}: unknown key, ignoring entry"),
+            _ => warn!("[bootstrap.settings.macos.dock].{key}: unknown key, ignoring entry"),
         }
     }
 }
@@ -1488,17 +1866,17 @@ fn merge_finder_defaults(
                         );
                     } else {
                         warn!(
-                            "[bootstrap.macos.finder].preferred_view_style: invalid value \
+                            "[bootstrap.settings.macos.finder].preferred_view_style: invalid value \
                              (expected icon, list, column, or gallery)"
                         );
                     }
                 }
                 _ => warn!(
-                    "[bootstrap.macos.finder].preferred_view_style: unsupported value type \
+                    "[bootstrap.settings.macos.finder].preferred_view_style: unsupported value type \
                      (expected string)"
                 ),
             },
-            _ => warn!("[bootstrap.macos.finder].{key}: unknown key, ignoring entry"),
+            _ => warn!("[bootstrap.settings.macos.finder].{key}: unknown key, ignoring entry"),
         }
     }
 }
@@ -1581,7 +1959,7 @@ fn merge_keyboard_defaults(
                 },
                 value.clone(),
             ),
-            _ => warn!("[bootstrap.macos.keyboard].{key}: unknown key, ignoring entry"),
+            _ => warn!("[bootstrap.settings.macos.keyboard].{key}: unknown key, ignoring entry"),
         }
     }
 }
@@ -1622,7 +2000,7 @@ fn merge_trackpad_defaults(
                 },
                 value.clone(),
             ),
-            _ => warn!("[bootstrap.macos.trackpad].{key}: unknown key, ignoring entry"),
+            _ => warn!("[bootstrap.settings.macos.trackpad].{key}: unknown key, ignoring entry"),
         }
     }
 }
@@ -1664,6 +2042,20 @@ pub fn systemd_from_config(config: &Config) -> Vec<SystemdRequest> {
         }
     }
     out
+}
+
+/// `[bootstrap.macos] command_line_tools` from the most local config that sets it.
+pub fn command_line_tools_from_config(config: &Config) -> bool {
+    let mut wanted = false;
+    // config_files is ordered local -> global; reverse for global -> local
+    for cf in config.config_files().values().rev() {
+        if let Some(sys) = cf.bootstrap_config()
+            && let Some(value) = sys.macos.command_line_tools
+        {
+            wanted = value;
+        }
+    }
+    wanted
 }
 
 /// Desired login shell from the most local config that declares it.
@@ -2045,12 +2437,14 @@ fn packages_from_specs_with_config_files(
         }
     }
     #[cfg(unix)]
-    let mut app_specs: BTreeMap<String, AppSpec> = BTreeMap::new();
+    let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
+    let manager_names = std::cell::LazyCell::new(all_manager_names);
     for spec in specs {
         let (mgr, name) = parse_spec(spec)?;
+        let mgr = canonical_manager_name(mgr, &manager_names);
         validate_package_name(&mgr, &name)?;
         // An explicit `snap:<name>` installs from the channel the config
         // declares, the same as a full `mise bootstrap` would.
@@ -2070,18 +2464,29 @@ fn packages_from_specs_with_config_files(
                 .get(&format!("{mgr}:{name}"))
                 .ok_or_else(|| {
                     eyre::eyre!(
-                        "macos-app:{name} is not declared in [bootstrap.packages]; it needs url, sha256, artifact, and an explicit version"
+                        "macos-app:{name} is not declared in [bootstrap.packages]; it needs a cask, or url, sha256, artifact, and an explicit version"
                     )
                 })?;
-            let (url, sha256, artifact, version) =
-                configured.app_fields().ok_or_else(|| {
-                    eyre::eyre!(
-                        "macos-app:{name} is missing 'url'; macos-app entries need url, sha256, artifact, and an explicit version"
-                    )
-                })?;
-            let parsed = AppSpec::parse(&name, url, sha256, artifact, version)?;
-            app_version = Some(parsed.version.clone());
-            app_specs.insert(name.clone(), parsed);
+            if let Some((cask, version)) = configured.app_cask() {
+                if configured.has_app_download_fields() {
+                    eyre::bail!(
+                        "macos-app:{name} sets both 'cask' and url/sha256/artifact; use one or the other"
+                    );
+                }
+                validate_app_cask(&name, cask, version)?;
+                // No version: the cask's current one is what gets installed.
+                app_specs.insert(name.clone(), AppDeclaration::Cask(cask.to_string()));
+            } else {
+                let (url, sha256, artifact, version) =
+                    configured.app_fields().ok_or_else(|| {
+                        eyre::eyre!(
+                            "macos-app:{name} is missing 'url'; macos-app entries need a cask, or url, sha256, artifact, and an explicit version"
+                        )
+                    })?;
+                let parsed = AppSpec::parse(&name, url, sha256, artifact, version)?;
+                app_version = Some(parsed.version.clone());
+                app_specs.insert(name.clone(), AppDeclaration::Download(parsed));
+            }
             if configured.adopt().unwrap_or(false) {
                 app_adopt.insert(name.clone());
             }
@@ -2176,6 +2581,7 @@ fn packages_from_specs_with_config_files(
     resolve_managers(
         by_mgr,
         options,
+        &brew_taps,
         ResolveOpts {
             strict: true,
             applies_together: true,
@@ -2229,6 +2635,10 @@ fn validate_package_name(mgr: &str, name: &str) -> eyre::Result<()> {
     }
     if mgr == "snap" {
         packages::snap::validate_name(name)?;
+    }
+    if mgr == "macports" {
+        // `use` passes `name@version`; the version is split off later
+        packages::macports::validate_name(name.rsplit_once('@').map_or(name, |(name, _)| name))?;
     }
     Ok(())
 }
@@ -2492,11 +2902,52 @@ struct ResolveOpts {
     applies_together: bool,
 }
 
+/// The name of every package manager, built in or from a plugin.
+fn all_manager_names() -> Vec<String> {
+    packages::all_managers()
+        .into_iter()
+        .map(|manager| manager.name().to_string())
+        .collect()
+}
+
+/// The identity of a plugin name: `foo_bar`, `foo-bar` and `FooBar` are the same plugin, which
+/// mise installs under the kebab-case name.
+pub fn plugin_identity(name: &str) -> String {
+    mise_config::bootstrap::plugin_identity(name)
+}
+
+/// `mgr` as the installed manager spells it: a plugin installed as `foo-bar` answers to `foo_bar`
+/// too, since mise installs plugins under the kebab-case name.
+fn canonical_manager_name(mgr: String, known: &[String]) -> String {
+    if known.contains(&mgr) {
+        return mgr;
+    }
+    let id = mgr.replace('_', "-");
+    known
+        .iter()
+        .find(|name| name.replace('_', "-") == id)
+        .cloned()
+        .unwrap_or(mgr)
+}
+
 fn resolve_managers(
     by_mgr: IndexMap<String, Vec<PackageRequest>>,
     mut manager_options: IndexMap<String, ManagerPackageOptions>,
+    _brew_taps: &IndexMap<String, String>,
     opts: ResolveOpts,
 ) -> eyre::Result<Vec<ManagerPackages>> {
+    #[cfg(unix)]
+    if by_mgr.contains_key("brew") && !_brew_taps.is_empty() {
+        manager_options.insert(
+            "brew".into(),
+            ManagerPackageOptions::Brew {
+                taps: _brew_taps
+                    .iter()
+                    .map(|(tap, url)| (tap.clone(), url.clone()))
+                    .collect(),
+            },
+        );
+    }
     let ResolveOpts {
         strict,
         applies_together,
@@ -2589,6 +3040,70 @@ mod tests {
         let merged = own.macos.login_items.unwrap();
         assert_eq!(merged.apps, ["/Applications/A.app", "/Applications/B.app"]);
         assert_eq!(merged.exclusive, Some(true));
+    }
+
+    #[test]
+    fn merge_below_keeps_included_account_tools_below_its_own() {
+        let parse = |s: &str| -> BootstrapTomlConfig { toml::from_str(s).unwrap() };
+        let mut own = parse(r#"tools.ci = { tools = { node = "24" } }"#);
+        own.merge_below(parse(
+            r#"tools.ci = { tools = { node = "22" } }
+tools.deploy = { tools = { jq = "1.7.1" } }"#,
+        ));
+        assert_eq!(own.tools["ci"].tools["node"].versions(), ["24"]);
+        assert_eq!(own.tools["deploy"].tools["jq"].versions(), ["1.7.1"]);
+    }
+
+    #[test]
+    fn merge_below_fills_remote_vars_key_by_key() {
+        let mut own = BootstrapTomlConfig::default();
+        own.remote.vars.insert("user".into(), "own".into());
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.vars.insert("user".into(), "shared".into());
+        lower.remote.vars.insert("group".into(), "ci".into());
+        own.merge_below(lower);
+        assert_eq!(own.remote.vars["user"].as_str(), Some("own"));
+        assert_eq!(own.remote.vars["group"].as_str(), Some("ci"));
+    }
+
+    #[test]
+    fn merge_below_merges_every_spelling_of_a_settings_plugin() {
+        let table = |s: &str| -> toml::Table { s.parse().unwrap() };
+        let mut own = BootstrapTomlConfig::default();
+        own.settings.insert("desk_plugin".into(), table("size = 4"));
+        let mut lower = BootstrapTomlConfig::default();
+        lower
+            .settings
+            .insert("Desk-Plugin".into(), table("size = 2\nblur = true"));
+        own.merge_below(lower);
+        assert_eq!(own.settings.len(), 1);
+        let merged = &own.settings["desk-plugin"];
+        // this file's value wins over the include's, whichever spelling each uses
+        assert_eq!(merged["size"], toml::Value::Integer(4));
+        assert_eq!(merged["blur"], toml::Value::Boolean(true));
+    }
+
+    #[test]
+    fn merge_below_keeps_dots_in_a_git_subsection() {
+        let table = |s: &str| -> toml::Table { s.parse().unwrap() };
+        let mut own = BootstrapTomlConfig::default();
+        own.settings
+            .insert("git".into(), table("user.email = \"own@example.com\""));
+        let mut lower = BootstrapTomlConfig::default();
+        lower.settings.insert(
+            "git".into(),
+            table(
+                "user.email = \"shared@example.com\"\n\
+                 [url.\"git@github.com:\"]\ninsteadOf = \"https://github.com/\"",
+            ),
+        );
+        own.merge_below(lower);
+        let git = &own.settings["git"];
+        assert_eq!(git["user"]["email"].as_str(), Some("own@example.com"));
+        assert_eq!(
+            git["url"]["git@github.com:"]["insteadOf"].as_str(),
+            Some("https://github.com/")
+        );
     }
 
     #[cfg(unix)]
@@ -2687,7 +3202,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let brew = packages
             .into_iter()
             .find(|mp| mp.manager.name() == "brew")
@@ -3001,6 +3517,67 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn macos_app_cask_reaches_manager_options() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                "macos-app:figma" = { cask = "figma", adopt = true }
+            "#,
+        )])?;
+
+        let packages = packages_from_config_files(&config_files)?;
+        let apps = packages
+            .into_iter()
+            .find(|packages| packages.manager.name() == "macos-app")
+            .unwrap();
+        // The cask's current version is installed, so the request pins none.
+        assert_eq!(apps.requests.len(), 1);
+        assert_eq!(apps.requests[0].version, None);
+        assert_eq!(apps.options.macos_app_cask("figma"), Some("figma"));
+        assert!(apps.options.macos_app_spec("figma").is_none());
+        assert!(apps.options.brew_cask_adopt("figma"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_cask_rejects_a_pin_a_tap_and_download_fields() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                # schema: invalid
+                "macos-app:pinned" = { cask = "figma", version = "126.11.11" }
+                "macos-app:tapped" = { cask = "someone/tap/figma" }
+                # schema: invalid
+                "macos-app:both" = { cask = "figma", url = "https://example.com/F.zip", sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", artifact = "Figma.app", version = "1.0.0" }
+            "#,
+        )])?;
+
+        let packages = packages_from_config_files(&config_files)?;
+        assert!(
+            packages
+                .iter()
+                .all(|packages| packages.manager.name() != "macos-app"),
+            "every macos-app entry should have been skipped"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macos_app_cask_is_validated_on_every_platform() {
+        assert!(validate_app_cask("figma", "figma", "latest").is_ok());
+        assert!(validate_app_cask("java", "temurin@21", "latest").is_ok());
+        assert!(validate_app_cask("figma", "figma", "126.11.11").is_err());
+        assert!(validate_app_cask("figma", "someone/tap/figma", "latest").is_err());
+        assert!(validate_app_cask("figma", "../figma", "latest").is_err());
+        assert!(validate_app_cask("figma", "Figma", "latest").is_err());
+        assert!(validate_app_cask("figma", "", "latest").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tracked_macos_app_adoption_keeps_its_declaration() -> Result<()> {
         let (_current_dir, current) = config_map_from_toml(&[])?;
         let (_tracked_dir, tracked) = config_map_from_toml(&[(
@@ -3011,7 +3588,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let apps = packages
             .into_iter()
             .find(|packages| packages.manager.name() == "macos-app")
@@ -3033,7 +3611,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let apps = packages
             .into_iter()
             .find(|packages| packages.manager.name() == "macos-app")
@@ -3061,7 +3640,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let casks = packages
             .into_iter()
             .find(|packages| packages.manager.name() == "brew-cask")
@@ -3559,6 +4139,19 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_manager_answers_to_either_spelling() {
+        let known = vec![
+            "apt".to_string(),
+            "foo-bar".to_string(),
+            "baz_qux".to_string(),
+        ];
+        assert_eq!(canonical_manager_name("foo_bar".into(), &known), "foo-bar");
+        assert_eq!(canonical_manager_name("baz-qux".into(), &known), "baz_qux");
+        assert_eq!(canonical_manager_name("apt".into(), &known), "apt");
+        assert_eq!(canonical_manager_name("other".into(), &known), "other");
+    }
+
     /// Prune unions declarations across environments so it can protect whatever
     /// any environment declares, which means entries that are never active at
     /// the same time land in one list. They are not in conflict, and an
@@ -3582,7 +4175,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let brew = packages
             .iter()
             .find(|mp| mp.manager.name() == "brew")
@@ -3614,7 +4208,8 @@ mod tests {
             "#,
         )])?;
 
-        let packages = packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
+        let (packages, _) =
+            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
         let brew = packages
             .iter()
             .find(|mp| mp.manager.name() == "brew")
@@ -3741,7 +4336,7 @@ mod tests {
 
     #[test]
     fn package_env_selector_matches_active_environments() {
-        let package = PackageTomlConfig::Options(PackageOptionsTomlConfig {
+        let package = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
             version: "latest".to_string(),
             os: vec![],
             env: vec!["desktop".to_string(), "work".to_string()],
@@ -3751,9 +4346,11 @@ mod tests {
             url: None,
             sha256: None,
             artifact: None,
+            cask: None,
             channel: None,
             classic: None,
-        });
+            names: Default::default(),
+        }));
 
         assert!(package.is_env_supported(&["work".to_string()]));
         assert!(package.is_env_supported(&["home".to_string(), "desktop".to_string()]));
@@ -3786,7 +4383,7 @@ mod tests {
         )])?;
 
         assert!(packages_from_config_files(&config_files)?.is_empty());
-        let packages = packages_from_config_files_and_tracked_config_files(
+        let (packages, _) = packages_from_config_files_and_tracked_config_files(
             &config_files,
             &ConfigMap::default(),
         )?;
@@ -4406,5 +5003,45 @@ value = []"#;
             value: tv("3"),
         });
         assert_eq!(macos_defaults_entry_count(&macos), 6);
+    }
+
+    #[test]
+    fn unprefixed_key_picks_the_first_available_manager_and_applies_names() {
+        let plain = PackageTomlConfig::Version("latest".to_string());
+        let available = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        // the distribution's manager beats Homebrew, which also runs on Linux
+        let both = available(&["brew", "apt"]);
+        assert_eq!(
+            resolve_unprefixed("git", &plain, &both).unwrap(),
+            ("apt".to_string(), "git".to_string())
+        );
+        let fedora = available(&["brew", "dnf"]);
+        assert_eq!(resolve_unprefixed("git", &plain, &fedora).unwrap().0, "dnf");
+        let mac = available(&["brew"]);
+        assert_eq!(resolve_unprefixed("git", &plain, &mac).unwrap().0, "brew");
+
+        // names renames the package for the selected manager only
+        let mapped: PackageTomlConfig =
+            toml::from_str(r#"v = { names = { apt = "libssl-dev", dnf = "openssl-devel" } }"#)
+                .map(|t: std::collections::BTreeMap<String, PackageTomlConfig>| {
+                    t.into_values().next().unwrap()
+                })
+                .unwrap();
+        assert_eq!(
+            resolve_unprefixed("openssl", &mapped, &both).unwrap().1,
+            "libssl-dev"
+        );
+        assert_eq!(
+            resolve_unprefixed("openssl", &mapped, &fedora).unwrap().1,
+            "openssl-devel"
+        );
+        assert_eq!(
+            resolve_unprefixed("openssl", &mapped, &mac).unwrap().1,
+            "openssl"
+        );
+
+        // nothing available is an error, not a guess
+        assert!(resolve_unprefixed("git", &plain, &[]).is_err());
     }
 }

@@ -1,5 +1,6 @@
 pub mod generate;
 mod graph;
+pub mod write;
 
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
@@ -10,24 +11,26 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::conda::CondaBackend;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, Backend};
-use crate::config::{Config, Settings, SettingsExt};
+use crate::config::{Config, ConfigMap, Settings, SettingsExt};
 use crate::env;
 use crate::file;
 use crate::file::display_path;
 use crate::path::PathExt;
 use crate::platform::Platform;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, Toolset};
-use eyre::{Report, Result, bail, eyre};
+use crate::ui::style::display_path_escaped;
+use eyre::{Report, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use mise_util::yaml;
+use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -42,7 +45,7 @@ static ALL_LOCKFILES_CACHE: Lazy<Mutex<HashMap<Vec<PathBuf>, Arc<Lockfile>>>> =
     Lazy::new(Default::default);
 static SINGLE_LOCKFILE_CACHE: Lazy<Mutex<HashMap<Vec<PathBuf>, Arc<Lockfile>>>> =
     Lazy::new(Default::default);
-type LockfilesByPrecedence = HashMap<Vec<PathBuf>, Arc<Vec<Lockfile>>>;
+type LockfilesByPrecedence = HashMap<Vec<PathBuf>, Arc<Vec<Arc<Lockfile>>>>;
 /// The lockfiles [`read_all_lockfiles`] merges, highest precedence first,
 /// filled alongside its cache.
 static LOCKFILES_BY_PRECEDENCE_CACHE: Lazy<Mutex<LockfilesByPrecedence>> =
@@ -51,6 +54,12 @@ type LegacyLockfilePathsCacheKey = (PathBuf, Option<bool>, Vec<String>);
 static LEGACY_LOCKFILE_PATHS_CACHE: Lazy<
     Mutex<HashMap<LegacyLockfilePathsCacheKey, IndexSet<PathBuf>>>,
 > = Lazy::new(Default::default);
+/// The modification time and length a lockfile had when it was parsed.
+type FileStamp = (Option<std::time::SystemTime>, u64);
+/// Lockfiles as [`Lockfile::read`] returned them, by path. The merged view and
+/// each config's own view read the same files into separate caches, and parsing
+/// a lockfile that covers every platform costs more than the lookups it serves.
+static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
 /// path needs, so a miss doesn't repeat that discovery.
@@ -60,36 +69,765 @@ pub(crate) struct LockfileDiscovery {
     legacy_lockfiles: IndexSet<PathBuf>,
     outdated_warning_checked: AtomicBool,
     outdated_warning_suppressed: AtomicBool,
+    /// [`get_locked_backend_for_version`]'s answers. Every [`BackendArg::full`]
+    /// asks, so a `mise run` asks thousands of times about a few dozen tools.
+    locked_backends: Mutex<LockedBackends>,
 }
+
+/// Locked backends by tool, as the lockfiles read at [`CACHE_GENERATION`]
+/// `generation` recorded them. A tool's entries are scanned once, however
+/// many of its versions are asked about.
+#[derive(Default)]
+struct LockedBackends {
+    generation: u64,
+    by_tool: HashMap<String, Arc<LockedTool>>,
+}
+
+/// What a tool's lock entries say about its backend, for any requested version;
+/// see [`locked_backend`].
+#[derive(Debug, Default)]
+struct LockedTool {
+    /// The first entry's backend, for a request without a version.
+    first: Option<String>,
+    /// The backend every entry shares, for a version that has no entry.
+    shared: Option<String>,
+    /// The first entry's backend for each locked version.
+    by_version: HashMap<String, Option<String>>,
+}
+
+impl LockedTool {
+    fn new(entries: &[&LockfileTool]) -> Self {
+        let first = entries.first().and_then(|tool| tool.backend.clone());
+        let shared = entries
+            .iter()
+            .all(|tool| tool.backend == first)
+            .then(|| first.clone())
+            .flatten();
+        let mut by_version = HashMap::new();
+        for tool in entries {
+            by_version
+                .entry(tool.version.clone())
+                .or_insert_with(|| tool.backend.clone());
+        }
+        Self {
+            first,
+            shared,
+            by_version,
+        }
+    }
+
+    fn backend(&self, version: Option<&str>) -> Option<String> {
+        let Some(version) = version else {
+            return self.first.clone();
+        };
+        match self.by_version.get(version) {
+            Some(backend) => backend.clone(),
+            None => self.shared.clone(),
+        }
+    }
+}
+
+/// Counts [`invalidate_caches`] calls, so answers derived from cached lockfiles
+/// are dropped with them.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 const LOCKFILE_HEADER_PREFIX: &str = "# @generated - this file is auto-generated by `mise lock` ";
 const DEFAULT_LOCKFILE_DOC_URL: &str = "https://mise.jdx.dev/dev-tools/mise-lock.html";
 
 /// Invalidate all lockfile caches. Call this after modifying a lockfile.
 pub fn invalidate_caches() {
-    if let Ok(mut cache) = ALL_LOCKFILES_CACHE.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = SINGLE_LOCKFILE_CACHE.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = LOCKFILES_BY_PRECEDENCE_CACHE.lock() {
+    advance_generation_after(clear_lockfile_caches);
+}
+
+/// Runs `clear`, then advances [`CACHE_GENERATION`]. A lookup that read the
+/// generation before the advance keeps its answer under the older generation,
+/// which is dropped, whatever caches it read; one that reads it after finds the
+/// caches already cleared.
+fn advance_generation_after(clear: impl FnOnce()) {
+    clear();
+    CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Parsed files first, then the views built from them. A view is built while
+/// its cache's lock is held, so clearing it waits for a build in progress and
+/// drops what that build stored, and a view built after the parsed files are
+/// cleared reads the files again. The precedence view is stored while the
+/// merged view's lock is held, so it is cleared after the merged view.
+fn clear_lockfile_caches() {
+    if let Ok(mut cache) = PARSED_LOCKFILE_CACHE.lock() {
         cache.clear();
     }
     if let Ok(mut cache) = LEGACY_LOCKFILE_PATHS_CACHE.lock() {
         cache.clear();
     }
+    if let Ok(mut cache) = SINGLE_LOCKFILE_CACHE.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = ALL_LOCKFILES_CACHE.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = LOCKFILES_BY_PRECEDENCE_CACHE.lock() {
+        cache.clear();
+    }
 }
 
-pub const CURRENT_LOCKFILE_VERSION: u32 = 3;
+/// A shorter lockfile parses faster than a cache file is opened and read.
+const LOCKFILE_ENTRIES_CACHE_MIN_LEN: usize = 4096;
+
+/// Bump this when [`CachedEntries`] changes shape or [`LockfileEntries::parse`]
+/// changes what it returns. Each cache entry is also keyed by the build time,
+/// but Cargo does not rerun `build.rs` for an edit to this file alone, so a
+/// rebuilt dev binary can keep the build time of the one before it.
+const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 1;
+
+/// What a lockfile's text says on its own: its revision, each tool's entries,
+/// and the sections [`Lockfile::read`] reads after them. Nothing here depends
+/// on where the file is, on the settings, or on the registry, so two lockfiles
+/// with the same text have the same entries. [`Lockfile::read`] does the rest
+/// on every read: sidecar paths, backend names, the entries it warns about and
+/// ignores, and the checks on the revision.
+#[derive(Debug)]
+struct LockfileEntries {
+    /// The text holds no keys at all.
+    empty: bool,
+    lockfile_version: u32,
+    /// Each tool's entries, in the parser's order.
+    tools: Vec<(String, Vec<LockfileTool>)>,
+    /// Every top-level key other than the revision and the tools.
+    rest: toml::Table,
+}
+
+impl LockfileEntries {
+    /// The entries `content` parses to. Reading a lockfile that covers every
+    /// platform is mostly parsing its text and checking each entry, and every
+    /// command reads it, so the entries are kept in the cache directory, in a
+    /// file named by a hash of `content` and by this build of mise: a lockfile
+    /// that changed in any way names another file, so no edit can be answered
+    /// from an older parse, and another mise checks the text itself. Only
+    /// entries that parsed are kept, so a lockfile with an error reports it on
+    /// every read. `toml_err` turns a syntax error into the one to report.
+    fn of(content: &str, toml_err: impl FnOnce(toml::de::Error) -> Report) -> Result<Self> {
+        Self::of_under(&crate::dirs::CACHE.join("lockfiles"), content, toml_err)
+    }
+
+    /// [`Self::of`] with its cache entries in `cache_dir`.
+    fn of_under(
+        cache_dir: &Path,
+        content: &str,
+        toml_err: impl FnOnce(toml::de::Error) -> Report,
+    ) -> Result<Self> {
+        if content.len() < LOCKFILE_ENTRIES_CACHE_MIN_LEN {
+            return Ok(Self::parse(content, toml_err, false)?.0);
+        }
+        let hash = blake3::hash(content.as_bytes()).to_hex();
+        let name = format!("{hash}.entries.msgpack.z");
+        Self::of_in(&cache_dir.join(name), content, toml_err)
+    }
+
+    fn of_in(
+        cache_file: &Path,
+        content: &str,
+        toml_err: impl FnOnce(toml::de::Error) -> Report,
+    ) -> Result<Self> {
+        let cache = crate::cache::CacheManagerBuilder::new(cache_file)
+            .with_cache_key(format!(
+                "{LOCKFILE_ENTRIES_CACHE_REVISION}:{}",
+                crate::build_time::built_info::BUILT_TIME_UTC
+            ))
+            .with_positional_fields()
+            .build::<CachedEntries>();
+        if cache.has_fresh_value() {
+            match cache.get_cached().and_then(Self::try_from) {
+                Ok(entries) => return Ok(entries),
+                Err(err) => debug!("failed to read {}: {err:#}", display_path(cache_file)),
+            }
+        }
+        let (entries, graph_sources) = Self::parse(content, toml_err, true)?;
+        // A cache directory that cannot be written is not worth a warning on
+        // every prompt.
+        if let Err(err) = cache.write(&CachedEntries::new(&entries, graph_sources)) {
+            debug!("failed to write {}: {err:#}", display_path(cache_file));
+        }
+        Ok(entries)
+    }
+
+    /// Parses `content`. With `keep_graph_sources`, also returns the parsed
+    /// TOML of each entry that holds a dependency graph, in the order the
+    /// entries appear: a graph is not kept in the cache in its typed form, so
+    /// [`CachedEntries`] stores those entries as they were written.
+    fn parse(
+        content: &str,
+        toml_err: impl FnOnce(toml::de::Error) -> Report,
+        keep_graph_sources: bool,
+    ) -> Result<(Self, Vec<toml::Value>)> {
+        let mut table: toml::Table = toml::from_str(content).map_err(toml_err)?;
+        if table.is_empty() {
+            let entries = Self {
+                empty: true,
+                lockfile_version: 0,
+                tools: vec![],
+                rest: table,
+            };
+            return Ok((entries, vec![]));
+        }
+        let lockfile_version = table
+            .remove("lockfile_version")
+            .map(|value| value.try_into())
+            .transpose()?
+            .unwrap_or(0);
+        if lockfile_version > CURRENT_LOCKFILE_VERSION {
+            bail!(
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {CURRENT_LOCKFILE_VERSION}"
+            );
+        }
+        let tools_table = table
+            .remove("tools")
+            .map(into_table)
+            .transpose()?
+            .unwrap_or_default();
+        let mut graph_sources = vec![];
+        let mut tools = Vec::with_capacity(tools_table.len());
+        for (short, value) in tools_table {
+            let toml::Value::Array(arr) = value else {
+                bail!(
+                    "invalid lockfile format for tool {short}: expected array ([[tools.{short}]])"
+                );
+            };
+            let mut versions = Vec::with_capacity(arr.len());
+            for value in arr {
+                let holds_graph = value.get("aube").is_some() || value.get("uv").is_some();
+                let source = (keep_graph_sources && holds_graph).then(|| value.clone());
+                versions.push(LockfileTool::try_from(value)?);
+                graph_sources.extend(source);
+            }
+            tools.push((short, versions));
+        }
+        let entries = Self {
+            empty: false,
+            lockfile_version,
+            tools,
+            rest: table,
+        };
+        Ok((entries, graph_sources))
+    }
+}
+
+/// [`LockfileEntries`] as the cache file holds them. The `Cached*` types
+/// mirror the lockfile's own field for field, with nothing skipped or
+/// defaulted, because the cache has to return every field the parser set: the
+/// lockfile types' own serialization is the lockfile format, which leaves
+/// fields out. Each conversion names every field, so a field added to a
+/// lockfile type does not compile until it is added here.
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedEntries {
+    empty: bool,
+    lockfile_version: u32,
+    tools: Vec<(String, Vec<CachedToolEntry>)>,
+    rest: Vec<(String, CachedValue)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum CachedToolEntry {
+    Typed(CachedTool),
+    /// An entry with a dependency graph, as its parsed TOML: reading it back
+    /// runs the same [`LockfileTool::try_from`] the lockfile's text went
+    /// through.
+    Source(CachedValue),
+}
+
+/// A TOML value. The cache file names no fields, and `toml::Value` tells a
+/// date from a table by a field's name, so it is kept as this instead.
+#[derive(Clone, Serialize, Deserialize)]
+enum CachedValue {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    /// As TOML writes it.
+    Datetime(String),
+    Array(Vec<CachedValue>),
+    Table(Vec<(String, CachedValue)>),
+}
+
+impl From<&toml::Value> for CachedValue {
+    fn from(value: &toml::Value) -> Self {
+        match value {
+            toml::Value::String(s) => Self::String(s.clone()),
+            toml::Value::Integer(i) => Self::Integer(*i),
+            toml::Value::Float(f) => Self::Float(*f),
+            toml::Value::Boolean(b) => Self::Boolean(*b),
+            toml::Value::Datetime(date) => Self::Datetime(date.to_string()),
+            toml::Value::Array(array) => Self::Array(array.iter().map(Into::into).collect()),
+            toml::Value::Table(table) => Self::Table(cached_table(table)),
+        }
+    }
+}
+
+/// The value `cached` was made from. Not a `TryFrom`: `toml::Value::try_from`
+/// is toml's own function, which serializes its argument.
+fn value_from_cached(cached: CachedValue) -> Result<toml::Value> {
+    Ok(match cached {
+        CachedValue::String(s) => toml::Value::String(s),
+        CachedValue::Integer(i) => toml::Value::Integer(i),
+        CachedValue::Float(f) => toml::Value::Float(f),
+        CachedValue::Boolean(b) => toml::Value::Boolean(b),
+        CachedValue::Datetime(date) => toml::Value::Datetime(date.parse()?),
+        CachedValue::Array(array) => toml::Value::Array(
+            array
+                .into_iter()
+                .map(value_from_cached)
+                .collect::<Result<_>>()?,
+        ),
+        CachedValue::Table(table) => toml::Value::Table(table_from_cached(table)?),
+    })
+}
+
+fn cached_table(table: &toml::Table) -> Vec<(String, CachedValue)> {
+    table
+        .iter()
+        .map(|(key, value)| (key.clone(), value.into()))
+        .collect()
+}
+
+fn table_from_cached(table: Vec<(String, CachedValue)>) -> Result<toml::Table> {
+    table
+        .into_iter()
+        .map(|(key, value)| Ok((key, value_from_cached(value)?)))
+        .collect()
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedTool {
+    version: String,
+    backend: Option<String>,
+    specifiers: Vec<String>,
+    options: Vec<(String, String)>,
+    platforms: Vec<(String, CachedPlatform)>,
+    provenance_repository: Option<String>,
+    unsupported_platforms: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedPlatform {
+    install: Option<String>,
+    checksum: Option<String>,
+    checksum_source: Option<ChecksumSource>,
+    size: Option<u64>,
+    url: Option<String>,
+    url_api: Option<String>,
+    conda_deps: Option<Vec<String>>,
+    provenance: Option<CachedProvenance>,
+    provenance_verified: Option<bool>,
+    github_attestations: Option<GithubAttestationsStatus>,
+    signer: Option<String>,
+    attested_by: Option<String>,
+    repository_id: Option<String>,
+    repository_owner_id: Option<String>,
+    additional_artifacts: Vec<CachedArtifact>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedArtifact {
+    checksum: Option<String>,
+    checksum_source: Option<ChecksumSource>,
+    size: Option<u64>,
+    url: String,
+    url_api: Option<String>,
+    provenance: Option<CachedProvenance>,
+    provenance_verified: Option<bool>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum CachedProvenance {
+    Minisign,
+    Cosign,
+    Slsa(Option<String>),
+    GithubAttestations,
+}
+
+impl CachedEntries {
+    /// `graph_sources` is what [`LockfileEntries::parse`] returned with
+    /// `entries`: the parsed TOML of each entry that holds a graph, in order.
+    fn new(entries: &LockfileEntries, graph_sources: Vec<toml::Value>) -> Self {
+        let LockfileEntries {
+            empty,
+            lockfile_version,
+            tools,
+            rest,
+        } = entries;
+        let mut graph_sources = graph_sources.into_iter();
+        let tools = tools
+            .iter()
+            .map(|(short, versions)| {
+                let versions = versions
+                    .iter()
+                    .map(|tool| match CachedTool::without_graph(tool) {
+                        Some(tool) => CachedToolEntry::Typed(tool),
+                        None => CachedToolEntry::Source(
+                            (&graph_sources
+                                .next()
+                                .expect("an entry with a graph has its source"))
+                                .into(),
+                        ),
+                    })
+                    .collect();
+                (short.clone(), versions)
+            })
+            .collect();
+        Self {
+            empty: *empty,
+            lockfile_version: *lockfile_version,
+            tools,
+            rest: cached_table(rest),
+        }
+    }
+}
+
+impl TryFrom<CachedEntries> for LockfileEntries {
+    type Error = Report;
+    fn try_from(cached: CachedEntries) -> Result<Self> {
+        let CachedEntries {
+            empty,
+            lockfile_version,
+            tools,
+            rest,
+        } = cached;
+        let tools = tools
+            .into_iter()
+            .map(|(short, versions)| {
+                let versions = versions
+                    .into_iter()
+                    .map(|entry| match entry {
+                        CachedToolEntry::Typed(tool) => Ok(tool.into()),
+                        CachedToolEntry::Source(value) => {
+                            LockfileTool::try_from(value_from_cached(value)?)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((short, versions))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            empty,
+            lockfile_version,
+            tools,
+            rest: table_from_cached(rest)?,
+        })
+    }
+}
+
+impl CachedTool {
+    /// `None` for an entry that holds a dependency graph.
+    fn without_graph(tool: &LockfileTool) -> Option<Self> {
+        let LockfileTool {
+            version,
+            backend,
+            specifiers,
+            options,
+            platforms,
+            aube: None,
+            uv: None,
+            provenance,
+            unsupported_platforms,
+        } = tool
+        else {
+            return None;
+        };
+        Some(Self {
+            version: version.clone(),
+            backend: backend.clone(),
+            specifiers: specifiers.iter().cloned().collect(),
+            options: options.clone().into_iter().collect(),
+            platforms: platforms
+                .iter()
+                .map(|(platform, info)| (platform.clone(), info.into()))
+                .collect(),
+            provenance_repository: provenance.as_ref().map(|provenance| {
+                let PackageProvenance { repository } = provenance;
+                repository.clone()
+            }),
+            unsupported_platforms: unsupported_platforms.iter().cloned().collect(),
+        })
+    }
+}
+
+impl From<CachedTool> for LockfileTool {
+    fn from(cached: CachedTool) -> Self {
+        let CachedTool {
+            version,
+            backend,
+            specifiers,
+            options,
+            platforms,
+            provenance_repository,
+            unsupported_platforms,
+        } = cached;
+        Self {
+            version,
+            backend,
+            specifiers: specifiers.into_iter().collect(),
+            options: options.into_iter().collect(),
+            platforms: platforms
+                .into_iter()
+                .map(|(platform, info)| (platform, info.into()))
+                .collect(),
+            aube: None,
+            uv: None,
+            provenance: provenance_repository.map(|repository| PackageProvenance { repository }),
+            unsupported_platforms: unsupported_platforms.into_iter().collect(),
+        }
+    }
+}
+
+impl From<&PlatformInfo> for CachedPlatform {
+    fn from(info: &PlatformInfo) -> Self {
+        let PlatformInfo {
+            install,
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            // Set by a plugin that resolves a URL, never by a lockfile.
+            download_headers: _,
+            download_url: _,
+            download_url_api: _,
+            locked_download: _,
+            conda_deps,
+            provenance,
+            provenance_verified,
+            github_attestations,
+            signer,
+            attested_by,
+            repository_id,
+            repository_owner_id,
+            additional_artifacts,
+        } = info;
+        Self {
+            install: install.clone(),
+            checksum: checksum.clone(),
+            checksum_source: *checksum_source,
+            size: *size,
+            url: url.clone(),
+            url_api: url_api.clone(),
+            conda_deps: conda_deps.clone(),
+            provenance: provenance.as_ref().map(Into::into),
+            provenance_verified: *provenance_verified,
+            github_attestations: *github_attestations,
+            signer: signer.clone(),
+            attested_by: attested_by.clone(),
+            repository_id: repository_id.clone(),
+            repository_owner_id: repository_owner_id.clone(),
+            additional_artifacts: additional_artifacts.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<CachedPlatform> for PlatformInfo {
+    fn from(cached: CachedPlatform) -> Self {
+        let CachedPlatform {
+            install,
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            conda_deps,
+            provenance,
+            provenance_verified,
+            github_attestations,
+            signer,
+            attested_by,
+            repository_id,
+            repository_owner_id,
+            additional_artifacts,
+        } = cached;
+        Self {
+            install,
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            download_headers: None,
+            download_url: None,
+            download_url_api: None,
+            locked_download: None,
+            conda_deps,
+            provenance: provenance.map(Into::into),
+            provenance_verified,
+            github_attestations,
+            signer,
+            attested_by,
+            repository_id,
+            repository_owner_id,
+            additional_artifacts: additional_artifacts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&ArtifactInfo> for CachedArtifact {
+    fn from(artifact: &ArtifactInfo) -> Self {
+        let ArtifactInfo {
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            download_headers: _,
+            download_url: _,
+            download_url_api: _,
+            locked_download: _,
+            provenance,
+            provenance_verified,
+        } = artifact;
+        Self {
+            checksum: checksum.clone(),
+            checksum_source: *checksum_source,
+            size: *size,
+            url: url.clone(),
+            url_api: url_api.clone(),
+            provenance: provenance.as_ref().map(Into::into),
+            provenance_verified: *provenance_verified,
+        }
+    }
+}
+
+impl From<CachedArtifact> for ArtifactInfo {
+    fn from(cached: CachedArtifact) -> Self {
+        let CachedArtifact {
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            provenance,
+            provenance_verified,
+        } = cached;
+        Self {
+            checksum,
+            checksum_source,
+            size,
+            url,
+            url_api,
+            download_headers: None,
+            download_url: None,
+            download_url_api: None,
+            locked_download: None,
+            provenance: provenance.map(Into::into),
+            provenance_verified,
+        }
+    }
+}
+
+impl From<&ProvenanceType> for CachedProvenance {
+    fn from(provenance: &ProvenanceType) -> Self {
+        match provenance {
+            ProvenanceType::Minisign => Self::Minisign,
+            ProvenanceType::Cosign => Self::Cosign,
+            ProvenanceType::Slsa { url } => Self::Slsa(url.clone()),
+            ProvenanceType::GithubAttestations => Self::GithubAttestations,
+        }
+    }
+}
+
+impl From<CachedProvenance> for ProvenanceType {
+    fn from(cached: CachedProvenance) -> Self {
+        match cached {
+            CachedProvenance::Minisign => Self::Minisign,
+            CachedProvenance::Cosign => Self::Cosign,
+            CachedProvenance::Slsa(url) => Self::Slsa { url },
+            CachedProvenance::GithubAttestations => Self::GithubAttestations,
+        }
+    }
+}
+
+/// [`Lockfile::read`], parsing a file again only once it has changed. A
+/// symlinked lockfile is always read, since its target can change without the
+/// link's stamp changing.
+fn read_parsed_lockfile(path: &Path) -> Result<Arc<Lockfile>> {
+    read_parsed_lockfile_in(&PARSED_LOCKFILE_CACHE, path, |path| Lockfile::read(path))
+}
+
+/// Parsed lockfiles by path, with a count of the times the cache was cleared.
+/// A file is parsed outside the lock, so a parse that a clear overtook must not
+/// store its result: the file may have changed after it was read.
+#[derive(Default)]
+struct ParsedLockfiles {
+    clears: u64,
+    files: HashMap<PathBuf, (FileStamp, Arc<Lockfile>)>,
+}
+
+impl ParsedLockfiles {
+    fn clear(&mut self) {
+        self.clears += 1;
+        self.files.clear();
+    }
+}
+
+fn read_parsed_lockfile_in(
+    cache: &Mutex<ParsedLockfiles>,
+    path: &Path,
+    parse: impl FnOnce(&Path) -> Result<Lockfile>,
+) -> Result<Arc<Lockfile>> {
+    let (clears, cached) = {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.clears, cache.files.get(path).cloned())
+    };
+    let stamp = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| (meta.modified().ok(), meta.len()));
+    let Some(stamp) = stamp else {
+        return parse(path).map(Arc::new);
+    };
+    if let Some((_, lockfile)) = cached.filter(|(cached, _)| *cached == stamp) {
+        return Ok(lockfile);
+    }
+    let lockfile = Arc::new(parse(path)?);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.clears == clears {
+        cache
+            .files
+            .insert(path.to_path_buf(), (stamp, Arc::clone(&lockfile)));
+    }
+    Ok(lockfile)
+}
+
+pub const CURRENT_LOCKFILE_VERSION: u32 = 5;
 const FORGE_IDS_LOCKFILE_VERSION: u32 = 3;
+const PACKAGE_PROVENANCE_LOCKFILE_VERSION: u32 = 4;
+const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
     (1, jiff::civil::date(2026, 8, 23)),
     (2, jiff::civil::date(2026, 9, 13)),
     (3, jiff::civil::date(2026, 9, 27)),
+    (4, jiff::civil::date(2026, 11, 3)),
+    (5, jiff::civil::date(2026, 11, 28)),
 ];
+
+/// Whether `version` is outdated today, in local time. `utc_today` is the
+/// date in UTC, which costs nothing to get; `local_today` builds jiff's
+/// time-zone database, which costs more than every other lockfile lookup of a
+/// command. No time zone is a day from UTC, so the local date is only asked
+/// for when the day before and the day after `utc_today` disagree.
+fn outdated_lockfile_version_today(
+    version: u32,
+    utc_today: jiff::civil::Date,
+    local_today: impl FnOnce() -> jiff::civil::Date,
+) -> bool {
+    match (utc_today.yesterday(), utc_today.tomorrow()) {
+        (Ok(earliest), Ok(latest))
+            if outdated_lockfile_version(version, earliest)
+                == outdated_lockfile_version(version, latest) =>
+        {
+            outdated_lockfile_version(version, latest)
+        }
+        _ => outdated_lockfile_version(version, local_today()),
+    }
+}
 
 fn outdated_lockfile_version(version: u32, today: jiff::civil::Date) -> bool {
     LOCKFILE_VERSION_DATES
@@ -115,7 +853,6 @@ pub fn warn_outdated_lockfiles(config: &Config) {
         return;
     }
     let monorepo_root = config.monorepo_lockfile_root();
-    let today = jiff::Zoned::now().date();
     let mut targets = HashMap::new();
     let mut roots = HashSet::new();
     for (path, cf) in &config.config_files {
@@ -145,18 +882,14 @@ pub fn warn_outdated_lockfiles(config: &Config) {
                     "add a matching config and run `mise lock --upgrade`, or remove the lockfile if no longer needed"
                 }
             };
-            warn_outdated_lockfile(&candidate, today, remedy);
+            warn_outdated_lockfile(&candidate, remedy);
         }
     }
     for candidate in &discovery.legacy_lockfiles {
         if !seen.insert(candidate.clone()) || !candidate.exists() {
             continue;
         }
-        warn_outdated_lockfile(
-            candidate,
-            today,
-            "run `mise lock --upgrade` at the monorepo root",
-        );
+        warn_outdated_lockfile(candidate, "run `mise lock --upgrade` at the monorepo root");
     }
 }
 
@@ -171,19 +904,56 @@ pub fn suppress_outdated_lockfile_warning(config: &Config) {
         .store(true, Ordering::Relaxed);
 }
 
-fn warn_outdated_lockfile(path: &Path, today: jiff::civil::Date, remedy: &str) {
-    if let Ok(lockfile) = Lockfile::read(path)
-        && outdated_lockfile_version(lockfile.lockfile_version(), today)
+fn warn_outdated_lockfile(path: &Path, remedy: &str) {
+    if let Ok(version) = lockfile_version_at(path)
+        // A current-format lockfile can never be outdated, so don't read the
+        // clock for it.
+        && LOCKFILE_VERSION_DATES
+            .iter()
+            .any(|&(bumped_version, _)| bumped_version > version)
+        && outdated_lockfile_version_today(
+            version,
+            jiff::Timestamp::now()
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .date(),
+            || jiff::ZonedDateTime::now().date(),
+        )
     {
         warn_once!(
-            "{} uses old lockfile format version {}; {remedy}",
-            display_path(path),
-            lockfile.lockfile_version()
+            "{} uses old lockfile format version {version}; {remedy}",
+            display_path(path)
         );
     }
 }
 
-fn active_lockfile_paths_in_dir(root: &Path) -> Vec<PathBuf> {
+/// The format version of the lockfile at `path`, as [`Lockfile::read`] reads
+/// it, without parsing its tools. TOML puts top-level keys before the first
+/// table header, so the text before that header is parsed alone. When it does
+/// not parse on its own (the cut fell inside a multi-line value) or does not
+/// set the version, the whole lockfile is read instead.
+fn lockfile_version_at(path: &Path) -> Result<u32> {
+    // `Lockfile::read` decides what a path that is not a file holds.
+    if path.is_file() {
+        let content = file::read_config_to_string(path)?;
+        let mut header = content.len();
+        let mut offset = 0;
+        for line in content.split_inclusive('\n') {
+            if line.trim_start().starts_with('[') {
+                header = offset;
+                break;
+            }
+            offset += line.len();
+        }
+        if let Ok(mut table) = toml::from_str::<toml::Table>(&content[..header])
+            && let Some(version) = table.remove("lockfile_version")
+        {
+            return Ok(version.try_into()?);
+        }
+    }
+    Ok(Lockfile::read(path)?.lockfile_version())
+}
+
+pub(crate) fn active_lockfile_paths_in_dir(root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for env_name in env::MISE_ENV.iter().chain(env::AUTO_ENV_NAMES.iter().rev()) {
         paths.push(root.join(format!("mise.{env_name}.local.lock")));
@@ -225,10 +995,23 @@ impl AubeLock {
         })
     }
 
+    /// The sidecar text as it was read, which its digest in `mise.lock`
+    /// covers. Never hand this to aube: see [`Self::to_install_yaml`].
     pub(crate) fn to_yaml(&self) -> Result<String> {
         if !self.graph_text.is_empty() {
             return Ok(self.graph_text.clone());
         }
+        self.to_install_yaml()
+    }
+
+    /// The graph for aube to install: `graph` serialized again, never
+    /// `graph_text`. Every check on a graph reads `graph`, mise's own parse
+    /// of the text, while aube parses YAML by other rules (U+0085, U+2028 and
+    /// U+2029 end a line, and so a comment, in its YAML 1.1 parser; its fast
+    /// path splits lines on `\n` alone), so the original text can be a
+    /// different graph to aube. The serializer escapes those characters in
+    /// strings, so aube reads back the graph that was checked.
+    pub(crate) fn to_install_yaml(&self) -> Result<String> {
         let value = toml_to_yaml(toml::Value::Table(self.graph.clone()));
         Ok(yaml::to_string(&value)?)
     }
@@ -358,6 +1141,20 @@ pub struct Lockfile {
     /// Basename includes version+build (e.g., "ncurses-6.4-h7ea286d_0")
     #[serde(skip)]
     conda_packages: BTreeMap<String, BTreeMap<String, CondaPackageInfo>>,
+    /// The repository each npm package, by its backend, stays pinned to after
+    /// pruning removed every entry that named it: a version locked again at a
+    /// release from before the package published provenance keeps no pin of
+    /// its own, and the next upgrade is still checked against this one. No
+    /// request resolves to it. See [`record_dropped_package_pins`].
+    #[serde(skip)]
+    package_pins: BTreeMap<String, PackageProvenance>,
+    /// The repositories an npm package's entries pinned it to when they
+    /// disagreed and `mise lock` replaced them, by backend. A version with no
+    /// entry of its own has no repository to be checked against while this
+    /// is recorded, so installing it is refused, as the entries refused it.
+    /// No request resolves to it. See [`Lockfile::package_entries`].
+    #[serde(skip)]
+    package_pin_conflicts: BTreeMap<String, BTreeSet<String>>,
     /// Revision of the source lockfile for each entry in a merged lookup.
     #[serde(skip)]
     entry_lockfile_versions: BTreeMap<LockfileEntryKey, u32>,
@@ -382,6 +1179,26 @@ pub struct LockfileTool {
     pub aube: Option<GraphRef<AubeLock>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub uv: Option<GraphRef<UvLock>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub provenance: Option<PackageProvenance>,
+    /// Platforms `mise lock` tried and the backend has no build of this
+    /// version for. Recording them lets `mise lock --check` tell such a
+    /// platform from an entry that went missing. A platform is never both
+    /// listed here and in `platforms`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
+    pub unsupported_platforms: BTreeSet<String>,
+}
+
+/// The source repository an `npm:` tool's package was built from, as the
+/// Sigstore provenance npm published for it showed when it was installed with
+/// `npm.provenance` on. A later install must show the same repository, so a
+/// release published from somewhere else is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageProvenance {
+    /// The repository qualified by its forge: `github.com/owner/repo` or
+    /// `gitlab.com/group/project`. The forge fixes the OIDC issuer.
+    pub repository: String,
 }
 
 /// A native dependency sidecar directory a lockfile entry refers to.
@@ -458,6 +1275,8 @@ impl Default for Lockfile {
             generated_header_url: None,
             tools: BTreeMap::new(),
             conda_packages: BTreeMap::new(),
+            package_pins: BTreeMap::new(),
+            package_pin_conflicts: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
         }
@@ -669,6 +1488,125 @@ fn checksum_changed(old: Option<&str>, new: Option<&str>) -> bool {
     }
 }
 
+/// `platform_info`, a record resolved again, merged with `existing`, the one
+/// the lockfile has: new values are preferred where present. When the URL
+/// changes, the existing checksum, size and API URL are dropped: those fields
+/// describe a specific artifact and are stale once the URL points elsewhere.
+fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> PlatformInfo {
+    let url_changed =
+        platform_info.url.is_some() && existing.url.is_some() && platform_info.url != existing.url;
+    let install_changed =
+        platform_info.install.is_some() && platform_info.install != existing.install;
+    let source_to_url = platform_info.url.is_some()
+        && platform_info.install.is_none()
+        && existing.install.as_deref() == Some("source");
+    let preserve_artifact_fields = !url_changed && !install_changed && !source_to_url;
+    // Provenance vouches for the bytes the checksum names, not for the
+    // URL: other bytes under the same URL do not inherit it.
+    let same_bytes = !checksum_changed(
+        existing.checksum.as_deref(),
+        platform_info.checksum.as_deref(),
+    );
+    let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
+        merge_provenance_state(
+            platform_info.provenance.clone(),
+            platform_info.provenance_verified,
+            existing.provenance.clone(),
+            existing.provenance_verified,
+        )
+    } else {
+        (
+            platform_info.provenance.clone(),
+            platform_info.provenance_verified,
+        )
+    };
+    PlatformInfo {
+        download_headers: None,
+        download_url: None,
+        download_url_api: None,
+        locked_download: None,
+        install: platform_info.install.or_else(|| {
+            if platform_info.url.is_some() {
+                None
+            } else {
+                existing.install.clone()
+            }
+        }),
+        // The source follows whichever checksum is kept, and a
+        // checksum both sides hold stays unmarked if either is.
+        checksum_source: if platform_info.checksum.is_some() {
+            same_checksum_source(
+                &platform_info.checksum,
+                platform_info.checksum_source,
+                &existing.checksum,
+                existing.checksum_source,
+            )
+            .filter(|_| preserve_artifact_fields)
+            .unwrap_or(platform_info.checksum_source)
+        } else if preserve_artifact_fields {
+            existing.checksum_source
+        } else {
+            None
+        },
+        checksum: platform_info.checksum.or_else(|| {
+            if preserve_artifact_fields {
+                existing.checksum.clone()
+            } else {
+                None
+            }
+        }),
+        size: platform_info.size.or(if preserve_artifact_fields {
+            existing.size
+        } else {
+            None
+        }),
+        url: platform_info.url.or_else(|| {
+            if preserve_artifact_fields {
+                existing.url.clone()
+            } else {
+                None
+            }
+        }),
+        url_api: platform_info.url_api.or_else(|| {
+            if preserve_artifact_fields {
+                existing.url_api.clone()
+            } else {
+                None
+            }
+        }),
+        // For dependency lists, always use the new value - None means "no dependencies"
+        // rather than "not computed", so we shouldn't preserve stale deps
+        conda_deps: platform_info.conda_deps,
+        provenance,
+        provenance_verified,
+        github_attestations: None,
+        attested_by: if platform_info.signer.is_some() {
+            platform_info.attested_by
+        } else {
+            existing.attested_by.clone()
+        },
+        repository_id: if platform_info.signer.is_some() {
+            platform_info.repository_id
+        } else {
+            existing.repository_id.clone()
+        },
+        repository_owner_id: if platform_info.signer.is_some() {
+            platform_info.repository_owner_id
+        } else {
+            existing.repository_owner_id.clone()
+        },
+        signer: platform_info.signer.or_else(|| existing.signer.clone()),
+        additional_artifacts: if preserve_artifact_fields {
+            merge_additional_artifacts(
+                &platform_info.additional_artifacts,
+                &existing.additional_artifacts,
+            )
+        } else {
+            platform_info.additional_artifacts
+        },
+    }
+}
+
 fn merge_provenance_state(
     current: Option<ProvenanceType>,
     current_verified: Option<bool>,
@@ -699,6 +1637,19 @@ pub struct ArtifactInfo {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_api: Option<String>,
+    /// Request headers `url` needs, as [`PlatformInfo::download_headers`]: used
+    /// only to download the artifact for its checksum; never written.
+    #[serde(skip)]
+    pub download_headers: Option<DownloadHeaders>,
+    /// `url` and `url_api` with the logins they are recorded without, as
+    /// [`PlatformInfo::download_url`] and [`PlatformInfo::download_url_api`].
+    #[serde(skip)]
+    pub download_url: Option<LoginUrl>,
+    #[serde(skip)]
+    pub download_url_api: Option<LoginUrl>,
+    /// As [`PlatformInfo::locked_download`], for this artifact.
+    #[serde(skip)]
+    pub locked_download: Option<LockedDownload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<ProvenanceType>,
     /// Opaque legacy metadata, preserved only to avoid churn with older clients.
@@ -709,6 +1660,11 @@ pub struct ArtifactInfo {
 impl ArtifactInfo {
     pub(crate) fn has_checksum_and_provenance(&self) -> bool {
         self.checksum.is_some() && self.provenance.is_some()
+    }
+
+    /// See [`PlatformInfo::has_vouched_checksum`].
+    pub(crate) fn has_vouched_checksum(&self) -> bool {
+        self.checksum.is_some() && !self.url.is_empty()
     }
 
     fn merge_with(&self, other: &ArtifactInfo) -> ArtifactInfo {
@@ -753,6 +1709,10 @@ impl ArtifactInfo {
             size: self.size.or(other.size),
             url: self.url.clone(),
             url_api: self.url_api.clone().or_else(|| other.url_api.clone()),
+            download_headers: None,
+            download_url: None,
+            download_url_api: None,
+            locked_download: None,
             provenance,
             provenance_verified,
         }
@@ -777,6 +1737,143 @@ fn merge_additional_artifacts(
     merged
 }
 
+/// A URL `mise lock` downloads an artifact from in place of the one
+/// `mise.lock` records: one that holds a login `mise.lock` leaves out, or the
+/// URL the install downloads the artifact from. Its `Debug` output leaves the
+/// login out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginUrl(String);
+
+impl LoginUrl {
+    /// `url`, when it holds a login.
+    pub(crate) fn of(url: &str) -> Option<Self> {
+        (crate::backend::static_helpers::lock_url(url) != url).then(|| Self(url.to_string()))
+    }
+
+    /// `url`, with or without a login.
+    pub(crate) fn new(url: &str) -> Self {
+        Self(url.to_string())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Request headers an artifact is downloaded with, and the downloader that
+/// sends them, the one its install uses, so `mise lock` fetches the artifact
+/// as the install does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadHeaders {
+    /// Sent by mise's HTTP client, as an http or forge backend install sends
+    /// them: `headers_forward` rules apply, and credentials (headers and a
+    /// login) are dropped when a URL replacement or redirect changes the host.
+    Client(reqwest::header::HeaderMap),
+    /// A vfox plugin's `PreInstall` headers, sent by the vfox downloader only
+    /// to the origin of the plugin's URL, as a vfox install sends them.
+    Plugin(reqwest::header::HeaderMap),
+}
+
+impl std::fmt::Debug for LoginUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LoginUrl")
+            .field(&crate::backend::static_helpers::lock_url(&self.0))
+            .finish()
+    }
+}
+
+/// What a locked install downloads for an artifact whose install sent a login
+/// the release gave ([`PlatformInfo::locked_download`]): the release asset's
+/// `url` and `url_api` with only the logins of the `api_url` and `url`
+/// options, and the `forge` and `api_url` that select the token sent with
+/// them. Nothing is requested until the lockfile update writes the entry
+/// ([`crate::backend::github::locked_download_request`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedDownload {
+    /// The release asset's name, for the error.
+    pub(crate) name: String,
+    pub(crate) url: LoginUrl,
+    /// Empty when the asset has no API URL.
+    pub(crate) url_api: LoginUrl,
+    pub(crate) api_url: LoginUrl,
+    pub(crate) forge: crate::backend::backend_type::BackendType,
+}
+
+/// Before the entry `info` of `short@version` is written: make the download a
+/// locked install of it makes, for each artifact whose install sent a login
+/// the release gave ([`PlatformInfo::locked_download`]). The bytes must match
+/// the checksum the install pinned; an artifact with no strong pin is pinned
+/// by the sha256 of what the download served. When the download fails, the
+/// entry is not written: a locked install could not fetch the URL it records.
+/// The tool is installed by then, so the error says so.
+pub(crate) async fn check_locked_downloads(
+    short: &str,
+    version: &str,
+    info: &mut PlatformInfo,
+) -> Result<()> {
+    let artifacts = std::iter::once((
+        &mut info.locked_download,
+        &mut info.checksum,
+        &mut info.checksum_source,
+    ))
+    .chain(info.additional_artifacts.iter_mut().map(|artifact| {
+        (
+            &mut artifact.locked_download,
+            &mut artifact.checksum,
+            &mut artifact.checksum_source,
+        )
+    }));
+    for (download, checksum, checksum_source) in artifacts {
+        let Some(download) = download.take() else {
+            continue;
+        };
+        locked_download_checksum(&download, checksum, checksum_source)
+            .await
+            .wrap_err_with(|| {
+                format!("{short}@{version} is installed, but mise.lock was not updated for it")
+            })?;
+    }
+    Ok(())
+}
+
+/// Download `download` and check it against `checksum`, which becomes its
+/// sha256 when it is missing, md5 or sha1, or names no algorithm mise checks.
+async fn locked_download_checksum(
+    download: &LockedDownload,
+    checksum: &mut Option<String>,
+    checksum_source: &mut Option<ChecksumSource>,
+) -> Result<()> {
+    // Before the request: finding a forge token can refresh it over the
+    // network.
+    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    let (url, headers) = crate::backend::github::locked_download_request(download).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("artifact");
+    let fetched = async {
+        crate::http::HTTP
+            .download_file_with_headers(&url, &path, &headers, None)
+            .await?;
+        if let Some((algorithm, hash)) = checksum.as_deref().and_then(|c| c.split_once(':')) {
+            crate::hash::ensure_checksum(&path, hash, None, algorithm)?;
+        }
+        eyre::Ok(())
+    };
+    fetched
+        .await
+        .wrap_err_with(|| crate::backend::github::lost_login_error(&download.name, &url))?;
+    if !checksum
+        .as_deref()
+        .is_some_and(crate::backend::static_helpers::is_strong_pin)
+    {
+        *checksum = Some(format!(
+            "sha256:{}",
+            crate::hash::file_hash_sha256(&path, None)?
+        ));
+        *checksum_source = None;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
 pub struct PlatformInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -793,10 +1890,28 @@ pub struct PlatformInfo {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_api: Option<String>,
-    /// Request headers `url` needs, from the plugin that resolved it. Used
+    /// Request headers `url` needs, from the backend that resolved it. Used
     /// only to download the artifact for its checksum; never written.
     #[serde(skip)]
-    pub download_headers: Option<reqwest::header::HeaderMap>,
+    pub download_headers: Option<DownloadHeaders>,
+    /// `url` with the login it is recorded without, from the config that
+    /// resolved it, or the URL the install downloads the artifact from instead
+    /// (a forge on a custom API downloads from `url_api`). Used only to
+    /// download the artifact for its checksum; never written.
+    #[serde(skip)]
+    pub download_url: Option<LoginUrl>,
+    /// `url_api` with the login it is recorded without, as `download_url` is
+    /// for `url`: a login only the configured API URL holds. Used only to
+    /// download the artifact for its checksum; never written.
+    #[serde(skip)]
+    pub download_url_api: Option<LoginUrl>,
+    /// Set by an install that downloaded the artifact through a login the
+    /// release gave, which `mise.lock` does not record and no config puts
+    /// back: the download a locked install of the entry makes instead. The
+    /// lockfile update makes it before it writes the entry
+    /// ([`check_locked_downloads`]). Never written.
+    #[serde(skip)]
+    pub locked_download: Option<LockedDownload>,
     /// References to conda packages in the shared conda-packages section (by basename)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conda_deps: Option<Vec<String>>,
@@ -866,14 +1981,22 @@ impl PlatformInfo {
     }
 
     /// Whether both describe the same persisted data. Ignores `size`, which is
-    /// read from existing lockfiles but never written, and `download_headers`.
-    pub(crate) fn same_persisted_data(&self, other: &PlatformInfo) -> bool {
+    /// read from existing lockfiles but never written, `download_headers`,
+    /// `download_url`, `download_url_api` and `locked_download`.
+    pub fn same_persisted_data(&self, other: &PlatformInfo) -> bool {
         fn persisted(info: &PlatformInfo) -> PlatformInfo {
             let mut info = info.clone();
             info.size = None;
             info.download_headers = None;
+            info.download_url = None;
+            info.download_url_api = None;
+            info.locked_download = None;
             for artifact in &mut info.additional_artifacts {
                 artifact.size = None;
+                artifact.download_headers = None;
+                artifact.download_url = None;
+                artifact.download_url_api = None;
+                artifact.locked_download = None;
             }
             info
         }
@@ -894,6 +2017,9 @@ impl PlatformInfo {
             url: None,
             url_api: None,
             download_headers: None,
+            download_url: None,
+            download_url_api: None,
+            locked_download: None,
             provenance: None,
             provenance_verified: None,
             github_attestations: None,
@@ -909,6 +2035,15 @@ impl PlatformInfo {
     /// True when the lockfile has checksum-backed, successfully verified provenance.
     pub(crate) fn has_checksum_and_provenance(&self) -> bool {
         self.checksum.is_some() && self.provenance.is_some()
+    }
+
+    /// True when the checksum may stand in for verifying the download again:
+    /// the entry still has the URL it was recorded with. A checksum without
+    /// one ([`Self::is_pinned_without_url`]) pins the bytes, but a lockfile
+    /// that is not trusted does not get to say they were verified, so an
+    /// install checks them as it would with no lockfile.
+    pub(crate) fn has_vouched_checksum(&self) -> bool {
+        self.checksum.is_some() && self.url.is_some()
     }
 
     /// True for an entry that pins the artifact by checksum alone, which is
@@ -1007,6 +2142,9 @@ impl PlatformInfo {
         };
         PlatformInfo {
             download_headers: None,
+            download_url: None,
+            download_url_api: None,
+            locked_download: None,
             install: self.install.clone().or_else(|| {
                 if self.url.is_some() {
                     None
@@ -1055,6 +2193,28 @@ impl PlatformInfo {
     }
 }
 
+/// A lockfile table being taken apart key by key. An entry has a handful of
+/// keys and its reader asks for every key it knows, most of them absent, so
+/// comparing the names in order is cheaper than hashing each one asked for.
+struct Fields(Vec<(String, toml::Value)>);
+
+impl From<toml::Table> for Fields {
+    fn from(table: toml::Table) -> Self {
+        Self(table.into_iter().collect())
+    }
+}
+
+impl Fields {
+    fn remove(&mut self, key: &str) -> Option<toml::Value> {
+        let index = self.0.iter().position(|(name, _)| name == key)?;
+        Some(self.0.remove(index).1)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(name, _)| name == key)
+    }
+}
+
 impl TryFrom<toml::Value> for PlatformInfo {
     type Error = Report;
     fn try_from(value: toml::Value) -> Result<Self> {
@@ -1063,7 +2223,8 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 checksum: Some(checksum),
                 ..Default::default()
             }),
-            toml::Value::Table(mut t) => {
+            toml::Value::Table(t) => {
+                let mut t = Fields::from(t);
                 let install = match t.remove("install") {
                     Some(toml::Value::String(s)) if s == "source" => Some(s),
                     Some(toml::Value::String(s)) => {
@@ -1207,6 +2368,9 @@ impl TryFrom<toml::Value> for PlatformInfo {
                 };
                 Ok(PlatformInfo {
                     download_headers: None,
+                    download_url: None,
+                    download_url_api: None,
+                    locked_download: None,
                     install,
                     checksum,
                     checksum_source,
@@ -1400,7 +2564,11 @@ impl TryFrom<toml::Value> for CondaPackageInfo {
                     Some(toml::Value::String(s)) => Some(s),
                     _ => None,
                 };
-                Ok(CondaPackageInfo { url, checksum })
+                Ok(CondaPackageInfo {
+                    url,
+                    checksum,
+                    computed: false,
+                })
             }
             _ => bail!("unsupported conda package info format"),
         }
@@ -1450,6 +2618,12 @@ impl Lockfile {
 
     pub fn tools_for(&self, short: &str) -> Option<&Vec<LockfileTool>> {
         self.tool_key(short).and_then(|key| self.tools.get(key))
+    }
+
+    /// The backend this lockfile locks `short` under; see [`locked_backend`].
+    pub fn locked_backend(&self, short: &str, version: Option<&str>) -> Option<String> {
+        let entries = self.tools_for(short)?.iter().collect::<Vec<_>>();
+        locked_backend(&entries, version)
     }
 
     /// The version and recorded backend of each of `short`'s entries that
@@ -1505,9 +2679,14 @@ impl Lockfile {
             entry.backend.as_deref() == Some(from) && versions.contains(&entry.version)
         }) {
             if let Some(backend) = to(&entry.version) {
+                // Only artifacts count: a platform the new backend also has no
+                // build for is not a failed switch. The relock still tries the
+                // marked platforms, which are among the lockfile's platforms.
                 let had_platforms = entry.platforms.values().any(|p| !p.is_empty());
                 entry.backend = Some(backend.clone());
                 entry.platforms.clear();
+                // The old backend having no build says nothing about the new one.
+                entry.unsupported_platforms.clear();
                 // Dependency graphs are recorded per backend too.
                 entry.aube = None;
                 entry.uv = None;
@@ -1515,6 +2694,20 @@ impl Lockfile {
             }
         }
         moved
+    }
+
+    /// Drop `specifier` from the entries of `short` locked with `options`.
+    pub fn unbind_request(
+        &mut self,
+        short: &str,
+        specifier: &str,
+        options: &BTreeMap<String, String>,
+    ) {
+        if let Some(tools) = self.tools_for_mut(short) {
+            for tool in tools.iter_mut().filter(|tool| &tool.options == options) {
+                tool.specifiers.remove(specifier);
+            }
+        }
     }
 
     pub fn bind_request(
@@ -1562,30 +2755,20 @@ impl Lockfile {
         let content = file::read_config_to_string(path)?;
         let generated_header_url = existing_lockfile_doc_url(&content);
         // Named by the link, not its target: the link decides whether to quote.
-        let mut table: toml::Table = toml::from_str(&content).map_err(|err| {
+        let LockfileEntries {
+            empty,
+            lockfile_version,
+            tools,
+            rest: mut table,
+        } = LockfileEntries::of(&content, |err| {
             crate::config::config_file::diagnostic::hide_linked_source(err, &content, link)
         })?;
-        if table.is_empty() {
+        if empty {
             return Ok(Lockfile {
                 generated_header_url,
                 ..Default::default()
             });
         }
-        let lockfile_version = table
-            .remove("lockfile_version")
-            .map(|value| value.try_into())
-            .transpose()?
-            .unwrap_or(0);
-        if lockfile_version > CURRENT_LOCKFILE_VERSION {
-            bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {CURRENT_LOCKFILE_VERSION}"
-            );
-        }
-
-        let tools: toml::Table = table
-            .remove("tools")
-            .unwrap_or(toml::Table::new().into())
-            .try_into()?;
 
         let mut lockfile = Lockfile {
             lockfile_version,
@@ -1593,16 +2776,7 @@ impl Lockfile {
             ..Default::default()
         };
 
-        for (short, value) in tools {
-            let versions = match value {
-                toml::Value::Array(arr) => arr
-                    .into_iter()
-                    .map(LockfileTool::try_from)
-                    .collect::<Result<Vec<_>>>()?,
-                _ => bail!(
-                    "invalid lockfile format for tool {short}: expected array ([[tools.{short}]])"
-                ),
-            };
+        for (short, versions) in tools {
             let versions = versions
                 .into_iter()
                 .map(|mut entry| -> Result<_> {
@@ -1671,6 +2845,35 @@ impl Lockfile {
             );
         }
 
+        if lockfile_version < PACKAGE_PROVENANCE_LOCKFILE_VERSION
+            && lockfile
+                .tools
+                .values()
+                .flatten()
+                .any(|tool| tool.provenance.is_some())
+        {
+            bail!(
+                "npm package provenance requires lockfile revision {PACKAGE_PROVENANCE_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+            );
+        }
+
+        if let Some(package_pins) = table.remove("package-pins") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pins require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pins = package_pins.try_into()?;
+        }
+        if let Some(conflicts) = table.remove("package-pin-conflicts") {
+            if lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION {
+                bail!(
+                    "npm package pin conflicts require lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; run `mise lock --upgrade`"
+                );
+            }
+            lockfile.package_pin_conflicts = conflicts.try_into()?;
+        }
+
         if lockfile_version < 2
             && lockfile
                 .tools
@@ -1716,6 +2919,21 @@ impl Lockfile {
 
     pub fn prepare_write(&self, path: &Path) -> Result<Option<PreparedWrite>> {
         self.ensure_no_credential_queries()?;
+        // Checked before the lockfile's own link is followed: below a directory link that leaves
+        // the project, a lockfile that is itself a link to a file beside it stays in its own
+        // directory and would pass the check on that link.
+        if let Some(project) =
+            crate::config::config_file::config_root::linked_lockfile_project(path)
+            && leads_out_of(path, &project)
+            && !project_vouches_for_linked_lockfile(path, &project)
+        {
+            bail!(
+                "refusing to write lockfile {}: it is reached through a symlink inside {}, which leads out of that project, and a link out is only followed for global config, or for trusted config outside safe mode. Run `mise trust` in {} if the link is yours",
+                display_path_escaped(path),
+                display_path_escaped(&project),
+                display_path_escaped(&project)
+            );
+        }
         // Resolve the lockfile target before choosing sidecar locations and pointers.
         let mut source_symlink = None;
         let target = if path.is_symlink() {
@@ -1732,8 +2950,8 @@ impl Lockfile {
                     if !may_write_through_symlink(&link, &link_target) {
                         bail!(
                             "refusing to write lockfile {} through its symlink to {}: a link out of the lockfile's directory is only followed for global config, or for trusted config outside safe mode",
-                            display_path(path),
-                            display_path(&link_target)
+                            display_path_escaped(path),
+                            display_path_escaped(&link_target)
                         );
                     }
                     source_symlink = Some(link);
@@ -1775,6 +2993,53 @@ impl Lockfile {
             );
         }
 
+        if self.lockfile_version < PACKAGE_PROVENANCE_LOCKFILE_VERSION
+            && self
+                .tools
+                .values()
+                .flatten()
+                .any(|tool| tool.provenance.is_some())
+        {
+            // npm provenance is verified by default, so most lockfiles that hit
+            // this never asked for a pin; only the paranoid category warns.
+            let message = format!(
+                "npm package provenance requires lockfile revision {PACKAGE_PROVENANCE_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade`, then `mise install --force` to verify and record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+
+        let package_pins = self.package_pins_to_write();
+        let package_pin_conflicts = self.package_pin_conflicts_to_write();
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            let message = format!(
+                "recording that an npm package's pins disagree requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+        if self.lockfile_version < PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            let message = format!(
+                "keeping an npm package's pin after its pinned entries are pruned requires lockfile revision {PACKAGE_PINS_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to record it",
+                self.lockfile_version
+            );
+            if Settings::get().paranoid.provenance() {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+
         if self.lockfile_version > 0 {
             lockfile.insert(
                 "lockfile_version".to_string(),
@@ -1796,7 +3061,13 @@ impl Lockfile {
                 let mut platform_table = toml::Table::new();
                 for (basename, info) in packages {
                     let mut pkg_table = toml::Table::new();
-                    pkg_table.insert("url".to_string(), info.url.clone().into());
+                    // A locked conda install takes the login back from the
+                    // configured channel, so none is recorded, including in
+                    // an entry kept from an earlier lockfile.
+                    pkg_table.insert(
+                        "url".to_string(),
+                        crate::backend::static_helpers::lock_url(&info.url).into(),
+                    );
                     if let Some(checksum) = &info.checksum {
                         pkg_table.insert("checksum".to_string(), checksum.clone().into());
                     }
@@ -1805,6 +3076,21 @@ impl Lockfile {
                 conda_packages.insert(platform.clone(), platform_table.into());
             }
             lockfile.insert("conda-packages".to_string(), conda_packages.into());
+        }
+
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION && !package_pins.is_empty() {
+            lockfile.insert(
+                "package-pins".to_string(),
+                toml::Value::try_from(package_pins)?,
+            );
+        }
+        if self.lockfile_version >= PACKAGE_PINS_LOCKFILE_VERSION
+            && !package_pin_conflicts.is_empty()
+        {
+            lockfile.insert(
+                "package-pin-conflicts".to_string(),
+                toml::Value::try_from(package_pin_conflicts)?,
+            );
         }
 
         // Write tools section
@@ -1859,6 +3145,9 @@ impl Lockfile {
                             platform.repository_id = None;
                             platform.repository_owner_id = None;
                         }
+                    }
+                    if self.lockfile_version < PACKAGE_PROVENANCE_LOCKFILE_VERSION {
+                        version.provenance = None;
                     }
                     let mut value = version.into_toml_value(self.lockfile_version > 0);
                     if let Some(uv) = uv {
@@ -1979,7 +3268,7 @@ impl Lockfile {
         let mut platforms = BTreeSet::new();
         for tools in self.tools.values() {
             for tool in tools {
-                for platform_key in tool.platforms.keys() {
+                for platform_key in tool.platforms.keys().chain(&tool.unsupported_platforms) {
                     platforms.insert(platform_key.clone());
                 }
             }
@@ -1989,14 +3278,18 @@ impl Lockfile {
 
     pub fn retain_graph_entries(&mut self, mut keep: impl FnMut(&str, &LockfileTool) -> bool) {
         for (short, entries) in &mut self.tools {
+            let previous = entries.clone();
             entries
                 .retain(|entry| (entry.uv.is_none() && entry.aube.is_none()) || keep(short, entry));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
     /// Drop unbound (no specifiers) entries that a bound entry of the same
     /// version and backend supersedes. An unbound entry with platform data the
-    /// bound entry lacks or records differently (checksum, URL) is kept, as is any unbound entry with no bound sibling.
+    /// bound entry lacks or records differently (checksum, URL), or with an
+    /// `unsupported_platforms` entry the bound entry does not account for, is
+    /// kept, as is any unbound entry with no bound sibling.
     /// `in_scope` limits the pruning to tools the caller resolved.
     pub fn retain_unsuperseded_unbound_entries(
         &mut self,
@@ -2017,14 +3310,20 @@ impl Lockfile {
                                     .get(key)
                                     .is_some_and(|b| b.same_persisted_data(info))
                             })
+                            && entry.unsupported_platforms.iter().all(|key| {
+                                bound.platforms.contains_key(key)
+                                    || bound.unsupported_platforms.contains(key)
+                            })
                     })
             };
             let drop = entries
                 .iter()
                 .map(|entry| in_scope(short, entry) && superseded(entry, entries))
                 .collect_vec();
+            let previous = entries.clone();
             let mut drop = drop.into_iter();
             entries.retain(|_| !drop.next().unwrap_or(false));
+            record_dropped_package_pins(&mut self.package_pins, &previous, entries);
         }
     }
 
@@ -2061,6 +3360,156 @@ impl Lockfile {
         &self.tools
     }
 
+    /// The pin kept for `backend`'s package after its pinned entries were
+    /// pruned; see [`record_dropped_package_pins`].
+    pub(crate) fn package_pin(&self, backend: Option<&str>) -> Option<&PackageProvenance> {
+        self.package_pins.get(backend?)
+    }
+
+    /// Keeps the pins `previous` had kept, and records those its entries held
+    /// for packages that `self` still locks but no longer pins, as
+    /// [`record_dropped_package_pins`] does.
+    pub(crate) fn keep_package_pins_of(&mut self, previous: &Lockfile) {
+        for (backend, pin) in &previous.package_pins {
+            self.package_pins
+                .entry(backend.clone())
+                .or_insert_with(|| pin.clone());
+        }
+        // By package, not by tool key: a pinned alias can go while an
+        // unpinned alias of the same package stays.
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous.all_entries(), &current);
+    }
+
+    /// Every entry of every tool key.
+    fn all_entries(&self) -> Vec<LockfileTool> {
+        self.tools.values().flatten().cloned().collect()
+    }
+
+    /// The backends whose locked package is pinned to more than one
+    /// repository, by its entries under every alias or by a recorded conflict,
+    /// found in one pass over the entries.
+    pub fn disagreeing_packages(&self) -> BTreeSet<String> {
+        let mut repositories: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for tool in self.tools.values().flatten() {
+            if let (Some(backend), Some(provenance)) = (&tool.backend, &tool.provenance) {
+                repositories
+                    .entry(backend)
+                    .or_default()
+                    .insert(&provenance.repository);
+            }
+        }
+        for (backend, recorded) in &self.package_pin_conflicts {
+            if let Some(pinned) = repositories.get_mut(backend.as_str()) {
+                pinned.extend(recorded.iter().map(String::as_str));
+            } else if self
+                .tools
+                .values()
+                .flatten()
+                .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            {
+                repositories.insert(backend, recorded.iter().map(String::as_str).collect());
+            }
+        }
+        repositories
+            .into_iter()
+            .filter(|(_, repositories)| repositories.len() > 1)
+            .map(|(backend, _)| backend.to_string())
+            .collect()
+    }
+
+    /// The entries of `backend`'s package under every tool key. Aliases of one
+    /// package share its repository pin, so a new release under any of them
+    /// takes the pin the package's entries hold, wherever they are keyed.
+    ///
+    /// A recorded conflict (see [`Lockfile::package_pin_conflicts`]) comes
+    /// back as one versionless entry per repository, so the pins disagree for
+    /// every version without an entry of its own, as they did before.
+    pub fn package_entries(&self, backend: Option<&str>) -> Option<Vec<LockfileTool>> {
+        let backend = backend?;
+        Some(
+            self.tools
+                .values()
+                .flatten()
+                .filter(|tool| tool.backend.as_deref() == Some(backend))
+                .cloned()
+                .chain(self.package_pin_conflict_entries(backend))
+                .collect(),
+        )
+    }
+
+    /// The versionless entries that stand for `backend`'s recorded conflict.
+    /// They only answer which repositories the package is pinned to; nothing
+    /// writes them or resolves a request to them.
+    pub(crate) fn package_pin_conflict_entries(&self, backend: &str) -> Vec<LockfileTool> {
+        self.package_pin_conflicts
+            .get(backend)
+            .into_iter()
+            .flatten()
+            .map(|repository| LockfileTool {
+                version: String::new(),
+                backend: Some(backend.to_string()),
+                specifiers: BTreeSet::new(),
+                options: BTreeMap::new(),
+                platforms: BTreeMap::new(),
+                aube: None,
+                uv: None,
+                provenance: Some(PackageProvenance {
+                    repository: repository.clone(),
+                }),
+                unsupported_platforms: BTreeSet::new(),
+            })
+            .collect()
+    }
+
+    /// Records that `backend`'s package is pinned to each of `repositories`,
+    /// which disagree, so a version without an entry of its own stays refused
+    /// after `mise lock` replaces the entries that named them.
+    pub(crate) fn record_package_pin_conflict(
+        &mut self,
+        backend: &str,
+        repositories: BTreeSet<String>,
+    ) {
+        self.package_pin_conflicts
+            .entry(backend.to_string())
+            .or_default()
+            .extend(repositories);
+    }
+
+    /// The recorded conflicts of packages the lockfile still locks.
+    fn package_pin_conflicts_to_write(&self) -> BTreeMap<&str, &BTreeSet<String>> {
+        self.package_pin_conflicts
+            .iter()
+            .filter(|(backend, repositories)| {
+                repositories.len() > 1
+                    && self
+                        .tools
+                        .values()
+                        .flatten()
+                        .any(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+            })
+            .map(|(backend, repositories)| (backend.as_str(), repositories))
+            .collect()
+    }
+
+    /// The kept pins still needed: those of a package that the lockfile locks
+    /// and whose entries name no repository.
+    fn package_pins_to_write(&self) -> BTreeMap<&str, &PackageProvenance> {
+        self.package_pins
+            .iter()
+            .filter(|(backend, _)| {
+                let mut package = self
+                    .tools
+                    .values()
+                    .flatten()
+                    .filter(|tool| tool.backend.as_deref() == Some(backend.as_str()))
+                    .peekable();
+                package.peek().is_some() && package.all(|tool| tool.provenance.is_none())
+            })
+            .map(|(backend, pin)| (backend.as_str(), pin))
+            .collect()
+    }
+
     /// Keep only tools matching configured short names or backend identifiers.
     /// Also removes conda packages that become unreferenced.
     pub fn retain_tools_by_short_or_backend(
@@ -2069,9 +3518,12 @@ impl Lockfile {
         keep_backends: &BTreeSet<String>,
     ) {
         let (keep_shorts, keep_backends) = (stored_form(keep_shorts), stored_form(keep_backends));
+        let previous = self.all_entries();
         self.tools.retain(|short, versions| {
             Self::should_keep_tool(short, versions, &keep_shorts, &keep_backends)
         });
+        let current = self.all_entries();
+        record_dropped_package_pins(&mut self.package_pins, &previous, &current);
         self.cleanup_unreferenced_conda_packages();
     }
 
@@ -2081,7 +3533,9 @@ impl Lockfile {
         if let Some(key) = self.tool_key(short).cloned()
             && let Some(tools) = self.tools.get_mut(&key)
         {
+            let previous = tools.clone();
             tools.retain(|t| keep_versions.contains(&t.version));
+            record_dropped_package_pins(&mut self.package_pins, &previous, tools);
             if tools.is_empty() {
                 self.tools.remove(&key);
             }
@@ -2149,10 +3603,59 @@ impl Lockfile {
         platform_key: &str,
         platform_info: PlatformInfo,
     ) {
+        let merged =
+            self.platform_info_to_write(short, version, options, platform_key, platform_info);
+        self.put_platform_info(short, version, backend, options, platform_key, merged);
+    }
+
+    /// The record of `short@version` with `options` on `platform_key`, if
+    /// the lockfile has one.
+    pub(crate) fn platform_info(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+    ) -> Option<&PlatformInfo> {
+        self.tools_for(short)?
+            .iter()
+            .find(|t| t.version == version && &t.options == options)?
+            .platforms
+            .get(platform_key)
+    }
+
+    /// The record [`Self::set_platform_info`] writes for `platform_info`: it
+    /// merged with the record the lockfile has, which keeps the fields
+    /// `platform_info` has no value for (see [`merge_platform_info`]).
+    pub(crate) fn platform_info_to_write(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        platform_info: PlatformInfo,
+    ) -> PlatformInfo {
+        match self.platform_info(short, version, options, platform_key) {
+            Some(existing) => merge_platform_info(existing, platform_info),
+            None => platform_info,
+        }
+    }
+
+    /// Write `info`, the record [`Self::platform_info_to_write`] gave, as it is.
+    pub(crate) fn put_platform_info(
+        &mut self,
+        short: &str,
+        version: &str,
+        backend: Option<&str>,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        info: PlatformInfo,
+    ) {
         let key = self
             .tool_key(short)
             .cloned()
             .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let package = self.package_entries(backend);
         let tools = self.tools.entry(key).or_default();
         // Platform option migration is handled while merging freshly resolved
         // entries. Writes here always target the exact resolved option variant.
@@ -2161,133 +3664,31 @@ impl Lockfile {
             .position(|t| t.version == version && &t.options == options);
         if let Some(idx) = idx {
             let tool = &mut tools[idx];
-            // Merge with existing platform info, preferring new values when present.
-            // When the URL changes, drop existing checksum/size/url_api — those fields
-            // describe a specific artifact and are stale once the URL points elsewhere.
-            let merged = if let Some(existing) = tool.platforms.get(platform_key) {
-                let url_changed = platform_info.url.is_some()
-                    && existing.url.is_some()
-                    && platform_info.url != existing.url;
-                let install_changed =
-                    platform_info.install.is_some() && platform_info.install != existing.install;
-                let source_to_url = platform_info.url.is_some()
-                    && platform_info.install.is_none()
-                    && existing.install.as_deref() == Some("source");
-                let preserve_artifact_fields = !url_changed && !install_changed && !source_to_url;
-                // Provenance vouches for the bytes the checksum names, not for the
-                // URL: other bytes under the same URL do not inherit it.
-                let same_bytes = !checksum_changed(
-                    existing.checksum.as_deref(),
-                    platform_info.checksum.as_deref(),
-                );
-                let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
-                    merge_provenance_state(
-                        platform_info.provenance.clone(),
-                        platform_info.provenance_verified,
-                        existing.provenance.clone(),
-                        existing.provenance_verified,
-                    )
-                } else {
-                    (
-                        platform_info.provenance.clone(),
-                        platform_info.provenance_verified,
-                    )
-                };
-                PlatformInfo {
-                    download_headers: None,
-                    install: platform_info.install.or_else(|| {
-                        if platform_info.url.is_some() {
-                            None
-                        } else {
-                            existing.install.clone()
-                        }
-                    }),
-                    // The source follows whichever checksum is kept, and a
-                    // checksum both sides hold stays unmarked if either is.
-                    checksum_source: if platform_info.checksum.is_some() {
-                        same_checksum_source(
-                            &platform_info.checksum,
-                            platform_info.checksum_source,
-                            &existing.checksum,
-                            existing.checksum_source,
-                        )
-                        .filter(|_| preserve_artifact_fields)
-                        .unwrap_or(platform_info.checksum_source)
-                    } else if preserve_artifact_fields {
-                        existing.checksum_source
-                    } else {
-                        None
-                    },
-                    checksum: platform_info.checksum.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.checksum.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    size: platform_info.size.or(if preserve_artifact_fields {
-                        existing.size
-                    } else {
-                        None
-                    }),
-                    url: platform_info.url.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.url.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    url_api: platform_info.url_api.or_else(|| {
-                        if preserve_artifact_fields {
-                            existing.url_api.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    // For dependency lists, always use the new value - None means "no dependencies"
-                    // rather than "not computed", so we shouldn't preserve stale deps
-                    conda_deps: platform_info.conda_deps,
-                    provenance,
-                    provenance_verified,
-                    github_attestations: None,
-                    attested_by: if platform_info.signer.is_some() {
-                        platform_info.attested_by
-                    } else {
-                        existing.attested_by.clone()
-                    },
-                    repository_id: if platform_info.signer.is_some() {
-                        platform_info.repository_id
-                    } else {
-                        existing.repository_id.clone()
-                    },
-                    repository_owner_id: if platform_info.signer.is_some() {
-                        platform_info.repository_owner_id
-                    } else {
-                        existing.repository_owner_id.clone()
-                    },
-                    signer: platform_info.signer.or_else(|| existing.signer.clone()),
-                    additional_artifacts: if preserve_artifact_fields {
-                        merge_additional_artifacts(
-                            &platform_info.additional_artifacts,
-                            &existing.additional_artifacts,
-                        )
-                    } else {
-                        platform_info.additional_artifacts
-                    },
-                }
-            } else {
-                platform_info
-            };
             // Only insert non-empty platform info to avoid `"platforms.linux-x64" = {}`
-            if !merged.is_empty() {
-                tool.platforms.insert(platform_key.to_string(), merged);
+            if !info.is_empty() {
+                tool.unsupported_platforms.remove(platform_key);
+                tool.platforms.insert(platform_key.to_string(), info);
             }
         } else {
             let mut platforms = BTreeMap::new();
             // Only insert non-empty platform info
-            if !platform_info.is_empty() {
-                platforms.insert(platform_key.to_string(), platform_info);
+            if !info.is_empty() {
+                platforms.insert(platform_key.to_string(), info);
             }
+            // The package's repository pin follows it into an entry for a version or
+            // options not locked before, as `merge_tool_entries` does, so pruning the
+            // old entries does not drop it. When the package's entries pin it to more
+            // than one repository, no entry is written: an unpinned one would let the
+            // version install unverified.
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(
+                package.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
+                return;
+            };
             tools.push(LockfileTool {
                 version: version.to_string(),
                 backend: backend.map(|s| s.to_string()),
@@ -2296,6 +3697,8 @@ impl Lockfile {
                 platforms,
                 aube: None,
                 uv: None,
+                provenance,
+                unsupported_platforms: BTreeSet::new(),
             });
         }
 
@@ -2304,6 +3707,57 @@ impl Lockfile {
         // for multiple requests with different options. Legacy migration is
         // handled by the consensus-based merge pass, where all contributing
         // requests are available.
+    }
+
+    /// Record that the backend has no build of `short@version` for
+    /// `platform_key`, in the entry `set_platform_info` would write. A
+    /// platform that already has an entry keeps it.
+    pub fn set_unsupported_platform(
+        &mut self,
+        short: &str,
+        version: &str,
+        backend: Option<&str>,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+    ) {
+        let key = self
+            .tool_key(short)
+            .cloned()
+            .unwrap_or_else(|| crate::toolset::install_state::state_short(short).into_owned());
+        let package = self.package_entries(backend);
+        let tools = self.tools.entry(key).or_default();
+        // Find the entry without merging into it: `set_platform_info` would
+        // replace an existing platform's `conda_deps`.
+        if let Some(tool) = tools
+            .iter_mut()
+            .find(|t| t.version == version && &t.options == options)
+        {
+            if !tool.platforms.contains_key(platform_key) {
+                tool.unsupported_platforms.insert(platform_key.to_string());
+            }
+        } else {
+            // A new entry takes the package's pin, as in `set_platform_info`.
+            let recorded = backend.and_then(|backend| self.package_pins.get(backend));
+            let Some(provenance) = new_entry_provenance(
+                package.as_deref().unwrap_or(tools),
+                recorded,
+                version,
+                backend,
+            ) else {
+                return;
+            };
+            tools.push(LockfileTool {
+                version: version.to_string(),
+                backend: backend.map(|s| s.to_string()),
+                specifiers: BTreeSet::new(),
+                options: options.clone(),
+                platforms: BTreeMap::new(),
+                aube: None,
+                uv: None,
+                provenance,
+                unsupported_platforms: BTreeSet::from([platform_key.to_string()]),
+            });
+        }
     }
 
     pub(crate) fn set_aube_lock(
@@ -2789,7 +4243,19 @@ fn is_global_lockfile(lockfile: &Path) -> bool {
         .iter()
         .chain(&crate::config::override_config_files())
         .chain(&crate::config::system_config_files())
-        .any(|config| same_file_path(&lockfile_path_for_config(config, None).0, lockfile))
+        .any(|config| same_path_as_written(&lockfile_path_for_config(config, None).0, lockfile))
+}
+
+/// Whether `a` and `b` are the same path once made absolute, without following links.
+/// [`same_file_path`] resolves the directories, so a project directory linked to the global
+/// config directory would match the global lockfile.
+fn same_path_as_written(a: &Path, b: &Path) -> bool {
+    let as_written = |path: &Path| {
+        path.absolutize()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    as_written(a) == as_written(b)
 }
 
 /// Whether the user vouches for the lockfile at `lockfile`: it is the global
@@ -2865,11 +4331,48 @@ fn may_write_through_symlink(link: &Path, target: &Path) -> bool {
     {
         return true;
     }
-    if is_global_lockfile(link) {
-        return true;
-    }
-    !Settings::safe_mode()
-        && Config::maybe_get().is_some_and(|config| lockfile_is_trusted(&config, link))
+    owner_vouches_for_lockfile(link)
+}
+
+/// Whether the directory of `path` resolves to somewhere outside `project`, or cannot be
+/// resolved.
+fn leads_out_of(path: &Path, project: &Path) -> bool {
+    let dir = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+    let project = fs::canonicalize(project).ok();
+    !matches!((dir, project), (Some(dir), Some(project)) if dir.starts_with(&project))
+}
+
+/// Whether `project`, which holds a link that the lockfile at `path` is reached through, vouches
+/// for writing it wherever the link leads: the global or system lockfile, or a lockfile of
+/// `project` when that project is trusted, outside safe mode.
+///
+/// Only the project that holds the link decides. Another trusted config whose lockfile resolves
+/// to the same place does not vouch for this one.
+fn project_vouches_for_linked_lockfile(path: &Path, project: &Path) -> bool {
+    is_global_lockfile(path)
+        || (!Settings::safe_mode() && crate::config::config_file::is_trusted(project))
+}
+
+/// Whether the config that owns the lockfile at `path` vouches for writing it wherever its
+/// path leads: the global or system lockfile, or a trusted project's outside safe mode.
+fn owner_vouches_for_lockfile(path: &Path) -> bool {
+    is_global_lockfile(path)
+        || Config::maybe_get().is_some_and(|config| {
+            global_config_keeps_lockfile(&config, path)
+                || (!Settings::safe_mode() && lockfile_is_trusted(&config, path))
+        })
+}
+
+/// Whether a loaded global or system config keeps its lockfile at `path`, beside the file as
+/// mise loaded it. A global config dir linked into a dotfiles checkout can load from the
+/// checkout's own path, where [`is_global_lockfile`] does not match it. A project file linked to
+/// global config is not that config, and a monorepo's shared lockfile is not beside it.
+fn global_config_keeps_lockfile(config: &Config, path: &Path) -> bool {
+    config.config_files.keys().any(|config_path| {
+        crate::config::is_global_config(config_path)
+            && !crate::config::is_project_link_to_global_config(config_path)
+            && same_path_as_written(&lockfile_path_for_config(config_path, None).0, path)
+    })
 }
 
 /// Checks if a config path is a "local" config (should go to mise.local.lock)
@@ -2911,7 +4414,7 @@ pub enum LockfileUpdateMode {
 }
 
 impl LockfileUpdateMode {
-    fn allow_locked(self) -> bool {
+    pub fn allow_locked(self) -> bool {
         matches!(self, Self::AllowLocked)
     }
 }
@@ -3228,21 +4731,24 @@ fn live_tool_stub_paths(lockfile: &Lockfile, lockfile_path: &Path) -> Vec<PathBu
 }
 
 fn merge_legacy_lockfile_if_present(
-    lockfile: &mut Lockfile,
+    lockfile: &mut Arc<Lockfile>,
     lockfile_path: &Path,
     legacy_path: &Path,
     primary_exists: bool,
 ) -> Result<()> {
-    match Lockfile::read(legacy_path) {
+    match read_parsed_lockfile(legacy_path) {
         Ok(legacy) => {
             // Stub references are relative to their lockfile, so rebase them.
             let stubs = live_tool_stub_paths(&legacy, legacy_path);
+            // The parsed files are shared with the cache; only a lockfile
+            // that is changed here is copied.
             if primary_exists {
-                merge_lockfile_for_lookup(lockfile, legacy);
+                merge_lockfile_for_lookup(Arc::make_mut(lockfile), Arc::unwrap_or_clone(legacy));
             } else {
                 *lockfile = legacy;
-                lockfile.tool_stubs.clear();
+                Arc::make_mut(lockfile).tool_stubs.clear();
             }
+            let lockfile = Arc::make_mut(lockfile);
             for stub in stubs {
                 lockfile.add_tool_stub(lockfile_path, &stub)?;
             }
@@ -3298,6 +4804,12 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
                 {
                     existing.aube = tool.aube;
                 }
+                if existing.provenance.is_none()
+                    && existing.backend.is_some()
+                    && existing.backend == tool.backend
+                {
+                    existing.provenance = tool.provenance;
+                }
             } else if keys.insert(key) {
                 root_tools.push(tool);
             }
@@ -3309,6 +4821,12 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
         for (basename, info) in packages {
             root_packages.entry(basename).or_insert(info);
         }
+    }
+    for (backend, pin) in other.package_pins {
+        root.package_pins.entry(backend).or_insert(pin);
+    }
+    for (backend, repositories) in other.package_pin_conflicts {
+        root.record_package_pin_conflict(&backend, repositories);
     }
 }
 
@@ -3382,11 +4900,90 @@ fn tools_left_alone(ts: &Toolset) -> HashSet<(ToolSource, String)> {
         .collect()
 }
 
-pub(crate) fn update_lockfiles(
+/// Whether every config that writes a lockfile is in a config root that sets
+/// `tool_config.locked`, with roots looked up among `config_files`. Installs
+/// leave such a lockfile alone, as they do in locked mode; `mise lock` and
+/// `mise upgrade` still write it.
+pub fn locked_by_tool_config(config_files: &ConfigMap, config_paths: &[PathBuf]) -> bool {
+    !config_paths.is_empty()
+        && config_paths
+            .iter()
+            .all(|path| crate::config::tool_config_locked_in(config_files, path))
+}
+
+/// The config files that write each lockfile.
+fn config_paths_by_lockfile(config: &Config) -> HashMap<PathBuf, Vec<PathBuf>> {
+    config_paths_by_lockfile_in(
+        &config.config_files,
+        config.monorepo_lockfile_root().as_deref(),
+    )
+}
+
+fn config_paths_by_lockfile_in(
+    config_files: &ConfigMap,
+    monorepo_root: Option<&Path>,
+) -> HashMap<PathBuf, Vec<PathBuf>> {
+    let mut lockfile_configs: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for (config_path, cf) in config_files.iter().rev() {
+        if !cf.source().is_mise_toml() {
+            continue;
+        }
+        let (lockfile_path, _is_local) = lockfile_path_for_config(config_path, monorepo_root);
+        lockfile_configs
+            .entry(lockfile_path)
+            .or_default()
+            .push(config_path.clone());
+    }
+    lockfile_configs
+}
+
+/// The lockfiles that every writing config locks with `tool_config.locked`.
+fn locked_lockfiles_in(config_files: &ConfigMap, monorepo_root: Option<&Path>) -> HashSet<PathBuf> {
+    config_paths_by_lockfile_in(config_files, monorepo_root)
+        .into_iter()
+        .filter(|(_, configs)| locked_by_tool_config(config_files, configs))
+        .map(|(lockfile_path, _)| lockfile_path)
+        .collect()
+}
+
+/// The lockfiles an install in `mode` leaves alone because every config that
+/// writes them is in a `tool_config.locked` root.
+///
+/// The configs loaded for the current directory leave out sibling monorepo
+/// packages, which also write the shared root lockfile, so with a monorepo
+/// lockfile the writers come from the monorepo union, as in `mise lock`.
+pub(crate) async fn tool_config_locked_lockfiles(
+    config: &Arc<Config>,
+    mode: LockfileUpdateMode,
+) -> HashSet<PathBuf> {
+    // Without lockfiles, or in global locked mode, no lockfile pass runs, so
+    // there is nothing to look up.
+    let settings = Settings::get();
+    if mode.allow_locked() || !settings.lockfile_enabled() || settings.locked {
+        return HashSet::new();
+    }
+    let monorepo_root = config.monorepo_lockfile_root();
+    let locked = locked_lockfiles_in(&config.config_files, monorepo_root.as_deref());
+    let Some(root) = monorepo_root.filter(|_| !locked.is_empty()) else {
+        return locked;
+    };
+    match config.monorepo_lockfile_union().await {
+        Ok(union) => locked_lockfiles_in(&union.config_files, Some(&root)),
+        Err(err) => {
+            // Without the siblings, every writer that can be checked is
+            // locked, so leave the shared lockfile alone.
+            debug!("loading monorepo configs to check tool_config.locked: {err:#}");
+            locked
+        }
+    }
+}
+
+pub(crate) async fn update_lockfiles(
     config: &Config,
     ts: &Toolset,
     new_versions: &[ToolVersion],
     mode: LockfileUpdateMode,
+    tool_config_locked: &HashSet<PathBuf>,
 ) -> Result<bool> {
     if !Settings::get().lockfile_enabled() || (Settings::get().locked && !mode.allow_locked()) {
         return Ok(false);
@@ -3396,18 +4993,7 @@ pub(crate) fn update_lockfiles(
     let left_alone = tools_left_alone(ts);
 
     // Group config files by target lockfile path
-    let mut lockfile_configs: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for (config_path, cf) in config.config_files.iter().rev() {
-        if !cf.source().is_mise_toml() {
-            continue;
-        }
-        let (lockfile_path, _is_local) =
-            lockfile_path_for_config(config_path, config.monorepo_lockfile_root().as_deref());
-        lockfile_configs
-            .entry(lockfile_path)
-            .or_default()
-            .push(config_path.clone());
-    }
+    let mut lockfile_configs = config_paths_by_lockfile(config);
     for source in tools_by_source.keys() {
         if let Some((lockfile_path, _)) = lockfile_path_for_tool_source(config, source) {
             lockfile_configs.entry(lockfile_path).or_default();
@@ -3416,11 +5002,20 @@ pub(crate) fn update_lockfiles(
 
     debug!("updating {} lockfiles", lockfile_configs.len());
 
-    // Process each lockfile, deferring provenance errors until all lockfiles are saved.
+    // Process each lockfile, deferring provenance errors and the tools whose
+    // locked download failed until all lockfiles are saved.
     let mut provenance_errors: Vec<String> = Vec::new();
+    let mut login_errors: Vec<String> = Vec::new();
     let mut has_deferred_provenance = false;
 
     for (lockfile_path, configs) in lockfile_configs {
+        if tool_config_locked.contains(&lockfile_path) {
+            debug!(
+                "not updating {}: tool_config.locked",
+                display_path(&lockfile_path)
+            );
+            continue;
+        }
         // When lockfiles are enabled implicitly, only maintain files the user has
         // already created. An explicit `lockfile = true` opts into project
         // lockfile creation too; global lockfiles remain explicit via the
@@ -3558,6 +5153,13 @@ pub(crate) fn update_lockfiles(
             }
         }
 
+        let unrecorded = check_installed_locked_downloads(
+            config,
+            &mut tool_versions_by_short,
+            &mut login_errors,
+        )
+        .await;
+
         // Tool stubs are not in the toolset but lock into this file too.
         let stub_requests = existing_lockfile
             .tool_stubs()
@@ -3678,9 +5280,40 @@ pub(crate) fn update_lockfiles(
             } else {
                 build_rekey_decisions(versions, existing_lockfile.tools_for(&short))
             };
-            let (mut merged_tools, consumed_keys) = merge_tool_entries(
+            let key = existing_lockfile
+                .tool_key(&short)
+                .cloned()
+                .unwrap_or_else(|| short.clone());
+            // Only the other keys' entries of a package this request locks,
+            // borrowed: a pin is all the merge reads from them.
+            let backends: HashSet<&str> = entries
+                .iter()
+                .filter_map(|entry| entry.backend.as_deref())
+                .collect();
+            let other_aliases = existing_lockfile
+                .tools
+                .iter()
+                .filter(|(other, _)| **other != key)
+                .flat_map(|(_, tools)| tools)
+                .filter(|tool| {
+                    tool.backend
+                        .as_deref()
+                        .is_some_and(|backend| backends.contains(backend))
+                })
+                .collect_vec();
+            let conflict_entries = backends
+                .iter()
+                .flat_map(|backend| existing_lockfile.package_pin_conflict_entries(backend))
+                .collect_vec();
+            let other_aliases = other_aliases
+                .into_iter()
+                .chain(&conflict_entries)
+                .collect_vec();
+            let merged = merge_tool_entries(
                 entries,
                 existing_lockfile.tools_for(&short),
+                &existing_lockfile.package_pins,
+                &other_aliases,
                 |version, platform| {
                     rekey_decisions
                         .get(&(version.to_string(), platform.to_key()))
@@ -3688,6 +5321,20 @@ pub(crate) fn update_lockfiles(
                         .flatten()
                 },
             );
+            let (mut merged_tools, consumed_keys) = match merged {
+                Ok(merged) => merged,
+                Err(err) => {
+                    // Pins that disagree leave a version with no entry no
+                    // repository to verify against. Installing that version
+                    // is refused, so keep the package's entries as they are
+                    // rather than fail the update for every other tool.
+                    warn!(
+                        "not updating {short} in {}: {err:#}",
+                        display_path(&lockfile_path)
+                    );
+                    continue;
+                }
+            };
             if is_monorepo_root_lockfile {
                 preserve_absent_tool_entries(
                     &mut merged_tools,
@@ -3710,6 +5357,20 @@ pub(crate) fn update_lockfiles(
             // gone before auto-lock runs, letting a genuine regression slip through. The
             // stale baseline self-heals on the next update once the new version is locked.
             reinsert_deferred_baselines(&mut merged_tools, &deferred_baselines, &short);
+            if let Some(specifiers) = unrecorded.get(&short) {
+                preserve_unrecorded_entries(
+                    &mut merged_tools,
+                    existing_lockfile.tools_for(&short),
+                    specifiers,
+                );
+            }
+            if let Some(previous) = existing_lockfile.tools_for(&short).cloned() {
+                record_dropped_package_pins(
+                    &mut existing_lockfile.package_pins,
+                    &previous,
+                    &merged_tools,
+                );
+            }
             existing_lockfile.tools.insert(
                 crate::toolset::install_state::state_short(&short).into_owned(),
                 merged_tools,
@@ -3738,6 +5399,7 @@ pub(crate) fn update_lockfiles(
     }
 
     // Return all provenance errors after all lockfiles have been saved
+    provenance_errors.extend(login_errors);
     if !provenance_errors.is_empty() {
         return Err(eyre!("{}", provenance_errors.join("\n")));
     }
@@ -3930,6 +5592,144 @@ struct ProvenanceRegressionCheck {
     /// downloads and verifies the artifact — compare against it, since the merge
     /// otherwise drops superseded versions before auto-lock runs.
     deferred_baselines: HashMap<String, Vec<LockfileTool>>,
+}
+
+/// Make, for each version in `tool_versions_by_short`, the download a locked
+/// install of an artifact its install fetched through a login the release gave
+/// makes ([`check_locked_downloads`]). A version whose download fails is not
+/// recorded: it is taken out, with its error in `errors`, and its request is
+/// returned under its short, for [`preserve_unrecorded_entries`] to keep the
+/// entry the lockfile has for it. Other versions of the tool are recorded as
+/// usual; a tool with none left keeps its entries as they were.
+async fn check_installed_locked_downloads(
+    config: &Config,
+    tool_versions_by_short: &mut HashMap<String, Vec<ToolVersion>>,
+    errors: &mut Vec<String>,
+) -> HashMap<String, BTreeSet<UnrecordedRequest>> {
+    let mut unrecorded: HashMap<String, BTreeSet<UnrecordedRequest>> = HashMap::new();
+    for (short, versions) in tool_versions_by_short.iter_mut() {
+        let mut recorded = Vec::with_capacity(versions.len());
+        for mut tv in std::mem::take(versions) {
+            let (ba, version) = (tv.ba().clone(), tv.version.clone());
+            let mut failed = false;
+            for info in tv.lock_platforms.values_mut() {
+                let check = check_locked_downloads(short, &version, info);
+                if let Err(err) = crate::toolset::with_safe_mode_tool_scope(&ba, check).await {
+                    errors.push(format!("{err:#}"));
+                    failed = true;
+                }
+            }
+            if failed {
+                // The entry a locked install of the request takes from the
+                // lockfile, found the way that install finds it.
+                let locked = match ToolVersion::locked_entry_for_target(
+                    config,
+                    &tv.request,
+                    &PlatformTarget::from_current(),
+                )
+                .await
+                {
+                    Ok(found) => found.map(|found| LockedEntry {
+                        version: found.version,
+                        backend: found.backend,
+                        options: found.options,
+                    }),
+                    Err(err) => {
+                        debug!(
+                            "no locked entry for {short}@{}: {err:#}",
+                            tv.request.version()
+                        );
+                        None
+                    }
+                };
+                unrecorded
+                    .entry(short.clone())
+                    .or_default()
+                    .insert(UnrecordedRequest {
+                        specifier: tv.request.version(),
+                        locked,
+                    });
+            } else {
+                recorded.push(tv);
+            }
+        }
+        *versions = recorded;
+    }
+    tool_versions_by_short.retain(|_, versions| !versions.is_empty());
+    unrecorded
+}
+
+/// A request whose new version was not recorded
+/// ([`check_installed_locked_downloads`]), with the entry a locked install of
+/// it takes from the lockfile, if any.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UnrecordedRequest {
+    specifier: String,
+    locked: Option<LockedEntry>,
+}
+
+/// The entry [`ToolVersion::locked_entry_for_target`] found, as the lockfile
+/// tells its entries apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LockedEntry {
+    version: String,
+    backend: Option<String>,
+    options: BTreeMap<String, String>,
+}
+
+impl UnrecordedRequest {
+    /// Whether `tool`, an entry of `existing`, is the one a locked install of
+    /// this request takes ([`stored_entry_of`]).
+    fn finds(&self, existing: &[LockfileTool], tool: &LockfileTool) -> bool {
+        self.locked.as_ref().is_some_and(|found| {
+            stored_entry_of(
+                existing,
+                &found.version,
+                found.backend.as_deref(),
+                &found.options,
+            )
+            .is_some_and(|stored| stored == tool)
+        })
+    }
+}
+
+/// Keep the entries of `existing_tools` that `unrecorded` requests found,
+/// which the merge dropped as superseded: those bound to one of them, and the
+/// one a locked install of each takes, as the lookup finds it (an entry
+/// without specifiers, as in a lockfile from an earlier mise, by the version
+/// an alias in the request means). A shared entry keeps only the unrecorded
+/// requests; the others moved to the versions recorded now.
+fn preserve_unrecorded_entries(
+    merged_tools: &mut Vec<LockfileTool>,
+    existing_tools: Option<&Vec<LockfileTool>>,
+    unrecorded: &BTreeSet<UnrecordedRequest>,
+) {
+    let existing_tools = existing_tools.map(Vec::as_slice).unwrap_or_default();
+    let specifiers: BTreeSet<&str> = unrecorded
+        .iter()
+        .map(|request| request.specifier.as_str())
+        .collect();
+    let bound = |tool: &LockfileTool| {
+        tool.specifiers
+            .iter()
+            .any(|specifier| specifiers.contains(specifier.as_str()))
+    };
+    for existing_tool in existing_tools {
+        let found = unrecorded
+            .iter()
+            .any(|request| request.finds(existing_tools, existing_tool));
+        if !(bound(existing_tool) || found)
+            || merged_tools.iter().any(|tool| {
+                tool.version == existing_tool.version && tool.options == existing_tool.options
+            })
+        {
+            continue;
+        }
+        let mut tool = existing_tool.clone();
+        tool.specifiers
+            .retain(|specifier| specifiers.contains(specifier.as_str()));
+        merged_tools.push(tool);
+    }
 }
 
 fn reinsert_deferred_baselines(
@@ -4168,7 +5968,9 @@ fn lockfile_target_needs_auto_lock(
         return true;
     };
     let Some(info) = tool.platforms.get(platform_key) else {
-        return true;
+        // `mise lock` found no build of this version for the platform, so
+        // resolving it again on every install would only repeat the warning.
+        return !tool.unsupported_platforms.contains(platform_key);
     };
     if info.checksum.is_none() || info.url.is_none() {
         return true;
@@ -4304,6 +6106,7 @@ pub(crate) async fn auto_lock_new_versions(
     new_versions: &[ToolVersion],
     pre_install_platforms: &HashMap<PathBuf, BTreeSet<String>>,
     mode: LockfileUpdateMode,
+    tool_config_locked: &HashSet<PathBuf>,
 ) -> Result<()> {
     if !Settings::get().lockfile_enabled() || (Settings::get().locked && !mode.allow_locked()) {
         return Ok(());
@@ -4373,7 +6176,7 @@ pub(crate) async fn auto_lock_new_versions(
 
     for (lockfile_path, versions) in candidate_versions_by_lockfile {
         // Only update existing lockfiles (consistent with update_lockfiles)
-        if !lockfile_path.exists() {
+        if !lockfile_path.exists() || tool_config_locked.contains(&lockfile_path) {
             continue;
         }
 
@@ -4419,7 +6222,7 @@ pub(crate) async fn auto_lock_new_versions(
         }
 
         let semaphore = Arc::new(Semaphore::new(jobs));
-        let mut jset: JoinSet<LockResolutionResult> = JoinSet::new();
+        let mut jset: JoinSet<(crate::toolset::ToolRequest, LockResolutionResult)> = JoinSet::new();
 
         for tv in &versions {
             let ba = tv.ba().clone();
@@ -4462,7 +6265,11 @@ pub(crate) async fn auto_lock_new_versions(
 
                     jset.spawn(async move {
                         let _permit = semaphore.acquire().await;
-                        resolve_tool_lock_info(ba, tv, variant, backend).await
+                        let request = tv.request.clone();
+                        (
+                            request,
+                            resolve_tool_lock_info(ba, tv, variant, backend).await,
+                        )
                     });
                 }
             }
@@ -4471,9 +6278,11 @@ pub(crate) async fn auto_lock_new_versions(
         // Collect results and update lockfile
         // Defer provenance errors until after saving so unaffected tools' entries aren't lost.
         let mut provenance_errors: Vec<String> = Vec::new();
+        let mut unwritten = None;
+        let mut update = write::LockfileUpdate::merging(&lockfile);
         while let Some(result) = jset.join_next().await {
             match result {
-                Ok(resolution) => {
+                Ok((request, resolution)) => {
                     if let Err(msg) = &resolution.4 {
                         let (short, version, backend, platform) =
                             (&resolution.0, &resolution.1, &resolution.2, &resolution.3);
@@ -4492,13 +6301,22 @@ pub(crate) async fn auto_lock_new_versions(
                             backend,
                             &platform_key,
                             msg,
+                            (resolution.7 == LockResolutionStatus::Unsupported)
+                                .then_some(&resolution.5),
                         ) {
                             provenance_errors.push(err);
                         } else {
                             debug!("auto-lock: {msg}");
                         }
                     }
-                    if let Err(e) = apply_lock_result(&mut lockfile, resolution) {
+                    if let Err(e) =
+                        apply_lock_result(&mut lockfile, &mut update, &request, resolution).await
+                    {
+                        if write::leaves_lockfile_unwritten(&e) {
+                            jset.shutdown().await;
+                            unwritten = Some(write::in_lockfile(e, &lockfile_path));
+                            break;
+                        }
                         provenance_errors.push(e.to_string());
                     }
                 }
@@ -4506,6 +6324,13 @@ pub(crate) async fn auto_lock_new_versions(
                     debug!("auto-lock task failed: {}", e);
                 }
             }
+        }
+
+        // An entry that would point at bytes no one checked stops this
+        // update before it writes the lockfile. What `update_lockfiles`
+        // recorded for the installed versions before it stays written.
+        if let Some(error) = unwritten {
+            return Err(error);
         }
 
         // Monorepo root lockfiles hold sibling projects' entries that this run cannot
@@ -4534,6 +6359,12 @@ pub(crate) async fn auto_lock_new_versions(
                 }
             }
         }
+        // A conda package record replaced under an entry the lockfile still
+        // keeps, such as an older version of a tool this update locked,
+        // stops the update too.
+        update
+            .finish(&lockfile)
+            .map_err(|e| write::in_lockfile(e, &lockfile_path))?;
 
         // Merge-mode auto-lock must not garbage-collect sidecars.
         if let Some(prepared) = lockfile.prepare_write(&lockfile_path)? {
@@ -4557,7 +6388,24 @@ fn deferred_provenance_resolution_error(
     backend: &str,
     platform_key: &str,
     resolution_error: &str,
+    no_build_for: Option<&BTreeMap<String, String>>,
 ) -> Option<String> {
+    // `no_build_for` holds the entry's options when the release source
+    // answered that this version has no build for the platform. With no
+    // artifact locked there is nothing left to verify, and `mise lock` records
+    // the platform the same way. An artifact row already locked for it stays
+    // in place, unverified, so that still fails closed.
+    if let Some(options) = no_build_for
+        && !existing_tools.is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.version == version
+                    && &tool.options == options
+                    && tool.platforms.contains_key(platform_key)
+            })
+        })
+    {
+        return None;
+    }
     find_provenance_regression_baseline(existing_tools, version, backend, platform_key, None)?;
     Some(format!(
         "could not verify provenance for {short}@{version} on \
@@ -4595,6 +6443,16 @@ pub struct UnsupportedPlatforms {
     resolved: BTreeSet<(String, String, String)>,
 }
 
+/// Whether the user named `platform` (or the platform it is a variant of), as
+/// `--platform` or `lockfile_platforms` do. `None` means none were named.
+pub fn is_named_platform(named: Option<&BTreeSet<String>>, platform: &str) -> bool {
+    named.is_some_and(|named| {
+        named
+            .iter()
+            .any(|name| platform == name || platform.starts_with(&format!("{name}-")))
+    })
+}
+
 impl UnsupportedPlatforms {
     pub fn new(named: Option<BTreeSet<String>>) -> Self {
         Self {
@@ -4606,12 +6464,7 @@ impl UnsupportedPlatforms {
     pub fn record(&mut self, short: &str, version: &str, platform: &str) {
         // Variants such as `linux-x64-musl` belong to the named `linux-x64`. The
         // current platform is always locked, so it only counts when named too.
-        let named = self.named.as_ref().is_some_and(|named| {
-            named
-                .iter()
-                .any(|name| platform == name || platform.starts_with(&format!("{name}-")))
-        });
-        if named {
+        if is_named_platform(self.named.as_ref(), platform) {
             self.platforms
                 .entry((short.to_string(), version.to_string()))
                 .or_default()
@@ -4715,7 +6568,17 @@ pub async fn resolve_tool_lock_info(
             Ok(info) => {
                 let conda_packages = if backend.get_type() == BackendType::Conda {
                     let conda_backend = CondaBackend::from_arg(ba.clone());
-                    match conda_backend.resolve_conda_packages(&tv, &target).await {
+                    // Its dependencies with no published checksum are downloaded to
+                    // hash them, so this runs in the tool's safe mode scope too.
+                    let packages = crate::env::with_install_env(
+                        tv.install_env(),
+                        crate::toolset::with_safe_mode_tool_scope(
+                            backend.ba(),
+                            conda_backend.resolve_conda_packages(&tv, &target),
+                        ),
+                    )
+                    .await;
+                    match packages {
                         Ok(packages) => packages,
                         Err(e) => {
                             return (
@@ -4781,7 +6644,11 @@ pub async fn resolve_tool_lock_info(
 }
 
 /// Apply a lock resolution result to a lockfile, updating platform info and conda packages.
-/// Only applies data when the resolution succeeded (info is `Ok`).
+/// Only applies data when the resolution succeeded (info is `Ok`). `request` is
+/// the request the resolution is for, and `update` the merge into `lockfile`
+/// it is part of, which the caller finishes once every result is applied
+/// ([`write::LockfileUpdate::finish`]). The entry is written by
+/// [`write::write_entry`], which checks the pins it keeps from the lockfile.
 ///
 /// Returns whether the resolution contributed any data. A backend that can't
 /// resolve metadata without installing falls back to an empty `PlatformInfo`.
@@ -4791,67 +6658,91 @@ pub async fn resolve_tool_lock_info(
 ///
 /// Returns an error if a github backend tool loses provenance on version upgrade,
 /// or if a locked artifact is replaced by one with weaker provenance, which could
-/// indicate a supply chain attack.
-pub fn apply_lock_result(lockfile: &mut Lockfile, result: LockResolutionResult) -> Result<bool> {
-    let (short, version, backend, platform, info, options, conda_packages, _error_is_fatal) =
-        result;
+/// indicate a supply chain attack. An error [`write::leaves_lockfile_unwritten`]
+/// names means the lockfile must not be written at all.
+pub async fn apply_lock_result(
+    lockfile: &mut Lockfile,
+    update: &mut write::LockfileUpdate<'_>,
+    request: &crate::toolset::ToolRequest,
+    result: LockResolutionResult,
+) -> Result<bool> {
+    let (short, version, backend, platform, info, options, conda_packages, status) = result;
     let platform_key = platform.to_key();
-    let mut applied = false;
-    if let Ok(ref info) = info {
-        if let Some(err) = check_single_tool_provenance(
-            lockfile.tools_for(&short).map(Vec::as_slice),
+    if info.is_err() && status == LockResolutionStatus::Unsupported {
+        lockfile.set_unsupported_platform(
             &short,
             &version,
-            &backend,
-            &platform_key,
-            info.provenance.as_ref(),
-        ) {
-            return Err(eyre!("{err}"));
-        }
-        if let Some(err) = check_replaced_artifact_provenance(
-            lockfile.tools_for(&short).map(Vec::as_slice),
-            &short,
-            &version,
-            &backend,
+            Some(&backend),
             &options,
             &platform_key,
-            info,
-        ) {
-            return Err(eyre!("{err}"));
-        }
-        if info.is_empty() {
-            let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool.version == version && tool.options == options)
-            });
-            if !tool_exists {
-                lockfile.set_platform_info(
-                    &short,
-                    &version,
-                    Some(&backend),
-                    &options,
-                    &platform_key,
-                    info.clone(),
-                );
-            }
-        } else {
-            applied = true;
-            lockfile.set_platform_info(
+        );
+    }
+    let info = match info {
+        Ok(info) => {
+            if let Some(err) = check_single_tool_provenance(
+                lockfile.tools_for(&short).map(Vec::as_slice),
                 &short,
                 &version,
-                Some(&backend),
+                &backend,
+                &platform_key,
+                info.provenance.as_ref(),
+            ) {
+                return Err(eyre!("{err}"));
+            }
+            if let Some(err) = check_replaced_artifact_provenance(
+                lockfile.tools_for(&short).map(Vec::as_slice),
+                &short,
+                &version,
+                &backend,
                 &options,
                 &platform_key,
-                info.clone(),
-            );
+                &info,
+            ) {
+                return Err(eyre!("{err}"));
+            }
+            if info.is_empty() {
+                let tool_exists = lockfile.tools_for(&short).is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.version == version && tool.options == options)
+                });
+                if !tool_exists {
+                    lockfile.set_platform_info(
+                        &short,
+                        &version,
+                        Some(&backend),
+                        &options,
+                        &platform_key,
+                        info,
+                    );
+                }
+                None
+            } else {
+                Some(info)
+            }
         }
+        Err(_) => None,
+    };
+    if info.is_none() && conda_packages.is_empty() {
+        return Ok(false);
     }
-    for (basename, pkg_info) in conda_packages {
-        applied = true;
-        lockfile.set_conda_package(&platform_key, &basename, pkg_info);
-    }
-    Ok(applied)
+    // Boxed: the checks' downloads make a deep future, and the commands that
+    // install tools would otherwise exceed the compiler's query depth on the MSRV.
+    Box::pin(write::write_entry(
+        lockfile,
+        update,
+        write::EntryWrite {
+            request,
+            short: &short,
+            version: &version,
+            backend: &backend,
+            options: &options,
+            platform: &platform_key,
+            info,
+            conda: conda_packages,
+        },
+    ))
+    .await
 }
 
 type RekeyDecisions = HashMap<(String, String), Option<BTreeMap<String, String>>>;
@@ -4885,10 +6776,12 @@ fn build_rekey_decisions(
         .flatten()
         .filter(|tool| tool.options.is_empty())
         .fold(HashMap::new(), |mut platforms, tool| {
-            platforms
-                .entry(tool.version.as_str())
-                .or_default()
-                .extend(tool.platforms.keys().map(String::as_str));
+            platforms.entry(tool.version.as_str()).or_default().extend(
+                tool.platforms
+                    .keys()
+                    .chain(&tool.unsupported_platforms)
+                    .map(String::as_str),
+            );
             platforms
         });
     let mut decisions = HashMap::new();
@@ -4918,6 +6811,54 @@ fn build_rekey_decisions(
     decisions
 }
 
+/// The merged entry an existing empty-options entry's platform moves to:
+/// the variant `resolved_options` names, or the entry's own key when the
+/// platform's options cannot be resolved.
+fn rekeyed_entry<'a>(
+    by_key: &'a mut HashMap<(String, BTreeMap<String, String>), LockfileTool>,
+    existing_tool: &LockfileTool,
+    resolved_options: Option<BTreeMap<String, String>>,
+) -> &'a mut LockfileTool {
+    let rekeyed = resolved_options.is_some();
+    let options = resolved_options.unwrap_or_else(|| existing_tool.options.clone());
+    let target = by_key
+        .entry((existing_tool.version.clone(), options.clone()))
+        .or_insert_with(|| LockfileTool {
+            version: existing_tool.version.clone(),
+            backend: existing_tool.backend.clone(),
+            specifiers: existing_tool.specifiers.clone(),
+            options,
+            platforms: BTreeMap::new(),
+            aube: existing_tool.aube.clone(),
+            uv: existing_tool.uv.clone(),
+            provenance: existing_tool.provenance.clone(),
+            unsupported_platforms: BTreeSet::new(),
+        });
+    if rekeyed {
+        if target.provenance.is_none() {
+            target.provenance = existing_tool.provenance.clone();
+        }
+        target
+            .specifiers
+            .extend(existing_tool.specifiers.iter().cloned());
+    }
+    target
+}
+
+/// Whether an `unsupported_platforms` marker of `tool` still describes the
+/// options its platform resolves to. A marker records the options `mise lock`
+/// tried, so when the platform now resolves to others it is dropped and the
+/// next lock tries the platform again.
+fn marker_still_applies<F>(resolve: &mut F, tool: &LockfileTool, platform_key: &str) -> bool
+where
+    F: FnMut(&str, &Platform) -> Option<BTreeMap<String, String>>,
+{
+    Platform::parse(platform_key)
+        .ok()
+        .and_then(|platform| resolve(&tool.version, &platform))
+        .is_none_or(|options| options == tool.options)
+}
+
 /// Merge tool entries with deduplication by (version, options).
 /// Merges platform info for entries with the same key.
 /// Preserves existing platform info for matching entries.
@@ -4927,8 +6868,10 @@ fn build_rekey_decisions(
 fn merge_tool_entries<F>(
     entries: Vec<LockfileTool>,
     existing_tools: Option<&Vec<LockfileTool>>,
+    package_pins: &BTreeMap<String, PackageProvenance>,
+    other_aliases: &[&LockfileTool],
     mut resolve: F,
-) -> MergeToolEntriesResult
+) -> Result<MergeToolEntriesResult>
 where
     F: FnMut(&str, &Platform) -> Option<BTreeMap<String, String>>,
 {
@@ -4946,6 +6889,9 @@ where
         if entry.uv.is_none() {
             entry.uv = tool.uv.clone();
         }
+        if entry.provenance.is_none() {
+            entry.provenance = tool.provenance.clone();
+        }
 
         // Merge platforms - properly combine platform info to preserve URLs and prefer sha256
         for (platform, info) in tool.platforms {
@@ -4955,17 +6901,45 @@ where
                 .and_modify(|existing| *existing = info.merge_with(existing))
                 .or_insert(info);
         }
+        entry
+            .unsupported_platforms
+            .extend(tool.unsupported_platforms);
     }
     let fresh_versions: HashSet<String> =
         by_key.keys().map(|(version, _)| version.clone()).collect();
     let fresh_platforms: HashSet<(String, String)> = by_key
         .iter()
         .flat_map(|((version, _), tool)| {
+            // A no-build marker only covers the options it was tried with, so
+            // it does not replace another variant's artifact for that platform.
             tool.platforms
                 .keys()
                 .map(|platform| (version.clone(), platform.clone()))
         })
         .collect();
+
+    // The repository an npm package was built from does not depend on its
+    // install options, its version or the alias that locked it, so a pin
+    // follows the package into an entry written for changed options, for a
+    // release not locked before, or under a new alias.
+    let package = existing_tools
+        .into_iter()
+        .flatten()
+        .chain(other_aliases.iter().copied());
+    for entry in by_key.values_mut() {
+        if entry.provenance.is_none() {
+            let recorded = entry
+                .backend
+                .as_deref()
+                .and_then(|backend| package_pins.get(backend));
+            entry.provenance = pinned_package_provenance(
+                package.clone(),
+                recorded,
+                &entry.version,
+                entry.backend.as_deref(),
+            )?;
+        }
+    }
 
     // Merge with existing tools to preserve platform info
     if let Some(existing) = existing_tools {
@@ -4978,6 +6952,14 @@ where
                 }
                 if entry.uv.is_none() {
                     entry.uv = existing_tool.uv.clone();
+                }
+                if entry.provenance.is_none() {
+                    entry.provenance = existing_tool.provenance.clone();
+                }
+                for platform_key in &existing_tool.unsupported_platforms {
+                    if marker_still_applies(&mut resolve, existing_tool, platform_key) {
+                        entry.unsupported_platforms.insert(platform_key.clone());
+                    }
                 }
             }
             if !existing_tool.options.is_empty() {
@@ -4999,11 +6981,13 @@ where
                     // toolset only resolves the current platform's options. Keep
                     // the platforms that no fresh entry of this version refreshed.
                     let mut kept = existing_tool.clone();
-                    kept.platforms.retain(|platform, _| {
-                        !fresh_platforms
-                            .contains(&(existing_tool.version.clone(), platform.clone()))
-                    });
-                    if !kept.platforms.is_empty() {
+                    let refreshed = |platform: &String| {
+                        fresh_platforms.contains(&(existing_tool.version.clone(), platform.clone()))
+                    };
+                    kept.platforms.retain(|platform, _| !refreshed(platform));
+                    kept.unsupported_platforms
+                        .retain(|platform| !refreshed(platform));
+                    if !kept.platforms.is_empty() || !kept.unsupported_platforms.is_empty() {
                         by_key.insert(key, kept);
                     }
                 }
@@ -5017,41 +7001,21 @@ where
                 let resolved_options = Platform::parse(platform_key)
                     .ok()
                     .and_then(|platform| resolve(&existing_tool.version, &platform));
-                let Some(resolved_options) = resolved_options else {
-                    by_key
-                        .entry(key.clone())
-                        .or_insert_with(|| LockfileTool {
-                            version: existing_tool.version.clone(),
-                            backend: existing_tool.backend.clone(),
-                            specifiers: existing_tool.specifiers.clone(),
-                            options: existing_tool.options.clone(),
-                            platforms: BTreeMap::new(),
-                            aube: existing_tool.aube.clone(),
-                            uv: existing_tool.uv.clone(),
-                        })
-                        .platforms
-                        .insert(platform_key.clone(), info.clone());
-                    continue;
-                };
-
-                let target_key = (existing_tool.version.clone(), resolved_options.clone());
-                let target = by_key.entry(target_key).or_insert_with(|| LockfileTool {
-                    version: existing_tool.version.clone(),
-                    backend: existing_tool.backend.clone(),
-                    specifiers: existing_tool.specifiers.clone(),
-                    options: resolved_options,
-                    platforms: BTreeMap::new(),
-                    aube: existing_tool.aube.clone(),
-                    uv: existing_tool.uv.clone(),
-                });
-                target
-                    .specifiers
-                    .extend(existing_tool.specifiers.iter().cloned());
-                target
+                rekeyed_entry(&mut by_key, existing_tool, resolved_options)
                     .platforms
                     .entry(platform_key.clone())
                     .and_modify(|fresh| *fresh = fresh.merge_with(info))
                     .or_insert_with(|| info.clone());
+            }
+            // Unlike a legacy platform entry, a marker was always written
+            // with the options it was tried with, so it keeps its own key.
+            for platform_key in &existing_tool.unsupported_platforms {
+                if !marker_still_applies(&mut resolve, existing_tool, platform_key) {
+                    continue;
+                }
+                rekeyed_entry(&mut by_key, existing_tool, None)
+                    .unsupported_platforms
+                    .insert(platform_key.clone());
             }
             if !by_key.contains_key(&key) {
                 consumed_keys.insert(key);
@@ -5061,13 +7025,20 @@ where
 
     let tools = by_key
         .into_values()
+        .map(|mut tool| {
+            // A platform with a resolved entry is not unsupported.
+            let platforms = &tool.platforms;
+            tool.unsupported_platforms
+                .retain(|platform| !platforms.contains_key(platform));
+            tool
+        })
         .sorted_by(|a, b| {
             a.version
                 .cmp(&b.version)
                 .then_with(|| a.options.cmp(&b.options))
         })
         .collect();
-    (tools, consumed_keys)
+    Ok((tools, consumed_keys))
 }
 
 fn preserve_absent_tool_entries(
@@ -5158,6 +7129,7 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
         legacy_lockfiles,
         outdated_warning_checked: AtomicBool::new(false),
         outdated_warning_suppressed: AtomicBool::new(false),
+        locked_backends: Default::default(),
     }
 }
 
@@ -5182,7 +7154,7 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     let legacy_lockfiles = &discovery.legacy_lockfiles;
 
     let mut seen_roots: HashSet<PathBuf> = HashSet::new();
-    let mut all: Vec<Lockfile> = Vec::new();
+    let mut all: Vec<Arc<Lockfile>> = Vec::new();
     // Where each root's lockfiles start in `all`. Roots are read from the
     // outermost config in, while each root's own lockfiles go highest first.
     let mut root_starts: Vec<usize> = Vec::new();
@@ -5227,23 +7199,20 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
         cache.insert(discovery.cache_key.clone(), Arc::new(by_precedence));
     }
 
-    let result = all.into_iter().fold(None, |acc: Option<Lockfile>, l| {
-        let Some(mut acc) = acc else {
-            return Some(l);
-        };
-        merge_lockfile_for_lookup(&mut acc, l);
-        Some(acc)
-    });
-
-    let result = result.unwrap_or_default();
-
-    let result = Arc::new(result);
+    // A lone lockfile is the merged view as it is; only merging copies.
+    let result = all
+        .into_iter()
+        .reduce(|mut acc, l| {
+            merge_lockfile_for_lookup(Arc::make_mut(&mut acc), Arc::unwrap_or_clone(l));
+            acc
+        })
+        .unwrap_or_default();
     cache.insert(discovery.cache_key.clone(), Arc::clone(&result));
     result
 }
 
 /// The lockfiles [`read_all_lockfiles`] merges, highest precedence first.
-fn read_lockfiles_by_precedence(config: &Config) -> Arc<Vec<Lockfile>> {
+fn read_lockfiles_by_precedence(config: &Config) -> Arc<Vec<Arc<Lockfile>>> {
     let key = |config: &Config| {
         config
             .lockfile_discovery(|| derive_lockfile_discovery(config))
@@ -5272,14 +7241,14 @@ fn read_lockfiles_by_precedence(config: &Config) -> Arc<Vec<Lockfile>> {
     cached(&key).unwrap_or_default()
 }
 
-fn push_existing_lockfile(config: &Config, lockfiles: &mut Vec<Lockfile>, path: &Path) {
+fn push_existing_lockfile(config: &Config, lockfiles: &mut Vec<Arc<Lockfile>>, path: &Path) {
     if !path.exists() {
         return;
     }
-    match Lockfile::read(path) {
+    match read_parsed_lockfile(path) {
         Ok(mut lockfile) => {
             if !lockfile_is_trusted(config, path) {
-                lockfile.drop_what_needs_trust(path);
+                Arc::make_mut(&mut lockfile).drop_what_needs_trust(path);
             }
             lockfiles.push(lockfile)
         }
@@ -5309,7 +7278,12 @@ fn backend_names_no_tool(full: &str) -> bool {
 /// project is trusted its lock may confirm the backend the tool key or the
 /// registry selects, or that the user installed the tool with, but not
 /// replace it.
-fn locked_backend_needs_trust(short: &str, full: &str) -> bool {
+///
+/// The registry selects one backend for a tool at `version`: the first that
+/// this platform and configuration allow. The others it lists are fallbacks,
+/// often a third-party asdf or vfox plugin, and moving a tool onto one of them
+/// is a choice of backend like any other.
+fn locked_backend_needs_trust(short: &str, full: &str, version: &str) -> bool {
     if crate::args::split_bracketed_opts(full).is_some() {
         return true;
     }
@@ -5321,7 +7295,8 @@ fn locked_backend_needs_trust(short: &str, full: &str) -> bool {
         |full: &'static str| crate::args::split_bracketed_opts(full).map_or(full, |(full, _)| full);
     let registry = crate::registry::REGISTRY
         .get(short.as_ref())
-        .is_some_and(|tool| tool.backends.iter().any(|b| without_opts(b.full) == full));
+        .and_then(|tool| tool.backends_for_version(Some(version)).first().copied())
+        .is_some_and(|selected| without_opts(selected) == full);
     !registry && crate::toolset::install_state::get_tool_full(&short).as_deref() != Some(full)
 }
 
@@ -5340,7 +7315,7 @@ impl Lockfile {
         for (short, entries) in &mut self.tools {
             entries.retain_mut(|entry| {
                 if let Some(full) = &entry.backend
-                    && locked_backend_needs_trust(short, full)
+                    && locked_backend_needs_trust(short, full, &entry.version)
                 {
                     // The same file is read for each config and for the
                     // merged view, so warn once per entry.
@@ -5351,18 +7326,42 @@ impl Lockfile {
                     );
                     return false;
                 }
+                // A version that needs trust in the config needs it here too, or the lockfile
+                // would turn a `latest` request into it. Safe mode loads such a config without
+                // trust, so it keeps the pin as well.
+                if !Settings::safe_mode()
+                    && crate::config::config_file::version_requires_trust(&entry.version)
+                {
+                    warn_once!(
+                        "{} locks {short} to {}, which needs its config to be trusted; ignoring the entry. Run `mise trust` to use it",
+                        display_path(path),
+                        entry.version,
+                    );
+                    return false;
+                }
                 entry.uv = None;
-                entry.aube = None;
+                // The graph pins integrity hashes and the backend fetches from
+                // the user's registry, so it stays unless it names a place to
+                // download from, which only a trusted lockfile may do.
+                if !entry
+                    .aube
+                    .as_ref()
+                    .is_some_and(|graph| graph.load().is_ok_and(aube_graph_names_only_registry))
+                {
+                    entry.aube = None;
+                }
                 for info in entry.platforms.values_mut() {
                     info.url = None;
                     info.url_api = None;
                     info.conda_deps = None;
+                    info.provenance = None;
                     // Extra archives are matched to the backend's patterns by
                     // position, so each keeps its checksum. Without a URL the
                     // backend resolves the asset itself.
                     for artifact in &mut info.additional_artifacts {
                         artifact.url.clear();
                         artifact.url_api = None;
+                        artifact.provenance = None;
                     }
                 }
                 true
@@ -5373,6 +7372,264 @@ impl Lockfile {
     }
 }
 
+/// Whether an aube dependency graph resolves every package from the registry
+/// by integrity hash alone. It is an allowlist of the exact shapes a registry
+/// graph has: every section, entry field and value must be one listed here,
+/// so a source mise cannot name (a URL, git or `owner/repo` shorthand, a path
+/// or tarball file, `link:`, `file:`, `portal:`, an `npm:` alias) never
+/// matches, and neither does a field this check does not know, whatever aube
+/// does with it:
+///
+/// - only the sections a registry graph needs are present, each of the type
+///   aube writes (`settings`, `importers`, `packages`, `snapshots` and `time`
+///   are tables), and `settings` holds only aube's boolean settings;
+/// - the only importer is the install prefix itself, `.`: aube installs
+///   another importer key as a workspace directory relative to it;
+/// - every package key is `name@version` and its resolution is one non-empty
+///   `integrity`;
+/// - an importer, package or snapshot entry carries only the fields aube
+///   writes for a registry package (not `aliasOf` or `version`, which belong
+///   to aliases and URL sources), each of the type aube writes;
+/// - every importer and snapshot dependency names a package with that
+///   integrity entry, by a plain name and version;
+/// - every `bundledDependencies` entry is a plain package name: aube links the
+///   commands of `node_modules/<entry>` below the package, so a path there
+///   would reach outside what the registry served.
+fn aube_graph_names_only_registry(lock: &AubeLock) -> bool {
+    use toml::Value;
+    const SECTIONS: [&str; 6] = [
+        "lockfileVersion",
+        "settings",
+        "importers",
+        "packages",
+        "snapshots",
+        "time",
+    ];
+    const SETTINGS: [&str; 3] = [
+        "autoInstallPeers",
+        "excludeLinksFromLockfile",
+        "lockfileIncludeTarballUrl",
+    ];
+    const DEPENDENCIES: [&str; 4] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ];
+    const IMPORTER: [&str; 5] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "skippedOptionalDependencies",
+    ];
+    const PACKAGE: [&str; 10] = [
+        "resolution",
+        "engines",
+        "cpu",
+        "os",
+        "libc",
+        "deprecated",
+        "hasBin",
+        "peerDependencies",
+        "peerDependenciesMeta",
+        "bundledDependencies",
+    ];
+    const SNAPSHOT: [&str; 7] = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "transitivePeerDependencies",
+        "optional",
+        "bundledDependencies",
+    ];
+    // npm names never start with `.` or `_`, and `.` or `..` would be a path.
+    let part_ok = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['.', '_'])
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~-".contains(c))
+    };
+    let name_ok = |name: &str| match name.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, rest)| part_ok(scope) && part_ok(rest)),
+        None => part_ok(name),
+    };
+    // The release, then an optional peer suffix such as `(react@18.2.0)`.
+    let version_ok = |version: &str| {
+        let (release, peers) = version.split_once('(').unwrap_or((version, ""));
+        release.starts_with(|c: char| c.is_ascii_digit())
+            && release
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
+            && peers
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~-@/+() ".contains(c))
+    };
+    let specifier_ok = |specifier: &str| {
+        !specifier.is_empty()
+            && specifier
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".^~<>=|*+- ".contains(c))
+    };
+    // `name@version` with the peer suffix dropped: the key of a package entry.
+    let package_key = |name: &str, version: &str| {
+        (name_ok(name) && version_ok(version))
+            .then(|| format!("{name}@{}", version.split('(').next().unwrap_or(version)))
+    };
+    let only_fields = |entry: &Value, fields: &[&str]| {
+        entry
+            .as_table()
+            .is_some_and(|entry| entry.keys().all(|key| fields.contains(&key.as_str())))
+    };
+    let is_name = |value: &Value| value.as_str().is_some_and(name_ok);
+    let names = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|names| names.iter().all(is_name))
+    };
+    // aube reads `os`, `cpu` and `libc` as one string or a list of them.
+    let strings = |value: &Value| match value {
+        Value::String(_) => true,
+        Value::Array(values) => values.iter().all(Value::is_str),
+        _ => false,
+    };
+    let string_values = |value: &Value| {
+        value
+            .as_table()
+            .is_some_and(|table| table.values().all(Value::is_str))
+    };
+    let optional =
+        |entry: &Value, field: &str, ok: &dyn Fn(&Value) -> bool| entry.get(field).is_none_or(ok);
+    // `true` bundles the snapshot's dependencies, which are checked as names.
+    let bundled_ok = |entry: &Value| {
+        optional(entry, "bundledDependencies", &|bundled| {
+            bundled.is_bool() || names(bundled)
+        })
+    };
+    let graph = &lock.graph;
+    let table = |name: &str| graph.get(name).and_then(Value::as_table);
+    let (Some(importers), Some(packages)) = (table("importers"), table("packages")) else {
+        return false;
+    };
+    let has_package = |name: &str, version: &str| {
+        package_key(name, version).is_some_and(|key| packages.contains_key(&key))
+    };
+    let split_key = |key: &str| -> Option<(String, String)> {
+        let release = key.split('(').next().unwrap_or(key);
+        let (name, version) = release.rsplit_once('@')?;
+        let peers = &key[release.len()..];
+        version_ok(&format!("{version}{peers}")).then(|| (name.to_string(), version.to_string()))
+    };
+    let package_ok = |package: &Value| {
+        only_fields(package, &PACKAGE)
+            && package
+                .get("resolution")
+                .and_then(Value::as_table)
+                .is_some_and(|resolution| {
+                    resolution.len() == 1
+                        && resolution
+                            .get("integrity")
+                            .and_then(Value::as_str)
+                            .is_some_and(|integrity| !integrity.is_empty())
+                })
+            && optional(package, "engines", &string_values)
+            && ["cpu", "os", "libc"]
+                .iter()
+                .all(|field| optional(package, field, &strings))
+            && optional(package, "deprecated", &Value::is_str)
+            && optional(package, "hasBin", &Value::is_bool)
+            // A peer range is a range, as an importer's specifier is: a `link:`,
+            // `npm:` alias or tarball there would not resolve from the registry.
+            && optional(package, "peerDependencies", &|peers| {
+                peers.as_table().is_some_and(|t| {
+                    t.iter()
+                        .all(|(k, v)| name_ok(k) && v.as_str().is_some_and(specifier_ok))
+                })
+            })
+            && optional(package, "peerDependenciesMeta", &|meta| {
+                meta.as_table().is_some_and(|meta| {
+                    meta.iter().all(|(name, meta)| {
+                        name_ok(name)
+                            && only_fields(meta, &["optional"])
+                            && optional(meta, "optional", &Value::is_bool)
+                    })
+                })
+            })
+            && bundled_ok(package)
+    };
+    graph.keys().all(|key| SECTIONS.contains(&key.as_str()))
+        && graph
+            .get("lockfileVersion")
+            .is_none_or(|version| version.is_str() || version.is_integer() || version.is_float())
+        && graph.get("settings").is_none_or(|settings| {
+            settings.as_table().is_some_and(|settings| {
+                settings
+                    .iter()
+                    .all(|(key, value)| SETTINGS.contains(&key.as_str()) && value.is_bool())
+            })
+        })
+        && graph.get("time").is_none_or(string_values)
+        && packages.iter().all(|(key, package)| {
+            split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
+                && package_ok(package)
+        })
+        // A tool installs into one prefix, the `.` importer. aube reads any
+        // other importer key as a workspace directory relative to that
+        // prefix, such as `..`.
+        && importers.iter().all(|(key, importer)| {
+            key == "."
+                && only_fields(importer, &IMPORTER)
+                && IMPORTER.iter().all(|section| {
+                    importer
+                        .get(section)
+                        .is_none_or(|deps| match deps.as_table() {
+                            Some(deps) => deps.iter().all(|(name, dep)| {
+                                let field = |field: &str| dep.get(field).and_then(Value::as_str);
+                                // A skipped optional dependency is installed from nowhere:
+                                // aube writes the `0.0.0` placeholder for its version and
+                                // reads only the specifier back.
+                                let dep_version_ok = |version: &str| match *section {
+                                    "skippedOptionalDependencies" => {
+                                        name_ok(name) && version_ok(version)
+                                    }
+                                    _ => has_package(name, version),
+                                };
+                                only_fields(dep, &["specifier", "version"])
+                                    && field("specifier").is_some_and(specifier_ok)
+                                    && field("version").is_some_and(dep_version_ok)
+                            }),
+                            None => false,
+                        })
+                })
+        })
+        && graph.get("snapshots").is_none_or(|snapshots| {
+            snapshots.as_table().is_some_and(|snapshots| {
+                snapshots.iter().all(|(key, snapshot)| {
+                    split_key(key).is_some_and(|(name, version)| has_package(&name, &version))
+                        && only_fields(snapshot, &SNAPSHOT)
+                        && optional(snapshot, "optional", &Value::is_bool)
+                        && optional(snapshot, "transitivePeerDependencies", &names)
+                        && bundled_ok(snapshot)
+                        && DEPENDENCIES.iter().all(|section| {
+                            snapshot
+                                .get(section)
+                                .is_none_or(|deps| match deps.as_table() {
+                                    Some(deps) => deps.iter().all(|(name, version)| {
+                                        version
+                                            .as_str()
+                                            .is_some_and(|version| has_package(name, version))
+                                    }),
+                                    None => false,
+                                })
+                        })
+                })
+            })
+        })
+}
+
 fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
     warn_outdated_lockfiles(config);
     let monorepo_root = config.monorepo_lockfile_root();
@@ -5381,17 +7638,40 @@ fn read_lockfile_for(config: &Config, path: &Path) -> Arc<Lockfile> {
         .as_deref()
         .and_then(|root| legacy_lockfile_path_for_config(path, root));
 
-    let trusted = lockfile_is_trusted(config, &lockfile_path);
-    read_lockfile_at(lockfile_path, legacy_path, trusted)
+    read_lockfile_at(lockfile_path, legacy_path, |path| {
+        lockfile_is_trusted(config, path)
+    })
+}
+
+/// Read the lockfile at `path` uncached, merged with the legacy monorepo
+/// lockfiles that migrate into it. Each is reduced to what it may decide
+/// unless its own config is trusted ([`Lockfile::drop_what_needs_trust`]).
+pub fn read_lockfile_as_trusted(config: &Config, path: &Path) -> Result<Lockfile> {
+    let read = |path: &Path| -> Result<Lockfile> {
+        let mut lockfile = Lockfile::read(path)?;
+        if !lockfile_is_trusted(config, path) {
+            lockfile.drop_what_needs_trust(path);
+        }
+        Ok(lockfile)
+    };
+    let mut lockfile = read(path)?;
+    for (source, target) in monorepo_lockfile_migration_paths(config) {
+        if target == path && source.exists() {
+            merge_lockfile_preserving_root(&mut lockfile, read(&source)?);
+        }
+    }
+    Ok(lockfile)
 }
 
 /// Read the lockfile at `lockfile_path`, merged with a legacy monorepo
-/// lockfile. Unless `trusted`, it is reduced to what a lockfile may decide
-/// before its config is trusted ([`Lockfile::drop_what_needs_trust`]).
+/// lockfile. Unless `trusted` says so, it is reduced to what a lockfile may
+/// decide before its config is trusted ([`Lockfile::drop_what_needs_trust`]).
+/// `trusted` is only asked on a cache miss: it costs a scan of the config
+/// paths, and lookups ask for the same lockfile once per tool.
 fn read_lockfile_at(
     lockfile_path: PathBuf,
     legacy_path: Option<PathBuf>,
-    trusted: bool,
+    trusted: impl FnOnce(&Path) -> bool,
 ) -> Arc<Lockfile> {
     let cache_key: Vec<PathBuf> = std::iter::once(lockfile_path.clone())
         .chain(legacy_path.iter().cloned())
@@ -5406,8 +7686,8 @@ fn read_lockfile_at(
     }
 
     let primary_exists = lockfile_path.exists();
-    let mut lockfile = Lockfile::read(&lockfile_path)
-        .unwrap_or_else(|err| handle_lockfile_read_error(err, &lockfile_path));
+    let mut lockfile = read_parsed_lockfile(&lockfile_path)
+        .unwrap_or_else(|err| Arc::new(handle_lockfile_read_error(err, &lockfile_path)));
     if let Some(legacy_path) = &legacy_path
         && let Err(err) = merge_legacy_lockfile_if_present(
             &mut lockfile,
@@ -5421,11 +7701,10 @@ fn read_lockfile_at(
             display_path(legacy_path)
         );
     }
-    if !trusted {
-        lockfile.drop_what_needs_trust(&lockfile_path);
+    if !trusted(&lockfile_path) {
+        Arc::make_mut(&mut lockfile).drop_what_needs_trust(&lockfile_path);
     }
 
-    let lockfile = Arc::new(lockfile);
     cache.insert(cache_key, Arc::clone(&lockfile));
     lockfile
 }
@@ -5441,6 +7720,12 @@ pub(crate) fn read_lockfile_for_tool_source(
     warn_outdated_lockfiles(config);
     if let ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path) = source {
         return Ok(read_lockfile_for_config_path(config, path));
+    }
+    // A request no file owns (a CLI argument, a task tool, ...) takes its pin
+    // from the merged lockfiles, so its dependency tables must come from there
+    // too, or the pin names packages this read cannot find.
+    if source.path().is_none() {
+        return Ok(read_all_lockfiles(config).as_ref().clone());
     }
 
     let monorepo_root = config.monorepo_lockfile_root();
@@ -5458,7 +7743,6 @@ pub(crate) fn read_lockfile_for_tool_source(
     {
         warn_outdated_lockfile(
             &lockfile_path,
-            jiff::Zoned::now().date(),
             "run `mise lock --upgrade` from its config directory",
         );
     }
@@ -5470,11 +7754,13 @@ pub(crate) fn read_lockfile_for_tool_source(
 
     // A stub run from elsewhere reads the lockfile of a config that is not
     // loaded, so that config's trust decides.
-    let trusted = lockfile_is_trusted(config, &lockfile_path)
-        || !Settings::safe_mode()
-            && matches!(source, ToolSource::ToolStub(stub)
-            if tool_stub_config(stub)
-                .is_some_and(|(config_path, _)| crate::config::config_file::is_path_trusted(&config_path)));
+    let trusted = |path: &Path| {
+        lockfile_is_trusted(config, path)
+            || !Settings::safe_mode()
+                && matches!(source, ToolSource::ToolStub(stub)
+                if tool_stub_config(stub)
+                    .is_some_and(|(config_path, _)| crate::config::config_file::is_path_trusted(&config_path)))
+    };
     Ok(read_lockfile_at(lockfile_path, legacy_path, trusted)
         .as_ref()
         .clone())
@@ -5505,6 +7791,9 @@ pub(crate) struct LockedVersionQuery<'a> {
     pub(crate) legacy_options_fallback: bool,
     pub(crate) backend: Option<&'a dyn Backend>,
     pub(crate) selection_options: &'a ToolVersionOptions,
+    /// The platform whose lock options select the entry: the current one,
+    /// except for `mise lock --check` on another platform.
+    pub(crate) target: &'a PlatformTarget,
 }
 
 pub(crate) fn get_locked_version(
@@ -5522,6 +7811,7 @@ pub(crate) fn get_locked_version(
         legacy_options_fallback,
         backend,
         selection_options,
+        target,
     } = query;
     let settings = Settings::get();
     if !settings.lockfile_enabled() {
@@ -5569,12 +7859,9 @@ pub(crate) fn get_locked_version(
             // The registry's options are for the backend it chose. Another
             // backend would read them as its own settings and never match.
             let options = if !request.registry_options_are_not_for(full) {
-                backend.lockfile_options(request, &PlatformTarget::from_current())?
+                backend.lockfile_options(request, target)?
             } else {
-                backend.lockfile_options(
-                    &request.without_registry_options(),
-                    &PlatformTarget::from_current(),
-                )?
+                backend.lockfile_options(&request.without_registry_options(), target)?
             };
             return Ok(Some((
                 options,
@@ -5813,11 +8100,11 @@ fn reads_shared_monorepo_lockfile(config: &Config, source: &ToolSource) -> bool 
 /// The first lockfile, nearest config first, whose lookup decides the request.
 /// Lockfiles that are ambiguous on their own are skipped.
 fn nearest_lockfile_decision<T>(
-    lockfiles: &[Lockfile],
+    lockfiles: &[impl std::borrow::Borrow<Lockfile>],
     mut lookup: impl FnMut(&Lockfile) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
     for lockfile in lockfiles {
-        match lookup(lockfile) {
+        match lookup(lockfile.borrow()) {
             Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) => {}
             // A lockfile that is itself ambiguous decides nothing; a farther
@@ -5904,7 +8191,7 @@ fn matching_request_bindings<'a>(
 ///   for a pair of `1.9b` and `1.10b`. Where it does order, `Versioning` agrees
 ///   with it: `Versioning::new` reaches for `SemVer` first.
 fn cmp_lockfile_versions_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
-    (versions::Versioning::new(b), b).cmp(&(versions::Versioning::new(a), a))
+    (crate::semver::version_sort_key(b), b).cmp(&(crate::semver::version_sort_key(a), a))
 }
 
 fn select_unbound_lockfile_tool<'a>(
@@ -5953,7 +8240,9 @@ pub(crate) fn credential_query_param(text: &str) -> Option<String> {
         .find(|name| mise_util::redactions::is_credential_query_param(name))
 }
 
-fn strip_lock_option_credentials(value: &str) -> String {
+/// One option value without credentials, as `mise.lock` records it. Install
+/// manifests and install identities record options through this too.
+pub(crate) fn strip_lock_option_credentials(value: &str) -> String {
     let value = mise_util::redactions::strip_url_credentials_in_value(value);
     // An npm credential setting is masked as the installer reads it: split into
     // shell words the way `npm_args` is, so a value made of quoted and unquoted
@@ -6004,6 +8293,27 @@ fn strip_lock_option_credentials(value: &str) -> String {
     }
 }
 
+/// The entry of `entries` that the lookup ([`get_locked_version`]) took an
+/// entry it found for `version`, `backend` and `options` from. The lookup
+/// hands back an entry recorded without options under the request's options
+/// ([`lockfile_tool_with_request_options`]) when no entry has the request's
+/// options, so that is the entry when none has `options`.
+fn stored_entry_of<'a>(
+    entries: &'a [LockfileTool],
+    version: &str,
+    backend: Option<&str>,
+    options: &BTreeMap<String, String>,
+) -> Option<&'a LockfileTool> {
+    let same = |tool: &&LockfileTool| tool.version == version && tool.backend.as_deref() == backend;
+    let mut candidates = entries.iter().filter(same);
+    candidates
+        .clone()
+        .find(|tool| tool.options == *options)
+        .or_else(|| candidates.find(|tool| tool.options.is_empty()))
+}
+
+/// `found`, an entry recorded without options, as the lookup hands it to a
+/// request with `request_options` ([`stored_entry_of`] finds it again).
 fn lockfile_tool_with_request_options(
     found: &LockfileTool,
     request_options: &BTreeMap<String, String>,
@@ -6248,42 +8558,248 @@ pub(crate) fn ensure_locked_url_matches_version(
 /// This is used for backend discovery where we just need any entry's backend.
 /// The backend `short`'s lock entries record for `version`; see
 /// [`locked_backend`].
+/// The repository `mise.lock` pins the package to, whatever install options
+/// the entry was written with, and whatever version when `version` has no
+/// entry yet: the repository belongs to the package, so changing an option or
+/// upgrading must not drop the pin before the install is verified.
+pub(crate) fn get_locked_npm_provenance(
+    config: &Config,
+    request: &ToolRequest,
+    version: &str,
+    backend: &str,
+) -> Result<Option<PackageProvenance>> {
+    if !Settings::get().lockfile_enabled() {
+        return Ok(None);
+    }
+    // Only the lockfile that owns the request: a tool an override config
+    // declares must not inherit a pin from the project's lockfile.
+    let lockfile = match request.lockfile_source() {
+        Some(ToolSource::MiseToml(path)) => read_lockfile_for(config, path),
+        Some(source) if source.path().is_some() => {
+            match read_lockfile_for_tool_source(config, source) {
+                Ok(lockfile) => Arc::new(lockfile),
+                Err(_) => return Ok(None),
+            }
+        }
+        Some(_) => read_all_lockfiles(config),
+        None => return Ok(None),
+    };
+    let recorded = lockfile.package_pins.get(backend);
+    // The package's entries under every alias, so a new release of an alias
+    // with entries of its own still takes the pin another alias holds.
+    let package = lockfile.package_entries(Some(backend)).unwrap_or_default();
+    pinned_package_provenance(&package, recorded, version, Some(backend))
+}
+
+/// The repository `entries` pin `backend`'s package to for `version`. A
+/// version with an entry keeps its own pin, or its lack of one, so a release
+/// from before the package published provenance can stay locked beside a
+/// pinned one. A version with no entry yet, such as the one an upgrade moves
+/// to, takes the repository the package's pinned entries name, so a release
+/// built anywhere else is refused and its new entry keeps the pin. When those
+/// entries name more than one repository, the package's repository is not
+/// known, so a version with no entry is an error rather than an unpinned
+/// install: the user has to reconcile the pins first. The same holds for a
+/// version whose entries, under different aliases or options, pin it to more
+/// than one repository: no one of them is taken. When no entry is pinned,
+/// the version takes `recorded`, the pin the lockfile kept for the package
+/// after pruning removed its pinned entries.
+pub(crate) fn pinned_package_provenance<'a>(
+    entries: impl IntoIterator<Item = &'a LockfileTool> + Clone,
+    recorded: Option<&PackageProvenance>,
+    version: &str,
+    backend: Option<&str>,
+) -> Result<Option<PackageProvenance>> {
+    let package = || {
+        entries
+            .clone()
+            .into_iter()
+            .filter(move |tool| tool.backend.as_deref() == backend)
+    };
+    let has_version = package().any(|tool| tool.version == version);
+    let pins = package()
+        .filter(|tool| !has_version || tool.version == version)
+        .filter_map(|tool| tool.provenance.as_ref())
+        .map(|pin| pin.repository.as_str())
+        .unique()
+        .collect_vec();
+    match pins.as_slice() {
+        // A version locked without a pin, under every alias, stays unpinned.
+        [] if has_version => Ok(None),
+        [] => Ok(recorded.cloned()),
+        [repository] => Ok(Some(PackageProvenance {
+            repository: repository.to_string(),
+        })),
+        repositories => bail!(
+            "mise.lock pins {} to more than one repository ({}), so {version} has no repository to verify its provenance against; \
+             remove the lock entries whose pin is stale, and the package's `[package-pin-conflicts]` record if it has one, then try again",
+            backend.unwrap_or("the package"),
+            repositories.join(", ")
+        ),
+    }
+}
+
+/// The pin for a new entry of `version`, or `None` when the package's entries
+/// disagree, so the caller writes no entry. The conflict is warned about once.
+fn new_entry_provenance(
+    entries: &[LockfileTool],
+    recorded: Option<&PackageProvenance>,
+    version: &str,
+    backend: Option<&str>,
+) -> Option<Option<PackageProvenance>> {
+    match pinned_package_provenance(entries, recorded, version, backend) {
+        Ok(pin) => Some(pin),
+        Err(err) => {
+            warn_once!("{err:#}");
+            None
+        }
+    }
+}
+
+/// Keeps in `pins` the repository a package of `previous` was pinned to when
+/// `current`, the same tool's entries after an update or a prune, still locks
+/// the package but no longer names a repository for it: the pinned entries
+/// went, and the ones left are releases from before the package published
+/// provenance. A pin kept this way only covers versions with no entry, so it
+/// answers no request, and is dropped once an entry names a repository again
+/// or the package has no entries (see [`Lockfile::package_pins_to_write`]).
+/// A package whose entries named more than one repository has none to keep.
+fn record_dropped_package_pins(
+    pins: &mut BTreeMap<String, PackageProvenance>,
+    previous: &[LockfileTool],
+    current: &[LockfileTool],
+) {
+    let previous_pins = previous
+        .iter()
+        .filter_map(|tool| Some((tool.backend.as_deref()?, tool.provenance.as_ref()?)))
+        .into_group_map();
+    for (backend, repositories) in previous_pins {
+        let [pin] = repositories
+            .into_iter()
+            .unique_by(|pin| &pin.repository)
+            .collect_vec()[..]
+        else {
+            continue;
+        };
+        let mut package = current
+            .iter()
+            .filter(|tool| tool.backend.as_deref() == Some(backend))
+            .peekable();
+        if package.peek().is_some() && package.all(|tool| tool.provenance.is_none()) {
+            pins.insert(backend.to_string(), pin.clone());
+        }
+    }
+}
+
+/// Whether `entries` pin one backend's package to more than one repository, which
+/// leaves a version they do not cover no repository to verify against.
+pub fn package_pins_disagree(entries: &[LockfileTool]) -> bool {
+    entries
+        .iter()
+        .filter_map(|tool| {
+            Some((
+                tool.backend.as_deref(),
+                &tool.provenance.as_ref()?.repository,
+            ))
+        })
+        .into_group_map()
+        .values()
+        .any(|repositories| repositories.iter().unique().count() > 1)
+}
+
 pub(crate) fn get_locked_backend_for_version(
     config: &Config,
     short: &str,
     version: Option<&str>,
 ) -> Option<String> {
-    let settings = Settings::get();
-    if !settings.lockfile_enabled() {
+    if !Settings::get().lockfile_enabled() {
         return None;
     }
+    let discovery = config.lockfile_discovery(|| derive_lockfile_discovery(config));
+    // Read before the lockfiles are. An invalidation advances the generation
+    // only after it clears the caches, so an answer stored under this
+    // generation never comes from caches an invalidation after it dropped.
+    let generation = CACHE_GENERATION.load(Ordering::SeqCst);
+    memoized_locked_tool(&discovery.locked_backends, generation, short, || {
+        find_locked_tool(config, short)
+    })
+    .backend(version)
+}
 
+/// The answer `memo` holds for `short` at `generation`, or `find`'s, which is
+/// kept unless the memo already moved on to a later generation.
+fn memoized_locked_tool(
+    memo: &Mutex<LockedBackends>,
+    generation: u64,
+    short: &str,
+    find: impl FnOnce() -> LockedTool,
+) -> Arc<LockedTool> {
+    {
+        let memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.generation == generation
+            && let Some(found) = memo.by_tool.get(short)
+        {
+            return found.clone();
+        }
+    }
+    let found = Arc::new(find());
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.generation < generation {
+        memo.by_tool.clear();
+        memo.generation = generation;
+    }
+    if memo.generation == generation {
+        memo.by_tool.insert(short.to_string(), found.clone());
+    }
+    found
+}
+
+/// The lock entries [`get_locked_backend_for_version`] decides by, without the memo.
+fn find_locked_tool(config: &Config, short: &str) -> LockedTool {
     // Discovery includes parent lockfiles and runs before registry fallback.
     // A recorded backend must not revive a disabled backend for a shorthand,
     // and one mise cannot construct must not hide a usable entry, the same
-    // test lockfile resolution applies to its candidates.
-    let usable = |tool: &&LockfileTool| {
-        tool.backend.as_ref().is_some_and(|full| {
-            backend::arg_to_backend(BackendArg::new(full.clone(), Some(full.clone())))
+    // test lockfile resolution applies to its candidates. A removed backend is
+    // kept, so the tool fails with the removal error instead of quietly
+    // installing from whatever backend the registry names.
+    let usable = |full: &str| {
+        backend::removed_backend_error(full).is_some()
+            || backend::arg_to_backend(BackendArg::new(full.to_string(), Some(full.to_string())))
                 .is_some_and(|backend| !backend::is_disabled_backend_type(&backend.get_type()))
-        })
     };
-    // The lockfile with the highest precedence that locks the tool decides
-    // alone: a global or parent lockfile already on another backend must not
-    // override or split a project's entries.
     let lockfiles = read_lockfiles_by_precedence(config);
-    let entries = lockfiles
+    usable_lock_entries(&lockfiles, short, usable)
+        .map(|entries| LockedTool::new(&entries))
+        .unwrap_or_default()
+}
+
+/// The entries of `short` in the lockfile with the highest precedence that
+/// has any whose backend is `usable`: a global or parent lockfile already on
+/// another backend must not override or split a project's entries.
+///
+/// `usable` constructs a backend, and a tool can have an entry per version
+/// locked, so it is asked once per distinct backend.
+fn usable_lock_entries<'a>(
+    lockfiles: &'a [Arc<Lockfile>],
+    short: &str,
+    mut usable: impl FnMut(&str) -> bool,
+) -> Option<Vec<&'a LockfileTool>> {
+    let mut known: HashMap<&str, bool> = HashMap::new();
+    lockfiles
         .iter()
         .map(|lockfile| {
             lockfile
                 .tools_for(short)
                 .into_iter()
                 .flatten()
-                .filter(usable)
+                .filter(|tool| {
+                    tool.backend
+                        .as_deref()
+                        .is_some_and(|full| *known.entry(full).or_insert_with(|| usable(full)))
+                })
                 .collect::<Vec<_>>()
         })
-        .find(|entries| !entries.is_empty())?;
-    locked_backend(&entries, version)
+        .find(|entries| !entries.is_empty())
 }
 
 /// Which of a tool's lock entries decides its backend. Without a `version`,
@@ -6292,6 +8808,9 @@ pub(crate) fn get_locked_backend_for_version(
 /// locked backend only when the tool is locked under one backend, and entries
 /// that already split versions across backends leave the choice to the
 /// registry.
+///
+/// A direct search for a single question; [`LockedTool`] answers the same for
+/// many versions of one tool.
 fn locked_backend(entries: &[&LockfileTool], version: Option<&str>) -> Option<String> {
     let Some(version) = version else {
         return entries.first().and_then(|tool| tool.backend.clone());
@@ -6376,6 +8895,37 @@ fn should_retry_lockfile_persist(_err: &std::io::Error) -> bool {
     false
 }
 
+/// The table a lockfile value holds. `Value::try_into` gets there by
+/// deserializing the value, which copies every key and string under it: for
+/// `[tools]` that is the whole lockfile. Anything else still goes through
+/// `try_into`, for the error it reports.
+///
+/// That deserialization also reads a TOML date as its text, so an unquoted
+/// `version = 2024-01-01` is the string `"2024-01-01"`. The table returned
+/// here keeps that.
+fn into_table(value: toml::Value) -> Result<toml::Table> {
+    match value {
+        toml::Value::Table(mut table) => {
+            table
+                .iter_mut()
+                .for_each(|(_, value)| dates_to_strings(value));
+            Ok(table)
+        }
+        other => Ok(other.try_into()?),
+    }
+}
+
+fn dates_to_strings(value: &mut toml::Value) {
+    match value {
+        toml::Value::Datetime(date) => *value = toml::Value::String(date.to_string()),
+        toml::Value::Table(table) => table
+            .iter_mut()
+            .for_each(|(_, value)| dates_to_strings(value)),
+        toml::Value::Array(array) => array.iter_mut().for_each(dates_to_strings),
+        _ => {}
+    }
+}
+
 impl TryFrom<toml::Value> for LockfileTool {
     type Error = Report;
     fn try_from(value: toml::Value) -> Result<Self> {
@@ -6388,31 +8938,33 @@ impl TryFrom<toml::Value> for LockfileTool {
                 platforms: Default::default(),
                 aube: None,
                 uv: None,
+                provenance: None,
+                unsupported_platforms: BTreeSet::new(),
             },
-            toml::Value::Table(mut t) => {
+            toml::Value::Table(t) => {
+                let mut t = Fields::from(t);
                 let mut platforms = BTreeMap::new();
                 // Handle nested platforms table format: [tools.X.platforms.linux-x64]
                 if let Some(platforms_table) = t.remove("platforms") {
-                    let platforms_table: toml::Table = platforms_table.try_into()?;
+                    let platforms_table = into_table(platforms_table)?;
                     for (platform, platform_info) in platforms_table {
-                        platforms.insert(platform, platform_info.try_into()?);
+                        platforms.insert(platform, PlatformInfo::try_from(platform_info)?);
                     }
                 }
                 // Handle inline table format: "platforms.linux-x64" = { ... }
-                let platform_keys: Vec<_> = t
-                    .keys()
-                    .filter(|k| k.starts_with("platforms."))
-                    .cloned()
-                    .collect();
-                for key in platform_keys {
-                    if let Some(platform_info) = t.remove(&key) {
-                        let platform_name = key.strip_prefix("platforms.").unwrap().to_string();
-                        platforms.insert(platform_name, platform_info.try_into()?);
-                    }
+                // The fields keep their order, so removing a key shifts every
+                // later one: they are split in one pass instead.
+                let (inline_platforms, rest): (Vec<_>, Vec<_>) =
+                    t.0.into_iter()
+                        .partition(|(key, _)| key.starts_with("platforms."));
+                let mut t = Fields(rest);
+                for (key, platform_info) in inline_platforms {
+                    let platform_name = key.strip_prefix("platforms.").unwrap().to_string();
+                    platforms.insert(platform_name, PlatformInfo::try_from(platform_info)?);
                 }
                 let mut options = BTreeMap::new();
                 if let Some(opts) = t.remove("options") {
-                    let opts_table: toml::Table = opts.try_into()?;
+                    let opts_table = into_table(opts)?;
                     for (key, value) in opts_table {
                         if let toml::Value::String(s) = value {
                             options.insert(key, strip_lock_option_credentials(&s));
@@ -6426,6 +8978,17 @@ impl TryFrom<toml::Value> for LockfileTool {
                     .unwrap_or_default();
                 let aube = t.remove("aube").map(GraphRef::parse).transpose()?;
                 let uv = t.remove("uv").map(GraphRef::parse).transpose()?;
+                let provenance = t
+                    .remove("provenance")
+                    .map(|value| value.try_into())
+                    .transpose()?;
+                let mut unsupported_platforms: BTreeSet<String> = t
+                    .remove("unsupported_platforms")
+                    .map(|value| value.try_into())
+                    .transpose()?
+                    .unwrap_or_default();
+                // A platform with an entry is not unsupported.
+                unsupported_platforms.retain(|platform| !platforms.contains_key(platform));
                 // Silently discard env field from old lockfiles for backwards compat
                 t.remove("env");
                 LockfileTool {
@@ -6444,6 +9007,8 @@ impl TryFrom<toml::Value> for LockfileTool {
                     platforms,
                     aube,
                     uv,
+                    provenance,
+                    unsupported_platforms,
                 }
             }
             _ => bail!("unsupported lockfile format {}", value),
@@ -6473,6 +9038,17 @@ impl LockfileTool {
                 .collect();
             table.insert("options".to_string(), toml::Value::Table(opts_table));
         }
+        let unsupported_platforms: Vec<String> = self
+            .unsupported_platforms
+            .into_iter()
+            .filter(|platform| !self.platforms.contains_key(platform))
+            .collect();
+        if !unsupported_platforms.is_empty() {
+            table.insert(
+                "unsupported_platforms".to_string(),
+                unsupported_platforms.into(),
+            );
+        }
         if !self.platforms.is_empty() {
             table.insert("platforms".to_string(), self.platforms.clone().into());
         }
@@ -6486,6 +9062,12 @@ impl LockfileTool {
             table.insert(
                 "aube".to_string(),
                 toml::Value::try_from(aube).expect("aube graph serialization"),
+            );
+        }
+        if let Some(provenance) = self.provenance {
+            table.insert(
+                "provenance".to_string(),
+                toml::Value::try_from(provenance).expect("package provenance serialization"),
             );
         }
         table.into()
@@ -6516,6 +9098,8 @@ fn lockfile_tool_from_tool_version(tv: &ToolVersion) -> Result<LockfileTool> {
         platforms,
         aube: tv.aube_lock.clone(),
         uv: tv.uv_lock.clone(),
+        provenance: tv.npm_provenance.clone(),
+        unsupported_platforms: tv.lock_unsupported_platforms.clone(),
     })
 }
 

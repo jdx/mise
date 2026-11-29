@@ -124,6 +124,12 @@ Run all lint checks
 
 Automatically fix lint issues
 
+## `lint:clippy`
+
+- **Usage:** `lint:clippy`
+
+Run Clippy with the flags CI uses
+
 ## `lint:hk`
 
 - **Usage:** `lint:hk`
@@ -252,6 +258,12 @@ task description
 - **Usage:** `test:coverage`
 
 Run all tests with coverage report
+
+## `test:crates-standalone`
+
+- **Usage:** `test:crates-standalone`
+
+Check that each workspace crate compiles on its own
 
 ## `test:e2e`
 

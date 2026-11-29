@@ -7,11 +7,12 @@ use std::{
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::backend_type::BackendType;
+use crate::config::config_file::EffectiveToolRequests;
 use crate::config::{Config, ConfigMap, Settings};
 use crate::env;
 use crate::env_diff::EnvMap;
-use crate::registry::{REGISTRY, tool_enabled};
-use crate::toolset::{ToolRequest, ToolSource, Toolset};
+use crate::registry::REGISTRY;
+use crate::toolset::{ToolRequest, ToolSource, Toolset, tool_enabled_for_backend};
 use heck::{ToKebabCase, ToShoutySnakeCase};
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -133,9 +134,9 @@ pub struct ToolRequestSetBuilder {
     /// default to latest version if no version is specified (for `mise x`)
     default_to_latest: bool,
     /// tools which will be disabled
-    disable_tools: BTreeSet<BackendArg>,
+    disable_tools: BTreeSet<String>,
     /// tools which will be enabled
-    enable_tools: Option<BTreeSet<BackendArg>>,
+    enable_tools: Option<BTreeSet<String>>,
     config_files: Option<ConfigMap>,
     skip_runtime_args: bool,
 }
@@ -144,10 +145,17 @@ impl ToolRequestSetBuilder {
     pub fn new() -> Self {
         let settings = Settings::get();
         Self {
-            disable_tools: settings.disable_tools().iter().map(|s| s.into()).collect(),
-            enable_tools: settings
-                .enable_tools()
-                .map(|tools| tools.iter().map(|s| s.into()).collect()),
+            disable_tools: settings
+                .disable_tools()
+                .iter()
+                .map(|name| BackendArg::from(name).short)
+                .collect(),
+            enable_tools: settings.enable_tools().map(|tools| {
+                tools
+                    .iter()
+                    .map(|name| BackendArg::from(name).short)
+                    .collect()
+            }),
             ..Default::default()
         }
     }
@@ -189,6 +197,9 @@ impl ToolRequestSetBuilder {
                     .get(&ba)
                     .is_some_and(|requests| self.should_report_unknown_tool(&ba, requests))
                 {
+                    if let Some(msg) = ba.removed_backend_error() {
+                        warn_once!("{msg}");
+                    }
                     trs.unknown_tools.push(ba.clone());
                 }
                 trs.tools.shift_remove(&ba);
@@ -207,12 +218,12 @@ impl ToolRequestSetBuilder {
         backend_type == BackendType::Unknown
             || (cfg!(windows) && backend_type == BackendType::Asdf)
             || !ba.is_os_supported()
-            || !tool_enabled(self.enable_tools.as_ref(), &self.disable_tools, ba)
+            || !tool_enabled_for_backend(self.enable_tools.as_ref(), &self.disable_tools, ba)
     }
 
     fn should_report_unknown_tool(&self, ba: &BackendArg, requests: &[ToolRequest]) -> bool {
         ba.backend_type() == BackendType::Unknown
-            && tool_enabled(self.enable_tools.as_ref(), &self.disable_tools, ba)
+            && tool_enabled_for_backend(self.enable_tools.as_ref(), &self.disable_tools, ba)
             && requests.iter().any(ToolRequest::is_os_supported)
     }
 
@@ -222,8 +233,21 @@ impl ToolRequestSetBuilder {
         mut trs: ToolRequestSet,
     ) -> eyre::Result<ToolRequestSet> {
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
-        for cf in config_files.values().rev() {
-            trs = merge(trs, cf.to_tool_request_set()?);
+        // highest priority first, so only the requests that take effect count
+        let mut effective = EffectiveToolRequests::default();
+        let mut per_file = Vec::with_capacity(config_files.len());
+        for cf in config_files.values() {
+            if effective.is_full() {
+                effective.skip(cf.get_path());
+                continue;
+            }
+            let mut cf_trs = cf.to_tool_request_set()?;
+            effective.add(cf.get_path(), &mut cf_trs.tools, Vec::len);
+            cf_trs.sources.retain(|ba, _| cf_trs.tools.contains_key(ba));
+            per_file.push(cf_trs);
+        }
+        for cf_trs in per_file.into_iter().rev() {
+            trs = merge(trs, cf_trs);
         }
         if self.config_files.is_none() {
             config.daemons()?.add_tool_requests(&mut trs)?;
@@ -790,7 +814,7 @@ mod tests {
         crate::toolset::install_state::init().await.unwrap();
         let (ba, requests) = unknown_tool_request(None);
         let builder = ToolRequestSetBuilder {
-            disable_tools: BTreeSet::from([BackendArg::from("unknown-os-filtered-tool")]),
+            disable_tools: BTreeSet::from(["unknown-os-filtered-tool".to_string()]),
             ..Default::default()
         };
 

@@ -4,6 +4,8 @@ pub mod host;
 #[macro_use]
 mod macros;
 #[cfg(test)]
+mod declaration_tests;
+#[cfg(test)]
 mod test_host;
 
 pub mod ports;
@@ -91,6 +93,23 @@ pub struct Daemon {
     pub host: Option<String>,
 }
 
+/// The variables a `project =` reference adds to the declaring project's
+/// environment: `<NAME>_PORT` and `<NAME>_URL`, named after the reference
+/// rather than the daemon it points at. The referenced daemon's own exports
+/// stay in its project, because they would replace this project's variables of
+/// the same name (a referenced database's `DATABASE_URL`, say).
+#[derive(Debug, Clone)]
+pub struct Reference {
+    /// The config file that declares the reference.
+    pub source: PathBuf,
+    /// Key of the imported daemon in `DaemonSet::daemons`.
+    pub key: String,
+    /// Every config file of the referenced project's hierarchy. The exported
+    /// URL depends on inherited `[daemons_settings]`, so any of them can change it.
+    pub inputs: Vec<PathBuf>,
+    pub exports: IndexMap<String, String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct DaemonSet {
     /// Keyed by local name for own daemons and by qualified ID for imported ones.
@@ -116,6 +135,9 @@ pub struct DaemonSet {
     /// down with it. The failure is carried here and reported by `mise daemons`,
     /// which is the command that can act on it.
     pub import_errors: IndexMap<(PathBuf, String), String>,
+    /// What each `project =` reference exports into the project that declares
+    /// it, keyed by that project's root and the name it gave the reference.
+    pub references: IndexMap<(PathBuf, String), Reference>,
     /// Group names are project scoped, so nested projects may each declare one
     /// with the same name. They stay in a root-aware list until `for_root`.
     pub groups: Vec<Group>,
@@ -275,7 +297,7 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
         if entries.is_empty() && groups.is_empty() && file_settings.is_none() {
             continue;
         }
-        if !Settings::get().experimental {
+        if !Settings::get().experimental_enabled(&mise_config::experimental::DAEMONS) {
             if !entries.is_empty() || !groups.is_empty() {
                 warn_once!("{EXPERIMENTAL}; ignoring daemon declarations");
             }
@@ -343,7 +365,7 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
             && table.contains_key("project")
         {
             let spec = parse_import(&name, table.clone())?;
-            let (key, daemon) = match import(
+            let (key, daemon, inputs) = match import(
                 &name,
                 &spec,
                 &source,
@@ -372,6 +394,17 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
                 );
             }
             imported_ids.insert((root.clone(), name.clone()), key.clone());
+            set.references.insert(
+                (root.clone(), name.clone()),
+                Reference {
+                    source: source.clone(),
+                    key: key.clone(),
+                    inputs,
+                    // Filled in once every local daemon has claimed its names, so
+                    // a reference never takes a variable from one declared later.
+                    exports: IndexMap::new(),
+                },
+            );
             set.aliases.insert((root.clone(), name), key.clone());
             set.daemons.insert(key, daemon);
             continue;
@@ -471,12 +504,44 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
     // The first claimant of an ambiguous key or hostname kept it while it
     // looked unique; drop it now so neither side is handed the other's
     // endpoint, and so mise never advertises a hostname the proxy refuses.
+    // Names two references fold onto stay among references: they must not
+    // join `state.ambiguous`, which also strips local daemons' exports.
+    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
+    let mut ambiguous_references = std::collections::BTreeSet::new();
+    for ((_, name), reference) in set.references.iter_mut() {
+        if let Some(daemon) = set.daemons.get(&reference.key) {
+            reference.exports = reference_exports(
+                name,
+                daemon,
+                state.withdrawn_hosts.contains(&reference.key),
+                &state.keys,
+                &mut claimed,
+                &mut ambiguous_references,
+            );
+        }
+    }
+    for reference in set.references.values_mut() {
+        reference
+            .exports
+            .retain(|var, _| !state.ambiguous.contains(var) && !ambiguous_references.contains(var));
+    }
     for (key, daemon) in set.daemons.iter_mut() {
         daemon
             .exports
             .retain(|key, _| !state.ambiguous.contains(key));
         if state.withdrawn_hosts.contains(key) {
             daemon.withdraw_host();
+            // Without a hostname the URL the daemon declares is the one that
+            // serves, as it is for pitchfork. A name two daemons fold onto
+            // stays unexported.
+            if !daemon.imported
+                && let Some(base) = env_var_base(&daemon.name)
+                && state.keys.get(&base) == Some(&daemon.name)
+                && !state.ambiguous.contains(&format!("{base}_URL"))
+                && let Some(url) = urls::declared_url(&daemon.name, &daemon.table)
+            {
+                daemon.exports.entry(format!("{base}_URL")).or_insert(url);
+            }
         }
     }
     // Two daemons in one project can resolve to one port: `auto` derives it
@@ -591,6 +656,26 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
             if preset_keys.contains(key) {
                 warn_once!(
                     "[daemons] {name} would export {key}, which a preset already sets; the preset's value is kept. Rename {name} to get its own variable."
+                );
+                return false;
+            }
+            true
+        });
+    }
+    // A variable this project's own daemons export is theirs. The reference's
+    // `<NAME>_PORT` is a convenience derived from a name, like a custom
+    // daemon's, so it gives way rather than replace what a daemon published.
+    let local_vars: std::collections::BTreeSet<String> = set
+        .daemons
+        .values()
+        .filter(|d| !d.imported)
+        .flat_map(|d| d.exports.keys().cloned())
+        .collect();
+    for ((_, name), reference) in set.references.iter_mut() {
+        reference.exports.retain(|var, _| {
+            if local_vars.contains(var) {
+                warn_once!(
+                    "[daemons] {name} would export {var}, which a daemon of this project already sets; that value is kept. Rename {name} to get its own variable."
                 );
                 return false;
             }
@@ -921,7 +1006,7 @@ fn build(
         None => None,
     };
     let mut data_dir = None;
-    let mut container_ports = IndexMap::new();
+    let container_ports;
     if let Some(container) = container {
         let namespace = runtime::resolve_namespace(&root, Some(settings))?;
         let env = table
@@ -954,6 +1039,16 @@ fn build(
             .or_insert_with(container::stop_signal);
         data_dir = built.data_dir;
         container_ports = built.ports;
+    } else {
+        // A `run` or `task` daemon declares extra ports by name, like a container.
+        container_ports = take_named_ports(name, &mut table, &root, claim)?;
+        // pitchfork's own `port` table is forwarded untouched; the expected
+        // ports below would replace it, dropping its other listeners and options.
+        if !container_ports.is_empty() && claim.is_none() && table.contains_key("port") {
+            bail!(
+                "[daemons.{name}].ports cannot be combined with pitchfork's structured port; use an integer or {{ auto = true, base = <port> }} for port"
+            );
+        }
     }
     // Every published port is reserved, so a taken one fails the start by name.
     let expect: Vec<u16> = claim
@@ -978,8 +1073,16 @@ fn build(
     // this one, so it must not claim a variable here: doing so would make a
     // local daemon of the same name look ambiguous and strip its exports.
     let mut exports = IndexMap::new();
+    // The URL a daemon declares stands in when the proxy serves no hostname.
+    // It is rendered only then: a hostname wins, and a template that only
+    // pitchfork can render must not warn for a daemon the proxy serves.
+    let declared = if host.is_none() {
+        urls::declared_url(name, &table)
+    } else {
+        None
+    };
     if !imported
-        && (claim.is_some() || host.is_some())
+        && (claim.is_some() || host.is_some() || declared.is_some())
         && let Some(base) = env_var_base(name)
     {
         match state.keys.insert(base.clone(), name.to_string()) {
@@ -998,8 +1101,8 @@ fn build(
                 if let Some(c) = claim {
                     exports.insert(format!("{base}_PORT"), c.port.to_string());
                 }
-                if let Some(host) = &host {
-                    exports.insert(format!("{base}_URL"), proxy.url(host));
+                if let Some(url) = host.as_ref().map(|host| proxy.url(host)).or(declared) {
+                    exports.insert(format!("{base}_URL"), url);
                 }
             }
         }
@@ -1049,6 +1152,105 @@ fn build(
         named_ports: container_ports,
         host,
     })
+}
+
+/// The ports a linked worktree's slot moves onto the number the primary
+/// checkout uses for another of the daemon's ports, as (port, resolved number,
+/// the other port). The slots come from the path, so this is a property of one
+/// worktree: its app would bind the primary checkout's database port, and
+/// starting both fails. It is only a warning, since the project still loads and
+/// one worktree can override the daemon, but it is known before anything starts.
+fn primary_collisions(
+    slot: u16,
+    primary: Option<PortClaim>,
+    named: &IndexMap<String, PortClaim>,
+) -> Vec<(String, u16, String)> {
+    if slot == 0 {
+        return Vec::new();
+    }
+    let ports: Vec<(String, PortClaim)> = primary
+        .map(|claim| ("port".to_string(), claim))
+        .into_iter()
+        .chain(
+            named
+                .iter()
+                .map(|(key, claim)| (format!("ports.{key}"), *claim)),
+        )
+        .filter(|(_, claim)| claim.is_auto())
+        .collect();
+    let mut found = Vec::new();
+    for (what, claim) in &ports {
+        if let Some((other, _)) = ports
+            .iter()
+            .find(|(other, other_claim)| other != what && other_claim.base == claim.port)
+        {
+            found.push((what.clone(), claim.port, other.clone()));
+        }
+    }
+    found
+}
+
+/// The named `ports` of a `run` or `task` daemon. Unlike a preset there is no
+/// default to fall back on, so an allocated port needs its own `base`. It moves
+/// with the same slot as the primary port, so a worktree's ports never collide
+/// with the primary checkout's.
+fn take_named_ports(
+    name: &str,
+    table: &mut toml::Table,
+    root: &Path,
+    claim: Option<PortClaim>,
+) -> Result<IndexMap<String, PortClaim>> {
+    let mut named: IndexMap<String, PortClaim> = IndexMap::new();
+    let Some(value) = table.remove("ports") else {
+        return Ok(named);
+    };
+    let Some(declared) = value.as_table() else {
+        bail!("[daemons.{name}].ports must be a table");
+    };
+    let slot = match claim {
+        Some(claim) if claim.is_auto() => (claim.port - claim.base) / claim.stride,
+        _ => ports::slot(root),
+    };
+    let mut seen: Vec<(&str, u16)> = claim.iter().map(|c| ("port", c.port)).collect();
+    for (key, value) in declared {
+        container::validate_port_name(name, key)?;
+        // `http` and `http_port` are exported as the same variable.
+        let var = presets::named_port_var("DAEMON", key);
+        if let Some(other) = named
+            .keys()
+            .find(|other| presets::named_port_var("DAEMON", other) == var)
+        {
+            bail!(
+                "[daemons.{name}].ports.{key} and ports.{other} are exported as the same variable; rename one of them"
+            );
+        }
+        let resolved = match ports::parse_named(name, key, value)? {
+            ports::NamedPortRequest::Fixed(port) => PortClaim::fixed(port),
+            ports::NamedPortRequest::Auto { base, stride } => {
+                let base = base.ok_or_else(|| {
+                    eyre::eyre!(
+                        "[daemons.{name}].ports.{key} needs base, the port the primary checkout uses"
+                    )
+                })?;
+                ports::resolve_named(name, key, slot, Some(base), stride, base)?
+            }
+        };
+        if let Some((other, _)) = seen.iter().find(|(_, port)| *port == resolved.port) {
+            bail!(
+                "[daemons.{name}].ports.{key} and {other} both resolve to port {}; give them different ports",
+                resolved.port
+            );
+        }
+        seen.push((key, resolved.port));
+        named.insert(key.clone(), resolved);
+    }
+    for (what, port, other) in primary_collisions(slot, claim, &named) {
+        warn_once!(
+            "[daemons.{name}].{what} resolves to {port} in this worktree, the port the primary checkout uses for {other}; both cannot run at once. \
+             Give them bases at least 512 ports apart (more with a larger stride), or move this worktree's ports in a gitignored mise.local.toml"
+        );
+    }
+    Ok(named)
 }
 
 /// The `[daemons_settings]` that apply to a project root.
@@ -1120,13 +1322,12 @@ fn hierarchy_config_paths(dir: &Path) -> Result<Vec<PathBuf>> {
         }
         // Within one directory this helper lists the highest-precedence file
         // first, which is the opposite of the order wanted here. It also lists
-        // `.tool-versions`, which is not TOML and would fail to parse; only a
-        // TOML config can carry [daemons] anyway.
+        // `.tool-versions`. That one cannot carry [daemons], but the project is
+        // later loaded with it, so it is kept here for the trust check.
         paths.extend(
             host::config_paths_in_dir(&ancestor)
                 .into_iter()
                 .rev()
-                .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
                 .filter(|path| !host::config_path_is_ignored(path, false)),
         );
     }
@@ -1171,7 +1372,7 @@ fn import(
     root: &Path,
     namespaces: &mut IndexMap<PathBuf, String>,
     state: &mut LoadState,
-) -> Result<(String, Daemon)> {
+) -> Result<(String, Daemon, Vec<PathBuf>)> {
     let Import {
         project,
         remote_name,
@@ -1204,7 +1405,8 @@ fn import(
         );
     }
     let paths = hierarchy_config_paths(&dir)?;
-    if paths.is_empty() {
+    let is_toml = |path: &Path| path.extension().is_some_and(|ext| ext == "toml");
+    if !paths.iter().any(|path| is_toml(path)) {
         bail!(
             "[daemons.{local_name}].project expects a mise configuration in {}, which has none; add a mise.toml declaring [daemons.{remote_name}] there",
             dir.display()
@@ -1235,6 +1437,11 @@ fn import(
                 mise_util::file::display_path(path),
                 untrusted.display()
             );
+        }
+        // Only a TOML config can declare daemons; `.tool-versions` is checked
+        // above because the project is loaded with it, and is not TOML.
+        if !is_toml(path) {
+            continue;
         }
         let cf = host::parse_config_file(path)?;
         // Ask the same question `load` asks. `project_root` is the config root
@@ -1296,7 +1503,64 @@ fn import(
     let namespace = runtime::resolve_namespace(&remote_root, Some(&remote_settings))?;
     let id = format!("{namespace}/{}", daemon.name);
     namespaces.insert(remote_root, namespace);
-    Ok((id, daemon))
+    Ok((id, daemon, paths))
+}
+
+/// The port and URL a reference exports, named after the reference.
+///
+/// Only those two cross over. Everything else the referenced daemon exports
+/// belongs to its own project, and the names it chose could collide with this
+/// one's. The reference name was chosen here, so it can only collide with
+/// another name of this project, which the same checks catch as for a local
+/// daemon.
+fn reference_exports(
+    name: &str,
+    daemon: &Daemon,
+    host_withdrawn: bool,
+    local: &BTreeMap<String, String>,
+    claimed: &mut BTreeMap<String, String>,
+    ambiguous: &mut std::collections::BTreeSet<String>,
+) -> IndexMap<String, String> {
+    let mut exports = IndexMap::new();
+    // The hostname goes unrouted when another daemon claimed it, and the URL
+    // the daemon declares serves instead.
+    let host = daemon.host.as_ref().filter(|_| !host_withdrawn);
+    let declared = if host.is_none() {
+        urls::declared_url(&daemon.name, &daemon.table)
+    } else {
+        None
+    };
+    if daemon.port.is_none() && host.is_none() && declared.is_none() {
+        return exports;
+    }
+    let Some(base) = env_var_base(name) else {
+        return exports;
+    };
+    // A local daemon already owns the variable, and keeps it.
+    if let Some(other) = local.get(&base) {
+        warn_once!(
+            "[daemons] {other} and the reference {name} both map to {base}_PORT; the local daemon keeps it and the reference exports nothing. Rename one of them."
+        );
+        return exports;
+    }
+    if let Some(other) = claimed.insert(base.clone(), name.to_string()) {
+        warn_once!(
+            "[daemons] {other} and {name} both map to {base}_PORT; their names differ only by punctuation, so neither endpoint is exported. Rename one of them."
+        );
+        ambiguous.insert(format!("{base}_PORT"));
+        ambiguous.insert(format!("{base}_URL"));
+        return exports;
+    }
+    if let Some(claim) = daemon.port {
+        exports.insert(format!("{base}_PORT"), claim.port.to_string());
+    }
+    if let Some(url) = host
+        .map(|host| urls::proxy_settings().url(host))
+        .or(declared)
+    {
+        exports.insert(format!("{base}_URL"), url);
+    }
+    exports
 }
 
 /// Rewrite short `depends` entries that name an imported daemon. Pitchfork
@@ -1315,12 +1579,25 @@ fn rewrite_depends(
     let Some(depends) = table.get_mut("depends") else {
         return Ok(None);
     };
-    let mut missing: Option<String> = None;
+    // The name the project gave the reference rides along as `as`, so pitchfork
+    // can offer the dependency to templates under it: `{{ daemons.search.url }}`
+    // rather than the generated namespace. A name outside what `as` accepts
+    // keeps the plain ID.
     let rewrite = |value: &mut toml::Value| {
         if let Some(name) = value.as_str()
             && let Some(id) = imported.get(name)
         {
-            *value = toml::Value::String(id.clone());
+            *value = if name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                toml::Value::Table(toml::Table::from_iter([
+                    ("id".to_string(), toml::Value::String(id.clone())),
+                    ("as".to_string(), toml::Value::String(name.to_string())),
+                ]))
+            } else {
+                toml::Value::String(id.clone())
+            };
         }
     };
     let dangling = |value: &toml::Value| {
@@ -1329,27 +1606,23 @@ fn rewrite_depends(
             .filter(|name| unresolved.contains_key(*name))
             .map(str::to_string)
     };
-    let mut empty = false;
-    match depends {
-        toml::Value::String(_) => {
-            if let Some(name) = dangling(depends) {
-                missing = Some(name);
-                empty = true;
-            } else {
-                rewrite(depends);
-            }
-        }
+    // A single name becomes a one-element list, the shape every reader of
+    // `depends` handles for a rewritten entry.
+    if let toml::Value::String(_) = depends {
+        *depends = toml::Value::Array(vec![depends.clone()]);
+    }
+    let (missing, empty) = match depends {
         toml::Value::Array(entries) => {
             if entries.iter().any(|entry| entry.as_str().is_none()) {
                 bail!("daemon depends must be a string or an array of strings");
             }
-            missing = entries.iter().find_map(dangling);
+            let missing = entries.iter().find_map(dangling);
             entries.retain(|entry| dangling(entry).is_none());
             entries.iter_mut().for_each(rewrite);
-            empty = entries.is_empty();
+            (missing, entries.is_empty())
         }
         _ => bail!("daemon depends must be a string or an array of strings"),
-    }
+    };
     // Dropping the last entry leaves nothing to depend on, so drop the key too
     // rather than registering an empty list.
     if empty {
@@ -1370,9 +1643,36 @@ fn depends_names(table: &toml::Table) -> Vec<String> {
     };
     entries
         .into_iter()
-        .filter_map(|entry| entry.as_str())
+        .filter_map(|entry| match entry {
+            toml::Value::Table(table) => table.get("id").and_then(toml::Value::as_str),
+            other => other.as_str(),
+        })
         .map(str::to_string)
         .collect()
+}
+
+/// Whether any daemon's `depends` names a dependency, which only a pitchfork
+/// that reads `{ id, as }` entries accepts.
+pub fn names_dependencies(table: &toml::Table) -> bool {
+    table
+        .get("depends")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|entries| entries.iter().any(toml::Value::is_table))
+}
+
+/// Replace each `{ id, as }` entry of `depends` with its plain ID, for a
+/// pitchfork that predates `as`.
+pub fn plain_depends(table: &mut toml::Table) {
+    let Some(toml::Value::Array(entries)) = table.get_mut("depends") else {
+        return;
+    };
+    for entry in entries {
+        if let toml::Value::Table(named) = entry
+            && let Some(id) = named.get("id").and_then(toml::Value::as_str)
+        {
+            *entry = toml::Value::String(id.to_string());
+        }
+    }
 }
 
 /// A daemon name folded into the stem of a shell variable, or None when it
@@ -1662,6 +1962,14 @@ impl DaemonSet {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             import_errors: self.import_errors.clone(),
+            references: self
+                .references
+                .iter()
+                // A reference an ancestor declared stays visible, since this
+                // root's config inherits the ancestor's `[env]` templates.
+                .filter(|((r, _), _)| root.starts_with(r))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             blocked: self.blocked.clone(),
             // Narrowed like `namespaces`, so an imported project's checkout
             // name cannot reach this root's generated file.
@@ -1792,6 +2100,7 @@ impl DaemonSet {
             namespaces: self.namespaces.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
             groups: self.groups.clone(),
@@ -1850,6 +2159,7 @@ impl DaemonSet {
             namespaces: self.namespaces.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
             groups: self.groups.clone(),
@@ -2250,6 +2560,38 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_slot_that_lands_on_the_primarys_other_port_is_found() {
+        let named = |app: u16, db: u16| {
+            IndexMap::from([
+                (
+                    "app".to_string(),
+                    PortClaim {
+                        port: app,
+                        base: 5173,
+                        stride: 1,
+                    },
+                ),
+                (
+                    "db".to_string(),
+                    PortClaim {
+                        port: db,
+                        base: 5432,
+                        stride: 1,
+                    },
+                ),
+            ])
+        };
+        // Slot 259: the app moves from 5173 to 5432, the primary's database port.
+        assert_eq!(
+            primary_collisions(259, None, &named(5432, 5691)),
+            vec![("ports.app".to_string(), 5432, "ports.db".to_string())]
+        );
+        // Another slot is clear, and so is the primary checkout itself.
+        assert!(primary_collisions(116, None, &named(5289, 5548)).is_empty());
+        assert!(primary_collisions(0, None, &named(5173, 5432)).is_empty());
+    }
+
+    #[test]
     fn container_named_ports_take_part_in_collision_checks() {
         let two = |second: &str| {
             format!(
@@ -2379,6 +2721,15 @@ mod tests {
         crate::test_host::IMPORT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What a reference exports, by the name the project gave it.
+    fn reference<'a>(set: &'a DaemonSet, name: &str) -> &'a Reference {
+        set.references
+            .iter()
+            .find(|((_, key), _)| key == name)
+            .map(|(_, reference)| reference)
+            .unwrap_or_else(|| panic!("no reference named {name}"))
     }
 
     /// The recorded failure for an import, by the name the project gave it.
@@ -2776,13 +3127,296 @@ mod tests {
         // one is dropped, so nothing unresolvable reaches pitchfork.
         let depends = set.daemons["api"].table["depends"].as_array().unwrap();
         assert_eq!(depends.len(), 1);
-        assert_eq!(depends[0].as_str(), Some("remote/worker"));
+        // The name the project gave the reference rides along, so a template
+        // can say `daemons.pipeline`.
+        assert_eq!(depends[0]["id"].as_str(), Some("remote/worker"));
+        assert_eq!(depends[0]["as"].as_str(), Some("pipeline"));
         // Starting it is refused, naming the one that is unavailable.
         assert_eq!(
             set.blocked.get("api").map(|(name, _)| name.as_str()),
             Some("absent")
         );
         assert!(set.imported_in(&child, "pipeline"));
+    }
+
+    #[test]
+    fn a_reference_exports_its_port_under_the_name_it_was_given() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        referenced_project(
+            &search,
+            "[daemons_settings]\nnamespace = 'remote'\n\
+             [daemons.postgres]\npreset = 'postgres'\nversion = '18'\nport = 5433\n\
+             [daemons.app]\nrun = 'exec search-api'\nport = 4100\ndepends = ['postgres']\n",
+        );
+        let shop = tmp.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let config = files(&[(
+            shop.join("mise.toml").to_str().unwrap(),
+            &format!(
+                "[daemons.search]\nproject = {}\nname = 'app'\n\
+                 [daemons.app]\nrun = 'exec shop'\nport = 3100\ndepends = ['search']\n",
+                toml::Value::String(search.to_string_lossy().into_owned())
+            ),
+        )]);
+        let set = load(&config).unwrap();
+        let reference = reference(&set, "search");
+        // Named after the reference, not after the daemon it points at.
+        assert_eq!(reference.exports["SEARCH_PORT"], "4100");
+        assert!(!reference.exports.contains_key("APP_PORT"));
+        // The referenced daemon's own exports and its dependencies' stay home,
+        // and shop's own daemon keeps its variables.
+        assert!(
+            reference
+                .exports
+                .keys()
+                .all(|var| var.starts_with("SEARCH_"))
+        );
+        assert_eq!(set.daemons["app"].exports["APP_PORT"], "3100");
+        assert!(set.daemons["remote/app"].imported);
+    }
+
+    #[test]
+    fn a_reference_gives_way_to_a_variable_a_local_daemon_exports() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        referenced_project(
+            &search,
+            "[daemons.app]\nrun = 'exec search-api'\nport = 4100\n",
+        );
+        let shop = tmp.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        // `search-api` and the reference `search_api` fold onto one variable.
+        let config = files(&[(
+            shop.join("mise.toml").to_str().unwrap(),
+            &format!(
+                "[daemons.search_api]\nproject = {}\nname = 'app'\n\
+                 [daemons.search-api]\nrun = 'exec other'\nport = 3100\n",
+                toml::Value::String(search.to_string_lossy().into_owned())
+            ),
+        )]);
+        let set = load(&config).unwrap();
+        assert!(reference(&set, "search_api").exports.is_empty());
+        // The local daemon keeps its variable, wherever it was declared.
+        assert_eq!(set.daemons["search-api"].exports["SEARCH_API_PORT"], "3100");
+    }
+
+    #[test]
+    fn a_reference_gives_way_to_a_presets_variable() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        referenced_project(&search, "[daemons.app]\nrun = 'exec s'\nport = 4100\n");
+        let shop = tmp.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        // The postgres preset publishes DATABASE_URL under a name that does not
+        // fold with the reference called `database`.
+        let config = files(&[(
+            shop.join("mise.toml").to_str().unwrap(),
+            &format!(
+                "[daemons.db]\npreset = 'postgres'\nversion = '18'\n\
+                 [daemons.database]\nproject = {}\nname = 'app'\n",
+                toml::Value::String(search.to_string_lossy().into_owned())
+            ),
+        )]);
+        let set = load(&config).unwrap();
+        let exports = &reference(&set, "database").exports;
+        assert!(!exports.contains_key("DATABASE_URL"), "{exports:?}");
+        assert_eq!(exports["DATABASE_PORT"], "4100");
+        assert!(set.daemons["db"].exports["DATABASE_URL"].starts_with("postgresql://"));
+    }
+
+    #[test]
+    fn a_declared_url_is_exported_when_the_proxy_serves_no_hostname() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, _) = checkout_pair(tmp.path());
+        let load_body = |body: &str| {
+            load(&files(&[(
+                primary.join("mise.toml").to_str().unwrap(),
+                &format!("[daemons_settings]\nnamespace = 'shop'\n{body}"),
+            )]))
+            .unwrap()
+        };
+
+        // The url renders with the port the daemon is configured for, as
+        // pitchfork renders it, whichever way the port was declared.
+        let set = load_body(
+            "[daemons.api]\nrun = 'a'\nport = 4800\nproxy = false\n\
+             url = 'http://127.0.0.1:{{ port }}'\n\
+             [daemons.cache]\nrun = 'c'\nport = { auto = true, base = 6380 }\nproxy = false\n\
+             url = 'redis://127.0.0.1:{{ ports[0] }}/0'\n\
+             [daemons.queue]\nrun = 'q'\nport = { expect = [5672] }\nproxy = false\n\
+             url = 'amqp://{{ name }}:{{ port }}'\n\
+             [daemons.pair]\nrun = 'p'\nport = [4900, 4901]\nproxy = false\n\
+             url = 'http://127.0.0.1:{{ ports[1] }}/{{ port }}'\n",
+        );
+        assert_eq!(
+            set.daemons["pair"].exports["PAIR_URL"],
+            "http://127.0.0.1:4901/4900"
+        );
+        assert_eq!(set.daemons["api"].exports["API_PORT"], "4800");
+        assert_eq!(
+            set.daemons["api"].exports["API_URL"],
+            "http://127.0.0.1:4800"
+        );
+        assert_eq!(
+            set.daemons["cache"].exports["CACHE_URL"],
+            format!(
+                "redis://127.0.0.1:{}/0",
+                set.daemons["cache"].exports["CACHE_PORT"]
+            )
+        );
+        assert_eq!(
+            set.daemons["queue"].exports["QUEUE_URL"],
+            "amqp://queue:5672"
+        );
+        // pitchfork still sees the template, to render it for its own consumers.
+        assert_eq!(
+            set.daemons["api"].table["url"].as_str(),
+            Some("http://127.0.0.1:{{ port }}")
+        );
+
+        // A daemon with no port can still declare where it answers.
+        let set = load_body("[daemons.remote]\nrun = 'r'\nurl = 'https://example.test/api'\n");
+        assert_eq!(
+            set.daemons["remote"].exports["REMOTE_URL"],
+            "https://example.test/api"
+        );
+        assert!(!set.daemons["remote"].exports.contains_key("REMOTE_PORT"));
+
+        // The proxy's hostname wins when it serves the daemon, as in pitchfork.
+        let set = load_body(
+            "[daemons.api]\nrun = 'a'\nport = 4800\nurl = 'http://127.0.0.1:{{ port }}'\n",
+        );
+        assert_eq!(
+            set.daemons["api"].exports["API_URL"],
+            "https://api.shop.localhost"
+        );
+        // A template only pitchfork can render is never rendered for a daemon
+        // the proxy serves, so it cannot warn there.
+        let set = load_body(
+            "[daemons.api]\nrun = 'a'\nport = 4800\nurl = 'http://{{ namespace }}:{{ port }}'\n",
+        );
+        assert_eq!(
+            set.daemons["api"].exports["API_URL"],
+            "https://api.shop.localhost"
+        );
+
+        // Nothing is exported for a template mise cannot render, and the port
+        // still is. The warning does not repeat the template.
+        let set = load_body(
+            "[daemons.api]\nrun = 'a'\nport = 4800\nproxy = false\nurl = 'http://{{ namespace }}:{{ port }}'\n",
+        );
+        assert_eq!(set.daemons["api"].exports["API_PORT"], "4800");
+        assert!(!set.daemons["api"].exports.contains_key("API_URL"));
+    }
+
+    #[test]
+    fn a_declared_url_serves_when_a_hostname_collision_withdraws_the_proxy_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, _) = checkout_pair(tmp.path());
+        // `web` takes the label `api`, so the proxy routes neither daemon.
+        let set = load(&files(&[(
+            primary.join("mise.toml").to_str().unwrap(),
+            "[daemons_settings]\nnamespace = 'shop'\n\
+             [daemons.api]\nrun = 'a'\nport = 3000\nurl = 'http://127.0.0.1:{{ port }}'\n\
+             [daemons.web]\nrun = 'b'\nport = 3001\nproxy = 'api'\n",
+        )]))
+        .unwrap();
+        assert!(set.daemons["api"].host.is_none());
+        assert_eq!(
+            set.daemons["api"].exports["API_URL"],
+            "http://127.0.0.1:3000"
+        );
+        assert!(!set.daemons["web"].exports.contains_key("WEB_URL"));
+    }
+
+    #[test]
+    fn a_reference_exports_the_url_its_daemon_declares() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        referenced_project(
+            &search,
+            "[daemons.app]\nrun = 'exec search-api'\nport = 4100\nproxy = false\n\
+             url = 'http://127.0.0.1:{{ port }}'\n",
+        );
+        let shop = tmp.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let config = files(&[(
+            shop.join("mise.toml").to_str().unwrap(),
+            &format!(
+                "[daemons.search]\nproject = {}\nname = 'app'\n",
+                toml::Value::String(search.to_string_lossy().into_owned())
+            ),
+        )]);
+        let set = load(&config).unwrap();
+        let exports = &reference(&set, "search").exports;
+        assert_eq!(exports["SEARCH_PORT"], "4100");
+        assert_eq!(exports["SEARCH_URL"], "http://127.0.0.1:4100");
+        // Only those two cross over, however the daemon was declared.
+        assert_eq!(exports.len(), 2, "{exports:?}");
+    }
+
+    #[test]
+    fn a_scalar_depends_on_a_reference_stays_readable() {
+        let _serial = import_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let search = tmp.path().join("search");
+        referenced_project(&search, "[daemons.app]\nrun = 'exec s'\nport = 4100\n");
+        let shop = tmp.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let config = files(&[(
+            shop.join("mise.toml").to_str().unwrap(),
+            &format!(
+                "[daemons.search]\nproject = {}\nname = 'app'\n\
+                 [daemons.web]\nrun = 'exec w'\ndepends = 'search'\n",
+                toml::Value::String(search.to_string_lossy().into_owned())
+            ),
+        )]);
+        let set = load(&config).unwrap();
+        let mut table = set.daemons["web"].table.clone();
+        assert!(names_dependencies(&table));
+        assert_eq!(depends_names(&table).len(), 1);
+        assert!(
+            set.with_dependencies(&["web".to_string()])
+                .daemons
+                .values()
+                .any(|d| d.imported)
+        );
+        plain_depends(&mut table);
+        assert!(table["depends"][0].is_str());
+        // Both rendering modes: the name for a new pitchfork, the plain ID for
+        // an older one.
+        let state = runtime::State {
+            namespace: "shop".into(),
+            root: shop.clone(),
+            ..Default::default()
+        };
+        let named = runtime::render(&set.for_root(&shop), &state, true).unwrap();
+        let id = reference(&set, "search").key.clone();
+        assert!(
+            named.contains(&format!("id = \"{id}\"")) && named.contains("as = \"search\""),
+            "{named}"
+        );
+        let plain = runtime::render(&set.for_root(&shop), &state, false).unwrap();
+        assert!(
+            plain.contains(&format!("depends = [\"{id}\"]")) && !plain.contains("as ="),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn plain_depends_drops_the_name_for_an_older_pitchfork() {
+        let mut table: toml::Table =
+            toml::from_str("depends = ['db', { id = 'remote/worker', as = 'pipeline' }]").unwrap();
+        assert!(names_dependencies(&table));
+        assert_eq!(depends_names(&table), ["db", "remote/worker"]);
+        plain_depends(&mut table);
+        assert!(!names_dependencies(&table));
+        assert_eq!(table["depends"][1].as_str(), Some("remote/worker"));
     }
 
     #[test]
@@ -2815,7 +3449,7 @@ mod tests {
         ]);
         let set = load(&config).unwrap();
         assert_eq!(
-            set.daemons["api"].table["depends"][0].as_str(),
+            set.daemons["api"].table["depends"][0]["id"].as_str(),
             Some("remote/worker")
         );
         // The child reaches the inherited import by name on the command line too.
@@ -2984,6 +3618,47 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("define the daemon in the referenced project")
+        );
+    }
+
+    #[test]
+    fn custom_daemons_export_named_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        let load_body = |body: &str| load(&files(&[(path.to_str().unwrap(), body)]));
+        let set = load_body(
+            "[daemons.stack]\nrun = 'docker compose up'\nports.app = { auto = true, base = 8080 }\nports.db = 5432\n",
+        )
+        .unwrap();
+        let stack = &set.daemons["stack"];
+        assert_eq!(stack.exports["STACK_APP_PORT"], "8080");
+        assert_eq!(stack.exports["STACK_DB_PORT"], "5432");
+        assert!(!stack.table.contains_key("ports"));
+        assert_eq!(stack.table["port"]["expect"][0].as_integer(), Some(8080));
+
+        let err = |body: &str| load_body(body).unwrap_err().to_string();
+        assert!(err("[daemons.s]\nrun = 'x'\nports.app = { auto = true }").contains("needs base"));
+        assert!(
+            err("[daemons.s]\nrun = 'x'\nport = { expect = [3000] }\nports.admin = 9000")
+                .contains("structured port")
+        );
+        assert!(
+            err("[daemons.s]\nrun = 'x'\nport = 3000\nports.app = 3000")
+                .contains("both resolve to port 3000")
+        );
+        assert!(
+            err("[daemons.s]\nrun = 'x'\nports.app = 3000\nports.db = 3000")
+                .contains("both resolve to port 3000")
+        );
+        assert!(
+            err(
+                "[daemons.s]\nrun = 'x'\nports.app = { auto = true, base = 3000 }\nports.db = 3000"
+            )
+            .contains("both resolve to port 3000")
+        );
+        assert!(
+            err("[daemons.s]\nrun = 'x'\nports.app = 1\nports.app_port = 2")
+                .contains("same variable")
         );
     }
 

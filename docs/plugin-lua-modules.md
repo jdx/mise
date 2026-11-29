@@ -4,8 +4,8 @@ description: "Look up the globals, metadata fields, hook files and Lua modules t
 
 # Plugin Lua reference
 
-mise runs every Lua plugin hook (tool, backend, environment and package
-plugins) in an embedded Lua 5.1 interpreter. It provides globals,
+mise runs every Lua plugin hook (tool, backend, environment, package manager
+and settings plugins) in an embedded Lua 5.1 interpreter. It provides globals,
 `metadata.lua` fields, hook files, and modules you load with `require`.
 
 ```lua
@@ -13,7 +13,7 @@ local http = require("http")
 ```
 
 These are mise's implementations; a module with the same name in upstream vfox
-can behave differently. Prefer the `http`, `file` and `archiver` modules to
+can behave differently. Prefer the `http`, `file`, `checksum` and `archiver` modules to
 shelling out: `cmd.exec` runs shell code, so quoting and the programs it needs
 differ by platform.
 
@@ -31,8 +31,11 @@ differ by platform.
 The rest of the Lua 5.1 standard library behaves as usual, except that the
 `debug` library is not loaded and `require` searches only the plugin's
 directories (see [Loading your own code](#loading-your-own-code)). `io.popen`
-always uses the environment of the mise process rather than the hook
-environment, so run commands with `cmd.exec` instead.
+runs its command in the [hook environment](#hook-environment) in hooks that
+have one, like `os.execute`. There, and in hooks whose commands run in your
+home directory (see [hook environment](#hook-environment)), the handle it
+returns has the `read`, `lines`, `write`, `flush` and `close` methods, and
+`io.type` and `io.close` accept it, but `io.input` and `io.output` do not.
 
 ### `RUNTIME` {#runtime}
 
@@ -62,13 +65,14 @@ the host and can select the wrong download for the platform being locked.
 
 `RUNTIME.cacheDirPath` is a directory under mise's cache directory
 (`$MISE_CACHE_DIR/plugins/<plugin-name>`) that belongs to the plugin. mise
-creates it before running a hook (`RUNTIME.cacheDirPath` is `nil` if it can't), and every hook of the plugin sees the same
-path, so a backend plugin that serves many tools can keep a large download
-there once instead of fetching it again for each tool.
+creates it before running a hook (`RUNTIME.cacheDirPath` is `nil` if it can't),
+and every hook of the plugin sees the same path, so a backend plugin that
+serves many tools can keep a large download there once instead of fetching it
+again for each tool.
 
-Unlike `pluginDirPath`, it survives reinstalling the plugin. [`mise cache clear`](/cli/cache/clear.html)
-deletes it, so a plugin must cope with the directory being empty or missing at
-any time.
+Unlike `pluginDirPath`, it survives reinstalling the plugin.
+[`mise cache clear`](/cli/cache/clear.html) deletes it, so a plugin must cope
+with the directory being empty or missing at any time.
 
 ### Loading your own code
 
@@ -93,13 +97,37 @@ hooks, mise removes its shims directory from that `PATH`, so a hook cannot reach
 another tool through its shim. Package manager plugin hooks keep it; see
 [package manager plugins](/package-plugin-development.html#mise-plugin-toml).
 
-`os.getenv`, `os.execute`, `cmd.exec` and `cmd.stream` use this
+`os.getenv`, `os.execute`, `io.popen`, `cmd.exec` and `cmd.stream` use this
 environment. Values you pass in the `env` option of `cmd.exec` or `cmd.stream`
 are merged over it.
 
 `ParseLegacyFile`, `BackendListTools` and `BackendSearchTools` get no hook
 environment: in them, `os.getenv` and commands see the environment of the mise
 process, including values set with [`env.setenv`](#environment-module).
+
+Commands that hooks listing versions, installing or uninstalling start
+(`os.execute`, `io.popen`, `cmd.exec` and `cmd.stream`) run in your home
+directory, not in the directory you ran mise from, and without `GIT_DIR`,
+`GIT_WORK_TREE` and the other variables that point git at a repository. A
+project mise happens to run in can be untrusted, and a `git ls-remote` there
+would follow that repository's git config. Pass the `cwd` option of `cmd.exec`
+or `cmd.stream` to run a command in a directory of your choice.
+
+Environment hooks such as `EnvKeys` run commands in the current directory only
+when you have trusted it: with `mise trust <dir>`, or because it is at or below
+the root of a trusted project config file. A directory with a `.git` entry below
+that root starts another repository, so the project's trust does not reach it or
+the directories under it. Elsewhere, and
+always in [safe mode](/security.html#safe-mode), their commands run in your home
+directory, the hook sees no `PWD`, and `MISE_PROJECT_ROOT` is removed unless it
+names a trusted directory. A hook that finds a project from the current
+directory, such as a `Pipfile` whose virtualenv it activates, therefore finds
+none until you trust that directory.
+
+An environment hook may run `mise` itself, for example `mise which python3`.
+That mise resolves the same tools, so it skips the environment hooks of the
+plugins whose hooks started it, and treats their tools as if those hooks had
+returned nothing.
 
 ## metadata.lua {#metadata}
 
@@ -116,14 +144,15 @@ PLUGIN = {
 }
 ```
 
-| Field                                          | Required | What mise does with it                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                                         | yes      | Becomes the key of `ctx.sdkInfo` in `PostInstall`, `EnvKeys` and `PreUninstall`. Commands and log lines use the name the plugin was installed under.                                                                                                                                    |
-| `version`                                      | yes      | Nothing beyond the check that it is set. Users choose a release by its Git ref; see [Publishing plugins](/plugin-publishing.html#tag-a-release).                                                                                                                                        |
-| `description`, `author`, `license`, `homepage` | no       | Nothing; they describe the plugin to readers of the file.                                                                                                                                                                                                                               |
-| `legacyFilenames`                              | no       | Lists the [idiomatic version files](/dev-tools/versions.html#idiomatic-version-files) the tool plugin reads with `ParseLegacyFile`. mise reads them only for tools listed in [`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools). |
-| `depends`                                      | no       | Lists tools to install before this one and put on `PATH` for its install hooks. See [`PLUGIN.depends`](/tool-plugin-development.html#depends).                                                                                                                                          |
-| `systemDependencies`                           | no       | Lists system programs and libraries that mise checks for before an install. See [System dependencies](/tool-plugin-development.html#system-dependencies).                                                                                                                               |
+| Field                                          | Required | What mise does with it                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                                         | yes      | Becomes the key of `ctx.sdkInfo` in `PostInstall`, `EnvKeys` and `PreUninstall`. Commands and log lines use the name the plugin was installed under.                                                                                                                                                                                                  |
+| `version`                                      | yes      | Nothing beyond the check that it is set. Users choose a release by its Git ref; see [Publishing plugins](/plugin-publishing.html#tag-a-release).                                                                                                                                                                                                      |
+| `description`, `author`, `license`, `homepage` | no       | Nothing; they describe the plugin to readers of the file.                                                                                                                                                                                                                                                                                             |
+| `legacyFilenames`                              | no       | Lists the [idiomatic version files](/dev-tools/versions.html#idiomatic-version-files) the tool plugin reads with `ParseLegacyFile`. mise reads them only for tools listed in [`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools).                                                               |
+| `depends`                                      | no       | Lists tools to install before this one and put on `PATH` for its install hooks. See [`PLUGIN.depends`](/tool-plugin-development.html#depends).                                                                                                                                                                                                        |
+| `systemDependencies`                           | no       | Lists system programs and libraries that mise checks for before an install. See [System dependencies](/tool-plugin-development.html#system-dependencies).                                                                                                                                                                                             |
+| `downloads`                                    | no       | Set it to `false` in a tool plugin whose `PreInstall` returns no `url` because nothing is downloaded, such as one that selects a tool already on the system. `mise install --locked` then installs the locked version without a lockfile URL. mise stops the install when a plugin that sets `downloads = false` returns a `url`. Defaults to `true`. |
 
 mise stops with an error when `name` or `version` is missing. It runs the whole
 file each time it loads the plugin, so keep it to assignments: do not run
@@ -142,13 +171,16 @@ keep their top level to function definitions.
 | [Backend](/backend-plugin-development.html)         | `backend_list_versions.lua`, `backend_install.lua`, `backend_exec_env.lua` | `backend_uninstall.lua`, `backend_list_tools.lua`, `backend_search_tools.lua`                  |
 | [Environment](/env-plugin-development.html)         | `mise_env.lua`, `mise_path.lua`, or both                                   | none                                                                                           |
 | [Package manager](/package-plugin-development.html) | `package_installed.lua`, `package_install.lua`                             | `package_upgrade.lua`, `package_uninstall.lua`                                                 |
+| [Settings](/settings-plugin-development.html)       | `settings_read.lua`, `settings_write.lua`                                  | none                                                                                           |
 
 mise decides a plugin's type from these files. A plugin with
-`hooks/backend_install.lua` is a backend plugin. One with both
-`hooks/package_install.lua` and `hooks/package_installed.lua` is a package
-manager plugin. Any other plugin with a `metadata.lua` is a tool or environment
-plugin. Package manager plugins can also declare their capabilities in a
-`mise.plugin.toml` file. mise does not call upstream vfox's `PreUse` hook.
+`hooks/backend_install.lua` is a backend plugin, whatever other hooks it has.
+One with both `hooks/settings_read.lua` and `hooks/settings_write.lua` is a
+settings plugin. One with both `hooks/package_install.lua` and
+`hooks/package_installed.lua` is a package manager plugin. Any other plugin
+with a `metadata.lua` is a tool or environment plugin. Package manager and
+settings plugins can also declare their capabilities in a `mise.plugin.toml`
+file. mise does not call upstream vfox's `PreUse` hook.
 
 ## Tool options in hooks {#tool-options}
 
@@ -164,33 +196,32 @@ receive the options of its `[env]` directive with their TOML types kept; see
 
 ## Module index
 
-| Module                         | Functions                                                                     |
-| ------------------------------ | ----------------------------------------------------------------------------- |
-| [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`    |
-| [`json`](#json-module)         | `encode`, `decode`                                                            |
-| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`      |
-| [`archiver`](#archiver-module) | `decompress`                                                                  |
-| [`cmd`](#command-module)       | `exec`, `stream`                                                              |
-| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains` |
-| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                         |
-| [`html`](#html-module)         | `parse`                                                                       |
-| [`env`](#environment-module)   | `setenv`                                                                      |
-| [`mise.cache`](#cache-module)  | `watch_files`, `disable`                                                      |
-| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                     |
+| Module                         | Functions                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------- |
+| [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`                  |
+| [`json`](#json-module)         | `encode`, `decode`                                                                          |
+| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`, `mkdir`, `remove` |
+| [`checksum`](#checksum-module) | `digest`, `verify`                                                                          |
+| [`archiver`](#archiver-module) | `decompress`                                                                                |
+| [`cmd`](#command-module)       | `exec`, `stream`                                                                            |
+| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains`               |
+| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                                       |
+| [`html`](#html-module)         | `parse`                                                                                     |
+| [`env`](#environment-module)   | `setenv`                                                                                    |
+| [`mise.cache`](#cache-module)  | `watch_files`, `disable`                                                                    |
+| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                                   |
 
 ## Errors
 
 A Lua error stops the hook, and mise reports it as the failure of the operation
 that ran the hook, such as the install. Raise one with `error("message")`.
 
-`pcall` catches the errors that the `json`, `file`, `archiver`, `cmd`,
-`strings` and `semver` functions raise. It does not work with the `http`
-functions: a call to any of them inside `pcall`, directly or through a function
-you pass to `pcall`, fails with
-`attempt to yield across metamethod/C-call boundary`, even when the request
-would succeed. When a request may fail and you have a fallback, call
-`http.try_get`, `http.try_head` or `http.try_download_file`, which return the
-error instead of raising it.
+`pcall` catches the errors that module functions raise, including the `http`
+and `cmd` functions, which wait for a request or a command. `xpcall` cannot: an
+`http` or `cmd` call inside it fails with
+`attempt to yield across metamethod/C-call boundary`. When a request may fail
+and you have a fallback, `http.try_get`, `http.try_head` and
+`http.try_download_file` return the error instead of raising it.
 
 ```lua
 local json = require("json")
@@ -213,7 +244,9 @@ end
 
 `headers` is optional. Response header names are in lower case, such as
 `resp.headers["content-length"]`. `download_file` creates the directories above
-`path` if they are missing.
+`path` if they are missing. `get` and `try_get` hold the whole body in memory
+and fail when it is larger than 128 MiB, so fetch large files with
+`download_file`.
 
 ```lua
 local http = require("http")
@@ -246,7 +279,13 @@ plugin HTTP client reads only that environment variable, not an
 [`http_retries`](/configuration/settings.html#http_retries) value from a config
 file. Requests follow mise's [`url_replacements`](/url-replacements.html), and
 credentials from [`netrc`](/configuration/settings.html#netrc) are added for the
-destination host. A request to `api.github.com`, or to a GitHub Enterprise Cloud
+destination host. When a replacement sends the request to another origin, mise
+drops the headers you passed whose names mark them as credentials and keeps
+the others. It recognizes `Authorization`, `Cookie`, and names built from words such as
+`auth`, `api-key`, `token`, `secret`, `credential` and `session-id`, for example
+`X-Api-Key` and `X-Auth-Token`. A secret under another name, such as
+`X-Password`, is forwarded, so send secrets in a header mise recognizes. A
+request to `api.github.com`, or to a GitHub Enterprise Cloud
 `api.*.ghe.com` host, that has no `Authorization` header gets the
 [GitHub token](/dev-tools/github-tokens.html) mise resolves for `github.com`
 (even for a `ghe.com` host) and an `X-GitHub-Api-Version` header. For a GitHub
@@ -259,9 +298,8 @@ rejects the request.
 `download_file` does not verify what it downloads. In a tool plugin, return
 `sha256` or `sha512` from `PreInstall` instead of downloading, and mise
 downloads, verifies and extracts the file. A backend plugin that downloads in
-`BackendInstall` must check the digest itself. The Lua modules have no hash
-function, so run the platform's checksum tool through `cmd.exec`, such as
-`sha256sum` on Linux or `shasum -a 256` on macOS.
+`BackendInstall` must check the digest itself with
+[`checksum.verify`](#checksum-module).
 
 ## `json` {#json-module}
 
@@ -295,16 +333,18 @@ An empty Lua table encodes as `{}`, not `[]`.
 
 ## `file` {#file-module}
 
-| Function                 | Returns                                                        | On failure                                   |
-| ------------------------ | -------------------------------------------------------------- | -------------------------------------------- |
-| `file.join_path(...)`    | the non-empty arguments joined with the host's separator       | Does not fail                                |
-| `file.read(path)`        | the file's contents as text                                    | Raises when the file is missing or not UTF-8 |
-| `file.exists(path)`      | `true` or `false`                                              | Raises when the path cannot be checked       |
-| `file.stat(path)`        | a table described below, or `nil` when the path is missing     | Raises on other errors                       |
-| `file.list(dir)`         | full paths of the directory's immediate entries, sorted        | Raises when the directory is missing         |
-| `file.glob(pattern)`     | paths matching the pattern, sorted                             | Raises on an invalid pattern                 |
-| `file.move(from, to)`    | nothing; moves a file or directory and creates parents of `to` | Raises                                       |
-| `file.symlink(src, dst)` | nothing; creates the link `dst` pointing at `src`              | Raises                                       |
+| Function                       | Returns                                                                        | On failure                                                                  |
+| ------------------------------ | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `file.join_path(...)`          | the non-empty arguments joined with the host's separator                       | Does not fail                                                               |
+| `file.read(path)`              | the file's contents as text                                                    | Raises when the file is missing or not UTF-8                                |
+| `file.exists(path)`            | `true` or `false`                                                              | Raises when the path cannot be checked                                      |
+| `file.stat(path)`              | a table described below, or `nil` when the path is missing                     | Raises on other errors                                                      |
+| `file.list(dir)`               | full paths of the directory's immediate entries, sorted                        | Raises when the directory is missing                                        |
+| `file.glob(pattern)`           | paths matching the pattern, sorted                                             | Raises on an invalid pattern                                                |
+| `file.move(from, to)`          | nothing; moves a file or directory and creates parents of `to`                 | Raises                                                                      |
+| `file.symlink(src, dst)`       | nothing; creates the link `dst` pointing at `src`                              | Raises                                                                      |
+| `file.mkdir(path)`             | nothing; creates `path` and any missing parent directories                     | Raises, such as when `path` is a file                                       |
+| `file.remove(path[, options])` | nothing; deletes a file or symlink, or a directory with `{ recursive = true }` | Raises when `path` is missing, or is a directory and `recursive` is not set |
 
 A relative path resolves against the directory mise runs in, not against the
 plugin or install directory. Build paths from the absolute paths in `ctx`:
@@ -328,6 +368,11 @@ end
 `file.move` renames the path, so the source and destination must be on the
 same file system.
 
+`file.mkdir` succeeds when the directory already exists. `file.remove` deletes
+a symlink itself and never follows it, so `file.remove(link, { recursive = true })`
+leaves the link's target alone. `recursive = true` deletes a directory and
+everything in it, so build `path` from `ctx` paths such as `ctx.install_path`.
+
 `file.join_path` does not normalize separators, resolve `..`, expand `~`, or
 make an untrusted path safe. Pass relative segments after the base directory.
 In environment plugins, use `ctx.config_root` as the base for paths that come
@@ -337,6 +382,37 @@ from the project.
 `is_file`, `is_dir`, `is_symlink`, and the Unix timestamps `modified`,
 `accessed` and `created` when the system provides them. `mode` is an octal
 permission string such as `"644"` on Unix and `nil` elsewhere.
+
+## `checksum` {#checksum-module}
+
+| Function                             | Returns                            | On failure                                                            |
+| ------------------------------------ | ---------------------------------- | --------------------------------------------------------------------- |
+| `checksum.digest(path[, algorithm])` | the file's digest as lowercase hex | Raises when the file cannot be read or the algorithm is not supported |
+| `checksum.verify(path, expected)`    | `true`                             | Raises on a mismatch, a malformed `expected`, or an unreadable file   |
+
+`algorithm` is `sha256` (the default), `sha512`, `sha1` or `md5`. `expected` is
+`"<algorithm>:<hex digest>"`, such as `"sha256:b94d27b9…"`; the algorithm and
+the digest are not case-sensitive, because published checksum files differ on
+it. A mismatch error shows the expected and the actual digest.
+
+These functions hash the bytes of a file you name. They do not look for a
+checksum file, parse one, or download anything: fetch the published digest
+yourself, with `http`, and pass it to `verify`.
+
+```lua
+local checksum = require("checksum")
+local file = require("file")
+local http = require("http")
+
+local archive = file.join_path(ctx.download_path, "tool-1.2.3.tar.gz")
+http.download_file({ url = "https://example.com/tool-1.2.3.tar.gz" }, archive)
+
+local sums = http.get({ url = "https://example.com/tool-1.2.3.tar.gz.sha256" })
+local expected = sums.body:match("^(%x+)")
+checksum.verify(archive, "sha256:" .. expected) -- raises on a mismatch
+
+local digest = checksum.digest(archive, "sha512") -- for example, to record it
+```
 
 ## `archiver` {#archiver-module}
 
@@ -358,7 +434,9 @@ archiver.decompress("/path/to/node-v24.18.1-linux-x64.tar.gz", "/path/to/destina
 ```
 
 `strip_components = 1` keeps files that sit at the archive's root, as mise's
-own archive extraction does. Only `0` and `1` are accepted.
+own archive extraction does. It raises an error, and moves nothing into the
+destination, when an entry's name is already there or two entries would get
+the same name. Only `0` and `1` are accepted.
 
 ## `cmd` {#command-module}
 
@@ -383,10 +461,11 @@ end
 cmd.exec("make install", { cwd = src_dir, env = { PREFIX = install_path } })
 ```
 
-The command is shell code, not an argument list. mise runs it with the shell
-set by [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
-or [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args),
-in the [hook environment](#hook-environment). Quote any value you interpolate
+The command is shell code, not an argument list. mise runs it with `sh -c` on
+Unix and `cmd /C` on Windows, whatever the
+[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
+and [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
+settings say, in the [hook environment](#hook-environment). Quote any value you interpolate
 for that shell: a tool option pasted into the command can run commands you did
 not intend.
 
@@ -614,7 +693,7 @@ name what else the result depends on:
 | `disable()`          | Don't cache this result; run the hook every time                                                                                                                                           |
 
 In other hooks both do nothing. The module is a mise addition, so load it with
-`pcall` in a plugin that also runs on the vfox CLI or on older mise releases:
+`pcall` in a plugin that also runs on the vfox CLI:
 
 ```lua
 local ok, cache = pcall(require, "mise.cache")
@@ -665,4 +744,5 @@ settings with their variables; see
 - [Backend plugins](/backend-plugin-development.html)
 - [Environment plugins](/env-plugin-development.html)
 - [Package manager plugins](/package-plugin-development.html)
+- [Settings plugins](/settings-plugin-development.html)
 - [Publishing plugins](/plugin-publishing.html)

@@ -317,7 +317,8 @@ fn test_file_filters_error_on_bad_file() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.txt");
     std::fs::write(&old, "").unwrap();
-    filetime::set_file_mtime(&old, filetime::FileTime::from_unix_time(-1, 0)).unwrap();
+    let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+    crate::file::set_times(&old, None, Some(before_epoch)).unwrap();
     let mut context = BASE_CONTEXT.clone();
     context.insert("old", old.to_str().unwrap());
     context.insert("missing", dir.path().join("missing.txt").to_str().unwrap());
@@ -592,6 +593,7 @@ fn test_safe_mode_hides_env_and_files() {
     let _reset = ResetSettings;
     let mut ctx = Context::new();
     ctx.insert("env", &json!({ "SECRET": "hunter2" }));
+    ctx.insert("vars", &json!({ "token": "t0ken" }));
     ctx.insert("p", "/etc");
     let refused = [
         ("{{ get_env(name='PATH', default='') }}", "get_env() is"),
@@ -620,10 +622,20 @@ fn test_safe_mode_hides_env_and_files() {
                 render_str(&mut tera, "{{ env.SECRET | default(value='unset') }}", &ctx).unwrap(),
                 "unset"
             );
-            // global and system config keep the environment
+            // the operator's vars are withheld like the environment
+            assert!(render_str(&mut tera, "{{ vars.token }}", &ctx).is_err());
+            assert_eq!(
+                render_str(&mut tera, "{{ vars | json_encode }}", &ctx).unwrap(),
+                "{}"
+            );
+            // global and system config keep the environment and vars
             assert_eq!(
                 render_str_with_env(&mut tera, "{{ env.SECRET }}", &ctx).unwrap(),
                 "hunter2"
+            );
+            assert_eq!(
+                render_str_with_env(&mut tera, "{{ vars.token }}", &ctx).unwrap(),
+                "t0ken"
             );
             for (template, message) in refused {
                 let err = render_str_with_env(&mut tera, template, &ctx).unwrap_err();
@@ -643,6 +655,21 @@ fn test_safe_mode_hides_env_and_files() {
                 render_str(&mut get_tera(None), "{{ env.SECRET }}", &ctx)
             }));
         assert_eq!(trusted.unwrap(), "hunter2");
+        // project config rendered during that work does not inherit its trust
+        let project = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(with_trusted_templates(async {
+                let mut tera = get_tera(None);
+                (
+                    render_untrusted_str(&mut tera, "{{ env.SECRET }}", &ctx).is_err(),
+                    render_untrusted_str(&mut tera, "{{ vars.token | default(value='-') }}", &ctx)
+                        .unwrap(),
+                    // and the scope is back once that render is done
+                    render_str(&mut tera, "{{ env.SECRET }}", &ctx).unwrap(),
+                )
+            }));
+        assert_eq!(project, (true, "-".to_string(), "hunter2".to_string()));
     }
     // outside safe mode nothing changes
     crate::testing::reset_settings(None);

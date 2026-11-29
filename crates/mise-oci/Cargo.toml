@@ -42,5 +42,8 @@ url = "2"
 walkdir = "2"
 
 [dev-dependencies]
-filetime = "0.2"
 mockito = "1"
+
+[features]
+# Compiles the Lua that vfox embeds instead of linking the Lua 5.1 on the system.
+vendored-lua = ["mise-system/vendored-lua"]

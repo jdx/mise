@@ -31,7 +31,7 @@ walkdir = "2"
 which = "8"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = [
+nix = { version = "0.32", features = [
   "dir",
   "feature",
   "fs",
@@ -57,6 +57,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+strum = { version = "0.28", features = ["derive"] }
 
 [build-dependencies]
 eyre = "0.6"

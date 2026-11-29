@@ -4,12 +4,13 @@ use crate::file::{self, display_path};
 use crate::hash;
 use crate::rand::random_string;
 use crate::task::Task;
+use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
 use crate::task::task_sources::TaskOutputsExt;
 use eyre::{Result, bail};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use globwalk::{GlobWalker, GlobWalkerBuilder};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,85 @@ pub(crate) fn is_glob_pattern(path: &str) -> bool {
 
 const MAX_BRACE_EXPANSIONS: usize = 1024;
 
+/// Where a scan of a glob stands with respect to a `[...]` character class, read as globset
+/// reads one: a `]` just after the `[`, or after a negating `!` or `^`, is a member, a POSIX
+/// class such as `[:digit:]` is one member, and the next `]` closes the class. Inside a class
+/// a `\` is a member, not an escape.
+#[derive(Clone, Copy, PartialEq)]
+enum GlobClass {
+    Outside,
+    /// Just after the `[`.
+    Opened,
+    /// Just after `[!` or `[^`.
+    Negated,
+    /// Past the first member.
+    Body,
+    /// Just after the `-` of a range, whose end the next character is.
+    RangeEnd,
+}
+
+impl GlobClass {
+    /// Moves past `ch`, which `after` follows. `None` when `ch` is outside a class; otherwise
+    /// the number of bytes of `after` that belong to the same member, as a POSIX class's do.
+    fn step(&mut self, ch: char, after: &str) -> Option<usize> {
+        let (next, extra) = match (*self, ch) {
+            (GlobClass::Outside, '[') => (GlobClass::Opened, 0),
+            (GlobClass::Outside, _) => return None,
+            (GlobClass::Opened, '!' | '^') => (GlobClass::Negated, 0),
+            (GlobClass::Body | GlobClass::RangeEnd, ']') => (GlobClass::Outside, 0),
+            (GlobClass::Body, '-') => (GlobClass::RangeEnd, 0),
+            (GlobClass::RangeEnd, _) => (GlobClass::Body, 0),
+            (_, '[') => (GlobClass::Body, posix_class_len(after)),
+            _ => (GlobClass::Body, 0),
+        };
+        *self = next;
+        Some(extra)
+    }
+}
+
+/// The length of the `:name:]` that ends a POSIX class whose `[` `after` follows, as globset
+/// reads one (up to eight lowercase letters), or 0 when `after` does not start with one.
+fn posix_class_len(after: &str) -> usize {
+    let Some(name) = after.strip_prefix(':') else {
+        return 0;
+    };
+    let letters = name.bytes().take_while(u8::is_ascii_lowercase).count();
+    if letters <= 8 && name[letters..].starts_with(":]") {
+        letters + 3
+    } else {
+        0
+    }
+}
+
+/// Each character of `pattern` with its byte offset and whether it is glob syntax: outside a
+/// character class, and neither a `\` that escapes the next character nor the character it
+/// escapes. A `\` escapes only when `escapes`, as it does outside Windows.
+fn glob_syntax(pattern: &str, escapes: bool) -> Vec<(usize, char, bool)> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut class = GlobClass::Outside;
+    let mut escaped = false;
+    let mut member_end = 0;
+    for (idx, ch) in pattern.char_indices() {
+        let next = idx + ch.len_utf8();
+        let syntax = if idx < member_end {
+            false
+        } else if escaped {
+            escaped = false;
+            false
+        } else if escapes && ch == '\\' && class == GlobClass::Outside {
+            escaped = true;
+            false
+        } else if let Some(extra) = class.step(ch, &pattern[next..]) {
+            member_end = next + extra;
+            false
+        } else {
+            true
+        };
+        out.push((idx, ch, syntax));
+    }
+    out
+}
+
 /// Expand globset-style brace alternates before passing a pattern to `glob`.
 ///
 /// `Override`/globset understands patterns such as `{a,b}.txt`, but the `glob`
@@ -64,40 +144,31 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
     }
 
     fn find_group(pattern: &str) -> Result<Option<BraceGroup>> {
-        let mut escaped = false;
-        let mut class_depth = 0;
         let mut group_start = None;
         let mut group_depth = 0;
         let mut branch_start = 0;
         let mut branches = Vec::new();
 
-        for (idx, ch) in pattern.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            // On Windows, backslashes are path separators rather than glob
-            // escapes. Literal braces can still be expressed with a character
-            // class, e.g. `[{]` and `[}]`.
-            if ch == '\\' && !cfg!(windows) {
-                escaped = true;
+        // On Windows, backslashes are path separators rather than glob escapes.
+        // Literal braces can still be expressed with a character class, e.g.
+        // `[{]` and `[}]`.
+        for (idx, ch, syntax) in glob_syntax(pattern, !cfg!(windows)) {
+            if !syntax {
                 continue;
             }
             match ch {
-                '[' if class_depth == 0 => class_depth = 1,
-                ']' if class_depth == 1 => class_depth = 0,
-                '{' if class_depth == 0 => {
+                '{' => {
                     if group_depth == 0 {
                         group_start = Some(idx);
                         branch_start = idx + ch.len_utf8();
                     }
                     group_depth += 1;
                 }
-                ',' if class_depth == 0 && group_depth == 1 => {
+                ',' if group_depth == 1 => {
                     branches.push((branch_start, idx));
                     branch_start = idx + ch.len_utf8();
                 }
-                '}' if class_depth == 0 => {
+                '}' => {
                     if group_depth == 0 {
                         bail!("unopened brace alternate in glob pattern {pattern:?}");
                     }
@@ -148,30 +219,10 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
                 );
             }
             let mut literal = String::with_capacity(pattern.len());
-            let mut escaped = false;
-            let mut class_depth = 0;
-            for ch in pattern.chars() {
-                if escaped {
-                    escaped = false;
-                    literal.push(ch);
-                    continue;
-                }
-                if ch == '\\' && !cfg!(windows) {
-                    escaped = true;
-                    literal.push(ch);
-                    continue;
-                }
+            for (_, ch, syntax) in glob_syntax(pattern, !cfg!(windows)) {
                 match ch {
-                    '[' if class_depth == 0 => {
-                        class_depth = 1;
-                        literal.push(ch);
-                    }
-                    ']' if class_depth == 1 => {
-                        class_depth = 0;
-                        literal.push(ch);
-                    }
-                    '{' if class_depth == 0 => literal.push_str("[{]"),
-                    '}' if class_depth == 0 => literal.push_str("[}]"),
+                    '{' if syntax => literal.push_str("[{]"),
+                    '}' if syntax => literal.push_str("[}]"),
                     _ => literal.push(ch),
                 }
             }
@@ -197,9 +248,88 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
     Ok(expanded)
 }
 
-/// Build an [`Override`] matcher for a task's `sources` patterns.
+/// The matcher for a task's `sources`, built by [`build_source_matcher`].
 ///
-/// `match_root` is the directory the [`Override`] is anchored at (the workspace
+/// Entries are evaluated in order and the last one that decides a path wins.
+/// A glob entry decides the paths it matches. A `!@gitignore` entry decides
+/// the paths git ignores, dropping them from what earlier entries matched, so
+/// the matcher keeps the globs between two such entries in their own
+/// [`Gitignore`] segment.
+pub(crate) struct SourceMatcher {
+    inner: Segments,
+    /// The same entries anchored at a directory that also holds every entry
+    /// reaching outside `inner`'s root (`../shared/**`). Present only when
+    /// `sources` has a `!@gitignore` entry, so that the entry also applies to
+    /// files found outside the root.
+    outer: Option<Segments>,
+    /// Present when `sources` has a `!@gitignore` entry and the match root
+    /// is in a git work tree.
+    gitignored: Option<Arc<GitIgnored>>,
+}
+
+/// Glob entries anchored at `root`, split at each `!@gitignore`. Every
+/// segment but the first follows one.
+struct Segments {
+    root: PathBuf,
+    segments: Vec<Gitignore>,
+}
+
+impl SourceMatcher {
+    fn empty(root: &Path) -> Self {
+        Self {
+            inner: Segments {
+                root: root.to_path_buf(),
+                segments: vec![],
+            },
+            outer: None,
+            gitignored: None,
+        }
+    }
+
+    /// The directory relative patterns are anchored at.
+    pub(crate) fn path(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// Whether `sources` select `path`.
+    pub(crate) fn matched(&self, path: &Path, is_dir: bool) -> bool {
+        self.decide(&self.inner, path, is_dir).unwrap_or(false)
+    }
+
+    /// Whether `sources` select `path`, an absolute path outside the root.
+    /// `None` when no entry decides it.
+    fn matched_outside(&self, path: &Path) -> Option<bool> {
+        let outer = self.outer.as_ref()?;
+        if !path.starts_with(&outer.root) {
+            return None;
+        }
+        self.decide(outer, path, false)
+    }
+
+    fn decide(&self, segments: &Segments, path: &Path, is_dir: bool) -> Option<bool> {
+        for (i, segment) in segments.segments.iter().enumerate().rev() {
+            // Globs are stored inverted, the way `Override` stores them: a
+            // source pattern is an ignore rule and a `!` entry a whitelist.
+            match segment.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => return Some(true),
+                ignore::Match::Whitelist(_) => return Some(false),
+                ignore::Match::None => {}
+            }
+            if i > 0
+                && self.gitignored.as_ref().is_some_and(|gitignored| {
+                    gitignored.is_ignored(&segments.root.join(path), is_dir)
+                })
+            {
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
+/// Build the matcher for a task's `sources` patterns.
+///
+/// `match_root` is the directory the matcher is anchored at (the workspace
 /// root in workspace setups, otherwise the task CWD). `task_cwd` is the
 /// directory the task actually runs from. Relative patterns are resolved
 /// against `task_cwd` and absolute ones taken as-is; either way the result is
@@ -208,35 +338,132 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Result<Vec<String>> {
 ///
 /// Patterns use gitignore syntax with `!` inverted (the [`Override`] convention):
 /// a non-negated entry marks a file as a *source*, `!`-prefixed excludes it,
-/// `\!` escapes a literal `!`, and order matters.
+/// `\!` escapes a literal `!`, and order matters. `!@gitignore`
+/// excludes the files git ignores.
 pub(crate) fn build_source_matcher(
     match_root: &Path,
     task_cwd: &Path,
     sources: &[String],
-) -> Override {
-    let mut builder = OverrideBuilder::new(match_root);
+) -> SourceMatcher {
+    let Some(inner) = build_segments(match_root, task_cwd, sources, true) else {
+        return SourceMatcher::empty(match_root);
+    };
+    if inner.segments.len() < 2 {
+        return SourceMatcher {
+            inner,
+            outer: None,
+            gitignored: None,
+        };
+    }
+    let outer = outer_root(match_root, task_cwd, sources)
+        .and_then(|root| build_segments(&root, task_cwd, sources, false));
+    SourceMatcher {
+        inner,
+        outer,
+        gitignored: GitIgnored::discover(match_root).map(Arc::new),
+    }
+}
+
+/// Build the segments of `sources` anchored at `root`. `None`, after a
+/// warning when `warn` is set, if the matcher cannot be built.
+fn build_segments(
+    root: &Path,
+    task_cwd: &Path,
+    sources: &[String],
+    warn: bool,
+) -> Option<Segments> {
+    let segment_builder = || {
+        let mut builder = GitignoreBuilder::new(root);
+        builder.allow_unclosed_class(false);
+        builder
+    };
+    let mut builders = vec![segment_builder()];
     for s in sources {
-        let normalized = normalize_pattern(match_root, task_cwd, s);
-        let expanded = match expand_glob_braces(&normalized) {
+        if is_gitignore_entry(s) {
+            builders.push(segment_builder());
+            continue;
+        }
+        let builder = builders.last_mut().expect("one builder");
+        // Expand braces first: each alternative can reach a different
+        // directory (`{../shared,src}/**`), and normalizing resolves its `..`.
+        // Only the entry's own leading `!` negates it, so split it off before
+        // expanding: `{!important,other}.txt` includes a file named
+        // `!important.txt`. An escaped `\!` entry stays literal as written.
+        let (prefix, body) = split_negation(s);
+        let expanded = match expand_glob_braces(body) {
             Ok(expanded) => expanded,
             Err(e) => {
                 // Source matcher construction is infallible to callers. An
                 // invalid pattern is skipped so freshness falls back to stale
                 // when no sources can be enumerated.
-                warn!("invalid source pattern {s:?}: {e}");
+                if warn {
+                    warn!("invalid source pattern {s:?}: {e}");
+                }
                 continue;
             }
         };
-        for normalized in expanded {
-            if let Err(e) = builder.add(&normalized) {
+        for alternative in expanded {
+            let normalized = match prefix {
+                Some(prefix) => normalize_parts(root, task_cwd, prefix, &alternative),
+                None => alternative,
+            };
+            if let Err(e) = builder.add_line(None, &normalized)
+                && warn
+            {
                 warn!("invalid source pattern {s:?}: {e}");
             }
         }
     }
-    builder.build().unwrap_or_else(|e| {
-        warn!("failed to build source matcher: {e}");
-        Override::empty()
-    })
+    match builders
+        .iter()
+        .map(|b| b.build())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(segments) => Some(Segments {
+            root: root.to_path_buf(),
+            segments,
+        }),
+        Err(e) => {
+            if warn {
+                warn!("failed to build source matcher: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// The nearest directory that holds `match_root` and the literal part of every
+/// entry reaching outside it, or `None` when no entry does.
+fn outer_root(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Option<PathBuf> {
+    let mut root = match_root.to_path_buf();
+    for s in sources {
+        if is_gitignore_entry(s) || s.starts_with("\\!") {
+            continue;
+        }
+        let body = s.strip_prefix('!').unwrap_or(s);
+        // Each brace alternative can reach a different directory.
+        let Ok(alternatives) = expand_glob_braces(body) else {
+            continue;
+        };
+        for alternative in alternatives {
+            let alternative = Path::new(&alternative);
+            if parent_dir_pops_glob(alternative) {
+                continue;
+            }
+            let base = lexical_normalize(&task_cwd.join(alternative))
+                .components()
+                .take_while(|c| {
+                    !c.as_os_str()
+                        .to_string_lossy()
+                        .contains(['*', '?', '[', '{'])
+                })
+                .collect::<PathBuf>();
+            while !base.starts_with(&root) {
+                root = root.parent()?.to_path_buf();
+            }
+        }
+    }
+    (root != match_root).then_some(root)
 }
 
 /// Resolve `.` and `..` in `path` without consulting the filesystem.
@@ -285,7 +512,7 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 /// `**/../x` has no well-defined expansion — the `..` would have to apply to
 /// whatever each match of `**` resolved to — so callers leave such a pattern
 /// exactly as written rather than inventing a meaning for it.
-fn parent_dir_pops_glob(pattern: &Path) -> bool {
+pub(crate) fn parent_dir_pops_glob(pattern: &Path) -> bool {
     let mut stack: Vec<bool> = Vec::new();
     for component in pattern.components() {
         match component {
@@ -337,19 +564,42 @@ fn pattern_from_path(path: &Path) -> Option<String> {
 /// a path above the matcher's root; [`is_source`] passes such absolute paths
 /// through without consulting the matcher instead.
 fn normalize_pattern(match_root: &Path, task_cwd: &Path, pattern: &str) -> String {
-    let (prefix, body) = if pattern.starts_with("\\!") {
-        return pattern.to_string();
+    match split_negation(pattern) {
+        (Some(prefix), body) => normalize_parts(match_root, task_cwd, prefix, body),
+        (None, _) => pattern.to_string(),
+    }
+}
+
+/// Splits a source entry into its negation prefix (`"!"` or `""`) and body.
+/// An entry starting with an escaped `\!` has no prefix to split: it is
+/// returned whole with `None`, and callers keep it as written.
+fn split_negation(pattern: &str) -> (Option<&'static str>, &str) {
+    if pattern.starts_with("\\!") {
+        (None, pattern)
     } else if let Some(rest) = pattern.strip_prefix('!') {
-        ("!", rest)
+        (Some("!"), rest)
     } else {
-        ("", pattern)
+        (Some(""), pattern)
+    }
+}
+
+/// [`normalize_pattern`] for an entry already split into its negation
+/// `prefix` and `body`. A `body` starting with `!` names a file, so it is
+/// escaped as `\!` wherever it ends up in the result.
+fn normalize_parts(match_root: &Path, task_cwd: &Path, prefix: &str, body: &str) -> String {
+    let raw = || {
+        if body.starts_with('!') {
+            format!("{prefix}\\{body}")
+        } else {
+            format!("{prefix}{body}")
+        }
     };
     let body_path = Path::new(body);
     // Inspect the pattern as written: `task_cwd` may legitimately contain a
     // glob metacharacter as a literal directory name, and folding it in would
     // make an ordinary `../` entry look like a `..` popping a glob.
     if parent_dir_pops_glob(body_path) {
-        return pattern.to_string();
+        return raw();
     }
     let body_abs = if body_path.is_absolute() {
         body_path.to_path_buf()
@@ -358,13 +608,13 @@ fn normalize_pattern(match_root: &Path, task_cwd: &Path, pattern: &str) -> Strin
     };
     let body_abs = lexical_normalize(&body_abs);
     let Ok(rel) = body_abs.strip_prefix(match_root) else {
-        return pattern.to_string();
+        return raw();
     };
     let Some(rel_str) = pattern_from_path(rel) else {
-        return pattern.to_string();
+        return raw();
     };
     if rel_str.is_empty() {
-        return pattern.to_string();
+        return raw();
     }
     let rel_str = if rel_str.starts_with('!') {
         format!("\\{rel_str}")
@@ -374,25 +624,22 @@ fn normalize_pattern(match_root: &Path, task_cwd: &Path, pattern: &str) -> Strin
     format!("{prefix}{rel_str}")
 }
 
-/// Returns true iff `path` is selected as a source by `matcher`. With
-/// [`Override`]'s inverted semantics, a non-negated user pattern produces
-/// `Match::Whitelist` for matching paths.
+/// Returns true iff `path` is selected as a source by `matcher`.
 ///
 /// `path` is lexically normalized first: `glob` builds the paths it returns
 /// from the raw pattern, so an enumerated file still carries the `..` that
 /// [`normalize_pattern`] has already resolved out of the matcher's copy.
 ///
 /// Absolute paths that don't fall under the matcher's root are out of
-/// gitignore's domain — `Override::matched` would return `Match::None` and,
-/// when positive patterns are present, promote that to `Match::Ignore`,
-/// silently dropping a file the glob legitimately included. Trust the glob
-/// in that case.
-pub(crate) fn is_source(matcher: &Override, path: &Path) -> bool {
+/// gitignore's domain — no pattern matches them, so the matcher would
+/// silently drop a file the glob legitimately included. Trust the glob in
+/// that case, unless `!@gitignore` decides the path.
+pub(crate) fn is_source(matcher: &SourceMatcher, path: &Path) -> bool {
     let path = lexical_normalize(path);
     if path.is_absolute() && !path.starts_with(matcher.path()) {
-        return true;
+        return matcher.matched_outside(&path).unwrap_or(true);
     }
-    matcher.matched(&path, false).is_whitelist()
+    matcher.matched(&path, false)
 }
 
 /// Expands a trailing `**` to `**/*` so enumeration reaches files.
@@ -410,7 +657,7 @@ pub(crate) fn is_source(matcher: &Override, path: &Path) -> bool {
 /// itself decides whether a `**` forms its own path component. `\` is a
 /// separator on Windows, so `src\**` carries the same defect there, while on
 /// unix that string is an escape and `glob` rejects it outright.
-fn expand_trailing_globstar(pattern: &str) -> String {
+pub(crate) fn expand_trailing_globstar(pattern: &str) -> String {
     let trailing_globstar = pattern == "**"
         || pattern.strip_suffix("**").is_some_and(|head| {
             head.chars()
@@ -464,12 +711,22 @@ pub(crate) fn source_glob_patterns(sources: &[String]) -> Vec<String> {
 /// Build a glob iterator that follows valid directory symlinks but detects
 /// ancestor loops instead of recursively expanding them forever.
 ///
-/// `globwalk` recursively searches its base directory, so non-globstar
+/// The walk searches its base directory recursively, so non-globstar
 /// patterns are capped at their component depth to preserve `glob`'s
 /// component-by-component expansion semantics. Literal prefixes that do not
 /// exist yet are moved into the pattern so they produce zero matches instead
 /// of a traversal error.
 pub(crate) fn glob_walk(pattern: &Path, case_insensitive: bool) -> Result<GlobWalker> {
+    glob_walk_pruned(pattern, case_insensitive, &DirPruner::none())
+}
+
+/// Like [`glob_walk`], but never enters a directory that `pruner` says every
+/// path below is excluded from.
+pub(crate) fn glob_walk_pruned(
+    pattern: &Path,
+    case_insensitive: bool,
+    pruner: &DirPruner,
+) -> Result<GlobWalker> {
     fn has_metacharacters(component: &str) -> bool {
         let mut escaped = false;
         for ch in component.chars() {
@@ -524,21 +781,219 @@ pub(crate) fn glob_walk(pattern: &Path, case_insensitive: bool) -> Result<GlobWa
         pattern_depth += 1;
     }
 
-    let Some(mut glob_pattern) = pattern_from_path(&glob_pattern) else {
+    let Some(glob_pattern) = pattern_from_path(&glob_pattern) else {
         bail!("glob pattern is not valid UTF-8: {}", pattern.display());
     };
-    if glob_pattern.starts_with('!') {
-        glob_pattern.insert(0, '\\');
+    build_glob_walker(
+        base,
+        glob_pattern,
+        (!recursive).then_some(pattern_depth),
+        case_insensitive,
+        pruner,
+    )
+}
+
+/// Walks `base` for the entries `pattern`, a glob relative to it, selects. `base` is a directory
+/// taken as it is named, even when its name holds glob metacharacters, and as with
+/// [`glob_walk`] a `*` stays within one directory and only `**` descends. `pattern` separates
+/// components with `/`, and on Windows also with `\`.
+/// A trailing separator selects directories, as it does in a shell.
+pub(crate) fn glob_walk_in(base: &Path, pattern: &str) -> Result<GlobWalker> {
+    let components = glob_components(pattern, cfg!(windows));
+    let max_depth = (!components.contains(&"**")).then_some(components.len());
+    let mut glob = components.join("/");
+    if pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\')) {
+        glob.push('/');
+    }
+    build_glob_walker(
+        base.to_path_buf(),
+        glob,
+        max_depth,
+        false,
+        &DirPruner::none(),
+    )
+}
+
+/// The non-empty components of a relative glob, split at `/` and, when `windows`, at `\`,
+/// where it is a separator rather than an escape. A separator inside a character class does
+/// not split, since the matcher never lets a class match one: `dev[a/**/b]*.env` is one
+/// component.
+fn glob_components(pattern: &str, windows: bool) -> Vec<&str> {
+    let mut components = vec![];
+    let mut start = 0;
+    let mut class = GlobClass::Outside;
+    let mut escaped = false;
+    let mut member_end = 0;
+    for (idx, ch) in pattern.char_indices() {
+        let next = idx + ch.len_utf8();
+        if idx < member_end {
+            continue;
+        }
+        if class == GlobClass::Outside && (ch == '/' || (windows && ch == '\\')) {
+            // an escaped `/` still separates: the matcher reads it as one
+            escaped = false;
+            components.push(&pattern[start..idx]);
+            start = next;
+        } else if escaped {
+            escaped = false;
+        } else if !windows && ch == '\\' && class == GlobClass::Outside {
+            escaped = true;
+        } else if let Some(extra) = class.step(ch, &pattern[next..]) {
+            member_end = next + extra;
+        }
+    }
+    components.push(&pattern[start..]);
+    components.retain(|c| !c.is_empty());
+    components
+}
+
+/// `pattern` as a gitignore line ([`OverrideBuilder::add`]) that keeps its trailing spaces. A
+/// gitignore line drops them unless the last one is escaped, so `*.test ` would select `a.test`;
+/// this escapes that space, unless the pattern already does.
+fn keep_trailing_space(pattern: &str) -> std::borrow::Cow<'_, str> {
+    let Some(body) = pattern.strip_suffix(' ') else {
+        return pattern.into();
+    };
+    let backslashes = body.len() - body.trim_end_matches('\\').len();
+    if backslashes % 2 == 1 {
+        return pattern.into();
+    }
+    format!("{body}\\ ").into()
+}
+
+fn build_glob_walker(
+    base: PathBuf,
+    glob_pattern: String,
+    max_depth: Option<usize>,
+    case_insensitive: bool,
+    pruner: &DirPruner,
+) -> Result<GlobWalker> {
+    // globwalk treats a lone `*` as a gitignore pattern that matches at any
+    // depth; anchor it so it only matches directly under the base.
+    let mut override_pattern = if glob_pattern == "*" {
+        "/*".to_string()
+    } else {
+        glob_pattern.clone()
+    };
+    // In a gitignore line a leading `!` negates and a leading `#` starts a
+    // comment, which adds no rule; escaped, each is a character of a name.
+    if override_pattern.starts_with(['!', '#']) {
+        override_pattern.insert(0, '\\');
+    }
+    let mut overrides = OverrideBuilder::new(&base);
+    overrides.case_insensitive(case_insensitive)?;
+    overrides.add(&keep_trailing_space(&override_pattern))?;
+
+    // Components before the first `**` match one directory level each, so a
+    // directory at that depth whose name fails its component can hold no
+    // match. A lone component is unanchored (it matches at any depth), and is
+    // capped by the depth limit instead.
+    let components = glob_pattern.split('/').collect_vec();
+    let prefix_len = components
+        .iter()
+        .position(|component| *component == "**")
+        .unwrap_or(components.len());
+    let prefix = if components.len() > 1 && !glob_pattern.contains('[') {
+        // A character class can contain `/`, which would shift the components.
+        components[..prefix_len]
+            .iter()
+            .map(|component| {
+                globset::GlobBuilder::new(component)
+                    .case_insensitive(case_insensitive)
+                    .literal_separator(true)
+                    .build()
+                    .ok()
+                    .map(|glob| glob.compile_matcher())
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let mut walker = WalkDir::new(&base)
+        .follow_links(true)
+        .sort_by(|a, b| a.file_name().cmp(b.file_name()));
+    if let Some(max_depth) = max_depth {
+        walker = walker.max_depth(max_depth);
+    }
+    Ok(GlobWalker {
+        overrides: overrides.build()?,
+        walker: walker.into_iter(),
+        prefix,
+        pruner: pruner.clone(),
+        pruned: false,
+    })
+}
+
+/// Walks a directory tree and yields the entries a glob selects, without
+/// entering directories that the pattern's leading components rule out.
+///
+/// `globwalk` enters every directory below its base unless the pattern ignores
+/// it, which a positive pattern never does. For `packages/*/src/**/*` that
+/// meant reading every `packages/*/node_modules` although only `src` can match.
+pub(crate) struct GlobWalker {
+    overrides: Override,
+    walker: walkdir::IntoIter,
+    /// One matcher per leading pattern component, ending before the first
+    /// `**`. `None` marks a component that failed to compile, which is never
+    /// used to rule a directory out.
+    prefix: Vec<Option<globset::GlobMatcher>>,
+    pruner: DirPruner,
+    pruned: bool,
+}
+
+impl GlobWalker {
+    /// Whether the walk skipped a directory because of its pruner.
+    pub(crate) fn pruned(&self) -> bool {
+        self.pruned
     }
 
-    let mut builder = GlobWalkerBuilder::new(&base, glob_pattern)
-        .follow_links(true)
-        .sort_by(|a, b| a.file_name().cmp(b.file_name()))
-        .case_insensitive(case_insensitive);
-    if !recursive {
-        builder = builder.max_depth(pattern_depth);
+    fn directory_may_match(&self, entry: &DirEntry) -> bool {
+        let Some(matcher) = entry
+            .depth()
+            .checked_sub(1)
+            .and_then(|index| self.prefix.get(index))
+        else {
+            return true;
+        };
+        matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(entry.file_name()))
     }
-    Ok(builder.build()?)
+}
+
+impl Iterator for GlobWalker {
+    type Item = std::result::Result<DirEntry, WalkError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(entry) = self.walker.next() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => return Some(Err(err)),
+            };
+            let is_dir = entry.file_type().is_dir();
+            if is_dir && !self.directory_may_match(&entry) {
+                self.walker.skip_current_dir();
+                continue;
+            }
+            if is_dir && self.pruner.excludes_entry(&entry) {
+                self.walker.skip_current_dir();
+                self.pruned = true;
+            }
+            let Ok(relative) = entry.path().strip_prefix(self.overrides.path()) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            // `Override` strips its own root, so give it the unstripped path;
+            // stripping first would strip a relative root twice.
+            if self.overrides.matched(entry.path(), is_dir).is_whitelist() {
+                return Some(Ok(entry));
+            }
+        }
+        None
+    }
 }
 
 /// Return a successful walk entry, pruning expected errors from following
@@ -585,6 +1040,164 @@ fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
     })
 }
 
+/// Decides which directories a walk can skip because a `!` entry excludes
+/// everything below them.
+///
+/// A directory is skipped only when an entry that excludes its whole subtree
+/// matches it and no positive entry follows that entry, since the last
+/// matching entry wins and a later one could include a path again. In
+/// `sources` only an entry ending in `/**` excludes a subtree, because files
+/// are matched by their own path (`!**/node_modules` excludes the directory
+/// but not what is inside it). In `outputs` every entry covers its subtree,
+/// as [`build_output_matcher`] adds a `/**` twin to each. Anything the pruner
+/// cannot read with certainty is left out, so it only ever walks too much.
+#[derive(Clone, Default)]
+pub(crate) struct DirPruner {
+    root: PathBuf,
+    excluded: Arc<Vec<Override>>,
+}
+
+impl DirPruner {
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn for_sources(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Self {
+        Self::build(match_root, task_cwd, sources, false)
+    }
+
+    pub(crate) fn for_outputs(root: &Path, outputs: &[String]) -> Self {
+        Self::build(root, root, outputs, true)
+    }
+
+    fn build(match_root: &Path, task_cwd: &Path, entries: &[String], outputs: bool) -> Self {
+        let mut excluded: Vec<Override> = vec![];
+        let normalized_root = lexical_normalize(match_root);
+        for entry in entries {
+            // Dropping git-ignored files never includes a path again, so it
+            // leaves the excluded directories excluded.
+            if !outputs && is_gitignore_entry(entry) {
+                continue;
+            }
+            let normalized = normalize_pattern(match_root, task_cwd, entry);
+            let Ok(alternatives) = expand_glob_braces(&normalized) else {
+                excluded.clear();
+                continue;
+            };
+            for alternative in alternatives {
+                let Some(body) = alternative.strip_prefix('!') else {
+                    // A positive entry could include a path below any
+                    // directory an earlier entry excluded.
+                    excluded.clear();
+                    continue;
+                };
+                let subtree = match body.strip_suffix("/**") {
+                    Some(subtree) => subtree,
+                    None if outputs => body,
+                    None => continue,
+                };
+                if subtree.is_empty()
+                    || subtree == "**"
+                    || subtree.ends_with('/')
+                    || subtree.contains(['[', '\\'])
+                {
+                    continue;
+                }
+                // `subtree/**` is anchored, so the directory pattern is too.
+                let anchored = if subtree.contains('/') {
+                    subtree.to_string()
+                } else {
+                    format!("/{subtree}")
+                };
+                let mut builder = OverrideBuilder::new(&normalized_root);
+                if builder.add(&keep_trailing_space(&anchored)).is_ok()
+                    && let Ok(matcher) = builder.build()
+                {
+                    excluded.push(matcher);
+                }
+            }
+        }
+        Self {
+            root: normalized_root,
+            excluded: Arc::new(excluded),
+        }
+    }
+
+    /// Returns true when every path below the directory `dir` is excluded.
+    #[cfg(test)]
+    pub(crate) fn excludes(&self, dir: &Path) -> bool {
+        self.excludes_from(dir, false)
+    }
+
+    /// Like [`Self::excludes`], and also true when an ancestor of `dir` is
+    /// excluded. A walk that starts at `dir` has not passed through its
+    /// ancestors, so it must check them itself.
+    fn excludes_from(&self, dir: &Path, ancestors: bool) -> bool {
+        if self.excluded.is_empty() {
+            return false;
+        }
+        let dir = lexical_normalize(dir);
+        let Ok(relative) = dir.strip_prefix(&self.root) else {
+            return false;
+        };
+        // Hand the matcher the rooted path: it strips its own root, and a
+        // relative root would otherwise be stripped from the path twice.
+        let excluded = |path: &Path| {
+            !path.as_os_str().is_empty()
+                && self
+                    .excluded
+                    .iter()
+                    .any(|matcher| matcher.matched(self.root.join(path), true).is_whitelist())
+        };
+        if ancestors {
+            relative.ancestors().any(excluded)
+        } else {
+            excluded(relative)
+        }
+    }
+
+    fn excludes_entry(&self, entry: &DirEntry) -> bool {
+        self.excludes_from(entry.path(), entry.depth() == 0)
+    }
+
+    /// An iterator over `dir` that yields every directory but does not enter
+    /// the excluded ones, `dir` itself included. A directory the matcher still
+    /// selects (`outputs = ["dist", "!dist/cache/**"]` selects `dist/cache`)
+    /// must stay in the results so deleting it is noticed.
+    pub(crate) fn walk_dir(
+        &self,
+        dir: &Path,
+        follow_links: bool,
+    ) -> impl Iterator<Item = Result<DirEntry, WalkError>> {
+        let pruner = self.clone();
+        let mut walker = WalkDir::new(dir).follow_links(follow_links).into_iter();
+        std::iter::from_fn(move || {
+            let entry = walker.next()?;
+            if let Ok(entry) = &entry
+                && entry.file_type().is_dir()
+                && pruner.excludes_entry(entry)
+            {
+                walker.skip_current_dir();
+            }
+            Some(entry)
+        })
+    }
+}
+
+/// Whether `pattern` selects anything when walked without pruning. Callers use
+/// it to tell "everything it matched was pruned" from "it matched nothing". A
+/// walk error is not a match. A symlink the walk could not follow counts only when
+/// `count_broken_symlinks` is set, mirroring the unpruned walk of the caller:
+/// the artifact cache counts such links, the freshness checks skip them.
+pub(crate) fn glob_has_entries(pattern: &Path, count_broken_symlinks: bool) -> bool {
+    glob_walk(pattern, false).is_ok_and(|mut walker| {
+        walker.any(|entry| match entry {
+            Ok(_) => true,
+            Err(err) => count_broken_symlinks && symlink_walk_error_path(&err).is_some(),
+        })
+    })
+}
+
 /// Build an ordered matcher for task output patterns.
 ///
 /// Output entries use the same syntax as sources: `!` excludes, `\!` escapes
@@ -598,7 +1211,7 @@ pub(crate) fn build_output_matcher(root: &Path, outputs: &[String]) -> Result<Ov
         // Output callers already propagate matcher errors and conservatively
         // treat the task as stale, so keep malformed patterns visible here.
         for output in expand_glob_braces(&output)? {
-            builder.add(&output)?;
+            builder.add(&keep_trailing_space(&output))?;
             let descendant = if let Some(body) = output.strip_prefix('!') {
                 format!("!{body}/**")
             } else if let Some(body) = output.strip_prefix("\\!") {
@@ -707,7 +1320,8 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
     let match_root = match_root_owned.as_path();
     let matcher = build_source_matcher(match_root, &root, &task.sources);
     let glob_patterns = source_glob_patterns(&task.sources);
-    let mut source_metadatas = get_file_metadatas(&root, &glob_patterns, &matcher)?;
+    let pruner = DirPruner::for_sources(match_root, &root, &task.sources);
+    let mut source_metadatas = get_file_metadatas(&root, &glob_patterns, &matcher, &pruner)?;
     let matched_sources = !source_metadatas.is_empty();
     // Always include every file that contributed to the task definition,
     // regardless of excludes — a stray `!mise.toml` must not silently
@@ -724,6 +1338,17 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
         {
             source_metadatas.push((config_path, meta));
         }
+    }
+    // The script a TOML task's `file` names defines it too. A file task's script is already
+    // its config source; a remote one has no local file and is skipped. It is not a config
+    // source, which would also make trust checks read it. A `file` that fails to render
+    // leaves the task to fail when it runs.
+    if let Ok(Some(script)) = task.file_path(config).await
+        && let Ok(meta) = script.metadata()
+        && meta.is_file()
+        && !source_metadatas.iter().any(|(p, _)| p == &script)
+    {
+        source_metadatas.push((script, meta));
     }
     Ok(SourceMetadatas {
         root,
@@ -826,6 +1451,16 @@ pub(crate) async fn task_cache_inputs(
         source_paths,
         root_identity,
     }))
+}
+
+/// The files a task's `sources` select right now, relative to the task's root, without
+/// hashing them. Used to notice files that started matching while a task ran.
+pub(crate) async fn task_source_paths(task: &Task, config: &Arc<Config>) -> Result<Vec<PathBuf>> {
+    let SourceMetadatas { root, files, .. } = collect_source_metadatas(task, config).await?;
+    Ok(files
+        .into_iter()
+        .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
+        .collect())
 }
 
 /// Check if task sources are up to date (fresher than outputs)
@@ -1133,6 +1768,7 @@ fn output_existing_hash(task: &Task, root: &Path) -> Option<String> {
 fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
     let raw_patterns = task.outputs.paths(task, root);
     let matcher = build_output_matcher(root, &raw_patterns)?;
+    let pruner = DirPruner::for_outputs(root, &raw_patterns);
     let patterns_or_paths = output_glob_patterns(&raw_patterns);
     if patterns_or_paths.is_empty() {
         return Ok(None);
@@ -1157,9 +1793,10 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
         dir: &Path,
         entries: &mut Vec<(PathBuf, String)>,
         matcher: &Override,
+        pruner: &DirPruner,
     ) -> Result<bool> {
         let mut found_any = false;
-        for entry in WalkDir::new(dir).follow_links(true).into_iter() {
+        for entry in pruner.walk_dir(dir, true) {
             let Some(entry) = prune_symlink_walk_error(entry)? else {
                 continue;
             };
@@ -1199,7 +1836,7 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
                 }
             }
             Ok(m) if m.is_dir() => {
-                if !push_dir_entries(&path, &mut entries, &matcher)?
+                if !push_dir_entries(&path, &mut entries, &matcher, &pruner)?
                     && is_output(&matcher, &path, true)
                 {
                     // Empty directory — sentinel so its deletion is detected.
@@ -1223,7 +1860,8 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
         let mut glob_matched = false;
         for expanded in expand_enumeration_patterns(pattern_str)? {
             let full = resolve_task_path(root, expanded);
-            for entry in glob_walk(&full, false)? {
+            let mut walker = glob_walk_pruned(&full, false, &pruner)?;
+            for entry in walker.by_ref() {
                 // Propagate glob resolution errors (OS errors during directory
                 // reads) rather than silently skipping them — a partial result
                 // could produce the same hash as a complete one.
@@ -1249,7 +1887,7 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
                         entries.push(hash_file(&path)?);
                     }
                     m if m.is_dir() => {
-                        let found = push_dir_entries(&path, &mut entries, &matcher)?;
+                        let found = push_dir_entries(&path, &mut entries, &matcher, &pruner)?;
                         if !found {
                             entries.push((path, "empty-dir".to_string()));
                         }
@@ -1258,6 +1896,10 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
                         entries.push((path, "other".to_string()));
                     }
                 }
+            }
+            if !glob_matched && walker.pruned() {
+                // Everything it matched may sit in a directory the walk skipped.
+                glob_matched = glob_has_entries(&full, false);
             }
         }
         // A glob that matches nothing means expected outputs are missing.
@@ -1275,7 +1917,8 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
 fn get_file_metadatas(
     root: &Path,
     patterns_or_paths: &[String],
-    matcher: &Override,
+    matcher: &SourceMatcher,
+    pruner: &DirPruner,
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     if patterns_or_paths.is_empty() {
         return Ok(vec![]);
@@ -1287,7 +1930,7 @@ fn get_file_metadatas(
     for pattern in patterns {
         for expanded in expand_enumeration_patterns(pattern)? {
             let pattern = resolve_task_path(root, expanded);
-            let files = glob_walk(&pattern, false)?;
+            let files = glob_walk_pruned(&pattern, false, pruner)?;
             for file in files.flatten().map(|entry| entry.into_path()) {
                 if let Ok(metadata) = file.metadata() {
                     metadatas.insert(file, metadata);
@@ -1467,31 +2110,42 @@ fn get_last_modified(root: &Path, patterns_or_paths: &[String]) -> Result<Option
         return Ok(None);
     }
     let matcher = build_output_matcher(root, patterns_or_paths)?;
+    let pruner = DirPruner::for_outputs(root, patterns_or_paths);
     let mut file_modified = Vec::new();
     let mut directory_modified = Vec::new();
     for pattern in output_glob_patterns(patterns_or_paths) {
         let is_glob = is_glob_pattern(&pattern);
+        let mut pruned_matches = false;
         let candidates = if is_glob {
             let mut candidates = Vec::new();
             for expanded in expand_enumeration_patterns(&pattern)? {
                 let expanded = resolve_task_path(root, expanded);
-                for entry in glob_walk(&expanded, false)? {
+                let mut walker = glob_walk_pruned(&expanded, false, &pruner)?;
+                let before = candidates.len();
+                for entry in walker.by_ref() {
                     if let Some(entry) = prune_symlink_walk_error(entry)? {
                         candidates.push(entry.into_path());
                     }
+                }
+                // Matches that sit in a skipped directory still count as found.
+                if candidates.len() == before
+                    && walker.pruned()
+                    && glob_has_entries(&expanded, false)
+                {
+                    pruned_matches = true;
                 }
             }
             candidates
         } else {
             vec![resolve_task_path(root, &pattern)]
         };
-        let mut found_candidate = false;
+        let mut found_candidate = pruned_matches;
         for candidate in candidates {
             if fs::symlink_metadata(&candidate).is_err() {
                 continue;
             }
             found_candidate = true;
-            for entry in WalkDir::new(candidate).follow_links(true) {
+            for entry in pruner.walk_dir(&candidate, true) {
                 let Some(entry) = prune_symlink_walk_error(entry)? else {
                     continue;
                 };
@@ -1529,6 +2183,24 @@ fn get_last_modified(root: &Path, patterns_or_paths: &[String]) -> Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `\` separates components only on Windows; elsewhere it stays in the component.
+    #[test]
+    fn glob_components_split_at_the_platform_separators() {
+        assert_eq!(
+            glob_components(r"env.d\*\local.env", true),
+            ["env.d", "*", "local.env"]
+        );
+        assert_eq!(
+            glob_components(r"env.d/*\local.env", true),
+            ["env.d", "*", "local.env"]
+        );
+        assert_eq!(
+            glob_components(r"env.d/\*.env", false),
+            ["env.d", r"\*.env"]
+        );
+        assert_eq!(glob_components("a//**/", false), ["a", "**"]);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1618,6 +2290,319 @@ mod tests {
         Ok(())
     }
 
+    /// A gitignore line drops trailing spaces, so without care `*.test ` would select
+    /// `a.test` rather than `a.test `.
+    #[cfg(unix)]
+    #[test]
+    fn test_glob_walk_in_keeps_trailing_spaces() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(dir.join("a.test"), "")?;
+        fs::write(dir.join("b.test "), "")?;
+        fs::write(dir.join("c.test  "), "")?;
+        let walked = |pattern: &str| -> Result<Vec<PathBuf>> {
+            glob_walk_in(dir, pattern)?
+                .map(|entry| Ok(entry?.into_path()))
+                .collect()
+        };
+        assert_eq!(walked("*.test ")?, [dir.join("b.test ")]);
+        assert_eq!(walked("*.test  ")?, [dir.join("c.test  ")]);
+        // a space the pattern already escapes is left as it is
+        assert_eq!(walked("*.test\\ ")?, [dir.join("b.test ")]);
+        Ok(())
+    }
+
+    fn walked(pattern: &Path) -> Result<Vec<PathBuf>> {
+        glob_walk(pattern, false)?
+            .map(|entry| Ok(entry?.into_path()))
+            .collect()
+    }
+
+    #[test]
+    fn glob_walk_does_not_enter_directories_the_prefix_rules_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(tree.join("packages/p1/src/nested"))?;
+        fs::create_dir_all(tree.join("packages/p1/node_modules/dep"))?;
+        fs::create_dir_all(tree.join("packages/p2/src"))?;
+        fs::write(tree.join("packages/p1/src/a.ts"), "")?;
+        fs::write(tree.join("packages/p1/src/nested/b.ts"), "")?;
+        fs::write(tree.join("packages/p1/node_modules/dep/c.ts"), "")?;
+        fs::write(tree.join("packages/p2/src/d.ts"), "")?;
+
+        let paths = walked(&tree.join("packages/*/src/**/*"))?;
+        let files = paths.iter().filter(|p| p.is_file()).collect_vec();
+        assert_eq!(
+            files,
+            [
+                &tree.join("packages/p1/src/a.ts"),
+                &tree.join("packages/p1/src/nested/b.ts"),
+                &tree.join("packages/p2/src/d.ts"),
+            ]
+        );
+
+        // Unreadable directories outside `src` would error if they were entered.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = tree.join("packages/p1/node_modules/dep");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+            let result =
+                glob_walk(&tree.join("packages/*/src/**/*"), false)?.collect::<Result<Vec<_>, _>>();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+            if !nix::unistd::Uid::effective().is_root() {
+                assert!(result.is_ok(), "walked into node_modules: {result:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glob_walk_still_enters_directories_after_a_globstar() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(tree.join("src/deep/src"))?;
+        fs::create_dir_all(tree.join("other"))?;
+        fs::write(tree.join("src/deep/src/a.ts"), "")?;
+        fs::write(tree.join("other/b.ts"), "")?;
+
+        let paths = walked(&tree.join("**/src/**/*.ts"))?;
+        assert_eq!(paths, [tree.join("src/deep/src/a.ts")]);
+        Ok(())
+    }
+
+    #[test]
+    fn glob_walk_prefix_respects_case_insensitivity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(tree.join("pkg/SRC"))?;
+        fs::write(tree.join("pkg/SRC/a.ts"), "")?;
+
+        let pattern = tree.join("*/src/**/*.ts");
+        assert!(glob_walk(&pattern, false)?.next().is_none());
+        let paths = glob_walk(&pattern, true)?
+            .map(|entry| entry.map(|entry| entry.into_path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(paths, [tree.join("pkg/SRC/a.ts")]);
+        Ok(())
+    }
+
+    fn pruned_dirs(sources: &[&str], dirs: &[&str]) -> Vec<bool> {
+        let sources = sources.iter().map(|s| s.to_string()).collect_vec();
+        let root = Path::new("/project");
+        let pruner = DirPruner::for_sources(root, root, &sources);
+        dirs.iter()
+            .map(|dir| pruner.excludes(&root.join(dir)))
+            .collect()
+    }
+
+    #[test]
+    fn pruner_skips_directories_a_trailing_globstar_exclusion_covers() {
+        let sources = ["**/*.ts", "!**/node_modules/**"];
+        assert_eq!(
+            pruned_dirs(&sources, &["node_modules", "a/b/node_modules", "a", "src"]),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            pruned_dirs(&["src/**", "!src/gen/**"], &["src/gen", "src", "gen"]),
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn pruner_walks_directories_a_later_entry_can_include_again() {
+        let sources = ["src/**/*.ts", "!src/gen/**", "src/gen/keep.ts"];
+        assert_eq!(pruned_dirs(&sources, &["src/gen"]), [false]);
+        // A positive entry before the exclusion does not matter.
+        let sources = ["src/**/*.ts", "!src/gen/**"];
+        assert_eq!(pruned_dirs(&sources, &["src/gen"]), [true]);
+    }
+
+    #[test]
+    fn pruner_does_not_skip_what_an_entry_excludes_only_by_its_own_path() {
+        // `!src/gen`, `!src/*` and `!**/node_modules` exclude the paths they
+        // match, but files below a matching directory are still sources.
+        for entry in ["!src/gen", "!src/*", "!**/node_modules"] {
+            assert_eq!(
+                pruned_dirs(&["**/*.ts", entry], &["src/gen", "node_modules"]),
+                [false, false],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn pruner_keeps_unreadable_patterns_and_outside_paths_walkable() {
+        assert_eq!(
+            pruned_dirs(&["**/*.ts", "!dist[12]/**"], &["dist1"]),
+            [false]
+        );
+        assert_eq!(pruned_dirs(&["**/*.ts", "!**"], &["a"]), [false]);
+        let root = Path::new("/project");
+        let pruner = DirPruner::for_sources(root, root, &["!/other/**".to_string()]);
+        assert!(!pruner.excludes(Path::new("/elsewhere/other")));
+    }
+
+    #[test]
+    fn pruner_for_outputs_covers_the_subtree_of_every_exclusion() {
+        let root = Path::new("/project");
+        let outputs = ["dist".to_string(), "!dist/.vite".to_string()];
+        let pruner = DirPruner::for_outputs(root, &outputs);
+        assert!(pruner.excludes(&root.join("dist/.vite")));
+        assert!(!pruner.excludes(&root.join("dist")));
+        assert!(!pruner.excludes(&root.join("dist/assets")));
+
+        let outputs = ["!dist/.vite".to_string(), "dist/.vite/keep".to_string()];
+        assert!(!DirPruner::for_outputs(root, &outputs).excludes(&root.join("dist/.vite")));
+    }
+
+    #[test]
+    fn pruner_walk_keeps_excluded_directories_without_entering_them() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("dist/cache/inner"))?;
+        fs::write(root.join("dist/a.txt"), "")?;
+        fs::write(root.join("dist/cache/inner/b.txt"), "")?;
+        let outputs = ["dist".to_string(), "!dist/cache/**".to_string()];
+        let pruner = DirPruner::for_outputs(root, &outputs);
+
+        let walked = pruner
+            .walk_dir(&root.join("dist"), true)
+            .map(|entry| entry.map(|entry| entry.into_path()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sorted()
+            .collect_vec();
+        assert_eq!(
+            walked,
+            [
+                root.join("dist"),
+                root.join("dist/a.txt"),
+                root.join("dist/cache"),
+            ]
+        );
+
+        // Starting inside an excluded directory does not descend either.
+        let inside = pruner
+            .walk_dir(&root.join("dist/cache"), true)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(inside.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn get_file_metadatas_selects_the_same_files_without_entering_excluded_directories()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join("node_modules/dep"))?;
+        fs::write(root.join("src/a.ts"), "")?;
+        fs::write(root.join("node_modules/dep/b.ts"), "")?;
+        let sources = ["**/*.ts".to_string(), "!**/node_modules/**".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        let patterns = source_glob_patterns(&sources);
+
+        let plain = get_file_metadatas(root, &patterns, &matcher, &DirPruner::none())?;
+        let pruner = DirPruner::for_sources(root, root, &sources);
+        let pruned = get_file_metadatas(root, &patterns, &matcher, &pruner)?;
+        let names = |files: &[(PathBuf, fs::Metadata)]| {
+            files.iter().map(|(path, _)| path.clone()).collect_vec()
+        };
+        assert_eq!(names(&plain), [root.join("src/a.ts")]);
+        assert_eq!(names(&pruned), names(&plain));
+
+        let mut walker = glob_walk_pruned(&root.join("**/*.ts"), false, &pruner)?;
+        let walked = walker
+            .by_ref()
+            .map(|entry| entry.map(|entry| entry.into_path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(walked, [root.join("src/a.ts")]);
+        assert!(walker.pruned());
+        Ok(())
+    }
+
+    #[test]
+    fn pruner_excludes_a_walk_root_below_an_excluded_ancestor() {
+        let root = Path::new("/project");
+        let outputs = [
+            "dist".to_string(),
+            "dist/cache/nested".to_string(),
+            "!dist/cache/**".to_string(),
+        ];
+        let pruner = DirPruner::for_outputs(root, &outputs);
+        assert!(pruner.excludes_from(&root.join("dist/cache/nested"), true));
+        assert!(!pruner.excludes_from(&root.join("dist/cache/nested"), false));
+        assert!(!pruner.excludes_from(&root.join("dist/other"), true));
+    }
+
+    #[test]
+    fn pruner_with_a_relative_root_matches_paths_named_like_the_root() {
+        let root = Path::new("proj");
+        let outputs = ["proj/cache/nested".to_string(), "!cache/**".to_string()];
+        let pruner = DirPruner::for_outputs(root, &outputs);
+        // `proj/proj/cache` is `cache/nested`'s sibling directory below the root,
+        // not an excluded `cache`.
+        assert!(!pruner.excludes_from(&root.join("proj/cache/nested"), true));
+        assert!(pruner.excludes_from(&root.join("cache/nested"), true));
+    }
+
+    #[test]
+    fn pruner_root_is_normalized_like_the_paths_it_compares() {
+        let outputs = ["dist".to_string(), "!dist/cache".to_string()];
+        let pruner = DirPruner::for_outputs(Path::new("/project/./sub/.."), &outputs);
+        assert!(pruner.excludes(Path::new("/project/dist/cache")));
+    }
+
+    #[test]
+    fn glob_walk_does_not_prune_prefixes_around_character_classes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(tree.join("a/src"))?;
+        fs::write(tree.join("a/src/input.ts"), "")?;
+
+        // `[ab/]` is one component for the matcher, which the prefix filter
+        // must not split in two and rule `a/src` out.
+        let paths = walked(&tree.join("[ab/]/src/**/*.ts"))?;
+        assert!(paths.contains(&tree.join("a/src/input.ts")), "{paths:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn glob_walk_matches_below_a_relative_base_named_like_a_match() -> Result<()> {
+        let temp = tempfile::tempdir_in(".")?;
+        let name = temp.path().file_name().unwrap().to_owned();
+        fs::create_dir_all(temp.path().join(&name))?;
+        fs::write(temp.path().join(&name).join("input.txt"), "")?;
+
+        // The base is `<name>`, so the match sits at `<name>/<name>/input.txt`.
+        let pattern = Path::new(&name).join("*/*.txt");
+        let paths = walked(&pattern)?;
+        assert_eq!(paths, [Path::new(&name).join(&name).join("input.txt")]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_has_entries_counts_dangling_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("missing", temp.path().join("dangling.js"))?;
+        assert!(glob_has_entries(&temp.path().join("*.js"), true));
+        assert!(!glob_has_entries(&temp.path().join("*.js"), false));
+        Ok(())
+    }
+
+    #[test]
+    fn glob_has_entries_sees_matches_inside_skipped_directories() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("vendor/x"))?;
+        fs::write(root.join("vendor/x/a.js"), "")?;
+        assert!(glob_has_entries(&root.join("vendor/**/*.js"), false));
+        assert!(!glob_has_entries(&root.join("vendor/**/*.rs"), false));
+        Ok(())
+    }
+
     #[test]
     fn glob_walk_treats_missing_literal_prefix_as_no_matches() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1664,6 +2649,17 @@ mod tests {
         assert!(!is_output(&matcher, &root.join("dist/app.map"), false));
         assert!(is_output(&matcher, &root.join("dist/nested/app.js"), false));
         assert!(is_output(&matcher, &root.join("dist/keep.map"), false));
+    }
+
+    /// The output matcher keeps a pattern's trailing spaces, as the walker that finds the
+    /// outputs does, so a file it found is not then left out of the output hash and cache.
+    #[test]
+    fn output_matcher_keeps_trailing_spaces() {
+        let root = Path::new("/project");
+        let matcher = build_output_matcher(root, &["dist/*.test ".to_string()]).unwrap();
+
+        assert!(is_output(&matcher, &root.join("dist/a.test "), false));
+        assert!(!is_output(&matcher, &root.join("dist/a.test"), false));
     }
 
     #[test]
@@ -1713,8 +2709,8 @@ mod tests {
         let before = file_metadatas_to_hash(&[(p.clone(), fs::metadata(&p).unwrap())]);
 
         fs::write(&p, "1.2.4").unwrap();
-        let restored = filetime::FileTime::from_unix_time(1_000_000, 0);
-        filetime::set_file_times(&p, restored, restored).unwrap();
+        let restored = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000));
+        crate::file::set_times(&p, restored, restored).unwrap();
         let after = file_metadatas_to_hash(&[(p.clone(), fs::metadata(&p).unwrap())]);
 
         assert_eq!(
@@ -1735,9 +2731,14 @@ mod tests {
         fs::write(&p, "x").unwrap();
 
         let stamp = |secs: i64| {
-            let t = filetime::FileTime::from_unix_time(secs, 0);
+            let offset = std::time::Duration::from_secs(secs.unsigned_abs());
+            let t = Some(if secs < 0 {
+                std::time::UNIX_EPOCH - offset
+            } else {
+                std::time::UNIX_EPOCH + offset
+            });
             // a filesystem that cannot store a pre-epoch timestamp is not what this pins down
-            filetime::set_file_times(&p, t, t).ok()?;
+            crate::file::set_times(&p, t, t).ok()?;
             let metadata = fs::metadata(&p).unwrap();
             let mtime = metadata.modified().ok()?;
             Some((mtime, file_metadatas_to_hash(&[(p.clone(), metadata)])))
@@ -1863,6 +2864,80 @@ mod tests {
         );
     }
 
+    /// A `]` just after a class opens, or after its negation, is a member, so braces after it
+    /// are still inside the class.
+    #[test]
+    fn glob_braces_stay_literal_in_a_class_that_starts_with_a_bracket() {
+        for pattern in [
+            "env/[]{a,b}]*.env",
+            "env/[!]{a,b}]*.env",
+            "env/[^]{a,b}]*.env",
+        ] {
+            assert_eq!(expand_glob_braces(pattern).unwrap(), [pattern]);
+        }
+        assert_eq!(
+            expand_glob_braces("env/[]a]{x,y}.env").unwrap(),
+            ["env/[]a]x.env", "env/[]a]y.env"]
+        );
+        assert_eq!(expand_glob_braces("[ab]{x,y}").unwrap(), ["[ab]x", "[ab]y"]);
+    }
+
+    /// Inside a class a `\` is a member, as globset reads it, so `[\]` is a whole class.
+    #[cfg(not(windows))]
+    #[test]
+    fn glob_braces_take_a_backslash_in_a_class_as_a_member() {
+        assert_eq!(
+            expand_glob_braces(r"[\]{x,y}]").unwrap(),
+            [r"[\]x]", r"[\]y]"]
+        );
+        let glob = globset::Glob::new(r"[\]x]").unwrap().compile_matcher();
+        assert!(glob.is_match(r"\x]"));
+    }
+
+    /// A POSIX class such as `[:digit:]` is one member, so its `]` does not close the class.
+    #[test]
+    fn glob_braces_stay_literal_after_a_posix_class() {
+        for pattern in [
+            "env/[[:digit:]{a,b}]*.env",
+            "env/[a[:alpha:]{a,b}]*.env",
+            "env/[![:digit:]{a,b}]*.env",
+        ] {
+            assert_eq!(expand_glob_braces(pattern).unwrap(), [pattern], "{pattern}");
+        }
+        // a `[:` that is no POSIX class, and a `[` that ends a range, are single members
+        assert_eq!(
+            expand_glob_braces("[[:Digit]{x,y}").unwrap(),
+            ["[[:Digit]x", "[[:Digit]y"]
+        );
+        assert_eq!(
+            expand_glob_braces("[*-[:digit:]{x,y}]").unwrap(),
+            ["[*-[:digit:]x]", "[*-[:digit:]y]"]
+        );
+        let glob = globset::Glob::new("[[:digit:]{a,b}]")
+            .unwrap()
+            .compile_matcher();
+        assert!(glob.is_match("{"));
+        assert!(glob.is_match("5"));
+        assert!(!glob.is_match("x"));
+    }
+
+    /// A separator inside a class does not end a component, so a `**` in it is no globstar.
+    #[test]
+    fn glob_components_keep_a_class_whole() {
+        assert_eq!(
+            glob_components("env/dev[a/**/b]*.env", false),
+            ["env", "dev[a/**/b]*.env"]
+        );
+        assert_eq!(
+            glob_components("env/[]/]/**/x", false),
+            ["env", "[]/]", "**", "x"]
+        );
+        assert_eq!(
+            glob_components("env/[[:alpha:]/]x/y", false),
+            ["env", "[[:alpha:]/]x", "y"]
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn glob_braces_preserve_escaped_unix_braces() {
@@ -1928,16 +3003,16 @@ mod tests {
         let output = dist.join("result.txt");
         fs::create_dir(&dist).unwrap();
         fs::write(&output, "result").unwrap();
-        let file_mtime = filetime::FileTime::from_unix_time(100, 0);
-        let directory_mtime = filetime::FileTime::from_unix_time(200, 0);
-        filetime::set_file_mtime(&output, file_mtime).unwrap();
-        filetime::set_file_mtime(&dist, directory_mtime).unwrap();
+        let file_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let directory_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        crate::file::set_times(&output, None, Some(file_mtime)).unwrap();
+        crate::file::set_times(&dist, None, Some(directory_mtime)).unwrap();
 
         let modified = get_last_modified(root.path(), &["dist".to_string()])
             .unwrap()
             .unwrap();
 
-        assert_eq!(modified, SystemTime::from(directory_mtime));
+        assert_eq!(modified, directory_mtime);
     }
 
     #[test]
@@ -2147,6 +3222,23 @@ mod tests {
     }
 
     #[test]
+    fn matcher_braced_alternative_starting_with_bang_is_a_filename() {
+        let root = Path::new("/ws");
+        let task_cwd = Path::new("/ws/pkg");
+        let sources = vec!["{!important,other}.txt".to_string()];
+        let matcher = build_source_matcher(root, task_cwd, &sources);
+        assert!(is_source(&matcher, Path::new("/ws/pkg/!important.txt")));
+        assert!(is_source(&matcher, Path::new("/ws/pkg/other.txt")));
+        assert!(!is_source(&matcher, Path::new("/ws/pkg/third.txt")));
+
+        let sources = vec!["**".to_string(), "!{!important,other}.txt".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        assert!(!is_source(&matcher, Path::new("/ws/!important.txt")));
+        assert!(!is_source(&matcher, Path::new("/ws/other.txt")));
+        assert!(is_source(&matcher, Path::new("/ws/third.txt")));
+    }
+
+    #[test]
     #[cfg(unix)]
     fn matcher_absolute_pattern_under_root() {
         // Patterns that resolve to absolute paths under the matcher root
@@ -2221,7 +3313,12 @@ mod tests {
             global.to_string_lossy().to_string(),
         ];
         let matcher = build_source_matcher(workspace, &task_cwd, &sources);
-        let metadatas = get_file_metadatas(&task_cwd, &source_glob_patterns(&sources), &matcher)?;
+        let metadatas = get_file_metadatas(
+            &task_cwd,
+            &source_glob_patterns(&sources),
+            &matcher,
+            &DirPruner::none(),
+        )?;
         let paths = metadatas
             .into_iter()
             .map(|(path, _)| path)
@@ -2352,7 +3449,7 @@ mod tests {
 
         let sources = vec!["input.txt".to_string()];
         let matcher = build_source_matcher(workspace, &task_cwd, &sources);
-        let metadatas = get_file_metadatas(&task_cwd, &sources, &matcher)?;
+        let metadatas = get_file_metadatas(&task_cwd, &sources, &matcher, &DirPruner::none())?;
 
         assert_eq!(
             metadatas.into_iter().map(|(path, _)| path).collect_vec(),
@@ -2409,8 +3506,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let after = loop {
             std::fs::write(&a, "fail\n").unwrap();
-            filetime::set_file_mtime(&a, filetime::FileTime::from_last_modification_time(&before))
-                .unwrap();
+            crate::file::set_times(&a, None, Some(before.modified().unwrap())).unwrap();
             let after = a.metadata().unwrap();
             if metadata_ctime(&after) != metadata_ctime(&before) {
                 break after;

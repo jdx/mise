@@ -169,9 +169,8 @@ during installs. mise loads a file that only lists tool versions,
 trust it, so cloning a repository and entering its directory does not run its
 code. Read the file, then run [`mise trust`](/cli/trust.html).
 
-`mise run`, `mise install`, `mise exec`, `mise watch`, and
-`mise daemons start`, `restart`, and `register` trust the project's config
-themselves, because running them is already a decision to run its code. In CI,
+Commands that run a project's code, such as `mise run`, `mise install` and
+`mise exec`, [trust its config themselves](/security.html#implicit-trust). In CI,
 mise treats config as trusted. Outside CI, `--yes` or `MISE_YES=1` answers the
 trust prompt with yes, so use them only for configs you have reviewed.
 [Paranoid mode](/paranoid.html) turns off this automatic trust. Your global
@@ -279,14 +278,15 @@ file, mise warns and trusts a bundled copy of Mozilla's root certificates for
 its own HTTP clients, such as downloads, `mise self-update`, vfox plugins, the
 remote task cache and attestation lookups. Git operations and sigstore's
 trust-root updates use separate clients that this does not cover. Install
-`ca-certificates` or fix the path
-to use your system store again. Certificates that do load are never
-supplemented, so a bundle that loads still replaces the system store as
-described above. This fallback applies to Linux and other Unix systems except
-macOS, and only to the rustls release binaries. The npm backend always trusts
-the same bundled roots in addition to the system store. Package managers and plugins that mise runs read their own
-certificate settings, for example `NODE_EXTRA_CA_CERTS` for node or
-`REQUESTS_CA_BUNDLE` for Python's requests.
+`ca-certificates` or fix the path to use your system store again. Certificates
+that do load are never supplemented, so a bundle that loads still replaces the
+system store as described above. This fallback applies to Linux and other Unix
+systems except macOS, and only to the rustls release binaries.
+
+The npm backend always trusts the same bundled roots in addition to the system
+store. Package managers and plugins that mise runs read their own certificate
+settings, for example `NODE_EXTRA_CA_CERTS` for node or `REQUESTS_CA_BUNDLE`
+for Python's requests.
 
 ## Coming from asdf {#migration}
 
@@ -343,6 +343,44 @@ from a project's config, and has safe and paranoid modes for stricter limits.
 What each check covers depends on the backend. See [Security](/security.html),
 and report vulnerabilities as described in
 [Reporting a vulnerability](/security.html#reporting-a-vulnerability).
+
+### Does mise phone home? {#does-mise-phone-home}
+
+No. mise sends no analytics or install reports. Every request it makes fetches
+something the command needs:
+
+- **Listing and installing tools.** mise lists versions from
+  [mise-versions](https://mise-versions.jdx.dev), a cache of public version
+  lists and GitHub release data, and downloads tools from where they are
+  published. Set
+  [`use_versions_host`](/configuration/settings.html#use_versions_host) to
+  `false` to list versions from each tool's source instead. That setting does
+  not cover every request to these hosts: Java lists and installs its builds
+  from a catalog on `mise-java.jdx.dev`
+  ([How mise installs Java](/lang/java.html#how-mise-installs-java)), and
+  CPython's precompiled builds are listed, installed and locked from an index
+  on mise-versions
+  ([How mise installs Python](/lang/python.html#precompiled-python-binaries)).
+- **Checking for a newer mise.** `mise version` and `mise --version` fetch
+  `mise.jdx.dev/releases.tsv` at most once a day, except in CI, under an AI
+  agent, or with
+  [`disable_update_warning`](/configuration/settings.html#disable_update_warning)
+  set. `mise doctor` and `mise self-update` check it too.
+- **Opt-in features.** `mise patrons` and
+  [`registry_floating`](/configuration/settings.html#registry_floating)
+  download from `jdx.dev` and `mise.jdx.dev`.
+
+As with any HTTP request, the server sees your IP address and a User-Agent with
+the mise version, platform, and shell. What mise-versions logs, and for how
+long, is described under
+[`use_versions_host`](/configuration/settings.html#use_versions_host).
+To work without the network, see
+[`offline`](/configuration/settings.html#offline).
+
+mise 2026.11.14 and older also reported each install of a core or registry
+tool; set
+[`use_versions_host_track`](/configuration/settings.html#use_versions_host_track)
+to `false` to turn that off in them.
 
 ### What is usage?
 

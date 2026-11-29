@@ -9,7 +9,7 @@ use log::LevelFilter;
 use mise_settings::Settings;
 use std::collections::{BTreeSet, HashMap, HashSet};
 pub use std::env::*;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::LazyLock as Lazy;
@@ -118,20 +118,18 @@ pub static LOCAL_APPDATA: Lazy<PathBuf> =
 
 /// control display of "friendly" errors - defaults to release mode behavior unless overridden
 pub static MISE_FRIENDLY_ERROR: Lazy<bool> = Lazy::new(|| {
-    if var_is_true("MISE_FRIENDLY_ERROR") {
-        true
-    } else if var_is_false("MISE_FRIENDLY_ERROR") {
-        false
-    } else {
-        // default behavior: friendly in release mode unless debug logging
-        !cfg!(debug_assertions) && log::max_level() < log::LevelFilter::Debug
-    }
+    // default behavior: friendly in release mode unless debug logging
+    var_bool("MISE_FRIENDLY_ERROR")
+        .unwrap_or_else(|| !cfg!(debug_assertions) && log::max_level() < log::LevelFilter::Debug)
 });
 
 pub static MISE_TOOL_STUB: Lazy<bool> =
     Lazy::new(|| ARGS.read().unwrap().get(1).map(|s| s.as_str()) == Some("tool-stub"));
 
 pub static MISE_NO_CONFIG: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_CONFIG"));
+/// Whether mise is running in CI. Decided once per process: the answer comes
+/// from about fifty variables, and several checks per command ask for it.
+pub static IS_CI: Lazy<bool> = Lazy::new(ci_info::is_ci);
 
 pub static MISE_NO_ENV: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_ENV"));
 
@@ -272,6 +270,21 @@ pub static MISE_SHIMS_DIR: Lazy<PathBuf> =
 pub static MISE_SYSTEM_DATA_DIR: Lazy<PathBuf> = Lazy::new(|| {
     var_path("MISE_SYSTEM_DATA_DIR").unwrap_or_else(|| PathBuf::from("/usr/local/share/mise"))
 });
+
+/// Directories of plugins installed for every user, searched in order after the user's own
+/// plugins directory: `/usr/share/mise/plugins` for distro packages, then the `plugins`
+/// directory under MISE_SYSTEM_DATA_DIR for the machine's admin.
+pub static MISE_SYSTEM_PLUGINS_DIRS: Lazy<Vec<PathBuf>> =
+    Lazy::new(|| match var_os("MISE_SYSTEM_PLUGINS_DIRS") {
+        Some(v) => std::env::split_paths(&v)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(replace_path)
+            .collect(),
+        None => vec![
+            PathBuf::from("/usr/share/mise/plugins"),
+            MISE_SYSTEM_DATA_DIR.join("plugins"),
+        ],
+    });
 
 /// System-level installs directory, derived from MISE_SYSTEM_DATA_DIR.
 pub static MISE_SYSTEM_INSTALLS_DIR: Lazy<PathBuf> = Lazy::new(|| {
@@ -560,13 +573,58 @@ pub static TERM_WIDTH: Lazy<usize> = Lazy::new(|| {
         .max(80)
 });
 
-/// true if inside a script like bin/exec-env or bin/install
-/// used to prevent infinite loops
+/// The mise executable, for re-running mise from a subprocess or pointing shims at it.
+///
+/// `__MISE_BIN` when a parent mise passed one, else the running executable, resolved by
+/// [`mise_bin_behind`] so it never names a tool shim.
 pub static MISE_BIN: Lazy<PathBuf> = Lazy::new(|| {
     var_path("__MISE_BIN")
         .or_else(|| current_exe().ok())
+        .map(mise_bin_behind)
         .unwrap_or_else(|| "mise".into())
 });
+
+/// Whether running `path` runs mise rather than a tool: its file name is a mise name.
+pub fn is_mise_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| is_mise_binary(&name.to_string_lossy()))
+}
+
+/// The mise executable that `exe` runs.
+///
+/// mise chooses what to do from the name it was run as, so a path whose file name is not a mise
+/// name runs a tool, never mise. macOS reports the path a process was launched through as
+/// `current_exe()`, which for a shim launch is the shim (`shims/jq`). Re-running that runs `jq`,
+/// and a reshim pointed at it makes every shim a link to itself (#15742).
+///
+/// Follow the shim link one step first: that is the mise the last reshim chose, usually a
+/// launcher a package manager keeps across upgrades (`/opt/homebrew/bin/mise`), where the fully
+/// resolved file is versioned (`…/Cellar/mise/<version>/bin/mise`) and goes away on cleanup.
+/// Resolve fully only when that step does not end at mise. A path that is not a link to mise (a
+/// Windows hardlink shim) is returned as given.
+pub fn mise_bin_behind(exe: PathBuf) -> PathBuf {
+    if is_mise_path(&exe) {
+        return exe;
+    }
+    if let Ok(target) = std::fs::read_link(&exe) {
+        // A relative link is relative to the directory the link really sits in. Resolve that
+        // first: `..` after a symlinked shims directory names the real parent, and making the
+        // joined path absolute later removes `..` without following links.
+        let target = match exe.parent() {
+            Some(dir) if target.is_relative() => {
+                crate::file::canonicalize_or_self(dir).join(target)
+            }
+            _ => target,
+        };
+        if is_mise_path(&target) && target.exists() {
+            return target;
+        }
+    }
+    match crate::file::canonicalize_cached(&exe) {
+        Some(resolved) if is_mise_path(&resolved) => resolved,
+        _ => exe,
+    }
+}
 
 pub static MISE_TIMINGS: Lazy<u8> = Lazy::new(|| var_u8("MISE_TIMINGS"));
 
@@ -690,9 +748,31 @@ pub static AI_AGENT: Lazy<bool> = Lazy::new(mise_agent_env::is_agent);
 pub static PYENV_ROOT: Lazy<PathBuf> =
     Lazy::new(|| var_path("PYENV_ROOT").unwrap_or_else(|| HOME.join(".pyenv")));
 
+/// Where uv keeps the pythons it installs: `UV_PYTHON_INSTALL_DIR`, else `python` under uv's
+/// data directory.
 pub static UV_PYTHON_INSTALL_DIR: Lazy<PathBuf> = Lazy::new(|| {
-    var_path("UV_PYTHON_INSTALL_DIR").unwrap_or_else(|| XDG_DATA_HOME.join("uv").join("python"))
+    var_path("UV_PYTHON_INSTALL_DIR").unwrap_or_else(|| {
+        uv_data_dir(cfg!(windows), &XDG_DATA_HOME, var_path("APPDATA"), &HOME).join("python")
+    })
 });
+
+/// uv's data directory, resolved the way uv's `etcetera` strategy does. On Unix that is
+/// `$XDG_DATA_HOME/uv`. On Windows `XDG_DATA_HOME` plays no part: it is the roaming
+/// `%APPDATA%\uv`, not `%LOCALAPPDATA%` where mise keeps its own data.
+fn uv_data_dir(
+    windows: bool,
+    xdg_data_home: &Path,
+    appdata: Option<PathBuf>,
+    home: &Path,
+) -> PathBuf {
+    if windows {
+        appdata
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("uv")
+    } else {
+        xdg_data_home.join("uv")
+    }
+}
 
 fn var_u8(key: &str) -> u8 {
     var(key)
@@ -701,24 +781,24 @@ fn var_u8(key: &str) -> u8 {
         .unwrap_or_default()
 }
 
-pub fn var_is_true(key: &str) -> bool {
-    match var(key) {
-        Ok(v) => {
-            let v = v.to_lowercase();
-            v == "y" || v == "yes" || v == "true" || v == "1" || v == "on"
-        }
-        Err(_) => false,
+/// A variable read as a switch: `Some(true)` for `y`, `yes`, `true`, `1` or `on`, `Some(false)`
+/// for `n`, `no`, `false`, `0` or `off` (in any case), and `None` when it is unset or anything
+/// else.
+pub fn var_bool(key: &str) -> Option<bool> {
+    let v = var(key).ok()?.to_lowercase();
+    match v.as_str() {
+        "y" | "yes" | "true" | "1" | "on" => Some(true),
+        "n" | "no" | "false" | "0" | "off" => Some(false),
+        _ => None,
     }
 }
 
+pub fn var_is_true(key: &str) -> bool {
+    var_bool(key) == Some(true)
+}
+
 pub fn var_is_false(key: &str) -> bool {
-    match var(key) {
-        Ok(v) => {
-            let v = v.to_lowercase();
-            v == "n" || v == "no" || v == "false" || v == "0" || v == "off"
-        }
-        Err(_) => false,
-    }
+    var_bool(key) == Some(false)
 }
 
 pub fn in_home_dir() -> bool {
@@ -801,6 +881,7 @@ pub fn is_activated() -> bool {
 pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
     static MUTEX: Mutex<()> = Mutex::new(());
     let _mutex = MUTEX.lock().unwrap();
+    let _overrides = BackendOverrideChange::of(key.as_ref());
     unsafe {
         std::env::set_var(key, value);
     }
@@ -809,8 +890,78 @@ pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
 pub fn remove_var<K: AsRef<OsStr>>(key: K) {
     static MUTEX: Mutex<()> = Mutex::new(());
     let _mutex = MUTEX.lock().unwrap();
+    let _overrides = BackendOverrideChange::of(key.as_ref());
     unsafe {
         std::env::remove_var(key);
+    }
+}
+
+/// Whether `key` names a `MISE_BACKENDS_*` override. Windows variable names
+/// are case-insensitive, so `mise_backends_node` counts there as it does for
+/// `env::var`.
+pub fn is_backend_override_key(key: &str) -> bool {
+    const PREFIX: &str = "MISE_BACKENDS_";
+    if cfg!(windows) {
+        key.get(..PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+    } else {
+        key.starts_with(PREFIX)
+    }
+}
+
+const OVERRIDES_UNKNOWN: u8 = 0;
+const OVERRIDES_NONE: u8 = 1;
+const OVERRIDES_SOME: u8 = 2;
+static BACKEND_OVERRIDES: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(OVERRIDES_UNKNOWN);
+static BACKEND_OVERRIDES_SCAN: Mutex<()> = Mutex::new(());
+
+/// Whether the environment holds any `MISE_BACKENDS_*` variable.
+///
+/// Resolving a tool's backend asks for that tool's variable many times per
+/// command, and each lookup walks the whole environment. Most environments
+/// have none, so one walk answers every one of them. [`set_var`] and
+/// [`remove_var`] forget the answer when they touch such a variable, so one
+/// that mise sets on itself still takes effect.
+pub fn backend_override_vars_set() -> bool {
+    use std::sync::atomic::Ordering;
+    match BACKEND_OVERRIDES.load(Ordering::Acquire) {
+        OVERRIDES_NONE => return false,
+        OVERRIDES_SOME => return true,
+        _ => {}
+    }
+    let _scan = BACKEND_OVERRIDES_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let any = vars_os().any(|(key, _)| key.to_str().is_some_and(is_backend_override_key));
+    BACKEND_OVERRIDES.store(
+        if any { OVERRIDES_SOME } else { OVERRIDES_NONE },
+        Ordering::Release,
+    );
+    any
+}
+
+/// Held while a `MISE_BACKENDS_*` variable changes, so a scan cannot record
+/// the environment as it was before the change.
+struct BackendOverrideChange {
+    _scan: std::sync::MutexGuard<'static, ()>,
+}
+
+impl BackendOverrideChange {
+    fn of(key: &OsStr) -> Option<Self> {
+        key.to_str()
+            .is_some_and(is_backend_override_key)
+            .then(|| Self {
+                _scan: BACKEND_OVERRIDES_SCAN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            })
+    }
+}
+
+impl Drop for BackendOverrideChange {
+    fn drop(&mut self) {
+        BACKEND_OVERRIDES.store(OVERRIDES_UNKNOWN, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -974,6 +1125,25 @@ fn apply_launcher_args(args: Vec<String>) -> Vec<String> {
 /// error instead of crashing.
 pub fn args_safe() -> Vec<String> {
     apply_launcher_args(args_os().map(|a| a.to_string_lossy().to_string()).collect())
+}
+
+/// `args` for handing on to another program, with those that end this process's command line
+/// given back as they arrived.
+///
+/// [`args_safe`] is a lossy copy, which is fine for mise's own command line. Handed on, its
+/// U+FFFD is a different name from the one the caller passed, and can be that of another file.
+pub fn args_as_given(args: Vec<OsString>) -> Vec<OsString> {
+    restore_given_args(args, &args_os().skip(1).collect::<Vec<_>>())
+}
+
+fn restore_given_args(mut args: Vec<OsString>, given: &[OsString]) -> Vec<OsString> {
+    for (arg, given) in args.iter_mut().rev().zip(given.iter().rev()) {
+        if arg.to_str() != Some(&*given.to_string_lossy()) {
+            break;
+        }
+        arg.clone_from(given);
+    }
+    args
 }
 
 pub static __MISE_DIFF: Lazy<EnvDiff> = Lazy::new(get_env_diff);
@@ -1429,10 +1599,16 @@ pub fn set_mise_env(f: fn() -> &'static [String]) {
 
 /// The prefix mise's built-in Homebrew support installs into: the platform
 /// default, unless the undocumented `MISE_SYSTEM_BREW_PREFIX` override (used
-/// to test the pour pipeline without touching the real prefix) is set.
+/// to test the pour pipeline without touching the real prefix) is set. A
+/// relative override is taken from the working directory and returned
+/// absolute, so every consumer (PATH entries, link checks that resolve from
+/// `/`) sees the same directory.
 pub fn system_brew_prefix() -> PathBuf {
     match var("MISE_SYSTEM_BREW_PREFIX") {
-        Ok(p) if !p.is_empty() => PathBuf::from(p),
+        Ok(p) if !p.is_empty() => {
+            let p = PathBuf::from(p);
+            std::path::absolute(&p).unwrap_or(p)
+        }
         _ if cfg!(target_os = "macos") => PathBuf::from("/opt/homebrew"),
         _ => PathBuf::from("/home/linuxbrew/.linuxbrew"),
     }
@@ -1565,6 +1741,35 @@ mod launcher_args_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn args_ending_the_command_line_are_handed_on_as_given() {
+        use super::restore_given_args;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let os = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let lossy = |args: &[OsString]| -> Vec<OsString> {
+            args.iter()
+                .map(|a| a.to_string_lossy().as_ref().into())
+                .collect()
+        };
+        // `notes<0xff>` and `notes<U+FFFD>` are two file names with one lossy copy
+        let given = [os(b"-w"), os(b"notes\xff"), os(b"notes\xef\xbf\xbd")];
+        assert_eq!(restore_given_args(lossy(&given), &given), given);
+        // a shim puts the tool's own arguments before what it was called with
+        let mut args = vec![os("--config\u{fffd}".as_bytes())];
+        args.extend(lossy(&given));
+        let restored = restore_given_args(args.clone(), &given);
+        assert_eq!(restored[0], args[0]);
+        assert_eq!(restored[1..], given);
+        // arguments that are not the command line's are left alone
+        let shell = vec![os(b"-c"), os("echo \u{fffd}".as_bytes())];
+        assert_eq!(
+            restore_given_args(shell.clone(), &[os(b"en"), os(b"echo \xff"), os(b".")]),
+            shell
+        );
+    }
+
     #[test]
     fn fish_secret_copies_are_always_inherited_secrets_but_plain_copies_are_not() {
         let names = [
@@ -1608,6 +1813,151 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn backend_override_vars_follow_set_var_and_remove_var() {
+        let key = "MISE_BACKENDS___MISE_TEST_OVERRIDE_VARS";
+        let others = || {
+            vars_os().any(|(k, _)| {
+                k.to_str()
+                    .is_some_and(|k| k != key && is_backend_override_key(k))
+            })
+        };
+        if others() {
+            // Another test holds an override; this one cannot see "none".
+            return;
+        }
+        assert!(!backend_override_vars_set());
+        set_var(key, "core:node");
+        assert!(backend_override_vars_set());
+        remove_var(key);
+        assert_eq!(backend_override_vars_set(), others());
+    }
+
+    #[test]
+    fn var_bool_reads_the_switch_spellings_and_nothing_else() {
+        let key = "__MISE_TEST_VAR_BOOL";
+        for (value, expected) in [
+            ("1", Some(true)),
+            ("Yes", Some(true)),
+            ("ON", Some(true)),
+            ("y", Some(true)),
+            ("0", Some(false)),
+            ("No", Some(false)),
+            ("OFF", Some(false)),
+            ("n", Some(false)),
+            ("", None),
+            ("maybe", None),
+        ] {
+            set_var(key, value);
+            assert_eq!(var_bool(key), expected, "{value:?}");
+            assert_eq!(var_is_true(key), expected == Some(true), "{value:?}");
+            assert_eq!(var_is_false(key), expected == Some(false), "{value:?}");
+        }
+        remove_var(key);
+        assert_eq!(var_bool(key), None);
+    }
+
+    /// A Homebrew-like layout: `bin/mise` is the stable launcher, a link to the versioned file.
+    #[cfg(unix)]
+    fn brew_layout(root: &Path) -> (PathBuf, PathBuf) {
+        let cellar = root.join("Cellar/mise/1.0/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        let real = cellar.join("mise");
+        std::fs::write(&real, "").unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let launcher = root.join("bin/mise");
+        std::os::unix::fs::symlink(&real, &launcher).unwrap();
+        std::fs::create_dir_all(root.join("shims")).unwrap();
+        (launcher, real)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_shim_resolves_to_the_launcher_it_links_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (launcher, _real) = brew_layout(tmp.path());
+        let shim = tmp.path().join("shims/jq");
+        std::os::unix::fs::symlink(&launcher, &shim).unwrap();
+        // One step, not the versioned file behind it: that goes away on `brew cleanup`.
+        assert_eq!(mise_bin_behind(shim), launcher);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_shim_link_resolves_against_the_shim_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (launcher, _real) = brew_layout(tmp.path());
+        let shim = tmp.path().join("shims/jq");
+        std::os::unix::fs::symlink("../bin/mise", &shim).unwrap();
+        let resolved = mise_bin_behind(shim);
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&launcher).unwrap()
+        );
+        assert!(is_mise_path(&resolved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_shim_link_follows_a_symlinked_shims_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The real shims live in `farm`; `data/shims` is a link to them.
+        let (launcher, _real) = brew_layout(&tmp.path().join("farm"));
+        std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("farm/shims"), tmp.path().join("data/shims"))
+            .unwrap();
+        std::os::unix::fs::symlink("../bin/mise", tmp.path().join("farm/shims/jq")).unwrap();
+        let resolved = mise_bin_behind(tmp.path().join("data/shims/jq"));
+        // Made absolute the way shims are written, lexically: still the launcher in `farm`.
+        let written = std::path::absolute(&resolved).unwrap();
+        let written: PathBuf = written.components().fold(PathBuf::new(), |mut p, c| {
+            match c {
+                std::path::Component::ParentDir => {
+                    p.pop();
+                }
+                c => p.push(c),
+            }
+            p
+        });
+        assert_eq!(
+            written,
+            std::fs::canonicalize(tmp.path().join("farm/bin"))
+                .unwrap()
+                .join("mise")
+        );
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&launcher).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shim_through_a_link_not_named_mise_resolves_fully() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_launcher, real) = brew_layout(tmp.path());
+        let hop = tmp.path().join("bin/hop");
+        std::os::unix::fs::symlink(&real, &hop).unwrap();
+        let shim = tmp.path().join("shims/jq");
+        std::os::unix::fs::symlink(&hop, &shim).unwrap();
+        assert_eq!(mise_bin_behind(shim), std::fs::canonicalize(&real).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_and_paths_that_do_not_lead_to_mise_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (launcher, _real) = brew_layout(tmp.path());
+        // Already mise: not resolved, so the launcher is kept rather than the versioned file.
+        assert_eq!(mise_bin_behind(launcher.clone()), launcher);
+        // A plain file under a tool's name, like a Windows hardlink shim.
+        let tool = tmp.path().join("bin/jq");
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(mise_bin_behind(tool.clone()), tool);
+        // A bare name is left for PATH lookup.
+        assert_eq!(mise_bin_behind("mise".into()), PathBuf::from("mise"));
+    }
 
     #[test]
     fn default_tmp_dir_stays_out_of_the_cache_dir() {
@@ -2176,5 +2526,27 @@ mod tests {
             "--prefer-offline",
             "lock",
         ])));
+    }
+
+    #[test]
+    fn uv_data_dir_follows_uv_not_mise_on_each_platform() {
+        let xdg = Path::new("/xdg");
+        let home = Path::new("/home/u");
+        let appdata = || Some(PathBuf::from("/roaming"));
+        // Unix: uv honors XDG_DATA_HOME.
+        assert_eq!(
+            uv_data_dir(false, xdg, appdata(), home),
+            PathBuf::from("/xdg/uv")
+        );
+        // Windows: roaming %APPDATA%, never XDG_DATA_HOME (which mise points at LocalAppData).
+        assert_eq!(
+            uv_data_dir(true, xdg, appdata(), home),
+            PathBuf::from("/roaming/uv")
+        );
+        // Windows with no %APPDATA%: the same fallback etcetera uses.
+        assert_eq!(
+            uv_data_dir(true, xdg, None, home),
+            home.join("AppData").join("Roaming").join("uv")
+        );
     }
 }

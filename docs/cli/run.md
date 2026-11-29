@@ -27,16 +27,16 @@ The experimental artifact cache (a task's `cache` field) has separate `--task-ca
 To create a script task, run `mise tasks add --file hello -- echo hello`, then `mise run hello`. See <https://mise.jdx.dev/tasks/running-tasks.html>
 
 ## Flags
-- **`--affected`** — Run matching tasks only in projects affected by Git changes
+- **`--affected`** — Run matching tasks only where Git changes affect them
 
-  Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Requires a monorepo root (`monorepo_root = true`).
+  Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 - **`--affected-base <REV>`** — Git base revision for `--affected`
 
   Defaults to `MISE_AFFECTED_BASE`, CI metadata, or `HEAD~1`.
 - **`--affected-committed`** — Count committed changes between the base and head revisions
 
   Alone, ignores the working tree. Combines with `--affected-uncommitted` and `--affected-untracked`. With none of the three, every source counts (the working-tree sources only when the head revision is the checked-out commit). Also set by `MISE_AFFECTED_COMMITTED`.
-- **`--affected-explain`** — Explain why `--affected` selected each project and task
+- **`--affected-explain`** — Explain why `--affected` selected each project or task
 - **`--affected-head <REV>`** — Git head revision for `--affected`
 
   Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
@@ -47,7 +47,26 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--affected-untracked`** — Count untracked files that Git does not ignore
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
+- **`--at <REV>`** — Run the tasks at another git revision, in a temporary worktree
+
+  Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+  REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
+
+  The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
+- **`--at-setup <CMD>`** — Run this shell command in the `--at` worktree before the tasks
+
+  It runs in the worktree's copy of the directory mise was started from (not a task's `dir`), outside mise's environment, with `MISE_RUN_AT_SOURCE` set to the repository the worktree came from. `--timeout` does not limit it, only the tasks after it.
 - **`--all`** — Open the task picker with tasks from every project in the monorepo
+- **`--global`** — Open the task picker with only the global tasks
+
+  Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+- **`--no-global`** — Open the task picker without the global tasks
+
+  Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+- **`--multi`** — Open the task picker as a checklist and run every task you check
+
+  Space checks a task, `/` filters, and Enter runs the checked tasks as if they were named with `:::`. Needs an interactive terminal. Combine with `--all` to list the tasks from every project in the monorepo.
 - **`-c --continue-on-error`** — Continue running tasks even if one fails
 - **`-C --cd <DIR>`** — Change to this directory before running the tasks
 - **`-f --force`** — Run the tasks even if their outputs are up to date
@@ -64,6 +83,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   - `replacing` - Stdout is replaced each time, stderr is printed as is
   - `timed` - Only show stdout lines if they are displayed for more than 1 second
   - `keep-order` - Print stdout/stderr by line, prefixed with the task's label, but keep the order of the output
+  - `summary` - Print one line for each task that passed, and all of a failed task's output once it ends
   - `quiet` - Deprecated; use `--output interleave --quiet`
   - `silent` - Do not show any output, including the task's stdout and stderr, except errors
 
@@ -74,6 +94,11 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`-r --raw`** — Connect the tasks directly to stdin, stdout, and stderr instead of reading their output by line
 
   Redactions are not applied, and tasks run one at a time. Set the `raw` setting to make this the default.
+- **`--report-file <PATH>`** — Write a JSON report of every task the run scheduled to this file when the run ends
+
+  Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+
+  **Environment Variable:** `MISE_TASK_REPORT_FILE`
 - **`--secrets <SECRET>`** — [experimental] Give the named tasks these secrets (comma-separated); their dependencies and subtasks do not get them
 
   Put this flag before the task name. Not allowed in safe mode.
@@ -95,6 +120,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Per-host filtering does not work: Linux and macOS exit with an error, and Windows runs the task without network restrictions. See <https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts>
 - **`--allow-read <PATH>`** — Allow reads from a specific path (implies `--deny-read` for everything else)
 - **`--allow-write <PATH>`** — Allow writes to a specific path (implies `--deny-write` for everything else)
+- **`--allow-unix <PATH>`** — Allow connections to the Unix socket at a specific path, or to every socket under it if PATH is a directory (implies `--deny-unix` for every other socket). Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only.
 - **`--deny-all`** — Block reads, writes, network, and env vars
 - **`--deny-env`** — Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, and LANG
 
@@ -102,6 +128,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--deny-net`** — Block all network access
 - **`--deny-read`** — Block filesystem reads (system libraries and tool directories stay readable)
 - **`--deny-write`** — Block filesystem writes except temporary and device paths (/tmp, /dev)
+- **`--deny-unix`** — Block connections to Unix sockets outside the sandbox (Linux 7.1 or later only)
 - **`--fresh-env`** — Bypass the environment cache and recompute the environment
 - **`--no-cache`** — Do not use the cache for remote tasks
 
@@ -132,6 +159,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--task-cache-explain`** — [experimental] Explain the inputs that produced each task's artifact cache key
 - **`--task-cache-explain-json`** — [experimental] Print cache-key input details as JSON Lines without running tasks (requires `--dry-run`)
 - **`--task-cache-stats`** — [experimental] Report artifact cache hits, restored bytes, and time saved
+- **`--tag <TAG>`** — Run only the matching tasks that have this tag; repeat to accept any of several
+
+  With no task name, selects every task with the tag, as if the task were `**`. The tags come from each task's `tags` property. Dependencies run whatever their tags.
 - **`--timeout <TIMEOUT>`** — Stop the run if it takes longer than this, e.g. 30s or 5m
 
   Overrides the `task.timeout` setting.
@@ -183,10 +213,22 @@ Run every task that matches a pattern
 mise run 'test:*'
 ```
 
+Run every task tagged "lint"
+
+```
+mise run --tag lint
+```
+
 Run a task in a monorepo project
 
 ```
 mise run //services/api:build
+```
+
+Run "test" as it is on main, in a temporary git worktree
+
+```
+mise run --at main test
 ```
 
 Give "deploy" the DEPLOY_KEY secret (experimental); its dependencies do not get it

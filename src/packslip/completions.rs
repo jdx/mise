@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use usage_rs::complete::Shell;
 
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::toolset::Toolset;
 
 /// Keep native paths intact while passing them through shell source as ASCII.
@@ -49,9 +49,18 @@ pub fn decode_spec_path(encoded: &str) -> eyre::Result<std::path::PathBuf> {
     Ok(path.into())
 }
 
+/// Drop a zsh registration that is still waiting for `compdef`.
+const DROP_PENDING_ZSH: &str = "if typeset -f __mise_pending_completions >/dev/null; then precmd_functions=(\"${(@)precmd_functions:#__mise_pending_completions}\"); unfunction __mise_pending_completions; fi\n";
+
 pub(crate) fn clear(shell: &str) -> &'static str {
     match shell {
-        "bash" | "zsh" => {
+        "zsh" => {
+            concat!(
+                "if typeset -f __mise_pending_completions >/dev/null; then precmd_functions=(\"${(@)precmd_functions:#__mise_pending_completions}\"); unfunction __mise_pending_completions; fi\n",
+                "if typeset -f __mise_clear_completions >/dev/null; then __mise_clear_completions; unset -f __mise_clear_completions; fi\n"
+            )
+        }
+        "bash" => {
             "if typeset -f __mise_clear_completions >/dev/null; then __mise_clear_completions; unset -f __mise_clear_completions; fi\n"
         }
         "fish" => {
@@ -90,37 +99,23 @@ pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
             &install,
             tv.request.options().get_string("variant").as_deref(),
         );
-        // What is selected does not depend on the executable: select once
-        // per release, not once per executable it lists.
-        let selected = super::selected_resources(&statement, artifact.as_ref());
-        for bin in statement
-            .predicate
-            .artifacts
-            .iter()
-            .filter(|candidate| {
-                artifact
-                    .as_ref()
-                    .is_none_or(|selected| candidate.name == selected.name)
-            })
-            .flat_map(|a| &a.bin)
-        {
-            let name = &bin.name;
-            if safe_command(name)
-                && !super::completion_sources_among(
-                    &selected,
-                    &statement,
-                    &install,
-                    completion_shell.as_str(),
-                    artifact.as_ref(),
-                    Some(name),
-                )
-                .is_empty()
-            {
-                commands.insert(name.clone());
+        for name in super::completed_commands(
+            &statement,
+            &install,
+            completion_shell.as_str(),
+            artifact.as_ref(),
+        ) {
+            if safe_command(name) {
+                commands.insert(name.to_string());
             }
         }
     }
-    registration(shell, completion_shell, &commands)
+    registration(
+        shell,
+        completion_shell,
+        &commands,
+        Settings::get().packslip.compinit,
+    )
 }
 
 fn safe_command(command: &str) -> bool {
@@ -133,17 +128,42 @@ fn safe_command(command: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c))
 }
 
-fn registration(shell_name: &str, shell: Shell, commands: &BTreeSet<String>) -> String {
-    let mut output = clear(shell_name).to_string();
+/// `compinit` is whether zsh may run `compinit -i` itself when `compdef` is
+/// missing. A shell whose plugin manager defers `compinit` turns it off, and
+/// registration is then skipped until `compdef` exists.
+fn registration(
+    shell_name: &str,
+    shell: Shell,
+    commands: &BTreeSet<String>,
+    compinit: bool,
+) -> String {
     let mut cleanup = String::new();
+    // A shell restored from a snapshot can have `compdef` but a plain `_comps`
+    // array; reset it and run compinit before the previous cleanup (which calls
+    // `compdef`) and before registering.
+    let mut output = String::new();
+    if shell == Shell::Zsh {
+        if !commands.is_empty() {
+            output.push_str(DROP_PENDING_ZSH);
+        }
+        output.push_str(if commands.is_empty() {
+            "if typeset -f __mise_clear_completions >/dev/null && [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
+        } else if !compinit {
+            "__mise_pending_completions() {\n(( $+functions[compdef] )) || return 0\nprecmd_functions=(\"${(@)precmd_functions:#__mise_pending_completions}\")\nif [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
+        } else {
+            "if ! typeset -f compdef >/dev/null || [[ $+_comps -eq 0 || ${(t)_comps} != association* ]]; then unset _comps; autoload -Uz compinit; compinit -i; fi\n"
+        });
+    }
     if commands.is_empty() {
+        output.push_str(clear(shell_name));
         return output;
     }
-    if shell == Shell::Zsh {
-        output.push_str(
-            "if ! (( $+functions[compdef] )); then autoload -Uz compinit; compinit -i; fi\n",
-        );
-    }
+    // Inside the pending function the previous pending state is already gone.
+    output.push_str(clear(if shell == Shell::Zsh {
+        "bash"
+    } else {
+        shell_name
+    }));
     if shell == Shell::PowerShell {
         // PowerShell exposes registration but no public lookup. Preserve the
         // existing entry when its completion table is available; if a host
@@ -177,7 +197,7 @@ if ($__mise_completion_table_ready) {
                     "typeset -g {saved}=\"${{_comps[{command}]-}}\"\ntypeset -g {saved}_function=\"${{functions[_{command}]-}}\"\n_{command}() {{\n{stub}\n}}\ncompdef _{command} '{command}'\n"
                 ));
                 cleanup.push_str(&format!(
-                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; else unfunction _{command}; fi\nunset {saved} {saved}_function\n"
+                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n"
                 ));
             }
             Shell::Fish => {
@@ -201,6 +221,11 @@ if ($__mise_completion_table_ready) {
             "function global:__mise_clear_completions {{\n{cleanup}}}\n"
         )),
         _ => output.push_str(&format!("__mise_clear_completions() {{\n{cleanup}}}\n")),
+    }
+    if shell == Shell::Zsh && !compinit {
+        // Registration is a function so a shell whose compinit runs later can
+        // finish it from a prompt hook: normal prompts emit nothing here.
+        output.push_str("unfunction __mise_pending_completions\n}\n__mise_pending_completions\nif typeset -f __mise_pending_completions >/dev/null; then precmd_functions+=(__mise_pending_completions); fi\n");
     }
     if shell == Shell::PowerShell {
         output.push_str("}\nRemove-Variable __mise_context, __mise_completion_table, __mise_completion_table_ready -ErrorAction Ignore\n");
@@ -226,6 +251,49 @@ mod tests {
             super::super::completion_ident("my-tool"),
             super::super::completion_ident("my_tool")
         );
+    }
+
+    #[test]
+    fn zsh_cleanup_tolerates_a_missing_completion_function() {
+        let commands = BTreeSet::from(["wt".to_string()]);
+        let output = registration("zsh", Shell::Zsh, &commands, true);
+        assert!(
+            output.contains("elif (( ${+functions[_wt]} )); then unfunction _wt"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn zsh_cleanup_runs_quietly_when_the_completion_function_is_gone() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if which::which("zsh").is_err() {
+            return;
+        }
+        let commands = BTreeSet::from(["wt".to_string()]);
+        let output = registration("zsh", Shell::Zsh, &commands, true);
+        // A snapshot-restored shell keeps `__mise_clear_completions` but not `_wt`.
+        let script = format!(
+            "setopt ksh_arrays\nautoload -Uz compinit; compinit -u -D\n{output}\nunfunction _wt\n__mise_clear_completions\n"
+        );
+        let mut child = Command::new("zsh")
+            .arg("-f")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
     }
 
     #[test]

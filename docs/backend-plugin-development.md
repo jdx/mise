@@ -100,13 +100,6 @@ function M.find_checksum(body, filename)
     error("no SHA-256 for " .. filename)
 end
 
--- The Lua modules have no hash function, so ask the system for one.
-function M.sha256(path)
-    local cmd = require("cmd")
-    local command = RUNTIME.osType == "darwin" and 'shasum -a 256 "$FILE"' or 'sha256sum "$FILE"'
-    return cmd.exec(command, { env = { FILE = path } }):match("^(%x+)")
-end
-
 return M
 ```
 
@@ -130,6 +123,7 @@ end
 
 ```lua [hooks/backend_install.lua]
 local archiver = require("archiver")
+local checksum = require("checksum")
 local file = require("file")
 local http = require("http")
 local acme = require("acme")
@@ -146,9 +140,7 @@ function PLUGIN:BackendInstall(ctx)
     local expected = acme.find_checksum(sums.body, filename)
 
     http.download_file({ url = dir .. filename }, archive)
-    if acme.sha256(archive) ~= expected then
-        error("checksum mismatch for " .. filename)
-    end
+    checksum.verify(archive, "sha256:" .. expected) -- raises on a mismatch
 
     archiver.decompress(archive, ctx.install_path, { strip_components = 1 })
     return {}
@@ -235,9 +227,7 @@ return {
 mise then resolves `tool@recommended` to `9.10.3`, installs into `9.10.3/` and
 records `9.10.3` in the lockfile, so the tool follows the name as it moves.
 Aliases in your config win. A requested version that starts with a digit, or is
-`latest`, `system` or contains `:`, is never looked up as an alias. mise
-ignores `aliases` before the release that added it, so plugins can return it
-right away.
+`latest`, `system` or contains `:`, is never looked up as an alias.
 
 ### BackendInstall
 
@@ -391,16 +381,9 @@ puts it on `PATH` for the commands the hooks run; see
 
 ## Testing {#testing-your-plugin}
 
-```sh
-mise plugins link acme ./mise-acme
-mise ls-remote acme:deploy
-mise use acme:deploy@2.1.0
-mise exec -- deploy --version
-```
-
-Run a failing command with debug output to see the hook's error and output, and
-clear a tool's cache when a cached version list or environment hides an edit to
-a hook:
+Run the [Quick start](#quick-start) commands in a test project. Run a failing
+command with debug output to see the hook's error and output, and clear a
+tool's cache when a cached version list or environment hides an edit to a hook:
 
 ```sh
 MISE_DEBUG=1 mise install acme:deploy@2.1.0
@@ -431,11 +414,12 @@ isolated test setup.
   with the command's stderr when it exits with a nonzero status.
 - Building shell commands from tool names, versions or options. Pass values in
   `cmd.exec`'s `env` option and quote them, as the complete example does.
-- Shelling out to `mv`, `mkdir` or `cp`. Use `file.move` instead of `mv`.
+- Shelling out to `mv`, `mkdir`, `rm` or `cp`. Use `file.move` instead of `mv`,
+  `file.mkdir` instead of `mkdir -p`, and `file.remove` instead of `rm`.
   `file.move`, `http.download_file` and `archiver.decompress` create the
   directories they write into, so most plugins never need `mkdir`. The file
-  module has no copy or mkdir function; if you shell out for those, quote every
-  path and remember that the command differs on Windows.
+  module has no copy function; if you shell out for that, quote every path and
+  remember that the command differs on Windows.
 - Joining paths with `..` and `"/"`. Use `file.join_path`.
 - Expecting a Lua table to cache data between commands. Each mise command
   starts a new Lua runtime; mise caches version lists and environments itself.

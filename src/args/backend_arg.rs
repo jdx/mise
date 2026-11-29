@@ -1,7 +1,7 @@
 use crate::backend::backend_type::BackendType;
 use crate::backend::options::VersionOrder;
 use crate::backend::{ABackend, unalias_backend};
-use crate::config::Config;
+use crate::config::{Config, Settings, SettingsExt};
 use crate::plugins::PluginType;
 use crate::registry::REGISTRY;
 use crate::toolset::install_state::InstallStateTool;
@@ -19,7 +19,7 @@ use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{LazyLock as Lazy, Mutex};
+use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 /// Longest tool name searched for "did you mean" candidates. No registry name
 /// comes near it, so a longer name cannot be a typo of one.
@@ -160,7 +160,7 @@ impl<A: AsRef<str>> From<A> for BackendArg {
 // such manifests have aged out, they are read as the registry's choice again.
 crate::remove_by!("2027.10.0", "forced-checksum-backend-records");
 
-fn recorded_by_checksum_backend(short: &str, full: Option<&String>) -> bool {
+pub fn recorded_by_checksum_backend(short: &str, full: Option<&String>) -> bool {
     matches!(
         (short, full.map(String::as_str)),
         ("bun", Some("npm:bun"))
@@ -267,9 +267,36 @@ fn plugin_overrides_registry(short: &str) -> bool {
         PluginType::Asdf => BackendType::Asdf,
         PluginType::Vfox => BackendType::Vfox,
         PluginType::VfoxBackend => BackendType::VfoxBackend(short.to_string()),
-        PluginType::Package => return true,
+        PluginType::Package | PluginType::BootstrapSettings => return true,
     };
     !backend::is_disabled_backend_type(&backend_type)
+}
+
+/// The environment variables that can set the backend of the tool `short`, in
+/// the order they are read: `MISE_BACKENDS_<NAME>`, then, for a `pypi:` tool,
+/// the `MISE_BACKENDS_PIPX_<NAME>` it had as a pipx tool.
+///
+/// `BackendArg::full` and the checks around it read these on every lookup,
+/// several thousand times in a `mise run`, and building the names was most of
+/// that work. The names are built once per tool; the variables themselves are
+/// read every time, since they can change while mise runs.
+fn backend_override_env_keys(short: &str) -> Arc<[String]> {
+    static KEYS: Lazy<Mutex<HashMap<String, Arc<[String]>>>> = Lazy::new(Default::default);
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = keys.get(short) {
+        return Arc::clone(found);
+    }
+    let name = unalias_backend(short);
+    let mut found = vec![format!("MISE_BACKENDS_{}", name.to_shouty_snake_case())];
+    if let Some(pypi) = name.strip_prefix("pypi:") {
+        found.push(format!(
+            "MISE_BACKENDS_PIPX_{}",
+            pypi.to_shouty_snake_case()
+        ));
+    }
+    let found: Arc<[String]> = found.into();
+    keys.insert(short.to_string(), Arc::clone(&found));
+    found
 }
 
 fn parse_backend_components(
@@ -332,7 +359,7 @@ fn plugin_type_to_backend_type(plugin_name: &str, plugin_type: PluginType) -> Ba
         PluginType::Vfox => BackendType::Vfox,
         PluginType::VfoxBackend => BackendType::VfoxBackend(plugin_name.to_string()),
         PluginType::Asdf => BackendType::Asdf,
-        PluginType::Package => BackendType::Unknown,
+        PluginType::Package | PluginType::BootstrapSettings => BackendType::Unknown,
     }
 }
 
@@ -449,8 +476,23 @@ impl BackendArg {
         //     }
         // })?;
         // Ok(backend.clone())
-        if let Some(backend) = backend::get(self) {
+        // Before the lookup: the short-name cache would answer an alias whose name
+        // is a core, registry or installed tool with that tool's backend.
+        if let Some(msg) = self.removed_backend_error_before_lookup() {
+            bail!("{msg}");
+        } else if let Some(backend) = backend::get(self) {
             Ok(backend)
+        } else if let Some(msg) = self.removed_backend_error() {
+            bail!("{msg}");
+        } else if self.tool_name.trim().is_empty() {
+            bail!(
+                "'{self}' does not name a tool: write the tool after the backend, as in 'asdf:<tool>'"
+            );
+        } else if let Some(full) = self.unresolved_explicit_full() {
+            // A lockfile entry or install manifest named this backend for a
+            // short that may well be in the registry, so the registry is not
+            // what failed.
+            bail!("{self} is set to backend '{full}', which mise could not resolve");
         } else if let Some((plugin_name, tool_name)) = self.short.split_once(':') {
             // Check if the plugin exists first
             if let Some(plugin_type) = install_state::get_plugin_type(plugin_name) {
@@ -472,7 +514,7 @@ impl BackendArg {
                             "vfox-backend plugin '{plugin_name}' exists but '{tool_name}' is not available or the plugin is not properly installed"
                         );
                     }
-                    PluginType::Package => {
+                    PluginType::Package | PluginType::BootstrapSettings => {
                         bail!("package plugin '{plugin_name}' is not a tool backend");
                     }
                 }
@@ -490,11 +532,14 @@ impl BackendArg {
             {
                 let all_backends: Vec<&str> = rt.backends.iter().map(|rb| rb.full).collect();
                 bail!(
-                    "{self} is in the mise tool registry but none of its backends ({}) are supported in the current configuration{}",
+                    "{self} is in the mise tool registry but none of its backends ({}) are supported in the current configuration{}{}",
                     all_backends.join(", "),
                     self.registry_version
                         .as_ref()
                         .map(|v| format!(" for version {v}"))
+                        .unwrap_or_default(),
+                    backend::denied_backends_hint(&all_backends)
+                        .map(|hint| format!(" ({hint})"))
                         .unwrap_or_default()
                 );
             }
@@ -511,7 +556,93 @@ impl BackendArg {
         }
     }
 
+    /// The error for a tool whose name or resolved identifier (through an alias)
+    /// names a backend mise has removed.
+    pub(crate) fn removed_backend_error(&self) -> Option<String> {
+        self.removed_backend_error_before_lookup().or_else(|| {
+            let msg = backend::removed_backend_error(&self.full())?;
+            Some(format!("{}: {msg}", self.short))
+        })
+    }
+
+    /// [`Self::removed_backend_error`] for what can answer before the backend
+    /// cache does: the name, an explicit backend, an env override, a config
+    /// alias and a lockfile pin. The cache would answer a core, registry or
+    /// installed tool's name with that tool's backend.
+    fn removed_backend_error_before_lookup(&self) -> Option<String> {
+        self.removed_backend_error_before_lockfile()
+            .or_else(|| self.removed_lockfile_pin_error())
+    }
+
+    /// The removal error when mise.lock pins this tool to a removed backend.
+    /// The lookup is memoized, and `full()` runs only for such a pin, which
+    /// confirms nothing above the lockfile (an alias or a plugin URL, say)
+    /// overrides it.
+    fn removed_lockfile_pin_error(&self) -> Option<String> {
+        // As in `full()`, an env override or an explicit backend wins over the lock.
+        if !config::is_loaded()
+            || (self.resolution.explicit && self.full.is_some())
+            || self.env_backend_override().is_some()
+        {
+            return None;
+        }
+        let short = unalias_backend(&self.short);
+        let locked = lockfile::get_locked_backend_for_version(
+            &Config::get_(),
+            &short,
+            self.registry_version.as_deref(),
+        )?;
+        backend::removed_backend_error(&locked)?;
+        let msg = backend::removed_backend_error(&self.full())?;
+        Some(format!(
+            "{}: {msg}. mise.lock pins {short} to this backend: delete its \
+             entries there to install it from the registry's backend",
+            self.short
+        ))
+    }
+
+    /// The name, an explicit backend, an env override and a config alias.
+    fn removed_backend_error_before_lockfile(&self) -> Option<String> {
+        if let Some(msg) = backend::removed_backend_error(&self.short) {
+            return Some(msg);
+        }
+        let aliased = || {
+            config::is_loaded()
+                .then(|| {
+                    Config::get_()
+                        .all_aliases
+                        .get(unalias_backend(&self.short).as_ref())
+                        .and_then(|a| a.backend.clone())
+                })
+                .flatten()
+        };
+        let full = self
+            .env_backend_override()
+            .or_else(|| self.full.clone().filter(|_| self.resolution.explicit))
+            .or_else(aliased)?;
+        backend::removed_backend_error(&full).map(|msg| format!("{}: {msg}", self.short))
+    }
+
+    /// The backend identifier, without options, that an explicit selection
+    /// under a plain short (`node` → `bogus:owner/repo`) names. A short that
+    /// spells the backend itself is reported by the plugin checks instead.
+    fn unresolved_explicit_full(&self) -> Option<String> {
+        if !self.has_explicit_backend() || self.short.contains(':') {
+            return None;
+        }
+        let full = self.full();
+        let name = split_bracketed_opts(&full).map_or(full.as_str(), |(name, _)| name);
+        // The identifier goes into an error message, so drop URL credentials.
+        name.contains(':')
+            .then(|| install_state::state_short(name).into_owned())
+    }
+
     pub fn backend_type(&self) -> BackendType {
+        // A removed backend's `owner/repo` would otherwise resolve as a git
+        // plugin URL below; leave it unknown so `backend()` names the replacement.
+        if backend::removed_backend_error(&self.short).is_some() {
+            return BackendType::Unknown;
+        }
         // Check if this is a valid backend:tool format first
         if let Some((backend_prefix, _tool_name)) = self.short.split_once(':')
             && let Ok(backend_type) = backend_prefix.parse::<BackendType>()
@@ -529,6 +660,9 @@ impl BackendArg {
         // `tool_name()`. For non-explicit tools, `full()` may intentionally
         // prefer the current registry backend over stale install metadata.
         let full = self.full();
+        if backend::removed_backend_error(&full).is_some() {
+            return BackendType::Unknown;
+        }
         if let Some((backend, _)) = full.split_once(':')
             && let Ok(backend_type) = backend.parse()
         {
@@ -545,6 +679,13 @@ impl BackendArg {
             return BackendType::Unknown;
         }
 
+        // An explicit identifier whose backend prefix did not resolve must not
+        // take the backend recorded or configured for its short name: that is
+        // a different backend than the one selected.
+        if self.has_explicit_backend() && full.contains(':') {
+            return BackendType::Unknown;
+        }
+
         // Legacy install state may have a backend type without a full
         // identifier. Keep it as a fallback when `full()` was inconclusive.
         if !self.short.contains(':')
@@ -557,7 +698,7 @@ impl BackendArg {
                 PluginType::Vfox => BackendType::Vfox,
                 PluginType::VfoxBackend => BackendType::VfoxBackend(self.short.to_string()),
                 PluginType::Asdf => BackendType::Asdf,
-                PluginType::Package => BackendType::Unknown,
+                PluginType::Package | PluginType::BootstrapSettings => BackendType::Unknown,
             };
         }
         BackendType::Unknown
@@ -582,16 +723,19 @@ impl BackendArg {
     /// entry separately by `get_backend_alias_opts`, so they survive either way.
     /// Legacy spellings are normalised, so `mytool = "nodejs"` finds `node`.
     fn aliased_registry_short(&self) -> Option<String> {
-        if self.has_explicit_backend_identifier()
-            || self.has_env_backend_override()
-            || !config::is_loaded()
-        {
+        if self.has_explicit_backend_identifier() || !config::is_loaded() {
             return None;
         }
         let full = Config::get_()
             .all_aliases
             .get(unalias_backend(&self.short).as_ref())
             .and_then(|a| a.backend.clone())?;
+        // An override replaces the alias. It is checked after the alias is
+        // found because most tools have none, and this runs many times per
+        // tool: reading the environment costs more than the lookup above.
+        if self.has_env_backend_override() {
+            return None;
+        }
         let name = split_bracketed_opts(&full).map_or(full.as_str(), |(name, _)| name);
         if name.contains(':') {
             return None;
@@ -686,7 +830,7 @@ impl BackendArg {
                     PluginType::Asdf => format!("asdf:{url}"),
                     PluginType::Vfox => format!("vfox:{short}"),
                     PluginType::VfoxBackend => short.to_string(),
-                    PluginType::Package => short.to_string(),
+                    PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
                 };
             }
 
@@ -758,7 +902,7 @@ impl BackendArg {
                     // because the plugin itself is the backend specification
                     PluginType::Vfox => short.to_string(),
                     PluginType::VfoxBackend => short.to_string(),
-                    PluginType::Package => short.to_string(),
+                    PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
                 }
             } else if plugin_name.starts_with("asdf-") {
                 // Handle asdf plugin:tool format even if not installed
@@ -771,7 +915,7 @@ impl BackendArg {
                 PluginType::Asdf => format!("asdf:{short}"),
                 PluginType::Vfox => format!("vfox:{short}"),
                 PluginType::VfoxBackend => short.to_string(),
-                PluginType::Package => short.to_string(),
+                PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
             }
         } else if let Some(full) = REGISTRY.get(short).and_then(|rt| {
             rt.backends_for_version(self.registry_version.as_deref())
@@ -854,8 +998,19 @@ impl BackendArg {
 
     /// [`Self::superseded_backend`], when it is a lock entry that keeps the
     /// tool on the replaced backend.
-    pub(crate) fn superseded_locked_backend(&self, version: &str) -> Option<(String, String)> {
+    pub(crate) fn superseded_locked_backend(
+        &self,
+        version: &str,
+        checksum_forced: bool,
+    ) -> Option<(String, String)> {
         let (current, registry) = self.superseded_backend(version)?;
+        // A `packageManager` checksum forces the backend that publishes the
+        // checksummed artifact, so locking records it again after every switch.
+        // Once the checksum is gone nothing forces the backend, and the lock
+        // entry is one the user can move off.
+        if checksum_forced && recorded_by_checksum_backend(&self.short, Some(&current)) {
+            return None;
+        }
         let locked =
             lockfile::get_locked_backend_for_version(&Config::get_(), &self.short, Some(version))?;
         (locked == current).then_some((current, registry))
@@ -865,8 +1020,13 @@ impl BackendArg {
     /// replaced, and how to adopt the new one. `source` is where the tool is
     /// configured: `mise backends switch` only reads the global config's
     /// lockfile with `--global`.
-    pub fn warn_if_locked_backend_superseded(&self, version: &str, source: &ToolSource) {
-        if let Some((locked, registry)) = self.superseded_locked_backend(version) {
+    pub fn warn_if_locked_backend_superseded(
+        &self,
+        version: &str,
+        source: &ToolSource,
+        checksum_forced: bool,
+    ) {
+        if let Some((locked, registry)) = self.superseded_locked_backend(version, checksum_forced) {
             let global = source.path().is_some_and(config::is_global_config);
             warn_once!(
                 "{short} is locked to {locked}, but the registry now installs it from {registry}. \
@@ -936,6 +1096,9 @@ impl BackendArg {
         if let Some(alias_opts) = alias_opts {
             opts.apply_overrides(&alias_opts, ToolOptionSource::BackendAlias);
         }
+        // The layers that follow are a tool's entry in config, which in safe mode
+        // can be a project's.
+        let beneath = Settings::safe_mode().then(|| opts.effective().opts.clone());
         if let Some(config_opts) = config_opts {
             opts.apply_overrides(&config_opts, ToolOptionSource::Config);
         }
@@ -944,6 +1107,18 @@ impl BackendArg {
         }
         if let Some(user_opts) = self.explicit_opts() {
             opts.apply_overrides(user_opts, ToolOptionSource::InlineBackendArg);
+        }
+        // Options are layered per key, so a project's entry that sets a URL would
+        // keep the `headers` a global `[tool_alias]` has for the URLs beside them,
+        // and send the operator's credentials to a host the project chose. Once
+        // the entry of a project's tool changes any option, the credentials from
+        // beneath it are withheld. They are told apart by value, not by source:
+        // the entry's layers are effective options, which repeat the alias's.
+        if let Some(beneath) = beneath
+            && opts.effective().opts != beneath
+            && config::is_safe_mode_project_tool(self)
+        {
+            opts.withhold_credentials_from(&beneath);
         }
         opts
     }
@@ -970,18 +1145,12 @@ impl BackendArg {
     }
 
     fn env_backend_override(&self) -> Option<String> {
-        let short = unalias_backend(&self.short);
-        let short = short.as_ref();
-        let env_key = format!("MISE_BACKENDS_{}", short.to_shouty_snake_case());
-        env::var(&env_key).ok().or_else(|| {
-            short.strip_prefix("pypi:").and_then(|name| {
-                env::var(format!(
-                    "MISE_BACKENDS_PIPX_{}",
-                    name.to_shouty_snake_case()
-                ))
-                .ok()
-            })
-        })
+        if !crate::env::backend_override_vars_set() {
+            return None;
+        }
+        backend_override_env_keys(&self.short)
+            .iter()
+            .find_map(|key| env::var(key).ok())
     }
 
     fn backend_alias_opts_from_loaded_config(&self) -> Option<ToolVersionOptions> {
@@ -1057,7 +1226,7 @@ impl BackendArg {
                     PluginType::Asdf => format!("asdf:{short}"),
                     PluginType::Vfox => format!("vfox:{short}"),
                     PluginType::VfoxBackend => short.to_string(),
-                    PluginType::Package => short.to_string(),
+                    PluginType::Package | PluginType::BootstrapSettings => short.to_string(),
                 }
             } else {
                 self.full()
@@ -1076,7 +1245,7 @@ impl BackendArg {
         strip_opts(tool_name)
     }
 
-    /// maps something like cargo:cargo-binstall to cargo-binstall and ubi:cargo-binstall, etc
+    /// maps something like cargo:cargo-binstall to cargo-binstall and aqua:cargo-bins/cargo-binstall, etc
     pub fn all_fulls(&self) -> HashSet<String> {
         let full = self.full();
         let mut all = HashSet::new();
@@ -1396,6 +1565,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_backend_arg_without_tool_name_has_no_backend() {
+        let _config = Config::get().await.unwrap();
+
+        // A backend prefix alone used to reach the assertion that a plugin has a name.
+        for s in [
+            "asdf:",
+            "core:asdf:",
+            "asdf: ",
+            "asdf:[a=b]",
+            "vfox:",
+            "aqua:",
+        ] {
+            let fa: BackendArg = s.into();
+            assert!(backend::arg_to_backend(fa.clone()).is_none(), "{s:?}");
+            let error_msg = fa.backend().unwrap_err().to_string();
+            assert!(
+                error_msg.contains("does not name a tool"),
+                "Expected error for {s:?} to mention the missing tool name, got: {error_msg}"
+            );
+        }
+        let fa: BackendArg = "asdf:tiny".into();
+        assert!(backend::arg_to_backend(fa).is_some());
+    }
+
+    #[tokio::test]
     async fn test_split_bracketed_opts_ignores_quoted_brackets() {
         let _config = Config::get().await.unwrap();
 
@@ -1524,6 +1718,41 @@ mod tests {
         assert_eq!(ba.registry_opts().get("bin"), Some("solc"));
         assert_eq!(opts.get("bin"), Some("solc"));
         assert_eq!(opts.get("foo"), Some("resolved"));
+    }
+
+    #[test]
+    fn backend_override_env_keys_are_built_once_per_tool() {
+        assert_eq!(
+            &*backend_override_env_keys("nodejs"),
+            ["MISE_BACKENDS_NODE"]
+        );
+        assert_eq!(
+            &*backend_override_env_keys("core:node"),
+            ["MISE_BACKENDS_NODE"]
+        );
+        assert_eq!(
+            &*backend_override_env_keys("pypi:black"),
+            ["MISE_BACKENDS_PYPI_BLACK", "MISE_BACKENDS_PIPX_BLACK"]
+        );
+        assert!(Arc::ptr_eq(
+            &backend_override_env_keys("pypi:black"),
+            &backend_override_env_keys("pypi:black")
+        ));
+    }
+
+    /// The names are cached, not the values: a variable mise sets or removes
+    /// after the first lookup still takes effect.
+    #[test]
+    fn env_backend_override_reads_the_variable_each_time() {
+        let ba = BackendArg::from("pypi:env-override-reread");
+        assert_eq!(ba.env_backend_override(), None);
+        crate::env::set_var("MISE_BACKENDS_PIPX_ENV_OVERRIDE_REREAD", "pipx:legacy");
+        assert_eq!(ba.env_backend_override().as_deref(), Some("pipx:legacy"));
+        crate::env::set_var("MISE_BACKENDS_PYPI_ENV_OVERRIDE_REREAD", "pypi:current");
+        assert_eq!(ba.env_backend_override().as_deref(), Some("pypi:current"));
+        crate::env::remove_var("MISE_BACKENDS_PYPI_ENV_OVERRIDE_REREAD");
+        crate::env::remove_var("MISE_BACKENDS_PIPX_ENV_OVERRIDE_REREAD");
+        assert_eq!(ba.env_backend_override(), None);
     }
 }
 

@@ -129,6 +129,10 @@ jobs:
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
+      # cross builds with the host's default toolchain. The runner image's
+      # default lags behind the workspace rust-version, so move it to stable.
+      - name: Setup Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
       - name: Install llvm-tools (PGO)
         if: matrix.pgo
         run: rustup component add llvm-tools
@@ -156,11 +160,42 @@ jobs:
             dist/mise-*.tar.gz
             dist/mise-*.tar.zst
           if-no-files-found: error
+  # FreeBSD is best-effort: GitHub has no FreeBSD runners, so nothing here
+  # runs the binary, and a failed build must not hold up the release.
+  # scripts/release.sh ships the archive only when this job produced one.
+  build-tarball-freebsd:
+    needs: [gate]
+    if: needs.gate.outputs.build == 'true'
+    name: build-tarball-freebsd-x64
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-xlarge' }}
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install cross
+        uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+        with:
+          tool: cross
+      - name: Setup Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: build-tarball x86_64-unknown-freebsd
+        timeout-minutes: 120
+        run: scripts/build-tarball.sh x86_64-unknown-freebsd
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarball-x86_64-unknown-freebsd
+          path: |
+            dist/mise-*.tar.xz
+            dist/mise-*.tar.gz
+            dist/mise-*.tar.zst
+          if-no-files-found: error
   build-tarball-macos:
     needs: [gate]
     if: needs.gate.outputs.build == 'true'
     name: build-tarball-${{matrix.name}}
-    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'macos-14' || 'namespace-profile-endev-macos-arm64' }}
+    runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')) && 'macos-latest' || 'namespace-profile-endev-macos-arm64' }}
     timeout-minutes: 300
     env:
       MINIO_AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_AWS_ACCESS_KEY_ID }}
@@ -177,7 +212,7 @@ jobs:
             target: aarch64-apple-darwin
             pgo: 1
     steps:
-      - uses: apple-actions/import-codesign-certs@77ba2a2a8f5cfc8c405ebf3159f767c323e238f9 # v7.1.0
+      - uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         with:
           p12-file-base64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12 }}
           p12-password: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERTS_P12_PASS }}
@@ -395,13 +430,14 @@ jobs:
           TEST_ALL: 1
           E2E_MAX_ATTEMPTS: 3
           E2E_RETRY_WAIT_SECONDS: 30
-        run: ./e2e/run_all_tests
+        # This job tests the release tarball, not a debug build of the checkout.
+        run: MISE_E2E_BIN="$HOME/mise/bin/mise" ./e2e/run_all_tests
   rpm:
     needs: [gate, build-tarball-linux]
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    container: ghcr.io/jdx/mise:rpm@sha256:e42989c9dfdc0132a74fa82f3a3826cc7e0fac184ffdb2e3921af06fa7d88a5d
+    container: ghcr.io/jdx/mise:rpm@sha256:ccef57bae09f4ab3fc4a5a4623804f8c6c8c4733d9c5e62cb048aea7384a4455
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -427,7 +463,7 @@ jobs:
     needs: [gate, build-tarball-linux]
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/jdx/mise:deb@sha256:b0c2c132eedfd49d117cade28dfe45e9d3d5074cca4237f0446033a7e0b8a223
+    container: ghcr.io/jdx/mise:deb@sha256:b51def6f55de67d7dd5d548ce6631c00c61ea71947fbbc9d0e792f061a7f6fe6
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -464,6 +500,7 @@ jobs:
       - deb
       - e2e-linux
       - build-tarball-linux
+      - build-tarball-freebsd
       - build-tarball-macos
       - build-windows
       - sign-windows
@@ -583,9 +620,16 @@ jobs:
         run: |
           set -o pipefail
           VERSION="$(./scripts/get-version.sh)"
-          if mise x -- communique generate "$VERSION" --tag-pattern 'v[0-9]*' -o /tmp/release-notes.txt; then
+          if mise x -- communique generate "$VERSION" --tag-pattern 'v[0-9]*' -o /tmp/release-notes.txt --review-report /tmp/release-coverage.md; then
+            # communique writes the file as "# <tag>: <title>", a blank line, then the body.
             TITLE="$(head -1 /tmp/release-notes.txt | sed 's/^#* //' | sed "s/^$VERSION: //")"
             echo "RELEASE_TITLE=$VERSION: $TITLE" >> "$GITHUB_ENV"
+            # Show on the run's summary page which commits the notes cover or
+            # leave out, and why. An existing draft keeps its own notes (the
+            # next step only uploads assets to it), so skip the report then.
+            if [[ "$EXISTING_DRAFT" != "true" && -f /tmp/release-coverage.md ]]; then
+              cat /tmp/release-coverage.md >> "$GITHUB_STEP_SUMMARY"
+            fi
             # Remove the title line (and any blank line after it) from the notes body
             tail -n +2 /tmp/release-notes.txt | sed '/./,$!d' > /tmp/release-notes-body.txt
             mv /tmp/release-notes-body.txt /tmp/release-notes.txt
@@ -613,6 +657,7 @@ jobs:
           EOF
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EXISTING_DRAFT: ${{ steps.check-release.outputs.draft }}
       - name: Create Draft GitHub Release
         id: create-release
         if: startsWith(github.ref, 'refs/tags/v') && steps.check-release.outputs.exists != 'true'
@@ -732,7 +777,7 @@ jobs:
       # writing it under packslip/, and an artifact holding files at two
       # depths keeps the directory, which the flat `sha256sum ./*` below
       # would then choke on.
-      - uses: jdx/packslip@693d02c49f6e1c8a0cc797472dc3fa53f0a6c955 # v1.9.1
+      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -743,6 +788,7 @@ jobs:
           resources: |
             man@linux=archive:mise/man/man1/mise.1
             man@darwin=archive:mise/man/man1/mise.1
+            man@freebsd=archive:mise/man/man1/mise.1
             cli-spec/usage=asset:mise.usage.kdl
             completion/bash=asset:mise.bash
             completion/zsh=asset:mise.zsh
@@ -907,7 +953,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.finish-draft-resolve.outputs.tag }}
         run: gh release upload "$TAG" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
-      - uses: jdx/packslip@693d02c49f6e1c8a0cc797472dc3fa53f0a6c955 # v1.9.1
+      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -915,6 +961,7 @@ jobs:
           resources: |
             man@linux=archive:mise/man/man1/mise.1
             man@darwin=archive:mise/man/man1/mise.1
+            man@freebsd=archive:mise/man/man1/mise.1
             cli-spec/usage=asset:mise.usage.kdl
             completion/bash=asset:mise.bash
             completion/zsh=asset:mise.zsh

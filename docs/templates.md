@@ -23,6 +23,18 @@ share task definitions through `extends`.
 | `.tool-versions`                                            | The whole file                                                                                                                                                  | `config_source`                                               |
 | `.miserc.toml`                                              | The whole file, before it is parsed                                                                                                                             | Limited; see [below](#miserc-template-support)                |
 
+When `mise use`, `mise unuse` or `mise upgrade --bump` edits a `.tool-versions` that has templates,
+the lines it does not change are written back with their templates, including a template line that
+renders to a comment or to nothing, which stays when the tool above it is removed. On the line it
+changes, a version it keeps stays as written and a new version replaces the templated ones. mise
+asks you to edit the file by hand instead when the line's tool name is a template, or when a kept
+version may come from a template: a template renders to several versions or joins a version
+written next to it (<span v-pre>`2 {{- ... }}`</span>), or the line has more than one template. A
+`.tool-versions` with a template tag (<span v-pre>`{% ... %}`</span>, <span v-pre>`{# ... #}`</span>),
+with a <span v-pre>`{{ ... }}`</span> or a value that spans lines, or with a
+<span v-pre>`{{- ... }}`</span> that starts a line or a <span v-pre>`{{ ... -}}`</span> that ends
+one, is not written at all.
+
 ## Example
 
 ```toml [mise.toml]
@@ -134,27 +146,27 @@ and selected versions that are not installed, are left out.
 
 `[]` marks optional arguments.
 
-| Function                                                  | Returns | Description                                                                                                                                                                                                                                           |
-| --------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `exec(command, [cache_key], [cache_duration])`            | string  | Runs `command` with the default inline shell and returns its output without the trailing newline. See [`exec()`](#exec).                                                                                                                              |
-| `read_file(path)`                                         | string  | Returns a file's contents. Relative paths resolve from the template's directory, not from `cwd`; see [`exec()`](#exec).                                                                                                                               |
-| `read_json(path)`                                         | any     | Parses a JSON file. See [`read_json()`](#read-structured).                                                                                                                                                                                            |
-| `read_yaml(path)`                                         | any     | Parses a YAML file. See [`read_json()`](#read-structured).                                                                                                                                                                                            |
-| `read_toml(path)`                                         | any     | Parses a TOML file. See [`read_json()`](#read-structured).                                                                                                                                                                                            |
-| `get_env(name, [default])`                                | string  | Returns a variable from the environment mise started with, or `default` when it is unset. An empty value is returned as is. It does not see `[env]` values; prefer <span v-pre>`{{ env.NAME \| default(value="...") }}`</span>.                       |
-| `arch([x64=...], [arm64=...])`                            | string  | The CPU architecture: `x64`, `arm64`, or another Rust architecture name. Pass a keyword named after an architecture to rename it, as in <span v-pre>`{{ arch(x64="amd64", arm64="aarch64") }}`</span>.                                                |
-| `os([linux=...], [macos=...], [windows=...])`             | string  | The operating system: `linux`, `macos`, or `windows`. Keywords rename it the same way, as in <span v-pre>`{{ os(macos="darwin") }}`</span>.                                                                                                           |
-| `os_family()`                                             | string  | `unix` or `windows`                                                                                                                                                                                                                                   |
-| `libc([gnu=...], [musl=...])`                             | string  | The C library of the host: `musl` or `gnu`. Linux is the only OS with a musl build, and the [`libc`](/configuration/settings.html#libc) setting overrides detection. Keywords rename it, as in <span v-pre>`{{ libc(gnu="", musl="-musl") }}`</span>. |
-| `avx2([yes=...], [no=...])`                               | string  | Whether the host CPU supports AVX2: `yes` or `no`. Every CPU other than x86-64 reports `yes`. Keywords rename it, as in <span v-pre>`{{ avx2(yes="", no="-baseline") }}`</span>.                                                                      |
-| `num_cpus()`                                              | string  | The number of CPUs. Use <span v-pre>`{{ (num_cpus() \| int) * 2 }}`</span> for arithmetic.                                                                                                                                                            |
-| `choice(n, alphabet)`                                     | string  | `n` characters sampled from `alphabet`. `choice(n=64, alphabet="0123456789abcdef")` is a random 64-character hex string.                                                                                                                              |
-| `haiku([words], [separator], [digits])`                   | string  | A random readable name such as `blazing-shadow-46`. Defaults: 2 words, `-`, 2 digits.                                                                                                                                                                 |
-| `now([timezone])`                                         | string  | The current date and time. The time zone defaults to UTC and accepts IANA names such as `America/New_York`. Format it with `date`: <span v-pre>`{{ now() \| date(format="%Y") }}`</span>.                                                             |
-| `get_random(start, end, [seed])`                          | number  | A random integer in a range. A `seed` makes the result repeatable.                                                                                                                                                                                    |
-| `range(end, [start], [step_by])`                          | list    | Integers from `start` (default 0) up to, but not including, `end`.                                                                                                                                                                                    |
-| `throw(message)`                                          | none    | Stops rendering with an error.                                                                                                                                                                                                                        |
-| [`task_source_files([only_changed])`](#task-source-files) | list    | A task's source files. Tasks only.                                                                                                                                                                                                                    |
+| Function                                                  | Returns | Description                                                                                                                                                                                                                                                                       |
+| --------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `exec(command, [cache_key], [cache_duration])`            | string  | Runs `command` with the default inline shell and returns its output without the trailing newline. See [`exec()`](#exec).                                                                                                                                                          |
+| `read_file(path)`                                         | string  | Returns a file's contents. Relative paths resolve from the template's directory, not from `cwd`; see [`exec()`](#exec).                                                                                                                                                           |
+| `read_json(path)`                                         | any     | Parses a JSON file. See [`read_json()`](#read-structured).                                                                                                                                                                                                                        |
+| `read_yaml(path)`                                         | any     | Parses a YAML file. See [`read_json()`](#read-structured).                                                                                                                                                                                                                        |
+| `read_toml(path)`                                         | any     | Parses a TOML file. See [`read_json()`](#read-structured).                                                                                                                                                                                                                        |
+| `get_env(name, [default])`                                | string  | Returns a variable from the environment mise started with, or `default` when it is unset; without `default`, an unset variable is an error. An empty value is returned as is. It does not see `[env]` values; prefer <span v-pre>`{{ env.NAME \| default(value="...") }}`</span>. |
+| `arch([x64=...], [arm64=...])`                            | string  | The CPU architecture: `x64`, `arm64`, or another Rust architecture name. Pass a keyword named after an architecture to rename it, as in <span v-pre>`{{ arch(x64="amd64", arm64="aarch64") }}`</span>.                                                                            |
+| `os([linux=...], [macos=...], [windows=...])`             | string  | The operating system: `linux`, `macos`, or `windows`. Keywords rename it the same way, as in <span v-pre>`{{ os(macos="darwin") }}`</span>.                                                                                                                                       |
+| `os_family()`                                             | string  | `unix` or `windows`                                                                                                                                                                                                                                                               |
+| `libc([gnu=...], [musl=...])`                             | string  | The C library of the host: `musl` or `gnu`. Linux is the only OS with a musl build, and the [`libc`](/configuration/settings.html#libc) setting overrides detection. Keywords rename it, as in <span v-pre>`{{ libc(gnu="", musl="-musl") }}`</span>.                             |
+| `avx2([yes=...], [no=...])`                               | string  | Whether the host CPU supports AVX2: `yes` or `no`. Every CPU other than x86-64 reports `yes`. Keywords rename it, as in <span v-pre>`{{ avx2(yes="", no="-baseline") }}`</span>.                                                                                                  |
+| `num_cpus()`                                              | string  | The number of CPUs. Use <span v-pre>`{{ (num_cpus() \| int) * 2 }}`</span> for arithmetic.                                                                                                                                                                                        |
+| `choice(n, alphabet)`                                     | string  | `n` characters sampled from `alphabet`. `choice(n=64, alphabet="0123456789abcdef")` is a random 64-character hex string.                                                                                                                                                          |
+| `haiku([words], [separator], [digits])`                   | string  | A random readable name such as `blazing-shadow-46`. Defaults: 2 words, `-`, 2 digits.                                                                                                                                                                                             |
+| `now([timezone])`                                         | string  | The current date and time. The time zone defaults to UTC and accepts IANA names such as `America/New_York`. Format it with `date`: <span v-pre>`{{ now() \| date(format="%Y") }}`</span>.                                                                                         |
+| `get_random(start, end, [seed])`                          | number  | A random integer in a range. A `seed` makes the result repeatable.                                                                                                                                                                                                                |
+| `range(end, [start], [step_by])`                          | list    | Integers from `start` (default 0) up to, but not including, `end`.                                                                                                                                                                                                                |
+| `throw(message)`                                          | none    | Stops rendering with an error.                                                                                                                                                                                                                                                    |
+| [`task_source_files([only_changed])`](#task-source-files) | list    | A task's source files. Tasks only.                                                                                                                                                                                                                                                |
 
 ### exec() and read_file() {#exec}
 
@@ -175,7 +187,8 @@ Pass `cache_key` or `cache_duration` to cache the output under
 `MISE_CACHE_DIR`. The cache is keyed by the command, its directory, and
 `cache_key`, so changing `cache_key` runs the command again. `cache_duration`,
 such as `"1h"` or `"1d"`, makes the cached output expire; without it, mise
-reuses the output until the cache is cleared:
+reuses the output until the cache is cleared. The cached output is not
+encrypted; on Unix, mise keeps it in a directory only your user can read:
 
 ```toml
 [env]
@@ -186,7 +199,7 @@ Both functions need a [trusted](/security.html#configuration-trust) config. In
 [safe mode](/security.html#safe-mode) (`MISE_SAFE=1`), they fail with an error
 instead of running, and neither is available in `.miserc.toml`. Safe mode also
 refuses `get_env()` and the `hash_file`, `file_size` and `last_modified`
-filters, and `env` is empty outside global and system config files.
+filters, and `env` and `vars` are empty outside global and system config files.
 
 ::: warning
 `exec()` runs every time its template renders, including under `--dry-run`.
@@ -244,7 +257,7 @@ like `read_file()`.
 | `capitalize`                                                                                       | Uppercases the first character and lowercases the rest                                                                                                                                                 |
 | `title`                                                                                            | Capitalizes each word: `"foo bar"` becomes `Foo Bar`                                                                                                                                                   |
 | `replace(from, to)`                                                                                | Replaces every `from` with `to`                                                                                                                                                                        |
-| `trim`, `trim_start([pat])`, `trim_end([pat])`                                                     | Removes whitespace, or `pat`, from both ends, the start, or the end: <span v-pre>`{{ "v1.2.3" \| trim_start(pat="v") }}`</span> gives `1.2.3`                                                          |
+| `trim([pat])`, `trim_start([pat])`, `trim_end([pat])`                                              | Removes whitespace, or `pat`, from both ends, the start, or the end: <span v-pre>`{{ "v1.2.3" \| trim_start(pat="v") }}`</span> gives `1.2.3`                                                          |
 | `truncate(length, [end])`                                                                          | Cuts a string to `length` characters and appends `end` (default `…`)                                                                                                                                   |
 | `split(pat)`                                                                                       | Splits a string into a list                                                                                                                                                                            |
 | `regex_replace(pattern, rep)`                                                                      | Replaces regular expression matches                                                                                                                                                                    |
@@ -496,7 +509,8 @@ available:
 - All [filters](#filters) and [tests](#tests)
 
 Not available: `mise_env` (which `.miserc.toml` itself sets), `exec()`,
-`read_file()`, `read_json()`, `read_yaml()`, `read_toml()`, `mise_bin`, `mise_pid`, `vars`, and `tools`.
+`read_file()`, `read_json()`, `read_yaml()`, `read_toml()`, `mise_bin`,
+`mise_pid`, `vars`, and `tools`.
 
 <div v-pre>
 
@@ -566,8 +580,8 @@ env = ["{{ config_root | basename }}"]
 ## Migrating from Tera v1 {#tera-v2-migration}
 
 mise renders templates with Tera v2. It still accepts most Tera v1 helpers, but
-since mise 2026.10.0 it warns when a template uses one, and mise 2027.4.0
-removes them. Replace them as follows:
+warns when a template uses one, and mise 2027.4.0 removes them. Replace them as
+follows:
 
 | Tera v1 pattern                                                                               | Tera v2 replacement                                                           |
 | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |

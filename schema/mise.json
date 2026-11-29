@@ -116,6 +116,40 @@
       "enum": ["pre-packages", "post-packages"],
       "default": "post-packages"
     },
+    "bootstrap_git_value": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          },
+          "description": "every value of a key Git allows more than once"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "every value of a key Git allows more than once"
+        }
+      ]
+    },
     "bootstrap_hook": {
       "description": "command or commands to run for a bootstrap phase",
       "oneOf": [
@@ -1435,6 +1469,59 @@
       "minProperties": 1,
       "additionalProperties": false
     },
+    "launchd_resource_limits": {
+      "type": "object",
+      "description": "resource limits for launchd SoftResourceLimits and HardResourceLimits",
+      "properties": {
+        "core": {
+          "type": "integer",
+          "description": "write Core, the largest core file in bytes",
+          "minimum": 0
+        },
+        "cpu": {
+          "type": "integer",
+          "description": "write CPU, the CPU time in seconds",
+          "minimum": 0
+        },
+        "data": {
+          "type": "integer",
+          "description": "write Data, the data segment size in bytes",
+          "minimum": 0
+        },
+        "file_size": {
+          "type": "integer",
+          "description": "write FileSize, the largest file the program may create in bytes",
+          "minimum": 0
+        },
+        "memory_lock": {
+          "type": "integer",
+          "description": "write MemoryLock, the memory the program may lock in bytes",
+          "minimum": 0
+        },
+        "number_of_files": {
+          "type": "integer",
+          "description": "write NumberOfFiles, the open file descriptors; launchd starts agents with a soft limit of 256",
+          "minimum": 0
+        },
+        "number_of_processes": {
+          "type": "integer",
+          "description": "write NumberOfProcesses, the processes the user may run",
+          "minimum": 0
+        },
+        "resident_set_size": {
+          "type": "integer",
+          "description": "write ResidentSetSize, the resident memory in bytes",
+          "minimum": 0
+        },
+        "stack": {
+          "type": "integer",
+          "description": "write Stack, the stack size in bytes",
+          "minimum": 0
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
     "macos_defaults_value": {
       "description": "a property list value: boolean, integer, real, string, or an array or dictionary of these",
       "anyOf": [
@@ -1774,7 +1861,7 @@
           "type": "boolean"
         },
         "color_theme": {
-          "default": "default",
+          "default": "base16",
           "description": "Color theme for interactive prompts, such as the task picker in `mise run`.",
           "type": "string",
           "enum": [
@@ -1913,6 +2000,14 @@
           "default": "2GiB",
           "description": "Maximum total size of the download cache, such as `500MB` or `10GiB`.",
           "type": "string"
+        },
+        "enable_backends": {
+          "default": [],
+          "description": "Allowlist of backends mise may resolve and install tools with, such as `core` or `aqua`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "enable_tools": {
           "description": "Allowlist of configured tools mise uses; other tools are ignored.",
@@ -2292,6 +2387,14 @@
               "description": "Allow publishing or applying history that holds plaintext copies of files now marked for encryption, or publishing versions that look like they contain secrets.",
               "type": "boolean"
             },
+            "allow_secret_values": {
+              "default": [],
+              "description": "Values the secret scan of saved versions accepts, such as a known placeholder.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "describe_command": {
               "default": "",
               "description": "Command, such as an AI agent, that writes the description of each checkpoint the history watcher saves.",
@@ -2305,6 +2408,11 @@
             "fetch_interval": {
               "default": "15m",
               "description": "How often the history watcher fetches from the setup repository.",
+              "type": "string"
+            },
+            "lock_wait": {
+              "default": "30s",
+              "description": "How long a command waits for another history operation before failing.",
               "type": "string"
             },
             "notify": {
@@ -2666,7 +2774,7 @@
               "enum": ["auto", "npm", "aube", "aube_cli", "bun", "pnpm"]
             },
             "provenance": {
-              "default": false,
+              "default": true,
               "description": "Verify the Sigstore provenance npm publishes for an `npm:` tool's own package.",
               "type": "boolean"
             },
@@ -2744,6 +2852,11 @@
           "type": "object",
           "unevaluatedProperties": false,
           "properties": {
+            "compinit": {
+              "default": true,
+              "description": "Let zsh activation run `compinit -i` to register packslip completions when `compdef` is not defined yet.",
+              "type": "boolean"
+            },
             "exec": {
               "default": false,
               "description": "Let packslip tools run their own executable at install time to generate resources, such as an agent skill.",
@@ -2827,6 +2940,11 @@
               "items": {
                 "type": "string"
               }
+            },
+            "forget_unused_after": {
+              "default": "90d",
+              "description": "Forget a tracked config or tool stub that no mise command has loaded for this long.",
+              "type": "string"
             }
           }
         },
@@ -3117,6 +3235,11 @@
               "items": {
                 "type": "string"
               }
+            },
+            "fallback_to_installed": {
+              "default": false,
+              "description": "Let a shim run the latest installed version of a tool that no config file selects.",
+              "type": "boolean"
             }
           }
         },
@@ -3222,6 +3345,14 @@
               "description": "When you change directories in an activated shell, list the environment variables that mise adds, changes or removes.",
               "type": "boolean"
             },
+            "show_env_ignore": {
+              "default": [],
+              "description": "Environment variable names (or glob patterns) that `status.show_env` leaves out.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "show_tools": {
               "description": "When you change directories in an activated shell, list the tool versions that become active or inactive.",
               "type": "boolean"
@@ -3281,6 +3412,13 @@
               "description": "What mise does with `dnf:` packages on an image-based Fedora host such as Silverblue or Bazzite.",
               "type": "string",
               "enum": ["error", "layer"]
+            },
+            "prefer": {
+              "description": "Package managers, in order, that an unprefixed `[bootstrap.packages]` key may use.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "sudo": {
               "default": true,
@@ -3402,9 +3540,31 @@
               "description": "Build task usage specs only from the `usage` field, ignoring deprecated `arg()`, `option()` and `flag()` in run scripts.",
               "type": "boolean"
             },
+            "history": {
+              "default": true,
+              "description": "Record each task run's duration and result for `mise tasks history`.",
+              "type": "boolean"
+            },
+            "history_limit": {
+              "default": 20,
+              "description": "How many recent runs of each task `mise tasks history` keeps.",
+              "type": "integer"
+            },
+            "lock_pools": {
+              "description": "How many slots each named task `lock` has, for locks that several runs hold at once.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
             "lock_timeout": {
               "description": "How long a task waits for a lock another run holds before it fails.",
               "type": "string"
+            },
+            "logs": {
+              "default": false,
+              "description": "Keep the output of each task's last run, for `mise tasks log`.",
+              "type": "boolean"
             },
             "monorepo_depth": {
               "default": 5,
@@ -3432,6 +3592,7 @@
                 "interleave",
                 "keep-order",
                 "replacing",
+                "summary",
                 "timed",
                 "quiet",
                 "silent"
@@ -3549,6 +3710,11 @@
           "description": "Show install progress in the terminal window's own progress indicator, with OSC 9;4 escape sequences.",
           "type": "boolean"
         },
+        "tool_request_limit": {
+          "default": 1000,
+          "description": "How many tool versions a config file, and the config files together, may request.",
+          "type": "integer"
+        },
         "tool_update": {
           "type": "object",
           "unevaluatedProperties": false,
@@ -3569,6 +3735,11 @@
                   "type": "string"
                 }
               ]
+            },
+            "self_update_first": {
+              "default": false,
+              "description": "Update mise before automatic tool updates, and skip the tools if that fails.",
+              "type": "boolean"
             }
           }
         },
@@ -3634,12 +3805,20 @@
         },
         "use_versions_host_track": {
           "default": true,
-          "description": "Send download statistics to mise-versions after installing a tool.",
+          "description": "[no effect] mise no longer reports installs to mise-versions.",
           "type": "boolean"
         },
         "verbose": {
           "description": "Show extra output, such as installation logs, and set the log level to debug; same as `--verbose`.",
           "type": "boolean"
+        },
+        "versions_host_exclude": {
+          "default": [],
+          "description": "GitHub repositories that never use mise-versions, such as `my-org/*`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "windows_default_file_shell_args": {
           "default": "cmd /c",
@@ -3675,7 +3854,7 @@
           "unevaluatedProperties": false,
           "properties": {
             "dotfiles": {
-              "description": "Global config file where `mise dot add` creates new `[dotfiles]` entries.",
+              "description": "Global config file where `mise dot add` and `mise dot track` create new `[dotfiles]` entries.",
               "type": "string"
             },
             "packages": {
@@ -3757,7 +3936,7 @@
         },
         "cache": {
           "type": "object",
-          "description": "default experimental local artifact cache configuration for eligible tasks with sources and explicit outputs",
+          "description": "[experimental] default local artifact cache configuration for eligible tasks with sources and explicit outputs",
           "properties": {
             "enabled": {
               "type": "boolean",
@@ -3767,6 +3946,11 @@
             "audit": {
               "type": "boolean",
               "description": "report project files read or written outside declared cache sources and outputs",
+              "default": false
+            },
+            "sandbox": {
+              "type": "boolean",
+              "description": "run eligible tasks in a sandbox that allows reading their sources and writing their outputs, and blocks the network and undeclared environment variables (enforced on Linux)",
               "default": false
             },
             "env": {
@@ -3815,28 +3999,28 @@
         },
         "global_env": {
           "type": "array",
-          "description": "experimental ambient environment variable names added to every enabled task cache key in this config scope",
+          "description": "[experimental] ambient environment variable names added to every enabled task cache key in this config scope",
           "items": {
             "type": "string"
           }
         },
         "global_pass_through_env": {
           "type": "array",
-          "description": "experimental ambient environment variable names preserved under environment denial without affecting task cache keys",
+          "description": "[experimental] ambient environment variable names preserved under environment denial without affecting task cache keys",
           "items": {
             "type": "string"
           }
         },
         "global_inputs": {
           "type": "array",
-          "description": "experimental config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>",
+          "description": "[experimental] config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>",
           "items": {
             "type": "string"
           }
         },
         "input_groups": {
           "type": "object",
-          "description": "experimental reusable config-root-relative source groups referenced with @group:<name>",
+          "description": "[experimental] reusable config-root-relative source groups referenced with @group:<name>",
           "additionalProperties": {
             "type": "array",
             "description": "source patterns in this group, relative to the config root; may reference other groups with @group:<name>",
@@ -3847,10 +4031,10 @@
         },
         "includes": {
           "type": "array",
-          "description": "files/directories to include searching for tasks. Can be local paths, git repository URLs using git:: prefix (e.g., git::https://github.com/org/repo.git//path?ref=branch), or OCI artifacts using oci:: prefix (e.g., oci::ghcr.io/org/tasks:1.0.0)",
+          "description": "files/directories to include searching for tasks. Can be local paths, git repository URLs using git:: prefix (e.g., git::https://github.com/org/repo.git//path?ref=branch), OCI artifacts using oci:: prefix (e.g., oci::ghcr.io/org/tasks:1.0.0), or zip archives using zip:: prefix (e.g., zip::https://example.com/tasks.zip)",
           "items": {
             "type": "string",
-            "description": "file/directory root to include in task execution. Supports local paths, git URLs (git::https://github.com/org/repo.git//path?ref=branch), and OCI artifacts (oci::ghcr.io/org/tasks:1.0.0)"
+            "description": "file/directory root to include in task execution. Supports local paths, git URLs (git::https://github.com/org/repo.git//path?ref=branch), OCI artifacts (oci::ghcr.io/org/tasks:1.0.0), and zip archives (zip::https://example.com/tasks.zip)"
           }
         },
         "excludes": {
@@ -3887,7 +4071,24 @@
       "properties": {
         "task": {
           "type": "string",
-          "description": "task name, alias, or pattern"
+          "description": "task name, alias, or pattern; needed unless `tag` is set"
+        },
+        "tag": {
+          "description": "select the tasks that have this tag, or any of these tags; with `task`, only the tasks it matches that have one",
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "what kind of task this is, such as `test` or `lint`; `mise run --tag` and `mise tasks ls --tag` select tasks by it"
+            },
+            {
+              "type": "array",
+              "description": "what kind of task this is, such as `test`, `lint` or `slow`; `mise run --tag` and `mise tasks ls --tag` select tasks by them",
+              "items": {
+                "type": "string",
+                "description": "a tag, such as `test`, `lint` or `slow`"
+              }
+            }
+          ]
         },
         "args": {
           "type": "array",
@@ -3909,8 +4110,28 @@
           "description": "do not fail when the task name or pattern has no matches"
         }
       },
-      "required": ["task"],
-      "unevaluatedProperties": false
+      "unevaluatedProperties": false,
+      "anyOf": [
+        {
+          "required": ["task"]
+        },
+        {
+          "required": ["tag"],
+          "properties": {
+            "tag": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "task_props": {
       "type": "object",
@@ -4047,6 +4268,22 @@
           "type": "string",
           "description": "description of task"
         },
+        "tags": {
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "what kind of task this is, such as `test` or `lint`; `mise run --tag` and `mise tasks ls --tag` select tasks by it"
+            },
+            {
+              "type": "array",
+              "description": "what kind of task this is, such as `test`, `lint` or `slow`; `mise run --tag` and `mise tasks ls --tag` select tasks by them",
+              "items": {
+                "type": "string",
+                "description": "a tag, such as `test`, `lint` or `slow`"
+              }
+            }
+          ]
+        },
         "dir": {
           "type": "string",
           "description": "directory to run script in, default is the project's base directory",
@@ -4073,9 +4310,6 @@
             },
             "^forgejo:": {
               "$ref": "#/$defs/tool_forgejo"
-            },
-            "^ubi:": {
-              "$ref": "#/$defs/tool_ubi"
             },
             "^http:": {
               "$ref": "#/$defs/tool_http"
@@ -4162,7 +4396,7 @@
         },
         "cache": {
           "type": "object",
-          "description": "experimental local artifact cache for declared task outputs",
+          "description": "[experimental] local artifact cache for declared task outputs",
           "properties": {
             "enabled": {
               "type": "boolean",
@@ -4172,6 +4406,11 @@
             "audit": {
               "type": "boolean",
               "description": "report project files read or written outside declared cache sources and outputs",
+              "default": false
+            },
+            "sandbox": {
+              "type": "boolean",
+              "description": "run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux)",
               "default": false
             },
             "env": {
@@ -4220,12 +4459,13 @@
         },
         "output": {
           "type": "string",
-          "description": "output style for this task (prefix, interleave, keep-order, replacing, timed, quiet, silent). Independent of the quiet/silent verbosity fields.",
+          "description": "output style for this task (prefix, interleave, keep-order, replacing, summary, timed, quiet, silent). Independent of the quiet/silent verbosity fields.",
           "enum": [
             "prefix",
             "interleave",
             "keep-order",
             "replacing",
+            "summary",
             "timed",
             "quiet",
             "silent"
@@ -4334,17 +4574,71 @@
               "description": "`true` lets one run of this task at a time across every worktree of its repository; `false` takes no lock"
             },
             {
-              "type": "string",
-              "description": "a lock name shared by every task on this machine that names it",
-              "pattern": "^[^,]*\\S[^,]*$"
+              "description": "a lock shared by every task on this machine that names it",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "a lock name shared by every task on this machine that names it; the task holds one of its slots",
+                  "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                },
+                {
+                  "type": "object",
+                  "description": "a lock shared by every task on this machine that names it, of which the task holds `count` slots",
+                  "required": ["name"],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "a lock name shared by every task on this machine that names it",
+                      "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                    },
+                    "count": {
+                      "type": "integer",
+                      "description": "how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it",
+                      "minimum": 1
+                    },
+                    "if_pool": {
+                      "type": "boolean",
+                      "description": "take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere"
+                    }
+                  },
+                  "unevaluatedProperties": false
+                }
+              ]
             },
             {
               "type": "array",
-              "description": "lock names shared by every task on this machine that names them, taken in sorted order",
+              "description": "locks shared by every task on this machine that names them, taken in sorted order",
               "items": {
-                "type": "string",
-                "description": "a lock name shared by every task on this machine that names it",
-                "pattern": "^[^,]*\\S[^,]*$"
+                "description": "a lock shared by every task on this machine that names it",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "a lock name shared by every task on this machine that names it; the task holds one of its slots",
+                    "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                  },
+                  {
+                    "type": "object",
+                    "description": "a lock shared by every task on this machine that names it, of which the task holds `count` slots",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "a lock name shared by every task on this machine that names it",
+                        "pattern": "^(?![^,]*:\\d+$)[^,]*\\S[^,]*$"
+                      },
+                      "count": {
+                        "type": "integer",
+                        "description": "how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it",
+                        "minimum": 1
+                      },
+                      "if_pool": {
+                        "type": "boolean",
+                        "description": "take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere"
+                      }
+                    },
+                    "required": ["name"],
+                    "unevaluatedProperties": false
+                  }
+                ]
               }
             }
           ]
@@ -4378,6 +4672,11 @@
           "description": "block env var inheritance",
           "default": false
         },
+        "deny_unix": {
+          "type": "boolean",
+          "description": "block connections to Unix sockets outside the sandbox; Linux 7.1 or later",
+          "default": false
+        },
         "allow_read": {
           "type": "array",
           "description": "allow reads from specific paths",
@@ -4399,6 +4698,13 @@
             "type": "string"
           }
         },
+        "allow_unix": {
+          "type": "array",
+          "description": "allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later",
+          "items": {
+            "type": "string"
+          }
+        },
         "allow_env": {
           "type": "array",
           "description": "allow specific env vars through",
@@ -4408,7 +4714,7 @@
         },
         "pass_through_env": {
           "type": "array",
-          "description": "experimental ambient env vars preserved under environment denial without affecting the task cache key",
+          "description": "[experimental] ambient env vars preserved under environment denial without affecting the task cache key",
           "items": {
             "type": "string"
           }
@@ -5177,6 +5483,11 @@
         "bin_path": {
           "type": "string",
           "description": "directory inside the install that contains binaries (tera templated)"
+        },
+        "libc": {
+          "type": "string",
+          "description": "force strict glibc or musl asset selection on linux",
+          "enum": ["glibc", "gnu", "musl"]
         }
       }
     },
@@ -5598,6 +5909,20 @@
           "type": "string",
           "description": "directory inside the install that contains binaries (tera templated)"
         },
+        "filter_bins": {
+          "description": "only expose these binaries on PATH",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
         "shared_extraction": {
           "description": "share extracted content between installs with identical artifacts",
           "$ref": "#/$defs/tool_bool"
@@ -5678,6 +6003,9 @@
           },
           "bin_path": {
             "$ref": "#/$defs/tool_http_options/properties/bin_path"
+          },
+          "filter_bins": {
+            "$ref": "#/$defs/tool_http_options/properties/filter_bins"
           },
           "windows_script_interpreter": {
             "$ref": "#/$defs/tool_http_options/properties/windows_script_interpreter"
@@ -5775,6 +6103,10 @@
         "npm_args": {
           "type": "string",
           "description": "extra arguments for npm installs (shell-split)"
+        },
+        "node": {
+          "type": "string",
+          "description": "mise-managed Node version this tool's executables always run on (embedded aube only)"
         }
       }
     },
@@ -5810,8 +6142,12 @@
           "deprecated": true
         },
         "version_order": {
-          "description": "ordering applied to remote versions: \"source\" keeps the backend's order, \"semver\" sorts semantic versions",
-          "enum": ["source", "semver"]
+          "description": "ordering applied to remote versions: \"source\" keeps the backend's order, \"semver\" sorts semantic versions, \"published_at\" sorts by release date on github, gitlab and forgejo tools",
+          "enum": ["source", "semver", "published_at"]
+        },
+        "bump": {
+          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "$ref": "#/$defs/tool_bool"
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -5867,6 +6203,11 @@
         "variant": {
           "type": "string",
           "description": "publisher-declared alternative build to select, such as fips"
+        },
+        "libc": {
+          "type": "string",
+          "description": "force strict glibc or musl artifact selection on linux",
+          "enum": ["glibc", "gnu", "musl"]
         },
         "pubkey": {
           "type": "string",
@@ -5998,6 +6339,51 @@
           "type": "string",
           "description": "uv prerelease policy for dependency resolution (requires uv)",
           "enum": ["disallow", "allow", "if-necessary", "explicit"]
+        },
+        "indexes": {
+          "type": "array",
+          "description": "extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph)",
+          "items": {
+            "type": "object",
+            "description": "a uv package index",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "unique index name: ASCII letters, digits, dashes and underscores"
+              },
+              "url": {
+                "type": "string",
+                "description": "index url, without credentials"
+              },
+              "explicit": {
+                "description": "only use this index for packages pinned to it in sources",
+                "$ref": "#/$defs/tool_bool"
+              },
+              "exclude-newer": {
+                "type": "boolean",
+                "description": "false skips the minimum_release_age cutoff for this index, which serves no upload times",
+                "const": false
+              }
+            },
+            "required": ["name", "url"],
+            "additionalProperties": false
+          }
+        },
+        "sources": {
+          "type": "object",
+          "description": "pin packages to a named entry of indexes: a table of package = { index = \"name\" } (requires uv and a dependency graph)",
+          "additionalProperties": {
+            "type": "object",
+            "description": "the index a package is installed from",
+            "properties": {
+              "index": {
+                "type": "string",
+                "description": "name of an entry in indexes"
+              }
+            },
+            "required": ["index"],
+            "additionalProperties": false
+          }
         },
         "python": {
           "type": "string",
@@ -6241,7 +6627,7 @@
       }
     },
     "tool_spinel": {
-      "description": "a tool installed with the spinel backend",
+      "description": "[experimental] a tool installed with the spinel backend",
       "oneOf": [
         {
           "description": "version of the tool to install",
@@ -6379,96 +6765,6 @@
           },
           "artifactbundle_asset": {
             "$ref": "#/$defs/tool_spm_options/properties/artifactbundle_asset"
-          }
-        }
-      }
-    },
-    "tool_ubi": {
-      "description": "a tool installed with the ubi backend",
-      "oneOf": [
-        {
-          "description": "version of the tool to install",
-          "type": "string"
-        },
-        {
-          "allOf": [
-            {
-              "$ref": "#/$defs/tool"
-            },
-            {
-              "$ref": "#/$defs/tool_ubi_options"
-            },
-            {
-              "properties": {
-                "platforms": {
-                  "description": "per-platform option overrides",
-                  "$ref": "#/$defs/tool_ubi_platforms"
-                },
-                "platform": {
-                  "description": "per-platform option overrides (alias of platforms)",
-                  "$ref": "#/$defs/tool_ubi_platforms"
-                }
-              }
-            }
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "tool_ubi_options": {
-      "type": "object",
-      "properties": {
-        "exe": {
-          "type": "string",
-          "description": "name of the executable inside the archive to extract"
-        },
-        "rename_exe": {
-          "type": "string",
-          "description": "name to give the extracted executable"
-        },
-        "matching": {
-          "type": "string",
-          "description": "substring to match release filenames when several match the os and arch"
-        },
-        "matching_regex": {
-          "type": "string",
-          "description": "regex release filenames must match before os and arch matching"
-        },
-        "provider": {
-          "type": "string",
-          "description": "forge used to fetch releases and assets",
-          "enum": ["github", "gitlab"]
-        },
-        "api_url": {
-          "type": "string",
-          "description": "provider api base url, for self-hosted instances"
-        },
-        "tag_regex": {
-          "type": "string",
-          "description": "regex release tags must match to be listed as versions"
-        },
-        "extract_all": {
-          "description": "extract every file in the archive instead of only the binary",
-          "$ref": "#/$defs/tool_bool"
-        },
-        "bin_path": {
-          "type": "string",
-          "description": "directory in the install containing binaries, used with extract_all"
-        }
-      }
-    },
-    "tool_ubi_platforms": {
-      "description": "per-platform option overrides keyed by <os>-<arch>, such as linux-x64 or macos-arm64",
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[A-Za-z]+-[A-Za-z0-9_]+$"
-      },
-      "additionalProperties": {
-        "description": "options for this platform, overriding the same options set for the whole tool",
-        "type": "object",
-        "properties": {
-          "bin_path": {
-            "$ref": "#/$defs/tool_ubi_options/properties/bin_path"
           }
         }
       }
@@ -6808,7 +7104,7 @@
       ]
     },
     "include": {
-      "description": "config files merged into this one, ranking just below it: a local path (relative to this file), git::<url>//<path>.toml?ref=<ref> or oci::<registry>/<repo>[:tag|@sha256:<digest>] (the artifact holds a mise.toml). Paranoid mode requires a commit sha or digest for remote includes and rejects local ones; otherwise a branch or tag is refreshed after fetch_remote_versions_cache",
+      "description": "config files merged into this one, ranking just below it: a local path (relative to this file), git::<url>//<path>.toml?ref=<ref> oci::<registry>/<repo>[:tag|@sha256:<digest>] (the artifact holds a mise.toml) or zip::<http(s) url> (a zip archive with a mise.toml at its root). Paranoid mode requires a commit sha or digest for remote includes (so it rejects zip::) and rejects local ones; otherwise a branch or tag is refreshed after fetch_remote_versions_cache",
       "oneOf": [
         {
           "type": "string",
@@ -7192,6 +7488,10 @@
                 "description": "symlink-each and directory copy only: deploy each source path component named \"dot-<name>\" as \".<name>\", like GNU Stow's --dotfiles; exclude still matches source names",
                 "default": false
               },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "symlink and symlink-each only: when the source is inside a linked Git worktree, link to the same path in the repository's main checkout instead, so the link keeps working after the worktree is removed; the source must exist there"
+              },
               "relative": {
                 "type": "boolean",
                 "description": "symlink and symlink-each only: link by a path relative to the link's directory instead of an absolute one; overrides the dotfiles.relative_symlinks setting (ignored on Windows)"
@@ -7342,6 +7642,7 @@
                     "remove_empty": false,
                     "create_if_missing": false,
                     "relative": false,
+                    "main_checkout": false,
                     "dot_prefix": false,
                     "group": false,
                     "depends": false,
@@ -7701,6 +8002,9 @@
                     "relative": {
                       "const": false
                     },
+                    "main_checkout": {
+                      "const": false
+                    },
                     "encrypt": {
                       "const": false
                     },
@@ -7729,6 +8033,34 @@
                     }
                   }
                 }
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "main_checkout": {
+                        "const": false
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "mode": {
+                        "enum": ["symlink", "symlink-each"]
+                      }
+                    },
+                    "required": ["mode"]
+                  },
+                  {
+                    "properties": {
+                      "mode": false,
+                      "content": false,
+                      "permissions": false,
+                      "block": false,
+                      "line": false
+                    }
+                  }
+                ]
               }
             ],
             "anyOf": [
@@ -7762,7 +8094,7 @@
         "properties": {
           "root": {
             "type": "string",
-            "description": "the directory tree the group deploys; a relative path resolves against dotfiles.root"
+            "description": "the directory tree the group deploys, by default the directory named after the group; a relative path resolves against dotfiles.root"
           },
           "target": {
             "type": "string",
@@ -7805,9 +8137,9 @@
           },
           "entries": {
             "type": "object",
-            "description": "entries for parts of the tree, written like [dotfiles] entries and applied only while the group is selected. A whole-file entry is keyed by its target path inside the group's target and cut out of the walk; a block, line, or merge edit is keyed by the path of the file it edits, inside the group's target, then \"/\" and an id. A missing source is found under the root at the entry's path inside the target, and a relative source starts at the root",
+            "description": "entries for parts of the tree, written like [dotfiles] entries and applied only while the group is selected. A whole-file entry is keyed by its target path and cut out of the walk; a block, line, or merge edit is keyed by the path of the file it edits, then \"/\" and an id. A missing source is found under the root at the entry's path inside the group's target, and a relative source starts at the root; an entry outside the group's target needs a source",
             "additionalProperties": {
-              "description": "an entry for a path inside the group's target: a whole-file entry's source path, or a table as in [dotfiles] for a whole-file entry or a block, line, or merge edit",
+              "description": "an entry of a group: a whole-file entry's source path, or a table as in [dotfiles] for a whole-file entry or a block, line, or merge edit",
               "oneOf": [
                 {
                   "type": "string",
@@ -7838,7 +8170,7 @@
                     },
                     "mode": {
                       "type": "string",
-                      "description": "how to apply a whole-file source to the target; omitted uses the group's mode. \"absent\" removes a file or symlink at the target and takes no source. \"track\" saves the file's history where it is, and \"track-local\" saves it in this machine's local-only history, which is never shared",
+                      "description": "how to apply a whole-file source to the target; omitted uses the group's mode. \"absent\" removes a file or symlink at the target and takes no source. \"track\" saves the file's history where it is, and \"track-local\" saves it in this machine's local-only history, which is never shared. \"fnox\" writes the file fnox stores for the target (`fnox set --file`) with mode 0600 and takes no source",
                       "anyOf": [
                         {
                           "enum": [
@@ -7848,7 +8180,8 @@
                             "template",
                             "absent",
                             "track",
-                            "track-local"
+                            "track-local",
+                            "fnox"
                           ]
                         },
                         {
@@ -7889,6 +8222,10 @@
                       "type": "boolean",
                       "description": "symlink-each and directory copy only: deploy each source path component named \"dot-<name>\" as \".<name>\", like GNU Stow's --dotfiles; exclude still matches source names",
                       "default": false
+                    },
+                    "main_checkout": {
+                      "type": "boolean",
+                      "description": "symlink and symlink-each only: when the source is inside a linked Git worktree, link to the same path in the repository's main checkout instead, so the link keeps working after the worktree is removed; the source must exist there"
                     },
                     "relative": {
                       "type": "boolean",
@@ -7992,7 +8329,7 @@
                       "description": "comment prefix for edit marker lines; inferred from the file extension when omitted"
                     },
                     "merge": {
-                      "description": "edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, or YAML target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
+                      "description": "edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
                       "oneOf": [
                         {
                           "type": "boolean"
@@ -8004,10 +8341,10 @@
                     },
                     "format": {
                       "type": "string",
-                      "description": "merge only: the format of the target and source when the target's extension doesn't name it, such as \"jsonc\" for VS Code's settings.json",
+                      "description": "merge only: the format of the target and source when the target's extension doesn't name it, such as \"jsonc\" for VS Code's settings.json or \"ini\" for an extensionless INI file",
                       "anyOf": [
                         {
-                          "enum": ["json", "jsonc", "toml", "yaml"]
+                          "enum": ["json", "jsonc", "toml", "yaml", "ini"]
                         },
                         {
                           "type": "string"
@@ -8040,6 +8377,7 @@
                           "remove_empty": false,
                           "create_if_missing": false,
                           "relative": false,
+                          "main_checkout": false,
                           "dot_prefix": false,
                           "group": false,
                           "depends": false,
@@ -8399,6 +8737,9 @@
                           "relative": {
                             "const": false
                           },
+                          "main_checkout": {
+                            "const": false
+                          },
                           "encrypt": {
                             "const": false
                           },
@@ -8427,6 +8768,34 @@
                           }
                         }
                       }
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "main_checkout": {
+                              "const": false
+                            }
+                          }
+                        },
+                        {
+                          "properties": {
+                            "mode": {
+                              "enum": ["symlink", "symlink-each"]
+                            }
+                          },
+                          "required": ["mode"]
+                        },
+                        {
+                          "properties": {
+                            "mode": false,
+                            "content": false,
+                            "permissions": false,
+                            "block": false,
+                            "line": false
+                          }
+                        }
+                      ]
                     }
                   ],
                   "anyOf": [
@@ -8450,8 +8819,7 @@
               ]
             }
           }
-        },
-        "required": ["root"]
+        }
       },
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_.-]+$"
@@ -8480,6 +8848,14 @@
                 "type": "string",
                 "description": "inline file content; cannot be combined with source"
               },
+              "block": {
+                "type": "string",
+                "description": "block content kept between marker comments named by id, in a file mise does not own; the rest of the file is left alone, a missing file is created with just the block, and the block is appended when its markers are absent. Cannot be combined with source or content, and needs id"
+              },
+              "id": {
+                "type": "string",
+                "description": "names the block's marker comments, as in \"# >>> mise:<id> >>>\"; required with block"
+              },
               "owner": {
                 "type": "string",
                 "description": "user that should own the file; left as it is when unset"
@@ -8490,7 +8866,7 @@
               },
               "mode": {
                 "type": "string",
-                "description": "octal permissions such as \"0640\"; defaults to \"0644\" for a file with source or content, otherwise left as it is"
+                "description": "octal permissions such as \"0640\"; defaults to \"0644\" for a file with source or content, or one a block creates, otherwise left as it is"
               },
               "template": {
                 "type": "boolean",
@@ -8522,6 +8898,10 @@
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                 "$ref": "#/$defs/os_filter"
+              },
+              "permissions": {
+                "type": "string",
+                "description": "the same as mode, under the name [dotfiles] uses; set only one of the two"
               }
             },
             "allOf": [
@@ -8547,7 +8927,45 @@
                 }
               },
               {
-                "$comment": "A present file without source or content manages only its permissions: it must declare some, and cannot be templated or replaced.",
+                "$comment": "A block edits one marked region of a file mise does not own: it needs an id, takes its body from block alone, and is never removed or replaced.",
+                "if": {
+                  "required": ["block"]
+                },
+                "then": {
+                  "required": ["id"],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["source"]
+                      },
+                      {
+                        "required": ["content"]
+                      }
+                    ]
+                  },
+                  "properties": {
+                    "state": {
+                      "const": "present"
+                    },
+                    "replace": {
+                      "const": false
+                    },
+                    "remove_empty": {
+                      "const": false
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["id"]
+                },
+                "then": {
+                  "required": ["block"]
+                }
+              },
+              {
+                "$comment": "A present file without source, content or block manages only its permissions: it must declare some, and cannot be templated or replaced.",
                 "if": {
                   "properties": {
                     "state": {
@@ -8561,6 +8979,9 @@
                       },
                       {
                         "required": ["content"]
+                      },
+                      {
+                        "required": ["block"]
                       }
                     ]
                   }
@@ -8569,6 +8990,9 @@
                   "anyOf": [
                     {
                       "required": ["mode"]
+                    },
+                    {
+                      "required": ["permissions"]
                     },
                     {
                       "required": ["owner"]
@@ -8585,6 +9009,11 @@
                       "const": false
                     }
                   }
+                }
+              },
+              {
+                "not": {
+                  "required": ["mode", "permissions"]
                 }
               }
             ],
@@ -8639,8 +9068,19 @@
               "os": {
                 "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                 "$ref": "#/$defs/os_filter"
+              },
+              "permissions": {
+                "type": "string",
+                "description": "the same as mode, under the name [dotfiles] uses; set only one of the two"
               }
             },
+            "allOf": [
+              {
+                "not": {
+                  "required": ["mode", "permissions"]
+                }
+              }
+            ],
             "additionalProperties": false
           }
         },
@@ -8696,6 +9136,11 @@
               "items": {
                 "type": "string"
               }
+            },
+            "vars": {
+              "type": "object",
+              "description": "default values for `{{ bootstrap.host.vars }}` on the hosts declared in this file; a host's\nown `vars` replace them key by key",
+              "additionalProperties": true
             },
             "hosts": {
               "type": "object",
@@ -8765,6 +9210,11 @@
                       "type": "string"
                     }
                   },
+                  "vars": {
+                    "type": "object",
+                    "description": "values the host's bootstrap templates read as `{{ bootstrap.host.vars.<name> }}`; they are\nsent to the host, so do not put secrets here",
+                    "additionalProperties": true
+                  },
                   "install_mise": {
                     "description": "install the provisioned mise on this host instead of only staging it",
                     "$ref": "#/$defs/bootstrap_remote_install_mise"
@@ -8798,8 +9248,8 @@
             "properties": {
               "state": {
                 "type": "string",
-                "description": "running or stopped; absent removes a user service's definition (user scope only)",
-                "enum": ["running", "stopped", "absent"],
+                "description": "running or stopped; absent removes a user service's definition (user scope only); unchanged sets enabled without starting or stopping the unit (system services and existing user units only)",
+                "enum": ["running", "stopped", "absent", "unchanged"],
                 "default": "running"
               },
               "enabled": {
@@ -9018,7 +9468,7 @@
         },
         "packages": {
           "type": "object",
-          "description": "system packages to install with `mise bootstrap packages apply`, keyed by \"manager:package\" (e.g. \"apt:libssl-dev\", \"brew:postgresql@17\", \"dnf:openssl-devel\", \"pacman:base-devel\")",
+          "description": "system packages to install with `mise bootstrap packages apply`, keyed by \"manager:package\", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. \"apt:libssl-dev\", \"brew:postgresql@17\", \"dnf:openssl-devel\", \"pacman:base-devel\")",
           "additionalProperties": {
             "oneOf": [
               {
@@ -9094,6 +9544,12 @@
                     "minLength": 1,
                     "pattern": ".*\\S.*"
                   },
+                  "cask": {
+                    "type": "string",
+                    "description": "macos-app only: official Homebrew cask whose current version, download, checksum and app to install, e.g. figma; the cask must install only app bundles. Cannot be combined with url, sha256, artifact, or a version pin",
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9_+@-][a-z0-9._+@-]*$"
+                  },
                   "channel": {
                     "type": "string",
                     "description": "snap only: channel to install from and track, e.g. latest/stable or 22/edge",
@@ -9105,19 +9561,48 @@
                   },
                   "state": {
                     "type": "string",
-                    "description": "desired package state; pacman, scoop, snap, and zypper support absent",
+                    "description": "desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",
                     "enum": ["present", "absent"],
                     "default": "present"
+                  },
+                  "names": {
+                    "type": "object",
+                    "description": "package names per manager for a key without a manager prefix, e.g. { apt = \"libssl-dev\", dnf = \"openssl-devel\" }; a manager not listed uses the key as the name",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
                   }
                 },
                 "dependentRequired": {
                   "url": ["sha256", "artifact", "version"]
+                },
+                "dependentSchemas": {
+                  "cask": {
+                    "properties": {
+                      "version": {
+                        "const": "latest"
+                      }
+                    },
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": ["url"]
+                        },
+                        {
+                          "required": ["sha256"]
+                        },
+                        {
+                          "required": ["artifact"]
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             ]
           },
           "propertyNames": {
-            "pattern": "^[A-Za-z0-9_-]+:.+$"
+            "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
           }
         },
         "repos": {
@@ -9163,24 +9648,33 @@
           "type": "object",
           "description": "macOS-specific bootstrap config",
           "properties": {
+            "command_line_tools": {
+              "type": "boolean",
+              "description": "install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`"
+            },
             "dock": {
-              "$ref": "#/$defs/bootstrap_macos_dock"
+              "$ref": "#/$defs/bootstrap_macos_dock",
+              "deprecated": true
             },
             "finder": {
-              "$ref": "#/$defs/bootstrap_macos_finder"
+              "$ref": "#/$defs/bootstrap_macos_finder",
+              "deprecated": true
             },
             "keyboard": {
-              "$ref": "#/$defs/bootstrap_macos_keyboard"
+              "$ref": "#/$defs/bootstrap_macos_keyboard",
+              "deprecated": true
             },
             "trackpad": {
-              "$ref": "#/$defs/bootstrap_macos_trackpad"
+              "$ref": "#/$defs/bootstrap_macos_trackpad",
+              "deprecated": true
             },
             "defaults": {
-              "$ref": "#/$defs/bootstrap_macos_defaults"
+              "$ref": "#/$defs/bootstrap_macos_defaults",
+              "deprecated": true
             },
             "defaults_entries": {
               "type": "array",
-              "description": "Explicit macOS preferences with a selectable host scope",
+              "description": "deprecated: use [[bootstrap.settings.macos.defaults_entries]]",
               "items": {
                 "type": "object",
                 "properties": {
@@ -9229,7 +9723,68 @@
                 },
                 "additionalProperties": false,
                 "required": ["domain", "key", "value"]
-              }
+              },
+              "deprecated": true
+            },
+            "firewall": {
+              "type": "object",
+              "description": "macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`",
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "description": "turn the Application Firewall on or off",
+                  "enum": ["enabled", "disabled"],
+                  "default": "enabled"
+                },
+                "block_all": {
+                  "type": "boolean",
+                  "description": "block all incoming connections except basic internet services such as DHCP and Bonjour; this also blocks sharing services such as Remote Login (SSH); unset leaves it as it is"
+                },
+                "stealth_mode": {
+                  "type": "boolean",
+                  "description": "stealth mode: do not answer ping or connection attempts to closed ports; unset leaves it as it is"
+                },
+                "allow_signed": {
+                  "type": "boolean",
+                  "description": "automatically allow built-in signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_signed_downloaded": {
+                  "type": "boolean",
+                  "description": "automatically allow downloaded signed software to receive incoming connections; unset leaves it as it is"
+                },
+                "allow_lockout": {
+                  "type": "boolean",
+                  "description": "apply settings that block incoming SSH over an SSH session",
+                  "default": false
+                },
+                "apps": {
+                  "type": "object",
+                  "description": "applications keyed by absolute path (~/ is the user's home): allow, block, or absent to remove from the firewall's list; applications not listed are left alone",
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "description": "allow incoming connections to the application",
+                        "const": "allow"
+                      },
+                      {
+                        "type": "string",
+                        "description": "block incoming connections to the application",
+                        "const": "block"
+                      },
+                      {
+                        "type": "string",
+                        "description": "remove the application from the firewall's list",
+                        "const": "absent"
+                      }
+                    ]
+                  },
+                  "propertyNames": {
+                    "pattern": "^(/|~/)"
+                  }
+                }
+              },
+              "additionalProperties": false
             },
             "launchd": {
               "type": "object",
@@ -9353,9 +9908,186 @@
                         "type": "string",
                         "description": "write StandardErrorPath"
                       },
+                      "soft_resource_limits": {
+                        "description": "write SoftResourceLimits, the resource limits the program starts with and may raise up to the hard limits",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
+                      "hard_resource_limits": {
+                        "description": "write HardResourceLimits, the ceilings the program cannot raise its soft limits above",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
                       "kickstart": {
                         "type": "boolean",
-                        "description": "run `launchctl kickstart -k` after loading the agent",
+                        "description": "run `launchctl kickstart` after loading the job",
+                        "default": false
+                      }
+                    },
+                    "required": ["program"],
+                    "not": {
+                      "required": ["keep_alive", "keep_alive_on_failure"],
+                      "properties": {
+                        "keep_alive": {
+                          "const": true
+                        },
+                        "keep_alive_on_failure": {
+                          "const": true
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z0-9._-]+$"
+                  }
+                },
+                "daemons": {
+                  "type": "object",
+                  "description": "macOS system LaunchDaemons to write and load with `mise bootstrap macos launchd-daemons apply`",
+                  "additionalProperties": {
+                    "type": "object",
+                    "description": "macOS LaunchDaemon written to /Library/LaunchDaemons/dev.mise.<name>.plist (root:wheel, 0644) and loaded into the system domain; it runs at boot without a login",
+                    "properties": {
+                      "user": {
+                        "type": "string",
+                        "description": "write UserName, the account the daemon runs as; root when unset",
+                        "minLength": 1
+                      },
+                      "group": {
+                        "type": "string",
+                        "description": "write GroupName, the group the daemon runs as; the user's primary group when unset",
+                        "minLength": 1
+                      },
+                      "requires_paths": {
+                        "type": "array",
+                        "description": "absolute paths that must all exist before mise installs and loads the daemon; until then it is reported as waiting and left alone, so a daemon whose program is not installed yet does not crash-loop",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|\\{[{%])"
+                        }
+                      },
+                      "program": {
+                        "type": "string",
+                        "description": "program path for ProgramArguments[0]",
+                        "minLength": 1,
+                        "pattern": ".*\\S.*"
+                      },
+                      "args": {
+                        "type": "array",
+                        "description": "additional ProgramArguments entries",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "run_at_load": {
+                        "type": "boolean",
+                        "description": "write RunAtLoad",
+                        "default": false
+                      },
+                      "keep_alive": {
+                        "type": "boolean",
+                        "description": "write KeepAlive",
+                        "default": false
+                      },
+                      "keep_alive_on_failure": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                        "default": false
+                      },
+                      "start_interval": {
+                        "type": "integer",
+                        "description": "write StartInterval in seconds",
+                        "minimum": 0
+                      },
+                      "throttle_interval": {
+                        "type": "integer",
+                        "description": "write ThrottleInterval in seconds",
+                        "minimum": 0
+                      },
+                      "nice": {
+                        "type": "integer",
+                        "description": "write Nice, the niceness of the process, from -20 to 20",
+                        "minimum": -20,
+                        "maximum": 20
+                      },
+                      "process_type": {
+                        "type": "string",
+                        "description": "write ProcessType, the scheduling band launchd runs the job in",
+                        "enum": [
+                          "Background",
+                          "Standard",
+                          "Adaptive",
+                          "Interactive"
+                        ]
+                      },
+                      "start_calendar_interval": {
+                        "description": "write one or more StartCalendarInterval schedules",
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/launchd_calendar_interval"
+                          },
+                          {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "$ref": "#/$defs/launchd_calendar_interval"
+                            }
+                          }
+                        ]
+                      },
+                      "queue_directories": {
+                        "type": "array",
+                        "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^(?:/|~$|~/|\\{[{%])"
+                        }
+                      },
+                      "launch_events": {
+                        "type": "object",
+                        "description": "write LaunchEvents, keyed by event stream, then event name, with launchd's case-sensitive property names",
+                        "additionalProperties": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "$ref": "#/$defs/macos_defaults_value"
+                            }
+                          }
+                        }
+                      },
+                      "environment": {
+                        "type": "object",
+                        "description": "environment variables for EnvironmentVariables",
+                        "additionalProperties": {
+                          "type": "string",
+                          "description": "value of the environment variable"
+                        }
+                      },
+                      "working_directory": {
+                        "type": "string",
+                        "description": "write WorkingDirectory"
+                      },
+                      "stdout_path": {
+                        "type": "string",
+                        "description": "write StandardOutPath"
+                      },
+                      "stderr_path": {
+                        "type": "string",
+                        "description": "write StandardErrorPath"
+                      },
+                      "soft_resource_limits": {
+                        "description": "write SoftResourceLimits, the resource limits the program starts with and may raise up to the hard limits",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
+                      "hard_resource_limits": {
+                        "description": "write HardResourceLimits, the ceilings the program cannot raise its soft limits above",
+                        "$ref": "#/$defs/launchd_resource_limits"
+                      },
+                      "kickstart": {
+                        "type": "boolean",
+                        "description": "run `launchctl kickstart` after loading the job",
                         "default": false
                       }
                     },
@@ -9382,7 +10114,7 @@
             },
             "login_items": {
               "type": "object",
-              "description": "applications to open at login (System Settings > General > Login Items & Extensions)",
+              "description": "deprecated: use [bootstrap.settings.macos.login_items]",
               "properties": {
                 "apps": {
                   "type": "array",
@@ -9396,6 +10128,7 @@
                   "description": "also remove login items that are not declared (default: false, so apps that register themselves are left alone)"
                 }
               },
+              "deprecated": true,
               "additionalProperties": false
             }
           },
@@ -10025,7 +10758,7 @@
         },
         "groups": {
           "type": "object",
-          "description": "[experimental] Linux groups that bootstrap creates or removes, keyed by group name",
+          "description": "Linux groups that bootstrap creates or removes, keyed by group name",
           "additionalProperties": {
             "type": "object",
             "description": "local Linux group that bootstrap creates, updates, or removes",
@@ -10075,7 +10808,7 @@
         },
         "users": {
           "type": "object",
-          "description": "[experimental] Linux users that bootstrap creates or removes, keyed by user name",
+          "description": "Linux users that bootstrap creates or removes, keyed by user name",
           "additionalProperties": {
             "type": "object",
             "description": "local Linux user that bootstrap creates, updates, or removes",
@@ -10226,13 +10959,223 @@
             "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$",
             "maxLength": 32
           }
+        },
+        "tools": {
+          "type": "object",
+          "description": "tools that mise bootstrap installs as another account, keyed by account name",
+          "additionalProperties": {
+            "type": "object",
+            "description": "tools that mise bootstrap installs as another account, with that account's home and environment",
+            "additionalProperties": false,
+            "properties": {
+              "tools": {
+                "type": "object",
+                "description": "tools to install for the account, keyed by tool name (options in brackets, as in \"rust[profile=minimal]\"); each value is a version or a list of versions",
+                "additionalProperties": {
+                  "description": "a version, or a list of versions",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "description": "a version, such as \"1.91.1\", \"stable\" or \"latest\""
+                    },
+                    {
+                      "type": "array",
+                      "description": "several versions to install side by side",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "minLength": 1
+                }
+              },
+              "env": {
+                "type": "object",
+                "description": "environment variables the install runs with, such as CARGO_HOME, RUSTUP_HOME or MISE_DATA_DIR; HOME, USER and LOGNAME come from the account and cannot be set, and SHELL (default /bin/sh) and PATH (default: a system path) can be",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            }
+          },
+          "propertyNames": {
+            "description": "the name of an account on this machine",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$"
+          }
+        },
+        "settings": {
+          "type": "object",
+          "description": "settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          },
+          "properties": {
+            "macos": {
+              "type": "object",
+              "description": "macOS preferences, written the way `defaults write` writes them; `macos` is built in, not a plugin",
+              "properties": {
+                "dock": {
+                  "description": "Dock preferences (com.apple.dock)",
+                  "$ref": "#/$defs/bootstrap_macos_dock"
+                },
+                "finder": {
+                  "description": "Finder preferences (com.apple.finder)",
+                  "$ref": "#/$defs/bootstrap_macos_finder"
+                },
+                "keyboard": {
+                  "description": "keyboard preferences",
+                  "$ref": "#/$defs/bootstrap_macos_keyboard"
+                },
+                "trackpad": {
+                  "description": "trackpad preferences",
+                  "$ref": "#/$defs/bootstrap_macos_trackpad"
+                },
+                "defaults": {
+                  "description": "any preference, by domain and key",
+                  "$ref": "#/$defs/bootstrap_macos_defaults"
+                },
+                "defaults_entries": {
+                  "type": "array",
+                  "description": "Explicit macOS preferences with a selectable host scope",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "domain": {
+                        "type": "string",
+                        "description": "preferences domain, such as \"com.apple.dock\" or \"NSGlobalDomain\"; -g and -globalDomain mean NSGlobalDomain"
+                      },
+                      "key": {
+                        "type": "string",
+                        "description": "preference key within the domain"
+                      },
+                      "host": {
+                        "type": "string",
+                        "description": "any writes the preference for every host; current writes it for this machine only, like defaults -currentHost",
+                        "enum": ["any", "current"],
+                        "default": "any"
+                      },
+                      "path": {
+                        "type": "array",
+                        "description": "Dictionary keys below the preference key; omitted to replace the whole value",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1
+                      },
+                      "value": {
+                        "description": "desired value, written with the matching property list type; replaces the selected value in full",
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array"
+                          },
+                          {
+                            "type": "object"
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": ["domain", "key", "value"]
+                  }
+                },
+                "login_items": {
+                  "type": "object",
+                  "description": "applications to open at login (System Settings > General > Login Items & Extensions)",
+                  "properties": {
+                    "apps": {
+                      "type": "array",
+                      "description": "application bundles to open at login: absolute or `~/` paths ending in `.app`",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "exclusive": {
+                      "type": "boolean",
+                      "description": "also remove login items that are not declared (default: false, so apps that register themselves are left alone)"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "spotlight": {
+                  "type": "object",
+                  "description": "Spotlight, the machine-wide search index; set with sudo",
+                  "properties": {
+                    "indexing": {
+                      "type": "boolean",
+                      "description": "whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "git": {
+              "type": "object",
+              "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9-]+$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "description": "a Git section, such as user",
+                "patternProperties": {
+                  "^[A-Za-z][A-Za-z0-9-]*$": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/bootstrap_git_value"
+                      },
+                      {
+                        "type": "object",
+                        "description": "a Git subsection, such as url.\"git@github.com:\"",
+                        "propertyNames": {
+                          "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                        },
+                        "additionalProperties": {
+                          "$ref": "#/$defs/bootstrap_git_value"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "description": "a Git subsection, such as url.\"git@github.com:\"",
+                  "propertyNames": {
+                    "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/$defs/bootstrap_git_value"
+                  }
+                }
+              }
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "description": "[experimental] settings for the bootstrap settings plugin of this name"
+          }
         }
       },
       "additionalProperties": false
     },
     "history": {
       "type": "object",
-      "description": "dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/history.html)",
+      "description": "dotfiles history: what is never captured, reload commands, and the setup repository (https://mise.jdx.dev/dotfiles/history.html)",
       "properties": {
         "encryption": {
           "type": "object",
@@ -10259,6 +11202,10 @@
           "type": "string",
           "description": "email used for history commit authors and committers; {hostname} expands to this machine's hostname"
         },
+        "git_name": {
+          "type": "string",
+          "description": "name used for history commit authors and committers; {hostname} expands to this machine's hostname"
+        },
         "machine": {
           "type": "string",
           "description": "this machine's name in per-machine streams (variants = [{ machine = true }]) instead of the name generated with the history store",
@@ -10274,7 +11221,7 @@
         },
         "origin": {
           "type": "object",
-          "description": "the setup repository this machine publishes to and fetches from; machine-local, written by `mise bootstrap dotfiles origin set`",
+          "description": "the setup repository this machine publishes to and fetches from; machine-local, written by `mise dot origin set`",
           "additionalProperties": false,
           "properties": {
             "url": {
@@ -10355,20 +11302,6 @@
             },
             {
               "$ref": "#/$defs/tool_forgejo"
-            }
-          ]
-        },
-        "^ubi:": {
-          "description": "a tool installed with the ubi backend",
-          "oneOf": [
-            {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/tool_ubi"
-              }
-            },
-            {
-              "$ref": "#/$defs/tool_ubi"
             }
           ]
         },
@@ -10527,7 +11460,7 @@
           ]
         },
         "^spinel:": {
-          "description": "a tool installed with the spinel backend",
+          "description": "[experimental] a tool installed with the spinel backend",
           "oneOf": [
             {
               "type": "array",
@@ -10636,7 +11569,7 @@
     },
     "daemons": {
       "type": "object",
-      "description": "Experimental project daemons: custom pitchfork commands or managed presets.",
+      "description": "[experimental] Project daemons: custom pitchfork commands or managed presets.",
       "additionalProperties": {
         "description": "A daemon: a version request for the preset of the same name, or a table describing a custom command, task, preset, another project's daemon, or a shared provider.",
         "oneOf": [
@@ -10669,8 +11602,61 @@
                     "not": {
                       "required": ["auto"]
                     }
+                  },
+                  {
+                    "type": "array",
+                    "description": "Ports the daemon is expected to listen on, forwarded to pitchfork verbatim.",
+                    "items": {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 0
+                    }
                   }
                 ]
+              },
+              "ports": {
+                "type": "object",
+                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "additionalProperties": {
+                  "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 1
+                    },
+                    {
+                      "type": "object",
+                      "description": "Offset a base port by the same worktree slot the daemon's `port = \"auto\"` uses.",
+                      "additionalProperties": false,
+                      "properties": {
+                        "auto": {
+                          "description": "Enable per-worktree allocation of this named port.",
+                          "const": true
+                        },
+                        "base": {
+                          "type": "integer",
+                          "description": "Port used by the primary checkout.",
+                          "minimum": 1,
+                          "maximum": 65535
+                        },
+                        "stride": {
+                          "type": "integer",
+                          "description": "Distance between consecutive worktree slots. Defaults to 1.",
+                          "minimum": 1,
+                          "maximum": 65535
+                        }
+                      },
+                      "required": ["auto", "base"]
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime"]
+                  }
+                }
               },
               "proxy": {
                 "$ref": "#/$defs/daemon_proxy"
@@ -10680,6 +11666,10 @@
               },
               "proxy_idle_timeout": {
                 "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "url": {
+                "type": "string",
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               }
             },
             "required": ["run"],
@@ -10727,6 +11717,77 @@
               "init": {
                 "$ref": "#/$defs/daemon_init"
               },
+              "mise": {
+                "type": "boolean",
+                "description": "false runs the daemon's setup steps and probes without the project's tool environment; the task itself always runs through `mise run`."
+              },
+              "port": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/daemon_port"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Pitchfork's structured port configuration, forwarded verbatim.",
+                    "not": {
+                      "required": ["auto"]
+                    }
+                  },
+                  {
+                    "type": "array",
+                    "description": "Ports the daemon is expected to listen on, forwarded to pitchfork verbatim.",
+                    "items": {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 0
+                    }
+                  }
+                ]
+              },
+              "ports": {
+                "type": "object",
+                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "additionalProperties": {
+                  "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "maximum": 65535,
+                      "minimum": 1
+                    },
+                    {
+                      "type": "object",
+                      "description": "Offset a base port by the same worktree slot the daemon's `port = \"auto\"` uses.",
+                      "additionalProperties": false,
+                      "properties": {
+                        "auto": {
+                          "description": "Enable per-worktree allocation of this named port.",
+                          "const": true
+                        },
+                        "base": {
+                          "type": "integer",
+                          "description": "Port used by the primary checkout.",
+                          "minimum": 1,
+                          "maximum": 65535
+                        },
+                        "stride": {
+                          "type": "integer",
+                          "description": "Distance between consecutive worktree slots. Defaults to 1.",
+                          "minimum": 1,
+                          "maximum": 65535
+                        }
+                      },
+                      "required": ["auto", "base"]
+                    }
+                  ]
+                },
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "not": {
+                    "enum": ["port", "container", "runtime"]
+                  }
+                }
+              },
               "proxy": {
                 "$ref": "#/$defs/daemon_proxy"
               },
@@ -10735,6 +11796,10 @@
               },
               "proxy_idle_timeout": {
                 "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "url": {
+                "type": "string",
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               }
             },
             "required": ["task"],
@@ -10778,6 +11843,10 @@
               "version": {
                 "type": "string",
                 "description": "Version request for the preset's tool."
+              },
+              "tool": {
+                "type": "string",
+                "description": "Tool to install the server from, in place of the preset's default."
               },
               "port": {
                 "$ref": "#/$defs/daemon_port"
@@ -10990,6 +12059,10 @@
               },
               "proxy_idle_timeout": {
                 "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "url": {
+                "type": "string",
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               }
             },
             "required": ["image"],
@@ -11057,7 +12130,7 @@
     },
     "daemon_providers": {
       "type": "object",
-      "description": "Experimental shared servers owned by the user. Only allowed in global configuration.",
+      "description": "[experimental] Shared servers owned by the user. Only allowed in global configuration.",
       "additionalProperties": {
         "type": "object",
         "description": "A PostgreSQL, CockroachDB or NATS server that every checkout shares, with a separate database or NATS account for each.",
@@ -11134,7 +12207,7 @@
     },
     "daemons_settings": {
       "type": "object",
-      "description": "Experimental project-wide daemon options.",
+      "description": "[experimental] Project-wide daemon options.",
       "additionalProperties": false,
       "properties": {
         "namespace": {
@@ -11150,7 +12223,7 @@
     },
     "daemon_groups": {
       "type": "object",
-      "description": "Experimental named groups of project daemons. Members are daemon names or other group names declared in the same project.",
+      "description": "[experimental] Named groups of project daemons. Members are daemon names or other group names declared in the same project.",
       "additionalProperties": {
         "oneOf": [
           {

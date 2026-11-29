@@ -41,7 +41,7 @@ use mise_util::file;
 use mise_util::hash::{hash_sha256_to_str, hash_to_str};
 use mise_util::path::PathExt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum FileMode {
     /// symlink the target to the source — a file or the directory itself
     Symlink,
@@ -70,7 +70,7 @@ pub enum FileMode {
     Fnox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum FileManifest {
     Git,
 }
@@ -528,6 +528,10 @@ pub(crate) struct FileTomlTable {
     /// `dotfiles.relative_symlinks`
     #[serde(default)]
     pub(crate) relative: Option<bool>,
+    /// symlink modes only: link a source inside a linked Git worktree at
+    /// the same path in the repository's main checkout
+    #[serde(default)]
+    pub(crate) main_checkout: Option<bool>,
     /// the dotfile group this entry belongs to, selected with
     /// `[bootstrap] dotfile_groups`
     #[serde(default)]
@@ -752,11 +756,11 @@ pub fn composed_files_from_config(config: &Config) -> Result<Vec<FileRequest>> {
                 .collect_vec()
         })
         .collect_vec();
+    let declared = maps
+        .iter()
+        .flat_map(crate::dotfile_groups::declared_names)
+        .collect::<HashSet<_>>();
     if let Some(selection) = &selection {
-        let declared = maps
-            .iter()
-            .flat_map(crate::dotfile_groups::declared_names)
-            .collect::<HashSet<_>>();
         let implicit = crate::dotfile_groups::implicit_group_requests(
             &config.config_files(),
             selection,
@@ -805,8 +809,8 @@ pub fn composed_files_from_config(config: &Config) -> Result<Vec<FileRequest>> {
     }
     let mut requests = composed.into_values().flatten().collect::<Vec<_>>();
     if let Some(selection) = &selection {
-        let declared = requests.iter().chain(&deselected).cloned().collect_vec();
-        crate::dotfile_groups::warn_unknown_selection(selection, &declared);
+        let grouped = requests.iter().chain(&deselected).cloned().collect_vec();
+        crate::dotfile_groups::warn_unknown_selection(selection, &grouped, &declared);
     }
     requests.extend(deselected);
     Ok(requests)
@@ -1098,11 +1102,14 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                         .iter()
                         .any(|key| table.contains_key(*key))
                 }) {
-                    for key in ["permissions", "relative", "dot_prefix", "group", "depends"] {
-                        if table.contains_key(key) {
-                            bail!(
-                                "dotfile {target}: {key} applies to whole-file entries, not block or line edits"
-                            );
+                    // a merge is checked against its own, narrower list below
+                    if !table.contains_key("merge") {
+                        for key in crate::edits::WHOLE_FILE_KEYS {
+                            if table.contains_key(key) {
+                                bail!(
+                                    "dotfile {target}: {key} applies to whole-file entries, not block or line edits"
+                                );
+                            }
                         }
                     }
                     if table.contains_key("merge") {
@@ -1132,6 +1139,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                             | "create_if_missing"
                             | "dot_prefix"
                             | "relative"
+                            | "main_checkout"
                             | "group"
                             | "depends"
                     ) {
@@ -1161,6 +1169,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                     create_if_missing,
                     dot_prefix,
                     relative,
+                    main_checkout,
                     group,
                     depends,
                     ..
@@ -1303,6 +1312,15 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                         "dotfile {target}: relative requires mode = \"symlink\" or \"symlink-each\""
                     );
                 }
+                if main_checkout == Some(true)
+                    && (content.is_some()
+                        || permissions_only
+                        || !matches!(mode, FileMode::Symlink | FileMode::SymlinkEach))
+                {
+                    bail!(
+                        "dotfile {target}: main_checkout requires mode = \"symlink\" or \"symlink-each\""
+                    );
+                }
                 if !matches!(mode, FileMode::Track | FileMode::Absent | FileMode::Fnox)
                     && !permissions_only
                     && source.is_none()
@@ -1407,6 +1425,7 @@ fn files_from_config_files_with_tracking_roots(
         };
         if let Some(dotfiles) = cf.dotfiles_config() {
             for (key, value) in dotfiles.0 {
+                warn_unknown_entry_keys("[dotfiles]", &key, &value);
                 if is_track_value(&value) {
                     continue;
                 }
@@ -1489,6 +1508,27 @@ fn parse_dotfiles_entry(target: &str, value: toml::Value, config: &Path) -> Opti
     parse_file_entry(target, value, config)
 }
 
+/// Warn about the keys of a dotfile entry table that neither the whole-file
+/// nor the edit parser reads. Each takes the keys it knows and drops the
+/// rest, so a guessed key such as `env` would otherwise look like it works.
+/// `section` names the table the entry is in, such as `[dotfiles]`.
+pub(crate) fn warn_unknown_entry_keys(section: &str, target: &str, value: &toml::Value) {
+    use mise_config::de::struct_fields;
+    let Some(table) = value.as_table() else {
+        return;
+    };
+    let known = || {
+        struct_fields::<FileTomlTable>()
+            .iter()
+            .chain(struct_fields::<crate::edits::EditTomlTable>())
+    };
+    for key in table.keys() {
+        if !known().any(|known| known == key) {
+            warn_once!("{section}.\"{target}\": unknown key {key:?}, ignoring it");
+        }
+    }
+}
+
 const GROUP_KEY_IN_DOTFILES: &str =
     "[dotfiles] entries take no group; declare the entry under [dotfile_groups.<name>.entries]";
 
@@ -1563,6 +1603,15 @@ fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileToml
         // a merge is an edit of a structured file, whatever else the table says;
         // the edit parser accepts it or says why not
         toml::Value::Table(table) if table.contains_key("merge") => return None,
+        // a block or line edit is never a whole-file entry; the edit parser
+        // refuses the whole-file keys it carries instead of this one claiming it
+        toml::Value::Table(table)
+            if crate::edits::EDIT_KEYS
+                .iter()
+                .any(|key| table.contains_key(*key)) =>
+        {
+            return None;
+        }
         toml::Value::Table(table)
             if table.is_empty()
                 || table.contains_key("mode")
@@ -1580,6 +1629,7 @@ fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileToml
                     || table.contains_key("content")
                     || table.contains_key("permissions")
                     || table.contains_key("relative")
+                    || table.contains_key("main_checkout")
                     || table.contains_key("dot_prefix")
                     || table.contains_key("group")
                     || table.contains_key("depends"))
@@ -1620,6 +1670,7 @@ pub(crate) fn merge_group_entry(
 pub(crate) fn merge_group_toml_entry(
     target_raw: String,
     value: toml::Value,
+    group_target: &Path,
     base: &Path,
     origin: &ResourceOrigin,
     merged: &mut IndexMap<(PathBuf, bool), FileRequest>,
@@ -1627,8 +1678,65 @@ pub(crate) fn merge_group_toml_entry(
     let Some(entry) = parse_file_entry(&target_raw, value, &origin.config) else {
         bail!("entries.{target_raw:?}: not a valid whole-file entry");
     };
+    // a variant may deploy elsewhere, but never over the tree as a whole. The
+    // target is compared as it deploys, so a template is rendered first; one
+    // that does not render is reported when its variant is selected.
+    if let FileTomlEntry::Table(table) = &entry {
+        for variant_target in table
+            .variants
+            .iter()
+            .flatten()
+            .filter_map(|variant| variant.target.as_deref())
+        {
+            if let Ok(rendered) = render_variant_target(variant_target, origin)
+                && group_target.starts_with(resolve_target_arg(&rendered))
+            {
+                bail!(
+                    "entries.{target_raw:?}: variant target {variant_target:?} must not be the group's target or a directory that contains it"
+                );
+            }
+        }
+    }
     merge_file_entry(target_raw, entry, base, origin, merged);
     Ok(())
+}
+
+/// `main_checkout = true`: a source inside a linked Git worktree is linked at
+/// the same path in the repository's main checkout, so the link still works
+/// after the worktree is removed. None leaves any other source as it is.
+fn main_checkout_source(target_raw: &str, source: &Path) -> Option<PathBuf> {
+    // a path that does not resolve stays as written, to be reported missing
+    let resolved = resolve_parent_dirs(source)?;
+    if !mise_util::git::in_linked_worktree(&resolved) {
+        return None;
+    }
+    let checkout = mise_util::git::checkout_of(&resolved);
+    let (Some(main), Some(worktree)) = (checkout.repository, checkout.worktree) else {
+        warn!(
+            "[dotfiles].\"{target_raw}\": main_checkout: {} is in a worktree of a bare repository, which has no main checkout; linking it as written",
+            resolved.display_user()
+        );
+        return None;
+    };
+    Some(main.join(resolved.strip_prefix(&worktree).ok()?))
+}
+
+/// `source` with every `..` resolved the way the filesystem resolves it, so
+/// `../files/value` from a nested config maps by where it lands in the
+/// worktree, not by the directory it climbs out of. The components after the
+/// last `..` stay as written. None when the part up to the last `..` does
+/// not exist: guessing where it leads could name a file the source does not.
+fn resolve_parent_dirs(source: &Path) -> Option<PathBuf> {
+    let components = source.components().collect_vec();
+    let Some(last) = components
+        .iter()
+        .rposition(|c| matches!(c, std::path::Component::ParentDir))
+    else {
+        return Some(source.to_path_buf());
+    };
+    let prefix: PathBuf = components[..=last].iter().collect();
+    let rest: PathBuf = components[last + 1..].iter().collect();
+    Some(prefix.canonicalize().ok()?.join(rest))
 }
 
 /// Resolve one declaration, merging explicit tracking policies into earlier layers.
@@ -1656,11 +1764,13 @@ fn merge_file_entry(
         create_if_missing,
         dot_prefix,
         relative,
+        main_checkout,
         group,
         depends,
     ) = match entry {
         FileTomlEntry::Source(source) => (
             Some(source),
+            None,
             None,
             None,
             None,
@@ -1697,6 +1807,7 @@ fn merge_file_entry(
                 create_if_missing,
                 dot_prefix,
                 relative,
+                main_checkout,
                 group,
                 depends,
             } = *table;
@@ -1717,6 +1828,7 @@ fn merge_file_entry(
                 create_if_missing,
                 dot_prefix,
                 relative,
+                main_checkout,
                 group,
                 depends,
             )
@@ -1833,6 +1945,7 @@ fn merge_file_entry(
             || remove_empty
             || create_if_missing
             || relative == Some(true)
+            || main_checkout == Some(true)
             || dot_prefix
             || group.is_some()
             || !depends.is_empty()
@@ -1840,7 +1953,7 @@ fn merge_file_entry(
             record_invalid(
                 &target_raw,
                 &origin.config,
-                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, dot_prefix, group, or depends",
+                "mode = \"track\" leaves the file where it is and takes no source, content, manifest, remove_empty, create_if_missing, relative, main_checkout, dot_prefix, group, or depends",
                 local,
             );
             return;
@@ -1994,9 +2107,13 @@ fn merge_file_entry(
             );
             return;
         }
-        if remove_empty || create_if_missing || relative == Some(true) {
+        if remove_empty
+            || create_if_missing
+            || relative == Some(true)
+            || main_checkout == Some(true)
+        {
             warn!(
-                "[dotfiles].\"{target_raw}\": mode = \"absent\" takes no remove_empty, create_if_missing, or relative, ignoring entry"
+                "[dotfiles].\"{target_raw}\": mode = \"absent\" takes no remove_empty, create_if_missing, relative, or main_checkout, ignoring entry"
             );
             return;
         }
@@ -2156,6 +2273,16 @@ fn merge_file_entry(
         );
         return;
     }
+    if main_checkout == Some(true)
+        && (content.is_some()
+            || permissions_only
+            || !matches!(mode, FileMode::Symlink | FileMode::SymlinkEach))
+    {
+        warn!(
+            "[dotfiles].\"{target_raw}\": main_checkout requires mode = \"symlink\" or \"symlink-each\", ignoring entry"
+        );
+        return;
+    }
     let target = resolve_target_arg(&target_raw);
     if target.is_relative() {
         warn!(
@@ -2305,6 +2432,23 @@ fn merge_file_entry(
         group,
         depends,
     }) {
+        // after expansion, so each match maps on its own
+        let mapped = if main_checkout == Some(true) {
+            main_checkout_source(&req.target_raw, &req.source)
+        } else {
+            None
+        };
+        let req = match mapped {
+            Some(source) => FileRequest {
+                origin: ResourceOrigin {
+                    source: Some(source.clone()),
+                    ..req.origin
+                },
+                source,
+                ..req
+            },
+            None => req,
+        };
         merged.insert((req.target.clone(), false), req);
     }
 }
@@ -2365,6 +2509,43 @@ pub fn source_is_implied(req: &FileRequest) -> bool {
 
 pub fn resolve_target_arg(target: &str) -> PathBuf {
     lexical_normalize(&file::replace_path(target))
+}
+
+/// Spell a target path given on the command line the way a declaration
+/// would: a relative path starts from the current directory, as in a shell,
+/// and one under the home directory is written `~/…`. Absolute and
+/// `~/`-rooted arguments are returned unchanged.
+///
+/// Only for arguments that name one path. A glob or exclude rule such as
+/// `sessions/**` is relative on purpose and must not go through this.
+///
+/// `..` follows the real parent of a symlinked directory, as a shell does,
+/// so `link/../file` names the file beside the link's destination; a final
+/// symlink is kept, not resolved.
+pub fn target_arg_from_cwd(target: &str) -> Result<String> {
+    if target.is_empty() || resolve_target_arg(target).is_absolute() {
+        return Ok(target.to_string());
+    }
+    let absolute = resolve_source_arg(Path::new(target))?;
+    // the current directory is the resolved one, so a symlinked home is
+    // matched by its destination too
+    let home: &Path = &dirs::HOME;
+    let resolved_home = dunce::canonicalize(home).ok();
+    let under_home = absolute.strip_prefix(home).or_else(|err| {
+        resolved_home
+            .as_deref()
+            .map_or(Err(err), |resolved| absolute.strip_prefix(resolved))
+    });
+    Ok(match under_home {
+        Ok(rest) if !rest.as_os_str().is_empty() => {
+            let rest = rest
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .join("/");
+            format!("~/{rest}")
+        }
+        _ => absolute.to_string_lossy().into_owned(),
+    })
 }
 
 /// Resolve a source path given on the command line: `~/` expands and a
@@ -2696,7 +2877,14 @@ fn expand_target_pattern(pattern: &str, captures: &[String]) -> Option<PathBuf> 
 }
 
 fn normalize_path_separators(path: &str) -> String {
-    path.replace('\\', "/")
+    // Only Windows separates with `\`. On unix it is an ordinary file-name
+    // character: rewriting it would let a file named `..\x` expand to a
+    // target outside the directory its pattern names.
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
 }
 
 fn native_path_separators(path: &str) -> String {
@@ -2736,6 +2924,10 @@ where
 pub fn check(config: &Config, req: &FileRequest, secrets: &SecretValues) -> Result<FileState> {
     if req.mode == FileMode::Track {
         return Ok(FileState::Tracked);
+    }
+    // apply refuses this entry as root, whatever lies behind the link
+    if let Some(reason) = crate::managed_files::untrusted_parent_as_root(&req.target)? {
+        bail!("{reason}");
     }
     if req.mode.has_source() && !req.source.exists() && !keeps_existing(req) {
         return Ok(FileState::SourceMissing);
@@ -3155,6 +3347,17 @@ fn check_symlink_each(req: &FileRequest) -> Result<FileState> {
             link.display_user()
         )));
     }
+    // links already behind a user's directory link look applied, but apply must not leave them
+    // there: it needs --force to replace the link with a directory of links
+    if let Some(dir) = needed_dirs(req)?
+        .into_iter()
+        .find(|dir| blocking_dir_link(req, dir))
+    {
+        return Ok(FileState::Differs(format!(
+            "{} is a link to a directory; apply replaces it with a directory of links",
+            dir.display_user()
+        )));
+    }
     let stale = stale_links(req)?;
     let stale_reason = || format!("{} stale link(s)", stale.len());
     let files = walk_source_files(req)?;
@@ -3341,12 +3544,7 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FNOX_PERMISSIONS)
-            .open(path)
+        let mut file = create_private(path)
             .wrap_err_with(|| format!("failed to create {}", path.display_user()))?;
         file.write_all(content.as_bytes())
             .wrap_err_with(|| format!("failed to write {}", path.display_user()))?;
@@ -3356,6 +3554,19 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     {
         file::write(path, content)
     }
+}
+
+/// Create a new file at `path` that only its owner can open; the caller
+/// gives it its final mode once its content is in place.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(FNOX_PERMISSIONS);
+    }
+    options.open(path)
 }
 
 /// Render every configured dotfile template before a full bootstrap can
@@ -3398,6 +3609,13 @@ fn needed_dirs(req: &FileRequest) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(out.into_iter().collect())
+}
+
+/// Whether `dir`, a directory a `symlink-each` entry needs, is a link the entry must not write
+/// through. The target itself may link to the directory that holds the links, but not to
+/// nothing, which no link can be written under.
+fn blocking_dir_link(req: &FileRequest, dir: &Path) -> bool {
+    file::is_symlink_or_junction(dir) && (dir != req.target || !dir.exists())
 }
 
 fn symlink_each_state_path(req: &FileRequest) -> PathBuf {
@@ -3632,6 +3850,7 @@ fn reconcile_symlink_each_states(
                 .get(&link.target)
                 .is_none_or(|source| **source != link.source)
                 && link_points_to(&link.source, &link.target)
+                && !beneath_dir_link(&link.target, &state.target)
             {
                 stale_links.insert(link.target.clone(), link.clone());
             }
@@ -3777,6 +3996,39 @@ fn remove_symlink_each_state(req: &FileRequest) -> Result<()> {
         file::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Drop the `symlink-each` records of `group` whose links are all gone. A group's removal goes by
+/// its own record rather than the planner that clears an entry's state, so the per-target
+/// records would stay behind. A record that still names a link in place is kept: that link was
+/// left on purpose, and the record is what lets a later apply or unapply find it.
+pub(crate) fn forget_group_symlink_each_states(group: &str) {
+    for path in state_files(&dirs::STATE.join("dotfiles")) {
+        let Ok(state) = read_symlink_each_state(&path) else {
+            continue;
+        };
+        if state.group.as_deref() != Some(group) || !state.links.iter().all(link_confirmed_gone) {
+            continue;
+        }
+        if let Err(err) = file::remove_file(&path) {
+            warn!(
+                "files: failed to remove dotfiles state {}: {err}",
+                path.display_user()
+            );
+        }
+    }
+}
+
+/// Whether `link`'s target is confirmed not to be that link: absent, not a link, or a link
+/// elsewhere. A path that cannot be inspected is not confirmed, so its record stays.
+fn link_confirmed_gone(link: &ManagedLink) -> bool {
+    match std::fs::symlink_metadata(&link.target) {
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        Ok(_) if !file::is_symlink_or_junction(&link.target) => true,
+        Ok(_) => {
+            std::fs::read_link(&link.target).is_ok() && !link_points_to(&link.source, &link.target)
+        }
+    }
 }
 
 fn target_state_path(req: &FileRequest) -> PathBuf {
@@ -4200,6 +4452,100 @@ fn warn_if_template_target_edited(req: &FileRequest) {
     }
 }
 
+/// Record the digest of the file a single-file copy just wrote, so a later
+/// apply can tell an edit of the copy from what mise wrote. A record that
+/// cannot be written only costs the warning, so it warns.
+fn save_copy_state(req: &FileRequest) {
+    // a grouped file is recorded by its group too, which takes precedence;
+    // this record follows every apply, so it stays current if the copy later
+    // joins a group that has no record of it
+    if let Ok(digest) = mise_util::hash::file_hash_sha256(&req.target, None) {
+        update_target_state(req, |state| state.content_digest = Some(digest));
+    }
+}
+
+/// What mise last wrote to the files of a copy entry, by target: the entry's
+/// own record for a single file, and what its dotfile group deployed.
+fn recorded_copy_digests(req: &FileRequest) -> HashMap<PathBuf, String> {
+    let mut digests = HashMap::new();
+    if let Some(record) = req
+        .group
+        .as_deref()
+        .and_then(crate::dotfile_groups::load_record)
+    {
+        for path in record.paths {
+            if let Some(digest) = path.digest {
+                digests.insert(path.target, digest);
+            }
+        }
+    }
+    // a single file's own record follows every apply, grouped or not, so it is
+    // the latest write; a group's record can be older when the copy spent time
+    // in another group, so it only covers what has no record of its own
+    if !req.source.is_dir()
+        && let Some(digest) = load_target_state(req).and_then(|state| state.content_digest)
+    {
+        digests.insert(req.target.clone(), digest);
+    }
+    digests
+}
+
+/// The files of a copy entry that an apply would overwrite although they no
+/// longer hold what mise last wrote there, as (source, target). A file mise
+/// has no record of is not one of them, and neither is one that already
+/// matches its source, which loses nothing.
+fn edited_copy_targets(req: &FileRequest) -> Vec<(PathBuf, PathBuf)> {
+    if req.mode != FileMode::Copy || !req.source.exists() {
+        return vec![];
+    }
+    let recorded = recorded_copy_digests(req);
+    if recorded.is_empty() {
+        return vec![];
+    }
+    let pairs = if req.source.is_dir() {
+        walk_source_files(req).unwrap_or_default()
+    } else {
+        vec![(req.source.clone(), req.target.clone())]
+    };
+    let hash = |path: &Path| mise_util::hash::file_hash_sha256(path, None).ok();
+    pairs
+        .into_iter()
+        .filter(|(source, target)| {
+            // only an existing file can hold an edit
+            if target.is_symlink() || !target.is_file() {
+                return false;
+            }
+            let Some(digest) = recorded.get(target).or_else(|| {
+                // a record keeps the spelling of an earlier apply, and Windows ignores case
+                if !cfg!(windows) {
+                    return None;
+                }
+                recorded
+                    .iter()
+                    .find(|(path, _)| same_path_any_case(path, target))
+                    .map(|(_, digest)| digest)
+            }) else {
+                return false;
+            };
+            match hash(target) {
+                Some(current) => &current != digest && hash(source) != Some(current),
+                None => false,
+            }
+        })
+        .collect()
+}
+
+/// Warn before an apply replaces copies that were edited since mise wrote them.
+fn warn_if_copy_targets_edited(req: &FileRequest) {
+    for (source, target) in edited_copy_targets(req) {
+        warn!(
+            "files: {} was edited since mise last wrote it; applying overwrites the edit. Move it into {} to keep it",
+            target.display_user(),
+            source.display_user()
+        );
+    }
+}
+
 /// Whether the record already holds `rendered` as the target's content.
 fn target_state_matches(req: &FileRequest, rendered: &str) -> bool {
     load_target_state(req)
@@ -4430,7 +4776,9 @@ fn legacy_stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
         };
         let expected = req.source.join(&source_rel);
         if link_points_at(entry.path(), &dest, &expected)
-            && (!expected.exists() || is_excluded(&source_rel, &req.exclude))
+            // a dangling link in the source is still a source entry the walk deploys
+            && (std::fs::symlink_metadata(&expected).is_err()
+                || is_excluded(&source_rel, &req.exclude))
         {
             out.push(entry.path().to_path_buf());
         }
@@ -4441,16 +4789,31 @@ fn legacy_stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
 /// Links recorded for this target that are no longer desired. Persistent
 /// ownership state keeps this proportional to the managed source tree instead
 /// of recursively walking a shared target such as the user's home directory.
+///
+/// A link beneath a directory link of the user's is not one: removing it would reach into
+/// wherever that link points.
 fn stale_links(req: &FileRequest) -> Result<Vec<PathBuf>> {
-    match load_symlink_each_state(req) {
-        LoadedSymlinkEachState::Present(state) => Ok(tracked_stale_links(
-            &state,
-            &desired_symlink_each_state(req)?,
-        )),
-        LoadedSymlinkEachState::Missing | LoadedSymlinkEachState::Invalid => {
-            legacy_stale_links(req)
+    let stale = match load_symlink_each_state(req) {
+        LoadedSymlinkEachState::Present(state) => {
+            tracked_stale_links(&state, &desired_symlink_each_state(req)?)
         }
-    }
+        LoadedSymlinkEachState::Missing | LoadedSymlinkEachState::Invalid => {
+            legacy_stale_links(req)?
+        }
+    };
+    Ok(stale
+        .into_iter()
+        .filter(|path| !beneath_dir_link(path, &req.target))
+        .collect())
+}
+
+/// Whether a directory link lies between `root` and `path`, so that removing `path` would reach
+/// into wherever the link points. A link at `root` itself, or above it, is not counted.
+fn beneath_dir_link(path: &Path, root: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != root && dir.starts_with(root))
+        .any(file::is_symlink_or_junction)
 }
 
 fn symlink_each_state_needs_update(req: &FileRequest) -> Result<bool> {
@@ -4738,7 +5101,7 @@ fn git_tracked_paths(source: &Path) -> Result<Vec<GitTrackedPath>> {
     root_command
         .arg("-C")
         .arg(source)
-        .args(["-c", "safe.directory=*", "rev-parse", "--show-toplevel"])
+        .args(["rev-parse", "--show-toplevel"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     mise_util::git::sanitize_git_command(&mut root_command);
@@ -4762,18 +5125,10 @@ fn git_tracked_paths(source: &Path) -> Result<Vec<GitTrackedPath>> {
             }
         );
     }
-    let root = root_output
-        .stdout
-        .strip_suffix(b"\n")
-        .unwrap_or(&root_output.stdout);
-    let root = root.strip_suffix(b"\r").unwrap_or(root);
-    let safe = format!("safe.directory={}", path_buf_from_git_bytes(root).display());
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(source)
-        .arg("-c")
-        .arg(safe)
         .arg("-c")
         .arg("core.autocrlf=false")
         .args(["ls-files", "-z", "--cached", "--stage", "--", "."])
@@ -4933,6 +5288,10 @@ pub fn apply_layers(
     // each round is planned alone, so the claims of entries in different
     // rounds are checked against each other here
     validate_composed_file_footprints(requests)?;
+    if !opts.dry_run {
+        // before any round writes, so each shared target is told apart as it is now
+        track_walking_targets(config, requests)?;
+    }
     let mut worked = false;
     // what earlier rounds create, for a dry run that has not written it
     let mut pending: Vec<(PathBuf, bool)> = vec![];
@@ -5213,8 +5572,17 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
         return Ok(vec![format!("rm {}", req.target.display_user())]);
     }
     if req.mode != FileMode::Copy || !req.source.is_dir() {
-        return Ok(vec![describe(req)?]);
+        let edited = if edited_copy_targets(req).is_empty() {
+            ""
+        } else {
+            " (edited since mise last wrote it)"
+        };
+        return Ok(vec![format!("{}{edited}", describe(req)?)]);
     }
+    let edited = edited_copy_targets(req)
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect::<HashSet<_>>();
     let root = &req.target;
     let mut lines = vec![];
     match std::fs::symlink_metadata(root) {
@@ -5274,9 +5642,148 @@ fn confirmation_lines(req: &FileRequest, rendered: Option<&str>) -> Result<Vec<S
             // apply cannot copy a file over a directory and stops with an error
             Ok(_) => "conflict (not a file):",
         };
-        lines.push(format!("{verb} {}", tgt.display_user()));
+        let note = if edited.contains(&tgt) {
+            " (edited since mise last wrote it)"
+        } else {
+            ""
+        };
+        lines.push(format!("{verb} {}{note}", tgt.display_user()));
     }
     Ok(lines)
+}
+
+/// The copy targets an apply would overwrite with different content that no
+/// history tracks, so neither `mise dot undo` nor a rollback can bring the
+/// edit back. A file mise has no record of counts: it may be the user's.
+fn unrecoverable_overwrites(config: &Config, plan: &ApplyPlan<'_>) -> Result<Vec<String>> {
+    // loaded when a path needs classifying, so a tracking error surfaces then
+    // and not for an apply that overwrites nothing
+    let mut tracked: Option<crate::history::tracked::TrackedSet> = None;
+    // history keeps the path: covered by an entry and not left out by an
+    // exclude rule, and history is on
+    let mut is_tracked = |path: &Path| -> Result<bool> {
+        if !Settings::get().history.enabled {
+            return Ok(false);
+        }
+        if tracked.is_none() {
+            tracked = Some(crate::history::tracked::TrackedSet::from_config(config)?);
+        }
+        let Some(set) = tracked.as_ref() else {
+            return Ok(false);
+        };
+        if !set.would_capture(path)? {
+            return Ok(false);
+        }
+        // history saves a symlinked directory as the link alone, so a file
+        // reached through one below the tracked path is not kept
+        let Some(owner) = set.entry_for(path) else {
+            return Ok(false);
+        };
+        let through_link = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&owner.path) && *dir != owner.path.as_path())
+            .any(file::is_symlink_or_junction);
+        Ok(!through_link)
+    };
+    let mut out = vec![];
+    for (req, _) in &plan.todo {
+        if req.mode != FileMode::Copy || keeps_existing(req) {
+            continue;
+        }
+        let mut pairs = vec![];
+        if req.source.is_dir() {
+            // a file or link where the directory belongs is replaced by it
+            // under `--force`, whatever the source holds
+            // (a link to a directory stays and the files go through it)
+            if req.target.exists() && !req.target.is_dir() && !is_tracked(&req.target)? {
+                out.push(req.target.display_user().to_string());
+            }
+            // an unreadable source stops the apply before anything is written
+            pairs.extend(walk_source_files(req)?);
+        } else {
+            pairs.push((req.source.clone(), req.target.clone()));
+        }
+        for (src, tgt) in pairs {
+            let Ok(meta) = std::fs::symlink_metadata(&tgt) else {
+                continue;
+            };
+            // a link is replaced by a file, which history cannot bring back
+            let replaced = if meta.file_type().is_symlink() {
+                true
+            } else if meta.is_file() {
+                // a mode-only difference is a repair, not a lost edit
+                !matches!((std::fs::read(&tgt), std::fs::read(&src)), (Ok(a), Ok(b)) if a == b)
+            } else {
+                // `--force` removes a directory where a file copy belongs,
+                // with everything in it; inside a directory copy it is a
+                // conflict that stops the apply instead
+                meta.is_dir() && !req.source.is_dir()
+            };
+            let kept = if !replaced {
+                true
+            } else if meta.is_dir() {
+                // every file the removal takes must be kept by history
+                // and the directory itself, which an undo must recreate
+                let mut all = is_tracked(&tgt)?;
+                if all {
+                    for file in files_under(&tgt)? {
+                        if !is_tracked(&file)? {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                all
+            } else {
+                is_tracked(&tgt)?
+            };
+            if !kept {
+                out.push(tgt.display_user().to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files and links below `dir`, none followed. A directory that cannot be
+/// listed is an error, so the apply stops before removing what it cannot see.
+fn files_under(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let entries = std::fs::read_dir(&next)
+            .wrap_err_with(|| format!("cannot list {}", next.display_user()))?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Without a terminal nobody can confirm replacing a copy target that holds
+/// content history cannot restore, so apply fails and names `--yes` instead of
+/// discarding it silently.
+fn refuse_unattended_overwrite(config: &Config, plan: &ApplyPlan<'_>) -> Result<()> {
+    let targets = unrecoverable_overwrites(config, plan)?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "files: applying would overwrite {} and nothing keeps the current content, but there was nobody to ask; run `mise dot diff` to review it, then pass --yes to proceed non-interactively",
+        targets.iter().take(5).join(", ")
+            + &if targets.len() > 5 {
+                format!(" and {} more", targets.len() - 5)
+            } else {
+                String::new()
+            }
+    )
 }
 
 /// Something sits at `dir` that is not a directory, a dangling symlink
@@ -5322,6 +5829,7 @@ fn execute_layer(
     let has_reconciliation = !plan.reconciliation.stale_links.is_empty();
     if plan.todo.is_empty() && !has_reconciliation {
         if !opts.dry_run {
+            track_walking_targets(config, plan.requests)?;
             prune_after_apply([], &plan);
             for req in plan.record_symlink_each {
                 let pending = journal::begin_changes(
@@ -5353,7 +5861,12 @@ fn execute_layer(
             // the entry may already be converged
             let conditional = req.mode == FileMode::Template && rendered.is_none();
             let suffix = if conditional { " (if changed)" } else { "" };
-            miseprintln!("{}{suffix}", describe(req)?);
+            let edited = match edited_copy_targets(req).len() {
+                0 => String::new(),
+                1 if !req.source.is_dir() => " (edited since mise last wrote it)".to_string(),
+                n => format!(" ({n} edited since mise last wrote them)"),
+            };
+            miseprintln!("{}{suffix}{edited}", describe(req)?);
             // a source an earlier round writes is not there to compare yet
             let deferred = req.mode.has_source() && !req.source.exists() && !keeps_existing(req);
             if opts.verbose && !conditional && !deferred {
@@ -5366,6 +5879,10 @@ fn execute_layer(
         if req.mode == FileMode::Template && rendered.is_some() {
             warn_if_template_target_edited(req);
         }
+        warn_if_copy_targets_edited(req);
+    }
+    if !opts.yes && !Settings::get().yes && !console::user_attended_stderr() {
+        refuse_unattended_overwrite(config, &plan)?;
     }
     if !opts.yes && console::user_attended_stderr() {
         let list = plan
@@ -5398,8 +5915,12 @@ fn execute_layer(
             return Ok(false);
         }
     }
+    // a walking entry's target is shared with the user's files, so what a later removal may take
+    // with it is only what mise created there; what is there now is told apart before writing
+    track_walking_targets(config, plan.requests)?;
     for link in &plan.reconciliation.stale_links {
         if link_points_to(&link.source, &link.target) {
+            crate::managed_files::refuse_untrusted_parent_as_root(&link.target)?;
             let item = link.target.display_user().to_string();
             // parents up to the entry target may be pruned once empty
             let root = plan
@@ -5431,40 +5952,83 @@ fn execute_layer(
         for (req, rendered) in &plan.todo {
             current = Some((*req, written.len()));
             recheck_removal(req, rendered.as_deref(), opts.force)?;
-            if req.mode == FileMode::SymlinkEach {
-                unfold_source_links(req, written)?;
-            }
+            refuse_untrusted_parents(req)?;
+            // a link to a source directory unfolded into a real one is a directory mise made
+            let unfolded = written.len();
+            let unfold = if req.mode == FileMode::SymlinkEach {
+                unfold_source_links(req, written)
+            } else {
+                Ok(())
+            };
+            let unfolded = written[unfolded..].to_vec();
+            // what was unfolded stays unfolded when a later step fails, so it is recorded then too
+            let recording = |result: Result<()>| {
+                if result.is_err() && shares_target(req) {
+                    crate::created_dirs::record(&req.target, &unfolded);
+                }
+                result
+            };
+            recording(unfold)?;
             // the links the entry recorded as its own, which a failed apply may finish pruning
             // (see `settle_failed_apply`)
             // each with where it points now, which the captured link must match exactly
-            let stale = if req.mode == FileMode::SymlinkEach {
-                stale_links(req)?
-                    .into_iter()
-                    .filter_map(|link| std::fs::read_link(&link).ok().map(|dest| (link, dest)))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-            let pending =
-                journal::begin_changes_with(DOTFILES_PART, &req.target_raw, touched_paths(req)?)?;
+            let mut stale = HashMap::new();
+            if req.mode == FileMode::SymlinkEach {
+                recording(stale_links(req).map(|links| {
+                    stale.extend(links.into_iter().filter_map(|link| {
+                        std::fs::read_link(&link).ok().map(|dest| (link, dest))
+                    }));
+                }))?;
+            }
+            let mut pending = None;
+            recording((|| {
+                pending = Some(journal::begin_changes_with(
+                    DOTFILES_PART,
+                    &req.target_raw,
+                    touched_paths(req)?,
+                )?);
+                Ok(())
+            })())?;
+            let pending = pending.expect("journal begun");
             let start = written.len();
             // what is missing now is what a failed apply may have to take away again
             let mut created = missing_ancestors(&req.target);
-            if req.mode == FileMode::SymlinkEach
-                || req.mode == FileMode::Copy && req.source.is_dir()
-            {
+            let walks = shares_target(req);
+            // what a forced apply replaces with a directory, which is then mise's too
+            // (counted once the apply has run, as it may follow a link rather than replace it)
+            let mut replaceable = vec![];
+            if walks {
                 if std::fs::symlink_metadata(&req.target).is_err() {
                     created.push(req.target.clone());
+                }
+                if opts.force && blocks_dir(&req.target) {
+                    replaceable.push((req.target.clone(), vec![req.target.clone()]));
                 }
                 // and the directories the walk creates beneath it
                 for (_, target) in walk_source_files(req).unwrap_or_default() {
                     created.extend(missing_ancestors(&target));
+                    if opts.force {
+                        replaceable.extend(replaceable_ancestors(&req.target, &target));
+                    }
                 }
             }
-            if let Err(err) = apply_one(req, rendered.as_deref(), written) {
-                settle_failed_apply(req, &created, &stale, pending);
-                return Err(err);
+            let applied = match apply_one(req, rendered.as_deref(), written) {
+                Ok(()) => Ok(pending),
+                Err(err) => {
+                    settle_failed_apply(req, &created, &stale, pending);
+                    Err(err)
+                }
+            };
+            if walks {
+                let replaced = replaceable
+                    .into_iter()
+                    .filter(|(blocker, _)| !blocks_dir(blocker) && blocker.is_dir())
+                    .flat_map(|(_, dirs)| dirs);
+                let mut made = [created.as_slice(), unfolded.as_slice()].concat();
+                made.extend(replaced);
+                crate::created_dirs::record(&req.target, &made);
             }
+            let pending = applied?;
             // a target that appeared since planning is left alone and not
             // written, so it is not this group's to prune
             if req.create_if_missing && written[start..].contains(&req.target) {
@@ -5594,6 +6158,12 @@ fn plan_apply_after<'a>(
     for req in requests {
         // a tracked file is never written: history captures it as it is
         if req.mode == FileMode::Track {
+            continue;
+        }
+        // as root, a link another user made in a parent directory would send
+        // the write wherever that user likes, so it is never followed
+        if let Some(reason) = untrusted_parents(req).unwrap_or_else(|err| Some(err.to_string())) {
+            broken.push(format!("  [dotfiles].\"{}\": {reason}", req.target_raw));
             continue;
         }
         // report every problem in one pass instead of fix-and-retry — a
@@ -5755,6 +6325,52 @@ fn plan_apply_after<'a>(
 
 /// The plan classified a removal's target before the confirmation prompt; an
 /// edit made since then must not be removed without `--force`.
+/// The plan vetted the target's parents before the confirmation prompt and
+/// any template ran; root looks again before it writes, and before the journal
+/// opens, so a refusal leaves nothing to recover. The files a walked directory
+/// places are vetted here too: a link at the target, or beneath it, is a
+/// parent of theirs. See [`crate::managed_files::untrusted_parent_as_root`].
+fn refuse_untrusted_parents(req: &FileRequest) -> Result<()> {
+    use crate::managed_files::refuse_untrusted_parent_as_root;
+    refuse_untrusted_parent_as_root(&req.target)?;
+    if crate::managed_files::checks_parents_as_root() && walks_source_dir(req) {
+        for (_, target) in walk_source_files(req)? {
+            refuse_untrusted_parent_as_root(&target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Why root refuses `req` before anything is written: the plan asks what
+/// [`refuse_untrusted_parents`] asks at the moment of the change, for the
+/// target and every file a walked directory places, so a dry run fails where
+/// apply would.
+fn untrusted_parents(req: &FileRequest) -> Result<Option<String>> {
+    untrusted_parents_for(req, crate::managed_files::checks_parents_as_root())
+}
+
+/// [`untrusted_parents`] with whether mise runs as root passed in.
+fn untrusted_parents_for(req: &FileRequest, as_root: bool) -> Result<Option<String>> {
+    use crate::managed_files::untrusted_parent_for;
+    if let Some(reason) = untrusted_parent_for(&req.target, as_root)? {
+        return Ok(Some(reason));
+    }
+    if as_root && walks_source_dir(req) {
+        for (_, target) in walk_source_files(req)? {
+            if let Some(reason) = untrusted_parent_for(&target, as_root)? {
+                return Ok(Some(format!("{}: {reason}", target.display_user())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `req` places each file of a source directory under its target,
+/// so that a link beneath the target is a parent of what it writes.
+fn walks_source_dir(req: &FileRequest) -> bool {
+    (req.mode == FileMode::SymlinkEach || req.mode == FileMode::Copy) && req.source.is_dir()
+}
+
 fn recheck_removal(req: &FileRequest, rendered: Option<&str>, force: bool) -> Result<()> {
     if !force
         && removes_target(req, rendered)
@@ -5796,15 +6412,17 @@ fn record_template_states(updates: &[(&FileRequest, String)]) -> Result<()> {
 }
 
 fn cleanup_reconciled_directories(reconciliation: &SymlinkEachReconciliation) -> Result<()> {
+    let created = crate::created_dirs::CreatedDirs::load();
     for target in &reconciliation.targets {
-        remove_empty_dirs_upward(
+        let removed = remove_empty_dirs_upward(
             reconciliation
                 .stale_links
                 .iter()
                 .filter(|link| link.target.starts_with(target))
                 .filter_map(|link| link.target.parent()),
-            |dir| dir != target && dir.starts_with(target),
+            |dir| dir != target && dir.starts_with(target) && created.may_remove(target, dir),
         )?;
+        crate::created_dirs::forget(&removed);
     }
     Ok(())
 }
@@ -5940,6 +6558,7 @@ pub fn execute_unapply(
         return Ok(());
     }
     if opts.dry_run {
+        let created = crate::created_dirs::CreatedDirs::load();
         for plan in todo {
             for path in &plan.paths {
                 let suffix = if plan.conditional {
@@ -5952,7 +6571,7 @@ pub fn execute_unapply(
             for dir in prunable_created_dirs(plan.req) {
                 miseprintln!("rmdir {} (if empty)", dir.display_user());
             }
-            if plan.cleanup_empty_dirs {
+            if plan.cleanup_empty_dirs && created.may_remove(&plan.req.target, &plan.req.target) {
                 miseprintln!("rmdir {} (if empty)", plan.req.target.display_user());
             }
             if opts.verbose && plan.cleanup_empty_dirs {
@@ -5999,6 +6618,11 @@ pub fn execute_unapply(
         HashSet::new()
     };
     for plan in todo {
+        // every path, not only the target: a link beneath a walked directory
+        // is a parent of the files in it
+        for path in &plan.paths {
+            crate::managed_files::refuse_untrusted_parent_as_root(path)?;
+        }
         let mut paths: Vec<(PathBuf, Capture)> = plan
             .paths
             .iter()
@@ -6051,6 +6675,10 @@ fn plan_unapply_one<'a>(
     let mut cleanup_empty_dirs = false;
     let mut conditional = false;
     let mut clear_symlink_each_state = false;
+    // as root, a parent link another user made is never followed
+    if let Some(reason) = crate::managed_files::untrusted_parent_as_root(&req.target)? {
+        bail!("{reason}");
+    }
     if records_created_dirs(req) && !req.target.exists() && !req.target.is_symlink() {
         // Nothing to remove, but a record left by an earlier removal (a
         // `remove_empty` apply, or the user deleting the file) still claims
@@ -6361,9 +6989,11 @@ fn unapply_one(plan: &UnapplyPlan<'_>) -> Result<()> {
     if plan.cleanup_empty_dirs && plan.req.target.is_dir() {
         parents.push(plan.req.target.clone());
         // the walk ends at the target: its parent does not start with it
-        remove_empty_dirs_upward(parents.iter().map(PathBuf::as_path), |dir| {
-            dir.starts_with(&plan.req.target)
+        let created = crate::created_dirs::CreatedDirs::load();
+        let removed = remove_empty_dirs_upward(parents.iter().map(PathBuf::as_path), |dir| {
+            dir.starts_with(&plan.req.target) && created.may_remove(&plan.req.target, dir)
         })?;
+        crate::created_dirs::forget(&removed);
     }
     Ok(())
 }
@@ -6394,16 +7024,22 @@ fn find_conflicts(req: &FileRequest) -> Result<Vec<PathBuf>> {
             }
         }
         FileMode::SymlinkEach => {
-            // a regular file where the target directory (or a nested one)
-            // should go blocks the whole entry
-            for dir in needed_dirs(req)? {
-                if dir.exists() && !dir.is_dir() {
-                    out.push(dir);
-                }
-            }
             // a file seen through a folded link is the source itself, and
             // apply unfolds the link before it links anything there
             let folded = folded_source_links(req)?;
+            // a regular file where the target directory (or a nested one)
+            // should go blocks the whole entry, and so does a directory link
+            // the user made beneath the target: links written through it
+            // would land in wherever it points, outside the entry. The target
+            // itself may be a link to the directory that holds the links, as
+            // may anything above it.
+            for dir in needed_dirs(req)? {
+                if dir.exists() && !dir.is_dir()
+                    || blocking_dir_link(req, &dir) && !folded.iter().any(|(link, _)| *link == dir)
+                {
+                    out.push(dir);
+                }
+            }
             for (_source, target) in walk_source_files(req)? {
                 if folded.iter().any(|(link, _)| target.starts_with(link)) {
                     continue;
@@ -6872,6 +7508,8 @@ fn touched_paths(req: &FileRequest) -> Result<Vec<(PathBuf, Capture)>> {
                 }
             } else {
                 paths.insert(req.target.clone(), Capture::Full);
+                // the record of what mise wrote changes with the target
+                paths.insert(target_state_path(req), Capture::Full);
             }
         }
         FileMode::SymlinkEach => {
@@ -6942,7 +7580,12 @@ fn remove_empty_dirs_upward<'a>(
     {
         let mut dir = Some(start);
         while let Some(d) = dir {
-            if !may_remove(d) || !d.is_dir() || d.read_dir()?.next().is_some() {
+            // a link to a directory is somebody's own, never an empty directory of ours
+            if !may_remove(d)
+                || file::is_symlink_or_junction(d)
+                || !d.is_dir()
+                || d.read_dir()?.next().is_some()
+            {
                 break;
             }
             debug!("files: removing empty directory {}", d.display_user());
@@ -6952,6 +7595,140 @@ fn remove_empty_dirs_upward<'a>(
         }
     }
     Ok(removed)
+}
+
+/// Whether `req` deploys each file of a source directory under its target, which it shares with
+/// files mise does not manage.
+fn shares_target(req: &FileRequest) -> bool {
+    req.mode == FileMode::SymlinkEach || req.mode == FileMode::Copy && req.source.is_dir()
+}
+
+/// What `req` has already deployed under its target and still holds there: links of its source,
+/// the links its `symlink-each` record names, and the paths its group's record owns under the
+/// target. Used to tell the directories an earlier mise created from the user's, before mise
+/// recorded them. A file that merely exists where the entry would copy one is not evidence: it may
+/// be the user's.
+fn deployed_under(req: &FileRequest) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    if req.mode == FileMode::SymlinkEach {
+        paths.extend(
+            walk_source_files(req)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(source, target)| link_points_to(source, target))
+                .map(|(_, target)| target),
+        );
+        if let LoadedSymlinkEachState::Present(state) = load_symlink_each_state(req) {
+            paths.extend(
+                state
+                    .links
+                    .into_iter()
+                    .filter(|link| link_points_to(&link.source, &link.target))
+                    .map(|link| link.target),
+            );
+        }
+        // and the links reconciliation is about to remove as this entry's
+        paths.extend(stale_links(req).unwrap_or_default());
+    }
+    if let Some(group) = &req.group
+        && let Some(record) = crate::dotfile_groups::load_record(group)
+    {
+        let target = lexical_normalize(&req.target);
+        paths.extend(
+            record
+                .paths
+                .into_iter()
+                .filter(|path| lexical_normalize(&path.root) == target && path.is_owned())
+                .map(|path| path.target),
+        );
+    }
+    paths
+}
+
+/// Start tracking the targets of the walking entries of `requests` that are not tracked yet,
+/// including those of entries that need no change. Entries can share a target, so what every
+/// active entry on it deployed there counts, whichever round or selection applies it.
+fn track_walking_targets<'a>(
+    config: &Config,
+    requests: impl IntoIterator<Item = &'a FileRequest>,
+) -> Result<()> {
+    let record = crate::created_dirs::CreatedDirs::load();
+    let requests = requests
+        .into_iter()
+        .filter(|req| shares_target(req))
+        .collect::<Vec<_>>();
+    if requests.is_empty() {
+        return Ok(());
+    }
+    // whether a target is tracked is unknown, and recording one is impossible, so nothing is
+    // written under a walking target until the record is fixed
+    record.ensure_readable()?;
+    let requests = requests
+        .into_iter()
+        .filter(|req| !record.tracks(&req.target))
+        .collect::<Vec<_>>();
+    if requests.is_empty() {
+        return Ok(());
+    }
+    // one slot per target, whatever letter case each entry spells it in where that is the same
+    // directory, with each entry's paths respelled under the slot's spelling
+    let mut deployed: Vec<(PathBuf, Vec<PathBuf>)> = vec![];
+    for req in &requests {
+        let target = lexical_normalize(&req.target);
+        if !deployed
+            .iter()
+            .any(|(slot, _)| file::same_location_ignoring_case(slot, &target))
+        {
+            deployed.push((target, vec![]));
+        }
+    }
+    let active = files_from_config(config).unwrap_or_default();
+    for req in requests.into_iter().chain(&active) {
+        if !shares_target(req) {
+            continue;
+        }
+        let target = lexical_normalize(&req.target);
+        if let Some((slot, paths)) = deployed
+            .iter_mut()
+            .find(|(slot, _)| file::same_location_ignoring_case(slot, &target))
+        {
+            paths.extend(deployed_under(req).into_iter().map(|path| {
+                let path = lexical_normalize(&path);
+                match path.strip_prefix(&target) {
+                    Ok(rel) => slot.join(rel),
+                    Err(_) => path,
+                }
+            }));
+        }
+    }
+    crate::created_dirs::track(deployed)
+}
+
+/// The ancestors of `path` beneath `root` that exist as something other than a real directory,
+/// such as a file or a link, which a forced apply may replace with a directory. Each comes with the
+/// directories that would then be new: itself, and every one between it and `path`, wherever the
+/// old link showed one. `root` is not among them, as a link there is followed.
+fn replaceable_ancestors(root: &Path, path: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let ancestors = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != root && dir.starts_with(root))
+        .collect::<Vec<_>>();
+    ancestors
+        .iter()
+        .enumerate()
+        .filter(|(_, dir)| blocks_dir(dir))
+        .map(|(at, dir)| {
+            let beneath = ancestors[..=at].iter().map(|d| d.to_path_buf()).collect();
+            (dir.to_path_buf(), beneath)
+        })
+        .collect()
+}
+
+/// Whether `path` is there as something other than a real directory: a file or a link.
+fn blocks_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
+        || file::is_symlink_or_junction(path)
 }
 
 /// Ancestors of `path` that do not exist yet, outermost first.
@@ -7068,8 +7845,14 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             }
             // conflicts were vetted (or --force given): clear anything
             // blocking a directory we need
-            for dir in needed_dirs(req)? {
-                if dir.exists() && !dir.is_dir() && remove_existing(&dir)? {
+            // outermost first: once a link is gone, the paths that went through
+            // it no longer reach whatever it pointed at
+            let mut dirs = needed_dirs(req)?;
+            dirs.sort_by_key(|dir| dir.components().count());
+            for dir in dirs {
+                if (dir.exists() && !dir.is_dir() || blocking_dir_link(req, &dir))
+                    && remove_existing(&dir)?
+                {
                     written.push(dir);
                 }
             }
@@ -7124,10 +7907,19 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                         let mut from = CopySource::open(&source, &target)?;
                         file::remove_file(&target)?;
                         written.push(target.clone());
-                        let to = std::fs::File::create(&target)
+                        let to = create_private(&target)
                             .wrap_err_with(copy_failure(&source, &target))?;
-                        from.copy_into(to)?;
+                        from.copy_into(to, from.source_mode())?;
                     } else if target.is_file() {
+                        // a file that already matches in content and mode is
+                        // left alone, as the plan shows: rewriting it would
+                        // bump its mtime and count it as written, firing
+                        // `[history.reload]` for a file that did not change
+                        if let Ok(meta) = std::fs::metadata(&target)
+                            && file_matches(&source, &target, &meta)
+                        {
+                            continue;
+                        }
                         overwrite_recorded(&source, &target, written)?;
                     } else {
                         match std::fs::symlink_metadata(&target) {
@@ -7148,9 +7940,8 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                     }
                 }
             } else {
-                replace_recorded(&req.target, written, || {
-                    file::copy(&req.source, &req.target)
-                })?;
+                replace_recorded(&req.target, written, || write_target(req, rendered))?;
+                save_copy_state(req);
                 // the copy took the source's permissions; an explicit
                 // `permissions` overrides them
                 #[cfg(unix)]
@@ -7160,8 +7951,8 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
             }
         }
         FileMode::Template => {
+            replace_recorded(&req.target, written, || write_target(req, rendered))?;
             let rendered = rendered.expect("rendered template content");
-            replace_recorded(&req.target, written, || file::write(&req.target, rendered))?;
             #[cfg(unix)]
             match req.permissions {
                 Some(permissions) => set_mode(&req.target, permissions)?,
@@ -7174,15 +7965,12 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
         FileMode::Track => unreachable!("tracked files are never written"),
         FileMode::Absent => unreachable!("absent targets are removed above"),
         FileMode::Content => {
-            replace_recorded(&req.target, written, || {
-                file::write(&req.target, req.content.as_deref().expect("inline content"))
-            })?;
+            replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             set_mode(&req.target, req.permissions.unwrap_or(0o600))?;
         }
         FileMode::Fnox => {
-            let content = rendered.expect("content fnox stores");
-            replace_recorded(&req.target, written, || write_private(&req.target, content))?;
+            replace_recorded(&req.target, written, || write_target(req, rendered))?;
             #[cfg(unix)]
             if let Some(permissions) = req.permissions {
                 set_mode(&req.target, permissions)?;
@@ -7205,6 +7993,37 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
     }
     record_created_dirs(req, &created_dirs);
     Ok(())
+}
+
+/// Create the single file `req` writes at its cleared target. It is
+/// readable only by its owner while its content is written, whatever the
+/// umask, and never more open than the mode it ends with: a target meant to
+/// be private is never briefly open to others.
+fn write_target(req: &FileRequest, rendered: Option<&str>) -> Result<()> {
+    match req.mode {
+        FileMode::Copy => {
+            // an explicit `permissions` replaces the source's mode, so that
+            // mode must never be applied first; without one, `fs::copy`
+            // creates the target with the source's mode, which is its final one
+            #[cfg(unix)]
+            if let Some(permissions) = req.permissions {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut from = CopySource::open(&req.source, &req.target)?;
+                let to = create_private(&req.target)
+                    .wrap_err_with(copy_failure(&req.source, &req.target))?;
+                return from.copy_into(to, std::fs::Permissions::from_mode(permissions));
+            }
+            file::copy(&req.source, &req.target)
+        }
+        FileMode::Template => {
+            write_private(&req.target, rendered.expect("rendered template content"))
+        }
+        FileMode::Content => {
+            write_private(&req.target, req.content.as_deref().expect("inline content"))
+        }
+        FileMode::Fnox => write_private(&req.target, rendered.expect("content fnox stores")),
+        mode => unreachable!("{} entries do not write one file", mode.name()),
+    }
 }
 
 #[cfg(unix)]
@@ -7335,9 +8154,14 @@ fn prune_stale_links(req: &FileRequest, written: &mut Vec<PathBuf>) -> Result<()
         written.push(path.clone());
     }
     let needed: HashSet<PathBuf> = needed_dirs(req)?.into_iter().collect();
-    remove_empty_dirs_upward(stale.iter().filter_map(|p| p.parent()), |dir| {
-        dir != req.target && dir.starts_with(&req.target) && !needed.contains(dir)
+    let created = crate::created_dirs::CreatedDirs::load();
+    let removed = remove_empty_dirs_upward(stale.iter().filter_map(|p| p.parent()), |dir| {
+        dir != req.target
+            && dir.starts_with(&req.target)
+            && !needed.contains(dir)
+            && created.may_remove(&req.target, dir)
     })?;
+    crate::created_dirs::forget(&removed);
     Ok(())
 }
 
@@ -7390,14 +8214,25 @@ impl<'a> CopySource<'a> {
         })
     }
 
-    /// Write the source's content and permission bits into the open `to`,
-    /// as `fs::copy` would.
-    fn copy_into(&mut self, mut to: std::fs::File) -> Result<()> {
+    /// Write the source's content into the open `to`, then give it `mode`.
+    /// `to` is made private to its owner first, so a file being overwritten
+    /// in place does not show new content under its old, wider mode.
+    fn copy_into(&mut self, mut to: std::fs::File, mode: std::fs::Permissions) -> Result<()> {
         let failed = copy_failure(self.source, self.target);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            to.set_permissions(std::fs::Permissions::from_mode(FNOX_PERMISSIONS))
+                .wrap_err_with(&failed)?;
+        }
         std::io::copy(&mut self.file, &mut to).wrap_err_with(&failed)?;
-        to.set_permissions(self.metadata.permissions())
-            .wrap_err_with(&failed)?;
+        to.set_permissions(mode).wrap_err_with(&failed)?;
         Ok(())
+    }
+
+    /// The source's permission bits, which a copy takes as `fs::copy` would.
+    fn source_mode(&self) -> std::fs::Permissions {
+        self.metadata.permissions()
     }
 }
 
@@ -7418,15 +8253,91 @@ fn copy_failure<'a>(source: &'a Path, target: &'a Path) -> impl Fn() -> String +
 /// file (a directory behind a link, say) fails before the target is touched.
 /// An open that fails (a read-only target file or filesystem) changes
 /// nothing and records nothing.
+///
+/// The file is replaced by a new one instead when its current mode lets
+/// someone read it whom the new mode does not ([`mode_drops_readers`]): a
+/// reader who opened the old file keeps its handle after a chmod, and would
+/// read the new content through it. See [`replace_copy_recorded`].
 fn overwrite_recorded(source: &Path, target: &Path, written: &mut Vec<PathBuf>) -> Result<()> {
     let mut from = CopySource::open(source, target)?;
+    if let Ok(current) = std::fs::symlink_metadata(target)
+        && mode_drops_readers(&current.permissions(), &from.source_mode())
+    {
+        return replace_copy_recorded(&mut from, &current, written);
+    }
     let to = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(target)
         .wrap_err_with(copy_failure(source, target))?;
     written.push(target.to_path_buf());
-    from.copy_into(to)
+    from.copy_into(to, from.source_mode())
+}
+
+/// Replace the existing file at the copy's target, whose metadata is
+/// `current`, with a new file holding the source's content.
+///
+/// The replacement keeps what an in-place overwrite keeps: the old file's
+/// owner and group, with the source's content and mode. mise refuses, and
+/// leaves the target as it was, when it could not overwrite the target in
+/// place (it cannot open it for writing) or cannot give the new file the old
+/// owner and group. The new file is written beside the target and takes its
+/// name only once its content, owner and mode are all in place, so a copy
+/// that fails part-way leaves the old file, and the target is recorded in
+/// `written` only once it has been replaced.
+fn replace_copy_recorded(
+    from: &mut CopySource<'_>,
+    current: &std::fs::Metadata,
+    written: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let target = from.target;
+    let failed = copy_failure(from.source, target);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(target)
+        .wrap_err_with(&failed)?;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let new = tempfile::Builder::new()
+        .prefix(".mise-")
+        .tempfile_in(parent)
+        .wrap_err_with(&failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let owner = (Some(current.uid().into()), Some(current.gid().into()));
+        nix::unistd::fchown(new.as_file(), owner.0, owner.1)
+            .wrap_err_with(|| format!("{}: could not keep the file's owner", failed()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = current;
+    let mode = from.source_mode();
+    from.copy_into(new.as_file().try_clone().wrap_err_with(&failed)?, mode)?;
+    new.as_file().sync_all().wrap_err_with(&failed)?;
+    new.persist(target)
+        .map_err(|err| err.error)
+        .wrap_err_with(&failed)?;
+    written.push(target.to_path_buf());
+    Ok(())
+}
+
+/// Whether a file at mode `current` can be read by a group or other user
+/// that mode `new` would shut out. Only such a change makes writing new
+/// content into the existing file a leak: whoever can open it now can open
+/// it under `new` too. Windows has no such bits, so nothing is shut out.
+fn mode_drops_readers(current: &std::fs::Permissions, new: &std::fs::Permissions) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        current.mode() & 0o044 & !new.mode() != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (current, new);
+        false
+    }
 }
 
 /// Run `write` against a `target` that does not exist yet, recording the
@@ -7627,6 +8538,19 @@ fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn target_arg_from_cwd_starts_a_relative_path_at_the_current_directory() {
+        assert_eq!(target_arg_from_cwd("~/.zshrc").unwrap(), "~/.zshrc");
+        // an absolute path on every platform (`/etc/hosts` is not one on Windows)
+        let absolute = dirs::CWD.as_ref().unwrap().join("hosts");
+        let absolute = absolute.to_string_lossy();
+        assert_eq!(target_arg_from_cwd(&absolute).unwrap(), absolute);
+        let resolved = target_arg_from_cwd("./config.toml").unwrap();
+        let expected = dirs::CWD.as_ref().unwrap().join("config.toml");
+        assert_eq!(resolve_target_arg(&resolved), expected);
+        assert!(!resolved.starts_with('.'));
+    }
+
     /// A group's entries are whole-file entries or edits, so they read the `FileTomlTable` and
     /// `EditTomlTable` keys; `group` is set by the group itself.
     #[test]
@@ -7645,6 +8569,92 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(parsed, declared);
+    }
+
+    /// `schema/mise.json` lists the values of an enumerated key from the declaration types, which
+    /// nothing parses into, so each list must be the values the parsers accept.
+    #[test]
+    fn enumerated_values_match_the_declaration() {
+        use crate::dotfile_groups::GROUP_MODES;
+        use crate::edits::{LinePosition, TEMPLATE_ENGINES};
+        use mise_config::dotfiles::{
+            DotfileGroupDecl, DotfileGroupEntryTableDecl, DotfileTableDecl,
+        };
+        use mise_config::schema::property_enum;
+        use mise_util::structured_merge::Format;
+        use std::collections::BTreeSet;
+        use std::fmt::Debug;
+        use strum::IntoEnumIterator;
+
+        /// Every declared value is accepted, and every variant has exactly one declared name.
+        fn names_every_variant<T: IntoEnumIterator + PartialEq + Debug>(
+            key: &str,
+            declared: &BTreeSet<String>,
+            parse: impl Fn(&str) -> Option<T>,
+        ) {
+            let parsed: Vec<T> = declared
+                .iter()
+                .map(|value| {
+                    parse(value).unwrap_or_else(|| {
+                        panic!("{key} = {value:?} is declared, but the parser rejects it")
+                    })
+                })
+                .collect();
+            for variant in T::iter() {
+                assert_eq!(
+                    parsed.iter().filter(|parsed| **parsed == variant).count(),
+                    1,
+                    "the parser accepts a {key} for {variant:?}, which must be declared once"
+                );
+            }
+        }
+        let strings = |values: &[&str]| -> BTreeSet<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+
+        // an entry of [dotfiles] and an entry of a group go through the same parsers
+        let entries = [
+            (
+                property_enum::<DotfileTableDecl>("mode"),
+                property_enum::<DotfileTableDecl>("manifest"),
+                property_enum::<DotfileTableDecl>("format"),
+                property_enum::<DotfileTableDecl>("position"),
+                property_enum::<DotfileTableDecl>("template"),
+            ),
+            (
+                property_enum::<DotfileGroupEntryTableDecl>("mode"),
+                property_enum::<DotfileGroupEntryTableDecl>("manifest"),
+                property_enum::<DotfileGroupEntryTableDecl>("format"),
+                property_enum::<DotfileGroupEntryTableDecl>("position"),
+                property_enum::<DotfileGroupEntryTableDecl>("template"),
+            ),
+        ];
+        // the modes a config can name; `Content` and `Permissions` follow from an entry's keys
+        let modes: BTreeSet<String> = FileMode::iter()
+            .filter(|mode| FileMode::parse(mode.name()) == Some(*mode))
+            .map(|mode| mode.name().to_string())
+            .chain([TRACK_LOCAL.to_string()])
+            .collect();
+        for (mode, manifest, format, position, template) in entries {
+            assert_eq!(mode, modes);
+            names_every_variant("manifest", &manifest, FileManifest::parse);
+            names_every_variant("format", &format, Format::from_name);
+            names_every_variant("position", &position, LinePosition::parse);
+            assert_eq!(template, strings(&TEMPLATE_ENGINES));
+        }
+
+        assert_eq!(
+            property_enum::<DotfileGroupDecl>("mode"),
+            strings(&GROUP_MODES)
+        );
+        for mode in GROUP_MODES {
+            assert!(FileMode::parse(mode).is_some(), "{mode}");
+        }
+        names_every_variant(
+            "manifest",
+            &property_enum::<DotfileGroupDecl>("manifest"),
+            FileManifest::parse,
+        );
     }
 
     /// `schema/mise.json` describes a `[dotfiles]` entry from
@@ -8423,6 +9433,15 @@ source = "oldrc""#,
     /// `format` belongs to a merge; on a whole-file entry it would be dropped
     /// silently and the file linked or copied over the one being merged into.
     #[test]
+    fn a_block_or_line_edit_with_variants_is_not_a_whole_file_entry() {
+        for edit in ["block = \"text\"", "line = \"text\""] {
+            let value: toml::Value =
+                toml::from_str(&format!("{edit}\nvariants = [{{ profile = \"work\" }}]")).unwrap();
+            assert!(file_entry_from_toml("~/.config/t.conf/id", value).is_none());
+        }
+    }
+
+    #[test]
     fn whole_file_entries_reject_format() {
         for entry in [
             "source = \"s.json\"\nformat = \"jsonc\"",
@@ -8759,6 +9778,26 @@ source = "oldrc""#,
         assert_eq!(target, PathBuf::from("/home/me/.config/theme-a.toml"));
     }
 
+    /// On unix a backslash is an ordinary file-name character, so a source
+    /// file named `..\mise\conf.d\zz.toml` is one file inside the target
+    /// directory, not a path that climbs out of it.
+    #[cfg(unix)]
+    #[test]
+    fn test_wildcard_expansion_keeps_backslash_in_file_name() {
+        let captures = wildcard_captures(
+            "/repo/presets/**/*.toml",
+            Path::new(r"/repo/presets/..\mise\conf.d\zz.toml"),
+        )
+        .unwrap();
+        let target = expand_target_pattern("/home/me/.config/app/**/*.toml", &captures).unwrap();
+        assert_eq!(
+            target,
+            PathBuf::from(r"/home/me/.config/app/..\mise\conf.d\zz.toml")
+        );
+        assert_eq!(target.parent(), Some(Path::new("/home/me/.config/app")));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn test_windows_separator_wildcard_expansion() {
         let captures = wildcard_captures(
@@ -8773,6 +9812,7 @@ source = "oldrc""#,
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_windows_separator_recursive_wildcard_expansion() {
         let captures = wildcard_captures(
@@ -8997,6 +10037,21 @@ source = "oldrc""#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn remove_empty_dirs_upward_leaves_a_directory_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty)?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&empty, &link)?;
+        let removed = remove_empty_dirs_upward([link.as_path()], |_| true)?;
+        assert!(removed.is_empty());
+        assert!(link.is_symlink());
+        assert!(empty.is_dir());
+        Ok(())
+    }
+
     #[test]
     fn create_recorded_lists_a_target_the_failed_write_created() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -9160,6 +10215,42 @@ source = "oldrc""#,
 
         assert!(reconciliation.stale_links.is_empty());
         assert!(reconciliation.targets.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconciliation_leaves_links_beneath_a_users_directory_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source_dir = dir.path().join("src");
+        let outside = dir.path().join("outside");
+        let target = dir.path().join("home");
+        file::create_dir_all(&source_dir)?;
+        file::create_dir_all(&outside)?;
+        file::create_dir_all(&target)?;
+        file::write(source_dir.join("a"), "managed")?;
+        std::os::unix::fs::symlink(source_dir.join("a"), outside.join("a"))?;
+        std::os::unix::fs::symlink(&outside, target.join("sub"))?;
+        let stored = SymlinkEachState {
+            version: SYMLINK_EACH_STATE_VERSION,
+            source: source_dir.clone(),
+            target: target.clone(),
+            links: vec![ManagedLink {
+                source: source_dir.join("a"),
+                target: target.join("sub/a"),
+            }],
+            group: None,
+        };
+        let active = SymlinkEachState {
+            source: dir.path().join("other-src"),
+            links: vec![],
+            ..stored.clone()
+        };
+        let selected_targets = [target].into_iter().collect();
+
+        let reconciliation = reconcile_symlink_each_states(&[active], &selected_targets, &[stored]);
+
+        assert!(reconciliation.stale_links.is_empty());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -10100,6 +11191,231 @@ source = "oldrc""#,
         file::create_dir_all(&directory)?;
         chmod_no_follow(&directory, 0o700)?;
         assert_eq!(mode_of(&directory)?, 0o700);
+        Ok(())
+    }
+
+    /// A file whose mode is set after it is written must not be readable by
+    /// others while it is being written: an `0600` secret copied from an
+    /// `0644` source, or rendered from a template, would otherwise exist for a
+    /// moment with the umask's mode, long enough for another user to open it.
+    #[cfg(unix)]
+    #[test]
+    fn targets_that_get_a_mode_later_are_created_owner_only() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::write(&source, "secret")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))?;
+        for mode in [
+            FileMode::Copy,
+            FileMode::Template,
+            FileMode::Content,
+            FileMode::Fnox,
+        ] {
+            let target = dir.path().join(mode.name());
+            let mut req = link_req(&source, &target, mode);
+            req.permissions = Some(0o640);
+            req.content = (mode == FileMode::Content).then(|| "secret".into());
+            let rendered = matches!(mode, FileMode::Template | FileMode::Fnox).then_some("secret");
+
+            write_target(&req, rendered)?;
+            assert_eq!(
+                permission_bits(&std::fs::metadata(&target)?) & !0o640,
+                0,
+                "{} is more open than its mode before that mode is set",
+                mode.name()
+            );
+            assert_eq!(std::fs::read_to_string(&target)?, "secret");
+
+            std::fs::remove_file(&target)?;
+            apply_one(&req, rendered, &mut vec![])?;
+            assert_eq!(
+                permission_bits(&std::fs::metadata(&target)?),
+                0o640,
+                "{}",
+                mode.name()
+            );
+        }
+        Ok(())
+    }
+
+    /// As root, the plan refuses a directory entry when a file it would place
+    /// lies beneath a link, as apply does, not only when the target itself
+    /// crosses one.
+    #[cfg(unix)]
+    #[test]
+    fn the_plan_checks_the_files_a_directory_entry_places_as_root() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(source.join("nested"))?;
+        file::write(source.join("nested").join("file"), "x")?;
+        let target = dir.path().join("target");
+        let elsewhere = dir.path().join("elsewhere");
+        file::create_dir_all(&target)?;
+        // the group may write here, so root does not take the link beneath for its own
+        std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o770))?;
+        file::create_dir_all(&elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, target.join("nested"))?;
+        // the target alone crosses no link
+        assert_eq!(
+            crate::managed_files::untrusted_parent_for(&target, true)?,
+            None
+        );
+        for mode in [FileMode::Copy, FileMode::SymlinkEach] {
+            let req = link_req(&source, &target, mode);
+            assert_eq!(untrusted_parents_for(&req, false)?, None, "{}", mode.name());
+            let reason = untrusted_parents_for(&req, true)?
+                .unwrap_or_else(|| panic!("{}: a placed file crosses a link", mode.name()));
+            assert!(reason.contains("nested"), "{}: {reason}", mode.name());
+        }
+        Ok(())
+    }
+
+    /// Which mode changes shut a reader out, and so need a new file.
+    #[cfg(unix)]
+    #[test]
+    fn mode_drops_readers_only_when_a_reader_loses_access() {
+        use std::os::unix::fs::PermissionsExt;
+        for (current, new, drops) in [
+            (0o644, 0o600, true),
+            (0o640, 0o600, true),
+            (0o604, 0o640, true),
+            (0o644, 0o644, false),
+            (0o600, 0o644, false),
+            (0o600, 0o600, false),
+            (0o622, 0o600, false),
+            (0o640, 0o440, false),
+        ] {
+            assert_eq!(
+                mode_drops_readers(
+                    &std::fs::Permissions::from_mode(current),
+                    &std::fs::Permissions::from_mode(new)
+                ),
+                drops,
+                "{current:o} -> {new:o}"
+            );
+        }
+    }
+
+    /// Overwriting a copy whose new mode shuts out readers of the old one
+    /// writes a new file: a handle opened on the old file before the change
+    /// still reads only the old content. When nobody loses access the file
+    /// is overwritten in place.
+    #[cfg(unix)]
+    #[test]
+    fn an_overwrite_that_narrows_the_mode_does_not_reach_old_readers() -> Result<()> {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        file::write(&source, "secret")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))?;
+
+        file::write(&target, "old")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+        let mut reader = std::fs::File::open(&target)?;
+        let mut written = vec![];
+        overwrite_recorded(&source, &target, &mut written)?;
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen)?;
+        assert_eq!(seen, "old");
+        assert_eq!(std::fs::read_to_string(&target)?, "secret");
+        assert_eq!(permission_bits(&std::fs::metadata(&target)?), 0o600);
+        assert_eq!(written, vec![target.clone()]);
+
+        let inode = std::fs::metadata(&target)?.ino();
+        file::write(&source, "secret 2")?;
+        overwrite_recorded(&source, &target, &mut vec![])?;
+        assert_eq!(std::fs::metadata(&target)?.ino(), inode);
+        assert_eq!(std::fs::read_to_string(&target)?, "secret 2");
+        Ok(())
+    }
+
+    /// The groups this process belongs to. `nix::unistd::getgroups` does not
+    /// exist on macOS, so this asks libc.
+    #[cfg(unix)]
+    fn process_groups() -> Result<Vec<nix::unistd::Gid>> {
+        // SAFETY: a null buffer of size zero asks for the number of groups and
+        // writes nothing.
+        let count = unsafe { nix::libc::getgroups(0, std::ptr::null_mut()) };
+        if count < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut groups: Vec<nix::libc::gid_t> = vec![0; count as usize];
+        // SAFETY: `groups` holds `count` values, and getgroups fails instead of
+        // writing more than that.
+        let count = unsafe { nix::libc::getgroups(count, groups.as_mut_ptr()) };
+        if count < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        groups.truncate(count as usize);
+        Ok(groups.into_iter().map(nix::unistd::Gid::from_raw).collect())
+    }
+
+    /// What replacing a copy whose mode narrows keeps, and when it refuses:
+    /// the replacement keeps the old file's owner and group, a target mise
+    /// cannot write is refused, and a copy that fails part-way leaves the old
+    /// file in place.
+    #[cfg(unix)]
+    #[test]
+    fn a_narrowing_replacement_keeps_the_owner_or_leaves_the_target() -> Result<()> {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // a group of ours other than the one new files get, when we have one
+        let other_group = process_groups()?
+            .into_iter()
+            .find(|gid| *gid != nix::unistd::getegid());
+        let unreadable = Path::new("/proc/self/mem");
+        for (name, target_mode, source, replaced) in [
+            ("writable", 0o644, None, true),
+            ("read-only", 0o444, None, false),
+            ("copy fails", 0o644, Some(unreadable), false),
+        ] {
+            if source.is_some_and(|source| !source.exists()) {
+                continue;
+            }
+            // root opens a read-only file for writing, so nothing is refused
+            if target_mode & 0o200 == 0 && nix::unistd::geteuid().is_root() {
+                continue;
+            }
+            let dir = tempfile::tempdir()?;
+            let target = dir.path().join("target");
+            let secret = dir.path().join("source");
+            file::write(&secret, "secret")?;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))?;
+            file::write(&target, "old")?;
+            if let Some(gid) = other_group {
+                nix::unistd::chown(&target, None, Some(gid))?;
+            }
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(target_mode))?;
+            let before = std::fs::metadata(&target)?;
+            let mut reader = std::fs::File::open(&target)?;
+            let mut written = vec![];
+            let result = overwrite_recorded(source.unwrap_or(&secret), &target, &mut written);
+            let after = std::fs::metadata(&target)?;
+            assert_eq!(result.is_ok(), replaced, "{name}: {result:?}");
+            assert_eq!(
+                (after.uid(), after.gid()),
+                (before.uid(), before.gid()),
+                "{name}"
+            );
+            let mut seen = String::new();
+            reader.read_to_string(&mut seen)?;
+            assert_eq!(seen, "old", "{name}");
+            if replaced {
+                assert_eq!(std::fs::read_to_string(&target)?, "secret", "{name}");
+                assert_eq!(permission_bits(&after), 0o600, "{name}");
+                assert_eq!(written, vec![target.clone()], "{name}");
+            } else {
+                assert_eq!(after.ino(), before.ino(), "{name}");
+                assert_eq!(std::fs::read_to_string(&target)?, "old", "{name}");
+                assert_eq!(permission_bits(&after), target_mode, "{name}");
+                assert_eq!(written, Vec::<PathBuf>::new(), "{name}");
+            }
+            let leftovers = std::fs::read_dir(dir.path())?.count();
+            assert_eq!(leftovers, 2, "{name}: only the source and target remain");
+        }
         Ok(())
     }
 
@@ -11212,7 +12528,7 @@ source = "oldrc""#,
         assert!(
             touched_paths(&req)?
                 .iter()
-                .all(|(path, _)| path != &target_state_path(&req))
+                .any(|(path, _)| path == &target_state_path(&req))
         );
 
         // a symlink-each entry shares its target with unmanaged files

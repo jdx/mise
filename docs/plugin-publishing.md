@@ -12,8 +12,8 @@ with `mise plugins install` or list it under `[plugins]` in `mise.toml`.
 The mise registry does not accept new tools backed by asdf or vfox plugins (see
 the [backend acceptance tiers](/contributing/registry.html#backend-acceptance-tiers)),
 so your repository URL is how people install your plugin. These steps apply to
-Lua tool, backend, environment and package manager plugins. For shell-script
-plugins, see [asdf plugins (legacy)](/asdf-legacy-plugins.html).
+Lua tool, backend, environment, package manager and settings plugins. For
+shell-script plugins, see [asdf plugins (legacy)](/asdf-legacy-plugins.html).
 
 ## Before you release {#publishing-checklist}
 
@@ -58,8 +58,8 @@ plugin_dir="$PWD"
 
 Unset other `MISE_*` variables your shell exports that change the result, such
 as `MISE_SAFE` or `MISE_DISABLE_BACKENDS`. These directories isolate mise's
-own state only: package manager plugins and the installers a plugin runs can
-still change the machine.
+own state only: package manager and settings plugins, and the installers a
+plugin runs, can still change the machine.
 
 Then run the checks for your plugin type. The names are placeholders:
 
@@ -69,6 +69,7 @@ Then run the checks for your plugin type. The names are placeholders:
 | Backend         | `mise ls-remote test-plugin:example`, `mise use test-plugin:example@1.0.0`, `mise exec -- example --version`                                                                                                                                                               |
 | Environment     | Add `_.test-plugin = { ... }` under `[env]`, then check `mise env --json` or `mise exec -- printenv MY_VAR`.                                                                                                                                                               |
 | Package manager | Follow the testing advice in [package manager plugins](/package-plugin-development.html).                                                                                                                                                                                  |
+| Settings        | Set `experimental = true` under `[settings]` and declare `[bootstrap.settings.test-plugin]` with a setting that is safe to change, set to a value that differs from its current one, then run `mise bootstrap settings apply --dry-run test-plugin` and check that it lists the change, then `mise bootstrap settings apply test-plugin` and `mise bootstrap settings status --missing test-plugin`. Without a section, mise never runs the plugin. |
 
 Test a fixed tool version rather than `latest`, so a new upstream release does
 not change the result. The command after `mise exec --` must name the tool's

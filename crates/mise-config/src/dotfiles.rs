@@ -77,6 +77,8 @@ pub struct DotfileTableDecl {
     /// symlink-each and directory copy only: deploy each source path component named "dot-<name>" as ".<name>", like GNU Stow's --dotfiles; exclude still matches source names
     #[serde(default)]
     pub dot_prefix: bool,
+    /// symlink and symlink-each only: when the source is inside a linked Git worktree, link to the same path in the repository's main checkout instead, so the link keeps working after the worktree is removed; the source must exist there
+    pub main_checkout: Option<bool>,
     /// symlink and symlink-each only: link by a path relative to the link's directory instead of an absolute one; overrides the dotfiles.relative_symlinks setting (ignored on Windows)
     pub relative: Option<bool>,
     /// octal permissions for the target, such as "0600"; overrides what copy, template, and inline content entries set, and on its own manages only the permissions of an existing target; on a merge entry it sets the mode only when apply creates the target, never on one that exists (Unix only)
@@ -123,6 +125,11 @@ pub enum MergeSetting {
     Mode(String),
 }
 
+impl MergeSetting {
+    /// The mode that sets only the keys the target has no value for.
+    pub const MISSING: &str = "missing";
+}
+
 // One `variants = [{ … }]` element of a `[dotfiles]` entry.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -146,8 +153,8 @@ pub struct DotfileVariantDecl {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DotfileGroupDecl {
-    /// the directory tree the group deploys; a relative path resolves against dotfiles.root
-    pub root: String,
+    /// the directory tree the group deploys, by default the directory named after the group; a relative path resolves against dotfiles.root
+    pub root: Option<String>,
     /// target directory, absolute or starting with ~/
     #[schemars(extend("default" = "~"))]
     pub target: Option<String>,
@@ -166,12 +173,12 @@ pub struct DotfileGroupDecl {
     pub manifest: Option<String>,
     /// link by a path relative to the link's directory; overrides the dotfiles.relative_symlinks setting (ignored on Windows)
     pub relative: Option<bool>,
-    /// entries for parts of the tree, written like [dotfiles] entries and applied only while the group is selected. A whole-file entry is keyed by its target path inside the group's target and cut out of the walk; a block, line, or merge edit is keyed by the path of the file it edits, inside the group's target, then "/" and an id. A missing source is found under the root at the entry's path inside the target, and a relative source starts at the root
+    /// entries for parts of the tree, written like [dotfiles] entries and applied only while the group is selected. A whole-file entry is keyed by its target path and cut out of the walk; a block, line, or merge edit is keyed by the path of the file it edits, then "/" and an id. A missing source is found under the root at the entry's path inside the group's target, and a relative source starts at the root; an entry outside the group's target needs a source
     pub entries: Option<IndexMap<String, DotfileGroupEntryDecl>>,
 }
 
 // One `[dotfile_groups.<name>.entries]` value.
-/// an entry for a path inside the group's target: a whole-file entry's source path, or a table as in [dotfiles] for a whole-file entry or a block, line, or merge edit
+/// an entry of a group: a whole-file entry's source path, or a table as in [dotfiles] for a whole-file entry or a block, line, or merge edit
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
@@ -199,10 +206,10 @@ pub struct DotfileGroupEntryTableDecl {
     pub source: Option<String>,
     /// literal inline file content; alternative to source
     pub content: Option<String>,
-    /// how to apply a whole-file source to the target; omitted uses the group's mode. "absent" removes a file or symlink at the target and takes no source. "track" saves the file's history where it is, and "track-local" saves it in this machine's local-only history, which is never shared
+    /// how to apply a whole-file source to the target; omitted uses the group's mode. "absent" removes a file or symlink at the target and takes no source. "track" saves the file's history where it is, and "track-local" saves it in this machine's local-only history, which is never shared. "fnox" writes the file fnox stores for the target (`fnox set --file`) with mode 0600 and takes no source
     // A string, so a mode from a newer mise warns and is skipped.
     #[schemars(extend("anyOf" = [
-        {"enum": ["symlink", "symlink-each", "copy", "template", "absent", "track", "track-local"]},
+        {"enum": ["symlink", "symlink-each", "copy", "template", "absent", "track", "track-local", "fnox"]},
         {"type": "string"}
     ]))]
     pub mode: Option<String>,
@@ -222,6 +229,8 @@ pub struct DotfileGroupEntryTableDecl {
     /// symlink-each and directory copy only: deploy each source path component named "dot-<name>" as ".<name>", like GNU Stow's --dotfiles; exclude still matches source names
     #[serde(default)]
     pub dot_prefix: bool,
+    /// symlink and symlink-each only: when the source is inside a linked Git worktree, link to the same path in the repository's main checkout instead, so the link keeps working after the worktree is removed; the source must exist there
+    pub main_checkout: Option<bool>,
     /// symlink and symlink-each only: link by a path relative to the link's directory instead of an absolute one; overrides the dotfiles.relative_symlinks setting (ignored on Windows)
     pub relative: Option<bool>,
     /// octal permissions for the target, such as "0600"; overrides what copy, template, and inline content entries set, and on its own manages only the permissions of an existing target; on a merge entry it sets the mode only when apply creates the target, never on one that exists (Unix only)
@@ -250,11 +259,11 @@ pub struct DotfileGroupEntryTableDecl {
     pub position: Option<String>,
     /// comment prefix for edit marker lines; inferred from the file extension when omitted
     pub comment: Option<String>,
-    /// edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, or YAML target and leaves the target's other keys to the application that also writes it; "missing" sets only the keys the target has no value for; the format comes from the target's extension unless "format" names it
+    /// edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; "missing" sets only the keys the target has no value for; the format comes from the target's extension unless "format" names it
     #[serde(default)]
     #[schemars(schema_with = "schema::merge")]
     pub merge: Option<MergeSetting>,
-    /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json
-    #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml"]}, {"type": "string"}]))]
+    /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
+    #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
     pub format: Option<String>,
 }

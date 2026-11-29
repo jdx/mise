@@ -14,7 +14,7 @@ you need:
 | `config`     | Approval of every project config file, bound to its content. No automatic trust, including in CI. |
 | `env_files`  | Approval of the files that `env._.file`, `env._.source` and the `env_file` setting load.          |
 | `plugins`    | Refuses to install an unregistered community plugin by short name.                                |
-| `provenance` | Re-verifies provenance on every install and confirms a mise-versions "no attestations" answer.    |
+| `provenance` | Re-verifies provenance on every install and confirms mise-versions' "none" answers with GitHub.   |
 
 Paranoid mode does not sandbox the commands you approve; see
 [Sandboxing](/sandboxing.html).
@@ -88,7 +88,8 @@ in these ways:
 - `mise run`, `mise install`, `mise exec`, `mise watch` and the `mise daemons`
   start, restart and register commands do not trust the config they load.
 - CI does not make config trusted, and `--yes`, `MISE_YES=1` and `CI` do not
-  answer the trust prompt. In a terminal, mise still asks.
+  answer the trust prompt. In a terminal, mise still asks: a command you type
+  there does not [trust the project for you](/security.html#typed-in-a-terminal).
 - Trust is not shared between git worktrees.
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.
@@ -112,7 +113,9 @@ approval:
 
 If [safe mode](/security.html#safe-mode) is also on, it takes precedence: project
 config loads without a trust prompt because it cannot run code, and nothing is
-marked trusted.
+marked trusted. Env files that mise finds by searching do not load in safe mode
+even when approved, and one that you name by absolute path still needs approval
+with `env_files` on.
 
 ### Remote includes
 
@@ -128,9 +131,19 @@ include = [
 ]
 ```
 
-### Environment files {#environment-files}
+The same rule covers the remote task sources of project config: a task `file`
+that is a URL and a remote entry of
+[`task_config.includes`](/tasks/task-configuration.html#task_config.includes).
+A task `file` can only be pinned as a `git::` URL with a commit sha, so an
+`https://` file fails to load. A remote include can be a `git::` URL with a
+commit sha or an `oci::` reference with a digest; a `zip::` include names no
+fixed content and fails to load. Global and system config are trusted by their
+path, so their remote task sources need no pin.
 
-The `env_files` category applies to this. A file that [`env._.file`](/environments/#env-file) loads, or a script that
+## Environment files {#environment-files}
+
+With the `env_files` category on, a file that
+[`env._.file`](/environments/#env-file) loads, or a script that
 [`env._.source`](/environments/#env-source) runs, is not covered by the trust of
 the config that names it, because an edit to it changes the environment of every
 command. Each existing file needs its own trust, bound to its content, and fails
@@ -143,29 +156,49 @@ mise trust
 
 `mise trust` with no path trusts the nearest untrusted config and every env file
 and script that config reads, and again after an edit. `mise trust .env` trusts
-only that file.
+only that file. With `env_files` on and `config` off, naming a file trusts its
+project when the file has one of mise's own config names, such as `mise.toml`,
+`.tool-versions` or `.mise/conf.d/*.toml`, or a name that the
+`MISE_OVERRIDE_CONFIG_FILENAMES` or `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`
+environment variable sets. A name that only a `.miserc.toml` adds does not
+count, because a project's `.miserc.toml` loads before anything is trusted.
 
 This applies to every `_.file` format, to `_.source` scripts, and to the files the
 [`env_file`](/configuration/settings.html#env_file) setting finds. It includes a
-file that a global `find_up = true` entry or a glob finds in a repository. It
-does not apply to a global `_.file` or `_.source` entry that names one file
-without a glob, which you chose.
+file that a global `find_up = true` entry or a glob finds in a repository, and
+one that a global entry reaches through a template or `$VAR`, such as
+<span v-pre>`{{cwd}}/.env`</span>. It does not apply to a global `_.file` or
+`_.source` entry that names one file without a glob, a template or a `$VAR`,
+which you chose.
 
-Approval is bound to the file's content whether or not `config` is on. To load a file without approving each change, put it under
+Approval is bound to the file's content whether or not `config` is on. It
+approves the file as an env file only: if the same path is later loaded as a
+config, through a symlink, a directory that replaced the file or a filename
+setting, it needs trust as a config like any other.
+
+mise 2026.11.14 and earlier recorded an env file approval and a config trusted
+with `config` on in the same way, so after an upgrade mise cannot tell them
+apart and counts such a record as an env file approval only. A config you
+trusted with `config` on is asked about once more; answering the prompt or
+running `mise trust` records it as config again. Configs trusted with `config`
+off are not affected.
+
+To load a file without approving each change, put it under
 [`trusted_config_paths`](/configuration/settings.html#trusted_config_paths).
 Like the other settings that stay trusted by path, it is global-only, so a
 project cannot opt its own files out.
 
 ## Community plugins {#plugins}
 
-The `plugins` category changes this. In normal mode, installing a community plugin by short name asks for
-confirmation. Paranoid mode refuses instead. Unlike config trust, `--yes`,
-`MISE_YES=1`, CI and `--force` still allow the install.
+Without paranoid mode, installing a community plugin by short name asks for
+confirmation. With the `plugins` category on, mise refuses instead. Unlike
+config trust, `--yes`, `MISE_YES=1`, CI and `--force` still allow the install.
 
 A short name counts as trusted when its URL matches an asdf or vfox plugin in
 mise's registry, or when the plugin is in the `mise-plugins` GitHub
-organization. To install any other plugin, give its full Git URL on the command
-line or in `[plugins]`. Naming the URL is your decision to trust that source:
+organization. To install any other plugin, give its full Git URL to
+`mise plugins install`, or list it in `[plugins]` and run `mise install`.
+Naming the URL is your decision to trust that source:
 
 ```sh
 mise plugins install example https://github.com/example/asdf-example
@@ -181,6 +214,18 @@ Minisign and GitHub attestations, instead of reusing the result recorded in
 network access. It adds no check the backend does not support, and it does not
 re-check a tool that is already installed.
 
+The category also tightens two checks that work differently:
+
+- For `npm:` tools, Sigstore provenance verification stays on even when
+  [`npm.provenance`](/configuration/settings.html#npm.provenance) is `false`.
+  An install mise cannot verify fails instead of going unchecked: one through a
+  package manager other than the embedded aube, or one of a local archive
+  pinned only by a `checksum` option. See
+  [npm provenance](/dev-tools/backends/npm.html#provenance).
+- The [download cache](/configuration/settings.html#download_cache) reuses and
+  keeps only downloads with a pinned checksum, because only those are checked
+  after the download.
+
 ## Attestations from mise-versions
 
 mise asks [mise-versions](/configuration/settings.html#use_versions_host)
@@ -190,17 +235,32 @@ and requires it to name the artifact's repository, so mise-versions cannot vouch
 for an artifact. It can, however, answer that an artifact has none. Normal mode
 accepts that answer, and a lockfile written afterwards records no provenance.
 
-The `provenance` category confirms a "none" answer with GitHub before it skips verification.
-This costs one GitHub API request per artifact without attestations.
+The `provenance` category confirms a "none" answer with GitHub before it skips
+verification. This costs one GitHub API request per artifact without attestations.
 
 Neither mode accepts "none" for a release the mise registry says must have
 attestations: a `github:` backend, or an `aqua:` backend whose recipe declares
 them, at or after the backend's
 [`attestations_since`](/contributing/registry.html#required-attestations)
-version. There a missing attestation fails the install and `mise lock`.
+version. There a missing attestation fails the install and `mise lock`. A
+release named by numbers alone (`v0.72`) is compared by those numbers; a channel
+or ref such as `nightly` is not compared and stays unaffected.
 
 In either mode, when mise-versions fails to answer (a timeout, a lost
 connection, or a `429` or `5xx` response), mise asks GitHub's attestation API
 instead and verifies what GitHub returns the same way.
 [`provenance_api_failures_fatal`](/configuration/settings.html#provenance_api_failures_fatal)
 then decides what happens if GitHub fails too.
+
+## Release lists from mise-versions
+
+A [packslip](/dev-tools/packslip-verification.html) project on GitHub can
+withdraw releases in a signed release list, which mise asks mise-versions for
+first. mise verifies any list it returns, but nothing signs the answer that a
+repository has none, and a project with no list withdraws nothing. Normal mode
+accepts that answer.
+
+The `provenance` category asks GitHub for the list instead, and GitHub's answer
+counts: a list there is verified and applied, and a `404` confirms there is
+none. When GitHub cannot be read, the command fails. This costs one request to
+`raw.githubusercontent.com` per project and command.

@@ -166,12 +166,26 @@ impl EditOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, strum::EnumIter)]
 pub enum LinePosition {
     Prepend,
     #[default]
     Append,
 }
+
+impl LinePosition {
+    /// The position an entry's `position` key names.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "append" => Some(Self::Append),
+            "prepend" => Some(Self::Prepend),
+            _ => None,
+        }
+    }
+}
+
+/// The engines an entry's `template` key may name.
+pub(crate) const TEMPLATE_ENGINES: [&str; 1] = ["tera"];
 
 /// one edit, resolved against the config file that declared it
 #[derive(Debug, Clone)]
@@ -316,8 +330,11 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
     merged.into_values().collect()
 }
 
+/// keys that make an entry an edit of part of a file instead of a whole file
+pub(crate) const EDIT_KEYS: [&str; 5] = ["block", "line", "template", "comment", "position"];
+
 /// keys that only mean something on a whole-file entry
-const WHOLE_FILE_KEYS: [&str; 17] = [
+pub(crate) const WHOLE_FILE_KEYS: [&str; 18] = [
     "mode",
     "content",
     "permissions",
@@ -332,6 +349,7 @@ const WHOLE_FILE_KEYS: [&str; 17] = [
     "remove_empty",
     "create_if_missing",
     "relative",
+    "main_checkout",
     "dot_prefix",
     "group",
     "depends",
@@ -421,33 +439,27 @@ fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTom
             }
         }
         toml::Value::Table(table) => {
-            // `{ enabled = false }` turns off an inherited whole-file entry
-            let only_enabled = table.len() == 1 && table.contains_key("enabled");
-            let is_whole_file_table = table.is_empty()
-                || only_enabled
-                || table.contains_key("mode")
-                || table.contains_key("remove_empty")
-                || table.contains_key("create_if_missing")
-                || (table.contains_key("source")
-                    || table.contains_key("content")
-                    || table.contains_key("permissions")
-                    || table.contains_key("dot_prefix"))
-                    && !table.contains_key("block")
-                    && !table.contains_key("line")
-                    && !table.contains_key("template")
-                    && !table.contains_key("comment")
-                    && !table.contains_key("position");
-            if is_whole_file_table {
-                return None;
-            }
-            // an edit owns lines in a file, not the file itself; dropping
-            // the key silently would leave the declared mode unapplied
-            for key in ["permissions", "dot_prefix"] {
-                if table.contains_key(key) {
-                    warn!(
-                        "[dotfiles].\"{path_and_id}\": {key} applies to whole-file entries, not block or line edits, ignoring entry"
-                    );
+            let has_edit_key = EDIT_KEYS.iter().any(|key| table.contains_key(*key));
+            if !has_edit_key {
+                // without an edit key a table that carries a whole-file key is
+                // a whole-file entry; anything else is an edit mise cannot read
+                let is_whole_file_table = table.is_empty()
+                    || table.contains_key("source")
+                    || WHOLE_FILE_KEYS.iter().any(|key| table.contains_key(*key));
+                if is_whole_file_table {
                     return None;
+                }
+            } else {
+                // an edit owns lines in a file, not the file itself; dropping
+                // the key silently would leave the declared mode, variants or
+                // other whole-file setting unapplied
+                for key in WHOLE_FILE_KEYS {
+                    if table.contains_key(key) {
+                        warn!(
+                            "[dotfiles].\"{path_and_id}\": {key} applies to whole-file entries, not block or line edits, ignoring entry"
+                        );
+                        return None;
+                    }
                 }
             }
         }
@@ -481,13 +493,6 @@ fn resolve_entry(
     if path.is_relative() {
         bail!("path \"{path_raw}\" must be absolute or start with ~/, ignoring entry");
     }
-    // ids end up inside marker lines — keep them to characters that can't
-    // collide with the marker syntax itself
-    if id.is_empty() || !id.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)) {
-        bail!(
-            "\"{path_raw}\".{id:?}: ids may only contain letters, digits, '_', '-', and '.', ignoring entry"
-        );
-    }
     let mut origin = ResourceOrigin {
         config: config_path.to_path_buf(),
         config_root: crate::host::config_root(config_path),
@@ -508,6 +513,14 @@ fn resolve_entry(
         },
         EditTomlEntry::Table(table) => table,
     };
+    if let Some(merge) = &entry.merge {
+        check_merge_key_has_id(path_raw, &id, &path, &entry, merge)?;
+    }
+    if !is_valid_id(&id) {
+        bail!(
+            "\"{path_raw}\".{id:?}: ids may only contain letters, digits, '_', '-', and '.', ignoring entry"
+        );
+    }
     if let Some(merge) = &entry.merge {
         let op = merge_op(path_raw, &id, &path, &entry, merge, base, &mut origin)?;
         return Ok(EditRequest {
@@ -561,7 +574,7 @@ fn resolve_entry(
             };
             let template = match entry.template.as_deref() {
                 None => false,
-                Some("tera") => true,
+                Some(engine) if TEMPLATE_ENGINES.contains(&engine) => true,
                 Some(other) => {
                     bail!(
                         "\"{path_raw}\".{id}: unknown template engine '{other}' (expected \"tera\"), ignoring entry"
@@ -587,13 +600,12 @@ fn resolve_entry(
                 )
             }
             let position = match entry.position.as_deref() {
-                None | Some("append") => LinePosition::Append,
-                Some("prepend") => LinePosition::Prepend,
-                Some(other) => {
-                    bail!(
-                        "\"{path_raw}\".{id}: unknown line position '{other}' (expected \"append\" or \"prepend\"), ignoring entry"
+                None => LinePosition::default(),
+                Some(name) => LinePosition::parse(name).ok_or_else(|| {
+                    eyre::eyre!(
+                        "\"{path_raw}\".{id}: unknown line position '{name}' (expected \"append\" or \"prepend\"), ignoring entry"
                     )
-                }
+                })?,
             };
             EditOp::Line {
                 line: line.clone(),
@@ -613,6 +625,90 @@ fn resolve_entry(
     })
 }
 
+/// the key is split at its last `/`, so a key written without an id reads as
+/// `<parent dir>/<file name>`; name the missing id instead of blaming the
+/// format. Only the key is checked: whether the target is a directory depends
+/// on the filesystem, and a whole-file entry may replace it before this edit
+/// runs.
+fn check_merge_key_has_id(
+    path_raw: &str,
+    id: &str,
+    path: &Path,
+    entry: &EditTomlTable,
+    merge: &MergeSetting,
+) -> Result<()> {
+    // an invalid merge setting is the error to report; the key is no help then
+    if !matches!(merge, MergeSetting::Bool(true))
+        && !matches!(merge, MergeSetting::Mode(mode) if mode == MergeSetting::MISSING)
+    {
+        return Ok(());
+    }
+    // every other error merge_op reports comes first: none of them is fixed by
+    // adding an id or a format
+    if entry.block.is_some()
+        || entry.line.is_some()
+        || entry.position.is_some()
+        || entry.comment.is_some()
+    {
+        return Ok(());
+    }
+    // without a source the target must imply one. The key as parsed may not
+    // (the home directory itself has none) while the corrected key does, so
+    // the hint stays when either does; a format only fixes the parsed target.
+    let implies_source = |target: &str| {
+        crate::files::implied_source(&crate::files::resolve_target_arg(target)).is_ok()
+    };
+    let parsed_has_source = entry.source.is_some() || implies_source(path_raw);
+    if !parsed_has_source && !implies_source(&format!("{path_raw}/{id}")) {
+        return Ok(());
+    }
+    let id_looks_like_file = Format::from_path(Path::new(id)).is_some();
+    let target_is_unformatted = entry.format.is_none() && Format::from_path(path).is_none();
+    if id_looks_like_file && target_is_unformatted {
+        let suggestion = suggested_key(path_raw, id)?;
+        // a format only helps when the parsed id would be accepted as it is
+        // and the parsed target can get a source
+        let format_alternative = if is_valid_id(id) && parsed_has_source {
+            ", otherwise set a format"
+        } else {
+            ""
+        };
+        // the corrected target may sit where no source can be inferred
+        let source_note = if entry.source.is_none() && !implies_source(&format!("{path_raw}/{id}"))
+        {
+            " together with an explicit source"
+        } else {
+            ""
+        };
+        // show the key parts escaped so a control character cannot split the message
+        let shown_path = escape_string(path_raw)?;
+        let shown_id = escape_string(id)?;
+        bail!(
+            "{shown_path}.{shown_id}: {shown_id} was read as the id and {shown_path} as the target, which has no .json, .jsonc, .toml, .yaml, .yml, or .ini extension; if {shown_id} is the file to merge into, the key is missing its /<id> (for example {suggestion}{source_note}){format_alternative}, ignoring entry"
+        );
+    }
+    Ok(())
+}
+
+/// the corrected key, written as a quoted TOML key. A JSON string is also a
+/// valid TOML basic string, which keys allow; TOML forbids a raw DEL there,
+/// which JSON leaves unescaped.
+fn suggested_key(path_raw: &str, id: &str) -> Result<String> {
+    escape_string(&format!("{path_raw}/{id}/shared"))
+}
+
+/// `s` as a quoted string with every control character escaped; a JSON string
+/// is also a valid TOML basic string, but JSON leaves DEL raw
+fn escape_string(s: &str) -> Result<String> {
+    Ok(serde_json::to_string(s)?.replace('\u{7f}', "\\u007F"))
+}
+
+/// ids end up inside marker lines — keep them to characters that can't
+/// collide with the marker syntax itself
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c))
+}
+
 /// the operation for `{ source = "...", merge = true }`
 fn merge_op(
     path_raw: &str,
@@ -625,7 +721,7 @@ fn merge_op(
 ) -> Result<EditOp> {
     let missing_only = match merge {
         MergeSetting::Bool(true) => false,
-        MergeSetting::Mode(mode) if mode == "missing" => true,
+        MergeSetting::Mode(mode) if mode == MergeSetting::MISSING => true,
         _ => bail!(
             "\"{path_raw}\".{id}: merge must be true or \"missing\" when present, ignoring entry"
         ),
@@ -667,7 +763,7 @@ fn merge_op(
     origin.source = Some(source.clone());
     let template = match entry.template.as_deref() {
         None => false,
-        Some("tera") => true,
+        Some(engine) if TEMPLATE_ENGINES.contains(&engine) => true,
         Some(other) => {
             bail!(
                 "\"{path_raw}\".{id}: unknown template engine '{other}' (expected \"tera\"), ignoring entry"
@@ -702,7 +798,7 @@ fn merge_op(
 
 /// comment prefix for marker lines, by file extension; `#` covers most
 /// config and shell files (and extensionless files like `.zshrc`, `hosts`)
-fn infer_comment(path: &Path) -> &'static str {
+pub(crate) fn infer_comment(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "lua" => "--",
         "vim" | "vimrc" => "\"",
@@ -854,19 +950,17 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         render_source(config, req, &raw)?
     } else if *template {
         let mut tera = mise_util::tera::get_tera(Some(&req.base));
-        crate::host::render_config_str(
-            &mut tera,
-            &raw,
-            config.bootstrap_tera_ctx(&req.origin.config),
-            &req.origin.config,
-        )
-        .map_err(|err| {
-            eyre::eyre!(
-                "[dotfiles].\"{}/{}\": failed to render template: {err}",
-                req.path_raw,
-                req.id
-            )
-        })?
+        let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
+        crate::host_context::insert(&mut context);
+        crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config).map_err(
+            |err| {
+                eyre::eyre!(
+                    "[dotfiles].\"{}/{}\": failed to render template: {err}",
+                    req.path_raw,
+                    req.id
+                )
+            },
+        )?
     } else {
         raw
     };
@@ -1032,6 +1126,11 @@ enum EditCheck {
 /// require rendering) is still needed — callers must not render before this
 /// has been consulted, so blocked entries never execute template code
 fn precheck(req: &EditRequest) -> Result<Option<EditCheck>> {
+    // as root, a link another user made in a parent directory would send the
+    // edit wherever that user likes; the file behind it is not even read
+    if let Some(reason) = crate::managed_files::untrusted_parent_as_root(&req.path)? {
+        return Ok(Some(EditCheck::Blocked(reason)));
+    }
     // edits write through symlinks into whatever they point at (often a
     // dotfile source) — surface that instead of silently doing it
     if req.path.is_symlink() {
@@ -1494,6 +1593,10 @@ pub fn apply(
     let mut waiting: Vec<(PathBuf, u32)> = vec![];
     let applied = (|| -> Result<()> {
         for (i, (req, desired)) in todo.iter().enumerate() {
+            // the prompt, templates and earlier entries ran since planning
+            // vetted the path; root looks again before it reads the file, and
+            // before the journal opens, so a refusal leaves nothing to recover
+            crate::managed_files::refuse_untrusted_parent_as_root(&req.path)?;
             // a fill-only template asks for the secrets of the keys it adds, and
             // only those, once the file as earlier entries left it is known.
             // This comes before the journal, so a secret that cannot be read
@@ -1717,9 +1820,15 @@ pub fn plan_unapply<'a>(
         if matches!(req.op, EditOp::Merge { .. }) {
             continue;
         }
-        if req.path.is_symlink() {
+        // as root, a parent link another user made is never followed
+        let blocked = match crate::managed_files::untrusted_parent_as_root(&req.path) {
+            Ok(None) if req.path.is_symlink() => Some(SYMLINK_REASON.to_string()),
+            Ok(reason) => reason,
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(reason) = blocked {
             problems.push(format!(
-                "  \"{}\" ({}): {SYMLINK_REASON}",
+                "  \"{}\" ({}): {reason}",
                 req.path_raw,
                 req.describe_op()
             ));
@@ -1846,6 +1955,7 @@ pub fn execute_unapply(todo: &[UnapplyPlan<'_>], opts: &UnapplyOpts) -> Result<(
         }
     }
     for plan in todo {
+        crate::managed_files::refuse_untrusted_parent_as_root(&plan.req.path)?;
         let pending =
             journal::begin_changes("dotfiles", &plan.req.path_raw, [plan.req.path.clone()])?;
         unapply_one(plan.req)?;
@@ -2152,6 +2262,43 @@ fn permission_conflicts(requests: &[EditRequest], siblings: &[EditRequest]) -> V
     problems
 }
 
+/// Put `body` between the marker comments for `id` in `text`: replace the
+/// block when its markers are there, append it when they are not. `label`
+/// names the file in the error for corrupted markers.
+pub(crate) fn splice_block(
+    text: &str,
+    comment: &str,
+    id: &str,
+    body: &str,
+    label: &str,
+) -> Result<String> {
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let mut block = vec![begin_marker(comment, id)];
+    // a body of "" means an empty block, not a blank line
+    if !body.is_empty() {
+        block.extend(body.lines().map(|l| l.to_string()));
+    }
+    block.push(end_marker(comment, id));
+    match find_block(
+        &lines.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
+        id,
+        comment,
+    ) {
+        // markers are rewritten too, so a changed comment style or
+        // marker wording converges on reapply
+        Ok(Some((begin, end))) => {
+            lines.splice(begin..=end, block);
+        }
+        Ok(None) => lines.extend(block),
+        Err(reason) => bail!("edits: \"{label}\": {reason}, fix the file manually"),
+    }
+    // a CRLF file stays CRLF, so lines outside the block are not rewritten
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    Ok(out)
+}
+
 fn apply_to_string(req: &EditRequest, desired: Option<&str>, text: &str) -> Result<String> {
     match &req.op {
         EditOp::Merge {
@@ -2168,34 +2315,8 @@ fn apply_to_string(req: &EditRequest, desired: Option<&str>, text: &str) -> Resu
             merged.wrap_err_with(|| format!("merge into \"{}\" failed", req.path.display_user()))
         }
         EditOp::Block { comment, .. } => {
-            let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-            let id = &req.id;
             let desired = desired.expect("resolved block content");
-            let mut block = vec![begin_marker(comment, id)];
-            // a desired of "" means an empty block, not a blank line
-            if !desired.is_empty() {
-                block.extend(desired.lines().map(|l| l.to_string()));
-            }
-            block.push(end_marker(comment, id));
-            match find_block(
-                &lines.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
-                id,
-                comment,
-            ) {
-                // markers are rewritten too, so a changed comment style or
-                // marker wording converges on reapply
-                Ok(Some((begin, end))) => {
-                    lines.splice(begin..=end, block);
-                }
-                Ok(None) => lines.extend(block),
-                Err(reason) => bail!(
-                    "edits: \"{}\": {reason}, fix the file manually",
-                    req.path_raw
-                ),
-            }
-            let mut out = lines.join("\n");
-            out.push('\n');
-            Ok(out)
+            splice_block(text, comment, &req.id, desired, &req.path_raw)
         }
         EditOp::Line { line, position } => {
             // an earlier entry in the same batch may have just written an
@@ -2416,6 +2537,167 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_key_without_an_id_names_the_missing_id() {
+        // a name with a space would fail the id check if that ran first, and
+        // a format would not fix it, so only a valid id offers one
+        for (key, suggestion, offers_format) in [
+            (
+                "~/.config/app/settings.toml",
+                "\"~/.config/app/settings.toml/shared\"",
+                true,
+            ),
+            (
+                "~/.config/app/user settings.toml",
+                "\"~/.config/app/user settings.toml/shared\"",
+                false,
+            ),
+            // the suggestion is a TOML key, so a quote or a newline is escaped
+            (
+                "~/.config/app\"data/settings.toml",
+                "\"~/.config/app\\\"data/settings.toml/shared\"",
+                true,
+            ),
+            (
+                "~/.config/app\nlocal/settings.toml",
+                "\"~/.config/app\\nlocal/settings.toml/shared\"",
+                true,
+            ),
+        ] {
+            // the key is split at its last `/`, as the parser does
+            let (path, id) = split_edit_key(key).unwrap();
+            let entry: EditTomlEntry = toml::from_str("source = \"s\"\nmerge = true").unwrap();
+            let err = resolve_entry(
+                &path,
+                id,
+                entry,
+                Path::new("/cfg"),
+                Path::new("/cfg/mise.toml"),
+            );
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("missing its /<id>"), "{err}");
+            assert!(err.contains(suggestion), "{err}");
+            assert_eq!(err.contains("set a format"), offers_format, "{err}");
+        }
+    }
+
+    #[test]
+    fn the_missing_id_hint_stays_when_only_the_corrected_key_implies_a_source() {
+        // `$HOME/settings.toml` parses as target $HOME, which has no implied
+        // source, while `$HOME/settings.toml/shared` does
+        let key = format!("{}/settings.toml", mise_util::dirs::HOME.display());
+        let (path, id) = split_edit_key(&key).unwrap();
+        let entry: EditTomlEntry = toml::from_str("merge = true").unwrap();
+        let err = resolve_entry(
+            &path,
+            id,
+            entry,
+            Path::new("/cfg"),
+            Path::new("/cfg/mise.toml"),
+        );
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("missing its /<id>"), "{err}");
+        // a format cannot give $HOME itself a source
+        assert!(!err.contains("set a format"), "{err}");
+    }
+
+    #[test]
+    fn the_suggested_key_parses_back_to_the_original_path() {
+        for path in [
+            "~/.config/app",
+            "~/.config/app\"data",
+            "~/.config/app\nlocal",
+            "~/.config/app\u{7f}local",
+            "~/.config/app\\local",
+            "~/.config/app\tlocal",
+        ] {
+            let key = suggested_key(path, "settings.toml").unwrap();
+            let table: toml::Table = toml::from_str(&format!("{key} = true")).unwrap();
+            let keys: Vec<_> = table.keys().cloned().collect();
+            assert_eq!(keys, [format!("{path}/settings.toml/shared")], "{key}");
+        }
+    }
+
+    #[test]
+    fn the_suggested_key_escapes_delete() {
+        let key = "~/.config/app\u{7f}local/settings.toml";
+        let (path, id) = split_edit_key(key).unwrap();
+        let entry: EditTomlEntry = toml::from_str("source = \"s\"\nmerge = true").unwrap();
+        let err = resolve_entry(
+            &path,
+            id,
+            entry,
+            Path::new("/cfg"),
+            Path::new("/cfg/mise.toml"),
+        );
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("app\\u007Flocal"), "{err}");
+    }
+
+    #[test]
+    fn other_merge_errors_are_reported_before_the_missing_id() {
+        for (key, entry, reason) in [
+            (
+                "~/.config/app/settings.toml".to_string(),
+                "source = \"s\"\nmerge = true\nline = \"x\"",
+                "block or line",
+            ),
+            (
+                format!("{OUTSIDE_HOME}/app/settings.toml"),
+                "merge = true",
+                "source is required",
+            ),
+        ] {
+            let (path, id) = split_edit_key(&key).unwrap();
+            let entry: EditTomlEntry = toml::from_str(entry).unwrap();
+            let err = resolve_entry(
+                &path,
+                id,
+                entry,
+                Path::new("/cfg"),
+                Path::new("/cfg/mise.toml"),
+            );
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_merge_setting_is_reported_before_the_missing_id() {
+        let (path, id) = split_edit_key("~/.config/app/settings.toml").unwrap();
+        let entry: EditTomlEntry = toml::from_str("source = \"s\"\nmerge = false").unwrap();
+        let err = resolve_entry(
+            &path,
+            id,
+            entry,
+            Path::new("/cfg"),
+            Path::new("/cfg/mise.toml"),
+        );
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("merge must be true"), "{err}");
+    }
+
+    #[test]
+    fn a_merge_key_with_an_id_that_looks_like_a_file_is_not_refused() {
+        // `~/settings.toml/defaults.toml` is a valid key even while
+        // `~/settings.toml` is a directory that a whole-file entry replaces
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("{}/settings.toml", dir.path().display());
+        file::create_dir_all(&target).unwrap();
+        let (path, id) = split_edit_key(&format!("{target}/defaults.toml")).unwrap();
+        let entry: EditTomlEntry = toml::from_str("source = \"s\"\nmerge = true").unwrap();
+        assert!(
+            resolve_entry(
+                &path,
+                id,
+                entry,
+                Path::new("/cfg"),
+                Path::new("/cfg/mise.toml")
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn invalid_merge_entries_are_refused() {
         for (path, entry, reason) in [
             (
@@ -2512,6 +2794,24 @@ mod tests {
         assert!(edit_entry_from_toml("~/a/config.toml/shared", value).is_some());
         let value: toml::Value = toml::from_str("source = \"s.toml\"").unwrap();
         assert!(edit_entry_from_toml("~/a/config.toml", value).is_none());
+    }
+
+    #[test]
+    fn whole_file_keys_on_a_block_or_line_edit_are_refused() {
+        for extra in [
+            "variants = [{ profile = \"work\" }]",
+            "enabled = false",
+            "mode = \"track\"",
+            "permissions = \"0600\"",
+        ] {
+            let value: toml::Value = toml::from_str(&format!("block = \"text\"\n{extra}")).unwrap();
+            assert!(
+                edit_entry_from_toml("~/a/config.toml/id", value).is_none(),
+                "{extra}"
+            );
+        }
+        let value: toml::Value = toml::from_str("block = \"text\"").unwrap();
+        assert!(edit_entry_from_toml("~/a/config.toml/id", value).is_some());
     }
 
     #[test]
