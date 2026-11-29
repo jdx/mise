@@ -41,6 +41,12 @@ head. Different `--env` values apply the current commit again.
 
   **Default:** `30m`
 - **`--mise-bin <PATH>`** — The mise executable the service runs (default: this one)
+- **`--user <NAME>`** — The account the bootstrap acts for, such as the one that owns Homebrew
+
+  The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself.
+- **`--self-update`** — Update the mise executable to the newest release before each apply
+
+  Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure.
 - **`--dir <DIR>`** — Directory for the pin, state, log and checkout
 
   Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.

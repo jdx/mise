@@ -1,0 +1,198 @@
+//! Running a bootstrap part as the account a root bootstrap acts for. Who
+//! that account is and how mise starts as it are in
+//! `mise_system::bootstrap_user`; this module starts the part and runs it.
+
+use std::process::{Command, Stdio};
+
+use eyre::{Result, WrapErr, bail};
+
+use super::{BootstrapPart, bootstrap_part_name};
+use crate::system::bootstrap_user::{self, BootstrapUser};
+
+/// Apply one bootstrap part as this account, from a configuration on stdin
+///
+/// A root bootstrap acting for an account (see `mise bootstrap pull install
+/// --user`) starts this as that account for each part that belongs to it,
+/// and streams a copy of its configuration on stdin. The copy replaces
+/// `bootstrap-user/config` in mise's state directory, which only this
+/// account can read, and `mise bootstrap --only <PART>` runs there, trusted,
+/// without hooks: the root bootstrap runs those.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapAsUser {
+    /// The part to apply, as `--only` names it
+    #[usage(long, value_name = "PART")]
+    part: String,
+
+    /// Show what would change without changing anything
+    #[usage(long)]
+    dry_run: bool,
+
+    /// Refresh package metadata and update repositories first
+    #[usage(long)]
+    update: bool,
+
+    /// Upgrade installed packages and tools as well
+    #[usage(long)]
+    upgrade: bool,
+
+    /// Skip repositories with uncommitted changes
+    #[usage(long)]
+    skip_dirty: bool,
+
+    /// Remove dotfiles that are no longer declared
+    #[usage(long)]
+    prune_dotfiles: bool,
+}
+
+/// The flags of the root bootstrap that a part run as the account keeps.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PartFlags {
+    pub dry_run: bool,
+    pub update: bool,
+    pub upgrade: bool,
+    pub skip_dirty: bool,
+    pub prune_dotfiles: bool,
+}
+
+impl PartFlags {
+    fn args(self) -> Vec<&'static str> {
+        [
+            (self.dry_run, "--dry-run"),
+            (self.update, "--update"),
+            (self.upgrade, "--upgrade"),
+            (self.skip_dirty, "--skip-dirty"),
+            (self.prune_dotfiles, "--prune-dotfiles"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect()
+    }
+}
+
+impl BootstrapAsUser {
+    pub(super) fn run(self) -> Result<()> {
+        if crate::system::sudo::is_root() {
+            bail!("this runs as the account a root bootstrap acts for, not as root");
+        }
+        if !bootstrap_user::running_as_user() {
+            bail!("only a root bootstrap acting for an account starts this");
+        }
+        // A stable directory of the account's own, not a temporary one: a
+        // dotfile linked from the copy must keep working after this run.
+        // Each part replaces the copy with the one root sends.
+        let base = crate::dirs::STATE.join("bootstrap-user");
+        std::fs::create_dir_all(&base).wrap_err_with(|| format!("creating {}", base.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let ceiling = dunce::canonicalize(&base)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".config-")
+            .tempdir_in(&ceiling)
+            .wrap_err("creating a directory for the configuration")?;
+        #[cfg(unix)]
+        bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
+        let config = ceiling.join("config");
+        let old = ceiling.join(".config-old");
+        if old.exists() {
+            std::fs::remove_dir_all(&old)?;
+        }
+        if config.exists() {
+            std::fs::rename(&config, &old)?;
+        }
+        std::fs::rename(staging.keep(), &config)
+            .wrap_err_with(|| format!("creating {}", config.display()))?;
+        if old.exists() {
+            std::fs::remove_dir_all(&old)?;
+        }
+        let flags = PartFlags {
+            dry_run: self.dry_run,
+            update: self.update,
+            upgrade: self.upgrade,
+            skip_dirty: self.skip_dirty,
+            prune_dotfiles: self.prune_dotfiles,
+        };
+        let status = Command::new(std::env::current_exe()?)
+            .args(["bootstrap", "--yes", "--only", &self.part])
+            .args(flags.args())
+            .current_dir(&config)
+            .stdin(Stdio::null())
+            // the copy is what the root bootstrap trusted
+            .env("MISE_TRUSTED_CONFIG_PATHS", &config)
+            .env("MISE_CEILING_PATHS", &ceiling)
+            // the account's own global config is not part of what the root
+            // bootstrap applies
+            .env(
+                "MISE_GLOBAL_CONFIG_FILE",
+                ceiling.join("no-global-config.toml"),
+            )
+            .status()
+            .wrap_err("running mise bootstrap")?;
+        if !status.success() {
+            bail!("mise bootstrap --only {} failed with {status}", self.part);
+        }
+        Ok(())
+    }
+}
+
+/// Runs `part` as `user` with a copy of the configuration in the working
+/// directory, and waits for it. Its output goes where this bootstrap's does.
+pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) -> Result<()> {
+    let name = bootstrap_part_name(&part);
+    info!("bootstrap: {name} as {}", user.name);
+    let root = std::env::current_dir()?;
+    let mut command = user.command(&std::env::current_exe()?)?;
+    command
+        .args(["bootstrap", "__as-user", "--part", &name])
+        .args(flags.args())
+        .envs(crate::env::mise_env_for_child())
+        .stdin(Stdio::piped());
+    let mut child = command.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            eyre::eyre!(
+                "{} cannot run {}; install mise where every account can run it, such as /usr/local/bin/mise",
+                user.name,
+                std::env::current_exe()
+                    .map(|exe| exe.display().to_string())
+                    .unwrap_or_else(|_| "mise".to_string())
+            )
+        } else {
+            eyre::eyre!("running mise as {}: {err}", user.name)
+        }
+    })?;
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let writer = std::thread::spawn(move || -> Result<()> {
+        #[cfg(unix)]
+        bootstrap_user::write_tree(&root, stdin)?;
+        #[cfg(not(unix))]
+        drop((root, stdin));
+        Ok(())
+    });
+    let status = child.wait().wrap_err("running mise bootstrap")?;
+    let written = writer
+        .join()
+        .unwrap_or_else(|_| Err(eyre::eyre!("copying the configuration panicked")));
+    if !status.success() {
+        bail!("bootstrap {name} as {} failed with {status}", user.name);
+    }
+    written.wrap_err_with(|| format!("copying the configuration for {}", user.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_flags_become_arguments() {
+        assert!(PartFlags::default().args().is_empty());
+        let flags = PartFlags {
+            dry_run: true,
+            upgrade: true,
+            ..Default::default()
+        };
+        assert_eq!(flags.args(), ["--dry-run", "--upgrade"]);
+    }
+}

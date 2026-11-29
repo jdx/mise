@@ -86,6 +86,10 @@ impl Paths {
     pub fn lock(&self) -> PathBuf {
         self.dir.join("pull.lock")
     }
+    /// The `sudo` a bootstrap acting for `user` finds first on `PATH`.
+    pub fn bin(&self) -> PathBuf {
+        self.dir.join("bin")
+    }
 }
 
 /// What `mise bootstrap pull install` pins. A run reads only this file, never
@@ -106,6 +110,14 @@ pub struct Pin {
     pub interval_secs: u64,
     /// The mise executable the service runs.
     pub mise_bin: PathBuf,
+    /// The account the bootstrap acts for: the one that would run
+    /// `mise bootstrap` itself. Unset, root acts for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Update `mise_bin` to the newest signed mise release before each apply
+    /// (`mise bootstrap --self-update`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_update: bool,
     /// SHA-256 of the allowed signers, which live in
     /// `allowed_signers.<digest>` beside the pin. Naming the file by its
     /// content makes the pin and its signers one atomic change: replacing
@@ -156,6 +168,9 @@ impl Pin {
         }
         if !self.mise_bin.is_absolute() {
             bail!("the mise executable must be an absolute path");
+        }
+        if let Some(user) = &self.user {
+            crate::bootstrap_user::validate_name(user)?;
         }
         if let Some(env) = &self.env
             && let Some(name) = env
@@ -371,6 +386,9 @@ pub struct LastApplied {
     pub signer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<Vec<String>>,
+    /// The account the bootstrap acted for, when the pin names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub applied_at: String,
     pub mise_version: String,
     pub hostname: String,
@@ -953,15 +971,9 @@ fn find_tools() -> Result<Tools> {
             path: None,
         });
     }
-    let search = std::env::var_os("PATH").unwrap_or_else(|| SERVICE_PATH.into());
-    let dirs = std::env::split_paths(&search)
-        .filter(|dir| check_root_only_path(dir).is_ok())
-        .collect::<Vec<_>>();
+    let dirs = root_only_path_dirs();
     let find = |name: &str| -> Result<PathBuf> {
-        dirs.iter()
-            .map(|dir| dir.join(name))
-            .find(|program| program.is_file() && check_root_only_path(program).is_ok())
-            .ok_or_else(|| {
+        find_root_only_program(&dirs, name).ok_or_else(|| {
                 eyre!(
                     "pull mode found no {name} that only root can change on PATH; install one in a root-owned directory such as /usr/bin"
                 )
@@ -972,6 +984,52 @@ fn find_tools() -> Result<Tools> {
         ssh_keygen: find("ssh-keygen")?,
         path: Some(std::env::join_paths(&dirs)?),
     })
+}
+
+/// The directories on `PATH` (or the service's `PATH`) that only root can
+/// change.
+#[cfg(unix)]
+fn root_only_path_dirs() -> Vec<PathBuf> {
+    let search = std::env::var_os("PATH").unwrap_or_else(|| SERVICE_PATH.into());
+    std::env::split_paths(&search)
+        .filter(|dir| check_root_only_path(dir).is_ok())
+        .collect()
+}
+
+#[cfg(unix)]
+fn find_root_only_program(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|program| program.is_file() && check_root_only_path(program).is_ok())
+}
+
+/// Writes the `sudo` that [`Paths::bin`] holds for a bootstrap acting for an
+/// account (see [`crate::bootstrap_user::sudo_shim`]). It hands anything it
+/// does not run itself to the first `sudo` on `PATH` that only root can
+/// change. Returns the directory to put first on the bootstrap's `PATH`.
+#[cfg(unix)]
+pub fn write_sudo_shim(paths: &Paths) -> Result<PathBuf> {
+    let bin = paths.bin();
+    let real = find_root_only_program(&root_only_path_dirs(), "sudo")
+        .filter(|real| real.parent() != Some(bin.as_path()));
+    if !bin.is_dir() {
+        std::fs::create_dir(&bin).wrap_err_with(|| format!("creating {}", bin.display()))?;
+    }
+    set_mode(&bin, 0o755)?;
+    if nix::unistd::geteuid().is_root() {
+        check_root_only_path(&bin)?;
+    }
+    write_file(
+        &bin.join("sudo"),
+        crate::bootstrap_user::sudo_shim(real.as_deref()),
+        0o755,
+    )?;
+    Ok(bin)
+}
+
+#[cfg(not(unix))]
+pub fn write_sudo_shim(paths: &Paths) -> Result<PathBuf> {
+    Ok(paths.bin())
 }
 
 #[cfg(not(unix))]
@@ -1738,6 +1796,8 @@ mod tests {
             env: None,
             interval_secs: 1800,
             mise_bin: "/usr/local/bin/mise".into(),
+            user: None,
+            self_update: false,
             allowed_signers_sha256: signers_digest("x"),
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
@@ -1768,6 +1828,8 @@ mod tests {
             interval_secs: 1800,
             // absolute on every platform, which validate requires
             mise_bin: std::env::current_exe().unwrap(),
+            user: Some("admin".into()),
+            self_update: true,
             allowed_signers_sha256: signers_digest("x"),
         };
         let text = toml::to_string(&pin).unwrap();
@@ -1780,9 +1842,22 @@ mod tests {
         let mut bad = pin.clone();
         bad.repository = "ext::sh -c evil".into();
         assert!(bad.validate().is_err());
+        let mut bad = pin.clone();
+        bad.user = Some("root".into());
+        assert!(bad.validate().is_err());
+        let mut bad = pin.clone();
+        bad.user = Some("-oProxyCommand".into());
+        assert!(bad.validate().is_err());
         let mut bad = pin;
         bad.interval_secs = 5;
         assert!(bad.validate().is_err());
+        // a pin written before `user` and `self_update` existed still loads
+        let old: Pin = toml::from_str(&format!(
+            "repository = \"{PINNED}\"\nref = \"main\"\ninterval_secs = 1800\nmise_bin = \"/usr/local/bin/mise\"\nallowed_signers_sha256 = \"{}\"\n",
+            signers_digest("x")
+        ))
+        .unwrap();
+        assert_eq!((old.user, old.self_update), (None, false));
     }
 
     #[cfg(unix)]
@@ -1814,6 +1889,8 @@ mod tests {
             env: None,
             interval_secs: 1800,
             mise_bin: "/usr/local/bin/mise".into(),
+            user: None,
+            self_update: false,
             allowed_signers_sha256: signers_digest("x"),
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());

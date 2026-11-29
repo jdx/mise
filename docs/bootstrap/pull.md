@@ -41,6 +41,7 @@ sudo mise bootstrap pull install \
   --ref main \
   --allowed-signers ./allowed_signers \
   --env mac-ci \
+  --user admin \
   --interval 30m
 ```
 
@@ -48,8 +49,8 @@ sudo mise bootstrap pull install \
 
 1. Copies the allowed signers file into the pull directory, named by its
    SHA-256 digest.
-2. Writes the URL, ref, environments, interval, and that digest to
-   `pull.toml` there. A relative local `--repo` path is stored as an
+2. Writes the URL, ref, environments, bootstrap user, interval, and that
+   digest to `pull.toml` there. A relative local `--repo` path is stored as an
    absolute one.
 3. Installs the service and starts the first run:
    - on macOS, the LaunchDaemon
@@ -65,7 +66,8 @@ them.
 `--ref` takes a branch, which is `main` by default, or a full ref such as
 `refs/tags/live`. `--env` sets the
 [config environments](/configuration/environments.html) the bootstrap loads.
-Without it, the host's own miserc chooses them.
+Without it, the host's own miserc chooses them. `--user` names the account
+the bootstrap acts for; see [Act for an account](#user).
 
 The service runs the mise executable that ran `install`. Pass `--mise-bin`
 to choose another. The executable and every directory above it must be owned
@@ -88,6 +90,77 @@ Fetching a private repository uses root's Git credentials, such as a deploy
 key in `/var/root/.ssh` (macOS) or `/root/.ssh` (Linux) for an SSH URL. Git
 never prompts, so a missing credential fails the fetch and `status` shows the
 error.
+
+## Act for an account {#user}
+
+A configuration written for [`mise bootstrap remote`](/bootstrap/remote.html)
+or for `mise bootstrap` at a terminal expects a person's account to run it:
+Homebrew in a prefix that account owns, preferences in its home, and hooks
+that call `sudo` and read `SUDO_USER`. Pull mode runs as root, so tell it
+which account plays that part:
+
+```sh
+sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
+```
+
+The bootstrap still runs as root, and parts that need root, such as system
+files, LaunchDaemons, services, and hooks, run as root. With `--user`:
+
+- The bootstrap sees the account as `SUDO_USER`, `SUDO_UID`, and `SUDO_GID`,
+  as if the account had run `sudo mise bootstrap`, and as
+  `MISE_BOOTSTRAP_USER`. Hooks, tasks, and templates can read them, for
+  example `{{ env.MISE_BOOTSTRAP_USER }}`.
+- `sudo` in a hook or task finds a wrapper first on `PATH`, in `bin/` of the
+  pull directory. A real `sudo` run by root would set `SUDO_USER` to `root`,
+  so the wrapper runs `sudo command`, with any of `-E`, `-H`, and `-n`,
+  directly as root and keeps the environment. Other options, such as
+  `sudo -u`, go to the real `sudo`, which root runs without a password.
+- These parts run as the account, with its user and group IDs and an
+  environment from its account entry:
+  - Homebrew formulae and casks (`brew:` and `brew-cask:` packages)
+  - per-user [macOS preferences](/bootstrap/macos-defaults.html) and login items
+  - [LaunchAgents](/bootstrap/launchd.html)
+  - [dotfiles](/dotfiles.html), [shell activation](/bootstrap/shell.html), and
+    [repositories](/bootstrap/repos.html)
+  - [tools](/dev-tools/index.html), installed in the account's mise directories
+
+  Root starts a mise as the account for each of these parts and sends it a
+  copy of the checkout, without `.git`, on stdin. That mise unpacks the copy
+  into `bootstrap-user/config` in its own
+  [state directory](/directories.html), normally
+  `~/.local/state/mise/bootstrap-user/config`, which only the account can
+  read, and applies the part from there, without hooks. Dotfiles linked from
+  the repository link into that copy, which each run replaces. The account never reads root's checkout, and root never writes into
+  a directory the account owns, so root never works in a Homebrew prefix or
+  home directory that the account could redirect. The account's own global
+  config is not loaded: only the verified checkout applies. Secret inputs
+  that only root can read are not available to these parts.
+
+Machine-wide preferences, Spotlight, power settings, the login shell, and
+everything else run as root. Linux systemd user units are skipped, as they
+are under `sudo mise bootstrap`.
+
+The account must exist when you run `install`, and must not be root. The
+mise executable must be one the account can run, which a root-owned
+`/usr/local/bin/mise` or `/usr/local/libexec/mise` is. Changing `--user`
+applies the current commit again.
+
+## Keep mise up to date {#self-update}
+
+The service runs the pinned mise executable, and nothing changes it unless
+you ask. Pass `--self-update` to `install` to update it with each apply:
+
+```sh
+sudo mise bootstrap pull install --repo ... --allowed-signers ... --self-update
+```
+
+Each run that applies a commit runs `mise bootstrap --self-update`, which
+installs the newest mise release over the pinned executable, after checking
+the release's signature, and then applies the commit with the new version.
+A run that finds no new commit changes nothing, so pushing a signed commit
+is what updates the fleet. A failed update fails the apply, which is retried
+like any other failure. It needs a mise installed from a release binary,
+not one that a package manager such as Homebrew installed.
 
 ## What each run does
 
@@ -161,14 +234,15 @@ pin, `state.json`, and `last-applied.json` together.
 
 The pull directory holds:
 
-| File                       | Contents                                                                                                     |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, and `allowed_signers_sha256` |
-| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                        |
-| `state.json`               | The last good commit, the last run, the last error, and the backoff of a failure                             |
-| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                          |
-| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB                                             |
-| `checkout/`                | The Git checkout the bootstrap runs from                                                                     |
+| File                       | Contents                                                                                                                            |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, and `allowed_signers_sha256` |
+| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                               |
+| `state.json`               | The last good commit, the last run, the last error, and the backoff of a failure                                                    |
+| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                 |
+| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB                                                                    |
+| `checkout/`                | The Git checkout the bootstrap runs from                                                                                            |
+| `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                |
 
 `last-applied.json` is meant for tools that report on a fleet:
 
@@ -181,6 +255,7 @@ The pull directory holds:
   "commit": "4c1f…",
   "signer": "ops@example.com",
   "env": ["mac-ci"],
+  "user": "admin",
   "applied_at": "2026-11-28T18:02:11Z",
   "mise_version": "2026.11.0",
   "hostname": "ci-mac-01"
@@ -190,12 +265,13 @@ The pull directory holds:
 ## Change or remove the setup
 
 `install` waits for a run in progress to finish. Run `install` again to
-change the ref, the signers, the environments, or the interval. The new pin
+change the ref, the signers, the environments, the bootstrap user, or the
+interval. The new pin
 and its signers take effect together, because the pin names its signers file
 by digest. A different `--repo` or `--ref` also discards the checkout, the run
 state, and `last-applied.json`, and the new ref starts from its head, which
-need not descend from the old one. Different `--env` values make the next run
-apply the current commit again with them.
+need not descend from the old one. Different `--env` or `--user` values make
+the next run apply the current commit again with them.
 
 ```sh
 sudo mise bootstrap pull uninstall
@@ -268,6 +344,11 @@ The design follows from that:
   user-owned `/opt/homebrew/bin` is skipped, so nobody can plant a `git` that
   runs before the signature is checked. The bootstrap itself still gets the
   full `PATH`, because it runs package managers such as Homebrew.
+- **The bootstrap user's parts run as that user.** With `--user`, root starts
+  a mise as the account for the account's parts and only waits for it. The
+  account gets a copy of the checkout and no way to ask root for anything,
+  so the account can change only what it could change anyway. Root keeps
+  refusing to write into a Homebrew prefix that another account owns.
 - **Fails closed.** A failed fetch or verification changes nothing on the
   host. Git hooks, submodules, and HTTP redirects are off during the fetch.
   Only HTTPS, SSH, and local repositories are accepted, and Git remote helpers
@@ -286,11 +367,16 @@ Pull mode does not protect against:
   serving new commits, which leaves hosts on their last good commit. Watch
   `applied_at` in `status` or `last-applied.json` for hosts that fall behind.
 - **Root on the host.** Root can change everything pull mode relies on.
+- **Programs the bootstrap user owns.** Hooks and tasks run as root with the
+  full `PATH`, which on a Homebrew host includes a `/opt/homebrew/bin` that
+  the [bootstrap user](#user), or whoever owns the prefix, can change. Name
+  programs by absolute path in hooks and tasks that must not run what that
+  account put there.
 
 ## Compared with other ways to bootstrap
 
-| Command                                                    | Who starts it              | Runs as        | Verifies commits |
-| ---------------------------------------------------------- | -------------------------- | -------------- | ---------------- |
-| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host           | You, with sudo | No               |
-| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine  | The SSH user   | No               |
-| `mise bootstrap pull`                                      | A root service, on a timer | root           | Yes              |
+| Command                                                    | Who starts it              | Runs as                          | Verifies commits |
+| ---------------------------------------------------------- | -------------------------- | -------------------------------- | ---------------- |
+| [`mise bootstrap --from`](/bootstrap/from-repository.html) | You, on the host           | You, with sudo                   | No               |
+| [`mise bootstrap remote`](/bootstrap/remote.html)          | You, from another machine  | The SSH user                     | No               |
+| `mise bootstrap pull`                                      | A root service, on a timer | root, and `--user` for its parts | Yes              |
