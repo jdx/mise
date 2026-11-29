@@ -99,12 +99,18 @@ impl TaskScriptParser {
         get_tera(self.dir.as_deref())
     }
 
-    /// Inject the run's extras into the tera context: vars from a monorepo task's config
-    /// hierarchy, and the `tools` of the toolset the task runs with (#16234)
-    fn inject_extras(&self, tera_ctx: &mut tera::Context) {
+    /// Inject the `tools` of the toolset the task runs with, its own `tools` included
+    /// (#16234). Only the `run` scripts get them: the `usage` field renders without them,
+    /// because its defaults also pick the task's dependencies, `sources` and `outputs`
+    /// before those tools are installed, and every reader must get the same values.
+    fn inject_tools(&self, tera_ctx: &mut tera::Context) {
         if let Some(tools) = &self.extras.tools {
             tera_ctx.insert("tools", tools);
         }
+    }
+
+    /// Inject vars from a monorepo task's config hierarchy into the tera context
+    fn inject_vars(&self, tera_ctx: &mut tera::Context) {
         if let Some(extra_vars) = &self.extras.vars {
             // Merge extra_vars (base config-level vars from the config hierarchy) with any
             // vars already set in the context by task.tera_ctx() (which includes per-task
@@ -835,7 +841,7 @@ impl TaskScriptParser {
 
         let (mut tera, arg_order, input_args, input_flags) = self.setup_tera_for_spec_parsing(task);
         let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-        self.inject_extras(&mut tera_ctx);
+        self.inject_vars(&mut tera_ctx);
         tera_ctx.insert("env", &env);
         // First render the usage field to collect the spec and build a default
         // usage map, so that `{{ usage.* }}` references in run scripts do not
@@ -848,6 +854,7 @@ impl TaskScriptParser {
         let spec_from_field: usage::Spec = parse_task_usage_field(&task.name, &rendered_usage)?;
         let usage_ctx = Self::make_usage_ctx_from_spec_defaults(&spec_from_field);
         tera_ctx.insert("usage", &usage_ctx);
+        self.inject_tools(&mut tera_ctx);
 
         let scripts = if scripts_have_template && self.spec_only {
             // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
@@ -993,7 +1000,8 @@ impl TaskScriptParser {
             Self::register_template_function(&mut tera, "option", flag_func("".to_string()));
             Self::register_template_function(&mut tera, "flag", flag_func(false.to_string()));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
-            self.inject_extras(&mut tera_ctx);
+            self.inject_vars(&mut tera_ctx);
+            self.inject_tools(&mut tera_ctx);
             tera_ctx.insert("env", &env);
             let usage_map = Self::make_usage_ctx(spec, &m);
             tera_ctx.insert("usage", &usage_map);
