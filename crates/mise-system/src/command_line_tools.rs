@@ -57,11 +57,23 @@ pub fn apply(dry_run: bool) -> Result<()> {
         info!("command_line_tools: already installed");
         return Ok(());
     }
+    // tools already on disk only need selecting, which the helper does without softwareupdate
+    let on_disk = tools_on_disk();
     if dry_run {
-        miseprintln!("would install the Xcode Command Line Tools with softwareupdate");
+        if on_disk {
+            miseprintln!(
+                "would select the Xcode Command Line Tools in {INSTALL_DIR} with xcode-select"
+            );
+        } else {
+            miseprintln!("would install the Xcode Command Line Tools with softwareupdate");
+        }
         return Ok(());
     }
-    info!("command_line_tools: installing with softwareupdate, which can take several minutes");
+    if on_disk {
+        info!("command_line_tools: selecting {INSTALL_DIR} with xcode-select");
+    } else {
+        info!("command_line_tools: installing with softwareupdate, which can take several minutes");
+    }
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
     crate::sudo::run(
         &executable,
@@ -76,7 +88,7 @@ pub fn apply(dry_run: bool) -> Result<()> {
     )?;
     if !is_installed() {
         bail!(
-            "softwareupdate finished, but the Xcode Command Line Tools are still not installed ({INSTALL_DIR}/usr/bin/git is missing or `xcode-select -p` fails)"
+            "the helper finished, but the Xcode Command Line Tools are still not installed ({INSTALL_DIR}/usr/bin/git is missing or `xcode-select -p` fails)"
         );
     }
     info!("command_line_tools: installed");
