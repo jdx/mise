@@ -167,9 +167,28 @@ async fn verify_subject(
         }
     };
     // An answer that arrived but cannot be read is never a lookup failure:
-    // it is refused whatever `provenance_api_failures_fatal` says.
-    let response: AttestationsResponse = mise_util::http::parse_json(body.as_bytes())
+    // it is refused whatever `provenance_api_failures_fatal` says. The one
+    // exception is a body that does not parse as JSON, such as the `OK` npm has
+    // served for some releases whose metadata advertises attestations: that
+    // is the registry serving none, as a 404 is, and whoever could forge it
+    // could forge the 404 too. A body too large to read is refused first, so
+    // it never reaches that exception.
+    mise_util::http::ensure_json_values_bounded(body.as_bytes())
         .map_err(|e| eyre::eyre!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
+    let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
+        Ok(response) => response,
+        Err(_) if is_not_json(body.as_bytes()) => {
+            if pinned.is_none() {
+                warn!(
+                    "npm:{name}@{version} advertises attestations, but the registry served no readable attestations; installing without verifying its provenance"
+                );
+            }
+            return unverified(pinned, name, version, "serves no readable attestations");
+        }
+        Err(err) => {
+            eyre::bail!("npm attestations for {name}@{version} are malformed: {err:#}")
+        }
+    };
     // npm also returns its own publish attestation, which names no repository
     // and is not provenance; a package with only that has none to verify.
     let provenance = select_provenance(response.attestations)
@@ -209,6 +228,15 @@ async fn verify_subject(
         ),
         None => Ok(sources.into_iter().next()),
     }
+}
+
+/// Whether an attestations answer that did not parse is not JSON at all,
+/// rather than JSON of the wrong shape or too large to read. The whole body is
+/// checked, since a body such as `200 OK` or `"OK"` starts with a valid token
+/// and only fails the typed parse with a data error.
+fn is_not_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body)
+        .is_err_and(|e| e.is_syntax() || e.is_eof())
 }
 
 fn is_not_found(err: &eyre::Report) -> bool {
@@ -299,6 +327,19 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(pinned.contains("pins its provenance to github.com/cloudflare/workers-sdk"));
+    }
+
+    #[test]
+    fn only_a_body_that_is_not_json_counts_as_no_attestations() {
+        // `oxlint@1.95.0`: npm answered 200 with a plain-text `OK`.
+        for body in ["OK", "", "200 OK", "null OK", "{\"attestations\":"] {
+            assert!(is_not_json(body.as_bytes()), "{body:?}");
+        }
+        // JSON of the wrong shape is still refused.
+        for body in [r#"{"attestations":"OK"}"#, "{}", "true", "null", r#""OK""#] {
+            assert!(!is_not_json(body.as_bytes()), "{body:?}");
+            assert!(mise_util::http::parse_json::<AttestationsResponse>(body.as_bytes()).is_err());
+        }
     }
 
     #[test]
