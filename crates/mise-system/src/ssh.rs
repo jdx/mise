@@ -640,11 +640,6 @@ fn own_home(passwd_home: &Path) -> PathBuf {
     }
 }
 
-#[cfg(not(unix))]
-fn own_home(_passwd_home: &Path) -> PathBuf {
-    mise_util::dirs::HOME.to_path_buf()
-}
-
 /// The running user's home, as [`own_home`] picks it.
 fn current_home() -> PathBuf {
     #[cfg(unix)]
