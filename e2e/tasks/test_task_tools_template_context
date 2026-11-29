@@ -65,6 +65,14 @@ run = "echo script={{ arg(name='v', default=tools.tiny.version) }} task={{ tools
 [tasks.branch-from-tools]
 tools.tiny = "2.0.0"
 run = "{% if tools.tiny.version == '2.0.0' %}echo mode={{ option(name='mode', default='fast') }}{% else %}echo old{% endif %}"
+
+# its run entries read the values of such an option too
+[tasks.branch-entries]
+tools.tiny = "2.0.0"
+run = [
+  { task = "sub {{ usage.mode }}" },
+  "{% if tools.tiny.version == '2.0.0' %}echo mode={{ option(name='mode', default='fast') }}{% endif %}",
+]
 EOF
 
 assert_contains "mise run default-from-tools" "sub=1.0.0"
@@ -74,6 +82,8 @@ assert_contains "mise run script-default-from-tools" "sub=1.0.0"
 assert_contains "mise run script-default-from-tools" "script=1.0.0 task=2.0.0"
 assert_contains "mise run branch-from-tools" "mode=fast"
 assert_contains "mise run branch-from-tools --mode slow" "mode=slow"
+assert_contains "mise run branch-entries --mode slow" "sub=slow"
+assert_contains "mise run branch-entries" "sub=fast"
 
 # also through the path that resolves the env of a config with `[env]`
 cat <<EOF >mise.toml

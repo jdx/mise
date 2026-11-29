@@ -879,18 +879,20 @@ impl TaskScriptParser {
                 .collect::<Result<Vec<String>>>()
         };
 
-        let scripts = if self.spec_only {
-            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
+        // A spec-only render keeps no scripts, and a script that fails to render is left
+        // for the run to report.
+        let render_for_spec = |tera: &mut TeraEngine, tera_ctx: &tera::Context| {
             for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
-                if let Err(err) = Self::render_script_with_context(&mut tera, s, &tera_ctx) {
+                if let Err(err) = Self::render_script_with_context(tera, s, tera_ctx) {
                     trace!(
                         "task {}: script not rendered for its spec: {err}",
                         task.name
                     );
                 }
             }
-            vec![]
-        } else if let Some(task_tools) = task_tools {
+        };
+
+        let scripts = if let Some(task_tools) = task_tools {
             // Defaults with the project's tools; a script that cannot render without the
             // task's tools keeps the defaults of the render below.
             for s in scripts.iter().filter(|s| contains_template_syntax(s)) {
@@ -908,7 +910,12 @@ impl TaskScriptParser {
             tera_ctx.insert("tools", task_tools);
             let (mut task_tera, task_arg_order, task_input_args, task_input_flags) =
                 self.setup_tera_for_spec_parsing(task);
-            let rendered = render_all(&mut task_tera, &tera_ctx)?;
+            let rendered = if self.spec_only {
+                render_for_spec(&mut task_tera, &tera_ctx);
+                vec![]
+            } else {
+                render_all(&mut task_tera, &tera_ctx)?
+            };
             *arg_order.lock().unwrap() = std::mem::take(&mut *task_arg_order.lock().unwrap());
             let mut args = std::mem::take(&mut *task_input_args.lock().unwrap());
             for arg in &mut args {
@@ -925,6 +932,10 @@ impl TaskScriptParser {
             *input_args.lock().unwrap() = args;
             *input_flags.lock().unwrap() = flags;
             rendered
+        } else if self.spec_only {
+            // Rendered only so that `arg()`, `option()` and `flag()` declare their args.
+            render_for_spec(&mut tera, &tera_ctx);
+            vec![]
         } else if scripts_have_template {
             render_all(&mut tera, &tera_ctx)?
         } else {
