@@ -1024,7 +1024,7 @@ fn read_current_keys(requests: &mut [AuthorizedKeysRequest]) -> Result<()> {
         if request.pending {
             continue;
         }
-        match read_authorized_keys(&request.path) {
+        match read_ssh_file(&request.path) {
             Ok(current) => request.current = current,
             Err(error) if crate::managed_files::is_permission_denied(&error) => {
                 privileged.push(index);
@@ -1064,8 +1064,8 @@ fn read_current_keys(requests: &mut [AuthorizedKeysRequest]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn read_authorized_keys(path: &Path) -> Result<Option<String>> {
-    // A missing ~/.ssh means no keys yet; a directory mise cannot search
+fn read_ssh_file(path: &Path) -> Result<Option<String>> {
+    // A missing ~/.ssh means no file yet; a directory mise cannot search
     // reads as permission denied, not missing.
     if let Some(parent) = path.parent() {
         match std::fs::symlink_metadata(parent) {
@@ -1078,7 +1078,7 @@ fn read_authorized_keys(path: &Path) -> Result<Option<String>> {
 }
 
 #[cfg(not(unix))]
-fn read_authorized_keys(_path: &Path) -> Result<Option<String>> {
+fn read_ssh_file(_path: &Path) -> Result<Option<String>> {
     bail!("[bootstrap.ssh] is only supported on Linux and macOS")
 }
 
@@ -1101,7 +1101,7 @@ pub fn read_privileged_authorized_keys_from_stdin() -> Result<()> {
             let Some(account) = lookup_account(user)? else {
                 bail!("user '{user}' does not exist");
             };
-            read_authorized_keys(&account.home.join(".ssh").join("authorized_keys"))
+            read_ssh_file(&account.home.join(".ssh").join("authorized_keys"))
         })
         .collect::<Result<Vec<_>>>()?;
     calm_io::stdoutln!("{}", serde_json::to_string(&contents)?)?;
@@ -1237,9 +1237,9 @@ impl SshConfigRequest {
         let (body, agents) = render_hosts(&entries)?;
         let directory = current_home().join(".ssh");
         let path = directory.join("config");
-        // a regular file only: reading a FIFO there would block
-        let current_hosts = crate::managed_files::read_regular_file(&path)?
-            .and_then(|text| managed_host_count(&text));
+        // a regular file only, since reading a FIFO there would block; a
+        // missing ~/.ssh is a first run
+        let current_hosts = read_ssh_file(&path)?.and_then(|text| managed_host_count(&text));
         Ok(Self {
             hosts: entries.keys().cloned().collect(),
             current_hosts,
