@@ -369,9 +369,11 @@ The check runs only when applying the entry would interrupt a running
 process, which includes removing a running service with `state = "absent"`. A
 service that is not running, or that is installed for the first time, is
 applied at once. Every other entry is applied first, and system services wait
-until the user services are applied; if applying a user service fails, mise
-reports that at once and leaves the waiting system services unchanged. The
-waiting checks then run side by side,
+until the user services that don't set `requires_tools` are applied; user
+services with `requires_tools` are applied later in the run, after the wait.
+If applying a user service fails, mise reports the error at once, still applies
+the waiting system services, and then fails. The waiting checks run side by
+side,
 and each service restarts as soon as its own check passes, so a slow or busy
 service holds up no other. Services restart one at a time: when another
 service restarted after a check passed, mise runs that check again first, so a

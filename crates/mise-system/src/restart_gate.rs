@@ -140,6 +140,9 @@ struct Pending<T> {
     running: Option<CheckProcess>,
     /// When the latest check started.
     check_started: Instant,
+    /// The check passed while another entry restarted and runs again before
+    /// this one restarts. The deadline waits for that check.
+    recheck: bool,
     waiting_since: Option<Instant>,
     last_report: Option<Instant>,
 }
@@ -158,33 +161,47 @@ enum Started {
 struct CheckProcess {
     run: String,
     child: std::process::Child,
+    /// The shell has exited and was reaped.
+    finished: bool,
 }
 
 impl CheckProcess {
-    /// The check's result once it has exited.
+    /// The check's result once it has exited. Whatever it left running in
+    /// its process group is stopped then.
     fn try_finish(&mut self) -> Result<Option<bool>> {
-        Ok(self.child.try_wait()?.map(|status| {
-            debug!("restart_when `{}`: {status}", self.run);
-            status.success()
-        }))
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        debug!("restart_when `{}`: {status}", self.run);
+        self.kill_group();
+        self.finished = true;
+        Ok(Some(status.success()))
     }
-}
 
-impl Drop for CheckProcess {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        debug!("restart_when `{}`: stopping it", self.run);
+    /// Stop the check's process group, which holds what the shell started.
+    /// The group is named by the shell's pid. A group's id is not reused
+    /// while the group has members, and this runs either before the shell
+    /// is reaped or right after, so in practice it reaches no other group.
+    fn kill_group(&self) {
         #[cfg(unix)]
         {
-            // the check runs in a process group of its own, so this ends what
-            // the shell started too
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(self.child.id() as i32),
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+    }
+}
+
+impl Drop for CheckProcess {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        debug!("restart_when `{}`: stopping it", self.run);
+        // the shell is not reaped yet, so its pid still names the group even
+        // if it has exited
+        self.kill_group();
         #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -197,8 +214,8 @@ const CHECK_POLL: Duration = Duration::from_millis(50);
 /// How long a check may run before mise says it is waiting on it.
 const SLOW_CHECK: Duration = Duration::from_secs(1);
 
-/// How long past its deadline an entry whose check passed while another
-/// entry restarted may take to pass that check again.
+/// How long from its start the recheck of an entry whose check passed while
+/// another entry restarted may take, even past the entry's deadline.
 const RECHECK_GRACE: Duration = Duration::from_secs(30);
 
 /// The polling state shared by [`apply_when_ready`] and
@@ -236,6 +253,7 @@ impl<T> Waiter<T> {
                     next_check: now,
                     running: None,
                     check_started: now,
+                    recheck: false,
                     waiting_since: None,
                     last_report: None,
                     gated,
@@ -292,6 +310,13 @@ impl<T> Waiter<T> {
                 }
                 None if pending.next_check <= now => {
                     pending.check_started = now;
+                    if std::mem::take(&mut pending.recheck)
+                        && let Some(grace) = now.checked_add(RECHECK_GRACE)
+                    {
+                        // the other restart may have outlasted this entry's
+                        // timeout, so the recheck gets a window of its own
+                        pending.deadline = pending.deadline.max(grace);
+                    }
                     match (self.start)(&pending.gated.check.run)? {
                         #[cfg(test)]
                         Started::Done(passed) => Some(passed),
@@ -310,18 +335,14 @@ impl<T> Waiter<T> {
                         .is_some_and(|applied| pending.check_started < applied))
             {
                 // passed, but before a restart that may have changed what
-                // the service is doing: check again now. The other restart
-                // may have outlasted this entry's timeout, so the recheck
-                // gets `RECHECK_GRACE` past the deadline.
+                // the service is doing: check again once that restart is done
                 debug!(
                     "{section}: {}: checking restart_when again",
                     pending.gated.name
                 );
                 result = None;
                 pending.next_check = now;
-                if let Some(grace) = now.checked_add(RECHECK_GRACE) {
-                    pending.deadline = pending.deadline.max(grace);
-                }
+                pending.recheck = true;
             }
             let Gated { name, check, .. } = &pending.gated;
             if result == Some(true) {
@@ -334,7 +355,7 @@ impl<T> Waiter<T> {
             // Past the deadline the entry times out, whether its last check
             // failed, is still running (dropping it stops it), or is not due
             // again until after the deadline.
-            if now >= pending.deadline {
+            if now >= pending.deadline && !pending.recheck {
                 let message = format!(
                     "{name}: restart_when `{}` did not pass within {}",
                     check.run,
@@ -513,6 +534,7 @@ fn start_check(run: &str) -> Result<Started> {
     Ok(Started::Process(CheckProcess {
         run: run.to_string(),
         child,
+        finished: false,
     }))
 }
 

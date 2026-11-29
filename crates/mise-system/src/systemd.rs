@@ -425,14 +425,23 @@ pub async fn apply(
     let mut now = vec![];
     let mut gated = vec![];
     for req in requests {
-        match &req.restart_when {
-            // a removal stops the unit, so it waits the same as a restart
-            Some(check) if is_active(&req.unit).await? => gated.push(crate::restart_gate::Gated {
+        let Some(check) = &req.restart_when else {
+            now.push(req.clone());
+            continue;
+        };
+        // A removal stops the unit, so it waits the same as a restart. It
+        // removes the timer and the service of a name together, so it waits
+        // while either of them is active.
+        let active = is_active(&req.unit).await?
+            || (req.is_absent() && is_active(&sibling_unit(req)).await?);
+        if active {
+            gated.push(crate::restart_gate::Gated {
                 name: req.to_string(),
                 check: check.clone(),
                 item: req.clone(),
-            }),
-            _ => now.push(req.clone()),
+            });
+        } else {
+            now.push(req.clone());
         }
     }
     apply_now(&now, dry_run).await?;
