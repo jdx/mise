@@ -1838,6 +1838,30 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
     write_trust_record(&canonicalized_path, hash, env_file)
 }
 
+/// Moves the approval of `old`, the text the file at `path` held, to `new`, the text mise has
+/// just written there in its place, as `mise generate tool-stub --lock` does.
+///
+/// Only a record bound to the hash of `old` is renewed. Trust that is not bound to the content
+/// (by path, `trusted_config_paths`, or where the file lies) still holds for `new` without a
+/// change, and a file whose old text was not approved is left unapproved. An env file approval
+/// is never approval as config, so it is not moved either.
+pub fn renew_content_trust(path: &Path, old: &str, new: &str) -> Result<()> {
+    let canonical = path.canonicalize()?;
+    let record = TrustRecord::find(&canonical);
+    if !record.has_hash() || record.is_env_file_approval() {
+        return Ok(());
+    }
+    let approved = match std::fs::read_to_string(record.sidecar("hash")) {
+        Ok(hash) => hash,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => Err(err)?,
+    };
+    if approved != hash::hash_sha256_to_str(old) {
+        return Ok(());
+    }
+    write_trust_record(&canonical, Some(hash::hash_sha256_to_str(new)), false)
+}
+
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
 /// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
 /// file approval when `env_file` is set.

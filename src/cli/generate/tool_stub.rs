@@ -3,7 +3,7 @@ use crate::backend::asset_matcher::detect_platform_from_url;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::get_filename_from_url;
 use crate::cli::tool_stub::ToolStubFile;
-use crate::config::config_file::{is_path_trusted_for_content, trust_check};
+use crate::config::config_file::{is_path_trusted_for_content, renew_content_trust, trust_check};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::file::{self, ExtractionFormat};
@@ -201,7 +201,12 @@ impl ToolStub {
                 &sidecar.checked_content,
                 || {
                     sidecar.write()?;
-                    write_stub()
+                    let launcher = write_stub()?;
+                    // In paranoid mode the approval of a stub is bound to its bytes, and the
+                    // text checked above was approved: carry that over to the text written
+                    // from it, or the next run would refuse the stub this command produced.
+                    renew_content_trust(stub_path, &sidecar.checked_content, &stub_content)?;
+                    Ok(launcher)
                 },
             )?,
             None => write_stub()?,
@@ -245,7 +250,11 @@ impl ToolStub {
         if wants_windows_launcher(stub_content) {
             file::write(&launcher, &*WINDOWS_LAUNCHER)?;
             return Ok(Some(launcher));
-        } else if file::read_to_string(&launcher).is_ok_and(|c| super::is_generated_launcher(&c)) {
+        } else if file::read_config_to_string(&launcher)
+            .is_ok_and(|c| super::is_generated_launcher(&c))
+        {
+            // Read as a bounded regular file: under `--lock` this runs while the lockfile is
+            // locked, and a pipe in place of the launcher must not hold that lock forever.
             // A stub that used to ship for Windows and no longer does would otherwise keep a
             // launcher that still runs, contradicting the platforms it now declares. Recognised by
             // the marker rather than by comparing text, so a launcher written by an older mise --
@@ -1271,6 +1280,40 @@ mod tests {
             .recv_timeout(std::time::Duration::from_millis(500))
             .expect("checking the stub blocked on a pipe");
         assert!(failed);
+    }
+
+    /// Clearing a stale launcher runs with the lockfile lock held under `--lock`, so a pipe at
+    /// the launcher's path must be skipped at once, and left alone, rather than waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_an_old_launcher_is_skipped_without_waiting() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("t");
+        let launcher = dir.path().join("t.cmd");
+        nix::unistd::mkfifo(
+            &launcher,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let written = super::ToolStub::write_windows_launcher(
+                &stub,
+                "os = [\"linux\"]\ntool = \"python\"\n",
+            );
+            let _ = tx.send(written.map_err(|e| e.to_string()));
+        });
+        let written = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("clearing the old launcher blocked on a pipe");
+        assert_eq!(written.unwrap(), None);
+        assert!(
+            std::fs::symlink_metadata(&launcher)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
     }
 
     #[test]

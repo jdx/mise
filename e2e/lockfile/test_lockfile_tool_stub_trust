@@ -23,6 +23,7 @@ version = "1.0.0"
 url = "file:///nonexistent/{{ exec(command='touch $HOME/stub-option-ran') }}widget.tar.gz"
 STUB
 cp mise.lock mise.lock.orig
+cp bin/widget widget.orig
 
 assert_fail_contains "MISE_YES=0 mise lock 2>&1" "not trusted"
 assert_fail "test -e $HOME/stub-option-ran"
@@ -49,10 +50,18 @@ for paranoid in config 1; do
   # and its Windows launcher goes beside the stub that was rewritten, not beside the link
   assert_succeed "test -f bin/widget.cmd"
   assert_fail "test -e $HOME/linkbin/widget.cmd"
+  # The rewrite changed the stub's bytes (it gained a shebang). The approval
+  # moves to the text mise wrote from the approved one, so the stub still counts.
+  assert_contains "cat bin/widget" "#!/usr/bin/env -S mise tool-stub"
+  assert_succeed "MISE_PARANOID=$paranoid MISE_YES=0 mise lock"
+  # but an edit after that is not approved
+  echo '# edited' >>bin/widget
+  assert_fail_contains "MISE_PARANOID=$paranoid MISE_YES=0 mise lock 2>&1" "bin/widget are not trusted"
   rm -f "$HOME/stub-option-ran"
   MISE_PARANOID=$paranoid mise trust --untrust bin/widget
   MISE_PARANOID=$paranoid mise trust --untrust mise.toml
   cp mise.lock.orig mise.lock
+  cp widget.orig bin/widget
 done
 
 # control: once the project is trusted the stub is locked, options included
