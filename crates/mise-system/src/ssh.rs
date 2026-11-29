@@ -176,6 +176,7 @@ const KEY_OPTIONS: &[(&str, bool)] = &[
     ("no-pty", false),
     ("no-touch-required", false),
     ("no-user-rc", false),
+    ("no-verify-required", false),
     ("no-x11-forwarding", false),
     ("permitlisten", true),
     ("permitopen", true),
@@ -278,8 +279,20 @@ fn validate_option_value(name: &str, value: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parse one authorized_keys line. Blank lines and comments are `Ok(None)`.
+/// Parse one declared authorized_keys line, options checked. Blank lines and
+/// comments are `Ok(None)`.
 pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
+    parse_line(line, true)
+}
+
+/// Parse one line of a file as it is. Its options are not checked: one this
+/// mise does not know may come from a newer sshd, and a grant that is not
+/// recognised as such would look missing and be added again unrestricted.
+fn parse_existing_line(line: &str) -> Result<Option<AuthorizedKey>> {
+    parse_line(line, false)
+}
+
+fn parse_line(line: &str, check_options: bool) -> Result<Option<AuthorizedKey>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
@@ -292,7 +305,9 @@ pub(crate) fn parse_key_line(line: &str) -> Result<Option<AuthorizedKey>> {
         if !is_key_type(kind) {
             bail!("not an SSH public key line: {}", abbreviate(line));
         }
-        validate_options(first, line)?;
+        if check_options {
+            validate_options(first, line)?;
+        }
         (Some(first.to_string()), kind, rest)
     };
     let (blob, comment) = split_field(rest);
@@ -379,7 +394,7 @@ fn parse_existing(text: &str) -> (Vec<AuthorizedKey>, usize) {
     let mut keys = vec![];
     let mut unreadable = 0;
     for line in text.lines() {
-        match parse_key_line(line) {
+        match parse_existing_line(line) {
             Ok(Some(key)) => keys.push(key),
             Ok(None) => {}
             Err(_) => unreadable += 1,
@@ -826,7 +841,7 @@ fn session_keys() -> Option<Vec<AuthorizedKey>> {
     Some(
         text.lines()
             .filter_map(|line| line.strip_prefix("publickey "))
-            .filter_map(|key| parse_key_line(key).ok().flatten())
+            .filter_map(|key| parse_existing_line(key).ok().flatten())
             .collect(),
     )
 }
@@ -1574,6 +1589,14 @@ mod tests {
         );
         let (keys, unreadable) = parse_existing(&content);
         assert_eq!((keys.len(), unreadable), (3, 0));
+        // a grant with options this mise does not check is still that key's
+        // grant, kept rather than added again unrestricted
+        let restricted = format!(
+            "from=\"10.0.0.0/8\",no-verify-required,future-option {ED25519}\n{ECDSA} bamboo\n"
+        );
+        assert_eq!(ensure_content(Some(&restricted), &declared), restricted);
+        assert!(parse_key_line(&format!("no-verify-required {ED25519}")).is_ok());
+        assert!(parse_key_line(&format!("future-option {ED25519}")).is_err());
         // nothing missing: the file is left exactly as it is
         let same = format!("{ED25519} renamed comment\n{ECDSA}");
         assert_eq!(ensure_content(Some(&same), &declared), same);
