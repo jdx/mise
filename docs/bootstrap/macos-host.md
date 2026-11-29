@@ -118,6 +118,9 @@ Settings → Users & Groups → Automatically log in as.
 
 A check that mise cannot run, for example because `sysadminctl` fails, is
 reported as failed with an unknown state, and the other checks still report.
+So is a failed `pmset` read: status shows each power setting as unknown, and
+`mise bootstrap` reports the error with the failed checks once the rest of the
+run is done.
 
 These checks are built in rather than arbitrary commands, so their output is
 parsed the same way on every Mac and each can say how to fix it. For state

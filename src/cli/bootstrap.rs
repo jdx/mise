@@ -7571,25 +7571,54 @@ fn macos_host_status(
             })).collect::<Vec<_>>(),
         })
     } else {
-        let mut entries = vec![];
-        for status in power::status(&settings)? {
-            let current = status.current();
-            rows.push(MacosHostRow {
-                section: "power",
-                key: status.setting.name.clone(),
-                desired: status.setting.value.to_string(),
-                current: current.clone(),
-                state: status.state_str().to_string(),
-                missing: status.state != power::PowerState::Set,
-            });
-            entries.push(json!({
-                "name": status.setting.name,
-                "value": status.setting.value,
-                "current": current,
-                "state": status.state_str(),
-            }));
+        match power::status(&settings) {
+            Ok(statuses) => {
+                let mut entries = vec![];
+                for status in statuses {
+                    let current = status.current();
+                    rows.push(MacosHostRow {
+                        section: "power",
+                        key: status.setting.name.clone(),
+                        desired: status.setting.value.to_string(),
+                        current: current.clone(),
+                        state: status.state_str().to_string(),
+                        missing: status.state != power::PowerState::Set,
+                    });
+                    entries.push(json!({
+                        "name": status.setting.name,
+                        "value": status.setting.value,
+                        "current": current,
+                        "state": status.state_str(),
+                    }));
+                }
+                json!({ "available": true, "entries": entries })
+            }
+            // a failed `pmset` read leaves each setting unknown; the host
+            // checks below still report
+            Err(err) => {
+                let current = format!("unknown ({err})");
+                for setting in &settings {
+                    rows.push(MacosHostRow {
+                        section: "power",
+                        key: setting.name.clone(),
+                        desired: setting.value.to_string(),
+                        current: current.clone(),
+                        state: "unknown".to_string(),
+                        missing: true,
+                    });
+                }
+                json!({
+                    "available": true,
+                    "error": err.to_string(),
+                    "entries": settings.iter().map(|setting| json!({
+                        "name": setting.name,
+                        "value": setting.value,
+                        "current": current,
+                        "state": "unknown",
+                    })).collect::<Vec<_>>(),
+                })
+            }
         }
-        json!({ "available": true, "entries": entries })
     };
     let checks = expect::from_config(config)?;
     let expect_json = if checks.is_empty() {

@@ -20,7 +20,8 @@ pub(crate) struct BootstrapApplyReport {
 pub(crate) struct MacosHostReport {
     /// Why parts were skipped, for the follow-up summary.
     pub skipped: Vec<String>,
-    /// The `[bootstrap.settings.macos.expect]` checks that failed. The caller
+    /// The `[bootstrap.settings.macos.expect]` checks that failed, and a
+    /// power setting that could not be read or set. The caller
     /// reports it after the rest of the run, so a host that needs a hand fix
     /// still converges everything else.
     pub check_error: Option<eyre::Report>,
@@ -38,7 +39,15 @@ pub(crate) fn apply_macos_host(
     let settings = power::requests_from_config(config)?;
     if !settings.is_empty() {
         if power::is_available() {
-            power::apply(&settings, dry_run, yes)?;
+            // a power setting mise cannot read or write is reported with the
+            // host checks, after the rest of bootstrap has converged
+            if let Err(err) = power::apply(&settings, dry_run, yes) {
+                if dry_run {
+                    warn!("power: {err}");
+                } else {
+                    report.check_error = Some(err.wrap_err("macOS power settings"));
+                }
+            }
         } else {
             let reason = power::unavailable_reason();
             debug!("power: skipping, {reason}");
@@ -64,7 +73,10 @@ pub(crate) fn apply_macos_host(
                 if dry_run {
                     warn!("{err}");
                 } else {
-                    report.check_error = Some(err);
+                    report.check_error = Some(match report.check_error.take() {
+                        Some(power) => eyre::eyre!("{power:#}\n{err:#}"),
+                        None => err,
+                    });
                 }
             }
         } else {
