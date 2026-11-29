@@ -825,7 +825,7 @@ and stays for its lifetime as the process Task Scheduler tracks.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="The user service to run"
     }
-    cmd __as-user hide=#true help="Apply one bootstrap part as this account, from a configuration on stdin" {
+    cmd __as-user hide=#true help="Apply one bootstrap part as this account, from a configuration on stdin" effect=destructive {
         long_help #"""
 Apply one bootstrap part as this account, from a configuration on stdin
 
