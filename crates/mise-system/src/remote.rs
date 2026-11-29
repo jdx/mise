@@ -1490,7 +1490,7 @@ for file in .bash_profile .bash_login .profile; do
     break
   fi
 done
-"$shell" -l -c 'printf "mise-login-home:%s\n" "$HOME"; printf "mise-login-path:%s\n" "$PATH"' </dev/null"#
+"$shell" -l -c 'printf "mise-login-home:%s\n" "$HOME"; printf "mise-login-zdotdir:%s\n" "$ZDOTDIR"; printf "mise-login-xdg-config:%s\n" "$XDG_CONFIG_HOME"; printf "mise-login-path:%s\n" "$PATH"' </dev/null"#
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1498,6 +1498,10 @@ struct LoginShellPath {
     shell: String,
     /// The startup file a bash login shell reads, relative to the home directory.
     bash_file: Option<String>,
+    /// Where zsh reads its startup files when that is not the home directory.
+    zdotdir: Option<String>,
+    /// fish's config directory parent when it is not `~/.config`.
+    xdg_config_home: Option<String>,
     home: Option<String>,
     path: String,
 }
@@ -1522,6 +1526,8 @@ fn parse_login_shell_path(output: &str) -> Option<LoginShellPath> {
     Some(LoginShellPath {
         shell: marked("mise-login-shell:")?,
         bash_file: marked("mise-login-bash-file:"),
+        zdotdir: marked("mise-login-zdotdir:").filter(|dir| !dir.is_empty()),
+        xdg_config_home: marked("mise-login-xdg-config:").filter(|dir| !dir.is_empty()),
         home: marked("mise-login-home:").filter(|home| home.starts_with('/') && home.len() > 1),
         path: marked("mise-login-path:")?,
     })
@@ -1531,16 +1537,30 @@ fn parse_login_shell_path(output: &str) -> Option<LoginShellPath> {
 /// that puts `directory` on PATH. A directory under the home directory is
 /// written relative to `$HOME`, so the entry also works for other accounts.
 fn login_path_hint(login: &LoginShellPath, directory: &str) -> String {
+    let generic = format!("add {directory} to PATH in the login shell's startup file");
+    // The line goes inside a TOML literal string and a double-quoted shell
+    // word, where a `$` the path already holds would expand.
+    if directory.contains(['\'', '"', '`', '\\', '$']) {
+        return generic;
+    }
+    let home = login.home.as_deref().map(|home| home.trim_end_matches('/'));
+    // a startup directory the hint cannot name with `~/` gets the plain advice
+    let moved = |dir: Option<&str>, default: &str| {
+        dir.is_some_and(|dir| {
+            Some(dir.trim_end_matches('/').to_string())
+                != home.map(|home| format!("{home}{default}"))
+        })
+    };
+    match login.shell.as_str() {
+        "zsh" if moved(login.zdotdir.as_deref(), "") => return generic,
+        "fish" if moved(login.xdg_config_home.as_deref(), "/.config") => return generic,
+        _ => {}
+    }
     let in_home = login.home.as_deref().and_then(|home| {
         let rest = directory.strip_prefix(home.trim_end_matches('/'))?;
         rest.starts_with('/').then(|| format!("$HOME{rest}"))
     });
     let shown = in_home.as_deref().unwrap_or(directory);
-    let generic = format!("add {directory} to PATH in the login shell's startup file");
-    // The line goes inside a TOML literal string and a double-quoted shell word.
-    if shown.contains(['\'', '"', '`', '\\']) || shown.replace("$HOME", "").contains('$') {
-        return generic;
-    }
     let (file, line, position) = match login.shell.as_str() {
         // ~/.zshenv runs before ~/.zprofile and ~/.zshrc, where
         // [bootstrap.mise_shell_activate] calls mise by name
@@ -2768,6 +2788,8 @@ mod tests {
         let login = |shell: &str, bash_file: Option<&str>| LoginShellPath {
             shell: shell.to_string(),
             bash_file: bash_file.map(str::to_string),
+            zdotdir: None,
+            xdg_config_home: None,
             home: Some("/Users/admin".to_string()),
             path: "/usr/bin:/bin".to_string(),
         };

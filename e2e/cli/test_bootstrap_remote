@@ -327,17 +327,23 @@ assert_not_contains_text "$install_out" "login PATH"
 assert_not_contains "cat $ssh_log" "mise-install"
 assert_contains "cat $ssh_log" "'$install_target' --cd"
 
-# once the login shell's startup file puts the directory on PATH, a new install is quiet too
-# (bash reads ~/.profile when there is no ~/.bash_profile)
+# a [dotfiles] entry the same run applies puts the directory on the login PATH
+# before the check, so a new install is quiet (bash reads ~/.profile when there
+# is no ~/.bash_profile)
 assert_fail "test -e '$HOME/.bash_profile'"
 if test -e "$HOME/.profile"; then
   cp "$HOME/.profile" "$PWD/profile-before-path"
 fi
-# shellcheck disable=SC2016
-printf '%s\n' 'export PATH="$HOME/installed bin:$PATH"' >>"$HOME/.profile"
+assert_not_contains "cat '$HOME/.profile' 2>/dev/null || true" "installed bin"
+mkdir path-source
+cat >path-source/mise.toml <<'EOF'
+[dotfiles]
+"~/.profile/mise-path" = { line = 'export PATH="$HOME/installed bin:$PATH"', position = "prepend" }
+EOF
 rm "$install_target"
-install_out=$(mise bootstrap remote --host install.test --source . --mise-bin bin/mise --install-mise="$install_target" --yes --skip tools 2>&1)
+install_out=$(mise bootstrap remote --host install.test --source path-source --mise-bin bin/mise --install-mise="$install_target" --yes --skip tools 2>&1)
 assert_succeed "test -x '$install_target'"
+assert_contains "cat '$HOME/.profile'" "installed bin"
 assert_not_contains_text "$install_out" "login PATH"
 if test -e "$PWD/profile-before-path"; then
   cp "$PWD/profile-before-path" "$HOME/.profile"

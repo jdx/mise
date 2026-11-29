@@ -304,7 +304,9 @@ before the check, so the warning goes away. A run that finds the same
 executable already installed reports the missing directory only in debug
 output, so the warning appears once per install, not on every run. For bash,
 the entry names `~/.bash_profile`, `~/.bash_login`, or `~/.profile`,
-whichever the login shell reads; for fish, `~/.config/fish/config.fish`. See
+whichever the login shell reads; for fish, `~/.config/fish/config.fish`. When
+`ZDOTDIR` or `XDG_CONFIG_HOME` moves those files, or the path holds characters
+the entry cannot quote, the warning says only which directory to add. See
 [Put mise on PATH first](/bootstrap/shell.html#put-mise-on-path-first) for the
 same entries written by hand.
 
