@@ -1072,10 +1072,17 @@ pub fn apply_with_accounts(
     directories: &[ManagedDirectoryRequest],
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
+    missing_principals: MissingPrincipals,
     dry_run: bool,
     yes: bool,
 ) -> Result<ApplyReport> {
-    validate_principals(files, directories, accounts, allow_pending_accounts)?;
+    check_principals(
+        files,
+        directories,
+        accounts,
+        allow_pending_accounts,
+        missing_principals,
+    )?;
     apply_labeled(files, directories, "system files", dry_run, yes, true)
 }
 
@@ -1299,6 +1306,27 @@ impl SystemFile {
     }
 }
 
+/// How a step treats an owner or group that no `[bootstrap.users]` or
+/// `[bootstrap.groups]` entry declares and that the system does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPrincipals {
+    /// The entry cannot be applied: refuse the step.
+    Fail,
+    /// A dry run skipped a step that runs before this one and may create the
+    /// account (system packages or a hook). Warn and plan the change anyway.
+    MayBeCreatedEarlier,
+}
+
+/// Whether a plan requires every owner and group to exist now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedPrincipals {
+    /// `mise bootstrap plan`: the plan is of the system as it is.
+    MustExist,
+    /// A preview inside `mise bootstrap`, whose files step checks them after
+    /// the steps before it.
+    CheckedByFilesStep,
+}
+
 #[cfg(unix)]
 pub fn validate_principals(
     files: &[ManagedFileRequest],
@@ -1306,40 +1334,157 @@ pub fn validate_principals(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
-    for (owner, group) in files
+    match missing_principals(files, directories, accounts, allow_pending_accounts)?
+        .into_iter()
+        .next()
+    {
+        Some(missing) => bail!("{missing}"),
+        None => Ok(()),
+    }
+}
+
+/// Refuse owners and groups that name a `[bootstrap.users]` or
+/// `[bootstrap.groups]` entry that is absent or cannot be converged, before
+/// any step runs. Whether other names exist is left to the files step.
+#[cfg(unix)]
+pub fn validate_account_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    missing_principals(files, directories, accounts, allow_pending_accounts).map(|_| ())
+}
+
+#[cfg(not(unix))]
+pub fn validate_account_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    validate_principals(files, directories, accounts, allow_pending_accounts)
+}
+
+/// The owners and groups that managed entries name but that neither the
+/// system nor a pending bootstrap account provides, one message each. A
+/// bootstrap account that is absent or cannot be converged is an error.
+#[cfg(unix)]
+fn missing_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<Vec<String>> {
+    let mut missing = vec![];
+    for (kind, path, owner, group) in files
         .iter()
         .filter(|request| request.state == ManagedState::Present)
-        .map(|request| (request.owner.as_deref(), request.group.as_deref()))
+        .map(|request| {
+            (
+                "file",
+                &request.path,
+                request.owner.as_deref(),
+                request.group.as_deref(),
+            )
+        })
         .chain(
             directories
                 .iter()
                 .filter(|request| request.state == ManagedState::Present)
-                .map(|request| (request.owner.as_deref(), request.group.as_deref())),
+                .map(|request| {
+                    (
+                        "directory",
+                        &request.path,
+                        request.owner.as_deref(),
+                        request.group.as_deref(),
+                    )
+                }),
         )
     {
         if let Some(owner) = owner {
-            validate_user(
+            if is_numeric_id(owner) && numeric_id(owner).is_none() {
+                bail!(
+                    "owner '{owner}' of managed {kind} {} is not a usable UID",
+                    path.display()
+                );
+            }
+            if user_must_exist(
                 "managed system files require owner",
                 owner,
                 accounts,
                 allow_pending_accounts,
-            )?;
+            )? && lookup_user(owner)?.is_none()
+            {
+                missing.push(format!(
+                    "user '{owner}' does not exist; managed {kind} {} names it as its owner",
+                    path.display()
+                ));
+            }
         }
         if let Some(group) = group {
-            validate_group(
+            if is_numeric_id(group) && numeric_id(group).is_none() {
+                bail!(
+                    "group '{group}' of managed {kind} {} is not a usable GID",
+                    path.display()
+                );
+            }
+            if group_must_exist(
                 "managed system files require group",
                 group,
                 accounts,
                 allow_pending_accounts,
-            )?;
+            )? && lookup_group(group)?.is_none()
+            {
+                missing.push(format!(
+                    "group '{group}' does not exist; managed {kind} {} names it as its group",
+                    path.display()
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(missing)
+}
+
+#[cfg(unix)]
+fn check_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    missing: MissingPrincipals,
+) -> Result<()> {
+    match missing {
+        MissingPrincipals::Fail => {
+            validate_principals(files, directories, accounts, allow_pending_accounts)
+        }
+        MissingPrincipals::MayBeCreatedEarlier => {
+            for message in missing_principals(files, directories, accounts, allow_pending_accounts)?
+            {
+                warn!(
+                    "{message}; this dry run did not run the system packages or hooks before this step, which a real run needs to create it"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    _missing: MissingPrincipals,
+) -> Result<()> {
+    validate_principals(files, directories, accounts, allow_pending_accounts)
 }
 
 /// Check that the account `name` exists, or, with `allow_pending_accounts`,
 /// that `[bootstrap.users]` declares it and this run can create it. `needs`
-/// begins the error, such as "managed system files require owner".
+/// begins the error, such as "LaunchDaemon 'x' runs as user". The name must
+/// be an account name: an all-digit value is refused.
 #[cfg(unix)]
 pub(crate) fn validate_user(
     needs: &str,
@@ -1347,6 +1492,30 @@ pub(crate) fn validate_user(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
+    if user_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_user(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
+    Ok(())
+}
+
+/// Whether the user `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.users]` declares it and this run can
+/// create it. A bootstrap user that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn user_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
     match accounts.and_then(|accounts| accounts.users.iter().find(|request| request.name == name)) {
         Some(request) if request.state == super::accounts::AccountState::Absent => {
             bail!("{needs} '{name}', but that bootstrap user is absent")
@@ -1356,10 +1525,8 @@ pub(crate) fn validate_user(
         {
             bail!("{needs} '{name}', but that bootstrap user cannot be safely converged")
         }
-        Some(_) if allow_pending_accounts => Ok(()),
-        Some(_) | None => resolve_user(name)
-            .map(|_| ())
-            .wrap_err_with(|| format!("{needs} '{name}'")),
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
     }
 }
 
@@ -1371,6 +1538,30 @@ pub(crate) fn validate_group(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
+    if group_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_group(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
+    Ok(())
+}
+
+/// Whether the group `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.groups]` declares it and this run can
+/// create it. A bootstrap group that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn group_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
     match accounts.and_then(|accounts| accounts.groups.iter().find(|request| request.name == name))
     {
         Some(request) if request.state == super::accounts::AccountState::Absent => {
@@ -1381,10 +1572,8 @@ pub(crate) fn validate_group(
         {
             bail!("{needs} '{name}', but that bootstrap group cannot be safely converged")
         }
-        Some(_) if allow_pending_accounts => Ok(()),
-        Some(_) | None => resolve_group(name)
-            .map(|_| ())
-            .wrap_err_with(|| format!("{needs} '{name}'")),
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
     }
 }
 
@@ -2308,14 +2497,41 @@ fn resolve_group(name: &str) -> Result<u32> {
     lookup_group(name)?.ok_or_else(|| eyre!("group '{name}' does not exist"))
 }
 
+/// An owner or group written only in digits is a numeric ID, used as given
+/// whether or not the account database names it, like `chown 450`. It is
+/// never looked up as a name.
+#[cfg(unix)]
+fn is_numeric_id(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The ID a principal names, if it can own a file: (uid_t)-1 tells chown to
+/// leave the owner unchanged, so it names no one, whether written in digits
+/// or returned for a name.
+#[cfg(unix)]
+fn usable_id(id: u32) -> Option<u32> {
+    (id != u32::MAX).then_some(id)
+}
+
+#[cfg(unix)]
+fn numeric_id(name: &str) -> Option<u32> {
+    name.parse().ok().and_then(usable_id)
+}
+
 #[cfg(unix)]
 fn lookup_user(name: &str) -> Result<Option<u32>> {
-    Ok(nix::unistd::User::from_name(name)?.map(|user| user.uid.as_raw()))
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
+    }
+    Ok(nix::unistd::User::from_name(name)?.and_then(|user| usable_id(user.uid.as_raw())))
 }
 
 #[cfg(unix)]
 fn lookup_group(name: &str) -> Result<Option<u32>> {
-    Ok(nix::unistd::Group::from_name(name)?.map(|group| group.gid.as_raw()))
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
+    }
+    Ok(nix::unistd::Group::from_name(name)?.and_then(|group| usable_id(group.gid.as_raw())))
 }
 
 #[cfg(unix)]
@@ -2466,22 +2682,9 @@ fn edit_block(
         owner.is_none() && (runs_as_root() || entry.uid != nix::unistd::geteuid().as_raw());
     let keep_group =
         group.is_none() && (runs_as_root() || entry.gid != nix::unistd::getegid().as_raw());
-    let current_owner = if keep_owner {
-        nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(entry.uid))?.map(|user| user.name)
-    } else {
-        None
-    };
-    let current_group = if keep_group {
-        nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(entry.gid))?.map(|group| group.name)
-    } else {
-        None
-    };
-    if (keep_owner && current_owner.is_none()) || (keep_group && current_group.is_none()) {
-        bail!(
-            "{} is owned by an unnamed user or group; declare owner and group to edit it",
-            path.display()
-        );
-    }
+    // An ID the account database does not name is kept by number.
+    let current_owner = keep_owner.then(|| entry.uid.to_string());
+    let current_group = keep_group.then(|| entry.gid.to_string());
     write_file(
         path,
         updated.as_bytes(),
@@ -5065,5 +5268,122 @@ mod tests {
         assert_eq!(files[0].group.as_deref(), Some("local-group"));
         assert_eq!(directories[0].owner.as_deref(), Some("local-user"));
         assert_eq!(directories[0].group, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numeric_owner_and_group_are_ids() {
+        assert!(is_numeric_id("450"));
+        assert!(!is_numeric_id(""));
+        assert!(!is_numeric_id("+450"));
+        assert!(!is_numeric_id("-1"));
+        assert!(!is_numeric_id("mise-ci"));
+        assert_eq!(numeric_id("450"), Some(450));
+        assert_eq!(numeric_id("0"), Some(0));
+        assert_eq!(numeric_id("99999999999"), None);
+        assert_eq!(numeric_id("4294967295"), None);
+        // Reserved or out-of-range digits are never looked up as a name.
+        assert_eq!(lookup_user("4294967295").unwrap(), None);
+        assert_eq!(lookup_group("4294967295").unwrap(), None);
+        assert_eq!(lookup_user("99999999999").unwrap(), None);
+        // An unused ID needs no account to name it.
+        assert_eq!(lookup_user("4294967000").unwrap(), Some(4294967000));
+        assert_eq!(lookup_group("4294967000").unwrap(), Some(4294967000));
+
+        let mut files = vec![file("/opt/example/config", ManagedState::Present)];
+        files[0].owner = Some("4294967000".to_string());
+        files[0].group = Some("4294967000".to_string());
+        assert!(validate_principals(&files, &[], None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_principals_fail_or_warn_by_step() {
+        let owner = format!("mise-missing-owner-{}", std::process::id());
+        let group = format!("mise-missing-group-{}", std::process::id());
+        let mut files = vec![file("/opt/example/config", ManagedState::Present)];
+        files[0].owner = Some(owner.clone());
+        let mut directories = vec![directory("/opt/example", ManagedState::Present)];
+        directories[0].group = Some(group.clone());
+
+        let missing = missing_principals(&files, &directories, None, false).unwrap();
+        assert_eq!(
+            missing,
+            vec![
+                format!(
+                    "user '{owner}' does not exist; managed file /opt/example/config names it as its owner"
+                ),
+                format!(
+                    "group '{group}' does not exist; managed directory /opt/example names it as its group"
+                ),
+            ]
+        );
+        let error = check_principals(&files, &directories, None, false, MissingPrincipals::Fail)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("user '{owner}' does not exist"))
+        );
+        assert!(
+            check_principals(
+                &files,
+                &directories,
+                None,
+                false,
+                MissingPrincipals::MayBeCreatedEarlier,
+            )
+            .is_ok()
+        );
+
+        // An entry that is being removed does not need its owner.
+        files[0].state = ManagedState::Absent;
+        directories[0].state = ManagedState::Absent;
+        assert!(validate_principals(&files, &directories, None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_numeric_ids_fail_before_any_change() {
+        let temp = tempfile::tempdir().unwrap();
+        for id in ["4294967295", "99999999999"] {
+            for (owner, group) in [(Some(id), None), (None, Some(id))] {
+                // An earlier step can create a missing name, but never make an
+                // unusable number usable, so even a dry run fails.
+                for missing in [
+                    MissingPrincipals::Fail,
+                    MissingPrincipals::MayBeCreatedEarlier,
+                ] {
+                    let directory_path = temp.path().join("dir");
+                    let file_path = directory_path.join("file");
+                    let mut directory =
+                        directory(directory_path.to_str().unwrap(), ManagedState::Present);
+                    let mut file = file(file_path.to_str().unwrap(), ManagedState::Present);
+                    file.owner = owner.map(str::to_string);
+                    file.group = group.map(str::to_string);
+                    directory.mode = 0o755;
+                    let error = apply_with_accounts(
+                        &[file],
+                        &[directory],
+                        None,
+                        false,
+                        missing,
+                        false,
+                        true,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("is not a usable"), "{error}");
+                    assert!(!directory_path.exists());
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn launchd_accounts_need_names_not_numeric_ids() {
+        let error = validate_user("LaunchDaemon 'x' runs as user", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
+        let error = validate_group("LaunchDaemon 'x' runs as group", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
     }
 }

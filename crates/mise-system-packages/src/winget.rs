@@ -246,7 +246,7 @@ impl SystemPackageManager for WingetManager {
         Ok(statuses)
     }
 
-    async fn prepare_mutation(&self, pkgs: &[PackageRequest]) -> Result<()> {
+    async fn prepare_mutation(&self, pkgs: &[PackageRequest], _opts: &InstallOpts) -> Result<()> {
         let Some(pkg) = pkgs.first() else {
             return Ok(());
         };
