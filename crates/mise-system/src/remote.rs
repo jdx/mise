@@ -1475,7 +1475,8 @@ async fn hint_when_installed_mise_is_off_login_path(
 
 /// Prints the login shell's name, home and PATH on marked lines, so output a
 /// startup file prints cannot be mistaken for them. `printf "%s" "$PATH"`
-/// joins PATH with `:` in fish too. Unknown shells fall back to `sh`.
+/// joins PATH with `:` in fish too. HOME and PATH come first, so a shell that
+/// stops on an optional variable still reports them. Unknown shells fall back to `sh`.
 fn login_shell_path_script() -> &'static str {
     r#"shell=${SHELL:-/bin/sh}
 case "${shell##*/}" in
@@ -1490,7 +1491,13 @@ for file in .bash_profile .bash_login .profile; do
     break
   fi
 done
-"$shell" -l -c 'printf "mise-login-home:%s\n" "$HOME"; printf "mise-login-zdotdir:%s\n" "$ZDOTDIR"; printf "mise-login-xdg-config:%s\n" "$XDG_CONFIG_HOME"; printf "mise-login-path:%s\n" "$PATH"' </dev/null"#
+# a startup file may `set -u`, so read the optional variables unset-safe;
+# fish has no `${NAME:-}`, but an unset variable is empty there
+case "${shell##*/}" in
+  fish) optional='"$ZDOTDIR"' xdg='"$XDG_CONFIG_HOME"' ;;
+  *) optional='"${ZDOTDIR:-}"' xdg='"${XDG_CONFIG_HOME:-}"' ;;
+esac
+"$shell" -l -c "printf 'mise-login-home:%s\\n' \"\$HOME\"; printf 'mise-login-path:%s\\n' \"\$PATH\"; printf 'mise-login-zdotdir:%s\\n' $optional; printf 'mise-login-xdg-config:%s\\n' $xdg" </dev/null"#
 }
 
 #[derive(Debug, PartialEq, Eq)]
