@@ -344,6 +344,21 @@ Install package manager plugins declared in `[bootstrap.plugins]`
 \fBbootstrap plugins status\fR
 Show whether declared package manager plugins are installed
 .TP
+\fBbootstrap pull\fR
+Keep this host converged with a configuration repository, as root
+.TP
+\fBbootstrap pull install\fR
+Pin a repository and its signers, and install the service that applies it
+.TP
+\fBbootstrap pull run\fR
+Fetch, verify and apply the pinned repository once
+.TP
+\fBbootstrap pull status\fR
+Show the pinned repository, the applied commit, the last run and the last error
+.TP
+\fBbootstrap pull uninstall\fR
+Stop and remove the pull service
+.TP
 \fBbootstrap remote\fR
 Bootstrap one or more machines over SSH
 .TP
@@ -2921,6 +2936,182 @@ Show whether declared package manager plugins are installed
 .TP
 \fB\-\-missing\fR
 Exit with status 1 if a declared plugin is not installed
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP PULL"
+Keep this host converged with a configuration repository, as root
+
+`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+its commits, then installs a LaunchDaemon (macOS) or a systemd timer
+(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+fetches the ref from the pinned URL and applies its commit with
+`mise bootstrap \-\-yes` only if the commit's SSH signature verifies against
+the pinned signers and it fast\-forwards the last commit that applied.
+Unsigned commits, other signers, rewound or rewritten history, and a
+checkout whose origin changed are refused and reported by `status`.
+
+See https://mise.jdx.dev/bootstrap/pull.html.
+.PP
+\fBUsage:\fR mise bootstrap pull [OPTIONS] <COMMAND>
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP PULL INSTALL"
+Pin a repository and its signers, and install the service that applies it
+
+Run as root. Copies `\-\-allowed\-signers` into the pull directory and writes
+`pull.toml` there with the URL, ref, environments and interval; nothing in
+the repository can change them later. Then writes
+`/Library/LaunchDaemons/dev.mise.bootstrap\-pull.plist` and loads it, or
+writes `mise\-bootstrap\-pull.service` and `.timer` to `/etc/systemd/system`
+and enables the timer. The first run starts right away.
+
+The service runs the mise executable that runs `install`, or `\-\-mise\-bin`.
+It must be owned by root and writable only by root, as must every
+directory above it.
+
+Installing again replaces the pin. A different `\-\-repo` or `\-\-ref` also
+discards the checkout and the run state, so the new ref starts from its
+head. Different `\-\-env` values apply the current commit again.
+.PP
+\fBUsage:\fR mise bootstrap pull install [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-repo\fR \fI<GIT_URL>\fR
+The repository to apply: an HTTPS or SSH URL, or a local path
+.TP
+\fB\-\-ref\fR \fI<REF>\fR
+The branch to follow, or a full ref such as `refs/tags/live`
+.RS
+\fIDefault: \fRmain
+.RE
+.TP
+\fB\-\-allowed\-signers\fR \fI<FILE>\fR
+File of SSH keys allowed to sign applied commits
+
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line.
+.TP
+\fB\-E, \-\-env\fR \fI<ENV>\fR
+Config environments for the bootstrap, as `MISE_ENV`
+
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses.
+.TP
+\fB\-\-interval\fR \fI<DURATION>\fR
+How often to fetch, such as `30m` or `1h` (at least one minute)
+.RS
+\fIDefault: \fR30m
+.RE
+.TP
+\fB\-\-mise\-bin\fR \fI<PATH>\fR
+The mise executable the service runs (default: this one)
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory for the pin, state, log and checkout
+
+Defaults to /var/db/mise/bootstrap\-pull on macOS and /var/lib/mise/bootstrap\-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+.TP
+\fB\-\-no\-service\fR
+Write the pin, but no service; run `mise bootstrap pull run` yourself
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show what would be written without writing it
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Apply the main branch of a fleet repository every 30 minutes
+.PP
+.RS 4
+sudo mise bootstrap pull install \-\-repo https://github.com/example/fleet.git \-\-allowed\-signers ./allowed_signers \-\-env mac\-ci
+.RE
+.PP
+Follow a tag instead of a branch
+.PP
+.RS 4
+sudo mise bootstrap pull install \-\-repo git@github.com:example/fleet.git \-\-ref refs/tags/live \-\-allowed\-signers ./allowed_signers \-\-interval 10m
+.RE
+.SH "MISE BOOTSTRAP PULL RUN"
+Fetch, verify and apply the pinned repository once
+
+What the service runs. Fetches the pinned ref from the pinned URL and
+applies its commit only if it is signed by an allowed signer and
+fast\-forwards the last good commit. The bootstrap runs non\-interactively,
+from the checkout, with its output appended to `pull.log`.
+
+When the bootstrap fails, the checkout goes back to the last good commit
+and the failing commit is retried with a growing backoff: on the next run,
+then after waiting twice as long each time, up to a day. A new commit is
+tried at once. Exits with status 1 when the run fetched nothing, refused
+the commit, or failed to apply it.
+.PP
+\fBUsage:\fR mise bootstrap pull run [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-force\fR
+Apply even when the commit already applied or is backing off
+
+The commit is verified as usual.
+.TP
+\fB\-h, \-\-help\fR
+Print help
+.SH "MISE BOOTSTRAP PULL STATUS"
+Show the pinned repository, the applied commit, the last run and the last error
+.PP
+\fBUsage:\fR mise bootstrap pull status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Show the state of pull mode
+.PP
+.RS 4
+mise bootstrap pull status
+.RE
+.PP
+Print the pin, state and last\-applied record as JSON
+.PP
+.RS 4
+mise bootstrap pull status \-\-json
+.RE
+.SH "MISE BOOTSTRAP PULL UNINSTALL"
+Stop and remove the pull service
+
+Unloads and deletes the LaunchDaemon or the systemd units. The pull
+directory stays unless `\-\-purge` is given. What the bootstrap applied
+stays on the host either way.
+.PP
+\fBUsage:\fR mise bootstrap pull uninstall [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-dir\fR \fI<DIR>\fR
+Directory pull mode uses (see `install \-\-dir`)
+.TP
+\fB\-\-purge\fR
+Also delete the pull directory: the pin, state, log and checkout
 .TP
 \fB\-h, \-\-help\fR
 Print help

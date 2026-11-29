@@ -38,6 +38,8 @@ use crate::toolset::ResolveOptions;
 use crate::ui::prompt::Confirmation;
 use crate::ui::table::MiseTable;
 
+mod pull;
+
 /// Set up this machine from your mise config
 ///
 /// Applies each part your config declares, in this order. Each step names its
@@ -717,6 +719,7 @@ enum Commands {
     Packages(BootstrapPackages),
     Plan(BootstrapPlan),
     Plugins(BootstrapPlugins),
+    Pull(pull::BootstrapPull),
     Remote(Box<BootstrapRemote>),
     Repos(BootstrapRepos),
     Secrets(BootstrapSecrets),
@@ -4231,6 +4234,7 @@ impl Commands {
             Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Plan(cmd) => Box::pin(cmd.run()),
             Self::Plugins(cmd) => Box::pin(cmd.run()),
+            Self::Pull(cmd) => Box::pin(cmd.run()),
             Self::Remote(cmd) => Box::pin(cmd.run()),
             Self::Repos(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),

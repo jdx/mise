@@ -620,6 +620,22 @@ ongoing synchronization, for example by running `gh auth login` and
 `gh auth setup-git` there, or by setting an SSH URL with
 `mise dot origin set`.
 
+## Let hosts pull instead {#pull-mode}
+
+`mise bootstrap remote` applies a configuration when you run it, from a
+terminal where you can answer sudo. To keep a fleet converged without anyone
+at a terminal, set each host up once with
+[pull mode](/bootstrap/pull.html). A root service on the host then fetches
+the configuration repository on a timer and applies each new commit that an
+allowed SSH key signed. Once the host has a root-owned mise and the allowed
+signers file, the setup is one command over SSH:
+
+```sh
+ssh -t devbox sudo /usr/local/libexec/mise bootstrap pull install \
+  --repo https://github.com/example/fleet.git \
+  --allowed-signers /etc/mise/allowed_signers
+```
+
 ## Borrow GitHub access
 
 `mise bootstrap remote` accepts the same `--github-relay-*` flags as

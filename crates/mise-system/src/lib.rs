@@ -100,6 +100,7 @@ pub use packages::options::{
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
+pub mod pull;
 pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
