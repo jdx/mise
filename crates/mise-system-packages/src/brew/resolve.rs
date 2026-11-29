@@ -152,6 +152,25 @@ pub(super) fn install_deps<'a>(formula: &'a Formula, tag: &str) -> Vec<&'a Strin
     deps
 }
 
+/// The dependencies the closure needs for `formula`. A formula whose current
+/// keg is already installed is neither poured nor built in this run, so like
+/// Homebrew only its runtime dependencies are needed, even when it has no
+/// bottle; otherwise those of [`install_deps`].
+fn closure_deps<'a>(formula: &'a Formula, tag: &str, installed: bool) -> Vec<&'a String> {
+    if installed {
+        runtime_deps(formula, tag)
+    } else {
+        install_deps(formula, tag)
+    }
+}
+
+/// whether the formula's current version is installed and linked
+fn current_keg_installed(formula: &Formula) -> bool {
+    formula
+        .pkg_version()
+        .is_ok_and(|version| super::pour::keg_installed(&formula.name, &version))
+}
+
 pub(super) async fn resolve_closure_with_taps(
     roots: &[PackageRequest],
     configured_taps: &BTreeMap<String, String>,
@@ -193,6 +212,7 @@ async fn resolve_closure(
     // occurrences in the dep graph don't re-fetch from the API
     let mut canonical: HashMap<FormulaKey, FormulaKey> = HashMap::new();
     let mut on_request: HashSet<FormulaKey> = HashSet::new();
+    let mut installed: HashSet<FormulaKey> = HashSet::new();
     let mut queue: Vec<(FormulaKey, bool)> = roots.iter().cloned().map(|key| (key, true)).collect();
     while !queue.is_empty() {
         // Resolve one dependency frontier at a time. Formulae within the
@@ -279,7 +299,11 @@ async fn resolve_closure(
                     formula.tap.clone_from(&effective_tap_name);
                 }
                 let tag = dep_tag(&formula, &host_tag);
-                for dep in install_deps(&formula, &tag) {
+                let is_installed = current_keg_installed(&formula);
+                if is_installed {
+                    installed.insert(canonical_key.clone());
+                }
+                for dep in closure_deps(&formula, &tag, is_installed) {
                     queue.push((canonical_key.dependency(dep, tap_urls), false));
                 }
                 entry.insert(ResolvedFormula {
@@ -312,6 +336,7 @@ async fn resolve_closure(
         done: &'a mut HashSet<FormulaKey>,
         visiting: &'a mut Vec<FormulaKey>,
         on_request: &'a HashSet<FormulaKey>,
+        installed: &'a HashSet<FormulaKey>,
         sorted: &'a mut Vec<ResolvedFormula>,
     }
     fn visit(key: &FormulaKey, ctx: &mut VisitContext<'_>) -> Result<()> {
@@ -329,7 +354,7 @@ async fn resolve_closure(
         };
         ctx.visiting.push(key.clone());
         let tag = dep_tag(&resolved.formula, ctx.host_tag);
-        for dep in install_deps(&resolved.formula, &tag) {
+        for dep in closure_deps(&resolved.formula, &tag, ctx.installed.contains(key)) {
             let dep_key = key.dependency(dep, ctx.tap_urls);
             let dep_key = ctx.canonical.get(&dep_key).cloned().unwrap_or(dep_key);
             visit(&dep_key, ctx)?;
@@ -357,6 +382,7 @@ async fn resolve_closure(
         done: &mut done,
         visiting: &mut visiting,
         on_request: &on_request,
+        installed: &installed,
         sorted: &mut sorted,
     };
     for key in keys {
@@ -630,6 +656,26 @@ mod tests {
         } else {
             assert_eq!(install, ["libpng", "pkgconf"]);
         }
+    }
+
+    #[test]
+    fn installed_formula_without_bottle_needs_only_runtime_dependencies() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "qmk",
+            "versions": {"stable": "1.1.8"},
+            "dependencies": ["avrdude"],
+            "build_dependencies": ["rust"]
+        }))
+        .unwrap();
+        assert!(!super::super::source::has_bottle(&formula));
+        let tag = tag::host_tag();
+        let names = |deps: Vec<&String>| deps.into_iter().cloned().collect::<Vec<_>>();
+
+        assert_eq!(names(closure_deps(&formula, &tag, true)), ["avrdude"]);
+        assert_eq!(
+            names(closure_deps(&formula, &tag, false)),
+            ["avrdude", "rust"]
+        );
     }
 
     #[test]
