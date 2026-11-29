@@ -10,3 +10,22 @@ EOF
 
 assert_contains "mise run all" "running b"
 MISE_TASK_SKIP=b assert_not_contains "mise run all" "running b"
+
+# A skipped task does not run, but its dependencies do, a `{{usage.*}}` one included:
+# its value comes from the task's spec without the task running.
+cat <<'EOF2' >mise.toml
+[tasks.setup]
+run = "echo running setup"
+
+[tasks.build]
+usage = 'arg "<step>" default="setup"'
+depends = ["{{usage.step}}"]
+run = "echo running build"
+
+[tasks.all]
+depends = ["build"]
+run = "echo running all"
+EOF2
+assert_contains "mise run all" "running setup"
+assert_contains "MISE_TASK_SKIP=build mise run all" "running setup"
+assert_not_contains "MISE_TASK_SKIP=build mise run all" "running build"

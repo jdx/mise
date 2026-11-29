@@ -42,3 +42,17 @@ run = [{ task = "{{ env.CHILD }}" }]
 TOML
 assert "CHILD=child mise run templated" "child"
 assert_contains "CHILD=child mise run templated 2>&1" "invalid usage spec"
+
+# a `file` template that does not render breaks only its own task's spec
+cat <<'TOML' >mise.toml
+[tasks.good]
+usage = 'flag "--good"'
+run = 'echo good'
+
+[tasks.badfile]
+file = "{{ undefined_value }}/x.sh"
+TOML
+assert_contains "mise tasks --usage" '--good'
+assert_contains "mise tasks --usage 2>&1" 'task badfile'
+assert_contains "mise __complete_word__ --shell bash --line 'mise run go'" "good"
+assert_fail "mise tasks validate badfile"

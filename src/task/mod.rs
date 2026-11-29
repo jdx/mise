@@ -1011,10 +1011,14 @@ fn parse_task_script_text_usage(
         raw = format!("{}\n{raw}", preamble.trim_end());
     }
     // Then the script's `#USAGE` lines are looked for by usage-lib's rules, which are not
-    // mise's, so there is no text to check first: an untrusted task keeps the empty spec
-    // found above.
-    if raw.trim().is_empty() && trusted {
-        return parse_usage_lib_script(file, text);
+    // mise's, in the text already read. An untrusted task's are checked like its own before
+    // they are parsed.
+    if raw.trim().is_empty() {
+        let raw = usage_lib_script_text(text);
+        if !trusted {
+            refuse_usage_file_reads(file, &raw)?;
+        }
+        return parse_usage_lib_raw(file, &raw);
     }
     let raw = hoist_root_usage_mounts(&raw).unwrap_or(raw);
     if !trusted {
@@ -1192,7 +1196,13 @@ fn parse_task_usage_raw(
 ///
 /// usage-lib does not export the rules it finds `#USAGE` lines by, so they are copied here, and
 /// a test compares the two.
+#[cfg(test)]
 fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec> {
+    parse_usage_lib_raw(file, &usage_lib_script_text(text))
+}
+
+/// The usage text usage-lib's rules find in the script `text`: see [`parse_usage_lib_script`].
+fn usage_lib_script_text(text: &str) -> String {
     let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::)\s*$");
     let mut usage = vec![];
@@ -1203,7 +1213,12 @@ fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec>
             break;
         }
     }
-    let mut spec = usage::Spec::parse_str_with_path(&usage.join("\n"), file)?;
+    usage.join("\n")
+}
+
+/// The spec usage-lib makes of `raw`, the usage text [`usage_lib_script_text`] found in `file`.
+fn parse_usage_lib_raw(file: &Path, raw: &str) -> usage::Result<usage::Spec> {
+    let mut spec = usage::Spec::parse_str_with_path(raw, file)?;
     if spec.bin.is_empty() {
         spec.bin = file
             .file_name()
@@ -2576,7 +2591,19 @@ impl Task {
         config: &Arc<Config>,
         strict: bool,
     ) -> Result<(usage::Spec, Option<bool>)> {
-        let file = self.read_script_for_inspection(config, strict).await?;
+        let file = match self.read_script_for_inspection(config, strict).await {
+            Ok(file) => file,
+            // Like a broken spec: a `file` template that does not render must not break the
+            // listing and completion of every other task. `mise tasks validate` reports it.
+            Err(err) if !strict => {
+                warn!("task {}: {err:#}", self.name);
+                let mut spec = usage::Spec::default();
+                self.populate_spec_metadata(&mut spec);
+                self.populate_usage_about(&mut spec);
+                return Ok((spec, None));
+            }
+            Err(err) => return Err(err),
+        };
         self.parse_usage_spec_for_display_with_file(config, strict, file)
             .await
     }
@@ -5902,7 +5929,8 @@ exec shapeme "$@"
 
     /// When mise finds no usage text, usage-lib is asked to look by its own rules. A bare
     /// `#MISE` line is (empty) usage text to mise, which stops at the code after it, while
-    /// usage-lib reads on to the `#USAGE` line.
+    /// usage-lib reads on to the `#USAGE` line. What it finds is checked like mise's own: an
+    /// untrusted task keeps its flags, but not a file the spec names.
     #[test]
     fn test_untrusted_usage_spec_is_not_left_to_usage_lib() {
         let dir = tempfile::tempdir().unwrap();
@@ -5917,9 +5945,18 @@ exec shapeme "$@"
 
         let err = super::parse_task_script_usage_with_env(&task, None, "", true).unwrap_err();
         assert!(super::render_usage_err(err).contains("hunter2"));
+        let err = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap_err();
+        let err = super::render_usage_err(err);
+        assert!(!err.contains("hunter2"), "{err}");
+
+        std::fs::write(
+            &task,
+            "#!/usr/bin/env bash\n#MISE\ntrue\n#USAGE flag \"--late\"\n",
+        )
+        .unwrap();
         let spec = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap();
         assert_eq!(spec.bin, "build");
-        assert!(spec.cmd.flags.is_empty());
+        assert_eq!(spec.cmd.flags[0].long, ["late"]);
     }
 
     #[test]
