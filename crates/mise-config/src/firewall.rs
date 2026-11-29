@@ -1,6 +1,8 @@
-//! `[bootstrap.linux.firewall]`. Only Linux applies it, but every platform parses it the same
-//! way, so a shared config is checked everywhere and the schema does not depend on the host.
+//! `[bootstrap.linux.firewall]` and `[bootstrap.macos.firewall]`. Each is applied only on its
+//! own platform, but every platform parses both the same way, so a shared config is checked
+//! everywhere and the schema does not depend on the host.
 
+use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -218,4 +220,49 @@ pub struct FirewallTomlConfig {
     /// named firewall rules reconciled without deleting undeclared managed rules
     #[serde(default)]
     pub rules: Vec<FirewallRuleTomlConfig>,
+}
+
+// `[bootstrap.macos.firewall]` drives the macOS Application Firewall, which filters by
+// application, not by port or address, so it has its own table instead of reusing the rules
+// above. Unset keys leave the host's current value alone.
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosFirewallState {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosFirewallApp {
+    /// allow incoming connections to the application
+    Allow,
+    /// block incoming connections to the application
+    Block,
+    /// remove the application from the firewall's list
+    Absent,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct MacosFirewallTomlConfig {
+    /// turn the Application Firewall on or off
+    #[schemars(extend("default" = "enabled"))]
+    pub state: Option<MacosFirewallState>,
+    /// block all incoming connections except basic internet services such as DHCP and Bonjour; this also blocks sharing services such as Remote Login (SSH); unset leaves it as it is
+    pub block_all: Option<bool>,
+    /// stealth mode: do not answer ping or connection attempts to closed ports; unset leaves it as it is
+    pub stealth_mode: Option<bool>,
+    /// automatically allow built-in signed software to receive incoming connections; unset leaves it as it is
+    pub allow_signed: Option<bool>,
+    /// automatically allow downloaded signed software to receive incoming connections; unset leaves it as it is
+    pub allow_signed_downloaded: Option<bool>,
+    /// apply settings that block incoming SSH over an SSH session
+    #[schemars(extend("default" = false))]
+    pub allow_lockout: Option<bool>,
+    /// applications keyed by absolute path (~/ is the user's home): allow, block, or absent to remove from the firewall's list; applications not listed are left alone
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^(/|~/)"}))]
+    pub apps: IndexMap<String, MacosFirewallApp>,
 }

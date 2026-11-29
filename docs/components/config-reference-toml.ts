@@ -74,6 +74,7 @@ const pathExamples: Record<string, string> = {
   "bootstrap.settings.macos.defaults": "com.apple.dock",
   "bootstrap.settings.macos.defaults.<key>": "autohide",
   "bootstrap.macos.launchd.agents": "backup",
+  "bootstrap.macos.firewall.apps": "/opt/homebrew/bin/node",
   "bootstrap.linux.systemd.units": "sync-notes",
   "bootstrap.apt.sources": "docker",
   "bootstrap.dnf.repos": "ghostty",

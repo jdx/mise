@@ -79,6 +79,7 @@ subcommands.
 | [`[bootstrap.secrets]`](/bootstrap/secrets.html)                             | Secret values that `[bootstrap.files]` and `[dotfiles]` templates read from the environment                                           |
 | [`[bootstrap.services]`](/bootstrap/services.html)                           | User services on Linux, macOS, and Windows, and existing Linux system services                                                        |
 | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                     | Linux host firewall policy and rules                                                                                                  |
+| [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos)               | macOS Application Firewall settings and per-application rules                                                                         |
 | [`[bootstrap.compose]`](/bootstrap/compose.html)                             | Docker Compose projects                                                                                                               |
 | [`[bootstrap.repos]`](/bootstrap/repos.html)                                 | Git repositories, cloned before dotfiles are applied                                                                                  |
 | [`[dotfiles]`](/dotfiles.html)                                               | Dotfiles: tracking files in place, creating files from sources, and editing blocks or lines                                           |
