@@ -393,6 +393,7 @@ fn test_glob_task_include_within_follows_a_link_back_up() -> Result<()> {
             // `tasks/up/tasks` is `tasks` again, which `**` is already in
             paths: vec![root.join("tasks/own/build.toml")],
             incomplete: false,
+            skipped_outside: false,
         })
     );
     Ok(())
@@ -451,17 +452,68 @@ fn test_task_glob_walker_stops_at_its_entry_limit() -> Result<()> {
     assert!(walker.incomplete);
     assert_eq!(walker.budget, 0);
 
-    // A folder listed again, as `**` and the component after it do, counts once.
-    let mut walker = TaskGlobWalker::new(tmp.path(), &[], &[], &[], 5);
+    // A folder listed again, as `**` and the component after it do, is read once, but each
+    // listing counts against the cap on work, which is the entry limit for each component.
+    let segments = vec![TaskGlobSegment::AnyFolders, TaskGlobSegment::AnyFolders];
+    let mut walker = TaskGlobWalker::new(tmp.path(), &segments, &[], &[], 5);
     assert_eq!(walker.list(tmp.path()).len(), 5);
     assert_eq!(walker.list(tmp.path()).len(), 5);
+    assert_eq!(walker.budget, 0);
     assert!(!walker.incomplete);
+    assert!(walker.list(tmp.path()).is_empty());
+    assert!(walker.incomplete);
     Ok(())
 }
 
-/// A `**` match that is a link out of the project is left to the caller, which can exclude
-/// it by where it resolves: the walk records no safe-mode skip for it. One it has to look
-/// inside is recorded.
+/// Several `**` reach the same folders many times: the walk goes through each once per
+/// component and gives each match once.
+#[test]
+fn test_walk_task_include_glob_with_several_any_folders() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let mut expected = vec![];
+    for a in ["x", "y", "z"] {
+        for b in ["x", "y", "z"] {
+            for c in ["x", "y", "z"] {
+                let dir = root.join("tasks").join(a).join(b).join(c);
+                fs::create_dir_all(&dir)?;
+                for path in [dir.join("build.toml"), dir.parent().unwrap().join("b.toml")] {
+                    if !expected.contains(&path) {
+                        fs::write(&path, "")?;
+                        expected.push(path);
+                    }
+                }
+            }
+        }
+    }
+    expected.sort();
+    let bounds = vec![root.clone()];
+    let pattern = "tasks/**/**/**/*.toml";
+    let walk = walk_task_include_glob(&root, pattern, &[], &bounds, 1_000).unwrap();
+    assert_eq!(walk.paths, expected);
+    assert!(!walk.incomplete);
+    let mut globbed = glob(&root, pattern)?;
+    globbed.sort();
+    globbed.dedup();
+    assert_eq!(walk.paths, globbed);
+
+    // The tree has 75 entries. Each component goes through each folder once, so the folders
+    // listed again by every `**` fit in the cap on work as long as the tree fits in the limit.
+    let deep = "tasks/**/**/**/**/**/*.toml";
+    let walk = walk_task_include_glob(&root, deep, &[], &bounds, 75).unwrap();
+    assert_eq!(walk.paths, expected);
+    assert!(!walk.incomplete);
+    assert!(
+        walk_task_include_glob(&root, deep, &[], &bounds, 74)
+            .unwrap()
+            .incomplete
+    );
+    Ok(())
+}
+
+/// A match that is a link out of the project, with nothing below it that could also match, is
+/// left to the caller, which can exclude it by where it resolves: the walk records no
+/// safe-mode skip for it. One that a `**` could match below is recorded.
 #[test]
 fn test_walk_task_include_glob_leaves_a_matching_link_out_to_the_caller() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -478,19 +530,41 @@ fn test_walk_task_include_glob_leaves_a_matching_link_out_to_the_caller() -> Res
     ];
     let root = project.join("tasks");
     let walker = TaskGlobWalker::new(&root, &segments, &[], &bounds, 1_000);
-    assert!(walker.matches(&root.join("own/out")));
-    assert!(!walker.matches(&root.join("own")));
+    let link = walker.names(&root.join("own/out"));
+    assert!(task_glob_matches(&link, &segments));
+    // `own/out/x/out` would match too
+    assert!(task_glob_matches_below(&link, &segments));
+    assert!(!task_glob_matches(
+        &walker.names(&root.join("own")),
+        &segments
+    ));
+    let fixed = vec![
+        TaskGlobSegment::Name(glob::Pattern::new("*")?),
+        TaskGlobSegment::Name(glob::Pattern::new("out")?),
+    ];
+    assert!(task_glob_matches(&link, &fixed));
+    assert!(!task_glob_matches_below(&link, &fixed));
 
+    assert_eq!(
+        walk_task_include_glob(&project, "tasks/*/out", &[], &bounds, 1_000),
+        Some(TaskGlobWalk {
+            paths: vec![project.join("tasks/own/out")],
+            incomplete: false,
+            skipped_outside: false,
+        })
+    );
+    // A deeper match could be below the link, so the walk records it as skipped.
     assert_eq!(
         walk_task_include_glob(&project, "tasks/**/out", &[], &bounds, 1_000),
         Some(TaskGlobWalk {
             paths: vec![project.join("tasks/own/out")],
             incomplete: false,
+            skipped_outside: true,
         })
     );
-    // The caller excludes it by where it resolves, and nothing records it as skipped.
+    // The caller excludes it by where it resolves.
     let excludes = vec![outside.clone()];
-    let found = expand_bounded_task_include(&project, "tasks/**/out", &excludes, Some(&bounds));
+    let found = expand_bounded_task_include(&project, "tasks/*/out", &excludes, Some(&bounds));
     assert!(
         found
             .iter()
@@ -527,6 +601,7 @@ fn test_walk_task_include_glob_skips_an_excluded_folder() -> Result<()> {
             Some(TaskGlobWalk {
                 paths: vec![root.join("tasks/a/build.toml")],
                 incomplete: false,
+                skipped_outside: false,
             })
         );
     }
