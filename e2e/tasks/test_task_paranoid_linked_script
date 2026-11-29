@@ -398,3 +398,35 @@ mise trust mise.toml
 mise trust ci-tasks/ci.toml
 assert_contains "mise trust .cilink 2>&1" "mise trusted"
 assert_contains "mise run citask x" "ran x"
+
+# A TOML task file that `task_config.excludes` names is not loaded, even trusted, so the
+# dot-named link its task names is judged as config by its name and refused.
+write_script scripts/skiptask.sh skiptask
+ln -s scripts/skiptask.sh .skiplink
+echo 'excludes = ["ci-tasks/skip.toml"]' >>mise.toml
+cat <<'TOML' >ci-tasks/skip.toml
+[skiptask]
+file = ".skiplink"
+TOML
+mise trust mise.toml
+mise trust ci-tasks/skip.toml
+assert_fail_contains "mise trust .skiplink 2>&1" "approve the file it leads to instead"
+assert_fail "mise run skiptask x"
+assert_contains "mise run citask x" "ran x"
+
+# A TOML task file in a global task directory such as `~/mise-tasks` is global config's,
+# which vouches for it, so the dot-named link its task names is approved with no trust of
+# the file's own.
+write_script "$HOME/gscripts/gtask.sh" gtask
+ln -s gscripts/gtask.sh "$HOME/.glink"
+cat <<'TOML' >"$HOME/mise-tasks/gtasks.toml"
+[gtask]
+file = ".glink"
+TOML
+cd "$HOME/workdir" || exit 1
+assert_contains "mise trust $HOME/.glink 2>&1" "mise trusted"
+# The home directory's own walk, which loads the same directory, still asks for the
+# file's trust before the task runs.
+assert_fail_contains "mise run gtask x 2>&1" "gtasks.toml are not trusted"
+mise trust "$HOME/mise-tasks/gtasks.toml"
+assert_contains "mise run gtask x" "ran x"

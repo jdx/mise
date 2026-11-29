@@ -8265,6 +8265,82 @@ fn collect_task_files_with_limit(
     Ok(files)
 }
 
+/// A file that a task include selects, with what it needs before it loads.
+struct TaskIncludeFile {
+    path: PathBuf,
+    require_trust: bool,
+}
+
+impl TaskIncludeFile {
+    /// See [`task_include_needs_trust`]. Decided as the file is about to load, so a file
+    /// over the size limit fails no sooner than it would load.
+    fn needs_trust(&self) -> Result<bool> {
+        task_include_needs_trust(&self.path, self.require_trust)
+    }
+
+    fn trust_check(&self) -> Result<()> {
+        trust_check_task_include(&self.path, self.require_trust)
+    }
+}
+
+/// The files of one task include path, in the order they load.
+struct TaskIncludeFiles {
+    toml_files: Vec<TaskIncludeFile>,
+    scripts: Vec<TaskIncludeFile>,
+}
+
+/// The TOML task files and the scripts that the include path `root` selects: `root` itself if
+/// it is a TOML file, or the TOML files and executables below it if it is a directory. Nothing
+/// that `excludes` or `task.disable_paths` excludes, that resolves outside `bounds`, that is
+/// below a hidden directory, or that is named like a mise config. `require_trust` is the
+/// include plan's (see [`TaskIncludePlan`]); each file's own decision also counts the size
+/// limit and global task directories, which vouch for themselves.
+fn select_task_include_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    require_trust: bool,
+) -> Result<TaskIncludeFiles> {
+    let include_file = |path: PathBuf| TaskIncludeFile {
+        path,
+        require_trust,
+    };
+    let is_toml = |p: &Path| p.extension().map(|e| e == "toml").unwrap_or(false);
+    let mut files = TaskIncludeFiles {
+        toml_files: vec![],
+        scripts: vec![],
+    };
+    if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
+        return Ok(files);
+    }
+    if root.is_file() && is_toml(root) {
+        files.toml_files.push(include_file(root.to_path_buf()));
+    } else if root.is_dir() {
+        let all_excludes = Settings::get()
+            .task
+            .disable_paths
+            .iter()
+            .chain(excludes)
+            .cloned()
+            .collect::<Vec<_>>();
+        let (toml_files, scripts): (Vec<_>, Vec<_>) =
+            collect_task_files_within(root, &all_excludes, bounds)?
+                .into_iter()
+                // Where a file resolves is checked first: on Windows, `is_executable` opens a
+                // file with no known extension to look for a shebang, and one outside the
+                // project is not to be read.
+                .filter(|p| !skip_task_file_outside(p, bounds))
+                .filter(|p| match is_toml(p) {
+                    true => !is_mise_config_file_in_task_include(root, p),
+                    false => file::is_executable(p),
+                })
+                .partition(|p| is_toml(p));
+        files.toml_files = toml_files.into_iter().map(include_file).collect();
+        files.scripts = scripts.into_iter().map(include_file).collect();
+    }
+    Ok(files)
+}
+
 async fn load_tasks_includes(
     config: &Arc<Config>,
     root: &Path,
@@ -8281,143 +8357,102 @@ async fn load_tasks_includes(
         bounds,
         global,
     } = options;
-    if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
-        return Ok(vec![]);
+    let TaskIncludeFiles {
+        toml_files,
+        scripts,
+    } = select_task_include_files(root, excludes, bounds, require_trust)?;
+    let mut tasks = vec![];
+    for toml_file in toml_files {
+        toml_file.trust_check()?;
+        tasks.extend(
+            load_task_file(
+                config,
+                &toml_file.path,
+                config_root,
+                task_config,
+                templates,
+                TaskFileLoad {
+                    monorepo_cf,
+                    rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
+                    global,
+                },
+            )
+            .await?,
+        );
     }
-    if root.is_file() && root.extension().map(|e| e == "toml").unwrap_or(false) {
-        trust_check_task_include(root, require_trust)?;
-        load_task_file(
-            config,
-            root,
-            config_root,
-            task_config,
-            templates,
-            TaskFileLoad {
-                monorepo_cf,
-                rendered_file_tasks,
-                global,
-            },
-        )
-        .await
-    } else if root.is_dir() {
-        let all_excludes = Settings::get()
-            .task
-            .disable_paths
-            .iter()
-            .chain(excludes)
-            .cloned()
-            .collect::<Vec<_>>();
-        let all_files = collect_task_files_within(root, &all_excludes, bounds)?;
-        let is_toml = |p: &Path| p.extension().map(|e| e == "toml").unwrap_or(false);
-        let (toml_files, exec_files): (Vec<_>, Vec<_>) = all_files
-            .into_iter()
-            // Where a file resolves is checked first: on Windows, `is_executable` opens a file
-            // with no known extension to look for a shebang, and one outside the project is not
-            // to be read.
-            .filter(|p| !skip_task_file_outside(p, bounds))
-            .filter(|p| match is_toml(p) {
-                true => !is_mise_config_file_in_task_include(root, p),
-                false => file::is_executable(p),
-            })
-            .partition(|p| is_toml(p));
-        let mut tasks = vec![];
-        for path in toml_files {
-            trust_check_task_include(&path, require_trust)?;
-            tasks.extend(
-                load_task_file(
-                    config,
-                    &path,
-                    config_root,
-                    task_config,
-                    templates,
-                    TaskFileLoad {
-                        monorepo_cf,
-                        rendered_file_tasks: rendered_file_tasks.as_deref_mut(),
-                        global,
-                    },
-                )
-                .await?,
-            );
-        }
-        let root = Arc::new(root.to_path_buf());
-        let config_root = Arc::new(config_root.to_path_buf());
-        for path in exec_files {
-            let root = root.clone();
-            let config_root = config_root.clone();
-            let config = config.clone();
-            trust_check_task_include(&path, require_trust)?;
-            let mut task = Task::from_path_unrendered_with_cf(
-                &path,
-                &root,
-                &config_root,
-                monorepo_cf.cloned(),
-            )?;
-            if let Err(err) = resolve_task_template(&mut task, templates) {
-                if monorepo_cf.is_some() {
-                    warn!(
-                        "Failed to resolve task {} in {}: {err:#}. Task will not be available.",
-                        task.name,
-                        display_path(&path)
-                    );
-                    continue;
-                } else {
-                    return Err(err);
-                }
-            }
-            task.global = global;
-            let cache_key = rendered_task_cache_key(&task);
-            if let Some(cached) = rendered_file_tasks
-                .as_deref()
-                .and_then(|cache| cache.get(&cache_key))
-            {
-                tasks.push(cached.clone());
+    let root = Arc::new(root.to_path_buf());
+    let config_root = Arc::new(config_root.to_path_buf());
+    for script in scripts {
+        let root = root.clone();
+        let config_root = config_root.clone();
+        let config = config.clone();
+        script.trust_check()?;
+        let path = script.path;
+        let mut task =
+            Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;
+        if let Err(err) = resolve_task_template(&mut task, templates) {
+            if monorepo_cf.is_some() {
+                warn!(
+                    "Failed to resolve task {} in {}: {err:#}. Task will not be available.",
+                    task.name,
+                    display_path(&path)
+                );
                 continue;
+            } else {
+                return Err(err);
             }
-            if task.shell.is_none() {
-                task.shell = task_config.shell.clone();
-            }
-            if let Err(err) = task.render(&config, &config_root).await {
-                if monorepo_cf.is_some() {
-                    warn!(
-                        "Failed to render task {} in {}: {err:#}. Task will not be available.",
-                        task.name,
-                        display_path(&path)
-                    );
-                    continue;
-                } else {
-                    return Err(err);
-                }
-            }
-            if task.dir.is_none()
-                && let Some(ref dir) = task_config.dir
-            {
-                task.dir = Some(if contains_template_syntax(dir) {
-                    let mut tera = crate::tera::get_tera(Some(config_root.as_ref()));
-                    let tera_ctx = task.tera_ctx(&config).await?;
-                    // A broken template stays raw so `Task::dir` reports it for this task only.
-                    match render_str(&mut tera, dir, &tera_ctx) {
-                        Ok(rendered) => {
-                            task.dir_rendered = true;
-                            rendered
-                        }
-                        Err(err) => {
-                            debug!("failed to render task_config dir {dir:?}: {err:#}");
-                            dir.clone()
-                        }
-                    }
-                } else {
-                    dir.clone()
-                });
-            }
-            if let Some(cache) = rendered_file_tasks.as_deref_mut() {
-                cache.insert(cache_key, task.clone());
-            }
-            tasks.push(task);
         }
-        Ok(tasks)
-    } else {
-        Ok(vec![])
+        task.global = global;
+        let cache_key = rendered_task_cache_key(&task);
+        if let Some(cached) = rendered_file_tasks
+            .as_deref()
+            .and_then(|cache| cache.get(&cache_key))
+        {
+            tasks.push(cached.clone());
+            continue;
+        }
+        if task.shell.is_none() {
+            task.shell = task_config.shell.clone();
+        }
+        if let Err(err) = task.render(&config, &config_root).await {
+            if monorepo_cf.is_some() {
+                warn!(
+                    "Failed to render task {} in {}: {err:#}. Task will not be available.",
+                    task.name,
+                    display_path(&path)
+                );
+                continue;
+            } else {
+                return Err(err);
+            }
+        }
+        if task.dir.is_none()
+            && let Some(ref dir) = task_config.dir
+        {
+            task.dir = Some(if contains_template_syntax(dir) {
+                let mut tera = crate::tera::get_tera(Some(config_root.as_ref()));
+                let tera_ctx = task.tera_ctx(&config).await?;
+                // A broken template stays raw so `Task::dir` reports it for this task only.
+                match render_str(&mut tera, dir, &tera_ctx) {
+                    Ok(rendered) => {
+                        task.dir_rendered = true;
+                        rendered
+                    }
+                    Err(err) => {
+                        debug!("failed to render task_config dir {dir:?}: {err:#}");
+                        dir.clone()
+                    }
+                }
+            } else {
+                dir.clone()
+            });
+        }
+        if let Some(cache) = rendered_file_tasks.as_deref_mut() {
+            cache.insert(cache_key, task.clone());
+        }
+        tasks.push(task);
     }
+    Ok(tasks)
 }
 
 fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
@@ -8441,93 +8476,232 @@ fn is_mise_config_file_in_task_include(root: &Path, path: &Path) -> bool {
 /// Loading the config renders its `[vars]` and `[env]`, and loading its tasks renders their
 /// descriptions, sources and directories. A template can run a command (`exec()`), and approving
 /// one file must not run what a trusted config says. So the config files are only parsed, and
-/// this compares only what needs no rendering: a task's literal `file` in a config, in a TOML
-/// file of `task_config.includes` or in a TOML task file of a task directory, and the executables
-/// in the task directories those includes, or the default ones, name. A TOML task file counts only
-/// if discovery would load it, trusted and within the size limit. Anything templated is left out,
-/// and a script it names is judged by its name, as before; so is one that only a task template's
-/// `file` names.
+/// this compares only what needs no rendering: a task's literal `file` in a config or in a TOML
+/// task file, and the scripts of the task includes. The task roots are those discovery loads, and
+/// each root's includes and files are chosen by the code discovery uses
+/// ([`resolve_task_include_plan`] and [`select_task_include_files`]), from the literal entries: a
+/// templated include is left out, and a root with a templated exclude counts for nothing. A TOML
+/// task file counts only if discovery would load it without asking for trust. A script left out
+/// is judged by its name, as before; so is one that only a task template's `file` names.
 pub async fn is_declared_task_script(path: &Path) -> bool {
     let Ok(path) = path.absolutize().map(|path| path.into_owned()) else {
         return false;
     };
-    let mut config_files = vec![];
+    let mut config_files = ConfigMap::new();
     for cf_path in load_config_paths(&DEFAULT_CONFIG_FILENAMES, false) {
         if !config_file::is_trusted(&cf_path) {
             continue;
         }
         match config_file::parse(&cf_path).await {
-            Ok(cf) => config_files.push(cf),
+            Ok(cf) => {
+                config_files.insert(cf_path, cf);
+            }
             Err(err) => debug!("reading {} for its tasks: {err:#}", display_path(&cf_path)),
         }
     }
-    let mut roots_with_includes = HashSet::new();
-    for cf in &config_files {
+    let names_script = |cf: &Arc<dyn ConfigFile>| {
         let root = cf.config_root();
-        if cf
-            .tasks()
+        cf.tasks()
             .iter()
             .filter_map(|task| task.file.as_deref())
             .any(|file| task_file_names_script(file, &root, &path))
-        {
-            return true;
+    };
+    config_files.values().any(names_script)
+        || declared_task_roots(&config_files)
+            .iter()
+            .any(|root| task_root_declares_script(root, &config_files, &path))
+}
+
+/// A task root as [`load_task_sources_from_configs`] receives it.
+struct DeclaredTaskRoot<'a> {
+    dir: PathBuf,
+    configs: Vec<&'a Arc<dyn ConfigFile>>,
+    cascaded_task_config: Option<CascadedTaskConfig>,
+    default_includes: Option<Vec<String>>,
+}
+
+/// The task roots that task discovery loads for the current directory, read with
+/// [`TaskConfigEntries::Literal`]. This mirrors the walk of `load_local_tasks_with_context` over
+/// the directories from here up, `load_global_tasks` and `load_override_tasks` over the global
+/// configs, and the split of each into conf.d folder roots by
+/// [`load_tasks_from_configs_and_folders`]. Monorepo projects below the current one, which load
+/// only for `--all` or a path, are left out.
+fn declared_task_roots(config_files: &ConfigMap) -> Vec<DeclaredTaskRoot<'_>> {
+    let mut roots = vec![];
+    let local_config_files = config_files
+        .iter()
+        .filter(|(_, cf)| !is_global_config(cf.get_path()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<ConfigMap>();
+    let monorepo_root = find_monorepo_config(config_files).map(|config| config.root);
+    let enclosing_roots = monorepo_root
+        .as_deref()
+        .map(|root| enclosing_monorepo_roots(config_files, root))
+        .unwrap_or_default();
+    for dir in all_dirs().unwrap_or_default() {
+        if mise_util::testing::in_tests() && !dir.starts_with(*dirs::HOME) {
+            continue;
         }
-        let includes = match &cf.task_config().includes {
-            Some(includes) => {
-                roots_with_includes.insert(root.clone());
-                includes.clone()
-            }
-            None if is_global_config(cf.get_path()) => user_global_task_includes(true),
-            None => default_task_includes(),
+        if let Some(monorepo_root) = &monorepo_root
+            && dir_is_in_enclosing_monorepo(&dir, monorepo_root, &enclosing_roots)
+        {
+            continue;
+        }
+        // The same configs, borrowed from `config_files`.
+        let configs = configs_at_root(&dir, &local_config_files)
+            .into_iter()
+            .filter_map(|cf| config_files.values().find(|loaded| Arc::ptr_eq(loaded, cf)))
+            .collect();
+        let Ok(cascaded_task_config) = cascaded_task_config_for_dir_with(
+            &dir,
+            &local_config_files,
+            TaskConfigEntries::Literal,
+        ) else {
+            continue;
         };
-        for include in includes {
-            if contains_template_syntax(&include)
-                || is_remote_task_include(&include)
-                || is_glob_pattern(&include)
-            {
+        push_declared_task_roots(&mut roots, &dir, configs, cascaded_task_config, None);
+    }
+    // The global tasks, then the override tasks, each with configs seen once.
+    let tiers = [
+        (
+            vec![
+                (true, global_config_files()),
+                (false, system_config_files()),
+            ],
+            false,
+        ),
+        (vec![(false, override_config_files())], true),
+    ];
+    for (scopes, no_default_includes) in tiers {
+        let mut seen_configs = BTreeSet::new();
+        for (user_scope, config_paths) in scopes {
+            let configs = config_paths
+                .iter()
+                .rev()
+                .filter_map(|path| {
+                    let path = file::desymlink_path(path);
+                    config_files
+                        .iter()
+                        .find(|(loaded, _)| file::desymlink_path(loaded) == path)
+                        .map(|(_, cf)| cf)
+                })
+                .filter(|cf| seen_configs.insert(file::desymlink_path(cf.get_path())))
+                .collect::<Vec<_>>();
+            let default_includes = if user_scope {
+                Some(user_global_task_includes(!configs.is_empty()))
+            } else if configs.is_empty() {
                 continue;
-            }
-            let include = file::replace_path(&include);
-            let include = if include.is_absolute() {
-                include
             } else {
-                root.join(include)
+                no_default_includes.then(Vec::new)
             };
-            if include.is_file() {
-                if include.extension().is_some_and(|ext| ext == "toml")
-                    && task_toml_names_script(&include, &root, &path)
-                {
-                    return true;
-                }
-            } else if is_discovered_task_script(&include, &path)
-                || task_dir_toml_names_script(&include, &root, &path)
-            {
-                return true;
-            }
+            push_declared_task_roots(
+                &mut roots,
+                &env::MISE_GLOBAL_CONFIG_ROOT,
+                configs,
+                None,
+                default_includes,
+            );
         }
     }
-    // A directory with no config still has its default task directories, and the user's
-    // global one is read with no global config.
-    let default_dirs = all_dirs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|dir| !roots_with_includes.contains(dir))
-        .flat_map(|root| {
-            default_task_includes()
-                .into_iter()
-                .map(move |i| (root.join(i), root.clone()))
+    roots
+}
+
+/// `dir` and the conf.d folder roots among `configs`, as
+/// [`load_tasks_from_configs_and_folders`] splits them.
+fn push_declared_task_roots<'a>(
+    roots: &mut Vec<DeclaredTaskRoot<'a>>,
+    dir: &Path,
+    configs: Vec<&'a Arc<dyn ConfigFile>>,
+    cascaded_task_config: Option<CascadedTaskConfig>,
+    default_includes: Option<Vec<String>>,
+) {
+    let mut by_root: IndexMap<PathBuf, Vec<&'a Arc<dyn ConfigFile>>> = IndexMap::new();
+    by_root.insert(dir.to_path_buf(), vec![]);
+    for cf in configs {
+        let root = if is_conf_d_folder_file(cf.get_path()) {
+            cf.config_root()
+        } else {
+            dir.to_path_buf()
+        };
+        by_root.entry(root).or_default().push(cf);
+    }
+    let mut folder_cascaded_task_config = cascaded_task_config.clone();
+    // A templated exclude at `dir` fails here, and in `dir`'s own include plan too.
+    if cascade_through_root(
+        &mut folder_cascaded_task_config,
+        dir,
+        &by_root[dir],
+        TaskConfigEntries::Literal,
+    )
+    .is_err()
+    {
+        return;
+    }
+    if let Some(tc) = &mut folder_cascaded_task_config {
+        tc.task_config.includes = None;
+    }
+    let mut cascaded_task_config = Some(cascaded_task_config);
+    let mut default_includes = Some(default_includes);
+    for (root, configs) in by_root {
+        roots.push(DeclaredTaskRoot {
+            dir: root,
+            configs,
+            cascaded_task_config: cascaded_task_config
+                .take()
+                .unwrap_or_else(|| folder_cascaded_task_config.clone()),
+            default_includes: default_includes.take().flatten(),
+        });
+    }
+}
+
+/// Whether the includes of the task root `root` select `path` as a script, or a TOML task file
+/// whose task names it as its `file`.
+fn task_root_declares_script(
+    root: &DeclaredTaskRoot,
+    config_files: &ConfigMap,
+    path: &Path,
+) -> bool {
+    let cascaded_task_config =
+        root_cascaded_task_config(&root.configs, root.cascaded_task_config.as_ref());
+    let Ok(plan) = resolve_task_include_plan(
+        &root.dir,
+        &root.configs,
+        cascaded_task_config,
+        root.default_includes.clone(),
+        config_files,
+        TaskConfigEntries::Literal,
+    ) else {
+        return false;
+    };
+    plan.includes
+        .iter()
+        .filter(|include| !is_remote_task_include(include))
+        .flat_map(|include| {
+            expand_bounded_task_include(
+                &plan.resolve_dir,
+                include,
+                &plan.excludes,
+                plan.bounds.as_deref(),
+            )
         })
-        .chain([(
-            dirs::CONFIG.join("tasks"),
-            env::MISE_GLOBAL_CONFIG_ROOT.to_path_buf(),
-        )]);
-    for (dir, root) in default_dirs {
-        if is_discovered_task_script(&dir, &path) || task_dir_toml_names_script(&dir, &root, &path)
-        {
-            return true;
-        }
-    }
-    false
+        .any(|include| {
+            let Ok(files) = select_task_include_files(
+                &include,
+                &plan.excludes,
+                plan.bounds.as_deref(),
+                plan.require_local_task_include_trust,
+            ) else {
+                return false;
+            };
+            // A file with a config's name is never taken for a script here.
+            files.scripts.iter().any(|script| {
+                !has_own_config_filename(&script.path)
+                    && script.path.absolutize().is_ok_and(|script| script == path)
+            }) || files
+                .toml_files
+                .iter()
+                .any(|toml_file| task_toml_names_script(toml_file, &root.dir, path))
+        })
 }
 
 /// Whether a task's `file`, as written, names `path`, an absolute path. Relative to `root`, the
@@ -8551,10 +8725,11 @@ fn task_file_names_script(file: &Path, root: &Path, path: &Path) -> bool {
 /// would load it: within the config size limit and, where discovery checks trust, trusted as the
 /// content read. Nothing prompts; a file that would need a prompt does not count. The tasks are
 /// parsed, not rendered.
-fn task_toml_names_script(toml_file: &Path, root: &Path, path: &Path) -> bool {
-    let Ok(needs_trust) = task_include_needs_trust(toml_file, true) else {
+fn task_toml_names_script(toml_file: &TaskIncludeFile, root: &Path, path: &Path) -> bool {
+    let Ok(needs_trust) = toml_file.needs_trust() else {
         return false;
     };
+    let toml_file = &toml_file.path;
     let Ok(raw) = file::read_config_to_string(toml_file) else {
         return false;
     };
@@ -8571,52 +8746,6 @@ fn task_toml_names_script(toml_file: &Path, root: &Path, path: &Path) -> bool {
             .filter_map(|task| task.file.as_deref())
             .any(|file| task_file_names_script(file, root, path))
     })
-}
-
-/// [`task_toml_names_script`] for the TOML task files that listing the task directory `dir`
-/// finds, as `load_tasks_includes` finds them: below no hidden directory, not excluded, and not
-/// named like a mise config.
-fn task_dir_toml_names_script(dir: &Path, root: &Path, path: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let excludes = Settings::get()
-        .task
-        .disable_paths
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let Ok(files) = collect_task_files_within(dir, &excludes, None) else {
-        return false;
-    };
-    files
-        .iter()
-        .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
-        .filter(|p| !is_mise_config_file_in_task_include(dir, p))
-        .any(|p| task_toml_names_script(p, root, path))
-}
-
-/// Whether listing the task directory `dir` finds `path` as a file task, by the rules of
-/// [`collect_task_files_within`] and `load_tasks_includes`: an executable below it, under no
-/// hidden directory and not excluded, that is not a TOML task file. A file with a config's name
-/// is never taken for a script here.
-fn is_discovered_task_script(dir: &Path, path: &Path) -> bool {
-    let Ok(dir) = dir.absolutize().map(|dir| dir.into_owned()) else {
-        return false;
-    };
-    let Ok(relative) = path.strip_prefix(&dir) else {
-        return false;
-    };
-    !relative.as_os_str().is_empty()
-        && dir.is_dir()
-        && path.is_file()
-        && !relative
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        && path.extension().is_none_or(|ext| ext != "toml")
-        && !is_task_path_excluded(path, &[])
-        && !has_own_config_filename(path)
-        && file::is_executable(path)
 }
 
 static SKIP_REMOTE_TASK_INCLUDES: AtomicBool = AtomicBool::new(false);
@@ -9575,6 +9704,7 @@ struct CascadedTaskConfig {
 fn merge_cascaded_task_config(
     cascaded: &mut CascadedTaskConfig,
     configs: &[&Arc<dyn ConfigFile>],
+    entries: TaskConfigEntries,
 ) -> Result<()> {
     cascaded
         .inputs
@@ -9606,36 +9736,90 @@ fn merge_cascaded_task_config(
     }) {
         cascaded.task_config.global_pass_through_env = global_pass_through_env;
     }
-    if let Some((includes, root)) = configs
-        .iter()
-        .find_map(|cf| match cf.task_config_includes() {
-            Ok(Some(includes)) => Some(Ok((includes, cf.config_root()))),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .transpose()?
-    {
+    if let Some((includes, root)) = first_task_config_list(configs, |cf| entries.includes(cf))? {
         cascaded.task_config.includes = Some(includes);
         cascaded.includes_root = root;
     }
-    if let Some((excludes, root)) = configs
-        .iter()
-        .find_map(|cf| match cf.task_config_excludes() {
-            Ok(Some(excludes)) => Some(Ok((excludes, cf.config_root()))),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .transpose()?
-    {
+    if let Some((excludes, root)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
         cascaded.task_config.excludes = Some(excludes);
         cascaded.excludes_root = root;
     }
     Ok(())
 }
 
+/// How the `task_config.includes` and `excludes` entries of a config are read.
+#[derive(Clone, Copy)]
+enum TaskConfigEntries {
+    /// Rendered, as task discovery reads them.
+    Rendered,
+    /// As written, for a check that must not render a config (see
+    /// [`is_declared_task_script`]). A templated include is left out. A templated exclude can
+    /// exclude anything, so reading one fails.
+    Literal,
+}
+
+impl TaskConfigEntries {
+    fn includes(self, cf: &Arc<dyn ConfigFile>) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Rendered => cf.task_config_includes(),
+            Self::Literal => Ok(cf.task_config().includes.as_ref().map(|includes| {
+                includes
+                    .iter()
+                    .filter(|include| !contains_template_syntax(include))
+                    .cloned()
+                    .collect()
+            })),
+        }
+    }
+
+    fn excludes(self, cf: &Arc<dyn ConfigFile>) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Rendered => cf.task_config_excludes(),
+            Self::Literal => {
+                let excludes = &cf.task_config().excludes;
+                if let Some(exclude) = excludes
+                    .iter()
+                    .flatten()
+                    .find(|exclude| contains_template_syntax(exclude))
+                {
+                    bail!(
+                        "{} excludes the templated task path `{exclude}`",
+                        display_path(cf.get_path())
+                    );
+                }
+                Ok(excludes.clone())
+            }
+        }
+    }
+}
+
+/// The first list that `list` finds among `configs`, highest precedence first, with the root
+/// of the config that sets it.
+fn first_task_config_list(
+    configs: &[&Arc<dyn ConfigFile>],
+    list: impl Fn(&Arc<dyn ConfigFile>) -> Result<Option<Vec<String>>>,
+) -> Result<Option<(Vec<String>, PathBuf)>> {
+    configs
+        .iter()
+        .find_map(|cf| match list(cf) {
+            Ok(Some(entries)) => Some(Ok((entries, cf.config_root()))),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .transpose()
+}
+
 fn cascaded_task_config_for_dir(
     dir: &Path,
     config_files: &ConfigMap,
+) -> Result<Option<CascadedTaskConfig>> {
+    cascaded_task_config_for_dir_with(dir, config_files, TaskConfigEntries::Rendered)
+}
+
+fn cascaded_task_config_for_dir_with(
+    dir: &Path,
+    config_files: &ConfigMap,
+    entries: TaskConfigEntries,
 ) -> Result<Option<CascadedTaskConfig>> {
     // This runs once per directory and checks every config file's root, so with many
     // configs (e.g. `mise prune`/`upgrade` scanning every tracked project) it is
@@ -9662,7 +9846,7 @@ fn cascaded_task_config_for_dir(
     let mut cascaded = None;
     for root in roots {
         let configs = configs_at_root(&root, config_files);
-        cascade_through_root(&mut cascaded, &root, &configs)?;
+        cascade_through_root(&mut cascaded, &root, &configs, entries)?;
     }
     Ok(cascaded)
 }
@@ -9674,6 +9858,7 @@ fn cascade_through_root(
     cascaded: &mut Option<CascadedTaskConfig>,
     root: &Path,
     configs: &[&Arc<dyn ConfigFile>],
+    entries: TaskConfigEntries,
 ) -> Result<()> {
     match configs.iter().find_map(|cf| cf.task_config().cascade) {
         Some(false) => {
@@ -9691,7 +9876,7 @@ fn cascade_through_root(
         _ => {}
     }
     if let Some(cascaded) = cascaded {
-        merge_cascaded_task_config(cascaded, configs)?;
+        merge_cascaded_task_config(cascaded, configs, entries)?;
     }
     Ok(())
 }
@@ -9841,7 +10026,12 @@ async fn load_tasks_from_configs_and_folders(
     // A folder is a root inside `dir`, so it inherits what cascades through
     // `dir` itself, except `includes`, which `dir` already loads.
     let mut folder_cascaded_task_config = cascaded_task_config.cloned();
-    cascade_through_root(&mut folder_cascaded_task_config, dir, &roots[dir].configs)?;
+    cascade_through_root(
+        &mut folder_cascaded_task_config,
+        dir,
+        &roots[dir].configs,
+        TaskConfigEntries::Rendered,
+    )?;
     if let Some(tc) = &mut folder_cascaded_task_config {
         tc.task_config.includes = None;
     }
@@ -9935,30 +10125,51 @@ async fn load_tasks_from_configs_and_folders(
     Ok(sort_and_name_tasks(tasks))
 }
 
-/// Load file and inline task sources without merging them.
-///
-/// Global user and system scopes pass a shared rendered-task cache through
-/// [`load_tasks_from_configs_and_folders`] so they can share rendered file
-/// tasks without merging task definitions across the scope boundary.
-async fn load_task_sources_from_configs(
-    config: &Arc<Config>,
+/// The task config that cascades into a root from its ancestors: none when a config at the root
+/// sets `cascade = false`.
+fn root_cascaded_task_config<'a>(
+    configs: &[&Arc<dyn ConfigFile>],
+    cascaded_task_config: Option<&'a CascadedTaskConfig>,
+) -> Option<&'a CascadedTaskConfig> {
+    if configs.iter().find_map(|cf| cf.task_config().cascade) == Some(false) {
+        None
+    } else {
+        cascaded_task_config
+    }
+}
+
+/// Where one task root's file tasks come from, and how they are checked before they load.
+struct TaskIncludePlan {
+    /// The `task_config.includes` entries, or the default task directories.
+    includes: Vec<String>,
+    /// The directory relative includes resolve in.
+    resolve_dir: PathBuf,
+    /// The precedence of the config that set `includes`, below every config for defaults.
+    include_config_precedence: usize,
+    /// Whether the includes are global config's.
+    is_global: bool,
+    /// Whether a remote include needs trust of its own.
+    require_task_include_trust: bool,
+    /// Whether a task file on disk needs trust of its own.
+    require_local_task_include_trust: bool,
+    excludes: Vec<PathBuf>,
+    /// See [`safe_mode_task_include_bounds`].
+    bounds: Option<Vec<PathBuf>>,
+}
+
+/// The include plan of the task root `dir`, from `configs`, its configs highest precedence
+/// first, and the task config cascaded into it (see [`root_cascaded_task_config`]).
+/// `default_includes` replaces [`default_task_includes`] as in [`TaskSourceOptions`]. Task
+/// discovery reads the entries [`TaskConfigEntries::Rendered`]; with
+/// [`TaskConfigEntries::Literal`], nothing is rendered.
+fn resolve_task_include_plan(
     dir: &Path,
-    configs: Vec<&Arc<dyn ConfigFile>>,
-    templates: &TaskDefinitions,
-    options: TaskSourceOptions<'_>,
-) -> Result<TaskSources> {
-    let TaskSourceOptions {
-        monorepo_context,
-        cascaded_task_config,
-        mut rendered_file_tasks,
-        default_includes,
-    } = options;
-    let cascaded_task_config =
-        if configs.iter().find_map(|cf| cf.task_config().cascade) == Some(false) {
-            None
-        } else {
-            cascaded_task_config
-        };
+    configs: &[&Arc<dyn ConfigFile>],
+    cascaded_task_config: Option<&CascadedTaskConfig>,
+    default_includes: Option<Vec<String>>,
+    config_files: &ConfigMap,
+    entries: TaskConfigEntries,
+) -> Result<TaskIncludePlan> {
     let global_at_root = configs.iter().any(|cf| is_global_config(cf.get_path()));
     // Only the global loader passes default includes: they are global config's defaults, also
     // when no global config file exists and so none is at this root.
@@ -9972,7 +10183,7 @@ async fn load_task_sources_from_configs(
     let (includes, resolve_dir, include_config_precedence, is_global) = configs
         .iter()
         .enumerate()
-        .find_map(|(precedence, cf)| match cf.task_config_includes() {
+        .find_map(|(precedence, cf)| match entries.includes(cf) {
             Ok(Some(includes)) => Some(Ok((
                 includes,
                 cf.config_root(),
@@ -10005,19 +10216,7 @@ async fn load_task_sources_from_configs(
     // is trusted by path, and so are the task files it includes.
     let require_local_task_include_trust = require_task_include_trust
         || (!is_global && Settings::try_get().is_ok_and(|settings| settings.paranoid.config()));
-    // Safe mode loads untrusted project config without a trust prompt, and
-    // fetching a URL is not something such a config gets to do, as for a remote
-    // `include` and a remote task file. Only a list that a global config set is
-    // fetched there.
-    let skip_remote_includes = Settings::safe_mode() && !is_global;
-    let (excludes, excludes_root) = configs
-        .iter()
-        .find_map(|cf| match cf.task_config_excludes() {
-            Ok(Some(excludes)) => Some(Ok((excludes, cf.config_root()))),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .transpose()?
+    let (excludes, excludes_root) = first_task_config_list(configs, |cf| entries.excludes(cf))?
         .or_else(|| {
             cascaded_task_config.and_then(|tc| {
                 tc.task_config
@@ -10028,7 +10227,60 @@ async fn load_task_sources_from_configs(
         })
         .unwrap_or_default();
     let excludes = resolve_task_excludes(&excludes_root, &excludes);
-    let local_bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, &config.config_files);
+    let bounds = safe_mode_task_include_bounds(&resolve_dir, is_global, config_files);
+    Ok(TaskIncludePlan {
+        includes,
+        resolve_dir,
+        include_config_precedence,
+        is_global,
+        require_task_include_trust,
+        require_local_task_include_trust,
+        excludes,
+        bounds,
+    })
+}
+
+/// Load file and inline task sources without merging them.
+///
+/// Global user and system scopes pass a shared rendered-task cache through
+/// [`load_tasks_from_configs_and_folders`] so they can share rendered file
+/// tasks without merging task definitions across the scope boundary.
+async fn load_task_sources_from_configs(
+    config: &Arc<Config>,
+    dir: &Path,
+    configs: Vec<&Arc<dyn ConfigFile>>,
+    templates: &TaskDefinitions,
+    options: TaskSourceOptions<'_>,
+) -> Result<TaskSources> {
+    let TaskSourceOptions {
+        monorepo_context,
+        cascaded_task_config,
+        mut rendered_file_tasks,
+        default_includes,
+    } = options;
+    let cascaded_task_config = root_cascaded_task_config(&configs, cascaded_task_config);
+    let TaskIncludePlan {
+        includes,
+        resolve_dir,
+        include_config_precedence,
+        is_global,
+        require_task_include_trust,
+        require_local_task_include_trust,
+        excludes,
+        bounds: local_bounds,
+    } = resolve_task_include_plan(
+        dir,
+        &configs,
+        cascaded_task_config,
+        default_includes,
+        &config.config_files,
+        TaskConfigEntries::Rendered,
+    )?;
+    // Safe mode loads untrusted project config without a trust prompt, and
+    // fetching a URL is not something such a config gets to do, as for a remote
+    // `include` and a remote task file. Only a list that a global config set is
+    // fetched there.
+    let skip_remote_includes = Settings::safe_mode() && !is_global;
 
     let mut inputs = cascaded_task_config
         .map(|tc| tc.inputs.clone())
