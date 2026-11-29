@@ -84,7 +84,9 @@ mise runs `mise install` as the account with every declared tool, so only the
 missing ones are installed and installed versions stay in place. Status and
 `--dry-run` check each tool with `mise where` as the account. A version that resolves
 to a new release, such as `"latest"`, is installed when it is not yet present;
-older installs stay.
+older installs stay. Status and `--dry-run` count such a version as installed
+while any release of it is, so a new release shows up only when the tools step
+installs it.
 
 ## How configs combine
 

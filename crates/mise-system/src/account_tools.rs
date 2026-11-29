@@ -243,62 +243,73 @@ pub fn apply(requests: &[AccountToolsRequest], dry_run: bool) -> Result<()> {
     if requests.is_empty() {
         return Ok(());
     }
-    let statuses = if dry_run {
-        inspect(requests)
-    } else {
-        run_helper(PlanMode::Inspect, requests)?
-    };
-    let mut pending = vec![];
+    if dry_run {
+        preview(requests, &inspect(requests));
+        return Ok(());
+    }
+    let before = run_helper(PlanMode::Inspect, requests)?;
+    // Every declared tool goes to `mise install`, which skips the ones installed with
+    // exactly these options and resolves a version like "latest" upstream. `mise where`
+    // can answer for an install made with other options, or for an older release of
+    // "latest", so it only decides what is reported, by comparing before and after.
+    run_helper(PlanMode::Install, requests)?;
+    let after = run_helper(PlanMode::Inspect, requests).unwrap_or_default();
     for request in requests {
-        let missing = statuses
+        let installed = before
             .iter()
+            .filter(|status| status.account == request.account)
             .filter(|status| {
-                status.account == request.account && status.state != AccountToolState::Installed
+                let now = after
+                    .iter()
+                    .find(|after| after.account == status.account && after.tool == status.tool);
+                match now {
+                    Some(now) => {
+                        status.state != AccountToolState::Installed || now.path != status.path
+                    }
+                    None => status.state != AccountToolState::Installed,
+                }
             })
             .map(|status| status.tool.clone())
             .collect::<Vec<_>>();
-        if dry_run {
-            if missing.is_empty() {
-                info!("tools for {}: already installed", request.account);
-                continue;
-            }
-            for status in statuses
-                .iter()
-                .filter(|status| status.account == request.account)
-            {
-                match status.state {
-                    AccountToolState::Installed => {}
-                    AccountToolState::Missing => {
-                        info!("would install {} for {}", status.tool, status.account)
-                    }
-                    AccountToolState::Unknown => info!(
-                        "would install {} for {} unless already installed (could not check: {})",
-                        status.tool,
-                        status.account,
-                        status.reason.as_deref().unwrap_or("unknown")
-                    ),
-                }
-            }
-            continue;
-        }
-        pending.push((request, missing));
-    }
-    // Every declared tool goes to `mise install`, which skips the ones installed with
-    // exactly these options. `mise where` can answer for an install of the version made
-    // with other options, so it only decides what is reported.
-    let all = pending
-        .iter()
-        .map(|(request, _)| (*request).clone())
-        .collect::<Vec<_>>();
-    run_helper(PlanMode::Install, &all)?;
-    for (request, missing) in &pending {
-        if missing.is_empty() {
+        if installed.is_empty() {
             info!("tools for {}: already installed", request.account);
         } else {
-            info!("installed {} for {}", missing.join(", "), request.account);
+            info!("installed {} for {}", installed.join(", "), request.account);
         }
     }
     Ok(())
+}
+
+/// What a dry run reports. `mise where` answers from the installs that exist, so a
+/// version such as "latest" counts as installed while any release of it is.
+fn preview(requests: &[AccountToolsRequest], statuses: &[AccountToolStatus]) {
+    for request in requests {
+        let statuses = statuses
+            .iter()
+            .filter(|status| status.account == request.account)
+            .collect::<Vec<_>>();
+        if statuses
+            .iter()
+            .all(|status| status.state == AccountToolState::Installed)
+        {
+            info!("tools for {}: already installed", request.account);
+            continue;
+        }
+        for status in statuses {
+            match status.state {
+                AccountToolState::Installed => {}
+                AccountToolState::Missing => {
+                    info!("would install {} for {}", status.tool, status.account)
+                }
+                AccountToolState::Unknown => info!(
+                    "would install {} for {} unless already installed (could not check: {})",
+                    status.tool,
+                    status.account,
+                    status.reason.as_deref().unwrap_or("unknown")
+                ),
+            }
+        }
+    }
 }
 
 fn run_helper(mode: PlanMode, requests: &[AccountToolsRequest]) -> Result<Vec<AccountToolStatus>> {
