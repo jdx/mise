@@ -906,10 +906,7 @@ mod plugin_session_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("age-plugin-se was not found"), "{err}");
-        assert!(
-            err.contains("mise use -g github:remko/age-plugin-se"),
-            "{err}"
-        );
+        assert!(err.contains("mise use -g age-plugin-se"), "{err}");
         let err = match parse_recipient(SE_RECIPIENT) {
             Err(err) => err.to_string(),
             Ok(_) => panic!("encrypted to a plugin that is not installed"),
