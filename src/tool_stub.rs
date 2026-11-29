@@ -181,12 +181,27 @@ impl ToolStubFile {
         Ok(stub)
     }
 
-    /// The `bin` a run of the stub on this machine looks for: the one the install names the
-    /// downloaded binary after, read with it by [`platform_download`] from the platform whose
-    /// `url` is downloaded, so the two agree even when `MISE_OS` or `MISE_ARCH` names another
-    /// platform, or a platform's `bin` is a flat `platforms_<os>_<arch>_bin` key.
+    /// The `bin` a run of the stub on this machine looks for, from the platform the install
+    /// chose.
+    ///
+    /// An `http:` stub's install downloads for this machine whatever `MISE_OS` or `MISE_ARCH`
+    /// say, and names the binary after the `bin` [`platform_download`] reads with the `url`, so
+    /// the two agree even when a platform's `bin` is a flat `platforms_<os>_<arch>_bin` key.
+    /// Any other backend installs for the configured platform (`MISE_OS`, `MISE_ARCH`), so the
+    /// `bin` is that platform's.
     pub fn bin_for_this_platform(&self) -> Option<String> {
-        platform_download(&self.tool_options()).bin
+        let settings = crate::config::Settings::get();
+        self.bin_for_configured_platform(&settings.os(), &settings.arch())
+    }
+
+    /// [`Self::bin_for_this_platform`] where the configured platform is `os`-`arch`.
+    fn bin_for_configured_platform(&self, os: &str, arch: &str) -> Option<String> {
+        let opts = self.tool_options();
+        if self.tool_name.starts_with("http:") {
+            platform_download(&opts).bin
+        } else {
+            platform_bin(&opts, &format!("{os}-{arch}"))
+        }
     }
 
     /// Whether every platform the stub downloads for has its own `bin`, so a run never uses the
@@ -312,6 +327,38 @@ bin = "t"
         assert!(!stub(&not_http).sets_bin_for_every_platform());
 
         assert!(!stub("tool = \"http:t\"\n").sets_bin_for_every_platform());
+    }
+
+    #[test]
+    fn test_bin_of_a_backend_other_than_http_is_the_configured_platforms() {
+        // aqua and the other backends install for `MISE_OS`/`MISE_ARCH`, so a run looks for
+        // the bin of that platform, not this machine's
+        let content = "tool = \"aqua:o/t\"\nbin = \"top\"\n[platforms.windows-arm64]\nbin = \"w\"\n[platforms.darwin-x64]\nbin = \"m\"\n";
+        let aqua = stub(content);
+        assert_eq!(
+            aqua.bin_for_configured_platform("windows", "arm64").as_deref(),
+            Some("w")
+        );
+        // under another spelling of the platform too
+        assert_eq!(
+            aqua.bin_for_configured_platform("macos", "x64").as_deref(),
+            Some("m")
+        );
+        assert_eq!(
+            aqua.bin_for_configured_platform("linux", "riscv64").as_deref(),
+            Some("top")
+        );
+
+        // an http stub downloads for this machine, whatever platform is configured
+        let host = crate::backend::static_helpers::platform_aliases()[0].clone();
+        let http = stub(&format!(
+            "tool = \"http:t\"\n[platforms.{}-{}]\nurl = \"https://example.com/t.tar.gz\"\nbin = \"host\"\n[platforms.windows-arm64]\nbin = \"w\"\n",
+            host.0, host.1
+        ));
+        assert_eq!(
+            http.bin_for_configured_platform("windows", "arm64").as_deref(),
+            Some("host")
+        );
     }
 
     #[test]
