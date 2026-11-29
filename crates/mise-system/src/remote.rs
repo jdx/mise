@@ -2904,17 +2904,19 @@ impl SshSession<'_> {
     }
 
     async fn status_with_stdin_async(&self, remote_argv: &[&str], input: File) -> Result<()> {
+        let args = self.args(false, remote_argv);
+        let shown = self.shown(&args);
+        debug!("$ {shown}");
         if let Some(prefix) = &self.prefix {
             // with other hosts on the screen, a remote error (from `tar`, say)
             // must say which host it came from
             return self
                 .prefixed_status_async(remote_argv, prefix, Stdio::from(input))
                 .await
-                .wrap_err_with(|| format!("remote upload to '{}' failed", self.host.name));
+                .wrap_err_with(|| {
+                    format!("remote upload to '{}' failed\n$ {shown}", self.host.name)
+                });
         }
-        let args = self.args(false, remote_argv);
-        let shown = self.shown(&args);
-        debug!("$ {shown}");
         let status = tokio::process::Command::new(&self.ssh)
             .args(args)
             .stdin(Stdio::from(input))
