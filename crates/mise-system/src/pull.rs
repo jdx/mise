@@ -319,10 +319,11 @@ pub struct State {
     pub good_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub good_at: Option<String>,
-    /// The principal that signed `good_commit`, for rewriting its
-    /// last-applied record without applying it again.
+    /// The record written when `good_commit` applied, kept so a missing
+    /// `last-applied.json` is rewritten with what actually ran rather
+    /// than the current pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub good_signer: Option<String>,
+    pub good_record: Option<LastApplied>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunRecord>,
     /// The most recent error; cleared when a commit applies.

@@ -533,10 +533,21 @@ impl BootstrapPullUninstall {
             warn!("bootstrap pull: {err:#}");
             problems.push(format!("launchctl bootout system/{}", pull::LAUNCHD_LABEL));
         }
-        let mut stop = |program: &str, args: &[&str]| {
-            if let Err(err) = run_command(program, args) {
-                warn!("bootstrap pull: {err:#}");
-                problems.push(format!("{program} {}", args.join(" ")));
+        // a unit that is not active, such as one whose file a stopped
+        // install never wrote, counts as stopped
+        let mut stop = |unit: &str, args: &[&str]| {
+            if let Err(err) = run_command("systemctl", args) {
+                let active = Command::new("systemctl")
+                    .args(["is-active", "--quiet", unit])
+                    .stdin(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if active {
+                    warn!("bootstrap pull: {err:#}");
+                    problems.push(format!("systemctl {}", args.join(" ")));
+                } else {
+                    debug!("bootstrap pull: {unit} is not active: {err:#}");
+                }
             }
         };
         let (service_path, timer_path) = pull::systemd_unit_paths();
@@ -544,8 +555,8 @@ impl BootstrapPullUninstall {
         if systemd {
             let timer_unit = format!("{}.timer", pull::SYSTEMD_UNIT);
             let service_unit = format!("{}.service", pull::SYSTEMD_UNIT);
-            stop("systemctl", &["disable", "--now", &timer_unit]);
-            stop("systemctl", &["stop", &service_unit]);
+            stop(&timer_unit, &["disable", "--now", &timer_unit]);
+            stop(&service_unit, &["stop", &service_unit]);
         }
         // a service that may still be running keeps its files and its
         // directory, so uninstall can be run again once it stops
@@ -689,7 +700,7 @@ impl BootstrapPullRun {
         });
         let principal = match decision {
             Decision::UpToDate => {
-                repair_last_applied(pin, paths, state, &signature, &commit).map_err(rejected)?;
+                repair_last_applied(paths, state, &commit).map_err(rejected)?;
                 return Ok((Outcome::UpToDate, Some(commit)));
             }
             Decision::BackOff { until } => {
@@ -733,14 +744,13 @@ impl BootstrapPullRun {
         pull::mark_good(paths, &commit).map_err(failed)?;
         state.good_commit = Some(commit.clone());
         state.good_at = Some(pull::rfc3339(pull::now_secs()));
-        state.good_signer = Some(principal.clone());
         state.failed_commit = None;
         state.failures = 0;
         state.retry_after = None;
         state.last_error = None;
-        last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()))
-            .save(paths)
-            .map_err(failed)?;
+        let record = last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()));
+        record.save(paths).map_err(failed)?;
+        state.good_record = Some(record);
         Ok((Outcome::Applied, Some(commit)))
     }
 }
@@ -761,31 +771,17 @@ fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> 
 }
 
 /// Rewrites `last-applied.json` for the commit that is already applied when
-/// a crash before it was written, or a deleted file, left it missing or
-/// naming another commit. The commit was verified in this run.
-fn repair_last_applied(
-    pin: &Pin,
-    paths: &Paths,
-    state: &mut State,
-    signature: &pull::Signature,
-    commit: &str,
-) -> Result<()> {
+/// a crash or a deleted file left it missing or naming another commit. The
+/// record kept in the state says what that apply ran with, which the
+/// current pin may not, so with none kept nothing is written.
+fn repair_last_applied(paths: &Paths, state: &State, commit: &str) -> Result<()> {
     if LastApplied::load(paths).is_some_and(|record| record.commit == commit) {
         return Ok(());
     }
-    let signer = match signature {
-        pull::Signature::Good { principal } => principal.clone(),
-        _ => match &state.good_signer {
-            Some(signer) => signer.clone(),
-            None => return Ok(()),
-        },
-    };
-    state.good_signer = Some(signer.clone());
-    let applied_at = state
-        .good_at
-        .clone()
-        .unwrap_or_else(|| pull::rfc3339(pull::now_secs()));
-    last_applied(pin, commit, signer, applied_at).save(paths)
+    match &state.good_record {
+        Some(record) if record.commit == commit => record.save(paths),
+        _ => Ok(()),
+    }
 }
 
 struct RunFailure {
