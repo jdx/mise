@@ -281,6 +281,19 @@ impl BootstrapPullInstall {
         let new_repository = previous
             .as_ref()
             .is_some_and(|p| p.repository != pin.repository);
+        // the signers file is named by its digest and written first, so
+        // replacing the pin switches the repository and its signers at once
+        pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
+        pull::write_file(
+            &paths.pin(),
+            format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
+            0o644,
+        )?;
+        pull::remove_stale_signers(&paths, &pin)?;
+        // only once the new pin is in place: if writing it failed, the old
+        // repository keeps its last good commit and its rewind check. If
+        // this fails instead, the checkout's origin no longer matches the
+        // pin and runs refuse it until install is run again.
         if new_repository {
             info!(
                 "bootstrap pull: {} replaces {}; discarding the checkout and run state",
@@ -293,15 +306,6 @@ impl BootstrapPullInstall {
             remove_path(&paths.checkout())?;
             remove_path(&paths.state())?;
         }
-        // the signers file is named by its digest and written first, so
-        // replacing the pin switches the repository and its signers at once
-        pull::write_file(&paths.allowed_signers(&pin), signers, 0o644)?;
-        pull::write_file(
-            &paths.pin(),
-            format!("# Written by `mise bootstrap pull install`.\n{pin_toml}"),
-            0o644,
-        )?;
-        pull::remove_stale_signers(&paths, &pin)?;
         info!(
             "bootstrap pull: pinned {} ({}) with {entries} allowed signer(s) in {}",
             pin.repository,
@@ -444,15 +448,23 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the pull daemon is loaded in launchd's system domain.
-fn launchd_loaded() -> bool {
-    Command::new("launchctl")
-        .args(["print", &format!("system/{}", pull::LAUNCHD_LABEL)])
+/// Whether the pull daemon is loaded in launchd's system domain. `print`
+/// exits 113 for a service launchd does not have; any other failure leaves
+/// the state unknown, which is an error rather than "not loaded".
+fn launchd_loaded() -> Result<bool> {
+    let target = format!("system/{}", pull::LAUNCHD_LABEL);
+    let status = Command::new("launchctl")
+        .args(["print", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .wrap_err("running launchctl")?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(113) => Ok(false),
+        _ => bail!("launchctl print {target} failed with {status}"),
+    }
 }
 
 /// Unloads the pull daemon if it is loaded. `bootout` can exit non-zero,
@@ -460,13 +472,13 @@ fn launchd_loaded() -> bool {
 /// unload, and the unload can finish just after it returns, so success is
 /// the daemon no longer being loaded.
 fn launchd_bootout() -> Result<()> {
-    if !launchd_loaded() {
+    if !launchd_loaded()? {
         return Ok(());
     }
     let target = format!("system/{}", pull::LAUNCHD_LABEL);
     let result = run_command("launchctl", &["bootout", &target]);
     for _ in 0..50 {
-        if !launchd_loaded() {
+        if !launchd_loaded()? {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));

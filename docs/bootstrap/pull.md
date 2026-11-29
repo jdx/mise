@@ -19,7 +19,8 @@ only commits that are signed by an SSH key you allowed when you set it up.
 
 You need:
 
-- macOS or Linux with systemd, plus `git` and `ssh-keygen`
+- macOS or Linux with systemd, plus Git 2.34 or later and OpenSSH 8.8 or
+  later (`ssh-keygen`), the versions that verify SSH signatures
 - a repository with a `mise.toml`, laid out like a
   [bootstrap project](/bootstrap/from-repository.html#a-bootstrap-project)
 - one or more SSH keys that sign the commits you want hosts to apply, in an
