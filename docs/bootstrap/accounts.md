@@ -192,10 +192,16 @@ owns. The account differs from one that macOS creates for a person:
 - It is not an administrator. mise adds the user only to the groups in
   `groups`, so it joins `admin` only if you list `admin`.
 - `hidden = true` sets `IsHidden`, which keeps the account out of the login
-  window and the Users & Groups list. `hidden = false` shows it again.
+  window and the Users & Groups list. `hidden = false` sets `IsHidden` to `0`;
+  other macOS settings, such as the login window's `Hide500Users`, can still
+  hide the account.
 - With `home` set, mise creates that directory for a new user, mode `0700`,
-  owned by the user and its group, unless `create_home = false`. Without `home`,
-  the home directory is `/var/empty`, as for Apple's own service accounts.
+  owned by the user and its group, unless `create_home = false`. A directory
+  that already exists is used as it is: mise does not change its owner or mode.
+  Without `home`, the home directory is `/var/empty`, as for Apple's own service
+  accounts.
+- A user that macOS finds only through a directory service, such as LDAP, and
+  not in the local node shows as `unknown`: mise edits only local accounts.
 
 Some fields work differently on macOS:
 

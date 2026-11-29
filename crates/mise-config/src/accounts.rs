@@ -99,10 +99,14 @@ pub struct UserTomlConfig {
     #[serde(default)]
     pub exclusive_groups: bool,
     /// home directory; an absolute path without '..', ':', CR or LF
-    #[schemars(regex(pattern = r"^/[^:\r\n]*$"))]
+    #[schemars(regex(
+        pattern = r"^(/(|\.|[^./:\r\n][^/:\r\n]*|\.[^./:\r\n][^/:\r\n]*|\.\.[^/:\r\n]+))+$"
+    ))]
     pub home: Option<PathBuf>,
     /// login shell; an absolute path without '..', ':', CR or LF
-    #[schemars(regex(pattern = r"^/[^:\r\n]*$"))]
+    #[schemars(regex(
+        pattern = r"^(/(|\.|[^./:\r\n][^/:\r\n]*|\.[^./:\r\n][^/:\r\n]*|\.\.[^/:\r\n]+))+$"
+    ))]
     pub shell: Option<PathBuf>,
     /// comment (GECOS) field, or RealName on macOS, without ':', CR or LF
     #[schemars(regex(pattern = r"^[^:\r\n]*$"))]

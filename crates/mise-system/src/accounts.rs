@@ -114,6 +114,9 @@ enum UserInspection {
         uid: u32,
         name: String,
     },
+    /// macOS: the user resolves through the directory search policy, such as
+    /// LDAP, but the local node, the only one mise edits, has no record of it.
+    NotLocal,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -673,13 +676,21 @@ impl UserRequest {
             (UserInspection::IdCollision { .. }, AccountState::Absent) => {
                 ResourcePlan::new(id, "absent", desired, ResourceAction::Noop)
             }
+            (UserInspection::NotLocal, _) => ResourcePlan::new(
+                id,
+                "present outside the local directory node, which mise does not edit",
+                desired,
+                ResourceAction::Unknown,
+            ),
         }
     }
 
     pub(crate) fn current_primary_group(&self) -> Option<&str> {
         match &self.inspection {
             UserInspection::Present { primary_group, .. } => Some(primary_group),
-            UserInspection::Missing | UserInspection::IdCollision { .. } => None,
+            UserInspection::Missing
+            | UserInspection::IdCollision { .. }
+            | UserInspection::NotLocal => None,
         }
     }
 
@@ -906,7 +917,9 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
     let mut groups = supplementary_groups(name, user.gid)?;
     // macOS groups can also list a member whose primary group they are.
     groups.remove(&primary_group);
-    let hidden = inspect_hidden(name)?;
+    let Some(hidden) = inspect_hidden(name)? else {
+        return Ok(UserInspection::NotLocal);
+    };
     let uid = user.uid.as_raw();
     let desired_uid_owner = match desired_uid.filter(|desired| *desired != uid) {
         Some(desired) => {
@@ -951,13 +964,18 @@ fn supplementary_groups(name: &str, _primary_gid: nix::unistd::Gid) -> Result<BT
     Ok(DsclDirectory.memberships(name)?.into_iter().collect())
 }
 
-fn inspect_hidden(name: &str) -> Result<bool> {
+/// Whether the user is hidden, or None on macOS when the local node has no
+/// record of a user that resolves elsewhere.
+fn inspect_hidden(name: &str) -> Result<Option<bool>> {
     if !cfg!(target_os = "macos") {
-        return Ok(false);
+        return Ok(Some(false));
     }
-    let output = dscl_read(&["-read", &format!("/Users/{name}"), "IsHidden"])?;
-    Ok(parse_dscl_attribute(&output, "IsHidden")
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "true")))
+    let Some(output) = dscl_read_record(&format!("/Users/{name}"), "IsHidden")? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_dscl_attribute(&output, "IsHidden").is_some_and(
+        |value| matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "true"),
+    )))
 }
 
 fn invoking_uid() -> u32 {
@@ -1719,7 +1737,7 @@ impl CreatedHome {
 /// Returns the home only when this call created it: `create_dir` fails if
 /// something appeared at the path after the existence check.
 fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     if std::fs::symlink_metadata(path).is_ok() {
         // Follow a symlink, so a home moved to another volume is accepted,
@@ -1734,14 +1752,22 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::create_dir(path)?;
-    let metadata = std::fs::symlink_metadata(path)?;
+    // Set the mode and owner through a handle, never the path again: a
+    // directory swapped for a symlink after `create_dir` fails to open, so the
+    // change cannot land on whatever the link points to.
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = directory.metadata()?;
     let created = CreatedHome {
         path: path.to_path_buf(),
         dev: metadata.dev(),
         ino: metadata.ino(),
     };
-    let finish = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .and_then(|()| std::os::unix::fs::lchown(path, Some(uid), Some(gid)));
+    let finish = directory
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .and_then(|()| std::os::unix::fs::fchown(&directory, Some(uid), Some(gid)));
     if let Err(error) = finish {
         // Do not leave a directory that the next run would accept as a home
         // it already set up.
@@ -2597,6 +2623,17 @@ mod tests {
             error.contains("PrimaryGroupID 450 for /Groups/example now belongs to other"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_user_outside_the_local_node_is_unknown() {
+        for state in [AccountState::Present, AccountState::Absent] {
+            let mut request = user(Platform::Macos, UserInspection::NotLocal);
+            request.state = state;
+            let plan = request.plan();
+            assert_eq!(plan.action, ResourceAction::Unknown);
+            assert!(plan.current.contains("outside the local directory node"));
+        }
     }
 
     #[test]

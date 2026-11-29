@@ -10787,12 +10787,12 @@
               "home": {
                 "type": "string",
                 "description": "home directory; an absolute path without '..', ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "shell": {
                 "type": "string",
                 "description": "login shell; an absolute path without '..', ':', CR or LF",
-                "pattern": "^/[^:\\r\\n]*$"
+                "pattern": "^(/(|\\.|[^./:\\r\\n][^/:\\r\\n]*|\\.[^./:\\r\\n][^/:\\r\\n]*|\\.\\.[^/:\\r\\n]+))+$"
               },
               "comment": {
                 "type": "string",
