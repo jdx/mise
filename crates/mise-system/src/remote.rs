@@ -1253,7 +1253,8 @@ async fn provision_mise(
         // A dry run stays inside the staging directory it already cleans up.
         Some(install_mise) if dry_run => {
             let target = resolve_remote_install_path(session, install_mise).await?;
-            if installed_mise_matches(session, &binary, &target).await? {
+            let expected = mise_util::hash::file_hash_sha256(&binary, None)?;
+            if installed_mise_matches(session, &expected, &target).await? {
                 info!(
                     "{}: mise is already installed at {target}",
                     session.host.name
@@ -1319,14 +1320,14 @@ async fn resolve_remote_install_path(session: &SshSession<'_>, path: &str) -> Re
 /// Installs the provisioned executable at a persistent remote path so the host
 /// keeps a usable mise once the staging directory is removed.
 async fn install_remote_mise(session: &SshSession<'_>, binary: &Path, target: &str) -> Result<()> {
-    if installed_mise_matches(session, binary, target).await? {
+    let expected = mise_util::hash::file_hash_sha256(binary, None)?;
+    if installed_mise_matches(session, &expected, target).await? {
         info!(
             "{}: mise is already installed at {target}",
             session.host.name
         );
         return Ok(());
     }
-    let expected = mise_util::hash::file_hash_sha256(binary, None)?;
     info!("{}: installing mise to {target}", session.host.name);
     let file = File::open(binary)
         .wrap_err_with(|| format!("failed to open mise binary {}", binary.display()))?;
@@ -1350,14 +1351,14 @@ async fn install_remote_mise(session: &SshSession<'_>, binary: &Path, target: &s
     Ok(())
 }
 
-/// Whether `target` on the host already holds the executable `binary`, the
-/// check that lets a run, and its dry run, skip the upload.
+/// Whether `target` on the host already holds an executable with the SHA-256
+/// digest `expected`, the check that lets a run, and its dry run, skip the
+/// upload.
 async fn installed_mise_matches(
     session: &SshSession<'_>,
-    binary: &Path,
+    expected: &str,
     target: &str,
 ) -> Result<bool> {
-    let expected = mise_util::hash::file_hash_sha256(binary, None)?;
     Ok(remote_executable_sha256(session, target)
         .await?
         .is_some_and(|installed| installed == expected))
