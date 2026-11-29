@@ -1423,9 +1423,17 @@ impl AccountAction {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let groups = groups.unwrap_or_default();
+                let record = format!("/Users/{name}");
+                // `dscl -create` writes an attribute by creating the record
+                // if needed, so a user deleted since planning would come back
+                // without a UniqueID.
+                if !directory.record_exists(&record)? {
+                    bail!(
+                        "user '{name}' was removed after mise planned this run; run mise bootstrap again"
+                    );
+                }
                 check_primary_gid(directory, &name, &group, gid)?;
                 check_local_groups(directory, &name, &groups)?;
-                let record = format!("/Users/{name}");
                 steps.push(dscl(&[
                     "-create",
                     &record,
@@ -1969,6 +1977,20 @@ mod tests {
     }
 
     #[test]
+    fn macos_update_refuses_a_user_removed_since_planning() {
+        let mut request = user(Platform::Macos, present_user(4450, &[]));
+        request.primary_gid = Some(450);
+        request.hidden = Some(true);
+        let error = request
+            .action()
+            .unwrap()
+            .unwrap()
+            .macos_steps(&EMPTY_DIRECTORY)
+            .unwrap_err();
+        assert!(error.to_string().contains("removed after mise planned"));
+    }
+
+    #[test]
     fn macos_update_adds_only_missing_groups() {
         let mut request = user(Platform::Macos, present_user(4450, &["_developer"]));
         request.groups = Some(BTreeSet::from([
@@ -1977,11 +1999,15 @@ mod tests {
         ]));
         request.primary_gid = Some(450);
         assert_eq!(request.plan().action, ResourceAction::Update);
+        let existing = FakeDirectory {
+            existing_records: vec!["/Users/example"],
+            ..EMPTY_DIRECTORY
+        };
         let steps = request
             .action()
             .unwrap()
             .unwrap()
-            .macos_steps(&EMPTY_DIRECTORY)
+            .macos_steps(&existing)
             .unwrap();
         assert_eq!(
             steps,
