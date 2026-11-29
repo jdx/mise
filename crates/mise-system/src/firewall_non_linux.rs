@@ -226,6 +226,9 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     // socketfilterfw reports some refusals, such as a setting a configuration profile manages,
     // only on stdout, so read the result back: before turning the firewall on, so a refused
     // `--setblockall off` or `--unblockapp` cannot leave SSH blocked, and again at the end.
+    if macos.state == macos_firewall::MacosFirewallState::Disabled {
+        return apply_disabled(&macos, &live);
+    }
     let turn_on = macos_firewall::turn_on_command();
     let commands = macos.commands(&live);
     let enabling = commands.last() == Some(&turn_on);
@@ -255,6 +258,46 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
             macos.validate_safety(Some(&before))?;
             socketfilterfw(&turn_on)?;
         }
+    }
+    let remaining = macos.commands(&inspect_live()?);
+    if !remaining.is_empty() {
+        bail!(
+            "the Application Firewall did not take these changes; a configuration profile may manage it: {}",
+            remaining
+                .iter()
+                .map(shell_words::join)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Turn the firewall off and confirm it is off before any other change: the lockout check lets a
+/// disabled config block sshd because an off firewall filters nothing. Changes then run, and the
+/// firewall is turned off again if one of them, such as `--setblockall on` in older macOS
+/// versions, turned it back on.
+#[cfg(target_os = "macos")]
+fn apply_disabled(
+    macos: &macos_firewall::MacosFirewallRequest,
+    live: &macos_firewall::MacosFirewallLive,
+) -> Result<()> {
+    let turn_off = ["--setglobalstate", "off"];
+    let mut live = live.clone();
+    if live.enabled {
+        socketfilterfw(&turn_off)?;
+        live = inspect_live()?;
+        if live.enabled {
+            bail!(
+                "the Application Firewall stayed on after --setglobalstate off, so no other change was made; a configuration profile may manage it"
+            );
+        }
+    }
+    for args in macos.commands(&live) {
+        socketfilterfw(&args)?;
+    }
+    if inspect_live()?.enabled {
+        socketfilterfw(&turn_off)?;
     }
     let remaining = macos.commands(&inspect_live()?);
     if !remaining.is_empty() {

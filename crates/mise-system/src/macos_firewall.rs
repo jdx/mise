@@ -191,7 +191,14 @@ impl MacosFirewallRequest {
 
     fn lockout_risk(&self, live: Option<&MacosFirewallLive>) -> Option<String> {
         if self.state == MacosFirewallState::Disabled {
-            // An off firewall blocks nothing, whatever else is set.
+            // An off firewall blocks nothing, whatever else is set, except that turning block all
+            // on turns the firewall back on in older macOS versions.
+            if self.block_all == Some(true) && !live.is_some_and(|live| live.block_all) {
+                return Some(
+                    "block_all = true can turn the firewall back on in older macOS versions, and blocks Remote Login (SSH) when it does"
+                        .to_string(),
+                );
+            }
             return None;
         }
         // The host's own settings count only when this run turns the firewall on: while it is
@@ -305,21 +312,27 @@ impl MacosFirewallRequest {
     fn app_commands(&self, live: &MacosFirewallLive) -> Vec<Vec<String>> {
         let mut commands = vec![];
         for (path, app) in &self.apps {
-            match (app, live.apps.get(path)) {
-                (MacosFirewallApp::Absent, Some(_)) => commands.push(args(&["--remove", path])),
+            // A rule the firewall lists under another path for the same file, such as the target
+            // of a Homebrew symlink, is changed under the path the firewall uses.
+            let (listed, rule) = match live_rule(live, path) {
+                Some((listed, rule)) => (listed, Some(rule)),
+                None => (path.as_str(), None),
+            };
+            match (app, rule) {
+                (MacosFirewallApp::Absent, Some(_)) => commands.push(args(&["--remove", listed])),
                 (MacosFirewallApp::Allow, None) => {
                     commands.push(args(&["--add", path]));
                     commands.push(args(&["--unblockapp", path]));
                 }
                 (MacosFirewallApp::Allow, Some(AppRule::Block)) => {
-                    commands.push(args(&["--unblockapp", path]));
+                    commands.push(args(&["--unblockapp", listed]));
                 }
                 (MacosFirewallApp::Block, None) => {
                     commands.push(args(&["--add", path]));
                     commands.push(args(&["--blockapp", path]));
                 }
                 (MacosFirewallApp::Block, Some(AppRule::Allow)) => {
-                    commands.push(args(&["--blockapp", path]));
+                    commands.push(args(&["--blockapp", listed]));
                 }
                 _ => {}
             }
@@ -412,7 +425,7 @@ impl MacosFirewallRequest {
             },
         )];
         for (path, app) in &self.apps {
-            let current = live.apps.get(path).copied();
+            let current = live_rule(live, path).map(|(_, rule)| rule);
             let action = match (app, current) {
                 (MacosFirewallApp::Absent, None) => ResourceAction::Noop,
                 (MacosFirewallApp::Absent, Some(_)) => ResourceAction::Remove,
@@ -492,6 +505,18 @@ fn expand_app_path(path: &str, home: Option<&Path>) -> Result<String> {
         }
     }
     Ok(format!("/{}", parts.join("/")))
+}
+
+/// The firewall's rule for `path`: listed under that path, or under another path to the same
+/// file. Returns the path the firewall lists it under.
+fn live_rule<'a>(live: &'a MacosFirewallLive, path: &str) -> Option<(&'a str, AppRule)> {
+    if let Some((listed, rule)) = live.apps.get_key_value(path) {
+        return Some((listed.as_str(), *rule));
+    }
+    live.apps
+        .iter()
+        .find(|(listed, _)| same_file(listed, path))
+        .map(|(listed, rule)| (listed.as_str(), *rule))
 }
 
 /// Whether `path` is one of the executables behind Remote Login.
@@ -863,12 +888,20 @@ Automatically allow downloaded signed software DISABLED.\n";
                 request(&lockout, Some(true)).validate_safety(None).is_ok(),
                 "{toml}"
             );
+            // Block all can turn an old macOS firewall back on, so it stays refused.
             let disabled = format!("state = \"disabled\"\n{toml}");
-            assert!(
+            assert_eq!(
                 request(&disabled, Some(true)).validate_safety(None).is_ok(),
+                toml != "block_all = true",
                 "{toml}"
             );
         }
+        // Block all that is already set issues no command, so it cannot turn the firewall on.
+        let disabled = request("state = \"disabled\"\nblock_all = true", Some(true));
+        let mut set = live();
+        set.block_all = true;
+        assert!(disabled.validate_safety(Some(&set)).is_ok());
+        assert!(disabled.validate_safety(Some(&live())).is_err());
         let allowed = [
             "stealth_mode = true",
             "block_all = false",
@@ -881,6 +914,35 @@ Automatically allow downloaded signed software DISABLED.\n";
                 "{toml}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_a_live_rule_listed_under_the_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Cellar-node");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join("node");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let target = std::fs::canonicalize(&target).unwrap();
+        let target = target.to_str().unwrap();
+        let link = link.to_str().unwrap();
+        let mut live = live();
+        live.enabled = true;
+        live.apps.insert(target.to_string(), AppRule::Allow);
+
+        let mut allow = request(&format!("apps = {{ \"{link}\" = \"allow\" }}"), Some(false));
+        assert!(allow.commands(&live).is_empty());
+        allow.inspection = Some(Ok(live.clone()));
+        assert_eq!(allow.plans()[1].action, ResourceAction::Noop);
+
+        let block = request(&format!("apps = {{ \"{link}\" = \"block\" }}"), Some(false));
+        assert_eq!(block.commands(&live), vec![args(&["--blockapp", target])]);
+        let absent = request(
+            &format!("apps = {{ \"{link}\" = \"absent\" }}"),
+            Some(false),
+        );
+        assert_eq!(absent.commands(&live), vec![args(&["--remove", target])]);
     }
 
     #[test]

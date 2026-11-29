@@ -292,11 +292,17 @@ Three settings can still cut off SSH:
   `/usr/libexec/sshd-session` in `apps`.
 
 When mise runs over SSH, or cannot tell whether it does, it refuses each of
-these unless `state = "disabled"` or `allow_lockout = true`. When the firewall
+these unless `state = "disabled"` or `allow_lockout = true`. `block_all = true`
+is refused even with `state = "disabled"`, because setting block all turns the
+firewall back on in older macOS versions. With `state = "disabled"`, apply
+turns the firewall off and confirms it is off before it makes any other change,
+and turns it off again if a change turned it back on. When the firewall
 is off, mise also checks the settings that turning it on keeps from the Mac, so
 a config with only `state = "enabled"` is refused on a Mac that already has
 block all set. An sshd path counts however it is spelled, such as
-`/usr/libexec/./sshd-keygen-wrapper` or a symlink to it. App paths may not
+`/usr/libexec/./sshd-keygen-wrapper` or a symlink to it. An app the firewall
+lists under the file a symlink points to, such as a Homebrew executable in the
+Cellar, matches the symlink's path in `apps`. App paths may not
 contain `..`. mise knows it runs
 over SSH from `SSH_CONNECTION`, or from an `sshd` process among its parents.
 `allow_signed = false` is accepted when `apps` also allows
