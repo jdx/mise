@@ -1324,11 +1324,11 @@ mod tests {
 
     #[test]
     fn worktrees_grant_hint_quotes_for_bash_on_unix() {
-        assert_eq!(
-            worktrees_grant_hint(Path::new("/work/it's here"), false),
-            "/work/it's here is trusted in all worktrees of its git repository, so it will still \
-             be trusted. Use `mise trust --untrust --worktrees '/work/it'\\''s here'` or \
-             `mise trust --ignore`."
+        // Only the command is asserted: the path that opens the warning is shown the host's way.
+        let hint = worktrees_grant_hint(Path::new("/work/it's here"), false);
+        assert!(
+            hint.contains(r"`mise trust --untrust --worktrees '/work/it'\''s here'`"),
+            "{hint}"
         );
         let hint = worktrees_grant_hint(Path::new("/work/a\x1b[2Jb"), false);
         assert!(
