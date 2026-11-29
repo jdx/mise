@@ -544,15 +544,32 @@ impl LockTaskResult {
         is_request_variant(tool, self.backend.as_deref(), Some(&self.options))
     }
 
-    /// Whether `tool` is an old pin this request replaces: its own variant, or an orphan
-    /// no current request's variant matches (its download options changed, or a legacy
-    /// entry recorded none) that this request's backend could have produced.
-    fn replaces(&self, tool: &lockfile::LockfileTool, results: &[LockTaskResult]) -> bool {
-        self.is_variant(tool)
-            || (is_request_variant(tool, self.backend.as_deref(), None)
-                && !results
-                    .iter()
-                    .any(|result| result.short == self.short && result.is_variant(tool)))
+    /// Whether this request, missing its platform, loses it from `tool`, an old pin it
+    /// replaces. Its own variant does. An orphan, which no current request's variant
+    /// matches (its download options changed, or a legacy entry recorded none), belongs to
+    /// the tool rather than to one request: it loses the platform only when no request of
+    /// its backend still locks it. `locked` is the lockfile after the refresh.
+    fn loses(
+        &self,
+        tool: &lockfile::LockfileTool,
+        results: &[LockTaskResult],
+        locked: &[lockfile::LockfileTool],
+    ) -> bool {
+        if self.is_variant(tool) {
+            return true;
+        }
+        let tool_requests = || results.iter().filter(|result| result.short == self.short);
+        let compatible =
+            |result: &LockTaskResult| is_request_variant(tool, result.backend.as_deref(), None);
+        compatible(self)
+            && !tool_requests().any(|result| result.is_variant(tool))
+            && !tool_requests().any(|result| {
+                result.platform == self.platform
+                    && compatible(result)
+                    && locked.iter().any(|entry| {
+                        result.locks(entry) && entry.platforms.contains_key(&self.platform)
+                    })
+            })
     }
 }
 
@@ -1603,9 +1620,12 @@ impl Lock {
             run.setup.installed.unwrap_or_default(),
         )
         .await?;
-        // What a request's `os` option excludes was dropped on purpose, so it stays dropped.
-        let mut excluded = lockfile::generate::os_excluded_platforms(tools, target_platforms)?;
         let skipped = crate::config::safe_mode_skipped_task_file();
+        if withheld.is_empty() && !skipped {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // What a request's `os` option excludes was dropped on purpose, so it stays dropped.
+        let mut excluded = lockfile::generate::os_excluded_platforms(tools, target_platforms);
         excluded.set_task_file_skipped(skipped);
         for short in withheld {
             lockfile.restore_missing_versions(previous, short, &excluded);
@@ -2675,8 +2695,8 @@ impl Lock {
                     .iter()
                     .filter(|tool| {
                         stale_versions.iter().any(|replaced| replaced.is(tool))
-                            && result.replaces(tool, results)
                             && tool.platforms.contains_key(&result.platform)
+                            && result.loses(tool, results, locked_tools)
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<Vec<_>>();
@@ -2691,6 +2711,8 @@ impl Lock {
                     lost_versions.join(", ")
                 ))
             })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -2728,6 +2750,8 @@ impl Lock {
             // Each platform's requests whose own entry lacks it, by backend and options.
             type Variant = (Option<String>, Option<BTreeMap<String, String>>);
             let mut missing: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
+            // Each platform's requests whose own entry has it.
+            let mut kept: BTreeMap<String, Vec<Variant>> = BTreeMap::new();
             // Every request's variant on any platform: an old pin none of them matches
             // is an orphan, which any request of its backend could have produced.
             let mut variants: Vec<Variant> = Vec::new();
@@ -2747,31 +2771,36 @@ impl Lock {
                             && tool.platforms.contains_key(&key)
                     })
                 });
-                if !locked {
-                    missing
-                        .entry(key)
-                        .or_default()
-                        .push((backend.clone(), options.clone()));
-                }
+                if locked { &mut kept } else { &mut missing }
+                    .entry(key)
+                    .or_default()
+                    .push((backend.clone(), options.clone()));
                 variants.push((backend, options));
             }
             let is_variant = |tool: &lockfile::LockfileTool, (backend, options): &Variant| {
                 is_request_variant(tool, backend.as_deref(), options.as_ref())
             };
+            let compatible = |tool: &lockfile::LockfileTool, (backend, _): &Variant| {
+                is_request_variant(tool, backend.as_deref(), None)
+            };
             // A platform is lost only from an old pin of the same request: another
-            // request's variant can have a build this one never had.
+            // request's variant can have a build this one never had. An orphan pin
+            // belongs to the tool, and loses the platform only when no request of its
+            // backend still locks it.
             for (key, lacking) in missing {
+                let kept = kept.get(&key).map(Vec::as_slice).unwrap_or_default();
                 let lost_versions = previous_entries
                     .iter()
                     .filter(|tool| {
                         let orphan = !variants.iter().any(|variant| is_variant(tool, variant));
                         stale.iter().any(|replaced| replaced.is(tool))
-                            && lacking.iter().any(|variant| {
-                                is_variant(tool, variant)
-                                    || (orphan
-                                        && is_request_variant(tool, variant.0.as_deref(), None))
-                            })
                             && tool.platforms.contains_key(&key)
+                            && if orphan {
+                                lacking.iter().any(|variant| compatible(tool, variant))
+                                    && !kept.iter().any(|variant| compatible(tool, variant))
+                            } else {
+                                lacking.iter().any(|variant| is_variant(tool, variant))
+                            }
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<BTreeSet<_>>()
@@ -5301,6 +5330,123 @@ mod tests {
         });
         let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
         (generate, merge)
+    }
+
+    #[test]
+    fn test_platform_regression_judges_an_orphaned_pin_for_the_whole_tool() {
+        // Two requests move from 1.0.0 to 2.0.0. `a` changes its asset pattern from `a-*`
+        // to `c-*` and keeps windows; `b-*` never had windows. The old `a-*` pin matches
+        // no current request, and a request of its backend still locks windows, so
+        // nothing was lost.
+        let cmd = lock_cmd(&[]);
+        let backend = "github:jdx/dummy";
+        let windows = crate::backend::platform_target::PlatformTarget::new(
+            Platform::parse("windows-x64").unwrap(),
+        );
+        let request = |version: &str, pattern: &str| {
+            let (ba, tv) = lock_tool_with_options(
+                "dummy",
+                backend,
+                version,
+                version,
+                Some(("asset_pattern", pattern)),
+            );
+            let options = tv
+                .backend()
+                .unwrap()
+                .lockfile_options(&tv.request, &windows)
+                .unwrap();
+            (ba, tv, options)
+        };
+        let (_, _, old_a) = request("1.0.0", "a-*");
+        let (ba_a, a, a_options) = request("2.0.0", "c-*");
+        let (ba_b, b, b_options) = request("2.0.0", "b-*");
+        assert_ne!(old_a, a_options);
+        let entry = |lockfile: &mut Lockfile,
+                     version: &str,
+                     options: &BTreeMap<String, String>,
+                     platforms: &[&str]| {
+            for platform in platforms {
+                lockfile.set_platform_info(
+                    "dummy",
+                    version,
+                    Some(backend),
+                    options,
+                    platform,
+                    PlatformInfo {
+                        checksum: Some("sha256:dummy".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let mut previous = Lockfile::default();
+        entry(
+            &mut previous,
+            "1.0.0",
+            &old_a,
+            &["linux-x64", "windows-x64"],
+        );
+        entry(&mut previous, "1.0.0", &b_options, &["linux-x64"]);
+        let tools = vec![(ba_a, a), (ba_b, b)];
+        let platforms = vec![
+            Platform::parse("linux-x64").unwrap(),
+            Platform::parse("windows-x64").unwrap(),
+        ];
+        let stale_versions = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let result = |options: &BTreeMap<String, String>, platform: &str, status| LockTaskResult {
+            short: "dummy".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(backend.to_string()),
+            options: options.clone(),
+            status,
+        };
+        let check = |a_platforms: &[&str]| {
+            let mut generated = Lockfile::default();
+            entry(&mut generated, "2.0.0", &a_options, a_platforms);
+            entry(&mut generated, "2.0.0", &b_options, &["linux-x64"]);
+            let generate = cmd.generated_platform_regression_errors(
+                &previous,
+                &generated,
+                &tools,
+                &platforms,
+                &stale_versions,
+            );
+            let mut merged = previous.clone();
+            entry(&mut merged, "2.0.0", &a_options, a_platforms);
+            entry(&mut merged, "2.0.0", &b_options, &["linux-x64"]);
+            let status = |platform| {
+                if a_platforms.contains(&platform) {
+                    LockTaskStatus::Updated
+                } else {
+                    LockTaskStatus::Unresolved
+                }
+            };
+            let results = vec![
+                result(&a_options, "linux-x64", LockTaskStatus::Updated),
+                result(&a_options, "windows-x64", status("windows-x64")),
+                result(&b_options, "linux-x64", LockTaskStatus::Updated),
+                result(&b_options, "windows-x64", LockTaskStatus::Unresolved),
+            ];
+            let merge = cmd.platform_regression_errors(&merged, &stale_versions, &results);
+            [generate, merge]
+        };
+        for errors in check(&["linux-x64", "windows-x64"]) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        // No request keeps windows, so the orphan lost it, and the tool reports it once.
+        for errors in check(&["linux-x64"]) {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].contains("failed to resolve dummy@2.0.0 for windows-x64"),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains("locked version(s) 1.0.0"), "{errors:?}");
+        }
     }
 
     #[test]

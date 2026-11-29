@@ -228,7 +228,7 @@ TOML
 mise trust mise.toml
 assert_fail_contains "mise run dotdot x 2>&1" "reached through a symlink inside"
 assert_not_contains_text "$(press_tab 'mise run dotdot ')" 'from-link'
-assert_fail_contains "mise trust linked/../link.sh 2>&1" "reached through a symlink inside"
+assert_fail_contains "mise trust linked/../link.sh 2>&1" "goes up from ~/workdir/paranoid/linked, a link"
 assert_contains "mise run updown x" "ran x"
 
 # A templated `file` is judged by the path it renders to: one that renders through a

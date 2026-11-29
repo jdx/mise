@@ -149,9 +149,16 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
 /// is not linked out of it. Which one a file is, is guessed from its name here; a caller that
 /// knows it holds a script asks [`linked_project_of_script`]. The global and system task
 /// directories are the user's, as global config is, so a task file there is exempt too.
+///
+/// A `..` that goes up from a link in `path` as written counts too, attributed to the project
+/// above that link (see [`link_left_through_parent_dir`]): making the path absolute drops the
+/// `..` by name, so the components left would name a file other than the one the system opens.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
+    }
+    if let Some((_, project)) = link_left_through_parent_dir(path) {
+        return Some(project);
     }
     let written = path;
     let path = path.absolutize().ok()?.to_path_buf();
@@ -230,14 +237,10 @@ pub fn linked_project_of_script(path: &Path) -> Option<PathBuf> {
 /// leaves where the link leads, as the filesystem resolves it, so the path made absolute,
 /// which drops the link with the `..`, does not name the file a read opens. Such a path is
 /// refused as reached through a link out of the project that holds the link, wherever the
-/// link leads.
+/// link leads: the project [`link_left_through_parent_dir`] finds, as for config.
 fn script_link_project(path: &Path) -> Option<PathBuf> {
-    if let Some(link) = super::link_left_through_parent_dir(path).ok().flatten() {
-        return link
-            .ancestors()
-            .skip(1)
-            .find(|dir| !is_link(dir) && holds_script_project(dir))
-            .map(Path::to_path_buf);
+    if let Some((_, project)) = link_left_through_parent_dir(path) {
+        return Some(project);
     }
     linked_script_project(&path.absolutize().ok()?)
 }
@@ -266,6 +269,29 @@ fn is_in_default_task_dir(path: &Path) -> bool {
             .iter()
             .any(|include| dir.ends_with(include))
     })
+}
+
+/// The link that a `..` in `path`, as written, goes up from, with the nearest project above
+/// that link. `None` for global and system config, as for [`linked_project`], and when no `..`
+/// follows a link.
+///
+/// The system resolves `link/..` to the directory above where the link leads, so such a path
+/// names a file the project above the link chose through that link, whatever its components
+/// spell. Neither trust mode approves it: the user is asked to replace the link or name the file
+/// by its own path.
+pub fn link_left_through_parent_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if is_global_config(path) {
+        return None;
+    }
+    let link = super::link_left_through_parent_dir(path).ok().flatten()?;
+    let named = project_by_name(&link.with_file_name("mise.toml"));
+    let project = named
+        .ancestors()
+        .take_while(|dir| !crate::dirs::HOME.starts_with(dir))
+        .map(|dir| project_by_name(&dir.join("mise.toml")))
+        .find(|dir| is_project_dir(dir))
+        .unwrap_or(named);
+    Some((link, project))
 }
 
 /// Whether `path` is a link: a symlink, or on Windows a directory junction too. A junction needs
@@ -602,6 +628,19 @@ mod tests {
         assert_eq!(
             linked_project(&plain.join(".mise/conf.d/x/mise.toml")),
             None
+        );
+        // `..` with no link before it names what the system opens
+        std::fs::create_dir_all(plain.join("sub")).unwrap();
+        assert_eq!(linked_project(&plain.join("sub/../mise.toml")), None);
+        // `..` after a link opens `other/mise.toml`: the project above the link is asked
+        symlink(other.join("x"), plain.join("linked")).unwrap();
+        assert_eq!(
+            linked_project(&plain.join("linked/../mise.toml")),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            link_left_through_parent_dir(&plain.join("linked/../mise.toml")),
+            Some((plain.join("linked"), plain.clone()))
         );
 
         // a conf.d folder that is a link out of the project
