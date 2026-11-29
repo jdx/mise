@@ -852,18 +852,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Passes at once the first time, so both entries pass in the same
+    /// poll; after that, runs `true` as a real process, which passes on a
+    /// later poll.
+    #[cfg(unix)]
+    fn at_once_then_a_process(run: &str) -> Result<Started> {
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        if STARTED.fetch_add(1, Ordering::Relaxed) < 2 {
+            return Ok(Started::Done(true));
+        }
+        start_check(run)
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_recheck_gets_its_grace_after_a_restart_longer_than_the_grace() {
-        // Both checks pass in the same poll, before `a` restarts for longer
+        // Both checks pass in the first poll, before `a` restarts for longer
         // than `b`'s 500ms timeout and the 600ms grace. `b`'s recheck starts
         // after that restart, finishes on a later poll, and still has the
         // whole grace: a grace counted from when `b` was deferred would
         // have run out during the restart.
-        let check = |name: &str, run: &str| Gated {
+        let check = |name: &str| Gated {
             name: name.to_string(),
             check: RestartWhen {
-                run: run.to_string(),
+                run: "true".to_string(),
                 timeout: Duration::from_millis(500),
                 interval: Duration::from_millis(5),
                 on_timeout: RestartWhenTimeout::Fail,
@@ -872,9 +884,9 @@ mod tests {
         };
         let mut waiter = Waiter::new(
             "test",
-            vec![check("a", "true"), check("b", "true")],
+            vec![check("a"), check("b")],
             false,
-            start_check,
+            at_once_then_a_process,
         );
         waiter.recheck_grace = Duration::from_millis(600);
         let mut applied = vec![];
