@@ -607,3 +607,7 @@ Other wrappers still apply. If `pnpm` and `node` are both wrapped, a script that
 `pnpm` runs gets the `node` wrapper, with its `args` and `env`, while `pnpm`'s own
 lookups of `pnpm` reach the real tool. mise records the running wrappers in the
 `__MISE_ACTIVE_WRAPPERS` environment variable.
+
+Tool shims on `PATH` stay available to wrapped commands. For example, with Cargo
+wrapped by mbx, `cargo mutants` can install `cargo-mutants` on first use when it
+is configured as a lazy tool.
