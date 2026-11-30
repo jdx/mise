@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+
+# A rolling apply goes through the hosts in batches, runs each host's health
+# check after its apply, and stops at the first batch with a failure.
+
+mkdir -p fakebin source
+applied="$PWD/applied.log"
+mise_bin=$(command -v mise)
+
+# every "host" is this machine: the remote command runs in a local shell
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+export PATH="$PWD/fakebin:$PATH"
+
+cat >source/mise.toml <<EOF
+[bootstrap.remote.rollout]
+health_check = { local = "grep -qx \"\$MISE_REMOTE_HOST\" '$applied'", timeout = "5s", interval = "100ms" }
+
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.test"
+remote_mise = "$mise_bin"
+# fails on the host until a marker exists, like runners that never come back
+health_check = { host = "test -e '$PWD/mini-1-healthy'", timeout = "500ms", interval = "100ms" }
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.hooks]
+final = "printf '%s\\\\n' '{{ bootstrap.host.name }}' >>'$applied'"
+EOF
+
+cd source || exit 1
+
+# The dry run shows the order and each host's check, and changes nothing.
+output=$(mise bootstrap remote --all --dry-run --yes --only final-hook 2>&1)
+assert_contains_text "$output" "rolling apply: 2 host(s) in 2 batch(es) of up to 1"
+assert_contains_text "$output" "batch 1/2: mini-1 (health check on mini-1: test -e"
+assert_contains_text "$output" "batch 2/2: mini-2 (health check here: grep -qx"
+assert_fail "test -e '$applied'"
+
+# mini-1 never turns healthy: the rollout stops there and mini-2 is untouched.
+output=$(MISE_FRIENDLY_ERROR=1 mise bootstrap remote --all --yes --only final-hook 2>&1) && fail "an unhealthy host did not fail the rollout"
+assert_contains_text "$output" 'rolling apply stopped after batch 1 of 2
+  done: none
+  failed: mini-1 (health check `test -e'
+assert_contains_text "$output" "not started: mini-2"
+assert_contains_text "$output" "unhealthy"
+assert "cat '$applied'" "mini-1"
+
+# Healthy hosts: every batch runs, in order.
+touch ../mini-1-healthy
+: >"$applied"
+assert_succeed "mise bootstrap remote --all --yes --only final-hook"
+assert "cat '$applied'" "mini-1
+mini-2"
+
+# A check on the command line replaces every configured one; a batch of two
+# applies both hosts before the rollout stops.
+assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --batch-size 2 --health-check-local 'test \"\$MISE_REMOTE_HOST\" != mini-2' --health-check-timeout 300ms" "rolling apply stopped after batch 1 of 1
+  done: mini-1
+  failed: mini-2"
+
+# --parallel belongs to the non-rolling apply.
+assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --parallel 2" "use --batch-size, or --no-rolling"
+
+# A timing flag is checked before any host is touched.
+assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --health-check-interval 0s" "the health check interval must be greater than zero"

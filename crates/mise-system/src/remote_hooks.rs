@@ -302,10 +302,11 @@ fn interrupt_code_of(error: &eyre::Report) -> Option<i32> {
 
 /// The exit code of the first interrupt the hooks saw, so a host refused
 /// after it reports the same one: a SIGTERM run ends with 143, not 130.
-static INTERRUPT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) static INTERRUPT_CODE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
 
 /// Stop the run: no host or `pre-*` hook starts after this.
-fn note_interrupt(code: i32) {
+pub(crate) fn note_interrupt(code: i32) {
     use std::sync::atomic::Ordering;
     let _ = INTERRUPT_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
     mise_util::cancel::note_signal();
@@ -313,7 +314,7 @@ fn note_interrupt(code: i32) {
 
 /// The code to stop with once the run is cancelled; 130 when mise's own Ctrl-C
 /// handler, not a hook, saw the interrupt.
-fn interrupt_code() -> i32 {
+pub(crate) fn interrupt_code() -> i32 {
     match INTERRUPT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
         0 => 130,
         code => code,
@@ -529,7 +530,7 @@ async fn next_signal() -> Result<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -599,7 +600,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod run {
+    pub(crate) mod run {
         use super::*;
 
         fn hooks(toml: &str) -> ControllerHooks {
@@ -626,12 +627,14 @@ mod tests {
                 mise_bin: None,
                 remote_mise: None,
                 bootstrap_command: None,
+                health_check: None,
             }
         }
 
         /// An interrupt marks the whole process cancelled, which would stop
         /// the other tests' hooks, so these tests take turns.
-        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        // also held by remote_rollout's tests that cancel the run
+        pub(crate) static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         fn log_hooks(dir: &std::path::Path) -> ControllerHooks {
             let log = dir.join("log");
@@ -646,7 +649,7 @@ mod tests {
             .for_run(false, vec!["good".into(), "bad".into()])
         }
 
-        fn reset_interrupt() {
+        pub(crate) fn reset_interrupt() {
             mise_util::cancel::reset();
             INTERRUPT_CODE.store(0, std::sync::atomic::Ordering::SeqCst);
         }

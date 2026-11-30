@@ -108,6 +108,7 @@ pub mod remote_exec;
 pub mod remote_fleet;
 pub mod remote_hooks;
 pub mod remote_repository;
+pub mod remote_rollout;
 pub mod remote_status;
 pub mod remote_sudo;
 pub mod repeat;
@@ -303,6 +304,10 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.remote.hosts, remote.hosts);
         fill(&mut self.remote.forward, remote.forward);
         self.remote.hooks.merge_below(remote.hooks);
+        self.remote.rollout = mise_config::remote::RemoteRolloutTomlConfig::merged(
+            self.remote.rollout.take(),
+            remote.rollout,
+        );
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in
@@ -3108,6 +3113,35 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         own.merge_below(lower);
         assert_eq!(own.remote.vars["user"].as_str(), Some("own"));
         assert_eq!(own.remote.vars["group"].as_str(), Some("ci"));
+    }
+
+    #[test]
+    fn merge_below_merges_an_included_rollout_key_by_key() {
+        use mise_config::remote::{RemoteHealthCheckTomlConfig, RemoteRolloutTomlConfig};
+        let mut own = BootstrapTomlConfig::default();
+        own.remote.rollout = Some(RemoteRolloutTomlConfig {
+            batch_size: Some(2),
+            health_check: None,
+        });
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.rollout = Some(RemoteRolloutTomlConfig {
+            batch_size: Some(1),
+            health_check: Some(RemoteHealthCheckTomlConfig {
+                local: Some("true".into()),
+                ..Default::default()
+            }),
+        });
+        own.merge_below(lower);
+        let rollout = own.remote.rollout.unwrap();
+        assert_eq!(rollout.batch_size, Some(2));
+        assert_eq!(rollout.health_check.unwrap().local.as_deref(), Some("true"));
+
+        // a rollout only in the included file still turns rolling on
+        let mut own = BootstrapTomlConfig::default();
+        let mut lower = BootstrapTomlConfig::default();
+        lower.remote.rollout = Some(RemoteRolloutTomlConfig::default());
+        own.merge_below(lower);
+        assert!(own.remote.rollout.is_some());
     }
 
     #[test]

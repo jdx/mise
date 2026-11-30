@@ -44,6 +44,48 @@ pub struct RemoteTomlConfig {
     /// the run, and before and after each host
     #[serde(default)]
     pub hooks: RemoteHooksTomlConfig,
+    /// apply to the selected hosts in batches, one host at a time by default, and stop the rollout when a host fails its apply or its health check
+    #[serde(default)]
+    pub rollout: Option<RemoteRolloutTomlConfig>,
+}
+
+// A more local config file's key wins, key by key (see `mise_system::remote_rollout`).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteRolloutTomlConfig {
+    /// hosts applied at the same time in each batch (default: 1); the next batch starts only when every host of this one applied and passed its health check
+    #[schemars(range(min = 1))]
+    pub batch_size: Option<usize>,
+    /// command that must succeed after a host's apply before the rollout moves on; a host's own `health_check` replaces it
+    pub health_check: Option<RemoteHealthCheckTomlConfig>,
+}
+
+impl RemoteRolloutTomlConfig {
+    /// `own` over `lower` (from a less local or an included file), key by key.
+    pub fn merged(own: Option<Self>, lower: Option<Self>) -> Option<Self> {
+        match (own, lower) {
+            (Some(own), Some(lower)) => Some(Self {
+                batch_size: own.batch_size.or(lower.batch_size),
+                health_check: own.health_check.or(lower.health_check),
+            }),
+            (own, lower) => own.or(lower),
+        }
+    }
+}
+
+// Exactly one of `local` and `host`; mise also checks that when it reads the table.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [{ "required": ["local"] }, { "required": ["host"] }]))]
+pub struct RemoteHealthCheckTomlConfig {
+    /// shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy
+    pub local: Option<String>,
+    /// shell command run on the host over SSH, with `MISE_REMOTE_HOST` set to its inventory name; exit status 0 means healthy
+    pub host: Option<String>,
+    /// how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)
+    pub timeout: Option<String>,
+    /// how long to wait between attempts, such as `15s` (default: `10s`)
+    pub interval: Option<String>,
 }
 
 // Typed so that a malformed hook fails the config instead of being skipped: a
@@ -201,6 +243,8 @@ pub struct RemoteHostTomlConfig {
     pub remote_mise: Option<String>,
     /// remote shell command that installs mise
     pub bootstrap_command: Option<String>,
+    /// health check for this host in a rolling apply, replacing `[bootstrap.remote.rollout] health_check`
+    pub health_check: Option<RemoteHealthCheckTomlConfig>,
 }
 
 // `install_mise = true` or `install_mise = "~/bin/mise"`.

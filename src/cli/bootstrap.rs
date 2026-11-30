@@ -1674,6 +1674,46 @@ struct BootstrapRemote {
     #[usage(long, value_name = "N")]
     parallel: Option<usize>,
 
+    /// Apply in batches and stop at the first batch with a failure or an unhealthy target
+    ///
+    /// The default when `[bootstrap.remote.rollout]` is configured. Each
+    /// target's health check must pass before the next batch starts. See
+    /// https://mise.jdx.dev/bootstrap/remote.html#rolling-apply.
+    #[usage(long, conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
+    rolling: bool,
+
+    /// Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
+    ///
+    /// Targets then run as without the table: one at a time, or as
+    /// `--parallel` and `--max-failures` say.
+    #[usage(long)]
+    no_rolling: bool,
+
+    /// Targets applied at the same time in each batch of a rolling apply (default: 1)
+    #[usage(long, value_name = "N", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
+    batch_size: Option<usize>,
+
+    /// Health check command run here after each target's apply, in a rolling apply
+    ///
+    /// It runs with `sh -c` (`cmd /C` on Windows, which reads the variables as
+    /// `%MISE_REMOTE_HOST%`), with `MISE_REMOTE_HOST` (the target's name) and
+    /// `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every
+    /// configured health check.
+    #[usage(long, value_name = "COMMAND", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast", "health_check_host"])]
+    health_check_local: Option<String>,
+
+    /// Health check command run on each target over SSH after its apply, in a rolling apply
+    #[usage(long, value_name = "COMMAND", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
+    health_check_host: Option<String>,
+
+    /// How long to retry a failing health check, such as `10m` (default: `5m`)
+    #[usage(long, value_name = "DURATION", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
+    health_check_timeout: Option<String>,
+
+    /// Time between health check attempts, such as `15s` (default: `10s`)
+    #[usage(long, value_name = "DURATION", conflicts = ["no_rolling", "parallel", "max_failures", "fail_fast"])]
+    health_check_interval: Option<String>,
+
     /// SSH port, overriding the inventory and SSH config
     #[usage(long)]
     port: Option<u16>,
@@ -5528,11 +5568,13 @@ impl BootstrapRemote {
         if connect_timeout == 0 {
             bail!("--connect-timeout must be greater than zero");
         }
-        let fleet = remote_schedule(
-            self.parallel.unwrap_or(1),
-            self.max_failures,
-            self.fail_fast,
-        )?;
+        let cli_rollout = self.rolling
+            || self.batch_size.is_some()
+            || self.health_check_local.is_some()
+            || self.health_check_host.is_some()
+            || self.health_check_timeout.is_some()
+            || self.health_check_interval.is_some();
+        let dry_run = self.dry_run;
         let attended = console::user_attended_stderr();
         let sudo_source = if self.ask_sudo_password {
             Some(system::remote_sudo::PasswordSource::Prompt)
@@ -5545,6 +5587,35 @@ impl BootstrapRemote {
             bail!("answering sudo on remote hosts requires Linux or macOS");
         }
         let config = Config::get().await?;
+        let rollout = if self.no_rolling {
+            None
+        } else {
+            let configured = system::remote_rollout::rollout_from_config(&config);
+            if configured.is_some()
+                && (self.parallel.is_some() || self.max_failures.is_some() || self.fail_fast)
+            {
+                bail!(
+                    "--parallel, --max-failures and --fail-fast do not apply to the rolling apply that [bootstrap.remote.rollout] configures; use --batch-size, or --no-rolling"
+                );
+            }
+            configured.or_else(|| cli_rollout.then(Default::default))
+        };
+        let batch_size = rollout
+            .as_ref()
+            .map(|rollout| self.batch_size.or(rollout.batch_size).unwrap_or(1));
+        let fleet = match batch_size {
+            Some(0) => bail!("the rolling apply's batch size must be at least 1"),
+            // the sudo checks stop at the first failure, and then nothing runs
+            Some(size) => system::remote_fleet::Schedule {
+                parallel: size,
+                max_failures: Some(1),
+            },
+            None => remote_schedule(
+                self.parallel.unwrap_or(1),
+                self.max_failures,
+                self.fail_fast,
+            )?,
+        };
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
         let controller_hooks = system::remote_hooks::ControllerHooks::from_config(&config)?;
@@ -5651,6 +5722,25 @@ impl BootstrapRemote {
                 configuration_errors.join("\n  ")
             );
         }
+        // each host's health check, checked before the first connection
+        let checks = match &rollout {
+            Some(rollout) => {
+                let cli = system::remote_rollout::RemoteHealthCheckTomlConfig {
+                    local: self.health_check_local.clone(),
+                    host: self.health_check_host.clone(),
+                    timeout: self.health_check_timeout.clone(),
+                    interval: self.health_check_interval.clone(),
+                };
+                system::remote_rollout::HealthCheck::resolve_all(
+                    &cli,
+                    selected
+                        .values()
+                        .map(|host| (host.name.as_str(), host.health_check.as_ref())),
+                    rollout.health_check.as_ref(),
+                )?
+            }
+            None => vec![None; selected.len()],
+        };
         let repository = self.adopt.as_deref().map(parse_adopt_source).transpose()?;
         if let Some((origin, _)) = &repository {
             system::remote_repository::validate_origin(origin)?;
@@ -5669,6 +5759,15 @@ impl BootstrapRemote {
         };
         let hosts = selected.values().collect::<Vec<_>>();
         let several = hosts.len() > 1;
+        if let Some(size) = batch_size {
+            let names = hosts
+                .iter()
+                .map(|host| host.name.clone())
+                .collect::<Vec<_>>();
+            for line in system::remote_rollout::plan_lines(&names, size, &checks) {
+                info!("{line}");
+            }
+        }
         // other hosts may write to the screen at the same time, a password
         // answers sudo, or nobody is there: the hosts do not get the terminal
         let prefixed = several && (fleet.parallel > 1 || !attended || sudo_source.is_some());
@@ -5705,13 +5804,23 @@ impl BootstrapRemote {
             prepared.push(Some(access));
         }
         let remaining = system::remote_fleet::remaining_schedule(fleet, prepare_failures);
-        // the hosts that run, and the checked password of each
+        if batch_size.is_some() && prepare_failures > 0 {
+            // a rollout that cannot reach every host does not start
+            for access in &mut prepared {
+                if matches!(access, Some(Ok(_))) {
+                    *access = None;
+                }
+            }
+        }
+        // the hosts that run, the checked password of each, and its health check
         let mut run_hosts = vec![];
         let mut passwords = vec![];
-        for (host, access) in hosts.iter().zip(&mut prepared) {
+        let mut run_checks = vec![];
+        for ((host, access), check) in hosts.iter().zip(&mut prepared).zip(&checks) {
             if let Some(Ok(password)) = access {
                 run_hosts.push(*host);
                 passwords.push(std::sync::Mutex::new(password.take()));
+                run_checks.push(check.as_ref());
             }
         }
         let names = hosts
@@ -5767,7 +5876,7 @@ impl BootstrapRemote {
                 Ok(()) => Err(error),
             };
         }
-        let ran = system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+        let apply = |index: usize| {
             let host = run_hosts[index];
             let sudo_password = passwords[index].lock().unwrap().take();
             let (options, artifacts, repository, controller_hooks) =
@@ -5793,8 +5902,48 @@ impl BootstrapRemote {
                 }
                 result
             }
-        })
-        .await;
+        };
+        let mut stopped = None;
+        let ran = match batch_size {
+            Some(size) => system::remote_rollout::run_rollout(
+                &run_names,
+                size,
+                // a dry run changes nothing, so it previews every batch
+                dry_run,
+                is_interrupt,
+                |index| {
+                    let applied = apply(index);
+                    let (host, check) = (run_hosts[index], run_checks[index]);
+                    async move {
+                        let report = applied.await?;
+                        let health = match check {
+                            Some(check) if !dry_run => {
+                                system::remote_rollout::wait_healthy(
+                                    host,
+                                    check,
+                                    connect_timeout,
+                                    batch_mode,
+                                )
+                                .await?
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Err(why) = &health {
+                            error!("{} is unhealthy after its apply: {why}", host.name);
+                        }
+                        Ok(system::remote_rollout::Checked { report, health })
+                    }
+                },
+            )
+            .await
+            .map(|rolled| {
+                stopped = system::remote_rollout::stopped_message(&rolled);
+                rolled.outcomes
+            }),
+            None => {
+                system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, apply).await
+            }
+        };
         let mut ran = match ran {
             Ok(ran) => ran.into_iter(),
             Err(error) => {
@@ -5845,7 +5994,8 @@ impl BootstrapRemote {
         let failures = outcomes
             .iter()
             .filter_map(|outcome| match &outcome.result {
-                system::remote_fleet::HostResult::Failed(error) => {
+                system::remote_fleet::HostResult::Failed(error)
+                | system::remote_fleet::HostResult::Unhealthy(error) => {
                     Some(format!("{}: {error}", outcome.name))
                 }
                 _ => None,
@@ -5864,7 +6014,11 @@ impl BootstrapRemote {
             let outcome = system::remote_hooks::RunOutcome {
                 success: failures.is_empty(),
                 failed: names_where(|result| {
-                    matches!(result, system::remote_fleet::HostResult::Failed(_))
+                    matches!(
+                        result,
+                        system::remote_fleet::HostResult::Failed(_)
+                            | system::remote_fleet::HostResult::Unhealthy(_)
+                    )
                 }),
                 skipped: skipped.clone(),
             };
@@ -5872,17 +6026,28 @@ impl BootstrapRemote {
         } else {
             Ok(())
         };
-        if !failures.is_empty() {
+        let summary = if let Some(stopped) = stopped {
+            Some(stopped)
+        } else if batch_size.is_some() && prepare_failures > 0 {
+            Some(format!(
+                "rolling apply not started: the sudo check failed on {}",
+                failures.join("; ")
+            ))
+        } else if failures.is_empty() {
+            None
+        } else {
             let skipped = if skipped.is_empty() {
                 String::new()
             } else {
                 format!(" ({} target(s) not started)", skipped.len())
             };
-            let summary = format!(
+            Some(format!(
                 "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
-            );
+            ))
+        };
+        if let Some(summary) = summary {
             match post_run {
                 Ok(()) => bail!("{summary}"),
                 // an interrupt in post-run keeps its exit code
@@ -5928,6 +6093,13 @@ impl BootstrapRemote {
             no_install_mise,
             only,
             parallel,
+            rolling,
+            no_rolling,
+            batch_size,
+            health_check_local,
+            health_check_host,
+            health_check_timeout,
+            health_check_interval,
             port,
             prompt_secrets,
             remote_env,
@@ -5969,6 +6141,13 @@ impl BootstrapRemote {
             ("--no-install-mise", *no_install_mise),
             ("--only", !only.is_empty()),
             ("--parallel", parallel.is_some()),
+            ("--rolling", *rolling),
+            ("--no-rolling", *no_rolling),
+            ("--batch-size", batch_size.is_some()),
+            ("--health-check-local", health_check_local.is_some()),
+            ("--health-check-host", health_check_host.is_some()),
+            ("--health-check-timeout", health_check_timeout.is_some()),
+            ("--health-check-interval", health_check_interval.is_some()),
             ("--port", port.is_some()),
             ("--prompt-secrets", *prompt_secrets),
             ("--remote-env", remote_env.is_some()),

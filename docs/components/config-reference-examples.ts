@@ -1476,6 +1476,15 @@ identity_file = "~/.ssh/id_ed25519"
 ssh_options = ["StrictHostKeyChecking=accept-new"]
 tags = ["ci"]
 `,
+  "bootstrap.remote.rollout": toml`
+[bootstrap.remote.rollout]
+batch_size = 1
+health_check = { local = "./scripts/runners-online.sh", timeout = "10m", interval = "15s" }
+`,
+  "bootstrap.remote.rollout.health_check": toml`
+[bootstrap.remote.rollout]
+health_check = { host = "launchctl print system/dev.mise.ci.actions-runner", timeout = "10m" }
+`,
   "bootstrap.remote.hooks": toml`
 [bootstrap.remote.hooks]
 pre-run = "gh variable set MACOS_SELF_HOSTED --body false"

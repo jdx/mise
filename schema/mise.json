@@ -9230,6 +9230,37 @@
                   "bootstrap_command": {
                     "type": "string",
                     "description": "remote shell command that installs mise"
+                  },
+                  "health_check": {
+                    "type": "object",
+                    "description": "health check for this host in a rolling apply, replacing `[bootstrap.remote.rollout] health_check`",
+                    "additionalProperties": false,
+                    "properties": {
+                      "local": {
+                        "type": "string",
+                        "description": "shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
+                      },
+                      "host": {
+                        "type": "string",
+                        "description": "shell command run on the host over SSH, with `MISE_REMOTE_HOST` set to its inventory name; exit status 0 means healthy"
+                      },
+                      "timeout": {
+                        "type": "string",
+                        "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)"
+                      },
+                      "interval": {
+                        "type": "string",
+                        "description": "how long to wait between attempts, such as `15s` (default: `10s`)"
+                      }
+                    },
+                    "oneOf": [
+                      {
+                        "required": ["local"]
+                      },
+                      {
+                        "required": ["host"]
+                      }
+                    ]
                   }
                 },
                 "required": ["host"],
@@ -9436,6 +9467,49 @@
                 }
               },
               "additionalProperties": false
+            },
+            "rollout": {
+              "type": "object",
+              "description": "apply to the selected hosts in batches, one host at a time by default, and stop the rollout when a host fails its apply or its health check",
+              "additionalProperties": false,
+              "properties": {
+                "batch_size": {
+                  "type": "integer",
+                  "description": "hosts applied at the same time in each batch (default: 1); the next batch starts only when every host of this one applied and passed its health check",
+                  "minimum": 1
+                },
+                "health_check": {
+                  "type": "object",
+                  "description": "command that must succeed after a host's apply before the rollout moves on; a host's own `health_check` replaces it",
+                  "additionalProperties": false,
+                  "properties": {
+                    "local": {
+                      "type": "string",
+                      "description": "shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy"
+                    },
+                    "host": {
+                      "type": "string",
+                      "description": "shell command run on the host over SSH, with `MISE_REMOTE_HOST` set to its inventory name; exit status 0 means healthy"
+                    },
+                    "timeout": {
+                      "type": "string",
+                      "description": "how long to keep retrying a failing check before the host counts as failed, such as `10m` (default: `5m`, at most 7 days)"
+                    },
+                    "interval": {
+                      "type": "string",
+                      "description": "how long to wait between attempts, such as `15s` (default: `10s`)"
+                    }
+                  },
+                  "oneOf": [
+                    {
+                      "required": ["local"]
+                    },
+                    {
+                      "required": ["host"]
+                    }
+                  ]
+                }
+              }
             }
           },
           "additionalProperties": false
