@@ -90,7 +90,14 @@ impl<'a> TaskToolInstaller<'a> {
             // environment, including file and monorepo tasks.
             let config_root = task
                 .cf(config)
-                .map(|task_cf| task_cf.config_root())
+                .map(
+                    |task_cf| match TaskContextBuilder::package_dir(task, task_cf) {
+                        // An imported workspace script loads its tools from its package, so the
+                        // package's idiomatic version files are installed too.
+                        Some(dir) => dir.to_path_buf(),
+                        None => task_cf.config_root(),
+                    },
+                )
                 .or_else(|| task.config_root.clone());
             if let Some(config_root) = config_root {
                 let config_root = canonicalize_path(&config_root);

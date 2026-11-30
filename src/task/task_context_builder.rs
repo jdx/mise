@@ -48,9 +48,12 @@ pub(crate) struct SourceConfigEnv {
 /// - Environment resolution with config file contexts
 /// - Tool request set caching
 pub struct TaskContextBuilder {
-    toolset_cache: RwLock<IndexMap<PathBuf, Arc<Toolset>>>,
+    /// Keyed by the task's config file and the directory its hierarchy is loaded from
+    /// ([`Self::hierarchy_dir`]): packages that share a parent config differ in the latter.
+    toolset_cache: RwLock<IndexMap<(PathBuf, PathBuf), Arc<Toolset>>>,
     tool_request_set_cache: RwLock<IndexMap<PathBuf, Arc<crate::toolset::ToolRequestSet>>>,
-    env_resolution_cache: RwLock<IndexMap<PathBuf, EnvResolutionResult>>,
+    /// Keyed like `toolset_cache`.
+    env_resolution_cache: RwLock<IndexMap<(PathBuf, PathBuf), EnvResolutionResult>>,
     /// The config-level `[env]` results of a monorepo hierarchy, run once per hierarchy: the
     /// task's own env preparation and the secrets source env both consume it, so a
     /// `_.source`/module script (a credential refresher, say) is not executed twice.
@@ -132,6 +135,8 @@ impl TaskContextBuilder {
         // (tasks with self.cf set, not just those with a config_source)
         if let (Some(task_cf), Some(_)) = (task_cf, &task.cf) {
             let config_path = canonicalize_path(task_cf.get_path());
+            let task_dir = Self::hierarchy_dir(task, task_cf);
+            let cache_key = (config_path.clone(), canonicalize_path(task_dir));
 
             trace!(
                 "task {} using monorepo config file context from {}",
@@ -145,7 +150,7 @@ impl TaskContextBuilder {
                     .toolset_cache
                     .read()
                     .expect("toolset_cache RwLock poisoned");
-                if let Some(cached_ts) = cache.get(&config_path) {
+                if let Some(cached_ts) = cache.get(&cache_key) {
                     trace!(
                         "task {} using cached toolset from {}",
                         task.name,
@@ -156,7 +161,6 @@ impl TaskContextBuilder {
                 }
             }
 
-            let task_dir = Self::hierarchy_dir(task, task_cf);
             trace!(
                 "Loading config hierarchy for monorepo task {} toolset from {}",
                 task.name,
@@ -191,7 +195,7 @@ impl TaskContextBuilder {
                     .toolset_cache
                     .write()
                     .expect("toolset_cache RwLock poisoned");
-                cache.insert(config_path.clone(), Arc::new(task_ts.clone()));
+                cache.insert(cache_key, Arc::new(task_ts.clone()));
                 trace!(
                     "task {} cached toolset to {}",
                     task.name,
@@ -217,11 +221,20 @@ impl TaskContextBuilder {
     /// above; its hierarchy still starts at the package, so the package's idiomatic version
     /// files (`.nvmrc`, ...) select its tools.
     fn hierarchy_dir<'a>(task: &'a Task, task_cf: &'a Arc<dyn ConfigFile>) -> &'a Path {
+        Self::package_dir(task, task_cf)
+            .unwrap_or_else(|| task_cf.get_path().parent().unwrap_or(task_cf.get_path()))
+    }
+
+    /// The task's root when it is inside its config's directory: the package of an imported
+    /// workspace script that runs with the config of a directory above it.
+    pub(crate) fn package_dir<'a>(
+        task: &'a Task,
+        task_cf: &Arc<dyn ConfigFile>,
+    ) -> Option<&'a Path> {
         let cf_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
         task.config_root
             .as_deref()
             .filter(|root| root.starts_with(cf_dir))
-            .unwrap_or(cf_dir)
     }
 
     /// The env directives of a monorepo task's own config hierarchy, lowest precedence first:
@@ -416,6 +429,10 @@ impl TaskContextBuilder {
         }
 
         let config_path = canonicalize_path(task_cf.get_path());
+        let cache_key = (
+            config_path.clone(),
+            canonicalize_path(Self::hierarchy_dir(task, task_cf)),
+        );
 
         // Check cache first if task has no task-specific env directives or tools
         if task.env.0.is_empty()
@@ -427,7 +444,7 @@ impl TaskContextBuilder {
                 .env_resolution_cache
                 .read()
                 .expect("env_resolution_cache RwLock poisoned");
-            if let Some(cached) = cache.get(&config_path) {
+            if let Some(cached) = cache.get(&cache_key) {
                 trace!(
                     "task {} using cached env resolution from {}",
                     task.name,
@@ -528,7 +545,7 @@ impl TaskContextBuilder {
                 .write()
                 .expect("env_resolution_cache RwLock poisoned");
             // Double-check: another thread may have populated while we were resolving
-            cache.entry(config_path.clone()).or_insert_with(|| {
+            cache.entry(cache_key).or_insert_with(|| {
                 trace!(
                     "task {} cached env resolution to {}",
                     task.name,
