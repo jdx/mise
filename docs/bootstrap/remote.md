@@ -179,6 +179,10 @@ receives the entry as JSON in the `MISE_BOOTSTRAP_HOST` environment variable,
 so hooks and the `bootstrap` task can read it from the environment, for example
 with `jq -r .user`.
 
+To declare a different number of the same entries per host, such as one CI
+runner per slot, take the count from `vars` in a
+[`[bootstrap.repeat]`](/bootstrap/repeat.html) block.
+
 mise sends the entry to the host as one quoted word of the remote command, so
 the host's shell never interprets a value. The values are not secret: they are
 visible in the host's process list while the bootstrap runs. Use

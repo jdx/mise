@@ -55,6 +55,10 @@ pub struct BootstrapTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"}))]
     pub packages: IndexMap<String, PackageTomlConfig>,
+    /// entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9_.-]+$"}))]
+    pub repeat: IndexMap<String, crate::repeat::RepeatTomlConfig>,
     /// git repositories to clone or update with `mise bootstrap repos apply`, keyed by target path
     #[serde(default)]
     pub repos: IndexMap<String, repos::RepoTomlConfig>,

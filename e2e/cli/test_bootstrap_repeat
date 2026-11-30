@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+
+# `[bootstrap.repeat]` declares entries once and expands them once per item,
+# with the count taken from each host's inventory vars.
+
+mkdir -p fakebin source
+ssh_log="$PWD/ssh.log"
+remote_stage="/tmp/mise-bootstrap.e2e-repeat-$$"
+export SSH_LOG="$ssh_log"
+export REMOTE_STAGE="$remote_stage"
+mise_bin=$(command -v mise)
+
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SSH_LOG"
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin command mktemp "$@"
+  exit $?
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+chmod +x fakebin/mktemp
+export PATH="$PWD/fakebin:$PATH"
+
+write_config() {
+  cat >source/mise.toml <<EOF
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.test"
+remote_mise = "$mise_bin"
+vars = { runners = $1 }
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.test"
+remote_mise = "$mise_bin"
+vars = { runners = 2 }
+
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."~/runners/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+mode = "0750"
+
+[bootstrap.repeat.runners.files."~/runners/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/.env"]
+template = true
+content = "RUNNER_NAME={{ bootstrap.host.name }}-{{ repeat.item }} index={{ repeat.index }}\n"
+EOF
+}
+
+write_config 3
+cd source || exit 1
+
+# Each host gets as many copies as its vars ask for, each with its own key.
+assert_succeed "mise bootstrap remote mini-1 --yes --only files"
+assert "cat ~/runners/runner/.env" "RUNNER_NAME=mini-1-1 index=0"
+assert "cat ~/runners/runner-2/.env" "RUNNER_NAME=mini-1-2 index=1"
+assert "cat ~/runners/runner-3/.env" "RUNNER_NAME=mini-1-3 index=2"
+assert "stat -c %a ~/runners/runner-3 2>/dev/null || stat -f %Lp ~/runners/runner-3" "750"
+
+assert_succeed "mise bootstrap remote mini-2 --yes --only files"
+assert "cat ~/runners/runner-2/.env" "RUNNER_NAME=mini-2-2 index=1"
+assert "cat ~/runners/runner-3/.env" "RUNNER_NAME=mini-1-3 index=2"
+
+# A lower count stops managing the copies that are gone, like deleting an
+# entry: the third runner's file is left as it is.
+echo edited >~/runners/runner-3/.env
+cd .. || exit 1
+write_config 2
+cd source || exit 1
+assert_succeed "mise bootstrap remote mini-1 --yes --only files"
+assert "cat ~/runners/runner-2/.env" "RUNNER_NAME=mini-1-2 index=1"
+assert "cat ~/runners/runner-3/.env" "edited"
+
+# A local run has no inventory vars, so the default gives one copy.
+status=$(mise bootstrap files status 2>&1)
+assert_contains "echo '$status'" "runners/runner/.env"
+assert_not_contains "echo '$status'" "runners/runner-2"
+
+# for_each that is not a count or a list warns and declares nothing.
+cd .. || exit 1
+mkdir bad
+cat >bad/mise.toml <<'EOF'
+[bootstrap.repeat.dirs]
+for_each = "three"
+
+[bootstrap.repeat.dirs.directories."~/bad/{{ repeat.item }}"]
+EOF
+cd bad || exit 1
+mise trust -q
+assert_contains "mise bootstrap files status 2>&1" '[bootstrap.repeat.dirs] in ~/workdir/bad/mise.toml: for_each rendered "three", which is not a whole number or a JSON array'
+
+# Every copy needs its own key.
+cat >mise.toml <<'EOF'
+[bootstrap.repeat.dirs]
+for_each = [1, 2]
+
+[bootstrap.repeat.dirs.directories."~/bad/shared"]
+EOF
+assert_contains "mise bootstrap files status 2>&1" 'item 2 declares directories."~/bad/shared" again'

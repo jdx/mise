@@ -263,6 +263,7 @@ export const sidebar: SidebarItem[] = [
           { text: "Services", link: "/bootstrap/services" },
           { text: "Host firewall", link: "/bootstrap/firewall" },
           { text: "Docker Compose projects", link: "/bootstrap/compose" },
+          { text: "Repeated entries", link: "/bootstrap/repeat" },
         ],
       },
       {
