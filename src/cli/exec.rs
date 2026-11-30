@@ -275,7 +275,6 @@ impl Exec {
             resolve_options,
             has_explicit_latest,
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -307,7 +306,6 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -318,15 +316,8 @@ impl Exec {
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
     ) -> eyre::Result<()> {
-        self.run_with_context(
-            config,
-            ts,
-            ResolveOptions::default(),
-            false,
-            wrapper_env,
-            true,
-        )
-        .await
+        self.run_with_context(config, ts, ResolveOptions::default(), false, wrapper_env)
+            .await
     }
 
     async fn run_with_context(
@@ -336,7 +327,6 @@ impl Exec {
         resolve_options: ResolveOptions,
         has_explicit_latest: bool,
         wrapper_env: BTreeMap<String, String>,
-        wrapper_dispatch: bool,
     ) -> eyre::Result<()> {
         let opts = InstallOptions {
             force: false,
@@ -448,12 +438,6 @@ impl Exec {
                 env.insert(crate::shims::TASK_TOOL_ARGS_ENV.into(), value);
             }
         }
-        // The wrapper directory stays: a wrapper this command runs still applies, and one that is
-        // already running is skipped by name.
-        if wrapper_dispatch && let Some(path) = env.get_mut(&*env::PATH_KEY) {
-            *path = crate::file::strip_shims_dir_from_path(path);
-        }
-
         // Run auto-enabled deps steps (unless --no-deps)
         if !self.no_deps {
             let engine = DepsEngine::new(&config)?;

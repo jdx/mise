@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A wrapper can delegate to a command that finds a lazy tool through PATH.
+fake_bin="$HOME/wrapper-bin"
+mkdir -p "$fake_bin"
+cat >"$fake_bin/mbx" <<'SCRIPT'
+#!/usr/bin/env bash
+echo wrapped-cargo
+exec "${BASH_SOURCE[0]%/*}/cargo" "$@"
+SCRIPT
+cat >"$fake_bin/cargo" <<'SCRIPT'
+#!/usr/bin/env bash
+exec "$1"
+SCRIPT
+chmod +x "$fake_bin/mbx" "$fake_bin/cargo"
+export PATH="$fake_bin:$PATH"
+
+cat >mise.toml <<'CONFIG'
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }
+
+[wrappers]
+cargo = "mbx"
+CONFIG
+
+mise install
+eval "$(mise activate bash --shims)"
+
+assert "test -x '$MISE_DATA_DIR/shims/dummy'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# Like mbx, the wrapper runs the resolved Cargo executable directly.
+# Cargo must then be able to reach the lazy tool's bootstrap shim.
+assert "cargo dummy" "wrapped-cargo
+This is Dummy 1.0.0!"
+assert "test -x '$MISE_DATA_DIR/installs/dummy/1.0.0/bin/dummy'"
