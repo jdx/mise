@@ -5547,6 +5547,13 @@ impl BootstrapRemote {
         let config = Config::get().await?;
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
+        let controller_hooks = system::remote_hooks::ControllerHooks::from_config(&config)?;
+        let controller_hooks = if controller_hooks.is_empty() || bootstrap_hooks_enabled() {
+            controller_hooks
+        } else {
+            warn!("skipping [bootstrap.remote.hooks]: hooks are off (MISE_NO_HOOKS or safe mode)");
+            Default::default()
+        };
         let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
         let ad_hoc_source = self.source.clone().unwrap_or(std::env::current_dir()?);
         for destination in &self.host {
@@ -5716,34 +5723,92 @@ impl BootstrapRemote {
             .map(|host| host.name.clone())
             .collect::<Vec<_>>();
         let width = system::remote_fleet::prefix_width(names.iter().map(String::as_str));
+        let controller_hooks = controller_hooks.for_run(self.dry_run, names.clone());
         let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
         // with several hosts at once, an SSH prompt (a key passphrase, an
         // unknown host key) would mix with the others' on this terminal
         let batch_mode = several && fleet.parallel > 1;
-        let mut ran =
-            system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
-                let host = run_hosts[index];
-                let sudo_password = passwords[index].lock().unwrap().take();
-                let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
-                async move {
-                    let run = system::remote::HostRun {
-                        prefix: prefixed
-                            .then(|| system::remote_fleet::host_prefix(&host.name, width)),
-                        sudo_password,
-                        batch_mode,
-                    };
-                    let result =
-                        system::remote::run(host, options, artifacts, repository, run).await;
-                    if let Err(error) = &result
-                        && !is_interrupt(error)
-                    {
-                        error!("remote bootstrap failed on {}: {error:#}", host.name);
+        // the pre-run hook runs once a host is about to start, and from then on
+        // the post-run hook runs however the run ends
+        let started = !run_hosts.is_empty();
+        if started && let Err(error) = controller_hooks.pre_run().await {
+            // hosts that failed their sudo check failed; the rest never started
+            let (failed, skipped) = hosts.iter().zip(&prepared).fold(
+                (vec![], vec![]),
+                |(mut failed, mut skipped), (host, access)| {
+                    match access {
+                        Some(Err(_)) => failed.push(host.name.clone()),
+                        _ => skipped.push(host.name.clone()),
                     }
-                    result
+                    (failed, skipped)
+                },
+            );
+            // after an interrupt the lists are empty, as when one stops the hosts
+            let outcome = if is_interrupt(&error) {
+                system::remote_hooks::RunOutcome::default()
+            } else {
+                system::remote_hooks::RunOutcome {
+                    success: false,
+                    failed,
+                    skipped,
                 }
-            })
-            .await?
-            .into_iter();
+            };
+            let error = error.wrap_err("no remote target was started");
+            return match controller_hooks.post_run(&outcome).await {
+                // an interrupt in post-run keeps its exit code
+                Err(post) if !is_interrupt(&error) && is_interrupt(&post) => {
+                    error!("{error:#}");
+                    Err(post)
+                }
+                Err(post) => {
+                    error!("{post:#}");
+                    Err(error)
+                }
+                Ok(()) => Err(error),
+            };
+        }
+        let ran = system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, |index| {
+            let host = run_hosts[index];
+            let sudo_password = passwords[index].lock().unwrap().take();
+            let (options, artifacts, repository, controller_hooks) =
+                (&options, &artifacts, repository.as_ref(), &controller_hooks);
+            async move {
+                let prefix = prefixed.then(|| system::remote_fleet::host_prefix(&host.name, width));
+                let run = system::remote::HostRun {
+                    prefix: prefix.clone(),
+                    sudo_password,
+                    batch_mode,
+                };
+                let result = controller_hooks
+                    .around_host(
+                        host,
+                        prefix.as_deref(),
+                        system::remote::run(host, options, artifacts, repository, run),
+                    )
+                    .await;
+                if let Err(error) = &result
+                    && !is_interrupt(error)
+                {
+                    error!("remote bootstrap failed on {}: {error:#}", host.name);
+                }
+                result
+            }
+        })
+        .await;
+        let mut ran = match ran {
+            Ok(ran) => ran.into_iter(),
+            Err(error) => {
+                // interrupted: which hosts finished is not known here
+                if started
+                    && let Err(post) = controller_hooks
+                        .post_run(&system::remote_hooks::RunOutcome::default())
+                        .await
+                {
+                    error!("{post:#}");
+                }
+                return Err(error);
+            }
+        };
         // every host in order: those that ran, those that failed the sudo
         // check, and those that never started
         let outcomes = hosts
@@ -5765,15 +5830,18 @@ impl BootstrapRemote {
                 },
             })
             .collect::<Vec<_>>();
-        if several {
+        let printed = if several {
             let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
             for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
                 changes.map(|changes| changes.to_string())
             }) {
                 table.add_row(row.to_vec());
             }
-            table.print()?;
-        }
+            // printed or not, the post-run hook still has to run
+            table.print()
+        } else {
+            Ok(())
+        };
         let failures = outcomes
             .iter()
             .filter_map(|outcome| match &outcome.result {
@@ -5783,22 +5851,50 @@ impl BootstrapRemote {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let skipped = outcomes
-            .iter()
-            .filter(|outcome| outcome.result == system::remote_fleet::HostResult::Skipped)
-            .count();
-        if !failures.is_empty() {
-            let skipped = if skipped > 0 {
-                format!(" ({skipped} target(s) not started)")
-            } else {
-                String::new()
+        let names_where = |result: fn(&system::remote_fleet::HostResult) -> bool| {
+            outcomes
+                .iter()
+                .filter(|outcome| result(&outcome.result))
+                .map(|outcome| outcome.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let skipped = names_where(|result| *result == system::remote_fleet::HostResult::Skipped);
+        // failures are reported with the hosts' errors
+        let post_run = if started {
+            let outcome = system::remote_hooks::RunOutcome {
+                success: failures.is_empty(),
+                failed: names_where(|result| {
+                    matches!(result, system::remote_fleet::HostResult::Failed(_))
+                }),
+                skipped: skipped.clone(),
             };
-            bail!(
+            controller_hooks.post_run(&outcome).await
+        } else {
+            Ok(())
+        };
+        if !failures.is_empty() {
+            let skipped = if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} target(s) not started)", skipped.len())
+            };
+            let summary = format!(
                 "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
             );
+            match post_run {
+                Ok(()) => bail!("{summary}"),
+                // an interrupt in post-run keeps its exit code
+                Err(error) if is_interrupt(&error) => {
+                    error!("{summary}");
+                    return Err(error);
+                }
+                Err(error) => bail!("{summary}\n{error:#}"),
+            }
         }
+        post_run?;
+        printed?;
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }
