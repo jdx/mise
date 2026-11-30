@@ -482,14 +482,32 @@ impl TaskContextBuilder {
         Self::apply_env_results(&mut env, &mut env_remove, &config_env_results);
         if let Some(ref base) = base {
             let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
-                // the hierarchy set PATH itself (from `{{ env.PATH }}`, which already holds
-                // the wrappers and tool paths): keep it and add the `position = "append"` entries
-                let mut paths =
-                    env::split_paths(&env.get(&*env::PATH_KEY).cloned().unwrap_or_default())
-                        .collect::<Vec<_>>();
-                for p in &config_env_results.env_paths_append {
-                    if !paths.contains(p) {
-                        paths.push(p.clone());
+                // the hierarchy set PATH itself, usually around `{{ env.PATH }}`, which holds the
+                // base path (wrappers, tool paths, then the inherited entries): keep it and put
+                // the `position = "append"` entries where the base path puts them, after the
+                // tool paths and ahead of the inherited entries
+                let split = |p: &str| env::split_paths(p).collect::<Vec<_>>();
+                let mut paths = split(env.get(&*env::PATH_KEY).map_or("", |p| p.as_str()));
+                let append = &config_env_results.env_paths_append;
+                let plain = split(&base.path(ts, &[], &[]));
+                let with_append = split(&base.path(ts, &[], append));
+                let at = (!plain.is_empty() && !append.is_empty())
+                    .then(|| {
+                        paths
+                            .windows(plain.len())
+                            .position(|w| w == plain.as_slice())
+                    })
+                    .flatten();
+                match at {
+                    Some(i) => {
+                        paths.splice(i..i + plain.len(), with_append);
+                    }
+                    None => {
+                        for p in append {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
                     }
                 }
                 env::join_paths(paths)?.to_string_lossy().to_string()

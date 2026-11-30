@@ -86,4 +86,5 @@ PATH = "{{ config_root }}/custom-bin:{{ env.PATH }}"
 run = 'echo "$PATH"'
 TOML
 assert_contains "mise run -q //packages/c:path" "$(dirname "$PWD")/c/custom-bin"
-assert_contains "mise run -q //packages/c:path" "$(dirname "$(dirname "$PWD")")/root-append"
+# the append path comes after the tool paths and ahead of the inherited entries, as without PATH
+assert_matches "mise run -q //packages/c:path" "/custom-bin:.*/root-append:.*:/usr/bin"
