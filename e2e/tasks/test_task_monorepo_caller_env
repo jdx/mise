@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# A project's task runs with its own project's environment wherever it is run from:
+# the [env] of the project it is run from does not reach it.
+export MISE_EXPERIMENTAL=1
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[env]
+ROOT = "root"
+TOML
+
+mkdir -p packages/a packages/b/bin
+cat <<'TOML' >packages/a/mise.toml
+[env]
+X = "a"
+
+[tasks.show]
+run = 'echo "FOO=$FOO X=$X ROOT=$ROOT INHERITED=$INHERITED"'
+
+[tasks.path]
+run = 'echo "$PATH"'
+TOML
+
+cat <<'TOML' >packages/b/mise.toml
+[env]
+FOO = "from-b"
+INHERITED = false
+_.path = ["./bin"]
+TOML
+
+export INHERITED=from-shell
+
+assert "mise run -q //packages/a:show" "FOO= X=a ROOT=root INHERITED=from-shell"
+
+cd packages/b || exit 1
+# b's own env applies in b
+assert "mise env --json | jq -r .FOO" "from-b"
+# but not to a's task run from b
+assert "mise run -q //packages/a:show" "FOO= X=a ROOT=root INHERITED=from-shell"
+assert_not_contains "mise run -q //packages/a:path" "packages/b/bin"
+
+cd ../a || exit 1
+assert "mise run -q :show" "FOO= X=a ROOT=root INHERITED=from-shell"

@@ -309,14 +309,7 @@ impl TaskContextBuilder {
         let (tera_ctx, _) = self
             .build_tera_context(task_cf, ts, config, Some(&files))
             .await?;
-        let (mut env, env_remove) = ts.full_env_with_removals(config).await?;
-        // as the task env replay does: a `required` directive may still read a value the
-        // root config removed
-        for key in &env_remove {
-            if let Some(value) = env::PRISTINE_ENV.get(key) {
-                env.insert(key.clone(), value.clone());
-            }
-        }
+        let (env, _) = ts.tools_env_for_config_files(config, &files).await?;
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
@@ -424,8 +417,17 @@ impl TaskContextBuilder {
             }
         }
 
+        // A task of another project starts from the process env and its own toolset, not
+        // from the current project's env: its own hierarchy's `[env]` is resolved below.
         let (mut env, mut env_remove, mut mise_keys) =
-            ts.full_env_with_removals_and_keys(config).await?;
+            if let Some(ref task_config_files) = task_config_files {
+                let (env, keys) = ts
+                    .tools_env_for_config_files(config, task_config_files)
+                    .await?;
+                (env, BTreeSet::new(), keys)
+            } else {
+                ts.full_env_with_removals_and_keys(config).await?
+            };
         let (tera_ctx, resolved_vars) = self
             .build_tera_context(task_cf, ts, config, task_config_files.as_ref())
             .await?;

@@ -153,6 +153,47 @@ impl Toolset {
         Ok((env, env_remove, mise_keys))
     }
 
+    /// The environment a task of another monorepo project starts from: the process env with
+    /// this toolset's tool env and bin directories, and the command wrappers `files` declare.
+    /// Unlike `full_env_with_removals_and_keys`, nothing of the current project's config
+    /// (`[env]`, `_.path`, its uv venv) is in it: the task's own config hierarchy is
+    /// resolved over it. Also returns the keys mise set.
+    pub(crate) async fn tools_env_for_config_files(
+        &self,
+        config: &Arc<Config>,
+        files: &crate::config::ConfigMap,
+    ) -> Result<(EnvMap, BTreeSet<String>)> {
+        let entries = self.env_from_tools(config).await;
+        let mut paths: Vec<PathBuf> = entries
+            .iter()
+            .filter(|(k, _, _)| k == "MISE_ADD_PATH")
+            .flat_map(|(_, v, _)| env::split_paths(v))
+            .collect();
+        let mut mise_env: EnvMap = entries
+            .into_iter()
+            .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+            .map(|(k, v, _)| (k, v))
+            .rev()
+            .collect();
+        self.prepend_packslip_manpaths(config, &mut mise_env)?;
+        paths.extend(self.list_paths(config).await);
+        let wrappers = crate::config::load_command_wrappers(
+            files,
+            self.versions
+                .values()
+                .flat_map(|versions| &versions.requests),
+        )?;
+        if !wrappers.is_empty() {
+            paths.insert(0, dirs::COMMAND_WRAPPERS.clone());
+        }
+        mise_env.insert(PATH_KEY.to_string(), self.child_path(paths));
+        github::oauth::inject_token_env(&mut mise_env);
+        let keys = mise_env.keys().cloned().collect();
+        let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        env.extend(mise_env);
+        Ok((env, keys))
+    }
+
     /// Like full_env but skips `tools=true` env directives (load_post_env).
     /// Used for preinstall hooks where tool-dependent env vars aren't available yet,
     /// and for dependency_env where resolving tools=true modules on a partial toolset
