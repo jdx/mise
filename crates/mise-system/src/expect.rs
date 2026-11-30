@@ -385,8 +385,19 @@ impl Probe for SystemProbe {
     }
 
     fn screen_lock(&self) -> Result<String> {
-        // sysadminctl logs to stderr, with an NSLog prefix ending in "] ".
-        let output = command("/usr/sbin/sysadminctl", &["-screenLock", "status"])?;
+        // sysadminctl reports the screen lock of the user that runs it, so a
+        // root bootstrap acting for an account (pull mode's `--user`) asks as
+        // that account. It logs to stderr, with an NSLog prefix ending in "] ".
+        let sysadminctl = "/usr/sbin/sysadminctl";
+        let args = ["-screenLock", "status"];
+        let output = match crate::bootstrap_user::BootstrapUser::from_env()? {
+            Some(user) => {
+                let mut cmd = user.command(std::path::Path::new(sysadminctl))?;
+                cmd.args(args);
+                run(cmd, sysadminctl, &args)?
+            }
+            None => command(sysadminctl, &args)?,
+        };
         let line = output
             .lines()
             .find(|line| line.contains("screenLock"))
@@ -402,7 +413,13 @@ impl Probe for SystemProbe {
 
 /// A command's stdout and stderr together; the tools above report on either.
 fn command(program: &str, args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new(program).args(args).output()?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    run(cmd, program, args)
+}
+
+fn run(mut cmd: std::process::Command, program: &str, args: &[&str]) -> Result<String> {
+    let output = cmd.output()?;
     if !output.status.success() {
         bail!(
             "{program} {} failed with {}: {}",
@@ -416,8 +433,14 @@ fn command(program: &str, args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
+/// The user running bootstrap: the account a root bootstrap acts for (pull
+/// mode's `--user`), as `bootstrap remote` would run as that account, or else
+/// the user mise runs as.
 #[cfg(unix)]
 fn current_user() -> Result<String> {
+    if let Some(user) = crate::bootstrap_user::BootstrapUser::from_env()? {
+        return Ok(user.name);
+    }
     let uid = nix::unistd::getuid();
     nix::unistd::User::from_uid(uid)?
         .map(|user| user.name)

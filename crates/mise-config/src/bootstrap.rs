@@ -274,7 +274,7 @@ pub struct MacosExpectTomlConfig {
     pub filevault: Option<bool>,
     /// the user macOS logs in automatically at boot: a user name, true for the user running bootstrap, or false for none; a user also needs /etc/kcpassword, which macOS writes when the password is entered in System Settings
     pub auto_login: Option<MacosAutoLogin>,
-    /// whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap
+    /// whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`)
     pub screen_lock: Option<bool>,
 }
 

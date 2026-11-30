@@ -111,6 +111,10 @@ A dry run warns instead of failing.
 | `auto_login`  | A user name, `true` for the user running bootstrap, or `false` for none | `autoLoginUser` in `/Library/Preferences/com.apple.loginwindow`, and `/etc/kcpassword` |
 | `screen_lock` | Boolean: a password is required after sleep or the screen saver         | `sysadminctl -screenLock status`, for the user running bootstrap                       |
 
+Under [`mise bootstrap pull`](/bootstrap/pull.html) with `--user`, which
+runs as root, the user running bootstrap is that account, as under
+`mise bootstrap remote`.
+
 Automatic login passes only when `/etc/kcpassword` exists too and FileVault is
 off, since FileVault asks for a password before macOS logs anyone in. macOS
 writes `/etc/kcpassword` when you enter the user's password under System

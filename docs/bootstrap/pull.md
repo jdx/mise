@@ -143,6 +143,10 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   config is not loaded: only the verified checkout applies. Secret inputs
   that only root can read are not available to these parts.
 
+- The [host checks](/bootstrap/macos-host.html) run as root but treat the
+  account as the user running bootstrap: `auto_login = true` expects it, and
+  `screen_lock` reads the account's screen lock.
+
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Linux systemd user units are skipped, as they
 are under `sudo mise bootstrap`. Package and settings plugins also run as
