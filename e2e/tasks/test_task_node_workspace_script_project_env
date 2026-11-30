@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# An inferred workspace script runs with its project's [env] wherever it runs from,
+# as a task defined in the project's mise.toml does.
+
+mkdir -p bin
+cat <<'SH' >bin/npm
+#!/bin/sh
+printf 'FOO=%s\n' "$FOO"
+SH
+chmod +x bin/npm
+export PATH="$PWD/bin:$PATH"
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings]
+task.auto_infer = ["node"]
+TOML
+
+cat <<'JSON' >package.json
+{ "name": "root", "private": true, "workspaces": ["packages/*"] }
+JSON
+
+mkdir -p packages/app packages/other
+cat <<'JSON' >packages/app/package.json
+{ "name": "app", "scripts": { "show": "echo FOO=$FOO" } }
+JSON
+cat <<'TOML' >packages/app/mise.toml
+[env]
+FOO = "from-app"
+
+[tasks.show-toml]
+run = "echo FOO=$FOO"
+TOML
+cat <<'JSON' >packages/other/package.json
+{ "name": "other" }
+JSON
+cat <<'TOML' >packages/other/mise.toml
+[env]
+FOO = "from-other"
+TOML
+
+assert_contains "mise run //packages/app:show-toml" "FOO=from-app"
+assert_contains "mise run //packages/app:show" "FOO=from-app"
+assert_contains "mise run node:app#show" "FOO=from-app"
+assert_contains "cd packages/app && mise run show" "FOO=from-app"
+assert_contains "cd packages/other && mise run //packages/app:show" "FOO=from-app"

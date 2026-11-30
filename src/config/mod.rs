@@ -6837,6 +6837,11 @@ async fn inferred_workspace_tasks(
     }) {
         let project_root = monorepo_root.join(&project.root);
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
+        let project_cf = if project.tasks.is_empty() {
+            None
+        } else {
+            inferred_project_config(config, &project_root).await
+        };
         for (name, inferred) in &project.tasks {
             let aliases = path_scope
                 .as_ref()
@@ -6848,6 +6853,7 @@ async fn inferred_workspace_tasks(
                 aliases,
                 config_source: monorepo_root.join(&inferred.source),
                 config_root: Some(project_root.clone()),
+                cf: project_cf.clone(),
                 raw_args: true,
                 run: vec![RunEntry::Script(inferred.command.clone())],
                 ..Default::default()
@@ -6911,6 +6917,34 @@ async fn inferred_workspace_tasks(
     }
 
     tasks
+}
+
+/// The config a workspace project's inferred tasks run with, as a task defined in that
+/// project's own config does: its highest-precedence config, so the task gets the
+/// project's `[env]` and tools wherever it runs from. `None` when the project has no
+/// config, or when that config is already part of the current hierarchy, which the
+/// task then uses like any other task.
+async fn inferred_project_config(
+    config: &Config,
+    project_root: &Path,
+) -> Option<Arc<dyn ConfigFile>> {
+    let path = config_paths_in_dir(project_root)
+        .into_iter()
+        .find(|path| !config_path_is_ignored(path, false))?;
+    if config.config_files.contains_key(&path) {
+        return None;
+    }
+    match config_file::parse(&path).await {
+        Ok(cf) => Some(cf),
+        Err(err) => {
+            warn!(
+                "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
+                display_path(&path),
+                display_path(project_root)
+            );
+            None
+        }
+    }
 }
 
 /// Monorepo roots that enclose the selected one.
