@@ -100,6 +100,18 @@ pub enum TaskRunPhase {
 
 /// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
 /// of itself.
+/// Takes the output a `{ parallel = [...] }` script printed, for its task's cache entry.
+#[derive(Clone)]
+pub(crate) struct ParallelOutputSink(
+    pub Arc<dyn Fn(Vec<task_cache::TaskCacheOutput>) + Send + Sync>,
+);
+
+impl std::fmt::Debug for ParallelOutputSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParallelOutputSink")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParallelParent {
     /// The outputs of the task's cached dependencies, which the script's cache sandbox lets it
@@ -112,16 +124,20 @@ pub(crate) struct ParallelParent {
     /// Under `cache.sandbox`, the output directories the task created for its scripts. Shared
     /// for the same reason: the empty ones are removed once the last script lets go of them.
     pub created_output_dirs: Option<Arc<task_cache_sandbox::CreatedDirs>>,
+    /// When the task's run is cached, adds what the script printed to the task's cache entry,
+    /// so that a cache hit replays it too.
+    pub output_sink: Option<ParallelOutputSink>,
     /// The task's source baseline, which `task_source_files(only_changed=true)` measures
     /// against. The script writes none of its own: the task's is advanced when it succeeds.
     pub source_baseline: Option<PathBuf>,
 }
 
 impl ParallelParent {
-    /// Lets go of the task's directories, for a copy of the script that is kept after it ends.
-    pub(crate) fn release_dirs(&mut self) {
+    /// Lets go of what it shares with the task, for a copy of the script kept after it ends.
+    pub(crate) fn release_shared(&mut self) {
         self.sandbox_tmp = None;
         self.created_output_dirs = None;
+        self.output_sink = None;
     }
 }
 

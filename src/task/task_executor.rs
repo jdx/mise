@@ -486,7 +486,7 @@ fn strip_inherited_report_file(
 
 fn record_failed_task(failed: &FailedTasks, mut task: Task, status: Option<i32>) -> bool {
     // Kept until the run ends, so it must not keep a parallel script's directories alive.
-    task.parallel_parent.release_dirs();
+    task.parallel_parent.release_shared();
     let mut failed = failed.lock().unwrap();
     let was_stopping = !failed.is_empty();
     failed.push((task, status.or(Some(1))));
@@ -1179,10 +1179,18 @@ impl TaskExecutor {
         } else {
             None
         };
-        let output_capture = artifact_cache
-            .as_ref()
-            .filter(|_| self.task_cache.writes())
-            .map(|_| Arc::new(StdMutex::new(Vec::new())));
+        // A `{ parallel = [...] }` script collects its output for its task's entry.
+        let output_capture = if parallel_script {
+            task.parallel_parent
+                .output_sink
+                .as_ref()
+                .map(|_| Arc::new(StdMutex::new(Vec::new())))
+        } else {
+            artifact_cache
+                .as_ref()
+                .filter(|_| self.task_cache.writes())
+                .map(|_| Arc::new(StdMutex::new(Vec::new())))
+        };
         let run_log = Arc::new(TaskRunLog::default());
         // Resolved here, after the skip, confirmation and cache checks: a task that does not
         // run never asks fnox. Held until every run entry ends, then dropped, which deletes
@@ -1452,6 +1460,9 @@ impl TaskExecutor {
             self.finish_run_log(config, task, &prefix, &run_log, exec_result.is_err());
         }
         exec_result?;
+        if let (Some(sink), Some(output)) = (&task.parallel_parent.output_sink, &output_capture) {
+            (sink.0)(std::mem::take(&mut *output.lock().unwrap()));
+        }
 
         let execution_duration = timer.elapsed();
         // A task that only has dependencies ran nothing, and gets no line; a
@@ -1745,6 +1756,11 @@ impl TaskExecutor {
                         dependency_outputs,
                         sandbox_tmp: exec.sandbox_tmp.cloned(),
                         created_output_dirs,
+                        output_sink: exec.output_capture.cloned().map(|capture| {
+                            crate::task::ParallelOutputSink(Arc::new(move |output| {
+                                capture.lock().unwrap().extend(output)
+                            }))
+                        }),
                         source_baseline,
                     };
                     let scripts: Vec<Task> = parallel
