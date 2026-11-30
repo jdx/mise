@@ -288,6 +288,56 @@ pub enum Severity {
     Critical,
 }
 
+/// A CVSS vector from an advisory, with the base score it works out to.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Cvss {
+    pub vector: String,
+    pub score: f64,
+    /// The rating on the vector's own version's scale: CVSS v2 has no
+    /// "critical", so a 9.5 there is "high".
+    #[serde(skip)]
+    severity: Option<Severity>,
+}
+
+impl Cvss {
+    /// The base score of a vector such as `CVSS:4.0/AV:N/AC:L/AT:N/...`, or
+    /// `None` if it is not a CVSS v2, v3 or v4 vector.
+    fn new(vector: &str) -> Option<Self> {
+        let parsed: cvss::Cvss = cvss4_base(vector)
+            .as_deref()
+            .unwrap_or(vector)
+            .parse()
+            .ok()?;
+        let severity = match parsed.severity() {
+            cvss::Severity::None => None,
+            cvss::Severity::Low => Some(Severity::Low),
+            cvss::Severity::Medium => Some(Severity::Medium),
+            cvss::Severity::High => Some(Severity::High),
+            cvss::Severity::Critical => Some(Severity::Critical),
+        };
+        Some(Self {
+            vector: vector.to_string(),
+            score: parsed.score(),
+            severity,
+        })
+    }
+}
+
+/// A CVSS v4 vector with only its base metrics. The crate's v4 score takes
+/// threat and environmental metrics into account, such as `MVC:N`, which an
+/// advisory's base score leaves out. Its v2 and v3 scores are already base
+/// scores.
+fn cvss4_base(vector: &str) -> Option<String> {
+    const BASE: [&str; 11] = [
+        "AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA",
+    ];
+    let rest = vector.strip_prefix("CVSS:4.0/")?;
+    let metrics = rest
+        .split('/')
+        .filter(|m| m.split_once(':').is_some_and(|(k, _)| BASE.contains(&k)));
+    Some(std::iter::once("CVSS:4.0").chain(metrics).join("/"))
+}
+
 /// One advisory that affects one tool version.
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
@@ -298,6 +348,8 @@ pub struct Finding {
     pub id: String,
     pub aliases: Vec<String>,
     pub severity: Option<Severity>,
+    /// The advisory's CVSS vector and its base score, when it gives one.
+    pub cvss: Option<Cvss>,
     pub summary: String,
     /// Versions that fix the advisory, as the advisory lists them. Empty when
     /// it names fixes only as commits.
@@ -447,6 +499,9 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                     if existing.severity.is_none() {
                         existing.severity = vuln.severity();
                     }
+                    if existing.cvss.is_none() {
+                        existing.cvss = vuln.cvss();
+                    }
                 }
                 seen[i].extend(names);
                 continue;
@@ -458,6 +513,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                 tool: display_name(backend),
                 version: version.clone(),
                 severity: vuln.severity(),
+                cvss: vuln.cvss(),
                 summary: vuln.summary(),
                 url: format!("https://osv.dev/vulnerability/{}", vuln.id),
                 fixed,
@@ -650,7 +706,7 @@ impl OsvVuln {
             .to_string()
     }
 
-    /// The rating the advisory database gives, or else the one its CVSS v3
+    /// The rating the advisory database gives, or else the one its CVSS
     /// vector scores.
     fn severity(&self) -> Option<Severity> {
         let rated = self
@@ -664,12 +720,16 @@ impl OsvVuln {
                 "CRITICAL" => Some(Severity::Critical),
                 _ => None,
             });
-        rated.or_else(|| {
+        rated.or_else(|| self.cvss()?.severity)
+    }
+
+    /// The newest CVSS vector the advisory gives that mise can score.
+    fn cvss(&self) -> Option<Cvss> {
+        ["CVSS_V4", "CVSS_V3", "CVSS_V2"].iter().find_map(|kind| {
             self.severity
                 .iter()
-                .filter(|s| s.r#type == "CVSS_V3")
-                .find_map(|s| cvss3_base_score(&s.score))
-                .and_then(rating)
+                .filter(|s| s.r#type == *kind)
+                .find_map(|s| Cvss::new(&s.score))
         })
     }
 
@@ -700,92 +760,6 @@ fn same_package(a: &OsvPackage, b: &OsvPackage) -> bool {
                 .eq_ignore_ascii_case(&b.name.replace('_', "-")),
             _ => a.name.eq_ignore_ascii_case(&b.name),
         }
-}
-
-fn rating(score: f64) -> Option<Severity> {
-    match score {
-        s if s >= 9.0 => Some(Severity::Critical),
-        s if s >= 7.0 => Some(Severity::High),
-        s if s >= 4.0 => Some(Severity::Medium),
-        s if s > 0.0 => Some(Severity::Low),
-        _ => None,
-    }
-}
-
-/// The CVSS v3.x base score of a vector such as
-/// `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`.
-/// <https://www.first.org/cvss/v3.1/specification-document#7-1-Base-Metrics-Equations>
-fn cvss3_base_score(vector: &str) -> Option<f64> {
-    let mut parts = vector.split('/');
-    if !parts.next()?.starts_with("CVSS:3") {
-        return None;
-    }
-    let metrics = parts
-        .filter_map(|p| p.split_once(':'))
-        .collect::<std::collections::HashMap<_, _>>();
-    let metric = |name: &str| metrics.get(name).copied();
-    let changed = match metric("S")? {
-        "U" => false,
-        "C" => true,
-        _ => return None,
-    };
-    let av = match metric("AV")? {
-        "N" => 0.85,
-        "A" => 0.62,
-        "L" => 0.55,
-        "P" => 0.2,
-        _ => return None,
-    };
-    let ac = match metric("AC")? {
-        "L" => 0.77,
-        "H" => 0.44,
-        _ => return None,
-    };
-    let pr = match (metric("PR")?, changed) {
-        ("N", _) => 0.85,
-        ("L", false) => 0.62,
-        ("L", true) => 0.68,
-        ("H", false) => 0.27,
-        ("H", true) => 0.5,
-        _ => return None,
-    };
-    let ui = match metric("UI")? {
-        "N" => 0.85,
-        "R" => 0.62,
-        _ => return None,
-    };
-    let cia = |name: &str| match metric(name)? {
-        "H" => Some(0.56),
-        "L" => Some(0.22),
-        "N" => Some(0.0),
-        _ => None,
-    };
-    let iss = 1.0 - (1.0 - cia("C")?) * (1.0 - cia("I")?) * (1.0 - cia("A")?);
-    let impact = if changed {
-        7.52 * (iss - 0.029) - 3.25 * (iss - 0.02f64).powi(15)
-    } else {
-        6.42 * iss
-    };
-    if impact <= 0.0 {
-        return Some(0.0);
-    }
-    let exploitability = 8.22 * av * ac * pr * ui;
-    let base = if changed {
-        1.08 * (impact + exploitability)
-    } else {
-        impact + exploitability
-    };
-    Some(roundup(base.min(10.0)))
-}
-
-/// CVSS v3.1's round-up to one decimal, which avoids floating-point error.
-fn roundup(value: f64) -> f64 {
-    let int = (value * 100_000.0).round() as i64;
-    if int % 10_000 == 0 {
-        int as f64 / 100_000.0
-    } else {
-        ((int / 10_000) + 1) as f64 / 10.0
-    }
 }
 
 #[cfg(test)]
@@ -930,14 +904,69 @@ mod tests {
     }
 
     #[test]
-    fn cvss3_scores() {
-        let score = |v| cvss3_base_score(v).unwrap();
+    fn cvss_scores() {
+        let score = |v| Cvss::new(v).unwrap().score;
         assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), 9.8);
         assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N"), 7.5);
         assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), 6.1);
         assert_eq!(score("CVSS:3.0/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"), 1.8);
         assert_eq!(score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), 10.0);
-        assert_eq!(cvss3_base_score("CVSS:4.0/AV:N/AC:L/AT:N"), None);
+        assert_eq!(
+            score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"),
+            9.3
+        );
+        assert_eq!(
+            score("CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N"),
+            6.3
+        );
+        // Threat and environmental metrics do not change the base score.
+        let cvss = Cvss::new(
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:U/MVC:N/MVI:N/MVA:N",
+        )
+        .unwrap();
+        assert_eq!(cvss.score, 9.3);
+        assert_eq!(cvss.severity, Some(Severity::Critical));
+        assert!(cvss.vector.ends_with("/MVA:N"));
+        assert_eq!(Cvss::new("CVSS:4.0/AV:N/AC:L/AT:N"), None);
+        assert_eq!(Cvss::new("not a vector"), None);
+    }
+
+    #[test]
+    fn severity_from_a_cvss_v4_vector() {
+        // An advisory converted from a CVE record that gives only CVSS v4.
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "CVE-2026-70405",
+            "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N"}],
+        }))
+        .unwrap();
+        assert_eq!(vuln.severity(), Some(Severity::Medium));
+        assert_eq!(vuln.cvss().unwrap().score, 6.3);
+        // With both, the v4 vector is the one reported.
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "CVE-z",
+            "severity": [
+                {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                {"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N"},
+            ],
+        }))
+        .unwrap();
+        assert!(vuln.cvss().unwrap().vector.starts_with("CVSS:4.0/"));
+    }
+
+    #[test]
+    fn severity_from_a_cvss_v2_vector() {
+        // OSV gives v2 vectors without a `CVSS:2.0/` prefix, and v2's scale
+        // has no "critical": a 10.0 is "high".
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "CVE-v2",
+            "severity": [{"type": "CVSS_V2", "score": "AV:N/AC:L/Au:N/C:C/I:C/A:C"}],
+        }))
+        .unwrap();
+        let cvss = vuln.cvss().unwrap();
+        assert_eq!(cvss.vector, "AV:N/AC:L/Au:N/C:C/I:C/A:C");
+        assert_eq!(cvss.score, 10.0);
+        assert_eq!(vuln.severity(), Some(Severity::High));
+        assert_eq!(Cvss::new("AV:N/AC:L/Au:N/C:P/I:P/A:P").unwrap().score, 7.5);
     }
 
     #[test]
