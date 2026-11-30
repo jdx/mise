@@ -57,6 +57,28 @@ sources = ["src/app.txt"]
 outputs = ["write-dist"]
 cache = { enabled = true, sandbox = true }
 
+[tasks.app_parallel]
+depends = ["lib"]
+run = [{ parallel = ["cat lib-dist/out.txt src/app.txt > parallel-dist/app.txt"] }]
+sources = ["src/app.txt"]
+outputs = ["parallel-dist"]
+cache = { enabled = true, sandbox = true }
+
+[tasks.tmp_parallel]
+run = [
+  "printf 'shared\\n' > \"$TMPDIR/value\"",
+  { parallel = ["cat \"$TMPDIR/value\" > tmp-parallel-dist/a.txt", "cat \"$TMPDIR/value\" > tmp-parallel-dist/b.txt"] },
+]
+sources = ["src/app.txt"]
+outputs = ["tmp-parallel-dist"]
+cache = { enabled = true, sandbox = true }
+
+[tasks.write_undeclared_parallel]
+run = [{ parallel = ["cp src/app.txt stray-parallel.txt"] }]
+sources = ["src/app.txt"]
+outputs = ["write-dist"]
+cache = { enabled = true, sandbox = true }
+
 [tasks.read_shared_tmp]
 run = "cat {{env.TMPDIR}}/shared.txt > tmp-dist/out.txt"
 sources = ["src/app.txt"]
@@ -192,6 +214,15 @@ assert_fail "mise run read_unlisted_source 2>&1" "Permission denied"
 # Writes outside the declared outputs are refused.
 assert_fail "mise run write_undeclared 2>&1" "Permission denied"
 assert "test ! -e stray.txt"
+# A `{ parallel = [...] }` script runs in its task's sandbox, which lets it read
+# what the task's cached dependencies produced.
+mise run app_parallel
+assert "cat parallel-dist/app.txt" $'lib\napp'
+# and shares the task's temp directory with its other run entries.
+mise run tmp_parallel
+assert "cat tmp-parallel-dist/a.txt tmp-parallel-dist/b.txt" $'shared\nshared'
+assert_fail "mise run write_undeclared_parallel 2>&1" "Permission denied"
+assert "test ! -e stray-parallel.txt"
 
 # The shared temp directory is closed: another process's files there are not
 # an input the key knows about.

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+
+# `{ parallel = [...] }` runs inline scripts at the same time, as part of the task.
+# The first script waits for a file only the second creates, so running them one
+# after the other would fail.
+cat <<'EOF' >mise.toml
+[env]
+GREETING = "hi"
+
+[tasks.both]
+usage = 'arg "<who>"'
+run = [
+  "echo start",
+  { parallel = [
+    "for i in $(seq 100); do [ -f b.done ] && break; sleep 0.1; done; test -f b.done && echo \"a saw b $GREETING {{usage.who}}\"",
+    "sleep 0.2; touch b.done; echo b done",
+  ] },
+  "echo end",
+]
+
+[tasks.fail]
+run = [{ parallel = ["exit 3", "echo other"] }, "echo after"]
+
+[tasks.noargs]
+run = [{ parallel = ["echo x", "echo y"] }]
+
+[tasks.rawargs]
+usage = 'arg "<who>"'
+raw_args = true
+run = [{ parallel = ["echo x", "echo y"] }]
+
+[tasks.changed]
+sources = ["a.txt", "b.txt"]
+run = [{ parallel = ["echo \"changed: {{ task_source_files(only_changed=true) | join(sep=' ') }}\""] }]
+
+[tasks.envonce]
+env = { FOO = "{{env.FOO}}:suffix" }
+run = [{ parallel = ["echo \"script=$FOO\""] }, "echo \"task=$FOO\""]
+
+[tasks."collide#1"]
+run = "echo from-real-task"
+
+[tasks.collide]
+run = [{ task = "collide#1" }, { parallel = ["echo from-script"] }]
+EOF
+
+# the env, the usage args, and the step order all hold
+assert_matches "rm -f b.done && mise run both bob" "start(.|\n)*a saw b hi bob(.|\n)*end"
+assert_matches "rm -f b.done && mise run both bob" "start(.|\n)*b done(.|\n)*end"
+
+# a failing script fails the task, and the steps after it do not run
+assert_fail_contains "mise run fail" "task failed"
+assert_not_contains "mise run fail 2>&1 || true" "after"
+
+# without a usage spec, a task's arguments are not appended to each parallel script
+assert_not_contains "mise run noargs extra" "extra"
+assert_not_contains "mise run rawargs bob" "bob"
+
+# `only_changed` in a script measures against the task's last successful run
+touch a.txt b.txt
+assert_contains "mise run changed" "changed: a.txt b.txt"
+sleep 1.1
+touch b.txt
+assert_contains "mise run changed" "changed: b.txt"
+
+# the task's env is applied to a script once, as it is to the task's own scripts
+assert_contains "FOO=x mise run envonce" "script=x:suffix"
+assert_contains "FOO=x mise run envonce" "task=x:suffix"
+
+# a script is not mistaken for a configured task that has its generated name
+assert_contains "mise run collide" "from-real-task"
+assert_contains "mise run collide" "from-script"
+
+assert_contains "mise tasks validate" "validated successfully"
+
+# under --continue-on-error a failing script still fails its task, which stops there
+assert_fail "mise run --continue-on-error fail"
+assert_not_contains "mise run --continue-on-error fail 2>&1 || true" "after"
+
+# skipping the configured task named like a script does not skip the script
+assert_contains "MISE_TASK_SKIP=collide#1 mise run collide" "from-script"
+assert_not_contains "MISE_TASK_SKIP=collide#1 mise run collide" "from-real-task"

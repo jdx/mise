@@ -133,6 +133,9 @@ run = [
 ]
 ```
 
+A `{ parallel = ["...", "..."] }` step runs scripts in parallel the same way,
+without a task for each; see [`run`](/tasks/task-configuration.html#run).
+
 Use run steps when the order matters. `depends = ["example1", "example2",
 "example3"]` would also run all three first, but in parallel, with no order
 among them.

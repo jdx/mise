@@ -369,6 +369,7 @@ pub enum TaskRunEntry {
     Script(String),
     Task(TaskRunSingle),
     Group(TaskRunGroup),
+    Parallel(TaskRunParallel),
 }
 
 #[derive(JsonSchema)]
@@ -389,6 +390,14 @@ pub struct TaskRunSingle {
 pub struct TaskRunGroup {
     /// parallel task group to run
     pub tasks: Vec<TaskNameAndArgs>,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::unevaluated)]
+pub struct TaskRunParallel {
+    /// scripts to run in parallel, each in the task's own environment
+    pub parallel: Vec<String>,
 }
 
 /// task name and args

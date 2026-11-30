@@ -23,8 +23,8 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
+use std::sync::{Arc, Weak};
 use std::{ffi, fmt, path};
 use xx::regex;
 
@@ -94,6 +94,48 @@ pub enum TaskRunPhase {
     #[default]
     Normal,
     Post,
+    /// A script of a `{ parallel = [...] }` run entry, run as a hidden copy of its task.
+    Script,
+}
+
+/// Takes the output a `{ parallel = [...] }` script printed, for its task's cache entry.
+#[derive(Clone)]
+pub(crate) struct ParallelOutputSink(
+    pub Arc<dyn Fn(Vec<task_cache::TaskCacheOutput>) + Send + Sync>,
+);
+
+impl std::fmt::Debug for ParallelOutputSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParallelOutputSink")
+    }
+}
+
+/// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
+/// of itself.
+///
+/// The task owns its temp and output directories. A script holds them only while it runs,
+/// by upgrading these references, so they outlive a script still running when a failing one
+/// makes the task return early, and copies of the script kept for output keep nothing alive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParallelParent {
+    /// The outputs of the task's cached dependencies, which the script's cache sandbox lets it
+    /// read. The script has no dependencies of its own to find them from.
+    pub dependency_outputs: Vec<PathBuf>,
+    /// Under `cache.sandbox`, the task's temp directory, which the script gets as `TMPDIR` so
+    /// it shares files with the task's other run entries.
+    pub sandbox_tmp: Option<Weak<tempfile::TempDir>>,
+    /// Under `cache.sandbox`, the output directories the task created for its scripts. The
+    /// empty ones are removed once the task and every running script have let go of them.
+    pub created_output_dirs: Option<Weak<task_cache_sandbox::CreatedDirs>>,
+    /// When the task's run is cached, adds what the script printed to the task's cache entry,
+    /// so that a cache hit replays it too.
+    pub output_sink: Option<ParallelOutputSink>,
+    /// The task's source baseline, which `task_source_files(only_changed=true)` measures
+    /// against. The script writes none of its own: the task's is advanced when it succeeds.
+    pub source_baseline: Option<PathBuf>,
+    /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
+    /// so it receives the same grant, which its generated name would not find.
+    pub cli_grant: Option<crate::secrets::SecretGrant>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
@@ -115,7 +157,7 @@ impl Task {
 
     pub fn graph_display_name(&self) -> String {
         match self.run_phase {
-            TaskRunPhase::Normal => self.display_name.clone(),
+            TaskRunPhase::Normal | TaskRunPhase::Script => self.display_name.clone(),
             TaskRunPhase::Post => format!("{} (post)", self.display_name),
         }
     }
@@ -301,7 +343,9 @@ pub(crate) trait RunEntryExt {
 impl RunEntryExt for RunEntry {
     fn render(&self, tera: &mut TeraEngine, tera_ctx: &tera::Context) -> crate::Result<Self> {
         match self {
-            RunEntry::Script(s) => Ok(RunEntry::Script(s.clone())),
+            // Each parallel script renders in the copy of the task that runs it, as a script
+            // entry does in the task itself, so the entry is not rendered here.
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => Ok(self.clone()),
             RunEntry::SingleTask { task, args, env } => {
                 let task = if contains_template_syntax(task) {
                     render_str(tera, task, tera_ctx)?
@@ -351,7 +395,7 @@ impl RunEntryExt for RunEntry {
 
     fn has_tera_template(&self) -> bool {
         match self {
-            RunEntry::Script(_) => false,
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => false,
             RunEntry::SingleTask { task, args, env } => {
                 contains_template_syntax(task)
                     || args.iter().any(|a| contains_template_syntax(a))
@@ -381,6 +425,9 @@ pub struct Task {
     /// Internal execution occurrence. A task referenced as both a regular and
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
+    /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): what it takes from its
+    /// task rather than working out itself.
+    pub(crate) parallel_parent: ParallelParent,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -2327,6 +2374,13 @@ impl Task {
         }
     }
 
+    /// True when the `task.skip` setting names this task. A parallel script is part of its task,
+    /// not a configured task, so a skipped task that shares its generated name does not skip it.
+    pub(crate) fn skipped_by_setting(&self) -> bool {
+        self.run_phase != TaskRunPhase::Script
+            && config::Settings::get().task.skip.contains(&self.name)
+    }
+
     /// True when mise should not run the usage parser against this task's
     /// args. Either the task opted in via `raw_args = true`, or the user
     /// passed `--help`/`-h` after `--` for an ad-hoc passthrough.
@@ -2558,6 +2612,11 @@ impl Task {
         // that the task would not otherwise pay for.
         let parser = if self.sources.is_empty() {
             parser
+        } else if self.run_phase == TaskRunPhase::Script {
+            match &self.parallel_parent.source_baseline {
+                Some(baseline) => parser.with_baseline(baseline.clone()),
+                None => parser,
+            }
         } else {
             match task_source_checker::source_baseline_path(self, config).await {
                 Ok(baseline) => parser.with_baseline(baseline),
@@ -2865,8 +2924,11 @@ impl Task {
                 .iter()
                 .enumerate()
                 .map(|(i, script)| {
-                    // only pass args to the last script if no formal args are defined
-                    match i == self.run_script_strings().len() - 1 {
+                    // only pass args to the last script if no formal args are defined,
+                    // and never to a `{ parallel = [...] }` script
+                    match i == self.run_script_strings().len() - 1
+                        && self.run_phase != TaskRunPhase::Script
+                    {
                         true => (script.clone(), args.iter().cloned().collect_vec()),
                         false => (script.clone(), vec![]),
                     }
@@ -4392,6 +4454,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
+            parallel_parent: ParallelParent::default(),
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),

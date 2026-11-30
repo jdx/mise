@@ -58,7 +58,7 @@ The rest of the page covers [`[task_config]` options](#task-config-options),
 
 ### `run`
 
-- **Type**: `string | (string | { task: string, args?: string[], env?: { [key]: string } } | { tasks: string[] })[]`
+- **Type**: `string | (string | { task: string, args?: string[], env?: { [key]: string } } | { tasks: string[] } | { parallel: string[] })[]`
 
 The command to run. A string runs one script. An array runs its entries in
 order and stops at the first one that fails.
@@ -86,6 +86,28 @@ run = [
 
 These steps are not [`depends`](#depends) edges, so
 [`mise tasks deps`](/cli/tasks/deps.html) does not show them.
+
+`{ parallel = [...] }` runs scripts in parallel without giving each one a task
+of its own:
+
+```mise-toml
+[tasks.check]
+run = [
+  { parallel = ["cargo fmt --check", "cargo clippy"] },
+  { parallel = ["cargo test", "cargo doc"] },
+]
+```
+
+Each script runs as the task's own scripts do: in its directory, with its
+`env`, `tools`, `shell`, `secrets` and [`usage`](#usage) values, and in its
+[`cache.sandbox`](/tasks/caching.html#cache-sandbox). The task's `sources`
+check and cache entry cover its parallel scripts too. Its output is labeled with
+the task name and a number, such as `[check#1]`. As with `{ tasks = [...] }`,
+the step finishes when all of its scripts have, a failing script stops the
+others, and [`jobs`](/configuration/settings.html#jobs) limits how many run at
+once. With `--continue-on-error`, the other scripts finish instead of being
+stopped, and the task still fails once they have. A task without a `usage` spec appends its arguments to its last script;
+it does not append them to parallel scripts.
 
 A task can use [`file`](#file) instead of `run`, inherit `run` from a template
 with [`extends`](#extends), or have only `depends` to group other tasks. A task

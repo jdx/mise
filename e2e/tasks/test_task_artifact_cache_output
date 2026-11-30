@@ -137,3 +137,21 @@ mise run raw
 rm -rf raw-dist
 mise run raw
 assert "wc -l < raw-runs.txt | tr -d ' '" "2"
+
+# A cache hit also replays what the task's parallel scripts printed.
+cat <<'TOML' >>mise.toml
+
+[tasks.parallel]
+run = [
+  "mkdir -p parallel-dist && printf 'artifact\n' > parallel-dist/result.txt",
+  { parallel = ["printf 'parallel-script-line\n'"] },
+]
+sources = ["parallel.txt"]
+outputs = ["parallel-dist"]
+TOML
+printf 'parallel\n' >parallel.txt
+assert_contains "mise run --output prefix parallel 2>&1" "parallel-script-line"
+rm -rf parallel-dist
+output="$(mise run --output prefix parallel 2>&1)"
+assert_contains "echo \"$output\"" "restored outputs from cache"
+assert_contains "echo \"$output\"" "parallel-script-line"

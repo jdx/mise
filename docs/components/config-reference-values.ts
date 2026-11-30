@@ -165,6 +165,7 @@ export const values: Record<string, string> = {
   "tasks.<name>.run.env": '{ CI = "1" }',
   "tasks.<name>.run.env.<NAME>": '"1"',
   "tasks.<name>.run.tasks": '["lint", "test"]',
+  "tasks.<name>.run.parallel": '["cargo fmt --check", "cargo clippy"]',
   "tasks.<name>.watch.no_vcs_ignore": "true",
   "tasks.<name>.deny_all": "true",
   "tasks.<name>.deny_read": "true",

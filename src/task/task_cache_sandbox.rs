@@ -10,11 +10,11 @@ use crate::config::env_directive::EnvDirective;
 use crate::config::{Config, Settings};
 use crate::file::{self, display_path};
 use crate::sandbox::SandboxConfig;
-use crate::task::Task;
 use crate::task::task_cache::{resolve_output_roots, validate_config};
 use crate::task::task_source_checker::{
     is_glob_pattern, output_glob_patterns, task_cwd, task_source_match_root, task_source_paths,
 };
+use crate::task::{Task, TaskRunPhase};
 use eyre::{Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
@@ -256,7 +256,11 @@ pub(crate) async fn derive(
     };
     let mut read = sources;
     read.extend(config_sources);
-    read.extend(dependency_outputs(task, config).await?);
+    if task.run_phase == TaskRunPhase::Script {
+        read.extend(task.parallel_parent.dependency_outputs.iter().cloned());
+    } else {
+        read.extend(dependency_outputs(task, config).await?);
+    }
     let match_root = task_source_match_root(&root, config);
     let list = if match_root == root {
         vec![root]
@@ -410,7 +414,7 @@ fn literal_dir(pattern: &str) -> PathBuf {
 /// One task can be a dependency several times, with arguments or environment
 /// that give each instance outputs of its own, so an instance is told apart
 /// the way the task graph does it, not by name alone.
-async fn dependency_outputs(task: &Task, config: &Arc<Config>) -> Result<Vec<PathBuf>> {
+pub(crate) async fn dependency_outputs(task: &Task, config: &Arc<Config>) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     let mut seen = HashSet::from([task.clone()]);
     let mut queue = task.resolve_depends(config, &[]).await?.depends;

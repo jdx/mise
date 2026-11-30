@@ -373,7 +373,9 @@ impl TasksValidate {
                 .map(|dep| dep.task.as_str());
             let run_references = task.run().iter().flat_map(|entry| {
                 let names = match entry {
-                    crate::task::RunEntry::Script(_) => &[][..],
+                    crate::task::RunEntry::Script(_) | crate::task::RunEntry::Parallel { .. } => {
+                        &[][..]
+                    }
                     crate::task::RunEntry::SingleTask { task, .. } => std::slice::from_ref(task),
                     crate::task::RunEntry::TaskGroup { tasks } => tasks.as_slice(),
                 };
@@ -863,6 +865,17 @@ impl TasksValidate {
                             severity: Severity::Warning,
                             category: "empty-script".to_string(),
                             message: "Task contains empty script entry".to_string(),
+                            details: None,
+                        });
+                    }
+                }
+                crate::task::RunEntry::Parallel { parallel } => {
+                    if parallel.is_empty() || parallel.iter().any(|s| s.trim().is_empty()) {
+                        issues.push(ValidationIssue {
+                            task: task.name.clone(),
+                            severity: Severity::Warning,
+                            category: "empty-script".to_string(),
+                            message: "Task contains an empty parallel script entry".to_string(),
                             details: None,
                         });
                     }

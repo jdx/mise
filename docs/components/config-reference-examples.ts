@@ -1995,6 +1995,11 @@ run = [{ task = "test", env = { CI = "1" } }]
 [tasks.ci]
 run = [{ tasks = ["lint", "test"] }, "echo done"]
 `,
+  "tasks.<name>.run.parallel": toml`
+# Run these scripts in parallel, then the next entry
+[tasks.check]
+run = [{ parallel = ["cargo fmt --check", "cargo clippy"] }, "cargo test"]
+`,
 };
 
 // Sections a task, and a task template, can set for itself, which read the same as the
