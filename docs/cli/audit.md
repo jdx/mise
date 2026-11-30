@@ -22,6 +22,10 @@ looked up by repository and release tag, and Go programs also as Go
 modules. Of the core tools, go, node, python, deno, bun and erlang are
 covered. Other tools are listed as not checked.
 
+Severity is the rating the advisory database gives, or else the one the
+advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
+vector and its base score.
+
 ## Arguments
 - **`[TOOL@VERSION]…`** — Tools to check, such as `node` or `node@20`
 

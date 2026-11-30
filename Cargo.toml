@@ -131,6 +131,7 @@ comfy-table = "8"
 confique = { version = "0.4", default-features = false }
 console = "0.16"
 contracts = "0.6"
+cvss = "3"
 dashmap = "6"
 demand = "2"
 mise-dotenv = { path = "crates/mise-dotenv", version = "0.1" }
