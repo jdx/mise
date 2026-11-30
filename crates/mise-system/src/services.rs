@@ -522,20 +522,19 @@ pub fn apply_with_notifications(
     }
     // Written down before anything changes, so that a reload this run does
     // not make, for whatever reason, is made by a later one.
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(
-        crate::pending_reloads::Pending::begin(
-            pending_path,
-            notifications,
-            notified.values().flatten().cloned(),
-        ),
+    let pending = std::sync::Arc::new(crate::pending_reloads::Pending::begin(
+        pending_path,
+        notifications,
+        requests.iter().map(|request| request.name.as_str()),
+        notified.values().flatten().cloned(),
     ));
-    let mark_applied = {
-        let pending = pending.clone();
-        move |key: &(bool, String)| {
-            let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
-            for name in notified.get(key).into_iter().flatten() {
-                pending.applied(name);
-            }
+    let is_notified = {
+        let keys = notified.keys().cloned().collect::<indexmap::IndexSet<_>>();
+        move |key: &(bool, String)| keys.contains(key)
+    };
+    let mark_applied = move |key: &(bool, String)| {
+        for name in notified.get(key).into_iter().flatten() {
+            pending.applied(name);
         }
     };
     if actions.is_empty() {
@@ -596,17 +595,29 @@ pub fn apply_with_notifications(
         }
     };
     if !actions.is_empty() {
-        let keys = actions
-            .iter()
-            .map(|action| (action.user, action.unit.clone()))
-            .collect::<Vec<_>>();
-        if let Err(err) = apply_now(actions) {
+        // A notified change is applied on its own, so that it is marked done
+        // as soon as it is made: one left recorded after it was made would
+        // restart its service again in the next run.
+        let (notified_actions, actions): (Vec<_>, Vec<_>) = actions
+            .into_iter()
+            .partition(|action| is_notified(&(action.user, action.unit.clone())));
+        let mut result = if actions.is_empty() {
+            Ok(())
+        } else {
+            apply_now(actions)
+        };
+        for action in notified_actions {
+            let key = (action.user, action.unit.clone());
+            match apply_now(vec![action]) {
+                Ok(()) => mark_applied(&key),
+                Err(err) if result.is_ok() => result = Err(err),
+                Err(err) => warn!("services: {err:#}"),
+            }
+        }
+        if let Err(err) = result {
             // the gated services are still applied now, rather than left for
             // a later run to replay
             return gated.wait_after(Err(err));
-        }
-        for key in &keys {
-            mark_applied(key);
         }
         info!("services: applied changes");
     }

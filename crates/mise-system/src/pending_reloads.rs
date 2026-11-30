@@ -78,23 +78,31 @@ fn read(path: &Path) -> Record {
 }
 
 /// The notified services of one apply, kept on disk until each is applied.
+/// Every change to the record is made under a lock, on the record as it is on
+/// disk, so another run's entries are never lost.
 pub(crate) struct Pending {
     path: PathBuf,
-    record: Record,
 }
 
 impl Pending {
-    /// Write down `services`, with what `notifications` says notified each,
-    /// in place of what an earlier apply recorded: those were replayed into
-    /// `notifications`, so the ones still needed are among `services`.
-    pub(crate) fn begin(
+    /// Write down `notified`, with what `notifications` says notified each.
+    /// `configured` is every service this apply manages: their earlier
+    /// entries were replayed into `notifications`, so the ones still needed
+    /// are among `notified`, and the rest are dropped. Entries for services
+    /// that this apply does not manage, from another config, are kept.
+    pub(crate) fn begin<'a>(
         path: PathBuf,
         notifications: &ServiceNotifications,
-        services: impl IntoIterator<Item = String>,
+        configured: impl IntoIterator<Item = &'a str>,
+        notified: impl IntoIterator<Item = String>,
     ) -> Self {
-        let services = services
-            .into_iter()
-            .map(|service| {
+        let configured = configured.into_iter().collect::<BTreeSet<_>>();
+        let pending = Self { path };
+        pending.update(|record| {
+            record
+                .services
+                .retain(|service, _| !configured.contains(service.as_str()));
+            for service in notified {
                 let sources = notifications
                     .sources
                     .get(&service)
@@ -103,34 +111,24 @@ impl Pending {
                     .map(|source| Source {
                         kind: source.kind.clone(),
                         name: source.name.clone(),
-                    })
-                    .collect();
-                (service, sources)
-            })
-            .collect();
-        let pending = Self {
-            path,
-            record: Record {
-                version: VERSION,
-                services,
-            },
-        };
-        pending.save();
+                    });
+                record.services.entry(service).or_default().extend(sources);
+            }
+        });
         pending
     }
 
     /// Note that `service`'s change has been applied.
-    pub(crate) fn applied(&mut self, service: &str) {
-        if self.record.services.remove(service).is_some() {
-            self.save();
-        }
+    pub(crate) fn applied(&self, service: &str) {
+        self.update(|record| {
+            record.services.remove(service);
+        });
     }
 
-    /// Write the record, or remove it once nothing is left. A failure to
-    /// write is reported, not fatal: it risks only a reload a later run
-    /// cannot replay.
-    fn save(&self) {
-        if let Err(err) = self.try_save() {
+    /// Change the record on disk with `change`, under its lock. A failure is
+    /// reported, not fatal: it risks only a reload a later run cannot replay.
+    fn update(&self, change: impl FnOnce(&mut Record)) {
+        if let Err(err) = self.try_update(change) {
             warn!(
                 "services: could not record pending reloads in {}: {err:#}",
                 self.path.display()
@@ -138,17 +136,20 @@ impl Pending {
         }
     }
 
-    fn try_save(&self) -> Result<()> {
-        if self.record.services.is_empty() {
+    fn try_update(&self, change: impl FnOnce(&mut Record)) -> Result<()> {
+        let parent = self.path.parent().unwrap_or(Path::new("."));
+        file::create_dir_all(parent)?;
+        let _lock = mise_util::lock_file::LockFile::at(&self.path.with_extension("lock")).lock()?;
+        let mut record = read(&self.path);
+        change(&mut record);
+        record.version = VERSION;
+        if record.services.is_empty() {
             if self.path.exists() {
                 file::remove_file(&self.path)?;
             }
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            file::create_dir_all(parent)?;
-        }
-        file::write_atomic(&self.path, toml::to_string_pretty(&self.record)?)
+        file::write_atomic(&self.path, toml::to_string_pretty(&record)?)
     }
 }
 
@@ -171,9 +172,10 @@ mod tests {
         let path = dir.path().join("bootstrap").join("pending.toml");
         let notifications = notified("/etc/app.conf", &["app", "worker"]);
 
-        let mut pending = Pending::begin(
+        let pending = Pending::begin(
             path.clone(),
             &notifications,
+            ["app", "worker"],
             ["app".to_string(), "worker".to_string()],
         );
         pending.applied("app");
@@ -194,21 +196,50 @@ mod tests {
     }
 
     #[test]
-    fn a_new_apply_replaces_the_record() {
+    fn a_new_apply_replaces_its_own_entries_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending.toml");
         Pending::begin(
             path.clone(),
-            &notified("/etc/a.conf", &["a"]),
-            ["a".to_string()],
+            &notified("/etc/a.conf", &["a", "other"]),
+            ["a", "other"],
+            ["a".to_string(), "other".to_string()],
         );
-        // the next apply replayed `a`, and found nothing to do for it
+        // the next apply, from a config without `other`, replayed `a` and
+        // found nothing to do for it
         let notifications = with_recorded(&path, &notified("/etc/b.conf", &["b"]));
         assert!(notifications.contains("a"));
-        Pending::begin(path.clone(), &notifications, ["b".to_string()]);
+        Pending::begin(path.clone(), &notifications, ["a", "b"], ["b".to_string()]);
         let replayed = with_recorded(&path, &ServiceNotifications::default());
         assert!(!replayed.contains("a"));
         assert!(replayed.contains("b"));
+        // another config's entry is kept
+        assert!(replayed.contains("other"));
+    }
+
+    #[test]
+    fn runs_at_the_same_time_keep_each_others_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.toml");
+        // run A is still waiting on `a` when run B records and applies `b`
+        let first = Pending::begin(
+            path.clone(),
+            &notified("/etc/a.conf", &["a"]),
+            ["a"],
+            ["a".to_string()],
+        );
+        let second = Pending::begin(
+            path.clone(),
+            &notified("/etc/b.conf", &["b"]),
+            ["b"],
+            ["b".to_string()],
+        );
+        second.applied("b");
+        let replayed = with_recorded(&path, &ServiceNotifications::default());
+        assert!(replayed.contains("a"));
+        assert!(!replayed.contains("b"));
+        first.applied("a");
+        assert!(!path.exists());
     }
 
     #[test]
