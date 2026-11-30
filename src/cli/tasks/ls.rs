@@ -203,15 +203,6 @@ impl TasksLs {
             .sorted_by(|a, b| self.sort(a, b))
             .collect::<Vec<Task>>();
 
-        let mut tasks = tasks;
-        // Without `--tag`, decide before the fetch: it needs only `global`, and a hidden global
-        // task whose remote file cannot be downloaded must not stop the project's listing.
-        let mut hidden_global = if self.tag.is_empty() {
-            self.drop_global_by_default(&mut tasks)
-        } else {
-            0
-        };
-
         // Resolve remote task files before any operation that may need them
         // always pass no_cache=false as the command doesn't take no-cache argument
         // MISE_TASK_REMOTE_NO_CACHE env var is still respected if set
@@ -224,14 +215,34 @@ impl TasksLs {
         } else {
             fetcher
         };
-        fetcher.fetch_tasks(&config, &mut tasks).await?;
-        // After the fetch, so a remote task's `#MISE tags` header counts.
-        if !self.tag.is_empty() {
-            tasks.retain(|t| t.has_any_tag(&self.tag));
-            // After the tag filter, so `--tag` falls back to global tasks when no project task
-            // has the tag.
-            hidden_global = self.drop_global_by_default(&mut tasks);
-        }
+        let mut hidden_global = 0;
+        let tasks = if self.hides_global_by_default() {
+            // The project's tasks are fetched and tag-filtered on their own, and the global ones
+            // only when none of them is left to show, so a hidden global task whose remote file
+            // cannot be downloaded never stops the project's listing.
+            let (globals, mut project): (Vec<Task>, Vec<Task>) =
+                tasks.into_iter().partition(|t| t.global);
+            fetcher.fetch_tasks(&config, &mut project).await?;
+            self.retain_tagged(&mut project);
+            if project.is_empty() {
+                let mut globals = globals;
+                fetcher.fetch_tasks(&config, &mut globals).await?;
+                self.retain_tagged(&mut globals);
+                globals
+            } else {
+                // Not fetched, so a tag from a remote file's header does not count here.
+                hidden_global = globals
+                    .iter()
+                    .filter(|t| self.tag.is_empty() || t.has_any_tag(&self.tag))
+                    .count();
+                project
+            }
+        } else {
+            let mut tasks = tasks;
+            fetcher.fetch_tasks(&config, &mut tasks).await?;
+            self.retain_tagged(&mut tasks);
+            tasks
+        };
 
         // Warn about non-executable files only when there are truly no tasks at all
         // (not just filtered out by --hidden/--local/--global)
@@ -275,23 +286,20 @@ impl TasksLs {
     /// Whether `task.ls_global = false` leaves global tasks out of this listing.
     ///
     /// A scope flag decides on its own, and completion and usage specs list every task the
-    /// shell can run. With no project task to show, such as outside a project, the global
-    /// tasks are listed anyway rather than an empty table.
-    /// Removes the global tasks `task.ls_global = false` hides, returning how many it removed.
-    fn drop_global_by_default(&self, tasks: &mut Vec<Task>) -> usize {
-        if !self.hides_global_by_default(tasks) {
-            return 0;
-        }
-        let before = tasks.len();
-        tasks.retain(|t| !t.global);
-        before - tasks.len()
-    }
-
-    fn hides_global_by_default(&self, tasks: &[Task]) -> bool {
+    /// shell can run. With no project task to show, such as outside a project, the caller lists
+    /// the global tasks anyway rather than an empty table.
+    fn hides_global_by_default(&self) -> bool {
         !Settings::get().task.ls_global
             && !(self.global || self.local || self.no_global || self.include_global)
             && !(self.complete || self.usage)
-            && tasks.iter().any(|t| !t.global)
+    }
+
+    /// Keeps the tasks `--tag` selects. Run it after the fetch, so a remote task's
+    /// `#MISE tags` header counts.
+    fn retain_tagged(&self, tasks: &mut Vec<Task>) {
+        if !self.tag.is_empty() {
+            tasks.retain(|t| t.has_any_tag(&self.tag));
+        }
     }
 
     fn display_name_only(&self, tasks: Vec<Task>) -> Result<()> {

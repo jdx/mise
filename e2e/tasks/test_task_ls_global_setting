@@ -84,3 +84,4 @@ task.ls_global = false
 file = "http://127.0.0.1:9/unreachable.sh"
 TOML
 assert "mise tasks ls" "localbuild"
+assert "mise tasks ls --tag build" "localbuild"
