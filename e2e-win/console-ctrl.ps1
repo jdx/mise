@@ -238,8 +238,21 @@ function Get-ProcessHandles([int[]]$ProcessIds) {
 # End processes saved by Get-ProcessHandles that are still running.
 function Stop-SavedProcesses($Processes) {
     foreach ($process in $Processes) {
-        if (-not $process.HasExited) {
-            try { $process.Kill() } catch { }
+        if ($process.HasExited) { continue }
+        try {
+            $process.Kill()
+            continue
+        } catch {
+            $killError = $_
+        }
+        # Our handle is still open, so the PID cannot have been reused yet; check the start time
+        # anyway before ending it by PID.
+        $current = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+        if ($current -and $current.StartTime -eq $process.StartTime) {
+            taskkill /F /PID $process.Id 2>&1 | Out-Null
+        }
+        if (-not $process.HasExited -and -not $process.WaitForExit(5000)) {
+            Write-Warning "could not end leftover process $($process.Id): $killError"
         }
     }
 }
