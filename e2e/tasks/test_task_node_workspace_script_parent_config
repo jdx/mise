@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+
+# An inferred workspace script in a package with no config of its own runs with the
+# config above it, while its tools still come from the package's idiomatic version
+# files and it still runs in the package.
+
+mise plugin install tiny
+mise settings set idiomatic_version_file_enable_tools tiny
+
+mkdir -p bin
+cat <<'SH' >bin/npm
+#!/bin/sh
+printf 'BAR=%s DIR=%s\n' "$BAR" "$(basename "$PWD")"
+rtx-tiny
+SH
+chmod +x bin/npm
+export PATH="$PWD/bin:$PATH"
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings]
+task.auto_infer = ["node"]
+TOML
+
+cat <<'JSON' >package.json
+{ "name": "root", "private": true, "workspaces": ["packages/*"] }
+JSON
+
+mkdir -p packages/lib
+cat <<'TOML' >packages/mise.toml
+[env]
+BAR = "from-packages"
+
+[task_config]
+dir = "{{ invalid"
+TOML
+cat <<'JSON' >packages/lib/package.json
+{ "name": "lib", "scripts": { "show": "rtx-tiny" } }
+JSON
+echo "1.0.1" >packages/lib/.tiny-version
+mise -C packages/lib install
+
+assert_contains "mise run //packages/lib:show" "BAR=from-packages DIR=lib"
+assert_contains "mise run //packages/lib:show" "v1.0.1"
+assert_contains "cd packages/lib && mise run show" "BAR=from-packages DIR=lib"
+assert_contains "cd packages/lib && mise run show" "v1.0.1"

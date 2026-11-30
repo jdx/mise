@@ -6840,14 +6840,11 @@ async fn inferred_workspace_tasks(
         })
         .map(|project| (project, monorepo_root.join(&project.root)))
         .collect::<Vec<_>>();
-    let project_cfs = futures_util::future::join_all(
-        projects
-            .iter()
-            .map(|(_, project_root)| {
-                inferred_project_config(config, &monorepo_root, project_root)
-            }),
-    )
-    .await;
+    let project_cfs =
+        futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
+            inferred_project_config(config, &monorepo_root, project_root)
+        }))
+        .await;
 
     for ((project, project_root), project_cf) in projects.into_iter().zip(project_cfs) {
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
@@ -6904,6 +6901,14 @@ async fn inferred_workspace_tasks(
             // description that a root task default supplied is config and still renders.
             let description =
                 (!inferred.description.is_empty()).then(|| std::mem::take(&mut task.description));
+            // A package script runs in its package. With no `dir` of its own, it must not take
+            // `task_config.dir` from the config above, which `Task::dir` would read only when
+            // that config is not the current project's. This comes before the
+            // `dir` check below, so a broken `task_config.dir` there cannot drop the script.
+            if task.dir.is_none() {
+                task.dir = Some(project_root.to_string_lossy().to_string());
+                task.dir_rendered = true;
+            }
             // `render` leaves a broken `dir` template raw, but an inferred task is not
             // user-authored, so drop it instead of failing later.
             let rendered = match task.render(config, &project_root).await {
@@ -6920,13 +6925,6 @@ async fn inferred_workspace_tasks(
             }
             if let Some(description) = description {
                 task.description = description;
-            }
-            // A package script runs in its package. With no `dir` of its own, it must not take
-            // `task_config.dir` from the config above, which `Task::dir` would read only when
-            // that config is not the current project's.
-            if task.dir.is_none() {
-                task.dir = Some(project_root.to_string_lossy().to_string());
-                task.dir_rendered = true;
             }
             tasks.push(task);
         }

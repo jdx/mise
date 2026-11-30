@@ -9,7 +9,7 @@ use crate::toolset::{Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 type EnvResolutionResult = (
@@ -156,7 +156,7 @@ impl TaskContextBuilder {
                 }
             }
 
-            let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
+            let task_dir = Self::hierarchy_dir(task, task_cf);
             trace!(
                 "Loading config hierarchy for monorepo task {} toolset from {}",
                 task.name,
@@ -211,6 +211,19 @@ impl TaskContextBuilder {
         }
     }
 
+    /// The directory a monorepo task's own config hierarchy is loaded from: its config's
+    /// directory or, when the task's root is inside it, that root. An imported workspace
+    /// script whose package has no config of its own runs with the config of a directory
+    /// above; its hierarchy still starts at the package, so the package's idiomatic version
+    /// files (`.nvmrc`, ...) select its tools.
+    fn hierarchy_dir<'a>(task: &'a Task, task_cf: &'a Arc<dyn ConfigFile>) -> &'a Path {
+        let cf_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
+        task.config_root
+            .as_deref()
+            .filter(|root| root.starts_with(cf_dir))
+            .unwrap_or(cf_dir)
+    }
+
     /// The env directives of a monorepo task's own config hierarchy, lowest precedence first:
     /// the variables its daemons export (`<NAME>_PORT`, ...), then each file's `[env]`, as
     /// `Config::load_env` orders them for the current project.
@@ -251,7 +264,7 @@ impl TaskContextBuilder {
         if !is_monorepo_task || task_runs_in_cwd {
             return Ok(None);
         }
-        let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
+        let task_dir = Self::hierarchy_dir(task, task_cf);
 
         trace!(
             "Loading config hierarchy for monorepo task {} from {}",
