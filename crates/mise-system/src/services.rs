@@ -418,6 +418,11 @@ pub fn plans_with_notifications(
     requests: &[ServiceRequest],
     notifications: &ServiceNotifications,
 ) -> Vec<ResourcePlan> {
+    // a reload an earlier apply did not make is still pending
+    let notifications = &crate::pending_reloads::with_recorded(
+        &crate::pending_reloads::default_path(),
+        notifications,
+    );
     requests
         .iter()
         .map(|request| request.plan_with_change(notifications.change_for(request)))
@@ -434,8 +439,14 @@ pub fn apply_with_notifications(
     dry_run: bool,
     yes: bool,
 ) -> Result<GatedServices> {
+    // a reload an earlier apply did not make is asked for again: the file
+    // that notified it already matches, so it notifies nothing now
+    let pending_path = crate::pending_reloads::default_path();
+    let notifications = &crate::pending_reloads::with_recorded(&pending_path, notifications);
     let mut actions = vec![];
     let mut unknown = vec![];
+    // the entries notified for each unit, by manager and unit
+    let mut notified: IndexMap<(bool, String), Vec<String>> = IndexMap::new();
     // the check each action waits for, by manager and unit, with the entry
     // that set it
     let mut gates: IndexMap<(bool, String), (String, crate::restart_gate::RestartWhen)> =
@@ -463,6 +474,12 @@ pub fn apply_with_notifications(
                     );
                 }
                 gates.insert(key, (request.name.clone(), check.clone()));
+            }
+            if action.notified {
+                notified
+                    .entry((action.user, action.unit.clone()))
+                    .or_default()
+                    .push(request.name.clone());
             }
             actions.push(action);
         }
@@ -503,6 +520,24 @@ pub fn apply_with_notifications(
         }
         return Ok(GatedServices::default());
     }
+    // Written down before anything changes, so that a reload this run does
+    // not make, for whatever reason, is made by a later one.
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::pending_reloads::Pending::begin(
+            pending_path,
+            notifications,
+            notified.values().flatten().cloned(),
+        ),
+    ));
+    let mark_applied = {
+        let pending = pending.clone();
+        move |key: &(bool, String)| {
+            let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
+            for name in notified.get(key).into_iter().flatten() {
+                pending.applied(name);
+            }
+        }
+    };
     if actions.is_empty() {
         info!("services: already converged");
         return Ok(GatedServices::default());
@@ -542,23 +577,36 @@ pub fn apply_with_notifications(
     let gated = if gated.is_empty() {
         GatedServices::default()
     } else {
+        let mark_applied = mark_applied.clone();
         GatedServices {
             wait: Some(Box::new(move || {
                 crate::restart_gate::apply_when_ready_blocking(
                     "services",
                     gated,
                     false,
-                    |action| apply_now(vec![action]),
+                    |action| {
+                        let key = (action.user, action.unit.clone());
+                        apply_now(vec![action])?;
+                        mark_applied(&key);
+                        Ok(())
+                    },
                 )?;
                 Ok(())
             })),
         }
     };
     if !actions.is_empty() {
+        let keys = actions
+            .iter()
+            .map(|action| (action.user, action.unit.clone()))
+            .collect::<Vec<_>>();
         if let Err(err) = apply_now(actions) {
-            // a gated restart that a managed file's `notify` asked for is not
-            // asked for again by a later run, so it is still applied
+            // the gated services are still applied now, rather than left for
+            // a later run to replay
             return gated.wait_after(Err(err));
+        }
+        for key in &keys {
+            mark_applied(key);
         }
         info!("services: applied changes");
     }

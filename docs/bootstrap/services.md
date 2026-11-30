@@ -411,11 +411,11 @@ started, and the service times out.
 services, and existing user units), in
 [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html) services (not
 timers), and in [`[bootstrap.macos.launchd.agents]` and
-`.daemons`](/bootstrap/launchd.html). A system service that a managed file
-[notifies](/bootstrap/files.html#restart-a-service-after-a-change) is reloaded
-only in the run that changed the file: if its check times out with
-`on_timeout = "skip"`, a later run does not reload it, so reload it yourself
-with `systemctl reload-or-restart`.
+`.daemons`](/bootstrap/launchd.html). When a system service that a managed file
+[notifies](/bootstrap/files.html#restart-a-service-after-a-change) is not
+reloaded in that run, because its check timed out with `on_timeout = "skip"` or
+`"fail"`, or applying it failed, mise keeps the reload pending and the next
+apply makes it, even though the file no longer changes.
 
 ## How configs combine
 
