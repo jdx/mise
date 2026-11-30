@@ -305,7 +305,7 @@ fn interrupt_code_of(error: &eyre::Report) -> Option<i32> {
 static INTERRUPT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Stop the run: no host or `pre-*` hook starts after this.
-fn note_interrupt(code: i32) {
+pub(crate) fn note_interrupt(code: i32) {
     use std::sync::atomic::Ordering;
     let _ = INTERRUPT_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
     mise_util::cancel::note_signal();

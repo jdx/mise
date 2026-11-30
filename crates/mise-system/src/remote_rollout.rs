@@ -349,6 +349,12 @@ pub async fn wait_healthy(
         }
     })
     .await
+    // the wrapper says 130 for a run already cancelled when it starts; a hook
+    // that cancelled it recorded its own code, which the run ends with
+    .map_err(|error| match mise_util::exit::requested_exit_code(&error) {
+        Some(130) => mise_util::exit::request(crate::remote_hooks::interrupt_code()),
+        _ => error,
+    })
 }
 
 /// Resolves once the run is cancelled, even by a flag no signal came with.
@@ -499,14 +505,42 @@ async fn attempt_once(
     };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let ((), (), status) = tokio::try_join!(
-        output_tail(stdout, &tails.stdout),
-        output_tail(stderr, &tails.stderr),
-        child.wait()
-    )?;
+    // read while the shell runs, so a full pipe never blocks it
+    let drain = async {
+        tokio::try_join!(
+            output_tail(stdout, &tails.stdout),
+            output_tail(stderr, &tails.stderr)
+        )
+        .map(|_| ())
+    };
+    tokio::pin!(drain);
+    let mut drained = false;
+    let status = loop {
+        tokio::select! {
+            result = &mut drain, if !drained => {
+                result?;
+                drained = true;
+            }
+            status = child.wait() => break status?,
+        }
+    };
     tree.disarm();
-    Ok((!status.success()).then(|| status.to_string()))
+    if status.success() {
+        // what it started may hold the pipes open, but the verdict is in
+        return Ok(None);
+    }
+    if !drained {
+        // the output is only for the error: take what arrives soon
+        if let Ok(Err(error)) = tokio::time::timeout(PIPE_GRACE, &mut drain).await {
+            debug!("{}: reading the health check output: {error}", host.name);
+        }
+    }
+    Ok(Some(status.to_string()))
 }
+
+/// How long a failed check's output is still read once its shell exited: a
+/// process it left running may keep the pipes open.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 /// Ends a local check's process tree when an attempt is dropped before its
 /// shell exits (a timeout, an interrupt).
@@ -534,19 +568,14 @@ impl TreeKill {
         let (Some(pid), Some(handle)) = (child.id(), child.raw_handle()) else {
             return Ok(Self::default());
         };
+        // A check that could outlive its timeout is not run: an error drops
+        // the suspended `child`, which kills it (`kill_on_drop`).
         // SAFETY: `child` owns `handle`, which stays open for the call.
-        let job = match Job::tracking().and_then(|job| unsafe { job.assign(handle) }.map(|()| job))
-        {
-            Ok(job) => Some(job),
-            // it may already be in a job that forbids nesting: it runs outside
-            Err(error) => {
-                debug!("health check not tracked in a job: {error:#}");
-                None
-            }
-        };
-        // a failure drops `child`, which kills it (`kill_on_drop`)
+        let job = Job::tracking()
+            .and_then(|job| unsafe { job.assign(handle) }.map(|()| job))
+            .map_err(|error| eyre!("could not track the health check's processes: {error:#}"))?;
         resume(pid)?;
-        Ok(Self { job })
+        Ok(Self { job: Some(job) })
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -1025,6 +1054,47 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(mise_util::exit::requested_exit_code(&error), Some(130));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A run a hook cancelled before the check starts ends with the hook's code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_after_a_hook_cancelled_the_run_keeps_its_code() {
+        use crate::remote_hooks::tests::run::{TURN, reset_interrupt};
+        let _turn = TURN.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command: "true".into(),
+            timeout: Duration::from_secs(60),
+            interval: Duration::from_secs(60),
+        };
+        crate::remote_hooks::note_interrupt(143);
+        let result = wait_healthy(&host, &check, 10, true).await;
+        reset_interrupt();
+        let error = result.unwrap_err();
+        assert_eq!(mise_util::exit::requested_exit_code(&error), Some(143));
+    }
+
+    /// A pass counts even while something the check started holds its output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pass_does_not_wait_for_inherited_pipes() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command: "sleep 5 & exit 0".into(),
+            timeout: Duration::from_millis(500),
+            interval: Duration::from_millis(100),
+        };
+        let started = Instant::now();
+        wait_healthy(&host, &check, 10, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
