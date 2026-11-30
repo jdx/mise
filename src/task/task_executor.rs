@@ -50,7 +50,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -484,9 +484,7 @@ fn strip_inherited_report_file(
     }
 }
 
-fn record_failed_task(failed: &FailedTasks, mut task: Task, status: Option<i32>) -> bool {
-    // Kept until the run ends, so it must not keep a parallel script's directories alive.
-    task.parallel_parent.release_shared();
+fn record_failed_task(failed: &FailedTasks, task: Task, status: Option<i32>) -> bool {
     let mut failed = failed.lock().unwrap();
     let was_stopping = !failed.is_empty();
     failed.push((task, status.or(Some(1))));
@@ -1375,11 +1373,21 @@ impl TaskExecutor {
         let sandbox_tmp = if !task_cache_sandbox::enforced(task) {
             None
         } else if parallel_script {
-            task.parallel_parent.sandbox_tmp.clone()
+            match task.parallel_parent.sandbox_tmp.as_ref().map(Weak::upgrade) {
+                Some(Some(dir)) => Some(dir),
+                // The task has already stopped waiting for its scripts.
+                _ => return Err(crate::errors::Error::TaskSequenceAborted.into()),
+            }
         } else {
             Some(Arc::new(tempfile::tempdir()?))
         };
-        let _parallel_output_dirs = task.parallel_parent.created_output_dirs.clone();
+        let _parallel_output_dirs = match &task.parallel_parent.created_output_dirs {
+            Some(dirs) => Some(
+                dirs.upgrade()
+                    .ok_or(crate::errors::Error::TaskSequenceAborted)?,
+            ),
+            None => None,
+        };
         let exec_ctx = TaskExecContext {
             task,
             env: &env,
@@ -1754,11 +1762,14 @@ impl TaskExecutor {
                     };
                     let parallel_parent = crate::task::ParallelParent {
                         dependency_outputs,
-                        sandbox_tmp: exec.sandbox_tmp.cloned(),
-                        created_output_dirs,
-                        output_sink: exec.output_capture.cloned().map(|capture| {
+                        sandbox_tmp: exec.sandbox_tmp.map(Arc::downgrade),
+                        created_output_dirs: created_output_dirs.as_ref().map(Arc::downgrade),
+                        output_sink: exec.output_capture.map(|capture| {
+                            let capture = Arc::downgrade(capture);
                             crate::task::ParallelOutputSink(Arc::new(move |output| {
-                                capture.lock().unwrap().extend(output)
+                                if let Some(capture) = capture.upgrade() {
+                                    capture.lock().unwrap().extend(output);
+                                }
                             }))
                         }),
                         source_baseline,

@@ -23,8 +23,8 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
+use std::sync::{Arc, Weak};
 use std::{ffi, fmt, path};
 use xx::regex;
 
@@ -98,8 +98,6 @@ pub enum TaskRunPhase {
     Script,
 }
 
-/// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
-/// of itself.
 /// Takes the output a `{ parallel = [...] }` script printed, for its task's cache entry.
 #[derive(Clone)]
 pub(crate) struct ParallelOutputSink(
@@ -112,33 +110,29 @@ impl std::fmt::Debug for ParallelOutputSink {
     }
 }
 
+/// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
+/// of itself.
+///
+/// The task owns its temp and output directories. A script holds them only while it runs,
+/// by upgrading these references, so they outlive a script still running when a failing one
+/// makes the task return early, and copies of the script kept for output keep nothing alive.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParallelParent {
     /// The outputs of the task's cached dependencies, which the script's cache sandbox lets it
     /// read. The script has no dependencies of its own to find them from.
     pub dependency_outputs: Vec<PathBuf>,
     /// Under `cache.sandbox`, the task's temp directory, which the script gets as `TMPDIR` so
-    /// it shares files with the task's other run entries. Shared, so that it outlives a script
-    /// still running when a failing one makes the task return early.
-    pub sandbox_tmp: Option<Arc<tempfile::TempDir>>,
-    /// Under `cache.sandbox`, the output directories the task created for its scripts. Shared
-    /// for the same reason: the empty ones are removed once the last script lets go of them.
-    pub created_output_dirs: Option<Arc<task_cache_sandbox::CreatedDirs>>,
+    /// it shares files with the task's other run entries.
+    pub sandbox_tmp: Option<Weak<tempfile::TempDir>>,
+    /// Under `cache.sandbox`, the output directories the task created for its scripts. The
+    /// empty ones are removed once the task and every running script have let go of them.
+    pub created_output_dirs: Option<Weak<task_cache_sandbox::CreatedDirs>>,
     /// When the task's run is cached, adds what the script printed to the task's cache entry,
     /// so that a cache hit replays it too.
     pub output_sink: Option<ParallelOutputSink>,
     /// The task's source baseline, which `task_source_files(only_changed=true)` measures
     /// against. The script writes none of its own: the task's is advanced when it succeeds.
     pub source_baseline: Option<PathBuf>,
-}
-
-impl ParallelParent {
-    /// Lets go of what it shares with the task, for a copy of the script kept after it ends.
-    pub(crate) fn release_shared(&mut self) {
-        self.sandbox_tmp = None;
-        self.created_output_dirs = None;
-        self.output_sink = None;
-    }
 }
 
 pub(crate) struct ResolvedTaskDependencies {
