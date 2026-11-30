@@ -76,3 +76,7 @@ assert_contains "mise tasks validate" "validated successfully"
 # under --continue-on-error a failing script still fails its task, which stops there
 assert_fail "mise run --continue-on-error fail"
 assert_not_contains "mise run --continue-on-error fail 2>&1 || true" "after"
+
+# skipping the configured task named like a script does not skip the script
+assert_contains "MISE_TASK_SKIP=collide#1 mise run collide" "from-script"
+assert_not_contains "MISE_TASK_SKIP=collide#1 mise run collide" "from-real-task"

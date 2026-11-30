@@ -881,7 +881,7 @@ impl TaskExecutor {
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
         Self::check_interruption(allow_during_interruption)?;
-        if Settings::get().task.skip.contains(&task.name) {
+        if task.skipped_by_setting() {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "skipping task");
             }
@@ -3326,7 +3326,7 @@ impl TaskExecutor {
     pub async fn preflight_task_usage(&self, config: &Arc<Config>, task: &Task) -> Result<()> {
         // A task `task.skip` names does not run, so nothing about it can stop the run, nor is its
         // script read.
-        if Settings::get().task.skip.contains(&task.name) || task.should_bypass_usage_parser() {
+        if task.skipped_by_setting() || task.should_bypass_usage_parser() {
             return Ok(());
         }
 
