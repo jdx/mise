@@ -239,27 +239,28 @@ Unloading stops the agent's running process.
 
 ## Reference
 
-| Key                       | plist key                                | Notes                                                                      |
-| ------------------------- | ---------------------------------------- | -------------------------------------------------------------------------- |
-| `program`                 | `ProgramArguments[0]`                    | Required; `~` expanded                                                     |
-| `args`                    | `ProgramArguments[1..]`                  | Passed as written                                                          |
-| `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                          |
-| `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                     |
-| `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                             |
-| `start_interval`          | `StartInterval`                          | Seconds                                                                    |
-| `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`  |
-| `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                               |
-| `launch_events`           | `LaunchEvents`                           | Tables keyed by stream and event name; properties keep their original case |
-| `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                           |
-| `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                     |
-| `nice`                    | `Nice`                                   | -20 to 20                                                                  |
-| `soft_resource_limits`    | `SoftResourceLimits`                     | Table of `number_of_files`, `stack`, `core`, ...; see above                |
-| `hard_resource_limits`    | `HardResourceLimits`                     | Same keys; each soft limit must not exceed its hard limit                  |
-| `environment`             | `EnvironmentVariables`                   | Table of variables                                                         |
-| `working_directory`       | `WorkingDirectory`                       | `~` expanded                                                               |
-| `stdout_path`             | `StandardOutPath`                        | `~` expanded                                                               |
-| `stderr_path`             | `StandardErrorPath`                      | `~` expanded                                                               |
-| `kickstart`               | Not written to the plist                 | Run `launchctl kickstart` after loading                                    |
+| Key                       | plist key                                | Notes                                                                                                                               |
+| ------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `program`                 | `ProgramArguments[0]`                    | Required; `~` expanded                                                                                                              |
+| `args`                    | `ProgramArguments[1..]`                  | Passed as written                                                                                                                   |
+| `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                                                                                   |
+| `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                                                                              |
+| `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                                                                                      |
+| `start_interval`          | `StartInterval`                          | Seconds                                                                                                                             |
+| `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`                                                           |
+| `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                                                                                        |
+| `launch_events`           | `LaunchEvents`                           | Tables keyed by stream and event name; properties keep their original case                                                          |
+| `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                                                                                    |
+| `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                                                                              |
+| `nice`                    | `Nice`                                   | -20 to 20                                                                                                                           |
+| `soft_resource_limits`    | `SoftResourceLimits`                     | Table of `number_of_files`, `stack`, `core`, ...; see above                                                                         |
+| `hard_resource_limits`    | `HardResourceLimits`                     | Same keys; each soft limit must not exceed its hard limit                                                                           |
+| `environment`             | `EnvironmentVariables`                   | Table of variables                                                                                                                  |
+| `working_directory`       | `WorkingDirectory`                       | `~` expanded                                                                                                                        |
+| `stdout_path`             | `StandardOutPath`                        | `~` expanded                                                                                                                        |
+| `stderr_path`             | `StandardErrorPath`                      | `~` expanded                                                                                                                        |
+| `kickstart`               | Not written to the plist                 | Run `launchctl kickstart` after loading                                                                                             |
+| `restart_when`            | Not written to the plist                 | A check that must pass before mise reloads a running job; see [Restart only when it is safe](/bootstrap/services.html#restart-when) |
 
 Agent names may contain letters, numbers, `.`, `_`, and `-`. Each agent's label
 is `dev.mise.<name>`.
@@ -336,7 +337,9 @@ writes the plist, and loads it again. If a run stops partway, the daemon is
 left unloaded, and the next run loads it. An unloaded daemon is enabled with
 `launchctl enable` and loaded with `launchctl bootstrap`, and
 `kickstart = true` runs `launchctl kickstart` after that. Unloading stops the
-daemon's running process.
+daemon's running process. To wait until it has nothing in progress, such as a
+CI runner between jobs, set
+[`restart_when`](/bootstrap/services.html#restart-when).
 
 ### Who it runs as
 

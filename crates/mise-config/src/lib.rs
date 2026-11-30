@@ -38,6 +38,7 @@ pub mod packages;
 pub mod remote;
 pub mod repeat;
 pub mod repos;
+pub mod restart_when;
 pub mod schema;
 pub mod secrets;
 pub mod services_common;

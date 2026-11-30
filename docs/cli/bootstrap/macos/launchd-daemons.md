@@ -22,7 +22,7 @@ change. A loaded daemon whose plist matches is left alone.
 
 ## Subcommands
 
-- [`mise bootstrap macos launchd-daemons apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/macos/launchd-daemons/apply.html)
+- [`mise bootstrap macos launchd-daemons apply [FLAGS]`](/cli/bootstrap/macos/launchd-daemons/apply.html)
 - [`mise bootstrap macos launchd-daemons status [-J --json] [--missing]`](/cli/bootstrap/macos/launchd-daemons/status.html)
 
 <!-- generated reference navigation -->

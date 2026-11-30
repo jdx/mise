@@ -370,10 +370,17 @@ Notifications run only after a change succeeds. `mise bootstrap` collects them
 from both file phases and runs them in its services step.
 `mise bootstrap files apply` runs them right after its own changes; it also
 offers any other pending changes to declared system services, behind a separate
-prompt that `--yes` answers. `mise bootstrap services apply` does not run
-notifications, because it makes no file changes to react to.
-`mise bootstrap status` and `mise bootstrap plan` show the reloads and restarts
-that pending file changes would cause.
+prompt that `--yes` answers. `mise bootstrap services apply` makes no file
+changes, so it has no new notifications to run.
+
+A reload or restart that a notification asked for stays pending until it is
+made. If a run does not make it, because the service's
+[`restart_when`](/bootstrap/services.html#restart-when) check timed out,
+applying it failed, or the run stopped, mise records it in its state directory,
+and the next `mise bootstrap`, `mise bootstrap files apply`, or
+`mise bootstrap services apply` makes it, even though the file no longer
+changes. `mise bootstrap status` and `mise bootstrap plan` show the reloads and
+restarts that pending file changes, and pending notifications, would cause.
 
 ## How configs combine
 

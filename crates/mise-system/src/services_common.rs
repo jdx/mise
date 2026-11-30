@@ -51,6 +51,52 @@ impl ServiceNotifications {
     }
 }
 
+/// System service changes that wait for their `restart_when` check, which
+/// applying system services hands back instead of waiting for. Call
+/// [`GatedServices::wait`] once the changes that need no check, user services
+/// included, are applied, so that a busy system service holds none of them up.
+#[must_use = "the gated system services are applied only by `wait`"]
+#[derive(Default)]
+pub struct GatedServices {
+    pub(crate) wait: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+}
+
+impl GatedServices {
+    /// Wait for each gated service's check and apply it once its check
+    /// passes. Fails after the others when a check with `on_timeout = "fail"`
+    /// times out.
+    pub fn wait(self) -> Result<()> {
+        self.wait.map_or(Ok(()), |wait| wait())
+    }
+
+    /// Wait for the gated services as [`wait`](Self::wait) does, after
+    /// `before`, the user services, was applied, and return `before`'s error
+    /// first. The gated services are waited for even when `before` failed:
+    /// a restart that a managed file's `notify` asked for is not asked for
+    /// again by a later run. A failure is reported as soon as it happens, so
+    /// the wait does not hide it.
+    pub fn wait_after<T>(self, before: Result<T>) -> Result<T> {
+        let Some(wait) = self.wait else {
+            return before;
+        };
+        if let Err(err) = &before {
+            warn!(
+                "services: {err:#}; system services that wait for restart_when are applied first, \
+                 then this error is reported"
+            );
+        }
+        let waited = wait();
+        match (before, waited) {
+            (Ok(value), waited) => waited.map(|()| value),
+            (Err(err), Ok(())) => Err(err),
+            (Err(err), Err(waited)) => {
+                warn!("{waited:#}");
+                Err(err)
+            }
+        }
+    }
+}
+
 /// The system-scope entries of `[bootstrap.services]`, validated: fields that
 /// only apply to user services are rejected here so a typo in `scope` cannot
 /// silently turn a user service into a lookup of a system unit.

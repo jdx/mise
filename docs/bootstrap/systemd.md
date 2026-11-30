@@ -323,11 +323,12 @@ BusName=com.example.MyService
 
 `[Install]` and mise keys:
 
-| Key         | Effect                                                                                                                             |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `wanted_by` | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it |
-| `start`     | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                          |
-| `state`     | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                               |
+| Key            | Effect                                                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wanted_by`    | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it                             |
+| `start`        | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                                                      |
+| `restart_when` | A check that must pass before mise restarts or stops the active unit; services only. See [Restart only when it is safe](/bootstrap/services.html#restart-when) |
+| `state`        | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                                                           |
 
 Unit names may contain letters, numbers, `.`, `_`, `-`, and `@`.
 

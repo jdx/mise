@@ -185,6 +185,17 @@ pub(crate) struct Bootstrap {
     #[usage(long)]
     force_dotfiles: bool,
 
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    ///
+    /// A service entry with `restart_when` is restarted or stopped only once
+    /// its check exits 0, such as one that says it has no work in progress.
+    /// With this flag, a service that this run has to restart or stop is
+    /// changed right away, interrupting whatever the check waits for. A
+    /// service that needs no change is not restarted. See
+    /// https://mise.jdx.dev/bootstrap/services.html#restart-when.
+    #[usage(long)]
+    force_restart: bool,
+
     /// Remove files that dotfile groups deployed but no active entry deploys
     /// now
     ///
@@ -1349,6 +1360,10 @@ struct BootstrapServicesApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Uninstall a user-scope service
@@ -1597,6 +1612,10 @@ struct BootstrapRemote {
     /// Overwrite files on each target that conflict with whole-file dotfile entries
     #[usage(long)]
     force_dotfiles: bool,
+
+    /// Skip `restart_when` checks on each target: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
 
     /// SSH destination that is not in the inventory (`[user@]host`); repeat for more
     #[usage(long, value_name = "[USER@]HOST")]
@@ -2459,6 +2478,10 @@ struct BootstrapLaunchdApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured LaunchAgents
@@ -2503,6 +2526,10 @@ struct BootstrapLaunchdDaemonsApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured LaunchDaemons
@@ -2566,6 +2593,10 @@ struct BootstrapSystemdApply {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+
+    /// Skip `restart_when` checks: restart services that need it without waiting
+    #[usage(long)]
+    force_restart: bool,
 }
 
 /// Show the state of the configured systemd user units
@@ -2689,6 +2720,7 @@ impl Bootstrap {
     }
 
     pub(crate) async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         // Dotfiles subcommands handle their own notices; in particular,
         // a background watcher must leave them for a foreground command.
         let deliver_notices = self.command.is_none();
@@ -3171,12 +3203,13 @@ impl Bootstrap {
         }
 
         if let Some(services) = &mut managed_services {
+            let mut gated_services = system::services::GatedServices::default();
             system::services::inspect_requests(services);
             if services.is_empty() {
                 debug!("bootstrap: no [bootstrap.services] configured");
             } else {
                 info!("bootstrap: system services");
-                system::services::apply_with_notifications(
+                gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
                     self.dry_run,
@@ -3188,7 +3221,11 @@ impl Bootstrap {
                 .filter(|request| !request.requires_tools)
                 .cloned()
                 .collect::<Vec<_>>();
-            apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            // System services that wait for `restart_when` are applied after
+            // the user services, so that a busy one holds none of them up.
+            let user =
+                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await;
+            gated_services.wait_after(user)?;
         } else {
             debug!("bootstrap: services skipped");
         }
@@ -3729,6 +3766,9 @@ impl Bootstrap {
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::Final)
                 .await?;
+        }
+        for held in system::restart_gate::take_held() {
+            follow_up.add_skipped(held);
         }
         follow_up.print()?;
         if let Some(err) = host_check_error {
@@ -5210,7 +5250,8 @@ impl BootstrapFilesApply {
                 &report.notified_services,
                 self.dry_run,
                 self.yes,
-            )?;
+            )?
+            .wait()?;
         }
         Ok(())
     }
@@ -5333,6 +5374,7 @@ impl BootstrapServicesRemove {
 
 impl BootstrapServicesApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap("bootstrap services apply", self.dry_run, self.run_inner()).await
     }
 
@@ -5340,8 +5382,11 @@ impl BootstrapServicesApply {
         let config = Config::get().await?;
         let requests = system::services::requests_from_config(&config)?;
         let user_requests = system::user_services::requests_from_config(&config)?;
-        system::services::apply(&requests, self.dry_run, self.yes)?;
-        apply_user_services(&user_requests, self.dry_run, self.yes, None).await
+        let gated = system::services::apply(&requests, self.dry_run, self.yes)?;
+        // System services that wait for `restart_when` are applied after the
+        // user services, so that a busy one holds none of them up.
+        let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
+        gated.wait_after(user)
     }
 }
 
@@ -5678,6 +5723,7 @@ impl BootstrapRemote {
             update: self.update,
             prompt_secrets: self.prompt_secrets,
             force_dotfiles: self.force_dotfiles,
+            force_restart: self.force_restart,
             skip: self
                 .skip
                 .iter()
@@ -6083,6 +6129,7 @@ impl BootstrapRemote {
             exclude,
             fail_fast,
             force_dotfiles,
+            force_restart,
             host,
             identity_file,
             dry_run,
@@ -6131,6 +6178,7 @@ impl BootstrapRemote {
             ("--exclude", !exclude.is_empty()),
             ("--fail-fast", *fail_fast),
             ("--force-dotfiles", *force_dotfiles),
+            ("--force-restart", *force_restart),
             ("--host", !host.is_empty()),
             ("--identity-file", identity_file.is_some()),
             ("--dry-run", *dry_run),
@@ -8384,6 +8432,7 @@ impl BootstrapLaunchdCompat {
 
 impl BootstrapLaunchdApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap macos launchd-agents apply",
             self.dry_run,
@@ -8496,6 +8545,7 @@ impl BootstrapLaunchdDaemons {
 
 impl BootstrapLaunchdDaemonsApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap macos launchd-daemons apply",
             self.dry_run,
@@ -8622,6 +8672,7 @@ impl BootstrapSystemdCompat {
 
 impl BootstrapSystemdApply {
     async fn run(self) -> Result<()> {
+        system::restart_gate::set_force(self.force_restart);
         OperationScope::wrap(
             "bootstrap linux systemd-units apply",
             self.dry_run,

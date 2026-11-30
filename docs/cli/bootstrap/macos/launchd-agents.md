@@ -23,7 +23,7 @@ with `scope = "user"`.
 
 ## Subcommands
 
-- [`mise bootstrap macos launchd-agents apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/macos/launchd-agents/apply.html)
+- [`mise bootstrap macos launchd-agents apply [FLAGS]`](/cli/bootstrap/macos/launchd-agents/apply.html)
 - [`mise bootstrap macos launchd-agents status [-J --json] [--missing]`](/cli/bootstrap/macos/launchd-agents/status.html)
 
 <!-- generated reference navigation -->

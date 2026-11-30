@@ -102,6 +102,8 @@ pub use packages::options::{
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod pending_reloads;
 pub mod pull;
 pub mod remote;
 pub mod remote_exec;
@@ -114,6 +116,7 @@ pub mod remote_sudo;
 pub mod repeat;
 pub mod repos;
 pub mod resources;
+pub mod restart_gate;
 pub(crate) mod scheduled_tasks;
 pub mod secrets;
 pub mod service_exec;

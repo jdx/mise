@@ -542,6 +542,16 @@ async fn mutate_repos(
     Ok(())
 }
 
+/// The entries of `list` that were applied: those a timed-out `restart_when`
+/// check did not leave as they were. `None` when there are none.
+fn applied_list(list: Vec<String>, outcome: &system::restart_gate::Outcome) -> Option<String> {
+    let applied = list
+        .into_iter()
+        .filter(|entry| !outcome.held.contains(entry))
+        .collect::<Vec<_>>();
+    (!applied.is_empty()).then(|| applied.join(", "))
+}
+
 /// Apply `[bootstrap.macos.launchd.agents]` entries that are missing, changed,
 /// or not loaded. Inert off-macOS.
 pub(crate) async fn apply_launchd(
@@ -593,9 +603,9 @@ pub(crate) async fn apply_launchd_with_report(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    launchd::apply(&targets, dry_run).await?;
-    if !dry_run {
-        info!("launchd: installed/loaded {}", list.join(", "));
+    let outcome = launchd::apply(&targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("launchd: installed/loaded {list}");
     }
     Ok(BootstrapApplyReport {
         needs_follow_up: false,
@@ -661,9 +671,9 @@ pub(crate) async fn apply_launchd_daemons_with_report(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    launchd_daemons::apply(targets, dry_run).await?;
-    if !dry_run {
-        info!("launchd: installed/loaded daemons {}", list.join(", "));
+    let outcome = launchd_daemons::apply(targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("launchd: installed/loaded daemons {list}");
     }
     Ok(BootstrapApplyReport::default())
 }
@@ -719,9 +729,9 @@ pub(crate) async fn apply_systemd_with_report(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    systemd::apply(&targets, dry_run).await?;
-    if !dry_run {
-        info!("systemd: applied {}", list.join(", "));
+    let outcome = systemd::apply(&targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("systemd: applied {list}");
     }
     Ok(BootstrapApplyReport {
         needs_follow_up: false,

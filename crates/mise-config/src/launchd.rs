@@ -82,6 +82,9 @@ pub struct LaunchdTomlConfig {
     /// run `launchctl kickstart` after loading the job
     #[serde(default)]
     pub kickstart: bool,
+    /// hold a reload of the loaded job until a check passes
+    #[serde(default)]
+    pub restart_when: Option<crate::restart_when::RestartWhenTomlConfig>,
 }
 
 /// macOS LaunchDaemon written to /Library/LaunchDaemons/dev.mise.<name>.plist (root:wheel, 0644) and loaded into the system domain; it runs at boot without a login

@@ -23,7 +23,7 @@ on macOS and Windows, use `[bootstrap.services]`.
 
 ## Subcommands
 
-- [`mise bootstrap linux systemd-units apply [-n --dry-run] [-y --yes]`](/cli/bootstrap/linux/systemd-units/apply.html)
+- [`mise bootstrap linux systemd-units apply [FLAGS]`](/cli/bootstrap/linux/systemd-units/apply.html)
 - [`mise bootstrap linux systemd-units status [-J --json] [--missing]`](/cli/bootstrap/linux/systemd-units/status.html)
 
 <!-- generated reference navigation -->

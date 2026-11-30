@@ -22,6 +22,8 @@ pub struct ServiceRequest {
     /// system manager.
     pub user: bool,
     pub origin: Option<ResourceOrigin>,
+    /// Holds a reload, restart, or stop of the active unit until this check passes.
+    pub restart_when: Option<crate::restart_gate::RestartWhen>,
     inspection: Option<ServiceInspection>,
 }
 
@@ -141,6 +143,10 @@ impl ServiceRequest {
         if config.masked && config.enabled {
             bail!("bootstrap service '{name}' cannot be both masked and enabled");
         }
+        let restart_when = crate::restart_gate::RestartWhen::from_toml(
+            &format!("bootstrap service '{name}'"),
+            config.restart_when,
+        )?;
         Ok(Self {
             name,
             unit,
@@ -150,6 +156,7 @@ impl ServiceRequest {
             on_change: config.on_change,
             user,
             origin,
+            restart_when,
             inspection: None,
         })
     }
@@ -231,6 +238,19 @@ impl ServiceRequest {
         {
             plan.action = ResourceAction::Update;
         }
+        // only an action that interrupts the active unit waits, not one that
+        // only enables or disables it
+        if let Some(check) = &self.restart_when
+            && plan.action == ResourceAction::Update
+            && self
+                .action(change)
+                .ok()
+                .flatten()
+                .is_some_and(|action| action.interrupts())
+        {
+            plan.desired
+                .push_str(&format!("; a restart waits {}", check.describe()));
+        }
         plan
     }
 
@@ -304,6 +324,7 @@ impl ServiceRequest {
             on_change: action.on_change,
             user: action.user,
             origin: None,
+            restart_when: None,
             inspection: None,
         }
     }
@@ -348,19 +369,24 @@ impl ServiceRequest {
     }
 
     fn commands_after_reload(&self, notified: bool) -> Result<Vec<Vec<String>>> {
+        Ok(self
+            .action_after_reload(notified)?
+            .map(|action| action.commands())
+            .unwrap_or_default())
+    }
+
+    /// The action for this unit as `daemon-reload` left it.
+    fn action_after_reload(&self, notified: bool) -> Result<Option<ServiceAction>> {
         if self.plan().action == ResourceAction::Unknown {
             bail!(
                 "refusing unsafe change to bootstrap service '{}'; current state remains unknown after systemctl daemon-reload",
                 self.name
             );
         }
-        Ok(self
-            .action(ServiceChange {
-                notified,
-                provides_unit: false,
-            })?
-            .map(|action| action.commands())
-            .unwrap_or_default())
+        self.action(ServiceChange {
+            notified,
+            provides_unit: false,
+        })
     }
 }
 
@@ -392,13 +418,18 @@ pub fn plans_with_notifications(
     requests: &[ServiceRequest],
     notifications: &ServiceNotifications,
 ) -> Vec<ResourcePlan> {
+    // a reload an earlier apply did not make is still pending
+    let notifications = &crate::pending_reloads::with_recorded(
+        &crate::pending_reloads::default_path(),
+        notifications,
+    );
     requests
         .iter()
         .map(|request| request.plan_with_change(notifications.change_for(request)))
         .collect()
 }
 
-pub fn apply(requests: &[ServiceRequest], dry_run: bool, yes: bool) -> Result<()> {
+pub fn apply(requests: &[ServiceRequest], dry_run: bool, yes: bool) -> Result<GatedServices> {
     apply_with_notifications(requests, &ServiceNotifications::default(), dry_run, yes)
 }
 
@@ -407,9 +438,19 @@ pub fn apply_with_notifications(
     notifications: &ServiceNotifications,
     dry_run: bool,
     yes: bool,
-) -> Result<()> {
+) -> Result<GatedServices> {
+    // a reload an earlier apply did not make is asked for again: the file
+    // that notified it already matches, so it notifies nothing now
+    let pending_path = crate::pending_reloads::default_path();
+    let notifications = &crate::pending_reloads::with_recorded(&pending_path, notifications);
     let mut actions = vec![];
     let mut unknown = vec![];
+    // the entries notified for each unit, by manager and unit
+    let mut notified: IndexMap<(bool, String), Vec<String>> = IndexMap::new();
+    // the check each action waits for, by manager and unit, with the entry
+    // that set it
+    let mut gates: IndexMap<(bool, String), (String, crate::restart_gate::RestartWhen)> =
+        IndexMap::new();
     for request in requests {
         let change = notifications.change_for(request);
         let plan = request.plan_with_change(change);
@@ -418,6 +459,28 @@ pub fn apply_with_notifications(
             continue;
         }
         if let Some(action) = request.action(change)? {
+            if let Some(check) = &request.restart_when
+                && action.interrupts()
+            {
+                let key = (action.user, action.unit.clone());
+                if let Some((other, existing)) = gates.get(&key)
+                    && existing != check
+                {
+                    bail!(
+                        "services: '{other}' and '{}' both manage {} with a different \
+                         restart_when; give them the same check or remove one",
+                        request.name,
+                        action.unit
+                    );
+                }
+                gates.insert(key, (request.name.clone(), check.clone()));
+            }
+            if action.notified {
+                notified
+                    .entry((action.user, action.unit.clone()))
+                    .or_default()
+                    .push(request.name.clone());
+            }
             actions.push(action);
         }
     }
@@ -432,6 +495,13 @@ pub fn apply_with_notifications(
             }
         }
         for action in &actions {
+            if let Some((_, check)) = gates.get(&(action.user, action.unit.clone())) {
+                miseprintln!(
+                    "wait {} before restarting {}",
+                    check.describe(),
+                    action.unit
+                );
+            }
             for command in action.commands() {
                 miseprintln!(
                     "would run systemctl {}",
@@ -448,11 +518,28 @@ pub fn apply_with_notifications(
         if actions.is_empty() && !has_unknown {
             info!("services: already converged");
         }
-        return Ok(());
+        return Ok(GatedServices::default());
     }
+    // Written down before anything changes, so that a reload this run does
+    // not make, for whatever reason, is made by a later one.
+    let pending = std::sync::Arc::new(crate::pending_reloads::Pending::begin(
+        pending_path,
+        notifications,
+        requests.iter().map(|request| request.name.as_str()),
+        notified.values().flatten().cloned(),
+    ));
+    let is_notified = {
+        let keys = notified.keys().cloned().collect::<indexmap::IndexSet<_>>();
+        move |key: &(bool, String)| keys.contains(key)
+    };
+    let mark_applied = move |key: &(bool, String)| {
+        for name in notified.get(key).into_iter().flatten() {
+            pending.applied(name);
+        }
+    };
     if actions.is_empty() {
         info!("services: already converged");
-        return Ok(());
+        return Ok(GatedServices::default());
     }
     let independent_actions = actions
         .iter()
@@ -469,16 +556,96 @@ pub fn apply_with_notifications(
         actions.retain(|action| action.dependency_changed);
         if actions.is_empty() {
             info!("services: skipped");
-            return Ok(());
+            return Ok(GatedServices::default());
         }
         info!("services: skipped {independent_actions} independent change(s)");
     }
+    // An action that would interrupt a unit with `restart_when` runs once
+    // its check passes, after the others.
+    let (gated, actions): (Vec<_>, Vec<_>) = actions
+        .into_iter()
+        .partition(|action| gates.contains_key(&(action.user, action.unit.clone())));
+    let gated = gated
+        .into_iter()
+        .map(|action| crate::restart_gate::Gated {
+            name: action.unit.clone(),
+            check: gates[&(action.user, action.unit.clone())].1.clone(),
+            item: action,
+        })
+        .collect::<Vec<_>>();
+    let gated = if gated.is_empty() {
+        GatedServices::default()
+    } else {
+        let mark_applied = mark_applied.clone();
+        GatedServices {
+            wait: Some(Box::new(move || {
+                crate::restart_gate::apply_when_ready_blocking(
+                    "services",
+                    gated,
+                    false,
+                    |action| {
+                        let key = (action.user, action.unit.clone());
+                        apply_now(vec![action])?;
+                        mark_applied(&key);
+                        Ok(())
+                    },
+                )?;
+                Ok(())
+            })),
+        }
+    };
+    if !actions.is_empty() {
+        // A notified change is applied on its own, so that it is marked done
+        // as soon as it is made: one left recorded after it was made would
+        // restart its service again in the next run. The others go in
+        // batches between them, and every change keeps its place in order.
+        let mut result: Result<()> = Ok(());
+        let mut record = |outcome: Result<()>| match outcome {
+            Ok(()) => true,
+            Err(err) => {
+                if result.is_ok() {
+                    result = Err(err);
+                } else {
+                    warn!("services: {err:#}");
+                }
+                false
+            }
+        };
+        let mut batch = vec![];
+        for action in actions {
+            let key = (action.user, action.unit.clone());
+            if !is_notified(&key) {
+                batch.push(action);
+                continue;
+            }
+            if !batch.is_empty() {
+                record(apply_now(std::mem::take(&mut batch)));
+            }
+            if record(apply_now(vec![action])) {
+                mark_applied(&key);
+            }
+        }
+        if !batch.is_empty() {
+            record(apply_now(batch));
+        }
+        if let Err(err) = result {
+            // the gated services are still applied now, rather than left for
+            // a later run to replay
+            return gated.wait_after(Err(err));
+        }
+        info!("services: applied changes");
+    }
+    Ok(gated)
+}
+
+/// Apply `actions`: user units from this process, system units through the
+/// privileged helper.
+fn apply_now(actions: Vec<ServiceAction>) -> Result<()> {
     // A user manager needs no privileges, so those units are driven from this process.
     let (user_actions, actions): (Vec<_>, Vec<_>) =
         actions.into_iter().partition(|action| action.user);
     apply_actions(&user_actions)?;
     if actions.is_empty() {
-        info!("services: applied changes");
         return Ok(());
     }
     let input = serde_json::to_vec(&ServicePlan { actions })?;
@@ -494,7 +661,6 @@ pub fn apply_with_notifications(
         ],
         &input,
     )?;
-    info!("services: applied changes");
     Ok(())
 }
 
@@ -548,6 +714,17 @@ fn scoped(user: bool, args: Vec<String>) -> Vec<String> {
 }
 
 impl ServiceAction {
+    /// Whether applying this action reloads, restarts, or stops the unit
+    /// while it is active, which a `restart_when` check holds back.
+    fn interrupts(&self) -> bool {
+        self.active
+            && (self.masked
+                || matches!(
+                    self.state_command(),
+                    Some("stop" | "restart" | "reload" | "reload-or-restart")
+                ))
+    }
+
     fn commands(&self) -> Vec<Vec<String>> {
         let unit = self.unit.clone();
         if self.masked {
