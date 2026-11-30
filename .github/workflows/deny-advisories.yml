@@ -18,6 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
+  MISE_LOCKED: "1"
 
 jobs:
   advisories:
@@ -32,15 +33,22 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
+      # Install the cargo-deny in mise.lock, the version the PR check in
+      # test-impl.yml runs, so this job and PRs agree on what deny.toml means.
+      # A separately installed cargo-deny drifted behind it once: 0.19 reports
+      # every transitive unmaintained crate, while 0.22 reports only those the
+      # workspace depends on directly.
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
-          tool: cargo-deny
+          install_args: cargo-deny
+          cache: false
       - name: Check advisories
         id: deny
         run: |
           set +e
           rm -rf ~/.cargo/advisory-dbs
-          cargo deny check advisories > "$RUNNER_TEMP/deny.txt" 2>&1
+          # Naming the tool keeps `mise x` from installing the rest of mise.toml.
+          mise x cargo-deny -- cargo-deny check advisories > "$RUNNER_TEMP/deny.txt" 2>&1
           status=$?
           cat "$RUNNER_TEMP/deny.txt"
           echo "status=$status" >> "$GITHUB_OUTPUT"
