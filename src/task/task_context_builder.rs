@@ -481,16 +481,28 @@ impl TaskContextBuilder {
         };
         Self::apply_env_results(&mut env, &mut env_remove, &config_env_results);
         if let Some(ref base) = base {
-            // the hierarchy's `_.path` entries around the tool paths, `position = "append"`
-            // ones included
-            env.insert(
-                env::PATH_KEY.to_string(),
+            let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
+                // the hierarchy set PATH itself (from `{{ env.PATH }}`, which already holds
+                // the wrappers and tool paths): keep it and add the `position = "append"` entries
+                let mut paths =
+                    env::split_paths(&env.get(&*env::PATH_KEY).cloned().unwrap_or_default())
+                        .collect::<Vec<_>>();
+                for p in &config_env_results.env_paths_append {
+                    if !paths.contains(p) {
+                        paths.push(p.clone());
+                    }
+                }
+                env::join_paths(paths)?.to_string_lossy().to_string()
+            } else {
+                // the hierarchy's `_.path` entries around the tool paths, `position = "append"`
+                // ones included
                 base.path(
                     ts,
                     &config_env_results.env_paths,
                     &config_env_results.env_paths_append,
-                ),
-            );
+                )
+            };
+            env.insert(env::PATH_KEY.to_string(), path);
         }
         mise_keys.extend(config_env_results.env.keys().cloned());
 

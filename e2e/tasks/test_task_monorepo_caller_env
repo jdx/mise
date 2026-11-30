@@ -75,3 +75,15 @@ TOML
 cd packages/b || exit 1
 assert_contains "mise run -q //packages/a:path" "$(dirname "$(dirname "$PWD")")/root-append"
 assert "mise run -q //packages/a:greet" "wrapped hi"
+
+# A PATH the task's project sets itself is kept, along with the root's append path
+mkdir -p ../c/custom-bin
+cat <<'TOML' >../c/mise.toml
+[env]
+PATH = "{{ config_root }}/custom-bin:{{ env.PATH }}"
+
+[tasks.path]
+run = 'echo "$PATH"'
+TOML
+assert_contains "mise run -q //packages/c:path" "$(dirname "$PWD")/c/custom-bin"
+assert_contains "mise run -q //packages/c:path" "$(dirname "$(dirname "$PWD")")/root-append"
