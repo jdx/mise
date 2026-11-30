@@ -6828,14 +6828,25 @@ async fn inferred_workspace_tasks(
     };
     let mut tasks = Vec::new();
 
-    for project in graph.projects().filter(|project| {
-        project
-            .id
-            .as_str()
-            .split_once(':')
-            .is_some_and(|(provider, _)| providers.contains(provider))
-    }) {
-        let project_root = monorepo_root.join(&project.root);
+    let projects = graph
+        .projects()
+        .filter(|project| {
+            !project.tasks.is_empty()
+                && project
+                    .id
+                    .as_str()
+                    .split_once(':')
+                    .is_some_and(|(provider, _)| providers.contains(provider))
+        })
+        .map(|project| (project, monorepo_root.join(&project.root)))
+        .collect::<Vec<_>>();
+    let project_cfs =
+        futures_util::future::join_all(projects.iter().map(|(_, project_root)| {
+            inferred_project_config(config, &monorepo_root, project_root)
+        }))
+        .await;
+
+    for ((project, project_root), project_cf) in projects.into_iter().zip(project_cfs) {
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
         for (name, inferred) in &project.tasks {
             let aliases = path_scope
@@ -6848,6 +6859,8 @@ async fn inferred_workspace_tasks(
                 aliases,
                 config_source: monorepo_root.join(&inferred.source),
                 config_root: Some(project_root.clone()),
+                package_root: Some(project_root.clone()),
+                cf: project_cf.clone(),
                 raw_args: true,
                 run: vec![RunEntry::Script(inferred.command.clone())],
                 ..Default::default()
@@ -6889,6 +6902,14 @@ async fn inferred_workspace_tasks(
             // description that a root task default supplied is config and still renders.
             let description =
                 (!inferred.description.is_empty()).then(|| std::mem::take(&mut task.description));
+            // A package script runs in its package. With no `dir` of its own, it must not take
+            // `task_config.dir` from the config above, which `Task::dir` would read only when
+            // that config is not the current project's. This comes before the
+            // `dir` check below, so a broken `task_config.dir` there cannot drop the script.
+            if task.dir.is_none() {
+                task.dir = Some(project_root.to_string_lossy().to_string());
+                task.dir_rendered = true;
+            }
             // `render` leaves a broken `dir` template raw, but an inferred task is not
             // user-authored, so drop it instead of failing later.
             let rendered = match task.render(config, &project_root).await {
@@ -6911,6 +6932,45 @@ async fn inferred_workspace_tasks(
     }
 
     tasks
+}
+
+/// The config a workspace project's inferred tasks run with, as a task defined in that
+/// project's own config does: the highest-precedence config of the project's directory or,
+/// when it has none, of the nearest directory above it inside the monorepo. The task then
+/// gets that hierarchy's `[env]` and tools wherever it runs from. `None` when no such config
+/// exists, or when it belongs to the current project, whose hierarchy the task then uses
+/// like any other task.
+///
+/// A config that does not parse is left out quietly: loading that project's own tasks
+/// warns about it, while this runs on every task load, whichever task runs.
+async fn inferred_project_config(
+    config: &Config,
+    monorepo_root: &Path,
+    project_root: &Path,
+) -> Option<Arc<dyn ConfigFile>> {
+    let path = project_root
+        .ancestors()
+        .take_while(|dir| file::path_starts_with_resolved(dir, monorepo_root))
+        .find_map(|dir| {
+            config_paths_in_dir(dir)
+                .into_iter()
+                .find(|path| !config_path_is_ignored(path, false))
+        })?;
+    let cf = match config.config_files.get(&path) {
+        Some(cf) => cf.clone(),
+        None => match config_file::parse(&path).await {
+            Ok(cf) => cf,
+            Err(err) => {
+                debug!(
+                    "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
+                    display_path(&path),
+                    display_path(project_root)
+                );
+                return None;
+            }
+        },
+    };
+    (cf.project_root() != config.project_root).then_some(cf)
 }
 
 /// Monorepo roots that enclose the selected one.

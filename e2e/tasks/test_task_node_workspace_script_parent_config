@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+# An inferred workspace script in a package with no config of its own runs with the
+# config above it, while its tools still come from the package's idiomatic version
+# files and it still runs in the package.
+
+mise plugin install tiny
+mise settings set idiomatic_version_file_enable_tools tiny
+
+mkdir -p bin
+cat <<'SH' >bin/npm
+#!/bin/sh
+printf 'BAR=%s DIR=%s\n' "$BAR" "$(basename "$PWD")"
+rtx-tiny
+SH
+chmod +x bin/npm
+export PATH="$PWD/bin:$PATH"
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*", "nested/*"]
+
+[settings]
+task.auto_infer = ["node"]
+TOML
+
+cat <<'JSON' >package.json
+{ "name": "root", "private": true, "workspaces": ["packages/*", "nested/*", "apps/*"] }
+JSON
+
+mkdir -p packages/lib packages/lib2
+cat <<'TOML' >packages/mise.toml
+[env]
+BAR = "from-packages"
+
+[task_config]
+dir = "{{ invalid"
+TOML
+cat <<'JSON' >packages/lib/package.json
+{ "name": "lib", "scripts": { "show": "rtx-tiny" } }
+JSON
+echo "1.0.1" >packages/lib/.tiny-version
+cat <<'JSON' >packages/lib2/package.json
+{ "name": "lib2", "scripts": { "show": "rtx-tiny" } }
+JSON
+echo "2.1.0" >packages/lib2/.tiny-version
+
+assert_contains "mise run //packages/lib:show" "BAR=from-packages DIR=lib"
+assert_contains "mise run //packages/lib:show" "v1.0.1"
+assert_contains "cd packages/lib && mise run show" "BAR=from-packages DIR=lib"
+assert_contains "cd packages/lib && mise run show" "v1.0.1"
+
+# Packages that share the parent config still get their own tools in one run.
+assert_contains "mise run --jobs 1 //packages/lib:show ::: //packages/lib2:show" "v1.0.1"
+assert_contains "mise run --jobs 1 //packages/lib:show ::: //packages/lib2:show" "v2.1.0"
+
+# The config above can be in a `.config` directory.
+mkdir -p nested/.config nested/tool
+cat <<'TOML' >nested/.config/mise.toml
+[env]
+BAR = "from-nested"
+TOML
+cat <<'JSON' >nested/tool/package.json
+{ "name": "tool", "scripts": { "show": "rtx-tiny" } }
+JSON
+echo "1.0.0" >nested/tool/.tiny-version
+assert_contains "mise run //nested/tool:show" "BAR=from-nested DIR=tool"
+assert_contains "mise run //nested/tool:show" "v1.0.0"
+
+# With only the root config above it, a package still gets its own tools from the root.
+mkdir -p apps/web
+cat <<'JSON' >apps/web/package.json
+{ "name": "web", "scripts": { "show": "rtx-tiny" } }
+JSON
+echo "2.0.0" >apps/web/.tiny-version
+assert_contains "mise run node:web#show" "BAR= DIR=web"
+assert_contains "mise run node:web#show" "v2.0.0"

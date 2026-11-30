@@ -88,9 +88,12 @@ impl<'a> TaskToolInstaller<'a> {
             // Task execution combines task-level tools with the config hierarchy
             // that owns the task. Keep pre-installation consistent with that
             // environment, including file and monorepo tasks.
+            // An imported workspace script loads its tools from its package, so the package's
+            // idiomatic version files are installed too.
             let config_root = task
-                .cf(config)
-                .map(|task_cf| task_cf.config_root())
+                .package_root
+                .clone()
+                .or_else(|| task.cf(config).map(|task_cf| task_cf.config_root()))
                 .or_else(|| task.config_root.clone());
             if let Some(config_root) = config_root {
                 let config_root = canonicalize_path(&config_root);

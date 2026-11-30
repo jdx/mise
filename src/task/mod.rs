@@ -497,6 +497,10 @@ pub struct Task {
     /// run `exec()` from a task directory that loaded without trust on the strength of its
     /// template-free contents.
     pub(crate) file_from_discovery: bool,
+    /// The package directory of a script inferred from a workspace manifest such as
+    /// `package.json`. Its tools come from that directory's config hierarchy, which holds the
+    /// package's idiomatic version files (`.nvmrc`, ...), wherever the script runs from.
+    pub(crate) package_root: Option<PathBuf>,
 
     /// This task was loaded from a TOML file in `task_config.includes`.
     ///
@@ -4436,6 +4440,7 @@ impl Default for Task {
             args: vec![],
             file: None,
             file_from_discovery: false,
+            package_root: None,
             is_toml_include: false,
             name_from_file: false,
             config_precedence: usize::MAX,
