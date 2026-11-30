@@ -3566,6 +3566,11 @@
               "description": "Keep the output of each task's last run, for `mise tasks log`.",
               "type": "boolean"
             },
+            "ls_global": {
+              "default": true,
+              "description": "List global tasks in `mise tasks ls` alongside the project's tasks.",
+              "type": "boolean"
+            },
             "monorepo_depth": {
               "default": 5,
               "description": "Maximum directory depth for automatic monorepo discovery, which is deprecated.",

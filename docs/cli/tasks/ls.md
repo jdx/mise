@@ -11,7 +11,7 @@ description: "List available tasks"
 
 List available tasks
 
-Lists tasks from `[tasks]` in your config files and from task directories such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the global config are included; a project task overrides a global task with the same name. In a monorepo, `--all` also lists tasks from sibling projects.
+Lists tasks from `[tasks]` in your config files and from task directories such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the global config are included; a project task overrides a global task with the same name. With `task.ls_global = false`, global tasks are listed only when no project task is left to show. In a monorepo, `--all` also lists tasks from sibling projects.
 
 See <https://mise.jdx.dev/tasks/task-discovery.html>
 
@@ -22,6 +22,8 @@ See <https://mise.jdx.dev/tasks/task-discovery.html>
 
   Removed in mise 2027.7.0.
 - **`--no-global`** — Only show non-global tasks
+- **`--include-global`** — Show global tasks alongside the project's tasks, even when
+  `task.ls_global` is `false`
 - **`-x --extended`** — Show all columns
 - **`-a --all`** — Include tasks from every project in the monorepo, not only the current directory's hierarchy
 - **`--hidden`** — Show hidden tasks

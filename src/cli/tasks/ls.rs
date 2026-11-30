@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Settings};
 use crate::dirs;
 use crate::file;
 use crate::file::display_rel_path;
@@ -19,7 +19,9 @@ use serde_json::json;
 /// such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global
 /// tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the
 /// global config are included; a project task overrides a global task with the
-/// same name. In a monorepo, `--all` also lists tasks from sibling projects.
+/// same name. With `task.ls_global = false`, global tasks are listed only when
+/// no project task is left to show. In a monorepo, `--all` also lists tasks
+/// from sibling projects.
 ///
 /// See https://mise.jdx.dev/tasks/task-discovery.html
 #[derive(Debug, usage_rs::Args)]
@@ -36,7 +38,7 @@ use serde_json::json;
 )]
 pub(crate) struct TasksLs {
     /// Only show global tasks
-    #[usage(short, long, overrides = ["local", "no_global"], verbatim_doc_comment)]
+    #[usage(short, long, overrides = ["local", "no_global", "include_global"], verbatim_doc_comment)]
     pub global: bool,
 
     /// Output in JSON format
@@ -46,12 +48,17 @@ pub(crate) struct TasksLs {
     /// Deprecated alias for --no-global
     ///
     /// Removed in mise 2027.7.0.
-    #[usage(short, long, overrides = ["global", "no_global"], verbatim_doc_comment)]
+    #[usage(short, long, overrides = ["global", "no_global", "include_global"], verbatim_doc_comment)]
     pub local: bool,
 
     /// Only show non-global tasks
-    #[usage(long, overrides = ["global", "local"], verbatim_doc_comment)]
+    #[usage(long, overrides = ["global", "local", "include_global"], verbatim_doc_comment)]
     pub no_global: bool,
+
+    /// Show global tasks alongside the project's tasks, even when
+    /// `task.ls_global` is `false`
+    #[usage(long, overrides = ["global", "local", "no_global"], verbatim_doc_comment)]
+    pub include_global: bool,
 
     /// Show all columns
     #[usage(short = 'x', long, verbatim_doc_comment)]
@@ -118,10 +125,11 @@ pub(crate) enum SortOrder {
 
 impl TasksLs {
     pub(super) fn merge(mut self, later: Self) -> Result<Self> {
-        if later.global || later.local || later.no_global {
+        if later.global || later.local || later.no_global || later.include_global {
             self.global = later.global;
             self.local = later.local;
             self.no_global = later.no_global;
+            self.include_global = later.include_global;
         }
         self.json |= later.json;
         self.extended |= later.extended;
@@ -149,6 +157,7 @@ impl TasksLs {
         self.global
             || self.local
             || self.no_global
+            || self.include_global
             || self.extended
             || self.all
             || self.complete
@@ -186,17 +195,17 @@ impl TasksLs {
 
         let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
 
+        let no_global = self.local || self.no_global;
         let tasks = all_tasks
             .values()
             .filter(|t| self.hidden || !t.hide)
-            .filter(|t| !(self.local || self.no_global) || !t.global)
+            .filter(|t| !no_global || !t.global)
             .filter(|t| !self.global || t.global)
             .cloned()
             .sorted_by(|a, b| self.sort(a, b))
             .collect::<Vec<Task>>();
 
         // Resolve remote task files before any operation that may need them
-        let mut tasks = tasks;
         // always pass no_cache=false as the command doesn't take no-cache argument
         // MISE_TASK_REMOTE_NO_CACHE env var is still respected if set
         let fetcher = TaskFetcher::for_inspection(false);
@@ -208,11 +217,34 @@ impl TasksLs {
         } else {
             fetcher
         };
-        fetcher.fetch_tasks(&config, &mut tasks).await?;
-        // After the fetch, so a remote task's `#MISE tags` header counts.
-        if !self.tag.is_empty() {
-            tasks.retain(|t| t.has_any_tag(&self.tag));
-        }
+        let mut hidden_global = 0;
+        let tasks = if self.hides_global_by_default() {
+            // The project's tasks are fetched and tag-filtered on their own, and the global ones
+            // only when none of them is left to show, so a hidden global task whose remote file
+            // cannot be downloaded never stops the project's listing.
+            let (globals, mut project): (Vec<Task>, Vec<Task>) =
+                tasks.into_iter().partition(|t| t.global);
+            fetcher.fetch_tasks(&config, &mut project).await?;
+            self.retain_tagged(&mut project);
+            if project.is_empty() {
+                let mut globals = globals;
+                fetcher.fetch_tasks(&config, &mut globals).await?;
+                self.retain_tagged(&mut globals);
+                globals
+            } else {
+                // Not fetched, so a tag from a remote file's header does not count here.
+                hidden_global = globals
+                    .iter()
+                    .filter(|t| self.tag.is_empty() || t.has_any_tag(&self.tag))
+                    .count();
+                project
+            }
+        } else {
+            let mut tasks = tasks;
+            fetcher.fetch_tasks(&config, &mut tasks).await?;
+            self.retain_tagged(&mut tasks);
+            tasks
+        };
 
         // Warn about non-executable files only when there are truly no tasks at all
         // (not just filtered out by --hidden/--local/--global)
@@ -243,8 +275,33 @@ impl TasksLs {
             self.display_name_only(tasks)?;
         } else {
             self.display(tasks)?;
+            if hidden_global > 0 {
+                info!(
+                    "{hidden_global} global task{} hidden by task.ls_global, use --include-global to list them",
+                    if hidden_global == 1 { "" } else { "s" }
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Whether `task.ls_global = false` leaves global tasks out of this listing.
+    ///
+    /// A scope flag decides on its own, and completion and usage specs list every task the
+    /// shell can run. With no project task to show, such as outside a project, the caller lists
+    /// the global tasks anyway rather than an empty table.
+    fn hides_global_by_default(&self) -> bool {
+        !Settings::get().task.ls_global
+            && !(self.global || self.local || self.no_global || self.include_global)
+            && !(self.complete || self.usage)
+    }
+
+    /// Keeps the tasks `--tag` selects. Run it after the fetch, so a remote task's
+    /// `#MISE tags` header counts.
+    fn retain_tagged(&self, tasks: &mut Vec<Task>) {
+        if !self.tag.is_empty() {
+            tasks.retain(|t| t.has_any_tag(&self.tag));
+        }
     }
 
     fn display_name_only(&self, tasks: Vec<Task>) -> Result<()> {

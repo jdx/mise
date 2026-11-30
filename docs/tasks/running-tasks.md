@@ -71,6 +71,17 @@ The selector also lists global tasks: those defined in the global config, such a
 mise run --no-global
 ```
 
+`mise tasks ls` takes the same `--no-global` and `--global` flags. To leave
+global tasks out of `mise tasks ls` by default, set
+[`task.ls_global`](/configuration/settings.html#task.ls_global) to `false`;
+`mise tasks ls --include-global` lists them again for one run. The setting
+changes only that listing, not the selector or completions.
+
+```toml
+[settings]
+task.ls_global = false
+```
+
 ## Select tasks by name
 
 Name related tasks with `:`-separated groups, such as `test:unit` and
