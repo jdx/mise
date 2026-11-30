@@ -72,6 +72,11 @@ unsafe extern "system" {
     ) -> i32;
     #[link_name = "GetStdHandle"]
     fn get_std_handle(std_handle: u32) -> Handle;
+    #[link_name = "SetConsoleCtrlHandler"]
+    fn set_console_ctrl_handler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
     #[link_name = "SetHandleInformation"]
     fn set_handle_information(object: Handle, mask: u32, flags: u32) -> i32;
     #[link_name = "GetExitCodeProcess"]
@@ -99,6 +104,38 @@ const CSTR_EQUAL: i32 = 2;
 const CSTR_GREATER_THAN: i32 = 3;
 const CRT_FOPEN: u8 = 0x01;
 const CRT_FPIPE: u8 = 0x08;
+
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+
+/// Keep the shim alive through Ctrl-C and Ctrl-Break so it outlives the child it is waiting on.
+///
+/// Windows delivers both events to every process attached to the console, and with no handler the
+/// default one ends the shim at once. The shell then gets its prompt back while the child is still
+/// running -- for a `.cmd` tool, `cmd.exe` stops to ask `Terminate batch job (Y/N)?` -- and the
+/// two read the console at the same time, which leaves the terminal unusable (#16268). The child
+/// gets the same event and decides for itself whether to stop; the shim then reports its exit
+/// code as usual.
+///
+/// This has to be a handler function. `SetConsoleCtrlHandler(NULL, TRUE)` would also keep the
+/// shim alive, but children inherit that flag and would then ignore Ctrl-C themselves.
+pub(super) fn ignore_console_interrupts() {
+    // Failure means there is no console to be interrupted from, so there is nothing to do.
+    // SAFETY: `ignore_interrupt` is a valid handler for the whole life of the process.
+    unsafe {
+        set_console_ctrl_handler(Some(ignore_interrupt), 1);
+    }
+}
+
+/// Claims Ctrl-C and Ctrl-Break. Closing the window, logging off and shutting down keep their
+/// default behavior: the OS ends the process soon after anyway.
+unsafe extern "system" fn ignore_interrupt(ctrl_type: u32) -> i32 {
+    claims_ctrl_event(ctrl_type) as i32
+}
+
+fn claims_ctrl_event(ctrl_type: u32) -> bool {
+    matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT)
+}
 
 /// Stop this process's own standard handles from being inherited by the child it starts next, so
 /// the tool does not receive the caller's pipe a second time and pass it to a process it detaches
@@ -430,7 +467,20 @@ fn append_argument(command: &mut Vec<u16>, value: &OsStr) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CRT_FOPEN, CRT_FPIPE, crt_handle_width, inherited_node_ipc_fd_from_table};
+    use super::{
+        CRT_FOPEN, CRT_FPIPE, claims_ctrl_event, crt_handle_width, inherited_node_ipc_fd_from_table,
+    };
+
+    #[test]
+    fn claims_only_interrupts() {
+        // CTRL_C_EVENT, CTRL_BREAK_EVENT: the shim must outlive its child through these.
+        assert!(claims_ctrl_event(0));
+        assert!(claims_ctrl_event(1));
+        // CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT keep the default handler.
+        for ctrl_type in [2, 5, 6] {
+            assert!(!claims_ctrl_event(ctrl_type), "{ctrl_type}");
+        }
+    }
 
     #[test]
     fn detects_parent_crt_handle_width() {
