@@ -597,22 +597,36 @@ pub fn apply_with_notifications(
     if !actions.is_empty() {
         // A notified change is applied on its own, so that it is marked done
         // as soon as it is made: one left recorded after it was made would
-        // restart its service again in the next run.
-        let (notified_actions, actions): (Vec<_>, Vec<_>) = actions
-            .into_iter()
-            .partition(|action| is_notified(&(action.user, action.unit.clone())));
-        let mut result = if actions.is_empty() {
-            Ok(())
-        } else {
-            apply_now(actions)
-        };
-        for action in notified_actions {
-            let key = (action.user, action.unit.clone());
-            match apply_now(vec![action]) {
-                Ok(()) => mark_applied(&key),
-                Err(err) if result.is_ok() => result = Err(err),
-                Err(err) => warn!("services: {err:#}"),
+        // restart its service again in the next run. The others go in
+        // batches between them, and every change keeps its place in order.
+        let mut result: Result<()> = Ok(());
+        let mut record = |outcome: Result<()>| match outcome {
+            Ok(()) => true,
+            Err(err) => {
+                if result.is_ok() {
+                    result = Err(err);
+                } else {
+                    warn!("services: {err:#}");
+                }
+                false
             }
+        };
+        let mut batch = vec![];
+        for action in actions {
+            let key = (action.user, action.unit.clone());
+            if !is_notified(&key) {
+                batch.push(action);
+                continue;
+            }
+            if !batch.is_empty() {
+                record(apply_now(std::mem::take(&mut batch)));
+            }
+            if record(apply_now(vec![action])) {
+                mark_applied(&key);
+            }
+        }
+        if !batch.is_empty() {
+            record(apply_now(batch));
         }
         if let Err(err) = result {
             // the gated services are still applied now, rather than left for
