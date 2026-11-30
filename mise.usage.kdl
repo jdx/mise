@@ -825,6 +825,30 @@ and stays for its lifetime as the process Task Scheduler tracks.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="The user service to run"
     }
+    cmd __as-user hide=#true help="Apply one bootstrap part as this account, from a configuration on stdin" effect=destructive {
+        long_help #"""
+Apply one bootstrap part as this account, from a configuration on stdin
+
+A root bootstrap acting for an account (see `mise bootstrap pull install
+--user`) starts this as that account for each part that belongs to it,
+and streams a copy of its configuration on stdin. The first part of each
+root run replaces `bootstrap-user/config` in mise's state directory,
+which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
+without hooks: the root bootstrap runs those.
+"""#
+        flag --part help="The part to apply, as `--only` names it" required=#true {
+            arg <PART>
+        }
+        flag --dry-run help="Show what would change without changing anything"
+        flag --update help="Refresh package metadata and update repositories first"
+        flag --upgrade help="Upgrade installed packages and tools as well"
+        flag --skip-dirty help="Skip repositories with uncommitted changes"
+        flag --prune-dotfiles help="Remove dotfiles that are no longer declared"
+        flag --run help="The root run this part belongs to; its first part replaces the copy" required=#true {
+            arg <ID>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
         long_help #"""
 Manage Linux and macOS users and groups
@@ -2194,6 +2218,21 @@ Repeat the flag or separate names with commas. Without it, the host's own miserc
             }
             flag --mise-bin help="The mise executable the service runs (default: this one)" {
                 arg <PATH>
+            }
+            flag --user help="The account the bootstrap acts for, such as the one that owns Homebrew" {
+                long_help #"""
+The account the bootstrap acts for, such as the one that owns Homebrew
+
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself.
+"""#
+                arg <NAME>
+            }
+            flag --self-update help="Update the mise executable to the newest release before each apply" {
+                long_help #"""
+Update the mise executable to the newest release before each apply
+
+Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure.
+"""#
             }
             flag --dir help="Directory for the pin, state, log and checkout" {
                 long_help #"""

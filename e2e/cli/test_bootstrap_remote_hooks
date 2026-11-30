@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+# [bootstrap.remote.hooks] run on this machine around the whole run and around
+# each host, and their post-* hooks run and see the outcome when a host fails.
+
+mkdir -p fakebin source
+ssh_log="$PWD/ssh.log"
+remote_stage="/tmp/mise-bootstrap.e2e-remote-hooks-$$"
+export SSH_LOG="$ssh_log"
+export REMOTE_STAGE="$remote_stage"
+mise_bin=$(command -v mise)
+
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SSH_LOG"
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin command mktemp "$@"
+  exit $?
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+chmod +x fakebin/mktemp
+export PATH="$PWD/fakebin:$PATH"
+
+log="$PWD/controller.log"
+applied="$PWD/applied.log"
+flags="$PWD/flags"
+mkdir -p "$flags"
+
+cat >source/mise.toml <<EOF
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.test"
+user = "admin"
+tags = ["ci", "mac"]
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.test"
+remote_mise = "$mise_bin"
+
+[bootstrap.remote.hooks]
+pre-run = 'test ! -e "$flags/pre-run"; echo "pre-run \$MISE_BOOTSTRAP_REMOTE_HOSTS" >>"$log"'
+pre-host = 'echo "pre-host \$MISE_BOOTSTRAP_REMOTE_HOST \$MISE_BOOTSTRAP_REMOTE_DESTINATION [\$MISE_BOOTSTRAP_REMOTE_TAGS]" >>"$log"; test ! -e "$flags/pre-host-\$MISE_BOOTSTRAP_REMOTE_HOST"'
+
+[bootstrap.remote.hooks.post-host]
+description = "record the host's outcome"
+run = 'echo "post-host \$MISE_BOOTSTRAP_REMOTE_HOST \$MISE_BOOTSTRAP_REMOTE_OUTCOME" >>"$log"'
+
+[bootstrap.remote.hooks.post-run]
+run = [
+  'echo "post-run \$MISE_BOOTSTRAP_REMOTE_OUTCOME failed=[\$MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS] skipped=[\$MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS]" >>"$log"',
+  'test ! -e "$flags/post-run-interrupt" || exit 143',
+]
+
+[bootstrap.hooks]
+final = "echo '{{ bootstrap.host.name }}' >>'$applied'; test ! -e '$flags/apply-{{ bootstrap.host.name }}'"
+EOF
+
+cd source || exit 1
+
+# Every host succeeds: the hooks run in order, on this machine.
+assert_succeed "mise bootstrap remote --all --yes --only final-hook"
+assert "cat $log" "pre-run mini-1 mini-2
+pre-host mini-1 admin@mini-1.test [ci mac]
+post-host mini-1 success
+pre-host mini-2 mini-2.test []
+post-host mini-2 success
+post-run success failed=[] skipped=[]"
+assert "cat $applied" "mini-1
+mini-2"
+
+# A host whose apply fails: its post-host hook and the post-run hook still run
+# and see the failure.
+: >"$log"
+: >"$applied"
+touch "$flags/apply-mini-2"
+assert_fail "mise bootstrap remote --all --yes --only final-hook"
+assert_contains "cat $log" "post-host mini-2 failure"
+assert_contains "cat $log" "post-run failure failed=[mini-2] skipped=[]"
+rm "$flags/apply-mini-2"
+
+# A failing pre-host hook fails that host without applying it.
+: >"$log"
+: >"$applied"
+touch "$flags/pre-host-mini-1"
+assert_fail "mise bootstrap remote --all --yes --only final-hook" "mini-1: pre-host hook failed"
+assert "cat $applied" "mini-2"
+assert_contains "cat $log" "post-host mini-1 failure"
+assert_contains "cat $log" "post-run failure failed=[mini-1] skipped=[]"
+rm "$flags/pre-host-mini-1"
+
+# A failing pre-run hook starts no host, and post-run still runs.
+: >"$log"
+: >"$ssh_log"
+touch "$flags/pre-run"
+assert_fail "mise bootstrap remote --all --yes --only final-hook" "no remote target was started"
+assert_fail "test -s $ssh_log"
+assert "cat $log" "post-run failure failed=[] skipped=[mini-1 mini-2]"
+
+# An interrupt in post-run keeps its exit code over the pre-run failure.
+touch "$flags/post-run-interrupt"
+assert 'mise bootstrap remote --all --yes --only final-hook >/dev/null 2>&1 || echo $?' "143"
+rm "$flags/pre-run" "$flags/post-run-interrupt"
+
+# A dry run prints the hooks and runs none of them.
+: >"$log"
+assert_contains "mise bootstrap remote mini-1 --dry-run --yes --only final-hook" "would run pre-run hook on this machine: test ! -e"
+assert_contains "mise bootstrap remote mini-1 --dry-run --yes --only final-hook" "would run post-host hook for mini-1 on this machine: echo"
+assert_fail "test -s $log"
+
+# MISE_NO_HOOKS skips them, as it skips [bootstrap.hooks].
+assert_contains "MISE_NO_HOOKS=1 mise bootstrap remote mini-1 --yes --only final-hook 2>&1" "skipping [bootstrap.remote.hooks]"
+assert_fail "test -s $log"

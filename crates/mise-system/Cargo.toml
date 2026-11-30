@@ -85,6 +85,7 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 
 [target.'cfg(unix)'.dependencies]
+jdx-tar = "1"
 nix = { version = "0.32", features = [
   "dir",
   "feature",

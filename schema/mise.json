@@ -9281,6 +9281,185 @@
                 ]
               }
             },
+            "hooks": {
+              "type": "object",
+              "description": "commands `mise bootstrap remote` runs on this machine, not on the hosts: before and after\nthe run, and before and after each host",
+              "properties": {
+                "pre-run": {
+                  "description": "runs once, before the first host starts; when it fails, no host starts",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "post-run": {
+                  "description": "runs once, after every host has finished, also when the run failed or was interrupted;\n`MISE_BOOTSTRAP_REMOTE_OUTCOME` is `success` or `failure`",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "pre-host": {
+                  "description": "runs before each host's apply; when it fails, that host fails and is not applied",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "post-host": {
+                  "description": "runs after each host's apply, also when the apply failed; `MISE_BOOTSTRAP_REMOTE_OUTCOME`\nis `success` or `failure`",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
             "rollout": {
               "type": "object",
               "description": "apply to the selected hosts in batches, one host at a time by default, and stop the rollout when a host fails its apply or its health check",

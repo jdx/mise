@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+
+# Pull mode's bootstrap user: the pin names the account, the bootstrap sees it
+# as SUDO_USER and MISE_BOOTSTRAP_USER, and finds the sudo wrapper first on
+# PATH. Running parts as the account needs root, which this test does not
+# have, so the command that applies a part as the account is tested directly.
+
+if ! command -v ssh-keygen >/dev/null; then
+  echo "skipping: ssh-keygen is not installed"
+  exit 0
+fi
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: pull mode's non-root test cannot run as root"
+  exit 0
+fi
+
+me=$(id -un)
+repo="$PWD/fleet"
+keys="$PWD/keys"
+dir="$PWD/pull"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N '' -C ops -f "$keys/ops"
+echo "ops@example.com namespaces=\"git\" $(cat "$keys/ops.pub")" >"$keys/allowed_signers"
+
+git init -q -b main "$repo"
+git -C "$repo" config user.email ops@example.com
+git -C "$repo" config user.name "mise test"
+git -C "$repo" config gpg.format ssh
+# shellcheck disable=SC2016 # expanded by the bootstrap task, not here
+cat <<'EOF' >"$repo/mise.toml"
+[tasks.bootstrap]
+run = 'echo "${SUDO_USER:-none} ${MISE_BOOTSTRAP_USER:-none} ${SUDO_UID:-none}" > "$HOME/pull-out"; command -v sudo >> "$HOME/pull-out"'
+EOF
+git -C "$repo" add .
+git -C "$repo" -c user.signingkey="$keys/ops" commit -qS -m v1
+
+install="mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+pull_run="mise bootstrap pull run --dir '$dir'"
+
+# the account must exist and must not be root
+assert_fail "$install --user mise-no-such-user" "does not exist"
+assert_fail "$install --user root" "cannot be root"
+assert_fail "$install --user=-oProxyCommand" "not an account name"
+assert_contains "$install --user '$me' --self-update --dry-run" "user = \"$me\""
+assert_contains "$install --user '$me' --self-update --dry-run" "self_update = true"
+
+assert_succeed "$install --user '$me'"
+assert_contains "cat '$dir/pull.toml'" "user = \"$me\""
+assert_not_contains "cat '$dir/pull.toml'" "self_update"
+assert_contains "mise bootstrap pull status --dir '$dir'" "user:        $me"
+
+# the bootstrap acts for the account, and `sudo` is the wrapper, whatever
+# the service's own environment says
+assert_succeed "SUDO_USER=someone-else $pull_run"
+assert "head -1 ~/pull-out" "$me $me $(id -u)"
+assert "tail -1 ~/pull-out" "$dir/bin/sudo"
+assert_contains "cat '$dir/bin/sudo'" 'exec /usr/bin/env -- "$@"'
+assert_contains "cat '$dir/last-applied.json'" "\"user\": \"$me\""
+assert_contains "cat '$dir/pull.log'" "acting for $me"
+
+# without a user, root acts for itself; the change applies the commit again
+assert_succeed "$install"
+assert_succeed "SUDO_USER=someone-else $pull_run"
+assert "head -1 ~/pull-out" "none none none"
+assert_not_contains "cat '$dir/last-applied.json'" '"user"'
+
+# a part as the account: only a root bootstrap acting for one starts it
+assert_fail "mise bootstrap __as-user --part dotfiles --run one </dev/null" "only a root bootstrap"
+
+config="$PWD/as-user-config"
+mkdir -p "$config"
+echo hello >"$config/dotfile"
+cat <<'EOF' >"$config/mise.toml"
+[dotfiles]
+"~/.as-user-dotfile" = { source = "dotfile", mode = "copy" }
+
+[bootstrap.hooks]
+pre-dotfiles = "touch ~/as-user-hook"
+EOF
+mkdir -p "$config/.git"
+echo secret >"$config/.git/config"
+tar -C "$config" -cf "$PWD/config.tar" .
+assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run one <'$PWD/config.tar'"
+assert "cat ~/.as-user-dotfile" "hello"
+# the root bootstrap runs the hooks
+assert_fail "test -e ~/as-user-hook"
+state="${MISE_STATE_DIR:-$HOME/.local/state/mise}"
+assert "cat '$state/bootstrap-user/config/dotfile'" "hello"
+# the account's copy is its own
+assert "stat -c %a '$state/bootstrap-user' 2>/dev/null || stat -f %Lp '$state/bootstrap-user'" "700"
+
+# a later part of the same run refreshes the copy from root's checkout, which
+# a root hook may have changed, and keeps what a part added to it, such as a
+# repository cloned into the project
+echo cloned >"$state/bootstrap-user/config/from-a-part"
+echo again >"$config/dotfile"
+tar -C "$config" -cf "$PWD/config.tar" .
+assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run one <'$PWD/config.tar'"
+assert "cat '$state/bootstrap-user/config/from-a-part'" "cloned"
+assert "cat ~/.as-user-dotfile" "again"
+# the next run replaces it
+assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run two <'$PWD/config.tar'"
+assert "cat ~/.as-user-dotfile" "again"
+assert_fail "test -e '$state/bootstrap-user/config/from-a-part'"
+
+# a dry run previews from a staging copy and leaves the live one alone
+echo dry >"$config/dotfile"
+tar -C "$config" -cf "$PWD/config.tar" .
+assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run three --dry-run <'$PWD/config.tar'"
+assert "cat '$state/bootstrap-user/config/dotfile'" "again"
+assert "cat ~/.as-user-dotfile" "again"

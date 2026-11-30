@@ -412,6 +412,11 @@ Hook commands are [Tera templates](/templates.html) rendered with the declaring
 config's context, such as <code v-pre>{{ config_root }}</code>,
 <code v-pre>{{ xdg_config_home }}</code>, and <code v-pre>{{ vars.name }}</code>.
 
+These hooks run on the machine being bootstrapped, so in a
+[remote run](/bootstrap/remote.html) they run on each host. For commands that
+run on your own machine before and after a remote run, or around each host, see
+[`[bootstrap.remote.hooks]`](/bootstrap/remote.html#controller-hooks).
+
 ## The bootstrap task
 
 After the other parts, `mise bootstrap` runs the task named `bootstrap` if one

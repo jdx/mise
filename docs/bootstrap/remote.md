@@ -436,6 +436,98 @@ runs no checks, since nothing changed. With `--ask-sudo-password` or
 `--sudo-askpass`, every host's sudo is checked before the first batch, and a
 host that fails the check stops the rollout before anything changes.
 
+With [`[bootstrap.remote.hooks]`](#controller-hooks), a host's `post-host`
+hook runs after its apply and before its health check, and an unhealthy host
+counts as failed for `post-run` (`MISE_BOOTSTRAP_REMOTE_OUTCOME` is `failure`).
+
+## Run commands on this machine around a run {#controller-hooks}
+
+`[bootstrap.remote.hooks]` runs commands on the machine where you run
+`mise bootstrap remote`, not on the hosts: once before and after the whole run,
+and before and after each host. Use them to take hosts out of service while
+they change and put them back afterwards. For example, to send CI jobs to
+hosted runners while self-hosted Mac minis are bootstrapped:
+
+```toml
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+
+[bootstrap.remote.hooks.post-run]
+description = "Send macOS jobs back to the self-hosted runners"
+run = '''
+if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then
+  gh variable set MACOS_SELF_HOSTED --body true
+else
+  echo "left MACOS_SELF_HOSTED off: $MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS failed" >&2
+fi
+'''
+```
+
+These are not [`[bootstrap.hooks]`](/bootstrap.html#hooks), which run on each
+host as part of its `mise bootstrap`.
+
+| Phase       | Runs                                                                         | When it fails                                        |
+| ----------- | ---------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `pre-run`   | Once, before the first host starts                                           | No host starts; `post-run` still runs                |
+| `pre-host`  | Before each host's apply                                                     | That host fails without being applied                |
+| `post-host` | After each host's apply, also when the apply or `pre-host` failed            | That host fails; a host that already failed stays so |
+| `post-run`  | Once, after every host is done, also when hosts failed or you pressed Ctrl-C | The command fails, after reporting the hosts' errors |
+
+A phase takes a command string, an array of commands, or a table with `run`
+and an optional `description`, which mise prints in place of the command. The
+commands of an array run in order, and the first that fails stops the hook.
+When several config files set the same phase, the global config's commands run
+first.
+
+Each command runs in the current directory with the shell from
+[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args),
+and gets these variables:
+
+| Variable                              | Phases                  | Value                                             |
+| ------------------------------------- | ----------------------- | ------------------------------------------------- |
+| `MISE_BOOTSTRAP_REMOTE_PHASE`         | all                     | `pre-run`, `post-run`, `pre-host`, or `post-host` |
+| `MISE_BOOTSTRAP_REMOTE_HOSTS`         | all                     | The selected hosts' names, separated by spaces    |
+| `MISE_BOOTSTRAP_REMOTE_HOST`          | `pre-host`, `post-host` | The host's inventory name                         |
+| `MISE_BOOTSTRAP_REMOTE_DESTINATION`   | `pre-host`, `post-host` | `[user@]host`                                     |
+| `MISE_BOOTSTRAP_REMOTE_TAGS`          | `pre-host`, `post-host` | The host's tags, separated by spaces              |
+| `MISE_BOOTSTRAP_REMOTE_OUTCOME`       | `post-host`, `post-run` | `success` or `failure`                            |
+| `MISE_BOOTSTRAP_REMOTE_ERROR`         | `post-host`             | The host's error, when it failed                  |
+| `MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS`  | `post-run`              | The hosts that failed, separated by spaces        |
+| `MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS` | `post-run`              | The hosts that never started                      |
+
+`post-run` reports `failure` when any host failed, `pre-run` failed, or the run
+was interrupted; after an interrupt the two host lists are empty. The hooks run
+only once a host is about to start: a configuration error, or every host
+failing its [sudo check](#sudo), ends the run before `pre-run`. A host that
+fails its sudo check gets no `pre-host` or `post-host` hook, and neither does a
+host that `--max-failures` kept from starting.
+
+The per-host hooks run with the host, so with `--parallel` they run for several
+hosts at once, and their output gets the host's prefix. While output is
+prefixed, a hook gets no terminal input. `--dry-run` prints each hook's
+commands instead of running them.
+
+Ctrl-C, or a SIGTERM or SIGHUP sent to mise, stops the run: no further host
+or `pre-*` hook starts. A hook that is running gets the signal and up to 10
+seconds to finish, with the commands it started, before mise kills it, so a
+cleanup hook does not overlap it. A hook with prefixed output runs in a process
+group of its own, as task commands do, so mise signals and waits for every
+command in it; when mise itself runs inside a mise task, the hook stays in that
+task's group, so stopping the task stops the hook too. A hook
+that has the terminal stays in the terminal's process group so it can read
+input: a Ctrl-C there reaches its commands, but a SIGTERM or SIGHUP sent only to
+mise is passed on to the hook's shell alone. Each hook gets one SIGINT per
+Ctrl-C, so a trap that cleans up is not cut short by a second one. Then the `post-host` hooks of hosts that had
+started and the `post-run` hook still run. Press Ctrl-C again to stop those
+too. A hook that is killed by one of those signals, or exits with 129,
+130, or 143, stops the run the same way.
+
+These are commands from your config that run on this machine, so they follow
+the same trust rules as tasks: mise reads `[bootstrap]` only from
+[trusted](/cli/trust.html) config files.
+[Safe mode](/security.html#safe-mode) and `MISE_NO_HOOKS=1` skip them, with a
+warning, as they skip `[bootstrap.hooks]`.
+
 ## What gets sent
 
 mise archives the source directory and sends it to each host, leaving out

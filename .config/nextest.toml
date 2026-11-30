@@ -136,6 +136,14 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 inherits = "ci"
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
+# These two are pure CPU work (one reads every Rust source file, the other
+# parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.
+# On a Mac mini where the other runners are building at the same time, they
+# have passed the 2s ceiling above (jdx-mini-m4, 2026-11-29).
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
 # unit-macos runs on two very different machines: a dedicated Namespace runner
 # for trusted pushes and PRs, and a shared GitHub-hosted `macos-14` for everyone
 # else. The same suite takes 121s on the former and 263s on the latter, so the

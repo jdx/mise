@@ -65,6 +65,7 @@ pub mod accounts;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "accounts_unsupported.rs"]
 pub mod accounts;
+pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
 mod created_dirs;
@@ -105,6 +106,7 @@ pub mod pull;
 pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
+pub mod remote_hooks;
 pub mod remote_repository;
 pub mod remote_rollout;
 pub mod remote_status;
@@ -279,6 +281,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
         fill(&mut self.remote.forward, remote.forward);
+        self.remote.hooks.merge_below(remote.hooks);
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in

@@ -6,7 +6,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{Settings, config_file, config_files_in_dir, is_global_config};
 use crate::file::{display_path, remove_file};
 use crate::toolset::{ResolveOptions, ToolsetBuilder};
-use crate::ui::style::display_path_escaped;
+use crate::ui::style::{self, display_path_escaped};
 use crate::{config, dirs, env, file};
 use eyre::{Result, bail};
 use itertools::Itertools;
@@ -147,7 +147,7 @@ impl Trust {
             Self::trust_descendant_env_files(&descendants)?;
             Ok(())
         } else if self.config_file.is_some() {
-            self.trust()
+            self.trust().await
         } else {
             // With no path, trust what the project loads: its config and, in paranoid mode, the
             // env files and scripts that config reads.
@@ -160,11 +160,22 @@ impl Trust {
         }
     }
     pub(crate) fn clean() -> Result<()> {
-        Self::clean_in(&dirs::TRUSTED_CONFIGS)?;
-        Self::clean_in(&dirs::IGNORED_CONFIGS)
+        // The scan asks whether each entry's target exists, which can stall on an offline
+        // network share, so it runs without the trust lock and only the removal holds it, asking
+        // again for the entries the scan found stale and no others. Holding it there also keeps
+        // the removal from taking the temporary file a trust write is about to rename over a
+        // `.hash` sidecar. A state directory where the lock cannot be taken,
+        // such as a read-only one, does not stop the prune: it leaves those files alone.
+        let stale = Self::stale_in(&dirs::TRUSTED_CONFIGS)?;
+        let lock = config_file::lock_trust_records()
+            .inspect_err(|err| debug!("pruning trust records without the lock: {err}"));
+        Self::remove_stale(stale, lock.is_ok())?;
+        drop(lock);
+        let stale = Self::stale_in(&dirs::IGNORED_CONFIGS)?;
+        Self::remove_stale(stale, false)
     }
 
-    /// Remove the entries whose target is gone.
+    /// Finds the entries whose target is gone, for [`Self::remove_stale`] to remove.
     ///
     /// Resolve first. Asking whether the *entry* exists answers the wrong question: mise records
     /// these as symlinks on unix and, since Windows symlinks need a privilege mise does not
@@ -183,30 +194,61 @@ impl Trust {
     /// `mark_as_monorepo_root` writes a `.monorepo` marker; those hold a checksum or nothing at
     /// all, not a path, so they are skipped here and removed with the
     /// entry they belong to — the way `config_file::untrust` already removes them all together.
-    fn clean_in(dir: &Path) -> Result<()> {
-        if dir.is_dir() {
-            for path in file::ls(dir)? {
-                if is_trust_metadata(&path) {
-                    continue;
+    ///
+    /// Nor is the temporary file a trust write renames over a `.hash` sidecar; it is listed
+    /// apart, for the removal to decide on.
+    fn stale_in(dir: &Path) -> Result<Vec<Stale>> {
+        let mut stale = vec![];
+        if !dir.is_dir() {
+            return Ok(stale);
+        }
+        for path in file::ls(dir)? {
+            if is_trust_hash_in_writing(&path) {
+                stale.push(Stale::HashInWriting(path));
+                continue;
+            }
+            if is_trust_metadata(&path) {
+                continue;
+            }
+            let Some(seen) = EntryStamp::of(&path)? else {
+                continue; // gone since the listing
+            };
+            if target_is_gone(&path, &seen.target) {
+                stale.push(Stale::Entry(path, seen));
+            }
+        }
+        Ok(stale)
+    }
+
+    /// Removes what [`Self::stale_in`] found: an entry, with its metadata, only if it and the
+    /// metadata are still what the scan judged and its target is still gone. A `mise trust`
+    /// since the scan replaces the record or, when the record already points at the right path,
+    /// rewrites only its `.hash` and markers; either way the entry stays, as does one whose
+    /// project has come back. Only these entries' targets are looked at again, not every
+    /// entry's. `locked` says whether the caller holds
+    /// `config_file::lock_trust_records`, which every write of a `.hash` sidecar holds from
+    /// start to rename: with it, a temporary file still there is what a crash left behind and is
+    /// removed; without it, it may be a write in progress and is left alone.
+    fn remove_stale(stale: Vec<Stale>, locked: bool) -> Result<()> {
+        for stale in stale {
+            match stale {
+                Stale::HashInWriting(path) => {
+                    if locked {
+                        remove_if_present(&path)?;
+                    }
                 }
-                let keep = match file::resolve_symlink(&path)? {
-                    // `try_exists` rather than `exists`, which reports a metadata error — an
-                    // offline network share, a home directory that is not unlocked — as "not
-                    // there". Keep the entry when the answer is unknown: prune removes records,
-                    // and losing trust for a project that does exist is the costlier mistake.
-                    Some(target) => target.try_exists().unwrap_or_else(|err| {
-                        debug!("keeping {}: {err}", display_path(&path));
-                        true
-                    }),
-                    None => false,
-                };
-                if !keep {
-                    remove_file(&path)?;
+                Stale::Entry(path, seen) => {
+                    if EntryStamp::of(&path)?.as_ref() != Some(&seen) {
+                        debug!("keeping {}: changed since the scan", display_path(&path));
+                        continue;
+                    }
+                    if !target_is_gone(&path, &seen.target) {
+                        debug!("keeping {}: its target is back", display_path(&path));
+                        continue;
+                    }
+                    remove_if_present(&path)?;
                     for ext in TRUST_METADATA_EXTENSIONS {
-                        let sibling = config_file::with_appended_extension(&path, ext);
-                        if sibling.exists() {
-                            remove_file(&sibling)?;
-                        }
+                        remove_if_present(&config_file::with_appended_extension(&path, ext))?;
                     }
                 }
             }
@@ -215,8 +257,106 @@ impl Trust {
     }
 }
 
+/// Something in a trust or ignore directory that [`Trust::clean`] means to remove.
+enum Stale {
+    /// An entry whose target is gone, as the scan saw it.
+    Entry(PathBuf, EntryStamp),
+    /// The temporary file of a `.hash` sidecar's write.
+    HashInWriting(PathBuf),
+}
+
+/// What a trust entry was when the prune scanned it: the path it records, the record file
+/// itself and the metadata beside it, so an entry rewritten since, even with the same path, is
+/// told apart, as is one whose `.hash` or markers alone were. mise writes a record and a `.hash`
+/// by renaming a new file over the old, which on unix gives it a new inode.
+#[derive(Debug, PartialEq)]
+struct EntryStamp {
+    target: Option<PathBuf>,
+    record: FileStamp,
+    metadata: [Option<FileStamp>; TRUST_METADATA_EXTENSIONS.len()],
+}
+
+impl EntryStamp {
+    /// The stamp of the entry at `path`, or `None` when there is none. Reads only the entry and
+    /// its metadata, never its target.
+    fn of(path: &Path) -> Result<Option<Self>> {
+        let Some(record) = FileStamp::of(path)? else {
+            return Ok(None);
+        };
+        let mut metadata = [None, None, None];
+        for (stamp, ext) in metadata.iter_mut().zip(TRUST_METADATA_EXTENSIONS) {
+            *stamp = FileStamp::of(&config_file::with_appended_extension(path, ext))?;
+        }
+        Ok(Some(Self {
+            target: file::resolve_symlink(path)?,
+            record,
+            metadata,
+        }))
+    }
+}
+
+/// Which file is at a path, as far as its metadata tells, without following a link.
+#[derive(Debug, PartialEq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Result<Option<Self>> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        Ok(Some(Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode,
+        }))
+    }
+}
+
+/// Whether `target`, the path the entry `entry` records, is gone, so the entry can be pruned.
+/// `try_exists` rather than `exists`, which reports a metadata error — an offline network
+/// share, a home directory that is not unlocked — as "not there". Keep the entry when the
+/// answer is unknown: prune removes records, and losing trust for a project that does exist is
+/// the costlier mistake.
+fn target_is_gone(entry: &Path, target: &Option<PathBuf>) -> bool {
+    match target {
+        Some(target) => !target.try_exists().unwrap_or_else(|err| {
+            debug!("keeping {}: {err}", display_path(entry));
+            true
+        }),
+        None => true,
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// The suffixes `config_file` appends to a trust entry for the metadata that belongs to it.
 const TRUST_METADATA_EXTENSIONS: [&str; 3] = ["hash", "monorepo", config_file::ENV_FILE_APPROVAL];
+
+/// Whether a file in the trust directory is the temporary file of a `.hash` sidecar's write.
+fn is_trust_hash_in_writing(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(config_file::is_trust_hash_in_writing)
+}
 
 /// Whether a file in the trust directory is metadata for an entry rather than an entry itself.
 fn is_trust_metadata(path: &Path) -> bool {
@@ -535,15 +675,57 @@ pub(super) fn untrust_config_file(
             // The command names the root: without a path it would act on the nearest config, whose
             // root can be another one, such as a nested root left after the project's own config
             // was removed. The path is absolute, since a quoted `~` would not expand.
-            warn!(
-                "{} is trusted in all worktrees of its git repository, so it will still be trusted. Use `mise trust --untrust --worktrees {}` or `mise trust --ignore`.",
-                display_path_escaped(&root),
-                shell_arg(&root)
-            );
+            warn!("{}", worktrees_grant_hint(&root, cfg!(windows)));
         }
     }
 
     Ok(())
+}
+
+/// The warning that `root` is still trusted through a grant for all worktrees, with the command
+/// that removes the grant. Like [`script_target_hint`], the command quotes `root` with
+/// [`shell_arg`] on Unix and, on Windows, only for the shell `MISE_SHELL` names; when no quoting
+/// is known to be safe there, it names the path on its own, with control characters escaped.
+fn worktrees_grant_hint(root: &Path, windows: bool) -> String {
+    let argument = if windows {
+        config_file::shell_path_argument(root)
+    } else {
+        Some(shell_arg(root))
+    };
+    let lead = format!(
+        "{} is trusted in all worktrees of its git repository, so it will still be trusted.",
+        display_path_escaped(root)
+    );
+    match argument {
+        Some(arg) => {
+            format!("{lead} Use `mise trust --untrust --worktrees {arg}` or `mise trust --ignore`.")
+        }
+        None => format!(
+            "{lead} Run `mise trust --untrust --worktrees` with the path {}, quoted for your shell, or use `mise trust --ignore`.",
+            style::escape_controls(&root.display().to_string())
+        ),
+    }
+}
+
+/// The hint that tells a user who named a link to a task script to approve its target instead.
+/// On Unix the command quotes `target` for bash and zsh with [`shell_arg`]. On Windows, where
+/// PowerShell and cmd.exe read those quotes differently, the path is quoted only for the shell
+/// `MISE_SHELL` names, as the `mise untrust` hint does; when no quoting is known to be safe there,
+/// the hint names the path on its own, with control characters escaped, and prints no command.
+fn script_target_hint(target: &Path, windows: bool) -> String {
+    let argument = if windows {
+        config_file::shell_path_argument(target)
+    } else {
+        Some(shell_arg(target))
+    };
+    let lead = "If a task runs it as its script, approve the file it leads to instead:";
+    match argument {
+        Some(arg) => format!("{lead} `mise trust {arg}`"),
+        None => format!(
+            "{lead} run `mise trust` with the path {}, quoted for your shell.",
+            style::escape_controls(&target.display().to_string())
+        ),
+    }
 }
 
 /// `path` as one argument for a command printed to the terminal, decoding back to the same path
@@ -763,7 +945,7 @@ impl Trust {
         warn_trusted_via_settings(&roots);
         Ok(())
     }
-    fn trust(&self) -> Result<()> {
+    async fn trust(&self) -> Result<()> {
         let (path, found) = match self.config_file()? {
             // A directory is the project whichever file in it the names in effect pick.
             Some(filename) => (cli_trust_root(&filename, self.named_file()), filename),
@@ -778,7 +960,17 @@ impl Trust {
         // The config found is checked as written, as loading checks it: its trust root has lost
         // a `..` that goes up from a link.
         config_file::refuse_config_through_parent_dir_out_of_link(&found)?;
-        config_file::ensure_trust_can_approve(&path)?;
+        // A task's script is judged as a script whatever its name, as its run is: a dot-named
+        // link to a file in the project, such as `.deploy`, is not linked out, and a dot-named
+        // script below a link out of the project is. Only paranoid mode refuses either.
+        if Settings::get().paranoid.config()
+            && self.named_file()
+            && Self::is_task_script(&found).await
+        {
+            config_file::ensure_script_trust_can_approve(&path)?;
+        } else if let Err(err) = config_file::ensure_trust_can_approve(&path) {
+            return Err(self.with_script_target_hint(err, &path));
+        }
         // Trusting a project lifts its ignore, which `--ignore` records on the project's root
         // even when the file picked here lives in a root nested in it.
         if !self.named_file()
@@ -801,6 +993,37 @@ impl Trust {
         let cfr = path.canonicalize()?;
         info!("trusted {}", display_path_escaped(&cfr));
         Ok(())
+    }
+
+    /// `err`, the refusal of `path` as linked config, with a second way out when `path` may be a
+    /// script instead. A task whose `file` is a template is not matched to the file it renders
+    /// to, so a dot-named link to a file in the project, such as `.deploy`, is judged as config
+    /// by its name. The link leads nowhere outside the project, and a script is approved by the
+    /// file it leads to, so naming that file approves the script the task runs.
+    fn with_script_target_hint(&self, err: eyre::Report, path: &Path) -> eyre::Report {
+        let in_project_link = self.named_file()
+            && Settings::get().paranoid.config()
+            && !config::has_own_config_filename(path)
+            && config_file::ensure_script_trust_can_approve(path).is_ok();
+        let written = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        match dunce::canonicalize(path) {
+            Ok(target) if in_project_link && target.is_file() && target != written => {
+                eyre::eyre!("{err}\n{}", script_target_hint(&target, cfg!(windows)))
+            }
+            _ => err,
+        }
+    }
+
+    /// Whether `file`, a file the user named, is the script a task of the configs that load
+    /// runs. Untrusted configs are skipped, so only a task that could run counts, and nothing is
+    /// rendered (see [`config::is_declared_task_script`]).
+    async fn is_task_script(file: &Path) -> bool {
+        if !file.is_file() {
+            return false;
+        }
+        let is_script = config::is_declared_task_script(file).await;
+        debug!("{} is a task's script: {is_script}", display_path(file));
+        is_script
     }
 
     /// Trusts the nearest untrusted config. Returns whether there was one.
@@ -1081,6 +1304,65 @@ mod tests {
         assert_eq!(shell_arg(Path::new("/tmp/\u{9b}")), r"$'/tmp/\xc2\x9b'");
     }
 
+    #[test]
+    fn script_target_hint_quotes_for_bash_on_unix() {
+        assert_eq!(
+            script_target_hint(Path::new("/work/it's here/build.sh"), false),
+            "If a task runs it as its script, approve the file it leads to instead: \
+             `mise trust '/work/it'\\''s here/build.sh'`"
+        );
+        let hint = script_target_hint(Path::new("/work/a\x1b[2Jb.sh"), false);
+        assert!(
+            hint.ends_with(r"`mise trust $'/work/a\x1b[2Jb.sh'`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn worktrees_grant_hint_quotes_for_bash_on_unix() {
+        // Only the command is asserted: the path that opens the warning is shown the host's way.
+        let hint = worktrees_grant_hint(Path::new("/work/it's here"), false);
+        assert!(
+            hint.contains(r"`mise trust --untrust --worktrees '/work/it'\''s here'`"),
+            "{hint}"
+        );
+        let hint = worktrees_grant_hint(Path::new("/work/a\x1b[2Jb"), false);
+        assert!(
+            hint.contains(r"`mise trust --untrust --worktrees $'/work/a\x1b[2Jb'`"),
+            "{hint}"
+        );
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+    }
+
+    #[test]
+    fn worktrees_grant_hint_names_the_path_alone_on_windows() {
+        // A control character has no quoting that is safe in every Windows shell, whatever
+        // `MISE_SHELL` names, so the hint prints the path escaped and no command to paste.
+        let hint = worktrees_grant_hint(Path::new("C:\\work\\it's\x1b[2J & x"), true);
+        assert!(
+            hint.ends_with(
+                "Run `mise trust --untrust --worktrees` with the path \
+                 C:\\work\\it's\\u{1b}[2J & x, quoted for your shell, or use `mise trust --ignore`."
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("--worktrees C:"), "{hint}");
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+    }
+
+    #[test]
+    fn script_target_hint_names_the_path_alone_on_windows() {
+        // A control character has no quoting that is safe in every Windows shell, whatever
+        // `MISE_SHELL` names, so the hint prints the path escaped and no command to paste.
+        let hint = script_target_hint(Path::new("C:\\work\\it's\x1b[2J & x.ps1"), true);
+        assert_eq!(
+            hint,
+            "If a task runs it as its script, approve the file it leads to instead: run \
+             `mise trust` with the path C:\\work\\it's\\u{1b}[2J & x.ps1, quoted for your shell."
+        );
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn shell_arg_keeps_bytes_that_are_not_utf8() {
@@ -1137,6 +1419,12 @@ mod tests {
     /// is deleted it reports `false` whether or not anything removed the entry. Every "was
     /// removed" assertion below would then pass on unix without testing what it names, leaving
     /// only Windows — where the entry is a plain file — actually checking anything.
+    impl Trust {
+        fn clean_in(dir: &Path, locked: bool) -> Result<()> {
+            Self::remove_stale(Self::stale_in(dir)?, locked)
+        }
+    }
+
     fn entry_present(path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok()
     }
@@ -1160,7 +1448,7 @@ mod tests {
         file::make_symlink_or_file(&gone, &store.join("gone")).unwrap();
         std::fs::remove_dir_all(&gone).unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         // The entry whose target is gone goes...
         assert!(
@@ -1187,7 +1475,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
 
         file::make_symlink_or_file(&project, &store.join("dir-target")).unwrap();
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(entry_present(&store.join("dir-target")));
     }
@@ -1195,7 +1483,7 @@ mod tests {
     #[test]
     fn a_store_that_was_never_created_is_not_an_error() {
         let tmp = tempfile::tempdir().unwrap();
-        Trust::clean_in(&tmp.path().join("never-made")).unwrap();
+        Trust::clean_in(&tmp.path().join("never-made"), true).unwrap();
     }
 
     /// A trust entry can have two files beside it: `.hash`, the content-bound trust paranoid mode
@@ -1217,7 +1505,7 @@ mod tests {
         let monorepo = config_file::with_appended_extension(&entry, "monorepo");
         std::fs::write(&monorepo, "").unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(
             entry_present(&entry),
@@ -1251,10 +1539,141 @@ mod tests {
         std::fs::write(&monorepo, "").unwrap();
         std::fs::remove_dir_all(&gone).unwrap();
 
-        Trust::clean_in(&store).unwrap();
+        Trust::clean_in(&store, true).unwrap();
 
         assert!(!entry_present(&entry));
         assert!(!entry_present(&hash));
         assert!(!entry_present(&monorepo));
+    }
+
+    /// The temporary file a trust write renames over a `.hash` sidecar holds a hash, not a path,
+    /// so read as an entry it points nowhere. A prune without the trust lock may be racing that
+    /// write and leaves it; one with the lock, which every such write holds until its rename,
+    /// knows it was left by a crash and removes it.
+    #[test]
+    fn a_hash_being_written_is_pruned_only_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let live = tmp.path().join("live-project");
+        std::fs::create_dir_all(&live).unwrap();
+        // a record name, which ends in `-` and a digest, even with `.hash.` in it
+        let entry = store.join(".config-x.hash.toml-0123abcd");
+        file::make_symlink_or_file(&live, &entry).unwrap();
+        let writing = store.join(".config-x.hash.toml-0123abcd.hash.Ab12Cd");
+        std::fs::write(&writing, "0123456789abcdef").unwrap();
+
+        Trust::clean_in(&store, false).unwrap();
+        assert!(entry_present(&writing), "a write in progress is left alone");
+        assert!(entry_present(&entry), "a record is not a write in progress");
+
+        Trust::clean_in(&store, true).unwrap();
+        assert!(!entry_present(&writing), "under the lock it is a leftover");
+        assert!(entry_present(&entry));
+    }
+
+    /// The scan runs without the trust lock, so `mise trust` can replace an entry between the
+    /// scan finding it stale and the removal. The replacement stays, whether it points somewhere
+    /// else or rewrites the same path; an entry left as the scan saw it still goes.
+    #[test]
+    fn an_entry_replaced_after_the_scan_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let live = tmp.path().join("live-project");
+        std::fs::create_dir_all(&live).unwrap();
+        let gone = tmp.path().join("gone-project");
+        for name in ["retargeted", "rewritten", "untouched"] {
+            file::make_symlink_or_file(&gone, &store.join(name)).unwrap();
+        }
+
+        let stale = Trust::stale_in(&store).unwrap();
+        assert_eq!(stale.len(), 3);
+        file::make_symlink_or_file(&live, &store.join("retargeted")).unwrap();
+        #[cfg(unix)]
+        file::make_symlink_or_file(&gone, &store.join("rewritten")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::remove_file(store.join("rewritten")).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+
+        assert!(entry_present(&store.join("retargeted")));
+        #[cfg(unix)]
+        assert!(entry_present(&store.join("rewritten")));
+        assert!(!entry_present(&store.join("untouched")));
+    }
+
+    /// A project that comes back between the scan and the removal keeps its entry, and so does
+    /// one `mise trust` approved again meanwhile: the record already pointed at the right path,
+    /// so the trust rewrote only the `.hash` beside it.
+    #[test]
+    fn an_entry_whose_target_or_approval_changed_after_the_scan_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let restored = tmp.path().join("restored-project");
+        let reapproved = tmp.path().join("reapproved-project");
+        for name in ["restored", "reapproved"] {
+            let entry = store.join(name);
+            let target = tmp.path().join(format!("{name}-project"));
+            file::make_symlink_or_file(&target, &entry).unwrap();
+            let hash = config_file::with_appended_extension(&entry, "hash");
+            std::fs::write(hash, "0f").unwrap();
+        }
+        let reapproved_hash =
+            config_file::with_appended_extension(&store.join("reapproved"), "hash");
+
+        let stale = Trust::stale_in(&store).unwrap();
+        assert_eq!(stale.len(), 2);
+        std::fs::create_dir_all(&restored).unwrap();
+        // as `write_trust_hash` writes it: a new file renamed over the old one
+        let new_hash = store.join(".reapproved.hash.Ab12Cd");
+        std::fs::write(&new_hash, "1e1e").unwrap();
+        std::fs::rename(&new_hash, &reapproved_hash).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+
+        assert!(entry_present(&store.join("restored")));
+        assert!(entry_present(&config_file::with_appended_extension(
+            &store.join("restored"),
+            "hash"
+        )));
+        assert!(entry_present(&store.join("reapproved")));
+        assert_eq!(std::fs::read_to_string(&reapproved_hash).unwrap(), "1e1e");
+        assert!(
+            !reapproved.exists(),
+            "kept for its approval, not its target"
+        );
+    }
+
+    /// A temporary hash file seen by the scan, which runs without the lock, may be a write that
+    /// renames it away before the removal takes the lock; the removal then finds nothing to do.
+    #[test]
+    fn a_hash_write_finished_after_the_scan_is_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("trusted-configs");
+        std::fs::create_dir_all(&store).unwrap();
+        let writing = store.join(".a-b-0f.hash.Ab12Cd");
+        std::fs::write(&writing, "0f").unwrap();
+
+        let stale = Trust::stale_in(&store).unwrap();
+        std::fs::rename(&writing, store.join("a-b-0f.hash")).unwrap();
+        Trust::remove_stale(stale, true).unwrap();
+        assert!(entry_present(&store.join("a-b-0f.hash")));
+    }
+
+    #[test]
+    fn only_the_temporary_name_of_a_hash_write_is_taken_for_one() {
+        for name in [".a-b-0f.hash.Ab12Cd", ".0f.hash.x9"] {
+            assert!(config_file::is_trust_hash_in_writing(name), "{name}");
+        }
+        for name in [
+            ".config-x.hash.toml-0f",
+            ".config-x-0f.hash",
+            "a-b-0f.hash.Ab12Cd",
+            ".a-b-0f.monorepo.Ab12Cd",
+            ".a-b-0f.hash.",
+            ".a-b-0f.hash.tmp.12.0",
+        ] {
+            assert!(!config_file::is_trust_hash_in_writing(name), "{name}");
+        }
     }
 }

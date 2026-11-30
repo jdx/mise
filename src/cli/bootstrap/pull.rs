@@ -101,6 +101,26 @@ struct BootstrapPullInstall {
     #[usage(long, value_name = "PATH")]
     mise_bin: Option<PathBuf>,
 
+    /// The account the bootstrap acts for, such as the one that owns Homebrew
+    ///
+    /// The bootstrap still runs as root, but sees this account as `SUDO_USER`
+    /// and `MISE_BOOTSTRAP_USER`, as if the account had run
+    /// `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew
+    /// packages, per-user macOS preferences, LaunchAgents, dotfiles, shell
+    /// activation, repositories and tools are applied as the account. Without
+    /// it, root acts for itself.
+    #[usage(long, value_name = "NAME")]
+    user: Option<String>,
+
+    /// Update the mise executable to the newest release before each apply
+    ///
+    /// Runs the bootstrap with `--self-update`, which installs the newest
+    /// signed mise release over the executable the service runs, then
+    /// applies the commit with it. A failed update fails the apply, which
+    /// is retried like any other failure.
+    #[usage(long)]
+    self_update: bool,
+
     /// Directory for the pin, state, log and checkout
     ///
     /// Defaults to /var/db/mise/bootstrap-pull on macOS and
@@ -229,9 +249,15 @@ impl BootstrapPullInstall {
             env: (!self.env.is_empty()).then(|| self.env.clone()),
             interval_secs: interval.as_secs(),
             mise_bin,
+            user: self.user.clone(),
+            self_update: self.self_update,
             allowed_signers_sha256: pull::signers_digest(&signers),
         };
         pin.validate()?;
+        // a run cannot act for an account this host does not have
+        if let Some(user) = &pin.user {
+            crate::system::bootstrap_user::BootstrapUser::lookup(user)?;
+        }
 
         if !self.no_service {
             if !cfg!(any(target_os = "macos", target_os = "linux")) {
@@ -960,7 +986,7 @@ impl BootstrapPullRun {
         let env_changed = state
             .good_record
             .as_ref()
-            .is_some_and(|record| record.env != pin.env);
+            .is_some_and(|record| record.env != pin.env || record.user != pin.user);
         if matches!(decision, Decision::UpToDate) && env_changed {
             decision = match state.retry_after {
                 Some(until)
@@ -1038,6 +1064,7 @@ fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> 
         commit: commit.to_string(),
         signer,
         env: pin.env.clone(),
+        user: pin.user.clone(),
         applied_at,
         mise_version: env!("CARGO_PKG_VERSION").to_string(),
         hostname: pull::hostname(),
@@ -1067,14 +1094,49 @@ struct RunFailure {
 /// Runs `mise bootstrap --yes` from the checkout, trusted, with nobody to
 /// answer a prompt: stdin is closed and the output goes to the log. As root,
 /// steps that need root run directly instead of through sudo.
+///
+/// With a `user` pinned, the bootstrap acts for that account: it sees the
+/// account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, finds a `sudo` first on
+/// `PATH` that keeps them, and applies the account's parts as the account.
 fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
     // config search walks up from the canonical checkout, so the ceiling must
     // be canonical too: macOS's /var is a link to /private/var
     let ceiling = dunce::canonicalize(&paths.dir)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    // a self-update replaces the executable it runs, which must be the one
+    // the service runs, even when someone runs `pull run` with another mise
+    let exe = if pin.self_update {
+        pin.mise_bin.clone()
+    } else {
+        std::env::current_exe()?
+    };
+    let mut command = Command::new(exe);
+    command.args(["bootstrap", "--yes"]);
+    if pin.self_update {
+        command.arg("--self-update");
+    }
+    // whatever the service's environment says, root acts for the pinned
+    // account or for itself
+    for key in [
+        crate::system::bootstrap_user::USER_ENV,
+        crate::system::bootstrap_user::AS_USER_ENV,
+        "SUDO_USER",
+        "SUDO_UID",
+        "SUDO_GID",
+        "SUDO_COMMAND",
+    ] {
+        command.env_remove(key);
+    }
+    if let Some(name) = &pin.user {
+        let user = crate::system::bootstrap_user::BootstrapUser::lookup(name)?;
+        command.envs(user.sudo_env());
+        let bin = pull::write_sudo_shim(paths)?;
+        let path = std::env::var_os("PATH").unwrap_or_else(|| pull::SERVICE_PATH.into());
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
+        command.env("PATH", path);
+        log.line(&format!("acting for {name} (uid {})", user.uid));
+    }
     command
-        .args(["bootstrap", "--yes"])
         .current_dir(&checkout)
         .stdin(Stdio::null())
         .stdout(log.file.try_clone()?)
@@ -1140,6 +1202,12 @@ impl BootstrapPullStatus {
         miseprintln!("repository:  {} ({})", pin.repository, pin.full_ref());
         if let Some(env) = &pin.env {
             miseprintln!("environment: {}", env.join(","));
+        }
+        if let Some(user) = &pin.user {
+            miseprintln!("user:        {user}");
+        }
+        if pin.self_update {
+            miseprintln!("self-update: on");
         }
         miseprintln!(
             "interval:    {}",

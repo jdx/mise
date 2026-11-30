@@ -543,7 +543,7 @@ impl AccountCredentials {
 }
 
 #[cfg(unix)]
-fn drop_privileges(
+pub(crate) fn drop_privileges(
     uid: nix::unistd::Uid,
     gid: nix::unistd::Gid,
     groups: &[nix::libc::gid_t],
@@ -567,7 +567,10 @@ fn drop_privileges(
 
 /// The account's groups, primary group first, as `initgroups` would set them.
 #[cfg(unix)]
-fn supplementary_groups(name: &str, gid: nix::libc::gid_t) -> Result<Vec<nix::libc::gid_t>> {
+pub(crate) fn supplementary_groups(
+    name: &str,
+    gid: nix::libc::gid_t,
+) -> Result<Vec<nix::libc::gid_t>> {
     use nix::libc;
     let cname = std::ffi::CString::new(name)?;
     let mut capacity: libc::c_int = 32;

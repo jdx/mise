@@ -54,7 +54,7 @@ pub(crate) mod tool_versions;
 mod typed_consent;
 mod unknown_key;
 
-pub use typed_consent::{CommandOrigin, set_command_origin};
+pub use typed_consent::{CommandOrigin, set_command_origin, shell_path_argument};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConfigFileType {
@@ -857,7 +857,18 @@ pub fn config_trust_root(path: &Path) -> PathBuf {
 /// ([`project_is_ignored`]), so the trust its own directory has, from a trusted monorepo root
 /// above it or from CI, does not count. `trusted_config_paths` still does.
 pub fn is_path_trusted(path: &Path) -> bool {
-    if let Some(project) = config_root::linked_project(path) {
+    is_trusted_given_link(path, config_root::linked_project(path))
+}
+
+/// [`is_path_trusted`] for `path`, a file the caller knows is a script, such as the one a task
+/// runs, which [`config_root::linked_project_of_script`] judges whatever its name.
+pub fn is_script_trusted(path: &Path) -> bool {
+    is_trusted_given_link(path, config_root::linked_project_of_script(path))
+}
+
+/// [`is_path_trusted`] once `linked`, the project a link inside it leads `path` out of, is known.
+fn is_trusted_given_link(path: &Path, linked: Option<PathBuf>) -> bool {
+    if let Some(project) = linked {
         return is_trusted(&project);
     }
     if project_is_ignored(path) && !is_trusted_via_config_paths(path) {
@@ -1185,6 +1196,29 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
     Err(UntrustedConfig(path.into(), Untrusted::NotTrusted))?
 }
 
+/// Trusts the project of `path`, a file that defines a task, where [`trust_check`] would have
+/// trusted it because the command was typed on a terminal, and returns whether it did. A task's
+/// config can load without that check, as a `[tasks]`-only `mise.toml` does, and what the task
+/// names is then used only once the project is trusted (`Task::is_trusted`). There is no prompt
+/// here: everything that would have prompted leaves the project untrusted.
+pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
+    let hook_env = !*env::IS_RUNNING_AS_SHIM
+        && env::ARGS.read().unwrap().get(1).map(String::as_str) == Some("hook-env");
+    if Settings::safe_mode()
+        || *REQUIRE_EXPLICIT_TRUST
+        || STRICT_TRUST.load(Ordering::Relaxed)
+        || hook_env
+        || mise_util::testing::in_tests()
+    {
+        return Ok(false);
+    }
+    let config_root = config_trust_root(path);
+    if !implicit_trust_may_record(path, &config_root) {
+        return Ok(false);
+    }
+    typed_consent::trust_typed_command(path, &config_root)
+}
+
 /// Fails with [`Untrusted::LinkedInProject`] for a config that paranoid mode reaches through a
 /// symlink inside a project. Paranoid mode approves a file by its content, and a link inside a
 /// project is that project's to change, so no trust record can approve such a config: loading it
@@ -1194,8 +1228,21 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
 /// goes up from a link: see [`refuse_config_through_parent_dir_out_of_link`].
 pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
     refuse_config_through_parent_dir_out_of_link(path)?;
+    refuse_linked_in_project(path, config_root::linked_project)
+}
+
+/// [`ensure_trust_can_approve`] for `path`, a file the caller knows is a script, such as the one
+/// a task runs, which [`config_root::linked_project_of_script`] judges whatever its name.
+pub fn ensure_script_trust_can_approve(path: &Path) -> eyre::Result<()> {
+    refuse_linked_in_project(path, config_root::linked_project_of_script)
+}
+
+fn refuse_linked_in_project(
+    path: &Path,
+    linked_project: fn(&Path) -> Option<PathBuf>,
+) -> eyre::Result<()> {
     if Settings::try_get().is_ok_and(|settings| settings.paranoid.config())
-        && let Some(project) = config_root::linked_project(path)
+        && let Some(project) = linked_project(path)
     {
         Err(UntrustedConfig(
             path.into(),
@@ -1788,11 +1835,103 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
             && path.is_file()
             && !looks_like_config_file(path));
     let hash = if env_file || paranoid.config() || (paranoid.env_files() && path.is_file()) {
-        Some(hash::file_hash_sha256(path, None)?)
+        Some(hash_of_regular_file(path)?)
     } else {
         None
     };
     write_trust_record(&canonicalized_path, hash, env_file)
+}
+
+/// Moves the approval of `old`, the text the file at `path` held, to `new`, the text mise has
+/// just written there in its place, as `mise generate tool-stub --lock` does.
+///
+/// Only a record bound to the hash of `old` is renewed. Trust that is not bound to the content
+/// (by path, `trusted_config_paths`, or where the file lies) still holds for `new` without a
+/// change, and a file whose old text was not approved is left unapproved. An env file approval
+/// is never approval as config, so it is not moved either.
+///
+/// A compare-and-swap on the record: it is read and its hash replaced with the record lock
+/// held, and only the hash of a record that is there is replaced. A record is never created
+/// here, so a `mise trust --untrust` that ran since the caller checked the file stays in force.
+///
+/// The record is looked at once before the lock is taken, and a file with no such approval
+/// returns there: taking the lock writes to the state directory, and a file trusted some other
+/// way (`trusted_config_paths` with a read-only state directory, say) has nothing to renew and
+/// must not fail after the caller has already replaced it.
+pub fn renew_content_trust(path: &Path, old: &str, new: &str) -> Result<()> {
+    renew_content_trust_locking(path, old, new, lock_trust_records)
+}
+
+fn renew_content_trust_locking(
+    path: &Path,
+    old: &str,
+    new: &str,
+    lock: impl FnOnce() -> Result<fslock::LockFile>,
+) -> Result<()> {
+    let canonical = path.canonicalize()?;
+    let old = hash::hash_sha256_to_str(old);
+    if approval_of(&canonical, &old)?.is_none() {
+        return Ok(());
+    }
+    let _lock = lock()?;
+    // Again under the lock: the record may have been removed or replaced since.
+    let Some(record) = approval_of(&canonical, &old)? else {
+        return Ok(());
+    };
+    IS_TRUSTED.lock().unwrap().remove(&canonical);
+    write_trust_hash(&record.sidecar("hash"), &hash::hash_sha256_to_str(new))?;
+    Ok(())
+}
+
+/// The trust record of `canonical` when it approves it as config for the content whose sha256
+/// is `hash`.
+fn approval_of(canonical: &Path, hash: &str) -> Result<Option<TrustRecord>> {
+    let record = TrustRecord::find(canonical);
+    if !record.has_hash() || record.is_env_file_approval() {
+        return Ok(None);
+    }
+    match std::fs::read_to_string(record.sidecar("hash")) {
+        Ok(approved) if approved == hash => Ok(Some(record)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err)?,
+    }
+}
+
+/// Holds the lock every change to a trust record takes: writing one, renewing its hash, and
+/// removing it. A change that reads a record before it writes, as a renewal does, then cannot
+/// act on a record another process has removed or replaced meanwhile. Kept beside the records
+/// rather than among them, so it is never listed as one.
+///
+/// The lock is not reentrant: nothing that holds it may call another function that takes it.
+pub fn lock_trust_records() -> Result<fslock::LockFile> {
+    crate::lock_file::LockFile::at(&dirs::STATE.join("trusted-configs.lock")).lock()
+}
+
+/// Writes the `.hash` sidecar of a record. A reader without the lock, such as the check
+/// [`renew_content_trust`] makes before it takes it, sees the old hash or the new one, never an
+/// empty or partial file: the hash goes to a temporary file beside the sidecar, which is then
+/// renamed over it. That file is named `.<sidecar>.<random>` (see [`is_trust_hash_in_writing`]),
+/// so it is never taken for a record or a sidecar, which are only ever looked up by name. Every
+/// caller holds [`lock_trust_records`] for the whole write, so one seen by a holder of the lock
+/// is what a crash left behind, which `mise prune --configs` removes.
+fn write_trust_hash(sidecar: &Path, hash: &str) -> Result<()> {
+    file::write_atomic(sidecar, hash)
+}
+
+/// Whether `name`, a file name in the trust directory, is the temporary file
+/// [`write_trust_hash`] writes before renaming it over a `.hash` sidecar:
+/// `.<record>.hash.<random>`, the random part letters and digits. No record has such a name:
+/// one ends in `-` and a hex digest, so its last `.`-separated part has a `-` in it, and a
+/// sidecar's stem is a record's name, which does not end in `.hash`.
+pub fn is_trust_hash_in_writing(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(sidecar, random)| {
+            sidecar.ends_with(".hash")
+                && !random.is_empty()
+                && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
@@ -1803,6 +1942,7 @@ fn write_trust_record(
     hash: Option<String>,
     env_file: bool,
 ) -> Result<()> {
+    let _lock = lock_trust_records()?;
     // Written under the current name: a record under an older name does not say what it approves
     // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
     let hashed_path = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
@@ -1815,7 +1955,7 @@ fn write_trust_record(
     let trust_hash_path = with_appended_extension(&hashed_path, "hash");
     let env_file_path = with_appended_extension(&hashed_path, ENV_FILE_APPROVAL);
     if let Some(hash) = hash {
-        file::write(trust_hash_path, hash)?;
+        write_trust_hash(&trust_hash_path, &hash)?;
     } else if trust_hash_path.exists() {
         // This is trust by path. A hash left by an approval of a file that was at this path
         // would keep the record bound to that file's content.
@@ -1948,12 +2088,13 @@ fn renewable_destination(destination: &Path) -> Option<PathBuf> {
 /// cannot move the renewal to another file, and the hash is of what mise wrote, not of what is
 /// on disk now, which may have replaced it. A record removed meanwhile is not written again.
 fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
+    let _lock = lock_trust_records()?;
     let record = TrustRecord::find(destination);
     if !record.has_hash() {
         return Ok(());
     }
     IS_TRUSTED.lock().unwrap().remove(destination);
-    file::write(record.sidecar("hash"), hash::hash_sha256_to_str(written))?;
+    write_trust_hash(&record.sidecar("hash"), &hash::hash_sha256_to_str(written))?;
     Ok(())
 }
 
@@ -2534,6 +2675,7 @@ pub fn untrust_recorded(identity: &Path) -> eyre::Result<()> {
         file::remove_file(&ignore_path)?;
     }
     IS_IGNORED.lock().unwrap().remove(identity);
+    let _lock = lock_trust_records()?;
     // The current name also covers sidecars left without a record, such as the monorepo marker
     // of a root trusted through `trusted_config_paths`.
     let current = dirs::TRUSTED_CONFIGS.join(record_name(identity));
@@ -2718,8 +2860,77 @@ impl TrustRecord {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(err) => Err(err)?,
         };
-        Ok(hash == hash::file_hash_sha256(path, None)?)
+        let current = match hash_of_read_content(path) {
+            Some(read) => read,
+            None => hash_of_regular_file(path)?,
+        };
+        Ok(hash == current)
     }
+}
+
+/// The sha256 of the file at `path`, read as a config file is: only a regular file, opened
+/// without blocking, and no more than [`crate::file::CONFIG_FILE_LIMIT`]. A trust check runs
+/// before the file is read for use, where a pipe put in an approved file's place would
+/// otherwise hang completion and every other command that only looks at a task.
+fn hash_of_regular_file(path: &Path) -> eyre::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = crate::file::open_regular_file(path)
+        .map_err(|err| eyre::eyre!("hashing {}: {err}", display_path(path)))?;
+    let mut body = Vec::new();
+    file.take(crate::file::CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > crate::file::CONFIG_FILE_LIMIT {
+        eyre::bail!("not hashing {}: it is too large", display_path(path));
+    }
+    Ok(hex::encode(Sha256::digest(&body)))
+}
+
+thread_local! {
+    /// The canonical path of a file a caller already read, with the hash of the text it read,
+    /// while [`is_path_trusted_for_content`] checks it.
+    static READ_CONTENT: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The hash of the text read from `path`, when [`is_path_trusted_for_content`] is checking it.
+fn hash_of_read_content(path: &Path) -> Option<String> {
+    READ_CONTENT.with(|read| {
+        let read = read.borrow();
+        let (read_path, hash) = read.as_ref()?;
+        (path.canonicalize().ok().as_ref() == Some(read_path)).then(|| hash.clone())
+    })
+}
+
+/// [`is_path_trusted`] for `content`, the text the caller read from `path` and is about to use.
+///
+/// Where trust is bound to the file's content (the paranoid `config` category, or a record
+/// with a hash), it is judged by the hash of that text instead of the file read again. The file
+/// can change between two reads, and then what was checked is not what is used.
+pub fn is_path_trusted_for_content(path: &Path, content: &str) -> bool {
+    trusted_for_content(path, content, is_path_trusted)
+}
+
+/// [`is_path_trusted_for_content`] for `path`, a file the caller knows is a script: see
+/// [`is_script_trusted`].
+pub fn is_script_trusted_for_content(path: &Path, content: &str) -> bool {
+    trusted_for_content(path, content, is_script_trusted)
+}
+
+fn trusted_for_content(path: &Path, content: &str, check: fn(&Path) -> bool) -> bool {
+    struct Forget;
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            READ_CONTENT.with(|read| read.borrow_mut().take());
+        }
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    let hash = hash::hash_sha256_to_str(content);
+    READ_CONTENT.with(|read| *read.borrow_mut() = Some((canonical, hash)));
+    let _forget = Forget;
+    check(path)
 }
 
 /// The records in `dir` that hold `identity`, a path already resolved, under its current name
@@ -4016,6 +4227,29 @@ mod env_file_trust_tests {
         assert!(!is_trusted(&path));
     }
 
+    /// A caller that read a file judges the text it read, not the file read again: the file can
+    /// change in between, and then the check would pass for text that is not the one used.
+    #[test]
+    fn trust_bound_to_content_is_judged_for_the_text_read() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("build.sh");
+        let approved = "#!/bin/sh\n#USAGE flag \"--release\"\n";
+        let swapped = "#!/bin/sh\n#USAGE include file=\"/etc/passwd\"\n";
+        std::fs::write(&path, approved).unwrap();
+        trust(&path).unwrap();
+
+        assert!(is_path_trusted_for_content(&path, approved));
+        assert!(!is_path_trusted_for_content(&path, swapped));
+        // the file has changed since it was read, and the text read is what is judged
+        std::fs::write(&path, swapped).unwrap();
+        assert!(!is_path_trusted(&path));
+        assert!(is_path_trusted_for_content(&path, approved));
+        // and the text is forgotten after the check
+        assert!(!is_path_trusted(&path));
+    }
+
     #[test]
     fn a_missing_file_is_not_loaded() {
         let held = crate::test::SettingsGuard::lock();
@@ -4128,6 +4362,122 @@ mod env_file_trust_tests {
         // Trusting the path as config replaces the approval.
         trust(&path).unwrap();
         assert!(is_trusted(&path));
+        untrust(&path).unwrap();
+        Settings::reset(None);
+    }
+
+    /// `generate tool-stub --lock` moves a stub's approval to the text it wrote, but only an
+    /// approval that is still there and still names the text it checked.
+    #[test]
+    fn a_renewal_moves_only_the_approval_that_is_still_there() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stub");
+        std::fs::write(&path, "version = \"1\"\n").unwrap();
+        trust(&path).unwrap();
+
+        renew_content_trust(&path, "version = \"1\"\n", "version = \"2\"\n").unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"2\"\n"));
+        assert!(!is_path_trusted_for_content(&path, "version = \"1\"\n"));
+
+        // from text that is not the approved one, nothing moves
+        renew_content_trust(&path, "version = \"1\"\n", "version = \"3\"\n").unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"2\"\n"));
+        assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+
+        // an approval revoked after the caller checked the file stays revoked
+        untrust(&path).unwrap();
+        renew_content_trust(&path, "version = \"2\"\n", "version = \"3\"\n").unwrap();
+        assert!(!has_trust_record(&path));
+        assert!(!has_trust_hash(&path));
+        assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+        Settings::reset(None);
+    }
+
+    /// Every writer of a `.hash` sidecar replaces it whole, through a temporary file it renames
+    /// over the sidecar, so a reader without the lock never sees it empty or cut short, and no
+    /// temporary file is left among the records.
+    #[test]
+    fn a_hash_sidecar_is_replaced_whole_with_nothing_left_beside_it() {
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stub");
+        let v1 = "version = \"1\"\n";
+        let v2 = "version = \"2\"\n";
+        let v3 = "version = \"3\"\n";
+        std::fs::write(&path, v1).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let sidecar = TrustRecord::find(&canonical).sidecar("hash");
+        // a longer hash at the sidecar, which a write in place that did not truncate would
+        // leave a tail of
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, "f".repeat(200)).unwrap();
+        let left_beside = || {
+            let prefix = format!(".{}.", sidecar.file_name().unwrap().to_string_lossy());
+            file::ls(&dirs::TRUSTED_CONFIGS)
+                .unwrap()
+                .into_iter()
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+                })
+                .collect::<Vec<_>>()
+        };
+        let hash_of = |content: &str| hash::hash_sha256_to_str(content);
+
+        trust(&path).unwrap(); // write_trust_record
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v1));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        renew_content_trust(&path, v1, v2).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v2));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        renew_trust_record(&canonical, v3).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), hash_of(v3));
+        assert_eq!(left_beside(), Vec::<PathBuf>::new());
+
+        untrust(&path).unwrap();
+        Settings::reset(None);
+    }
+
+    /// A stub with no content-bound approval has nothing to renew, so the renewal does not
+    /// take the lock, which writes to the state directory: one that is read-only does not fail
+    /// a `--lock` that has already rewritten the stub.
+    #[cfg(unix)]
+    #[test]
+    fn a_renewal_with_nothing_to_renew_does_not_need_a_writable_state_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root writes to a read-only directory anyway
+        }
+        let held = crate::test::SettingsGuard::lock();
+        paranoid_on(&held);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let lock = || crate::lock_file::LockFile::at(&state.join("trusted-configs.lock")).lock();
+        let path = tmp.path().join("stub");
+        std::fs::write(&path, "version = \"1\"\n").unwrap();
+
+        // no record at all, as for a stub `trusted_config_paths` trusts
+        renew_content_trust_locking(&path, "version = \"1\"\n", "version = \"2\"\n", lock).unwrap();
+        assert!(!has_trust_record(&path));
+
+        // a record bound to other text
+        trust(&path).unwrap();
+        renew_content_trust_locking(&path, "version = \"0\"\n", "version = \"2\"\n", lock).unwrap();
+        assert!(is_path_trusted_for_content(&path, "version = \"1\"\n"));
+
+        // control: an approval to renew takes the lock, which this directory refuses
+        assert!(
+            renew_content_trust_locking(&path, "version = \"1\"\n", "version = \"2\"\n", lock)
+                .is_err()
+        );
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
         untrust(&path).unwrap();
         Settings::reset(None);
     }

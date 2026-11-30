@@ -38,6 +38,7 @@ use crate::toolset::ResolveOptions;
 use crate::ui::prompt::Confirmation;
 use crate::ui::table::MiseTable;
 
+mod as_user;
 mod pull;
 
 /// Set up this machine from your mise config
@@ -830,6 +831,8 @@ enum Commands {
     InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
+    #[usage(name = "__as-user", hide = true)]
+    AsUser(as_user::BootstrapAsUser),
     Accounts(BootstrapAccounts),
     #[usage(hide = true)]
     ConfigRoots(BootstrapConfigRoots),
@@ -2859,6 +2862,18 @@ impl Bootstrap {
             super::dotfiles::ensure_prune_sees_every_group(&config)?;
         }
         let summary = Summary { message: None };
+        // as root on behalf of an account (pull mode's `user`), the account's
+        // parts run as the account; in the mise running one of them, only the
+        // account's share of a part applies
+        let as_user = system::bootstrap_user::BootstrapUser::from_env()?;
+        let in_user_part = system::bootstrap_user::running_as_user();
+        let part_flags = as_user::PartFlags {
+            dry_run: self.dry_run,
+            update: self.update,
+            upgrade: self.upgrade,
+            skip_dirty: self.skip_dirty,
+            prune_dotfiles: self.prune_dotfiles,
+        };
         let accounts_enabled = !skip.contains(&BootstrapPart::Accounts);
         let files_enabled = !skip.contains(&BootstrapPart::Files);
         let configured_accounts =
@@ -3013,6 +3028,8 @@ impl Bootstrap {
         // that build from source need clang
         if skip.contains(&BootstrapPart::Packages) {
             debug!("bootstrap: command line tools skipped with packages");
+        } else if in_user_part {
+            debug!("bootstrap: command line tools are installed by the root bootstrap");
         } else if cfg!(target_os = "macos") && system::command_line_tools_from_config(&config) {
             info!("bootstrap: xcode command line tools");
             system::command_line_tools::apply(self.dry_run)?;
@@ -3068,17 +3085,32 @@ impl Bootstrap {
                 .any(|mp| mp.manager.is_plugin() && !mp.disabled)
                 || (self.dry_run
                     && !system::pending_plugin_packages_from_config(&config).is_empty());
-            let mgrs = all_mgrs
+            let (user_mgrs, mgrs): (Vec<_>, Vec<_>) = all_mgrs
                 .into_iter()
                 .filter(|mp| !mp.manager.is_plugin())
-                .collect::<Vec<_>>();
-            let has_system_packages = mgrs.iter().any(|mp| !mp.disabled);
-            if mgrs.is_empty() {
-                debug!("bootstrap: no [bootstrap.packages] configured, skipping");
+                .partition(|mp| {
+                    (as_user.is_some() || in_user_part)
+                        && system::bootstrap_user::is_user_manager(mp.manager.name())
+                });
+            // the account's managers run as the account, root's as root
+            let (mgrs, user_mgrs) = if in_user_part {
+                (user_mgrs, vec![])
             } else {
+                (mgrs, user_mgrs)
+            };
+            let has_system_packages = mgrs.iter().chain(&user_mgrs).any(|mp| !mp.disabled);
+            if mgrs.is_empty() && user_mgrs.is_empty() {
+                debug!("bootstrap: no [bootstrap.packages] configured, skipping");
+            }
+            if !mgrs.is_empty() {
                 info!("bootstrap: system packages");
                 follow_up.add_package_skips(&mgrs).await;
                 self.run_package_actions(mgrs).await?;
+            }
+            if let Some(user) = &as_user
+                && user_mgrs.iter().any(|mp| !mp.disabled)
+            {
+                as_user::run_part(user, BootstrapPart::Packages, part_flags)?;
             }
             if !has_plugin_packages {
                 self.run_hooks(&config, &hooks, BootstrapHookPhase::PostPackages)
@@ -3194,7 +3226,9 @@ impl Bootstrap {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreRepos)
                 .await?;
             let repos = system::repos_from_config(&config);
-            if repos.is_empty() {
+            if let Some(user) = as_user.as_ref().filter(|_| !repos.is_empty()) {
+                as_user::run_part(user, BootstrapPart::Repos, part_flags)?;
+            } else if repos.is_empty() {
                 debug!("bootstrap: no [bootstrap.repos] configured, skipping");
             } else {
                 info!("bootstrap: repos");
@@ -3214,6 +3248,24 @@ impl Bootstrap {
                 config = Config::reset().await?;
                 hooks = system::hooks_from_config(&config);
             }
+        } else if let Some(user) = &as_user {
+            self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles)
+                .await?;
+            let files = system::files::files_from_config(&config)?;
+            let edits = system::edits::edits_from_config(&config)?;
+            // a prune removes the account's dotfiles that are no longer declared
+            if files.is_empty() && edits.is_empty() && !self.prune_dotfiles {
+                debug!("bootstrap: no [dotfiles] entries configured, skipping");
+            } else {
+                as_user::run_part(user, BootstrapPart::Dotfiles, part_flags)?;
+            }
+            // as in the branch below: a hook may have changed root's config
+            if !self.dry_run {
+                config = Config::reset().await?;
+                hooks = system::hooks_from_config(&config);
+            }
+            self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
+                .await?;
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles)
                 .await?;
@@ -3375,6 +3427,8 @@ impl Bootstrap {
                 .unwrap_or_else(|| system::shell_activation_from_config(&config));
             if activations.is_empty() {
                 debug!("bootstrap: no [bootstrap.mise_shell_activate] configured, skipping");
+            } else if let Some(user) = &as_user {
+                as_user::run_part(user, BootstrapPart::Shell, part_flags)?;
             } else {
                 info!("bootstrap: shell activation");
                 install::apply_shell_activation(&config, activations, self.dry_run, self.yes)?;
@@ -3386,7 +3440,16 @@ impl Bootstrap {
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreDefaults)
                 .await?;
-            let defaults = system::defaults_from_config(&config);
+            let mut defaults = system::defaults_from_config(&config);
+            let login_items = system::login_items_from_config(&config);
+            // per-user preferences and login items are the account's;
+            // machine-wide preferences, Spotlight and the host settings root's
+            let mut user_share = false;
+            if as_user.is_some() || in_user_part {
+                let all = defaults.len();
+                defaults.retain(|request| request.is_system() != in_user_part);
+                user_share = !in_user_part && (defaults.len() < all || !login_items.is_empty());
+            }
             if defaults.is_empty() {
                 debug!("bootstrap: no [bootstrap.settings.macos] preferences configured, skipping");
             } else {
@@ -3404,8 +3467,10 @@ impl Bootstrap {
                     ));
                 }
             }
-            let login_items = system::login_items_from_config(&config);
-            if !login_items.is_empty() {
+            if let Some(user) = as_user.as_ref().filter(|_| user_share) {
+                as_user::run_part(user, BootstrapPart::Defaults, part_flags)?;
+            }
+            if !login_items.is_empty() && as_user.is_none() {
                 info!("bootstrap: login items");
                 let report =
                     install::apply_login_items(login_items, self.dry_run, self.yes).await?;
@@ -3413,14 +3478,16 @@ impl Bootstrap {
                     follow_up.add_skipped(format!("macOS login items: skipped ({reason})"));
                 }
             }
-            if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
-                follow_up.add_skipped(skipped);
+            if !in_user_part {
+                if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
+                    follow_up.add_skipped(skipped);
+                }
+                let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
+                for skipped in host.skipped {
+                    follow_up.add_skipped(skipped);
+                }
+                host_check_error = host.check_error;
             }
-            let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
-            for skipped in host.skipped {
-                follow_up.add_skipped(skipped);
-            }
-            host_check_error = host.check_error;
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
         }
@@ -3431,6 +3498,8 @@ impl Bootstrap {
             let agents = system::launchd_from_config(&config);
             if agents.is_empty() {
                 debug!("bootstrap: no [bootstrap.macos.launchd.agents] configured, skipping");
+            } else if let Some(user) = &as_user {
+                as_user::run_part(user, BootstrapPart::Launchd, part_flags)?;
             } else {
                 info!("bootstrap: launchd agents");
                 let requested = agents.len();
@@ -3524,14 +3593,18 @@ impl Bootstrap {
         } else {
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PreTools)
                 .await?;
-            info!("bootstrap: tools");
-            Install::new_bare(self.dry_run, self.yes).run().await?;
-            if self.upgrade {
-                info!("bootstrap: upgrading tools");
-                Upgrade::new_bare(self.dry_run, self.yes).run().await?;
+            if let Some(user) = &as_user {
+                as_user::run_part(user, BootstrapPart::Tools, part_flags)?;
+            } else {
+                info!("bootstrap: tools");
+                Install::new_bare(self.dry_run, self.yes).run().await?;
+                if self.upgrade {
+                    info!("bootstrap: upgrading tools");
+                    Upgrade::new_bare(self.dry_run, self.yes).run().await?;
+                }
             }
             let account_tools = system::account_tools::requests_from_config(&config)?;
-            if !account_tools.is_empty() {
+            if !account_tools.is_empty() && !in_user_part {
                 info!("bootstrap: tools for other accounts");
                 system::account_tools::apply(&account_tools, self.dry_run)?;
             }
@@ -3543,7 +3616,7 @@ impl Bootstrap {
                 .await?;
         }
 
-        if !skip.contains(&BootstrapPart::Packages) {
+        if !skip.contains(&BootstrapPart::Packages) && !in_user_part {
             let mgrs = system::packages_from_config(&config)?
                 .into_iter()
                 .filter(|mp| mp.manager.is_plugin())
@@ -4583,6 +4656,7 @@ impl Commands {
             Self::AccountToolsPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
+            Self::AsUser(cmd) => Box::pin(async move { cmd.run() }),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
             Self::Compose(cmd) => Box::pin(cmd.run()),
@@ -5544,6 +5618,13 @@ impl BootstrapRemote {
         };
         let config_excludes = system::remote::excludes_from_config(&config);
         let inventory = system::remote::hosts_from_config(&config, &config_excludes)?;
+        let controller_hooks = system::remote_hooks::ControllerHooks::from_config(&config)?;
+        let controller_hooks = if controller_hooks.is_empty() || bootstrap_hooks_enabled() {
+            controller_hooks
+        } else {
+            warn!("skipping [bootstrap.remote.hooks]: hooks are off (MISE_NO_HOOKS or safe mode)");
+            Default::default()
+        };
         let mut selected = select_remote_inventory(&inventory, &self.targets, self.all, &self.tag)?;
         let ad_hoc_source = self.source.clone().unwrap_or(std::env::current_dir()?);
         for destination in &self.host {
@@ -5755,21 +5836,69 @@ impl BootstrapRemote {
             .map(|host| host.name.clone())
             .collect::<Vec<_>>();
         let width = system::remote_fleet::prefix_width(names.iter().map(String::as_str));
+        let controller_hooks = controller_hooks.for_run(self.dry_run, names.clone());
         let artifacts = tokio::sync::Mutex::new(system::remote::RemoteArtifactResolver::default());
         // with several hosts at once, an SSH prompt (a key passphrase, an
         // unknown host key) would mix with the others' on this terminal
         let batch_mode = several && fleet.parallel > 1;
+        // the pre-run hook runs once a host is about to start, and from then on
+        // the post-run hook runs however the run ends
+        let started = !run_hosts.is_empty();
+        if started && let Err(error) = controller_hooks.pre_run().await {
+            // hosts that failed their sudo check failed; the rest never started
+            let (failed, skipped) = hosts.iter().zip(&prepared).fold(
+                (vec![], vec![]),
+                |(mut failed, mut skipped), (host, access)| {
+                    match access {
+                        Some(Err(_)) => failed.push(host.name.clone()),
+                        _ => skipped.push(host.name.clone()),
+                    }
+                    (failed, skipped)
+                },
+            );
+            // after an interrupt the lists are empty, as when one stops the hosts
+            let outcome = if is_interrupt(&error) {
+                system::remote_hooks::RunOutcome::default()
+            } else {
+                system::remote_hooks::RunOutcome {
+                    success: false,
+                    failed,
+                    skipped,
+                }
+            };
+            let error = error.wrap_err("no remote target was started");
+            return match controller_hooks.post_run(&outcome).await {
+                // an interrupt in post-run keeps its exit code
+                Err(post) if !is_interrupt(&error) && is_interrupt(&post) => {
+                    error!("{error:#}");
+                    Err(post)
+                }
+                Err(post) => {
+                    error!("{post:#}");
+                    Err(error)
+                }
+                Ok(()) => Err(error),
+            };
+        }
         let apply = |index: usize| {
             let host = run_hosts[index];
             let sudo_password = passwords[index].lock().unwrap().take();
-            let (options, artifacts, repository) = (&options, &artifacts, repository.as_ref());
+            let (options, artifacts, repository, controller_hooks) =
+                (&options, &artifacts, repository.as_ref(), &controller_hooks);
             async move {
+                let prefix = prefixed.then(|| system::remote_fleet::host_prefix(&host.name, width));
                 let run = system::remote::HostRun {
-                    prefix: prefixed.then(|| system::remote_fleet::host_prefix(&host.name, width)),
+                    prefix: prefix.clone(),
                     sudo_password,
                     batch_mode,
                 };
-                let result = system::remote::run(host, options, artifacts, repository, run).await;
+                let result = controller_hooks
+                    .around_host(
+                        host,
+                        prefix.as_deref(),
+                        system::remote::run(host, options, artifacts, repository, run),
+                    )
+                    .await;
                 if let Err(error) = &result
                     && !is_interrupt(error)
                 {
@@ -5780,46 +5909,59 @@ impl BootstrapRemote {
         };
         let mut stopped = None;
         let ran = match batch_size {
-            Some(size) => {
-                let rolled = system::remote_rollout::run_rollout(
-                    &run_names,
-                    size,
-                    // a dry run changes nothing, so it previews every batch
-                    dry_run,
-                    is_interrupt,
-                    |index| {
-                        let applied = apply(index);
-                        let (host, check) = (run_hosts[index], run_checks[index]);
-                        async move {
-                            let report = applied.await?;
-                            let health = match check {
-                                Some(check) if !dry_run => {
-                                    system::remote_rollout::wait_healthy(
-                                        host,
-                                        check,
-                                        connect_timeout,
-                                        batch_mode,
-                                    )
-                                    .await?
-                                }
-                                _ => Ok(()),
-                            };
-                            if let Err(why) = &health {
-                                error!("{} is unhealthy after its apply: {why}", host.name);
+            Some(size) => system::remote_rollout::run_rollout(
+                &run_names,
+                size,
+                // a dry run changes nothing, so it previews every batch
+                dry_run,
+                is_interrupt,
+                |index| {
+                    let applied = apply(index);
+                    let (host, check) = (run_hosts[index], run_checks[index]);
+                    async move {
+                        let report = applied.await?;
+                        let health = match check {
+                            Some(check) if !dry_run => {
+                                system::remote_rollout::wait_healthy(
+                                    host,
+                                    check,
+                                    connect_timeout,
+                                    batch_mode,
+                                )
+                                .await?
                             }
-                            Ok(system::remote_rollout::Checked { report, health })
+                            _ => Ok(()),
+                        };
+                        if let Err(why) = &health {
+                            error!("{} is unhealthy after its apply: {why}", host.name);
                         }
-                    },
-                )
-                .await?;
+                        Ok(system::remote_rollout::Checked { report, health })
+                    }
+                },
+            )
+            .await
+            .map(|rolled| {
                 stopped = system::remote_rollout::stopped_message(&rolled);
                 rolled.outcomes
-            }
+            }),
             None => {
-                system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, apply).await?
+                system::remote_fleet::run_hosts(&run_names, remaining, is_interrupt, apply).await
             }
         };
-        let mut ran = ran.into_iter();
+        let mut ran = match ran {
+            Ok(ran) => ran.into_iter(),
+            Err(error) => {
+                // interrupted: which hosts finished is not known here
+                if started
+                    && let Err(post) = controller_hooks
+                        .post_run(&system::remote_hooks::RunOutcome::default())
+                        .await
+                {
+                    error!("{post:#}");
+                }
+                return Err(error);
+            }
+        };
         // every host in order: those that ran, those that failed the sudo
         // check, and those that never started
         let outcomes = hosts
@@ -5841,15 +5983,18 @@ impl BootstrapRemote {
                 },
             })
             .collect::<Vec<_>>();
-        if several {
+        let printed = if several {
             let mut table = MiseTable::new(false, &["Host", "Result", "Duration", "Changes"]);
             for row in system::remote_fleet::summary_rows(&outcomes, |changes| {
                 changes.map(|changes| changes.to_string())
             }) {
                 table.add_row(row.to_vec());
             }
-            table.print()?;
-        }
+            // printed or not, the post-run hook still has to run
+            table.print()
+        } else {
+            Ok(())
+        };
         let failures = outcomes
             .iter()
             .filter_map(|outcome| match &outcome.result {
@@ -5860,31 +6005,65 @@ impl BootstrapRemote {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let skipped = outcomes
-            .iter()
-            .filter(|outcome| outcome.result == system::remote_fleet::HostResult::Skipped)
-            .count();
-        if let Some(stopped) = stopped {
-            bail!("{stopped}");
-        }
-        if batch_size.is_some() && prepare_failures > 0 {
-            bail!(
+        let names_where = |result: fn(&system::remote_fleet::HostResult) -> bool| {
+            outcomes
+                .iter()
+                .filter(|outcome| result(&outcome.result))
+                .map(|outcome| outcome.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let skipped = names_where(|result| *result == system::remote_fleet::HostResult::Skipped);
+        // failures are reported with the hosts' errors
+        let post_run = if started {
+            let outcome = system::remote_hooks::RunOutcome {
+                success: failures.is_empty(),
+                failed: names_where(|result| {
+                    matches!(
+                        result,
+                        system::remote_fleet::HostResult::Failed(_)
+                            | system::remote_fleet::HostResult::Unhealthy(_)
+                    )
+                }),
+                skipped: skipped.clone(),
+            };
+            controller_hooks.post_run(&outcome).await
+        } else {
+            Ok(())
+        };
+        let summary = if let Some(stopped) = stopped {
+            Some(stopped)
+        } else if batch_size.is_some() && prepare_failures > 0 {
+            Some(format!(
                 "rolling apply not started: the sudo check failed on {}",
                 failures.join("; ")
-            );
-        }
-        if !failures.is_empty() {
-            let skipped = if skipped > 0 {
-                format!(" ({skipped} target(s) not started)")
-            } else {
+            ))
+        } else if failures.is_empty() {
+            None
+        } else {
+            let skipped = if skipped.is_empty() {
                 String::new()
+            } else {
+                format!(" ({} target(s) not started)", skipped.len())
             };
-            bail!(
+            Some(format!(
                 "remote bootstrap failed on {} target(s){skipped}:\n  {}",
                 failures.len(),
                 failures.join("\n  ")
-            );
+            ))
+        };
+        if let Some(summary) = summary {
+            match post_run {
+                Ok(()) => bail!("{summary}"),
+                // an interrupt in post-run keeps its exit code
+                Err(error) if is_interrupt(&error) => {
+                    error!("{summary}");
+                    return Err(error);
+                }
+                Err(error) => bail!("{summary}\n{error:#}"),
+            }
         }
+        post_run?;
+        printed?;
         info!("remote bootstrap completed on {} target(s)", selected.len());
         Ok(())
     }
@@ -7691,7 +7870,9 @@ fn checkout_bootstrap_repository(
 }
 
 fn bootstrap_hooks_enabled() -> bool {
-    !(config::Settings::no_hooks()
+    // a part run as the bootstrap user: the root bootstrap runs the hooks
+    !(system::bootstrap_user::running_as_user()
+        || config::Settings::no_hooks()
         || config::Settings::get().no_hooks.unwrap_or(false)
         || config::Settings::get().safe)
 }

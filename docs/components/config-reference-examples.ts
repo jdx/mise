@@ -1437,6 +1437,27 @@ health_check = { local = "./scripts/runners-online.sh", timeout = "10m", interva
 [bootstrap.remote.rollout]
 health_check = { host = "launchctl print system/dev.mise.ci.actions-runner", timeout = "10m" }
 `,
+  "bootstrap.remote.hooks": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+post-run = { run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi', description = "Send jobs back to the self-hosted runners" }
+`,
+  "bootstrap.remote.hooks.pre-run": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+`,
+  "bootstrap.remote.hooks.post-run": toml`
+[bootstrap.remote.hooks]
+post-run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi'
+`,
+  "bootstrap.remote.hooks.pre-host": toml`
+[bootstrap.remote.hooks]
+pre-host = 'echo "starting $MISE_BOOTSTRAP_REMOTE_HOST"'
+`,
+  "bootstrap.remote.hooks.post-host": toml`
+[bootstrap.remote.hooks]
+post-host = 'echo "$MISE_BOOTSTRAP_REMOTE_HOST: $MISE_BOOTSTRAP_REMOTE_OUTCOME"'
+`,
   "bootstrap.hooks": toml`
 [bootstrap.hooks]
 pre-packages = "echo starting"
