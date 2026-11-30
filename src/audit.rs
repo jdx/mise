@@ -927,6 +927,22 @@ mod tests {
     }
 
     #[test]
+    fn severity_from_a_cvss_v2_vector() {
+        // OSV gives v2 vectors without a `CVSS:2.0/` prefix, and v2's scale
+        // has no "critical": a 10.0 is "high".
+        let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "CVE-v2",
+            "severity": [{"type": "CVSS_V2", "score": "AV:N/AC:L/Au:N/C:C/I:C/A:C"}],
+        }))
+        .unwrap();
+        let cvss = vuln.cvss().unwrap();
+        assert_eq!(cvss.vector, "AV:N/AC:L/Au:N/C:C/I:C/A:C");
+        assert_eq!(cvss.score, 10.0);
+        assert_eq!(vuln.severity(), Some(Severity::High));
+        assert_eq!(Cvss::new("AV:N/AC:L/Au:N/C:P/I:P/A:P").unwrap().score, 7.5);
+    }
+
+    #[test]
     fn severity_prefers_the_database_rating() {
         let vuln: OsvVuln = serde_json::from_value(serde_json::json!({
             "id": "GHSA-x",
