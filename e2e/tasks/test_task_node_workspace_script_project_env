@@ -64,3 +64,23 @@ assert_contains "cd packages/other && mise run //packages/app:show" "FOO=from-ap
 assert_contains "mise run //packages/lib:show" "FOO= BAR=from-packages DIR=lib"
 assert_contains "cd packages/other && mise run //packages/lib:show" "BAR=from-packages DIR=lib"
 assert_contains "cd packages/lib && mise run show" "FOO= BAR=from-packages DIR=lib"
+
+# The project's `redactions` cover its env when its script runs from elsewhere.
+mkdir -p packages/vault
+cat <<'JSON' >packages/vault/package.json
+{ "name": "vault", "scripts": { "show": "echo TOKEN=$VAULT_TOKEN" } }
+JSON
+cat <<'TOML' >packages/vault/mise.toml
+redactions = ["VAULT_*"]
+
+[env]
+VAULT_TOKEN = "hunter2"
+TOML
+cat <<'SH' >bin/npm
+#!/bin/sh
+printf 'FOO=%s BAR=%s DIR=%s\n' "$FOO" "$BAR" "$(basename "$PWD")"
+[ -n "$VAULT_TOKEN" ] && echo "TOKEN=$VAULT_TOKEN"
+exit 0
+SH
+assert_contains "mise run //packages/vault:show" "TOKEN=[redacted]"
+assert_not_contains "mise run //packages/vault:show" "hunter2"

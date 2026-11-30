@@ -524,10 +524,17 @@ impl TaskContextBuilder {
 
         // Register task-specific redactions with the global redactor
         // Include both task-level redact=true keys and config-level redaction patterns
-        // so that config-level `redactions = ["PATTERN"]` also covers task-specific env vars
+        // so that config-level `redactions = ["PATTERN"]` also covers task-specific env vars.
+        // A monorepo task's env comes from its own hierarchy, so that hierarchy's patterns
+        // apply too, not only the invocation's.
+        let hierarchy_redact_keys = task_config_files
+            .iter()
+            .flat_map(|files| files.values())
+            .flat_map(|cf| cf.redactions().0.iter().cloned());
         let task_redact_keys = config
             .redaction_keys()
             .into_iter()
+            .chain(hierarchy_redact_keys)
             .chain(task_env_results.redactions.iter().cloned());
         let mut redaction_exclusions = config_env_results.redaction_exclusions.clone();
         for key in task_env_results.env.keys() {
