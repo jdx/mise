@@ -5731,17 +5731,13 @@ impl BootstrapRemote {
                     timeout: self.health_check_timeout.clone(),
                     interval: self.health_check_interval.clone(),
                 };
-                selected
-                    .values()
-                    .map(|host| {
-                        system::remote_rollout::HealthCheck::resolve(
-                            &cli,
-                            host.health_check.as_ref(),
-                            rollout.health_check.as_ref(),
-                        )
-                        .map_err(|error| eyre::eyre!("{}: {error:#}", host.name))
-                    })
-                    .collect::<Result<Vec<_>>>()?
+                system::remote_rollout::HealthCheck::resolve_all(
+                    &cli,
+                    selected
+                        .values()
+                        .map(|host| (host.name.as_str(), host.health_check.as_ref())),
+                    rollout.health_check.as_ref(),
+                )?
             }
             None => vec![None; selected.len()],
         };

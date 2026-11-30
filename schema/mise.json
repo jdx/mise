@@ -9252,7 +9252,15 @@
                         "type": "string",
                         "description": "how long to wait between attempts, such as `15s` (default: `10s`)"
                       }
-                    }
+                    },
+                    "oneOf": [
+                      {
+                        "required": ["local"]
+                      },
+                      {
+                        "required": ["host"]
+                      }
+                    ]
                   }
                 },
                 "required": ["host"],
@@ -9491,7 +9499,15 @@
                       "type": "string",
                       "description": "how long to wait between attempts, such as `15s` (default: `10s`)"
                     }
-                  }
+                  },
+                  "oneOf": [
+                    {
+                      "required": ["local"]
+                    },
+                    {
+                      "required": ["host"]
+                    }
+                  ]
                 }
               }
             }

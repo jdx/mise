@@ -67,16 +67,19 @@ pub struct HealthCheck {
 impl HealthCheck {
     /// The check one host gets: `cli` (from the command line) replaces the
     /// host's own `health_check`, which replaces the rollout's. A timeout or
-    /// interval given on the command line applies to whichever check that is.
+    /// interval given on the command line applies to whichever check that is;
+    /// one it leaves out comes from the configured check, even when the
+    /// command line replaces that check's command.
     pub fn resolve(
         cli: &RemoteHealthCheckTomlConfig,
         host: Option<&RemoteHealthCheckTomlConfig>,
         rollout: Option<&RemoteHealthCheckTomlConfig>,
     ) -> Result<Option<Self>> {
+        let configured = host.or(rollout);
         let base = if cli.local.is_some() || cli.host.is_some() {
             Some(cli)
         } else {
-            host.or(rollout)
+            configured
         };
         let Some(base) = base else {
             return Ok(None);
@@ -92,35 +95,58 @@ impl HealthCheck {
         if command.trim().is_empty() {
             bail!("the health check command is empty");
         }
-        let duration = |value: Option<&String>, name: &str, default: Duration| -> Result<_> {
-            let Some(value) = value else {
-                return Ok(default);
-            };
-            let duration = mise_util::duration::parse_duration(value)
-                .map_err(|error| eyre!("invalid health check {name} {value:?}: {error}"))?;
-            if duration.is_zero() {
-                bail!("the health check {name} must be greater than zero");
-            }
-            // keeps the deadline arithmetic representable
-            if duration > MAX_DURATION {
-                bail!("the health check {name} must be at most 7 days");
-            }
-            Ok(duration)
+        let duration = |value: Option<&String>, name: &str, default: Duration| match value {
+            Some(value) => parse_check_duration(value, name),
+            None => Ok(default),
         };
         Ok(Some(Self {
             location,
             command: command.clone(),
             timeout: duration(
-                cli.timeout.as_ref().or(base.timeout.as_ref()),
+                cli.timeout
+                    .as_ref()
+                    .or(base.timeout.as_ref())
+                    .or(configured.and_then(|check| check.timeout.as_ref())),
                 "timeout",
                 DEFAULT_TIMEOUT,
             )?,
             interval: duration(
-                cli.interval.as_ref().or(base.interval.as_ref()),
+                cli.interval
+                    .as_ref()
+                    .or(base.interval.as_ref())
+                    .or(configured.and_then(|check| check.interval.as_ref())),
                 "interval",
                 DEFAULT_INTERVAL,
             )?,
         }))
+    }
+
+    /// Each host's check, from its name and own `health_check`, in order. A
+    /// timeout or interval on the command line is checked even where no host
+    /// has a check, and is refused then: it would change nothing.
+    pub fn resolve_all<'a>(
+        cli: &RemoteHealthCheckTomlConfig,
+        hosts: impl IntoIterator<Item = (&'a str, Option<&'a RemoteHealthCheckTomlConfig>)>,
+        rollout: Option<&RemoteHealthCheckTomlConfig>,
+    ) -> Result<Vec<Option<Self>>> {
+        if let Some(timeout) = &cli.timeout {
+            parse_check_duration(timeout, "timeout")?;
+        }
+        if let Some(interval) = &cli.interval {
+            parse_check_duration(interval, "interval")?;
+        }
+        let checks = hosts
+            .into_iter()
+            .map(|(name, own)| {
+                Self::resolve(cli, own, rollout).map_err(|error| eyre!("{name}: {error:#}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if (cli.timeout.is_some() || cli.interval.is_some()) && checks.iter().all(Option::is_none) {
+            bail!(
+                "--health-check-timeout and --health-check-interval need a health check, and none of the selected hosts has one: add --health-check-local or --health-check-host"
+            );
+        }
+        Ok(checks)
     }
 
     /// Where the check runs, as the rollout plan says it.
@@ -136,6 +162,19 @@ impl HealthCheck {
             format_duration(self.interval)
         )
     }
+}
+
+fn parse_check_duration(value: &str, name: &str) -> Result<Duration> {
+    let duration = mise_util::duration::parse_duration(value)
+        .map_err(|error| eyre!("invalid health check {name} {value:?}: {error}"))?;
+    if duration.is_zero() {
+        bail!("the health check {name} must be greater than zero");
+    }
+    // keeps the deadline arithmetic representable
+    if duration > MAX_DURATION {
+        bail!("the health check {name} must be at most 7 days");
+    }
+    Ok(duration)
 }
 
 /// The batches of `len` hosts, `size` at a time, in order.
@@ -303,9 +342,20 @@ pub async fn wait_healthy(
     batch_mode: bool,
 ) -> Result<std::result::Result<(), String>> {
     crate::remote::interruptible(async {
-        Ok(wait_healthy_inner(host, check, connect_timeout, batch_mode).await)
+        // a hook that cancels the run only sets a flag, which no signal wakes
+        tokio::select! {
+            result = wait_healthy_inner(host, check, connect_timeout, batch_mode) => Ok(result),
+            () = cancelled() => Err(mise_util::exit::request(crate::remote_hooks::interrupt_code())),
+        }
     })
     .await
+}
+
+/// Resolves once the run is cancelled, even by a flag no signal came with.
+async fn cancelled() {
+    while !mise_util::cancel::is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_healthy_inner(
@@ -568,7 +618,9 @@ fn local_command(script: &str) -> tokio::process::Command {
 #[cfg(windows)]
 fn local_command(script: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("cmd");
-    command.args(["/C", script]);
+    // as typed: argument escaping would turn its quotes into `\"`, which cmd
+    // does not read as an escape. The outer quotes are the pair `/C` strips.
+    command.arg("/C").raw_arg(format!("\"{script}\""));
     command
 }
 
@@ -914,6 +966,65 @@ mod tests {
         assert!(why.contains("starting up"), "{why}");
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "the check's child outlived it");
+    }
+
+    #[test]
+    fn command_line_timing_needs_a_check() {
+        let cli = RemoteHealthCheckTomlConfig {
+            timeout: Some("10m".into()),
+            ..Default::default()
+        };
+        let error = HealthCheck::resolve_all(&cli, [("mac1", None)], None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("need a health check"),
+            "{error:#}"
+        );
+        let own = RemoteHealthCheckTomlConfig {
+            host: Some("true".into()),
+            ..Default::default()
+        };
+        let checks =
+            HealthCheck::resolve_all(&cli, [("mac1", None), ("mac2", Some(&own))], None).unwrap();
+        assert!(checks[0].is_none());
+        assert_eq!(
+            checks[1].as_ref().unwrap().timeout,
+            Duration::from_secs(600)
+        );
+        // checked even with no check to apply it to
+        let zero = RemoteHealthCheckTomlConfig {
+            interval: Some("0s".into()),
+            ..Default::default()
+        };
+        let error = HealthCheck::resolve_all(&zero, [("mac1", None)], None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("greater than zero"),
+            "{error:#}"
+        );
+    }
+
+    /// A hook that cancels the run wakes a check waiting between attempts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_run_stops_a_waiting_check() {
+        use crate::remote_hooks::tests::run::{TURN, reset_interrupt};
+        let _turn = TURN.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command: "exit 1".into(),
+            timeout: Duration::from_secs(60),
+            interval: Duration::from_secs(60),
+        };
+        let started = Instant::now();
+        let (result, ()) = tokio::join!(wait_healthy(&host, &check, 10, true), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            mise_util::cancel::note_signal();
+        });
+        reset_interrupt();
+        let error = result.unwrap_err();
+        assert_eq!(mise_util::exit::requested_exit_code(&error), Some(130));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

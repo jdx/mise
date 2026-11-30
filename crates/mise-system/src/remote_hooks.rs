@@ -313,7 +313,7 @@ fn note_interrupt(code: i32) {
 
 /// The code to stop with once the run is cancelled; 130 when mise's own Ctrl-C
 /// handler, not a hook, saw the interrupt.
-fn interrupt_code() -> i32 {
+pub(crate) fn interrupt_code() -> i32 {
     match INTERRUPT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
         0 => 130,
         code => code,
@@ -529,7 +529,7 @@ async fn next_signal() -> Result<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod run {
+    pub(crate) mod run {
         use super::*;
 
         fn hooks(toml: &str) -> ControllerHooks {
@@ -632,7 +632,8 @@ mod tests {
 
         /// An interrupt marks the whole process cancelled, which would stop
         /// the other tests' hooks, so these tests take turns.
-        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        // also held by remote_rollout's tests that cancel the run
+        pub(crate) static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         fn log_hooks(dir: &std::path::Path) -> ControllerHooks {
             let log = dir.join("log");
@@ -647,7 +648,7 @@ mod tests {
             .for_run(false, vec!["good".into(), "bad".into()])
         }
 
-        fn reset_interrupt() {
+        pub(crate) fn reset_interrupt() {
             mise_util::cancel::reset();
             INTERRUPT_CODE.store(0, std::sync::atomic::Ordering::SeqCst);
         }

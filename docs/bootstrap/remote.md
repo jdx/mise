@@ -402,11 +402,19 @@ in one of two places:
   time in an attended run; otherwise SSH runs with `BatchMode=yes`.
 
 mise retries a failing check every `interval` (default `10s`) until it passes
-or `timeout` (default `5m`, at most 7 days) has passed (the last wait is cut short so one more
-attempt runs at the deadline), and then counts the host as `unhealthy`, with
-the end of the check's output in the error. An attempt still running at the
-timeout is stopped, together with every process a `local` check started. A host's own
-`health_check` replaces the rollout's; a host with neither only has to apply.
+or `timeout` (default `5m`, at most 7 days) has passed, and then counts the host as
+`unhealthy`, with the end of the check's output in the error. The last wait is cut
+short so one more attempt starts at the deadline. That attempt, and any attempt that
+starts less than a second before the deadline, gets at least one second, and a pass
+within it counts: the host can be found healthy up to a second after `timeout`.
+
+An attempt still running at the timeout is stopped, together with every process a
+`local` check started. For a `host` check mise stops its SSH client, but SSH runs
+the command without a terminal, so the command itself can keep running on the host
+until it exits. Give a command that may hang its own limit there, for example
+`timeout 30 ./check.sh`.
+
+A host's own `health_check` replaces the rollout's; a host with neither only has to apply.
 In a more local config file, each key of `[bootstrap.remote.rollout]` replaces
 the same key of a less local one.
 

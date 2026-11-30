@@ -73,9 +73,10 @@ impl RemoteRolloutTomlConfig {
     }
 }
 
-// Exactly one of `local` and `host`; mise checks that when it reads the table.
+// Exactly one of `local` and `host`; mise also checks that when it reads the table.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [{ "required": ["local"] }, { "required": ["host"] }]))]
 pub struct RemoteHealthCheckTomlConfig {
     /// shell command run on this machine (`sh -c`, or `cmd /C` on Windows), with `MISE_REMOTE_HOST` set to the host's inventory name and `MISE_REMOTE_DESTINATION` to its `[user@]host`; exit status 0 means healthy
     pub local: Option<String>,

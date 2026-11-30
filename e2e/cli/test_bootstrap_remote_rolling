@@ -82,3 +82,6 @@ assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --batc
 
 # --parallel belongs to the non-rolling apply.
 assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --parallel 2" "use --batch-size, or --no-rolling"
+
+# A timing flag is checked before any host is touched.
+assert_fail_contains "mise bootstrap remote --all --yes --only final-hook --health-check-interval 0s" "the health check interval must be greater than zero"
