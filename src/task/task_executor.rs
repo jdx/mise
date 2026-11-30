@@ -1698,11 +1698,20 @@ impl TaskExecutor {
                     }
                 }
                 RunEntry::Parallel { parallel } => {
+                    // The scripts have no dependencies, so their sandbox gets the outputs
+                    // of the task's cached dependencies from the task.
+                    let dependency_outputs = if task_cache_sandbox::requested(task) {
+                        task_cache_sandbox::dependency_outputs(task, config).await?
+                    } else {
+                        vec![]
+                    };
                     let scripts: Vec<Task> = parallel
                         .iter()
                         .map(|script| {
                             parallel_scripts += 1;
-                            parallel_script_task(task, script, parallel_scripts)
+                            let mut t = parallel_script_task(task, script, parallel_scripts);
+                            t.parallel_dependency_outputs = dependency_outputs.clone();
+                            t
                         })
                         .collect();
                     let had_permit = !covers_children.is_covered() && permit.take().is_some();

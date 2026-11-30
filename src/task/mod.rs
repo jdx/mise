@@ -385,6 +385,10 @@ pub struct Task {
     /// Internal execution occurrence. A task referenced as both a regular and
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
+    /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): the outputs of its
+    /// task's cached dependencies, which its cache sandbox lets it read. The script has no
+    /// dependencies of its own to find them from.
+    pub(crate) parallel_dependency_outputs: Vec<PathBuf>,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -4392,6 +4396,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
+            parallel_dependency_outputs: vec![],
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),
