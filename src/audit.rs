@@ -300,10 +300,14 @@ pub struct Cvss {
 }
 
 impl Cvss {
-    /// Scores a vector such as `CVSS:4.0/AV:N/AC:L/AT:N/...`, or `None` if
-    /// it is not a CVSS v2, v3 or v4 vector.
+    /// The base score of a vector such as `CVSS:4.0/AV:N/AC:L/AT:N/...`, or
+    /// `None` if it is not a CVSS v2, v3 or v4 vector.
     fn new(vector: &str) -> Option<Self> {
-        let parsed: cvss::Cvss = vector.parse().ok()?;
+        let parsed: cvss::Cvss = cvss4_base(vector)
+            .as_deref()
+            .unwrap_or(vector)
+            .parse()
+            .ok()?;
         let severity = match parsed.severity() {
             cvss::Severity::None => None,
             cvss::Severity::Low => Some(Severity::Low),
@@ -317,6 +321,21 @@ impl Cvss {
             severity,
         })
     }
+}
+
+/// A CVSS v4 vector with only its base metrics. The crate's v4 score takes
+/// threat and environmental metrics into account, such as `MVC:N`, which an
+/// advisory's base score leaves out. Its v2 and v3 scores are already base
+/// scores.
+fn cvss4_base(vector: &str) -> Option<String> {
+    const BASE: [&str; 11] = [
+        "AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA",
+    ];
+    let rest = vector.strip_prefix("CVSS:4.0/")?;
+    let metrics = rest
+        .split('/')
+        .filter(|m| m.split_once(':').is_some_and(|(k, _)| BASE.contains(&k)));
+    Some(std::iter::once("CVSS:4.0").chain(metrics).join("/"))
 }
 
 /// One advisory that affects one tool version.
@@ -900,6 +919,14 @@ mod tests {
             score("CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N"),
             6.3
         );
+        // Threat and environmental metrics do not change the base score.
+        let cvss = Cvss::new(
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:U/MVC:N/MVI:N/MVA:N",
+        )
+        .unwrap();
+        assert_eq!(cvss.score, 9.3);
+        assert_eq!(cvss.severity, Some(Severity::Critical));
+        assert!(cvss.vector.ends_with("/MVA:N"));
         assert_eq!(Cvss::new("CVSS:4.0/AV:N/AC:L/AT:N"), None);
         assert_eq!(Cvss::new("not a vector"), None);
     }
