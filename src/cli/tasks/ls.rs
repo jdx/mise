@@ -19,7 +19,9 @@ use serde_json::json;
 /// such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global
 /// tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the
 /// global config are included; a project task overrides a global task with the
-/// same name. In a monorepo, `--all` also lists tasks from sibling projects.
+/// same name. With `task.ls_global = false`, global tasks are listed only when
+/// no project task is left to show. In a monorepo, `--all` also lists tasks
+/// from sibling projects.
 ///
 /// See https://mise.jdx.dev/tasks/task-discovery.html
 #[derive(Debug, usage_rs::Args)]
