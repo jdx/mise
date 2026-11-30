@@ -45,3 +45,33 @@ assert_not_contains "mise run -q //packages/a:path" "packages/b/bin"
 
 cd ../a || exit 1
 assert "mise run -q :show" "FOO= X=a ROOT=root INHERITED=from-shell"
+
+# The task's own hierarchy still applies: the root's `position = "append"` path and the
+# task's own command wrappers
+cd ../.. || exit 1
+mkdir -p root-append wrapper-bin
+cat <<'SH' >wrapper-bin/greet-wrapper
+#!/usr/bin/env bash
+echo "wrapped $*"
+SH
+cat <<'SH' >wrapper-bin/greet
+#!/usr/bin/env bash
+echo "real $*"
+SH
+chmod +x wrapper-bin/greet-wrapper wrapper-bin/greet
+export PATH="$PWD/wrapper-bin:$PATH"
+cat <<'TOML' >>mise.toml
+_.path = [{ path = "./root-append", position = "append" }]
+TOML
+cat <<'TOML' >>packages/a/mise.toml
+
+[wrappers.greet]
+command = "greet-wrapper"
+
+[tasks.greet]
+run = "greet hi"
+TOML
+
+cd packages/b || exit 1
+assert_contains "mise run -q //packages/a:path" "$(dirname "$(dirname "$PWD")")/root-append"
+assert "mise run -q //packages/a:greet" "wrapped hi"

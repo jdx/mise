@@ -87,7 +87,12 @@ impl FnoxSource {
         config_env: Option<SourceConfigEnv>,
     ) -> Result<Self> {
         let declared_in = &selected.declared_in[0];
-        let (mut tool_env, mut removals) = ts.env_with_path_and_removals(config).await?;
+        // a monorepo task's source starts from that task's base env, not the current project's
+        let base = config_env.as_ref().and_then(|c| c.base.clone());
+        let (mut tool_env, mut removals) = match base {
+            Some(base) => (base, std::collections::BTreeSet::new()),
+            None => ts.env_with_path_and_removals(config).await?,
+        };
         let extra_paths = apply_config_env(&mut tool_env, &mut removals, config_env);
         let env = source_env(env::PRISTINE_ENV.clone(), tool_env, &removals, &extra_paths);
         let Some(bin) = find_binary_in(config, ts, source_path(&env)).await else {
@@ -1299,6 +1304,7 @@ mod tests {
         let mut tool_env = EnvMap::from([("ROOT".into(), "1".into()), ("GONE".into(), "1".into())]);
         let mut removals = BTreeSet::from(["AWS_PROFILE".to_string()]);
         let sub = SourceConfigEnv {
+            base: None,
             values: EnvMap::from([("AWS_PROFILE".into(), "staging".into())]),
             unset: BTreeSet::from(["GONE".to_string()]),
             paths: vec![PathBuf::from("/sub/bin")],
