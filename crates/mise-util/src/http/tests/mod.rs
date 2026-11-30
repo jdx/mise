@@ -607,6 +607,10 @@ fn range_not_satisfiable_response() -> &'static str {
         "\r\n"
     )
 }
+/// What GitHub's release-asset CDN sends when a signed redirect has lapsed.
+fn jwt_expired_response() -> &'static str {
+    "HTTP/1.1 618 \r\nContent-Length: 11\r\nConnection: close\r\n\r\njwt:expired"
+}
 fn bad_gateway_response() -> &'static str {
     "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 }

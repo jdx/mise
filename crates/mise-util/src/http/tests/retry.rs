@@ -67,6 +67,62 @@ async fn test_retry_succeeds_after_two_502s() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_get_retries_nonstandard_status() {
+    let _guard = set_test_http_retries(1);
+    let (port, count) = spawn_canned_server(vec![jwt_expired_response(), ok_response()]).await;
+    let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+    let resp = client.get_async(url).await.unwrap();
+    assert!(resp.status().is_success());
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_retries_nonstandard_status() {
+    let _guard = set_test_http_retries(1);
+    let (port, count) = spawn_canned_server(vec![jwt_expired_response(), ok_response()]).await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("artifact");
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+    client
+        .download_file(&url, &destination, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"OK");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// Before nonstandard statuses were errors, the 618's body was saved as the
+/// file and the failure surfaced later as a bad checksum or invalid JSON.
+#[tokio::test(flavor = "current_thread")]
+async fn test_download_does_not_save_nonstandard_status_body() {
+    let _guard = set_test_http_retries(0);
+    let (port, _count) = spawn_canned_server(vec![jwt_expired_response()]).await;
+    let url = format!("http://127.0.0.1:{port}/artifact");
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("artifact");
+    let client = Client::new(Duration::from_secs(2), ClientKind::Http).unwrap();
+    let err = client
+        .download_file(&url, &destination, None)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("HTTP status 618"), "{err:?}");
+    assert!(is_transient(&err), "{err:?}");
+    assert!(!destination.exists());
+}
+
+#[test]
+fn test_nonstandard_status_range() {
+    for code in [618, 999] {
+        assert!(is_nonstandard_status(StatusCode::from_u16(code).unwrap()));
+    }
+    for code in [100, 200, 404, 599] {
+        assert!(!is_nonstandard_status(StatusCode::from_u16(code).unwrap()));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_prefer_offline_disables_http_retries() {
     let _guard = set_test_prefer_offline(3);
     let (port, count) = spawn_canned_server(vec![bad_gateway_response(), ok_response()]).await;
