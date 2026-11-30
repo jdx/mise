@@ -239,19 +239,20 @@ function Get-ProcessHandles([int[]]$ProcessIds) {
 function Stop-SavedProcesses($Processes) {
     foreach ($process in $Processes) {
         if ($process.HasExited) { continue }
+        $killError = $null
         try {
             $process.Kill()
-            continue
         } catch {
             $killError = $_
+            # Our handle is still open, so the PID cannot have been reused yet; check the start
+            # time anyway before ending it by PID.
+            $current = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
+            if ($current -and $current.StartTime -eq $process.StartTime) {
+                taskkill /F /PID $process.Id 2>&1 | Out-Null
+            }
         }
-        # Our handle is still open, so the PID cannot have been reused yet; check the start time
-        # anyway before ending it by PID.
-        $current = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
-        if ($current -and $current.StartTime -eq $process.StartTime) {
-            taskkill /F /PID $process.Id 2>&1 | Out-Null
-        }
-        if (-not $process.HasExited -and -not $process.WaitForExit(5000)) {
+        # Either way the process ends asynchronously; wait so it lets go of the files it holds.
+        if (-not $process.WaitForExit(5000)) {
             Write-Warning "could not end leftover process $($process.Id): $killError"
         }
     }
