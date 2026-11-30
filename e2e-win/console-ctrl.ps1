@@ -105,7 +105,11 @@ public static class MiseConsoleCtrl
         {
             if (!CreatePipe(out stdinReadEnd, out writeEnd, ref inheritable, 0))
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                // The out values are unspecified on failure, so they are not ours to close.
+                var error = Marshal.GetLastWin32Error();
+                stdinReadEnd = IntPtr.Zero;
+                writeEnd = IntPtr.Zero;
+                throw new Win32Exception(error);
             }
             output = CreateFileW(outputPath, GENERIC_WRITE, FILE_SHARE_READ_WRITE,
                 ref inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
@@ -213,6 +217,31 @@ function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds) {
         Start-Sleep -Milliseconds 200
     }
     return & $Condition
+}
+
+# Open the processes now, so cleanup can end exactly these later even if their PIDs are reused.
+function Get-ProcessHandles([int[]]$ProcessIds) {
+    foreach ($id in $ProcessIds) {
+        $process = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($process) {
+            try {
+                # Reading Handle is what makes .NET open the process handle.
+                $null = $process.Handle
+                $process
+            } catch {
+                # Already gone.
+            }
+        }
+    }
+}
+
+# End processes saved by Get-ProcessHandles that are still running.
+function Stop-SavedProcesses($Processes) {
+    foreach ($process in $Processes) {
+        if (-not $process.HasExited) {
+            try { $process.Kill() } catch { }
+        }
+    }
 }
 
 function Test-Running([int]$ProcessId) {

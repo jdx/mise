@@ -45,11 +45,13 @@ goto loop
 
         $log = Join-Path $TestDrive 'shim.log'
         $descendants = @()
+        $saved = @()
         $shimPid = [MiseConsoleCtrl]::Start("`"$script:Shim`"", "$TestDrive", $log)
         try {
             (Wait-Until { (Get-Descendants $shimPid).Count -ge 2 } 60) |
                 Should -BeTrue -Because 'the shim should start `mise x` and the batch file'
             $descendants = Get-Descendants $shimPid
+            $saved = @(Get-ProcessHandles $descendants)
 
             # Opened now, while both are running, so their exit times can still be read once they
             # are gone. Reading Handle is what makes .NET open the process handle.
@@ -80,11 +82,11 @@ goto loop
             if (Test-Running $shimPid) {
                 taskkill /F /T /PID $shimPid 2>&1 | Out-Null
             }
-            # The saved list as well: once the shim is gone, a fresh walk from it finds nothing.
-            foreach ($descendant in @($descendants) + @(Get-Descendants $shimPid)) {
-                if (Test-Running $descendant) {
-                    taskkill /F /PID $descendant 2>&1 | Out-Null
-                }
+            # The saved processes as well: once the parent is gone, a fresh walk from it finds
+            # nothing. They are held by handle, so a reused PID cannot end an unrelated process.
+            Stop-SavedProcesses $saved
+            foreach ($descendant in (Get-Descendants $shimPid)) {
+                taskkill /F /PID $descendant 2>&1 | Out-Null
             }
             [MiseConsoleCtrl]::Release()
         }

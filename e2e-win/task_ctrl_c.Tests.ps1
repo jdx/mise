@@ -41,10 +41,12 @@ goto loop
         $mise = (Get-Command mise).Source
         $log = Join-Path $TestDrive 'run.log'
         $descendants = @()
+        $saved = @()
         $misePid = [MiseConsoleCtrl]::Start("`"$mise`" run sleeper", "$TestDrive", $log)
         try {
             (Wait-Until { (Get-Descendants $misePid).Count -gt 0 } 60) | Should -BeTrue -Because 'the task should start'
             $descendants = Get-Descendants $misePid
+            $saved = @(Get-ProcessHandles $descendants)
 
             [MiseConsoleCtrl]::Interrupt($misePid)
 
@@ -66,10 +68,11 @@ goto loop
             if (Test-Running $misePid) {
                 taskkill /F /T /PID $misePid 2>&1 | Out-Null
             }
-            foreach ($descendant in @($descendants) + @(Get-Descendants $misePid)) {
-                if (Test-Running $descendant) {
-                    taskkill /F /PID $descendant 2>&1 | Out-Null
-                }
+            # The saved processes as well: once the parent is gone, a fresh walk from it finds
+            # nothing. They are held by handle, so a reused PID cannot end an unrelated process.
+            Stop-SavedProcesses $saved
+            foreach ($descendant in (Get-Descendants $misePid)) {
+                taskkill /F /PID $descendant 2>&1 | Out-Null
             }
             [MiseConsoleCtrl]::Release()
         }
