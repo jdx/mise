@@ -98,6 +98,21 @@ pub enum TaskRunPhase {
     Script,
 }
 
+/// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
+/// of itself.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParallelParent {
+    /// The outputs of the task's cached dependencies, which the script's cache sandbox lets it
+    /// read. The script has no dependencies of its own to find them from.
+    pub dependency_outputs: Vec<PathBuf>,
+    /// Under `cache.sandbox`, the task's temp directory, which the script gets as `TMPDIR` so
+    /// it shares files with the task's other run entries.
+    pub sandbox_tmp: Option<PathBuf>,
+    /// The task's source baseline, which `task_source_files(only_changed=true)` measures
+    /// against. The script writes none of its own: the task's is advanced when it succeeds.
+    pub source_baseline: Option<PathBuf>,
+}
+
 pub(crate) struct ResolvedTaskDependencies {
     pub depends: Vec<Task>,
     pub wait_for: Vec<Task>,
@@ -385,13 +400,9 @@ pub struct Task {
     /// Internal execution occurrence. A task referenced as both a regular and
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
-    /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): the outputs of its
-    /// task's cached dependencies, which its cache sandbox lets it read. The script has no
-    /// dependencies of its own to find them from.
-    pub(crate) parallel_dependency_outputs: Vec<PathBuf>,
-    /// For a `{ parallel = [...] }` script under `cache.sandbox`: its task's temp directory,
-    /// which the script gets as `TMPDIR` so it shares files with the task's other run entries.
-    pub(crate) parallel_sandbox_tmp: Option<PathBuf>,
+    /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): what it takes from its
+    /// task rather than working out itself.
+    pub(crate) parallel_parent: ParallelParent,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -2565,6 +2576,11 @@ impl Task {
         // that the task would not otherwise pay for.
         let parser = if self.sources.is_empty() {
             parser
+        } else if self.run_phase == TaskRunPhase::Script {
+            match &self.parallel_parent.source_baseline {
+                Some(baseline) => parser.with_baseline(baseline.clone()),
+                None => parser,
+            }
         } else {
             match task_source_checker::source_baseline_path(self, config).await {
                 Ok(baseline) => parser.with_baseline(baseline),
@@ -4402,8 +4418,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
-            parallel_dependency_outputs: vec![],
-            parallel_sandbox_tmp: None,
+            parallel_parent: ParallelParent::default(),
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),

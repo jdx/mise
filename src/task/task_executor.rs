@@ -1378,7 +1378,7 @@ impl TaskExecutor {
             sandbox_tmp: match &sandbox_tmp {
                 Some(dir) => Some(dir.path()),
                 None if parallel_script && task_cache_sandbox::enforced(task) => {
-                    task.parallel_sandbox_tmp.as_deref()
+                    task.parallel_parent.sandbox_tmp.as_deref()
                 }
                 None => None,
             },
@@ -1728,13 +1728,26 @@ impl TaskExecutor {
                     } else {
                         None
                     };
+                    // Without a baseline `only_changed` reports every source, the safe
+                    // direction, as it does for the task itself.
+                    let source_baseline = if task.sources.is_empty() {
+                        None
+                    } else {
+                        crate::task::task_source_checker::source_baseline_path(task, config)
+                            .await
+                            .ok()
+                    };
+                    let parallel_parent = crate::task::ParallelParent {
+                        dependency_outputs,
+                        sandbox_tmp: exec.sandbox_tmp.map(Path::to_path_buf),
+                        source_baseline,
+                    };
                     let scripts: Vec<Task> = parallel
                         .iter()
                         .map(|script| {
                             parallel_scripts += 1;
                             let mut t = parallel_script_task(task, script, parallel_scripts);
-                            t.parallel_dependency_outputs = dependency_outputs.clone();
-                            t.parallel_sandbox_tmp = exec.sandbox_tmp.map(Path::to_path_buf);
+                            t.parallel_parent = parallel_parent.clone();
                             t
                         })
                         .collect();

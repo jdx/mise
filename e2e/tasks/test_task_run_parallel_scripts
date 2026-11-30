@@ -29,6 +29,10 @@ usage = 'arg "<who>"'
 raw_args = true
 run = [{ parallel = ["echo x", "echo y"] }]
 
+[tasks.changed]
+sources = ["a.txt", "b.txt"]
+run = [{ parallel = ["echo \"changed: {{ task_source_files(only_changed=true) | join(sep=' ') }}\""] }]
+
 [tasks.envonce]
 env = { FOO = "{{env.FOO}}:suffix" }
 run = [{ parallel = ["echo \"script=$FOO\""] }, "echo \"task=$FOO\""]
@@ -51,6 +55,13 @@ assert_not_contains "mise run fail 2>&1 || true" "after"
 # without a usage spec, a task's arguments are not appended to each parallel script
 assert_not_contains "mise run noargs extra" "extra"
 assert_not_contains "mise run rawargs bob" "bob"
+
+# `only_changed` in a script measures against the task's last successful run
+touch a.txt b.txt
+assert_contains "mise run changed" "changed: a.txt b.txt"
+sleep 1.1
+touch b.txt
+assert_contains "mise run changed" "changed: b.txt"
 
 # the task's env is applied to a script once, as it is to the task's own scripts
 assert_contains "FOO=x mise run envonce" "script=x:suffix"

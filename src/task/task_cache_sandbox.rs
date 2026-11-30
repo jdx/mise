@@ -257,7 +257,7 @@ pub(crate) async fn derive(
     let mut read = sources;
     read.extend(config_sources);
     if task.run_phase == TaskRunPhase::Script {
-        read.extend(task.parallel_dependency_outputs.iter().cloned());
+        read.extend(task.parallel_parent.dependency_outputs.iter().cloned());
     } else {
         read.extend(dependency_outputs(task, config).await?);
     }
