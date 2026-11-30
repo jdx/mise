@@ -6828,20 +6828,27 @@ async fn inferred_workspace_tasks(
     };
     let mut tasks = Vec::new();
 
-    for project in graph.projects().filter(|project| {
-        project
-            .id
-            .as_str()
-            .split_once(':')
-            .is_some_and(|(provider, _)| providers.contains(provider))
-    }) {
-        let project_root = monorepo_root.join(&project.root);
+    let projects = graph
+        .projects()
+        .filter(|project| {
+            !project.tasks.is_empty()
+                && project
+                    .id
+                    .as_str()
+                    .split_once(':')
+                    .is_some_and(|(provider, _)| providers.contains(provider))
+        })
+        .map(|project| (project, monorepo_root.join(&project.root)))
+        .collect::<Vec<_>>();
+    let project_cfs = futures_util::future::join_all(
+        projects
+            .iter()
+            .map(|(_, project_root)| inferred_project_config(config, project_root)),
+    )
+    .await;
+
+    for ((project, project_root), project_cf) in projects.into_iter().zip(project_cfs) {
         let path_scope = monorepo_scope(&monorepo_root, &project_root);
-        let project_cf = if project.tasks.is_empty() {
-            None
-        } else {
-            inferred_project_config(config, &project_root).await
-        };
         for (name, inferred) in &project.tasks {
             let aliases = path_scope
                 .as_ref()
@@ -6924,6 +6931,9 @@ async fn inferred_workspace_tasks(
 /// project's `[env]` and tools wherever it runs from. `None` when the project has no
 /// config, or when that config is already part of the current hierarchy, which the
 /// task then uses like any other task.
+///
+/// A config that does not parse is left out quietly: loading that project's own tasks
+/// warns about it, while this runs on every task load, whichever task runs.
 async fn inferred_project_config(
     config: &Config,
     project_root: &Path,
@@ -6937,7 +6947,7 @@ async fn inferred_project_config(
     match config_file::parse(&path).await {
         Ok(cf) => Some(cf),
         Err(err) => {
-            warn!(
+            debug!(
                 "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
                 display_path(&path),
                 display_path(project_root)
