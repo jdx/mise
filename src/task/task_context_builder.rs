@@ -32,6 +32,9 @@ pub(crate) struct TaskEnvKeys {
 /// The config-level `[env]` of a monorepo task's own hierarchy, for a secrets source.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SourceConfigEnv {
+    /// The env the source starts from (the process env and the task's toolset), in place of
+    /// the current project's
+    pub(crate) base: Option<BTreeMap<String, String>>,
     pub(crate) values: BTreeMap<String, String>,
     pub(crate) unset: BTreeSet<String>,
     /// `_.path` entries of the hierarchy, in the order the directives gave them
@@ -337,14 +340,9 @@ impl TaskContextBuilder {
         let (tera_ctx, _) = self
             .build_tera_context(task_cf, ts, config, Some(&files))
             .await?;
-        let (mut env, env_remove) = ts.full_env_with_removals(config).await?;
-        // as the task env replay does: a `required` directive may still read a value the
-        // root config removed
-        for key in &env_remove {
-            if let Some(value) = env::PRISTINE_ENV.get(key) {
-                env.insert(key.clone(), value.clone());
-            }
-        }
+        let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
+        let mut base = ts.task_base_env(config, &files, task_dir).await?;
+        let env = base.env.clone();
         // the full (script-running) result is shared with the task's own env preparation
         let results = if skip_scripts {
             self.resolve_env_directives(config, &tera_ctx, &env, entries)
@@ -358,7 +356,12 @@ impl TaskContextBuilder {
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
+        // the source starts from the task's base env too, never the current project's; the
+        // hierarchy's `_.path` entries go in front of it when the source env is built
+        let path = base.path(ts, &[], &results.env_paths_append);
+        base.env.insert(env::PATH_KEY.to_string(), path);
         Ok(Some(SourceConfigEnv {
+            base: Some(base.env),
             values,
             unset: results.env_remove.clone(),
             paths: results.env_paths.clone(),
@@ -456,8 +459,22 @@ impl TaskContextBuilder {
             }
         }
 
-        let (mut env, mut env_remove, mut mise_keys) =
-            ts.full_env_with_removals_and_keys(config).await?;
+        // A task of another project starts from the process env and its own toolset, not
+        // from the current project's env: its own hierarchy's `[env]` is resolved below.
+        let base = match task_config_files {
+            Some(ref files) => {
+                // the task's own wrappers, which the shims written for the current project
+                // may not include
+                crate::shims::ensure_command_wrapper_shims_for(files, ts)?;
+                let task_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
+                Some(ts.task_base_env(config, files, task_dir).await?)
+            }
+            None => None,
+        };
+        let (mut env, mut env_remove, mut mise_keys) = match base {
+            Some(ref base) => (base.env.clone(), BTreeSet::new(), base.keys.clone()),
+            None => ts.full_env_with_removals_and_keys(config).await?,
+        };
         let (tera_ctx, resolved_vars) = self
             .build_tera_context(task_cf, ts, config, task_config_files.as_ref())
             .await?;
@@ -495,6 +512,48 @@ impl TaskContextBuilder {
             .await?
         };
         Self::apply_env_results(&mut env, &mut env_remove, &config_env_results);
+        if let Some(ref base) = base {
+            let path = if config_env_results.env.contains_key(&*env::PATH_KEY) {
+                // the hierarchy set PATH itself, usually around `{{ env.PATH }}`, which holds the
+                // base path (wrappers, tool paths, then the inherited entries): keep it and put
+                // the `position = "append"` entries where the base path puts them, after the
+                // tool paths and ahead of the inherited entries
+                let split = |p: &str| env::split_paths(p).collect::<Vec<_>>();
+                let mut paths = split(env.get(&*env::PATH_KEY).map_or("", |p| p.as_str()));
+                let append = &config_env_results.env_paths_append;
+                let plain = split(&base.path(ts, &[], &[]));
+                let with_append = split(&base.path(ts, &[], append));
+                let at = (!plain.is_empty() && !append.is_empty())
+                    .then(|| {
+                        paths
+                            .windows(plain.len())
+                            .position(|w| w == plain.as_slice())
+                    })
+                    .flatten();
+                match at {
+                    Some(i) => {
+                        paths.splice(i..i + plain.len(), with_append);
+                    }
+                    None => {
+                        for p in append {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                env::join_paths(paths)?.to_string_lossy().to_string()
+            } else {
+                // the hierarchy's `_.path` entries around the tool paths, `position = "append"`
+                // ones included
+                base.path(
+                    ts,
+                    &config_env_results.env_paths,
+                    &config_env_results.env_paths_append,
+                )
+            };
+            env.insert(env::PATH_KEY.to_string(), path);
+        }
         mise_keys.extend(config_env_results.env.keys().cloned());
 
         // Register config-level redactions resolved through the task context

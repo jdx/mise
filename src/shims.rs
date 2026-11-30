@@ -1060,8 +1060,17 @@ fn is_legacy_windows_cmd_shim(contents: &[u8]) -> bool {
 
 /// Create wrappers needed by a runtime toolset without removing another task's wrappers.
 pub fn ensure_command_wrapper_shims(config: &Config, ts: &Toolset) -> Result<()> {
+    ensure_command_wrapper_shims_for(&config.config_files, ts)
+}
+
+/// `ensure_command_wrapper_shims` for the wrappers of a given set of config files, such as a
+/// monorepo task's own config hierarchy.
+pub fn ensure_command_wrapper_shims_for(
+    config_files: &crate::config::ConfigMap,
+    ts: &Toolset,
+) -> Result<()> {
     let wrappers = load_command_wrappers(
-        &config.config_files,
+        config_files,
         ts.versions.values().flat_map(|versions| &versions.requests),
     )?;
     validate_wrapper_names(wrappers.keys())?;

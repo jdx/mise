@@ -153,6 +153,68 @@ impl Toolset {
         Ok((env, env_remove, mise_keys))
     }
 
+    /// The environment a task of another monorepo project starts from: the process env with
+    /// this toolset's tool env and bin directories, the command wrappers `files` declare, and
+    /// the uv venv of the current directory when `task_dir` is inside that uv project.
+    /// Unlike `full_env_with_removals_and_keys`, nothing of the current project's config
+    /// (`[env]`, `_.path`, unsets) is in it: the task's own config hierarchy is resolved over
+    /// it, and `TaskBaseEnv::path` then puts that hierarchy's `_.path` entries around the
+    /// tool paths.
+    pub(crate) async fn task_base_env(
+        &self,
+        config: &Arc<Config>,
+        files: &crate::config::ConfigMap,
+        task_dir: &std::path::Path,
+    ) -> Result<TaskBaseEnv> {
+        let entries = self.env_from_tools(config).await;
+        let mut tool_paths = Vec::new();
+        let mut mise_env = EnvMap::new();
+        // the uv project is found from the current directory; it is the task's too only when
+        // the task's directory is inside it
+        if let Some(venv) = uv::uv_venv(config, self).await?
+            && let Some((uv_root, _)) = uv::uv_project(config)
+            && task_dir.starts_with(&uv_root)
+        {
+            tool_paths.push(venv.venv_path.clone());
+            mise_env.extend(venv.env.clone());
+        }
+        tool_paths.extend(
+            entries
+                .iter()
+                .filter(|(k, _, _)| k == "MISE_ADD_PATH")
+                .flat_map(|(_, v, _)| env::split_paths(v)),
+        );
+        let tool_env: EnvMap = entries
+            .into_iter()
+            .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+            .map(|(k, v, _)| (k, v))
+            .rev()
+            .collect();
+        // as in `env()`, the venv's variables win over the tools'
+        mise_env = tool_env.into_iter().chain(mise_env).collect();
+        self.prepend_packslip_manpaths(config, &mut mise_env)?;
+        tool_paths.extend(self.list_paths(config).await);
+        let wrappers = !crate::config::load_command_wrappers(
+            files,
+            self.versions
+                .values()
+                .flat_map(|versions| &versions.requests),
+        )?
+        .is_empty();
+        let mut base = TaskBaseEnv {
+            env: EnvMap::new(),
+            keys: BTreeSet::new(),
+            wrappers,
+            tool_paths,
+        };
+        mise_env.insert(PATH_KEY.to_string(), base.path(self, &[], &[]));
+        github::oauth::inject_token_env(&mut mise_env);
+        base.keys = mise_env.keys().cloned().collect();
+        base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        base.env.extend(mise_env);
+        Ok(base)
+    }
+
     /// Like full_env but skips `tools=true` env directives (load_post_env).
     /// Used for preinstall hooks where tool-dependent env vars aren't available yet,
     /// and for dependency_env where resolving tools=true modules on a partial toolset
@@ -164,6 +226,33 @@ impl Toolset {
         }
         env.extend(self.env_with_path_without_tools(config).await?);
         Ok(env)
+    }
+}
+
+/// What `Toolset::task_base_env` builds for a task of another monorepo project.
+pub(crate) struct TaskBaseEnv {
+    /// the process env with the toolset's env and PATH
+    pub(crate) env: EnvMap,
+    /// the keys mise set in `env`
+    pub(crate) keys: BTreeSet<String>,
+    /// the task's own config declares command wrappers
+    wrappers: bool,
+    /// the uv venv, `MISE_ADD_PATH` entries and tool bin directories, in PATH order
+    tool_paths: Vec<PathBuf>,
+}
+
+impl TaskBaseEnv {
+    /// The task's PATH, ordered as `Toolset::list_final_paths_split` orders the current
+    /// project's: the command wrappers, then the hierarchy's `_.path` entries, the tool paths,
+    /// its `position = "append"` entries, and the inherited PATH.
+    pub(crate) fn path(&self, ts: &Toolset, paths: &[PathBuf], append: &[PathBuf]) -> String {
+        let lead = self.wrappers.then(|| dirs::COMMAND_WRAPPERS.clone());
+        ts.child_path(
+            lead.into_iter()
+                .chain(paths.iter().cloned())
+                .chain(self.tool_paths.iter().cloned())
+                .chain(append.iter().cloned()),
+        )
     }
 }
 
