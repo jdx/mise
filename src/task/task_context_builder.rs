@@ -132,10 +132,22 @@ impl TaskContextBuilder {
         tools: &[ToolArg],
     ) -> Result<Toolset> {
         // Only use task-specific config file context for monorepo tasks
-        // (tasks with self.cf set, not just those with a config_source)
-        if let (Some(task_cf), Some(_)) = (task_cf, &task.cf) {
-            let config_path = canonicalize_path(task_cf.get_path());
-            let task_dir = Self::hierarchy_dir(task, task_cf);
+        // (tasks with self.cf set, not just those with a config_source), and for imported
+        // package scripts outside the current project: a package with no config of its own
+        // may still pick its tools with idiomatic version files.
+        let task_cf = task_cf.filter(|_| task.cf.is_some());
+        let package_outside_project = task.package_root.as_deref().filter(|dir| {
+            config
+                .project_root
+                .as_deref()
+                .is_none_or(|root| canonicalize_path(root) != canonicalize_path(dir))
+        });
+        let hierarchy = match task_cf {
+            Some(task_cf) => Some((task_cf.get_path(), Self::hierarchy_dir(task, task_cf))),
+            None => package_outside_project.map(|dir| (dir, dir)),
+        };
+        if let Some((config_path, task_dir)) = hierarchy {
+            let config_path = canonicalize_path(config_path);
             let cache_key = (config_path.clone(), canonicalize_path(task_dir));
 
             trace!(
@@ -179,13 +191,15 @@ impl TaskContextBuilder {
                 crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
                     .await?;
 
-            let task_ts = ToolsetBuilder::new()
+            let mut builder = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
                 .with_args(tools)
-                .with_task_tool_args()
-                .with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?)
-                .build(config)
-                .await?;
+                .with_task_tool_args();
+            if let Some(task_cf) = task_cf {
+                builder =
+                    builder.with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?);
+            }
+            let task_ts = builder.build(config).await?;
 
             trace!("task {} final toolset: {:?}", task.name, task_ts);
 
@@ -216,25 +230,13 @@ impl TaskContextBuilder {
     }
 
     /// The directory a monorepo task's own config hierarchy is loaded from: its config's
-    /// directory or, when the task's root is inside it, that root. An imported workspace
-    /// script whose package has no config of its own runs with the config of a directory
-    /// above; its hierarchy still starts at the package, so the package's idiomatic version
-    /// files (`.nvmrc`, ...) select its tools.
+    /// directory or, for an imported workspace script, its package. That package may have no
+    /// config of its own and run with the config of a directory above; its hierarchy still
+    /// starts at the package, so the package's idiomatic version files select its tools.
     fn hierarchy_dir<'a>(task: &'a Task, task_cf: &'a Arc<dyn ConfigFile>) -> &'a Path {
-        Self::package_dir(task, task_cf)
-            .unwrap_or_else(|| task_cf.get_path().parent().unwrap_or(task_cf.get_path()))
-    }
-
-    /// The task's root when it is inside its config's directory: the package of an imported
-    /// workspace script that runs with the config of a directory above it.
-    pub(crate) fn package_dir<'a>(
-        task: &'a Task,
-        task_cf: &Arc<dyn ConfigFile>,
-    ) -> Option<&'a Path> {
-        let cf_dir = task_cf.get_path().parent().unwrap_or(task_cf.get_path());
-        task.config_root
+        task.package_root
             .as_deref()
-            .filter(|root| root.starts_with(cf_dir))
+            .unwrap_or_else(|| task_cf.get_path().parent().unwrap_or(task_cf.get_path()))
     }
 
     /// The env directives of a monorepo task's own config hierarchy, lowest precedence first:

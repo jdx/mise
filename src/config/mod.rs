@@ -6859,6 +6859,7 @@ async fn inferred_workspace_tasks(
                 aliases,
                 config_source: monorepo_root.join(&inferred.source),
                 config_root: Some(project_root.clone()),
+                package_root: Some(project_root.clone()),
                 cf: project_cf.clone(),
                 raw_args: true,
                 run: vec![RunEntry::Script(inferred.command.clone())],
