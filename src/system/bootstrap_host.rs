@@ -19,35 +19,49 @@ use crate::config::{self, Config, Settings, SettingsExt};
 use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
 
 /// A loaded config file, seen through the narrow interface the system modules use.
+///
+/// `expand_repeat` is off for a body decoded without trusting or evaluating it: expanding
+/// `[bootstrap.repeat]` renders templates.
 #[derive(Debug)]
-struct FileView(Arc<dyn ConfigFile>);
+struct FileView {
+    file: Arc<dyn ConfigFile>,
+    expand_repeat: bool,
+}
 
 impl ConfigFileView for FileView {
     fn get_path(&self) -> &Path {
-        self.0.get_path()
+        self.file.get_path()
     }
     fn project_root(&self) -> Option<PathBuf> {
-        self.0.project_root()
+        self.file.project_root()
     }
     fn config_root(&self) -> PathBuf {
-        self.0.config_root()
+        self.file.config_root()
     }
     fn bootstrap_config(&self) -> Option<BootstrapTomlConfig> {
-        self.0.bootstrap_config()
+        let bootstrap = self.file.bootstrap_config()?;
+        Some(if self.expand_repeat {
+            crate::system::repeat::expand(bootstrap, self.file.get_path())
+        } else {
+            bootstrap
+        })
     }
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
-        self.0.dotfiles_config()
+        self.file.dotfiles_config()
     }
     fn dotfile_groups_config(&self) -> Option<DotfileGroupsTomlConfig> {
-        self.0.dotfile_groups_config()
+        self.file.dotfile_groups_config()
     }
     fn history_config(&self) -> Option<HistoryTomlConfig> {
-        self.0.history_config()
+        self.file.history_config()
     }
 }
 
 fn view(file: Arc<dyn ConfigFile>) -> Arc<dyn ConfigFileView> {
-    Arc::new(FileView(file))
+    Arc::new(FileView {
+        file,
+        expand_repeat: true,
+    })
 }
 
 pub fn view_map(map: &config::ConfigMap) -> host::ConfigMap {
@@ -138,7 +152,10 @@ pub fn register() {
         },
         parse_config_file: |path| Ok(view(Arc::new(MiseToml::from_file(path)?))),
         parse_config_body: |body, path| {
-            Ok(view(Arc::new(MiseToml::for_history_preflight(body, path)?)))
+            Ok(Arc::new(FileView {
+                file: Arc::new(MiseToml::for_history_preflight(body, path)?),
+                expand_repeat: false,
+            }))
         },
     });
 }

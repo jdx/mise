@@ -93,6 +93,7 @@ subcommands.
 | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                | macOS LaunchAgents, written and loaded with `launchctl`                                                                                                                                                                        |
 | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) | macOS LaunchDaemons, which run at boot without a login, written and loaded with `launchctl`                                                                                                                                    |
 | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 | systemd user units, managed with `systemctl --user`                                                                                                                                                                            |
+| [`[bootstrap.repeat]`](/bootstrap/repeat.html)                               | Entries declared once and applied once per item, such as one LaunchDaemon and directory per CI runner, with the count from a host's `vars`                                                                                     |
 | [`[tools]`](/dev-tools/)                                                     | Tools that mise installs and manages                                                                                                                                                                                           |
 | [`[bootstrap.tools]`](/bootstrap/account-tools.html)                         | Tools that mise installs as another account, such as a CI runner's service account                                                                                                                                             |
 | [`[bootstrap.hooks]`](#hooks)                                                | Commands that run at named points in the run                                                                                                                                                                                   |
@@ -412,6 +413,11 @@ Hook commands are [Tera templates](/templates.html) rendered with the declaring
 config's context, such as <code v-pre>{{ config_root }}</code>,
 <code v-pre>{{ xdg_config_home }}</code>, and <code v-pre>{{ vars.name }}</code>.
 
+These hooks run on the machine being bootstrapped, so in a
+[remote run](/bootstrap/remote.html) they run on each host. For commands that
+run on your own machine before and after a remote run, or around each host, see
+[`[bootstrap.remote.hooks]`](/bootstrap/remote.html#controller-hooks).
+
 ## The bootstrap task
 
 After the other parts, `mise bootstrap` runs the task named `bootstrap` if one
@@ -460,6 +466,7 @@ are rendered:
 | [`[bootstrap.hooks]`](#hooks)                                                | The hook command                                                      |
 | [`[bootstrap.files]`](/bootstrap/files.html)                                 | File content, only with `template = true`                             |
 | [`[dotfiles]`](/dotfiles.html)                                               | File content, only with `mode = "template"` or `template = "tera"`    |
+| [`[bootstrap.repeat]`](/bootstrap/repeat.html)                               | Every key and string, with `repeat.item`; file content as above       |
 
 Everything else, including section keys, package specs, repository paths, and
 macOS defaults, is used exactly as written.

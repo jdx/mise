@@ -1,8 +1,9 @@
 //! A command the user types on an interactive terminal in an untrusted project trusts that
 //! project without the "Trust them?" prompt.
 //!
-//! Only [`super::trust_check`] reaches this, and only where it would otherwise prompt: safe mode,
-//! `hook-env`, strict trust, explicit-trust callers and ignored paths have already been decided.
+//! Only [`super::trust_check`] reaches this, where it would otherwise prompt, and
+//! [`super::trust_typed_task_source`] under the same conditions: safe mode, `hook-env`, strict
+//! trust, explicit-trust callers and ignored paths have already been decided.
 //! What is left to decide here is whether a person typed this command in this project, which
 //! everything other than a terminal on all three descriptors, run by the owner of the config,
 //! fails to show.
@@ -377,7 +378,7 @@ pub(super) fn trust_typed_command(path: &Path, config_root: &Path) -> eyre::Resu
         } else {
             config_root
         };
-        let undo = undo_hint(named, untrust_argument(named));
+        let undo = undo_hint(named, shell_path_argument(named));
         info!(
             "trusted {} because you ran a mise command there. {undo}",
             style::epath(config_root),
@@ -399,8 +400,9 @@ fn undo_hint(named: &Path, argument: Option<String>) -> String {
     }
 }
 
-/// `path` as the argument of the `mise untrust` that undoes this trust, quoted for the shell
-/// `MISE_SHELL` names, or `None` when no quoting is known to be safe there.
+/// `path` as the argument of a command a hint prints, such as the `mise untrust` that undoes
+/// this trust, quoted for the shell `MISE_SHELL` names, or `None` when no quoting is known to be
+/// safe there.
 ///
 /// Only `MISE_SHELL`, which `mise activate` sets for the shell it runs in, names that shell.
 /// `SHELL` is the login shell, and the user may have typed the command in another one, such as
@@ -408,12 +410,12 @@ fn undo_hint(named: &Path, argument: Option<String>) -> String {
 ///
 /// `mise untrust` with no argument acts on the nearest config only, and one command can trust a
 /// parent project too, so the hint names the file whose root was trusted, or that root.
-fn untrust_argument(path: &Path) -> Option<String> {
+pub fn shell_path_argument(path: &Path) -> Option<String> {
     let activated = env::var("MISE_SHELL").ok().and_then(|s| s.parse().ok());
     quote_untrust_path(path, activated, cfg!(windows))
 }
 
-/// [`untrust_argument`] for a given shell and OS. The shell decides, not the OS: PowerShell runs
+/// [`shell_path_argument`] for a given shell and OS. The shell decides, not the OS: PowerShell runs
 /// on Unix too, and Git Bash on Windows.
 ///
 /// - PowerShell gets its own single quotes, which keep everything literal but the single quotes

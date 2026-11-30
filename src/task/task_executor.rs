@@ -3154,7 +3154,9 @@ impl TaskExecutor {
     /// Runtime execution repeats this work so configuration changes made while
     /// dependencies run are still detected.
     pub async fn preflight_task_usage(&self, config: &Arc<Config>, task: &Task) -> Result<()> {
-        if task.should_bypass_usage_parser() {
+        // A task `task.skip` names does not run, so nothing about it can stop the run, nor is its
+        // script read.
+        if Settings::get().task.skip.contains(&task.name) || task.should_bypass_usage_parser() {
             return Ok(());
         }
 
@@ -3191,6 +3193,17 @@ impl TaskExecutor {
             // runtime context, so only its syntax is safe to validate here.
             debug!(
                 "deferring dynamic usage argument validation for task {} until execution",
+                task.name
+            );
+            return Ok(());
+        }
+        if task.file_is_template() {
+            // Rendering `file` takes the task's full context, its vars and env directives, and
+            // runs an `exec` in the template, none of which may run here. Execution renders the
+            // path and refuses a linked script before it reads it. The raw path is not a file to
+            // read in its place.
+            debug!(
+                "deferring usage validation for task {} with a templated file until execution",
                 task.name
             );
             return Ok(());
@@ -3549,6 +3562,9 @@ impl TaskExecutor {
         extras: TaskTemplateExtras,
     ) -> Result<Option<PathBuf>> {
         let task_file = task.file_path(config).await?;
+        if let Some(file) = &task_file {
+            task.ensure_linked_script_can_run(file)?;
+        }
         let usage_args = || {
             if let Some(file) = &task_file {
                 once(file.to_string_lossy().to_string())
@@ -3560,11 +3576,15 @@ impl TaskExecutor {
                     .collect()
             }
         };
-        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extras)
+        let script = task_file.clone().map(crate::task::TaskScript::read);
+        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extras, script)
             .await?;
         Ok(task_file)
     }
 
+    /// Parse `task`'s usage spec into `env`. `script` is the script [`Task::file_path`]
+    /// resolved and the caller checked, the one the task then runs, so the spec is not read
+    /// from whatever the `file` template renders a second time.
     async fn parse_usage_spec_and_init_env(
         &self,
         config: &Arc<Config>,
@@ -3572,6 +3592,7 @@ impl TaskExecutor {
         env: &mut BTreeMap<String, String>,
         get_args: impl Fn() -> Vec<String>,
         extras: TaskTemplateExtras,
+        script: Option<crate::task::TaskScript>,
     ) -> Result<()> {
         let bypass_usage_parser = task.should_bypass_usage_parser();
         if !task.raw_args {
@@ -3580,7 +3601,7 @@ impl TaskExecutor {
             crate::task::clear_usage_env(env);
         }
         let parsed = task
-            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extras)
+            .parse_usage_spec_with_file(config, self.cd.clone(), env, extras, script)
             .await;
         if bypass_usage_parser {
             // The spec is not used, so a broken one must not stop the task. Parsing still

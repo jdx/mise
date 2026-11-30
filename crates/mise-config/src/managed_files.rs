@@ -92,6 +92,11 @@ pub struct ManagedFileTomlConfig {
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]
     pub os: Vec<String>,
+    // Set by `[bootstrap.repeat]` expansion, never by the file: the `repeat` value a templated
+    // `content`, `block`, or `source` of this copy renders with.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub repeat: Option<serde_json::Value>,
 }
 
 /// directory whose owner, group, and mode mise manages, keyed by an absolute or ~/ target path

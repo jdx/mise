@@ -9262,6 +9262,185 @@
                   }
                 ]
               }
+            },
+            "hooks": {
+              "type": "object",
+              "description": "commands `mise bootstrap remote` runs on this machine, not on the hosts: before and after\nthe run, and before and after each host",
+              "properties": {
+                "pre-run": {
+                  "description": "runs once, before the first host starts; when it fails, no host starts",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "post-run": {
+                  "description": "runs once, after every host has finished, also when the run failed or was interrupted;\n`MISE_BOOTSTRAP_REMOTE_OUTCOME` is `success` or `failure`",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "pre-host": {
+                  "description": "runs before each host's apply; when it fails, that host fails and is not applied",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                },
+                "post-host": {
+                  "description": "runs after each host's apply, also when the apply failed; `MISE_BOOTSTRAP_REMOTE_OUTCOME`\nis `success` or `failure`",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "description": "shell command run on this machine"
+                    },
+                    {
+                      "type": "array",
+                      "description": "shell commands run on this machine in order; the first that fails stops the hook",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "run": {
+                          "description": "shell command, or commands run in order, on this machine",
+                          "oneOf": [
+                            {
+                              "type": "string",
+                              "description": "shell command"
+                            },
+                            {
+                              "type": "array",
+                              "description": "shell commands run in order; the first that fails stops the hook",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "printed in place of the command"
+                        }
+                      },
+                      "required": ["run"]
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -9630,6 +9809,143 @@
           },
           "propertyNames": {
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
+          }
+        },
+        "repeat": {
+          "type": "object",
+          "description": "entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars",
+          "additionalProperties": {
+            "type": "object",
+            "description": "entries declared once and applied once for each item of for_each; their keys and strings are templates that can use {{ repeat.item }} and {{ repeat.index }}",
+            "properties": {
+              "for_each": {
+                "description": "the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as \"{{ bootstrap.host.vars.runners | default(value=1) }}\"",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000
+                  },
+                  {
+                    "type": "array",
+                    "maxItems": 1000
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "files": {
+                "type": "object",
+                "description": "[bootstrap.files] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "directories": {
+                "type": "object",
+                "description": "[bootstrap.directories] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "services": {
+                "type": "object",
+                "description": "[bootstrap.services] entries keyed by service name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "compose": {
+                "type": "object",
+                "description": "[bootstrap.compose] entries keyed by project name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "repos": {
+                "type": "object",
+                "description": "[bootstrap.repos] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "groups": {
+                "type": "object",
+                "description": "[bootstrap.groups] entries keyed by group name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "users": {
+                "type": "object",
+                "description": "[bootstrap.users] entries keyed by user name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "tools": {
+                "type": "object",
+                "description": "[bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "macos": {
+                "type": "object",
+                "description": "macOS launchd agents and daemons, one set per item",
+                "properties": {
+                  "launchd": {
+                    "type": "object",
+                    "description": "macOS launchd agents and daemons, one set per item",
+                    "properties": {
+                      "agents": {
+                        "type": "object",
+                        "description": "[bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      },
+                      "daemons": {
+                        "type": "object",
+                        "description": "[bootstrap.macos.launchd.daemons] entries keyed by name, one set per item; the label is dev.mise.<name>, and keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
+              "linux": {
+                "type": "object",
+                "description": "Linux systemd user units, one set per item",
+                "properties": {
+                  "systemd": {
+                    "type": "object",
+                    "description": "systemd user units, one set per item",
+                    "properties": {
+                      "units": {
+                        "type": "object",
+                        "description": "[bootstrap.linux.systemd.units] entries keyed by name, one set per item; keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": ["for_each"],
+            "additionalProperties": false
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]+$"
           }
         },
         "repos": {

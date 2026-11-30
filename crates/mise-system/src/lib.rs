@@ -65,6 +65,7 @@ pub mod accounts;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "accounts_unsupported.rs"]
 pub mod accounts;
+pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
 mod created_dirs;
@@ -105,9 +106,11 @@ pub mod pull;
 pub mod remote;
 pub mod remote_exec;
 pub mod remote_fleet;
+pub mod remote_hooks;
 pub mod remote_repository;
 pub mod remote_status;
 pub mod remote_sudo;
+pub mod repeat;
 pub mod repos;
 pub mod resources;
 pub(crate) mod scheduled_tasks;
@@ -223,6 +226,27 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.files, lower.files);
         fill(&mut self.directories, lower.directories);
         fill(&mut self.repos, lower.repos);
+        // blocks of the same name both expand, the included one filling in keys below; every
+        // block of `lower` ranks below every block already here
+        fn ranks(block: &mise_config::repeat::RepeatTomlConfig) -> impl Iterator<Item = u32> + '_ {
+            std::iter::once(block.rank).chain(block.included.iter().map(|b| b.rank))
+        }
+        fn lower_rank(block: &mut mise_config::repeat::RepeatTomlConfig, by: u32) {
+            block.rank += by;
+            for included in &mut block.included {
+                included.rank += by;
+            }
+        }
+        let rank_below = 1 + self.repeat.values().flat_map(ranks).max().unwrap_or(0);
+        for (name, mut shared) in lower.repeat {
+            lower_rank(&mut shared, rank_below);
+            match self.repeat.entry(name) {
+                indexmap::map::Entry::Occupied(mut own) => own.get_mut().included.push(shared),
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(shared);
+                }
+            }
+        }
         fill(&mut self.apt.sources, lower.apt.sources);
         fill(&mut self.dnf.repos, lower.dnf.repos);
         fill(&mut self.mise_shell_activate, lower.mise_shell_activate);
@@ -278,6 +302,7 @@ impl BootstrapMerge for BootstrapTomlConfig {
         fill(&mut self.remote.vars, remote.vars);
         fill(&mut self.remote.hosts, remote.hosts);
         fill(&mut self.remote.forward, remote.forward);
+        self.remote.hooks.merge_below(remote.hooks);
 
         let macos = lower.macos;
         // keys this file sets itself, taken before the shared ones are merged in
@@ -1475,17 +1500,16 @@ pub fn repos_from_config(config: &Config) -> Vec<RepoRequest> {
     for cf in config.config_files().values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
             for (path_raw, repo) in sys.repos {
-                let rendered = render_repo_str(config, cf.get_path(), &path_raw).and_then(|path| {
-                    let url = repo
-                        .url
-                        .as_deref()
-                        .map(|url| render_repo_str(config, cf.get_path(), url))
-                        .transpose()?;
-                    let git_ref = repo
-                        .git_ref
-                        .as_deref()
-                        .map(|git_ref| render_repo_str(config, cf.get_path(), git_ref))
-                        .transpose()?;
+                let render = |value: &str| {
+                    if repo.rendered {
+                        Ok(value.to_string())
+                    } else {
+                        render_repo_str(config, cf.get_path(), value)
+                    }
+                };
+                let rendered = render(&path_raw).and_then(|path| {
+                    let url = repo.url.as_deref().map(render).transpose()?;
+                    let git_ref = repo.git_ref.as_deref().map(render).transpose()?;
                     Ok((path, url, git_ref))
                 });
                 let (path_raw, repo) = match rendered {

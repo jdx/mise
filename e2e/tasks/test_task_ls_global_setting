@@ -10,12 +10,13 @@ run = 'echo myglobal'
 [tasks.otherglobal]
 run = 'echo otherglobal'
 TOML
-mkdir -p project
-cat >project/mise.toml <<'TOML'
+project="$PWD/project"
+mkdir -p "$project"
+cat >"$project/mise.toml" <<'TOML'
 tasks.mylocal = { run = 'echo mylocal' }
 TOML
 
-cd project || exit 1
+cd "$project" || exit 1
 
 # task.ls_global = false leaves global tasks out, and says how many it hid
 assert "mise tasks" "mylocal"
@@ -50,3 +51,26 @@ assert "mise run myglobal" "myglobal"
 cd ~ || exit 1
 assert "mise tasks ls" "myglobal
 otherglobal"
+
+# --tag falls back to global tasks when no project task has the tag
+cat >~/.config/mise/config.toml <<'TOML'
+[settings]
+task.ls_global = false
+
+[tasks.globallint]
+run = 'echo globallint'
+tags = ["lint"]
+
+[tasks.globalbuild]
+run = 'echo globalbuild'
+tags = ["build"]
+TOML
+cat >"$project/mise.toml" <<'TOML'
+[tasks.localbuild]
+run = 'echo localbuild'
+tags = ["build"]
+TOML
+cd "$project" || exit 1
+assert "mise tasks ls --tag lint" "globallint"
+assert "mise tasks ls --tag build" "localbuild"
+assert_contains "mise tasks ls --tag build 2>&1" "1 global task hidden by task.ls_global"

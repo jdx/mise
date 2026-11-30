@@ -1398,6 +1398,54 @@ profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
 `,
+  "bootstrap.repeat": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+`,
+  "bootstrap.repeat.<key>": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos": toml`
+[bootstrap.repeat.runners]
+for_each = 2
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos.launchd": toml`
+[bootstrap.repeat.runners]
+for_each = 2
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.linux": toml`
+[bootstrap.repeat.workers]
+for_each = 2
+
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
+  "bootstrap.repeat.<key>.linux.systemd": toml`
+[bootstrap.repeat.workers]
+for_each = 2
+
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
   "bootstrap.remote": toml`
 [bootstrap.remote]
 source = "."
@@ -1427,6 +1475,27 @@ user = "deploy"
 identity_file = "~/.ssh/id_ed25519"
 ssh_options = ["StrictHostKeyChecking=accept-new"]
 tags = ["ci"]
+`,
+  "bootstrap.remote.hooks": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+post-run = { run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi', description = "Send jobs back to the self-hosted runners" }
+`,
+  "bootstrap.remote.hooks.pre-run": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+`,
+  "bootstrap.remote.hooks.post-run": toml`
+[bootstrap.remote.hooks]
+post-run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi'
+`,
+  "bootstrap.remote.hooks.pre-host": toml`
+[bootstrap.remote.hooks]
+pre-host = 'echo "starting $MISE_BOOTSTRAP_REMOTE_HOST"'
+`,
+  "bootstrap.remote.hooks.post-host": toml`
+[bootstrap.remote.hooks]
+post-host = 'echo "$MISE_BOOTSTRAP_REMOTE_HOST: $MISE_BOOTSTRAP_REMOTE_OUTCOME"'
 `,
   "bootstrap.hooks": toml`
 [bootstrap.hooks]

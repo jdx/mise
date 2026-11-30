@@ -35,7 +35,7 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
     /// Entries without template syntax skip the renderer entirely and return
     /// the value parsed at load time.
     fn render(self, config: &Config, config_path: &Path) -> Result<T> {
-        if !value_contains_template_syntax(&self.raw) {
+        if self.rendered || !value_contains_template_syntax(&self.raw) {
             return Ok(self.parsed);
         }
         let mut ctx = config.bootstrap_tera_ctx(config_path).clone();
@@ -49,7 +49,7 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
 
     /// [`Templated::render`] against an explicit context.
     fn render_with(self, ctx: &Context, config_path: &Path) -> Result<T> {
-        if !value_contains_template_syntax(&self.raw) {
+        if self.rendered || !value_contains_template_syntax(&self.raw) {
             return Ok(self.parsed);
         }
         let mut tera = get_tera_without_exec(config_path.parent());

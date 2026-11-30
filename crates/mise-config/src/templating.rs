@@ -15,6 +15,9 @@ pub struct Templated<T> {
     pub raw: toml::Value,
     pub parsed: T,
     pub ignored: Vec<String>,
+    /// Already rendered, as a `[bootstrap.repeat]` copy is: rendering again would evaluate
+    /// template syntax that a rendered value carries as text.
+    pub rendered: bool,
 }
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Templated<T> {
@@ -34,6 +37,7 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Templated<T> {
             raw,
             parsed,
             ignored,
+            rendered: false,
         })
     }
 }
