@@ -499,7 +499,7 @@ async fn attempt_once(
     let mut child = command
         .spawn()
         .map_err(|error| eyre!("could not run the health check: {error}"))?;
-    let mut tree = if local {
+    let tree = if local {
         TreeKill::new(&child)?
     } else {
         TreeKill::default()
@@ -525,7 +525,8 @@ async fn attempt_once(
             status = child.wait() => break status?,
         }
     };
-    tree.disarm();
+    // nothing the check started outlives it, so retries never pile up
+    drop(tree);
     if status.success() {
         // what it started may hold the pipes open, but the verdict is in
         return Ok(None);
@@ -543,8 +544,8 @@ async fn attempt_once(
 /// process it left running may keep the pipes open.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 
-/// Ends a local check's process tree when an attempt is dropped before its
-/// shell exits (a timeout, an interrupt).
+/// Ends a local check's process tree when dropped: when its shell exits, and
+/// when an attempt is dropped before that (a timeout, an interrupt).
 #[derive(Default)]
 struct TreeKill {
     /// The process group, 0 for none
@@ -583,23 +584,12 @@ impl TreeKill {
     fn new(_child: &tokio::process::Child) -> Result<Self> {
         Ok(Self::default())
     }
-
-    /// The shell exited normally. Its process was reaped, so its id may be
-    /// reused: it is not signaled now.
-    fn disarm(&mut self) {
-        #[cfg(unix)]
-        {
-            self.group = 0;
-        }
-        #[cfg(windows)]
-        {
-            self.job = None;
-        }
-    }
 }
 
 impl Drop for TreeKill {
     fn drop(&mut self) {
+        // Once the shell is reaped, the group's id is still reserved while
+        // anything it started runs; with nothing left, this finds no group.
         #[cfg(unix)]
         if let Ok(pid) = i32::try_from(self.group)
             && pid > 0
@@ -1122,6 +1112,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// What a failed attempt left running is stopped before the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_attempt_stops_what_it_left_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let marker = temp.path().join("child-ran");
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command: format!(
+                "(sleep 0.3; touch {}) >/dev/null 2>&1 & exit 1",
+                shell_words::quote(&marker.to_string_lossy())
+            ),
+            timeout: Duration::from_millis(100),
+            interval: Duration::from_millis(100),
+        };
+        wait_healthy(&host, &check, 10, true)
+            .await
+            .unwrap()
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!marker.exists(), "a child of a failed attempt outlived it");
     }
 
     #[tokio::test]
