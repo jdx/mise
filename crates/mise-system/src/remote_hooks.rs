@@ -302,7 +302,8 @@ fn interrupt_code_of(error: &eyre::Report) -> Option<i32> {
 
 /// The exit code of the first interrupt the hooks saw, so a host refused
 /// after it reports the same one: a SIGTERM run ends with 143, not 130.
-static INTERRUPT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) static INTERRUPT_CODE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
 
 /// Stop the run: no host or `pre-*` hook starts after this.
 pub(crate) fn note_interrupt(code: i32) {

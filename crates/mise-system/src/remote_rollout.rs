@@ -341,6 +341,13 @@ pub async fn wait_healthy(
     connect_timeout: u16,
     batch_mode: bool,
 ) -> Result<std::result::Result<(), String>> {
+    // the wrapper would say 130 for a run already cancelled; a hook that
+    // cancelled it recorded its own code. A signal while it runs keeps its own.
+    if mise_util::cancel::is_cancelled() {
+        return Err(mise_util::exit::request(
+            crate::remote_hooks::interrupt_code(),
+        ));
+    }
     crate::remote::interruptible(async {
         // a hook that cancels the run only sets a flag, which no signal wakes
         tokio::select! {
@@ -349,12 +356,6 @@ pub async fn wait_healthy(
         }
     })
     .await
-    // the wrapper says 130 for a run already cancelled when it starts; a hook
-    // that cancelled it recorded its own code, which the run ends with
-    .map_err(|error| match mise_util::exit::requested_exit_code(&error) {
-        Some(130) => mise_util::exit::request(crate::remote_hooks::interrupt_code()),
-        _ => error,
-    })
 }
 
 /// Resolves once the run is cancelled, even by a flag no signal came with.
@@ -1075,6 +1076,32 @@ mod tests {
         reset_interrupt();
         let error = result.unwrap_err();
         assert_eq!(mise_util::exit::requested_exit_code(&error), Some(143));
+    }
+
+    /// A Ctrl-C during a check keeps its 130, even after a hook recorded
+    /// another code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_during_a_check_keeps_its_code() {
+        use crate::remote_hooks::tests::run::{TURN, reset_interrupt};
+        let _turn = TURN.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let host = crate::remote::ad_hoc_host("mac1", temp.path().into(), &[]).unwrap();
+        let check = HealthCheck {
+            location: CheckLocation::Local,
+            command: "sleep 30".into(),
+            timeout: Duration::from_secs(60),
+            interval: Duration::from_secs(60),
+        };
+        // the code a hook recorded, without the cancel flag that would race the signal
+        crate::remote_hooks::INTERRUPT_CODE.store(143, std::sync::atomic::Ordering::SeqCst);
+        let (result, ()) = tokio::join!(wait_healthy(&host, &check, 10, true), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGINT).unwrap();
+        });
+        reset_interrupt();
+        let error = result.unwrap_err();
+        assert_eq!(mise_util::exit::requested_exit_code(&error), Some(130));
     }
 
     /// A pass counts even while something the check started holds its output.
