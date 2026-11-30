@@ -729,7 +729,16 @@ impl ManagedFileRequest {
         if config.template {
             let rendered = content
                 .as_deref()
-                .map(|content| secrets.render(root_config, content, base, &path, &origin.config))
+                .map(|content| {
+                    secrets.render(
+                        root_config,
+                        content,
+                        base,
+                        &path,
+                        &origin.config,
+                        config.repeat.as_ref(),
+                    )
+                })
                 .transpose()
                 .wrap_err_with(|| {
                     format!(

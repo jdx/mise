@@ -9806,6 +9806,143 @@
             "pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"
           }
         },
+        "repeat": {
+          "type": "object",
+          "description": "entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars",
+          "additionalProperties": {
+            "type": "object",
+            "description": "entries declared once and applied once for each item of for_each; their keys and strings are templates that can use {{ repeat.item }} and {{ repeat.index }}",
+            "properties": {
+              "for_each": {
+                "description": "the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as \"{{ bootstrap.host.vars.runners | default(value=1) }}\"",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000
+                  },
+                  {
+                    "type": "array",
+                    "maxItems": 1000
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "files": {
+                "type": "object",
+                "description": "[bootstrap.files] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "directories": {
+                "type": "object",
+                "description": "[bootstrap.directories] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "services": {
+                "type": "object",
+                "description": "[bootstrap.services] entries keyed by service name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "compose": {
+                "type": "object",
+                "description": "[bootstrap.compose] entries keyed by project name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "repos": {
+                "type": "object",
+                "description": "[bootstrap.repos] entries keyed by target path, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "groups": {
+                "type": "object",
+                "description": "[bootstrap.groups] entries keyed by group name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "users": {
+                "type": "object",
+                "description": "[bootstrap.users] entries keyed by user name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "tools": {
+                "type": "object",
+                "description": "[bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates",
+                "additionalProperties": {
+                  "type": "object"
+                }
+              },
+              "macos": {
+                "type": "object",
+                "description": "macOS launchd agents and daemons, one set per item",
+                "properties": {
+                  "launchd": {
+                    "type": "object",
+                    "description": "macOS launchd agents and daemons, one set per item",
+                    "properties": {
+                      "agents": {
+                        "type": "object",
+                        "description": "[bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      },
+                      "daemons": {
+                        "type": "object",
+                        "description": "[bootstrap.macos.launchd.daemons] entries keyed by name, one set per item; the label is dev.mise.<name>, and keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
+              "linux": {
+                "type": "object",
+                "description": "Linux systemd user units, one set per item",
+                "properties": {
+                  "systemd": {
+                    "type": "object",
+                    "description": "systemd user units, one set per item",
+                    "properties": {
+                      "units": {
+                        "type": "object",
+                        "description": "[bootstrap.linux.systemd.units] entries keyed by name, one set per item; keys and strings are templates",
+                        "additionalProperties": {
+                          "type": "object"
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": ["for_each"],
+            "additionalProperties": false
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]+$"
+          }
+        },
         "repos": {
           "type": "object",
           "description": "git repositories to clone or update with `mise bootstrap repos apply`, keyed by target path",
