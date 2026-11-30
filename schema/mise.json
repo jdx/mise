@@ -11819,7 +11819,7 @@
                     },
                     "screen_lock": {
                       "type": "boolean",
-                      "description": "whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap"
+                      "description": "whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`)"
                     }
                   },
                   "additionalProperties": false
