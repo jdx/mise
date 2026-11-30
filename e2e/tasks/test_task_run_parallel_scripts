@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# `{ parallel = [...] }` runs inline scripts at the same time, as part of the task.
+# The first script waits for a file only the second creates, so running them one
+# after the other would fail.
+cat <<'EOF' >mise.toml
+[env]
+GREETING = "hi"
+
+[tasks.both]
+usage = 'arg "<who>"'
+run = [
+  "echo start",
+  { parallel = [
+    "for i in $(seq 100); do [ -f b.done ] && break; sleep 0.1; done; test -f b.done && echo \"a saw b $GREETING {{usage.who}}\"",
+    "sleep 0.2; touch b.done; echo b done",
+  ] },
+  "echo end",
+]
+
+[tasks.fail]
+run = [{ parallel = ["exit 3", "echo other"] }, "echo after"]
+
+[tasks.noargs]
+run = [{ parallel = ["echo x", "echo y"] }]
+EOF
+
+# the env, the usage args, and the step order all hold
+assert_matches "rm -f b.done && mise run both bob" "start(.|\n)*a saw b hi bob(.|\n)*end"
+assert_matches "rm -f b.done && mise run both bob" "start(.|\n)*b done(.|\n)*end"
+
+# a failing script fails the task, and the steps after it do not run
+assert_fail_contains "mise run fail" "task failed"
+assert_not_contains "mise run fail 2>&1 || true" "after"
+
+# without a usage spec, a task's arguments are not appended to each parallel script
+assert_not_contains "mise run noargs extra" "extra"
+
+assert_contains "mise tasks validate" "validated successfully"

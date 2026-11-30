@@ -6534,7 +6534,7 @@ pub async fn untrusted_task_reached(
                     continue;
                 }
                 let (specs, entry_args) = match entry {
-                    RunEntry::Script(_) => (&[][..], None),
+                    RunEntry::Script(_) | RunEntry::Parallel { .. } => (&[][..], None),
                     RunEntry::SingleTask { task, args, .. } => (
                         std::slice::from_ref(task),
                         (!args.is_empty()).then_some(args.as_slice()),

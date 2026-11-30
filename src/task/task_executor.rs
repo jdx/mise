@@ -1614,6 +1614,8 @@ impl TaskExecutor {
             None if exec.covered.is_covered() => None,
             None => Some(acquire_runtime_lock(task.interactive).await),
         };
+        // numbers the scripts of `parallel` entries across the whole `run` list
+        let mut parallel_scripts = 0;
         for raw_entry in task.run() {
             let rendered;
             let entry = if let Some((ref mut tera, ref tera_ctx)) = tera_state
@@ -1682,6 +1684,39 @@ impl TaskExecutor {
                         *permit = Some(semaphore.clone().acquire_owned().await?);
                     }
                 }
+                RunEntry::Parallel { parallel } => {
+                    let scripts: Vec<Task> = parallel
+                        .iter()
+                        .map(|script| {
+                            parallel_scripts += 1;
+                            parallel_script_task(task, script, parallel_scripts)
+                        })
+                        .collect();
+                    let had_permit = !covers_children.is_covered() && permit.take().is_some();
+                    if !covers_children.is_covered() {
+                        guard = None; // drop lock before waiting on the scripts
+                    }
+                    trace!("inject start: {} parallel scripts", scripts.len());
+                    let completed = self
+                        .inject_tasks_and_wait(
+                            scripts,
+                            None,
+                            TaskInjectionContext {
+                                config,
+                                parent: task,
+                                task_env,
+                                sched_tx: &sched_tx,
+                                completion_state: &completion_state,
+                                allow_during_interruption: exec.allow_during_interruption,
+                                covered: covers_children,
+                            },
+                        )
+                        .await?;
+                    completion_state.merge(completed);
+                    if had_permit {
+                        *permit = Some(semaphore.clone().acquire_owned().await?);
+                    }
+                }
                 RunEntry::TaskGroup { tasks } => {
                     let resolved_tasks: Vec<String> = tasks
                         .iter()
@@ -1724,6 +1759,20 @@ impl TaskExecutor {
         override_env: Option<&[(String, String)]>,
         ctx: TaskInjectionContext<'_>,
     ) -> Result<TaskCompletionState> {
+        trace!("inject start: {}", specs.join(", "));
+        let tasks =
+            resolve_injected_tasks(ctx.config, specs, override_args, self.skip_deps).await?;
+        self.inject_tasks_and_wait(tasks, override_env, ctx).await
+    }
+
+    /// Schedule `tasks` as children of `ctx.parent` and wait for them, and for what they
+    /// depend on, to finish.
+    async fn inject_tasks_and_wait(
+        &self,
+        tasks: Vec<Task>,
+        override_env: Option<&[(String, String)]>,
+        ctx: TaskInjectionContext<'_>,
+    ) -> Result<TaskCompletionState> {
         let TaskInjectionContext {
             config,
             parent,
@@ -1733,9 +1782,8 @@ impl TaskExecutor {
             allow_during_interruption,
             covered,
         } = ctx;
-        trace!("inject start: {}", specs.join(", "));
         let mut to_run: Vec<Task> = vec![];
-        for mut t in resolve_injected_tasks(config, specs, override_args, self.skip_deps).await? {
+        for mut t in tasks {
             // Apply entry-level env via with_dependency_env (high priority,
             // consistent with depends/depends_post) so it overrides the
             // sub-task's own declared env. The parent rendered the entry's templates, so the
@@ -3821,6 +3869,49 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
     };
     let args: Vec<String> = parts.map(|s| s.to_string()).collect();
     Some(once(shell.to_string()).chain(args).collect())
+}
+
+/// The task that runs `script`, the `n`th script of `parent`'s `parallel` run entries.
+///
+/// It is `parent` reduced to that one script: the same directory, tools, shell, usage and
+/// arguments, so the script runs as a script entry of `parent` would, but without anything
+/// `parent` has already done before its run entries start (dependencies, confirmation, sources,
+/// skip check, locks, daemons, secrets). Without a `usage` spec a task's arguments are appended
+/// to its last script; a parallel script does not get them.
+fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
+    let mut t = parent.clone();
+    t.name = format!("{}#{n}", parent.name);
+    t.display_name = format!("{}#{n}", parent.display_name);
+    t.aliases.clear();
+    t.hide = true;
+    t.run = vec![crate::task::RunEntry::Script(script.to_string())];
+    t.run_windows.clear();
+    t.run_windows_declared = false;
+    t.file = None;
+    t.depends.clear();
+    t.depends_post.clear();
+    t.wait_for.clear();
+    t.depends_raw = None;
+    t.depends_post_raw = None;
+    t.wait_for_raw = None;
+    t.confirm = None;
+    t.skip_if = None;
+    t.daemons = None;
+    t.lock = None;
+    t.secrets = None;
+    t.late_secret_env.clear();
+    t.sources.clear();
+    t.raw_sources = None;
+    t.outputs = Default::default();
+    t.raw_outputs = Default::default();
+    t.cache = None;
+    t.rust_cache = None;
+    t.watch = None;
+    if parent.usage.trim().is_empty() {
+        t.args.clear();
+        t.trailing_args.clear();
+    }
+    t
 }
 
 /// The tasks a `run` entry's `specs` start, as the executor injects them: looked up among the

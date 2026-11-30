@@ -301,7 +301,9 @@ pub(crate) trait RunEntryExt {
 impl RunEntryExt for RunEntry {
     fn render(&self, tera: &mut TeraEngine, tera_ctx: &tera::Context) -> crate::Result<Self> {
         match self {
-            RunEntry::Script(s) => Ok(RunEntry::Script(s.clone())),
+            // Each parallel script renders in the copy of the task that runs it, as a script
+            // entry does in the task itself, so the entry is not rendered here.
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => Ok(self.clone()),
             RunEntry::SingleTask { task, args, env } => {
                 let task = if contains_template_syntax(task) {
                     render_str(tera, task, tera_ctx)?
@@ -351,7 +353,7 @@ impl RunEntryExt for RunEntry {
 
     fn has_tera_template(&self) -> bool {
         match self {
-            RunEntry::Script(_) => false,
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => false,
             RunEntry::SingleTask { task, args, env } => {
                 contains_template_syntax(task)
                     || args.iter().any(|a| contains_template_syntax(a))

@@ -4788,6 +4788,20 @@
             }
           },
           "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["parallel"],
+          "properties": {
+            "parallel": {
+              "type": "array",
+              "description": "scripts to run in parallel, each in the task's own environment",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "unevaluatedProperties": false
         }
       ]
     },
