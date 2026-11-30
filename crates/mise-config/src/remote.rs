@@ -60,6 +60,19 @@ pub struct RemoteRolloutTomlConfig {
     pub health_check: Option<RemoteHealthCheckTomlConfig>,
 }
 
+impl RemoteRolloutTomlConfig {
+    /// `own` over `lower` (from a less local or an included file), key by key.
+    pub fn merged(own: Option<Self>, lower: Option<Self>) -> Option<Self> {
+        match (own, lower) {
+            (Some(own), Some(lower)) => Some(Self {
+                batch_size: own.batch_size.or(lower.batch_size),
+                health_check: own.health_check.or(lower.health_check),
+            }),
+            (own, lower) => own.or(lower),
+        }
+    }
+}
+
 // Exactly one of `local` and `host`; mise checks that when it reads the table.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

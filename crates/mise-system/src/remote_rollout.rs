@@ -43,12 +43,9 @@ pub fn rollout_from_config(config: &Config) -> Option<RemoteRolloutTomlConfig> {
 fn merge_rollouts(
     tables: impl IntoIterator<Item = RemoteRolloutTomlConfig>,
 ) -> Option<RemoteRolloutTomlConfig> {
-    tables
-        .into_iter()
-        .reduce(|merged, next| RemoteRolloutTomlConfig {
-            batch_size: merged.batch_size.or(next.batch_size),
-            health_check: merged.health_check.or(next.health_check),
-        })
+    tables.into_iter().fold(None, |merged, next| {
+        RemoteRolloutTomlConfig::merged(merged, Some(next))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
