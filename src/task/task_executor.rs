@@ -107,7 +107,7 @@ struct TaskExecContext<'a> {
     covered: Cover,
     /// The private temp directory of a task that runs under `cache.sandbox`,
     /// shared by all of its run entries.
-    sandbox_tmp: Option<&'a Path>,
+    sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -484,7 +484,9 @@ fn strip_inherited_report_file(
     }
 }
 
-fn record_failed_task(failed: &FailedTasks, task: Task, status: Option<i32>) -> bool {
+fn record_failed_task(failed: &FailedTasks, mut task: Task, status: Option<i32>) -> bool {
+    // Kept until the run ends, so it must not keep a parallel script's directories alive.
+    task.parallel_parent.release_dirs();
     let mut failed = failed.lock().unwrap();
     let was_stopping = !failed.is_empty();
     failed.push((task, status.or(Some(1))));
@@ -1360,10 +1362,16 @@ impl TaskExecutor {
         // Under `cache.sandbox` the shared temp directory is closed, so the task
         // gets one of its own. It lasts for the whole task, so that a later run
         // entry finds what an earlier one left there, and is removed after it.
-        // A `{ parallel = [...] }` script uses its task's.
-        let sandbox_tmp = (task_cache_sandbox::enforced(task) && !parallel_script)
-            .then(tempfile::tempdir)
-            .transpose()?;
+        // A `{ parallel = [...] }` script uses its task's, and holds on to it and the
+        // task's output directories while it runs, in case the task stops waiting for it.
+        let sandbox_tmp = if !task_cache_sandbox::enforced(task) {
+            None
+        } else if parallel_script {
+            task.parallel_parent.sandbox_tmp.clone()
+        } else {
+            Some(Arc::new(tempfile::tempdir()?))
+        };
+        let _parallel_output_dirs = task.parallel_parent.created_output_dirs.clone();
         let exec_ctx = TaskExecContext {
             task,
             env: &env,
@@ -1375,13 +1383,7 @@ impl TaskExecutor {
             otel_span_cx: otel_span_cx.as_ref(),
             secrets: spawn_secrets.as_ref(),
             covered,
-            sandbox_tmp: match &sandbox_tmp {
-                Some(dir) => Some(dir.path()),
-                None if parallel_script && task_cache_sandbox::enforced(task) => {
-                    task.parallel_parent.sandbox_tmp.as_deref()
-                }
-                None => None,
-            },
+            sandbox_tmp: sandbox_tmp.as_ref(),
         };
 
         let timer = std::time::Instant::now();
@@ -1714,17 +1716,19 @@ impl TaskExecutor {
                         vec![]
                     };
                     // The scripts' sandboxes allow the task's output directories, which have
-                    // to exist first. The task creates them and removes the ones left empty
+                    // to exist first. The task creates them, and the ones left empty are removed
                     // once every script has finished, so one script's cleanup does not remove
                     // a directory another is still writing to.
-                    let _created_output_dirs = if task_cache_sandbox::enforced(task) {
+                    let created_output_dirs = if task_cache_sandbox::enforced(task) {
                         let (_, output_dirs) = Box::pin(self.build_sandbox_and_output_dirs(
                             task,
                             config,
                             SandboxUse::Run,
                         ))
                         .await?;
-                        Some(task_cache_sandbox::CreatedDirs::create(&output_dirs)?)
+                        Some(Arc::new(task_cache_sandbox::CreatedDirs::create(
+                            &output_dirs,
+                        )?))
                     } else {
                         None
                     };
@@ -1739,7 +1743,8 @@ impl TaskExecutor {
                     };
                     let parallel_parent = crate::task::ParallelParent {
                         dependency_outputs,
-                        sandbox_tmp: exec.sandbox_tmp.map(Path::to_path_buf),
+                        sandbox_tmp: exec.sandbox_tmp.cloned(),
+                        created_output_dirs,
                         source_baseline,
                     };
                     let scripts: Vec<Task> = parallel
@@ -1756,6 +1761,8 @@ impl TaskExecutor {
                         guard = None; // drop lock before waiting on the scripts
                     }
                     trace!("inject start: {} parallel scripts", scripts.len());
+                    let script_keys: HashSet<_> =
+                        scripts.iter().map(crate::task::deps::task_key).collect();
                     // Each script resolves the task's env directives itself, so it does not
                     // inherit the values the task resolved from them: those would be applied
                     // twice. It inherits only the locks the task holds.
@@ -1779,6 +1786,18 @@ impl TaskExecutor {
                             },
                         )
                         .await?;
+                    // The scripts are part of the task, so one that failed fails it even
+                    // under `--continue-on-error`, which lets the rest of the run go on but
+                    // must not let the task run its later entries or be cached.
+                    if self
+                        .failed_tasks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(t, _)| script_keys.contains(&crate::task::deps::task_key(t)))
+                    {
+                        return Err(crate::errors::Error::TaskSequenceAborted.into());
+                    }
                     completion_state.merge(completed);
                     if had_permit {
                         *permit = Some(semaphore.clone().acquire_owned().await?);
@@ -2470,6 +2489,7 @@ impl TaskExecutor {
             covered: _,
             sandbox_tmp,
         } = ctx;
+        let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
         // `program` is shadowed several times below — `to_executable`, POSIX-shell resolution,

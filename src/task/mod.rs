@@ -106,11 +106,23 @@ pub(crate) struct ParallelParent {
     /// read. The script has no dependencies of its own to find them from.
     pub dependency_outputs: Vec<PathBuf>,
     /// Under `cache.sandbox`, the task's temp directory, which the script gets as `TMPDIR` so
-    /// it shares files with the task's other run entries.
-    pub sandbox_tmp: Option<PathBuf>,
+    /// it shares files with the task's other run entries. Shared, so that it outlives a script
+    /// still running when a failing one makes the task return early.
+    pub sandbox_tmp: Option<Arc<tempfile::TempDir>>,
+    /// Under `cache.sandbox`, the output directories the task created for its scripts. Shared
+    /// for the same reason: the empty ones are removed once the last script lets go of them.
+    pub created_output_dirs: Option<Arc<task_cache_sandbox::CreatedDirs>>,
     /// The task's source baseline, which `task_source_files(only_changed=true)` measures
     /// against. The script writes none of its own: the task's is advanced when it succeeds.
     pub source_baseline: Option<PathBuf>,
+}
+
+impl ParallelParent {
+    /// Lets go of the task's directories, for a copy of the script that is kept after it ends.
+    pub(crate) fn release_dirs(&mut self) {
+        self.sandbox_tmp = None;
+        self.created_output_dirs = None;
+    }
 }
 
 pub(crate) struct ResolvedTaskDependencies {
