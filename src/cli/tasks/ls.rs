@@ -203,8 +203,16 @@ impl TasksLs {
             .sorted_by(|a, b| self.sort(a, b))
             .collect::<Vec<Task>>();
 
-        // Resolve remote task files before any operation that may need them
         let mut tasks = tasks;
+        // Without `--tag`, decide before the fetch: it needs only `global`, and a hidden global
+        // task whose remote file cannot be downloaded must not stop the project's listing.
+        let mut hidden_global = if self.tag.is_empty() {
+            self.drop_global_by_default(&mut tasks)
+        } else {
+            0
+        };
+
+        // Resolve remote task files before any operation that may need them
         // always pass no_cache=false as the command doesn't take no-cache argument
         // MISE_TASK_REMOTE_NO_CACHE env var is still respected if set
         let fetcher = TaskFetcher::for_inspection(false);
@@ -220,16 +228,10 @@ impl TasksLs {
         // After the fetch, so a remote task's `#MISE tags` header counts.
         if !self.tag.is_empty() {
             tasks.retain(|t| t.has_any_tag(&self.tag));
+            // After the tag filter, so `--tag` falls back to global tasks when no project task
+            // has the tag.
+            hidden_global = self.drop_global_by_default(&mut tasks);
         }
-        // After the tag filter, so `--tag` falls back to global tasks when no project task
-        // has the tag.
-        let hidden_global = if self.hides_global_by_default(&tasks) {
-            let before = tasks.len();
-            tasks.retain(|t| !t.global);
-            before - tasks.len()
-        } else {
-            0
-        };
 
         // Warn about non-executable files only when there are truly no tasks at all
         // (not just filtered out by --hidden/--local/--global)
@@ -275,6 +277,16 @@ impl TasksLs {
     /// A scope flag decides on its own, and completion and usage specs list every task the
     /// shell can run. With no project task to show, such as outside a project, the global
     /// tasks are listed anyway rather than an empty table.
+    /// Removes the global tasks `task.ls_global = false` hides, returning how many it removed.
+    fn drop_global_by_default(&self, tasks: &mut Vec<Task>) -> usize {
+        if !self.hides_global_by_default(tasks) {
+            return 0;
+        }
+        let before = tasks.len();
+        tasks.retain(|t| !t.global);
+        before - tasks.len()
+    }
+
     fn hides_global_by_default(&self, tasks: &[Task]) -> bool {
         !Settings::get().task.ls_global
             && !(self.global || self.local || self.no_global || self.include_global)

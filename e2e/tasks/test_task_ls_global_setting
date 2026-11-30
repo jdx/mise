@@ -74,3 +74,13 @@ cd "$project" || exit 1
 assert "mise tasks ls --tag lint" "globallint"
 assert "mise tasks ls --tag build" "localbuild"
 assert_contains "mise tasks ls --tag build 2>&1" "1 global task hidden by task.ls_global"
+
+# a hidden global task whose remote file cannot be downloaded does not stop the listing
+cat >~/.config/mise/config.toml <<'TOML'
+[settings]
+task.ls_global = false
+
+[tasks.globalremote]
+file = "http://127.0.0.1:9/unreachable.sh"
+TOML
+assert "mise tasks ls" "localbuild"
