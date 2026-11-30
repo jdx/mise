@@ -8,6 +8,7 @@ use crate::file::{can_execute_directly, display_path, replace_path, strip_utf8_b
 use crate::sandbox::SandboxConfig;
 use crate::task::RunEntryExt;
 use crate::task::TaskArtifactCache;
+use crate::task::TaskRunPhase;
 use crate::task::task_cache::{
     CommandInput, TaskCacheContext, TaskCacheMissReason, TaskCacheRestore,
 };
@@ -898,10 +899,15 @@ impl TaskExecutor {
         }
         // A task that receives secrets is never cached as an artifact, so the plain
         // fresh-sources skip below still applies, and no value is resolved for a skipped task.
+        // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
+        // check and cache entry cover it, so it has none of its own.
+        let parallel_script = task.run_phase == TaskRunPhase::Script;
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
-            && grant.is_empty();
+            && grant.is_empty()
+            && !parallel_script;
         if !artifact_cache_enabled
+            && !parallel_script
             && !self.force
             && !dependency_state.any_did_work
             && sources_are_fresh(task, config).await?
@@ -996,6 +1002,7 @@ impl TaskExecutor {
             None
         } else if self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
+            && !parallel_script
         {
             match TaskArtifactCache::prepare(task, config, self.dry_run).await? {
                 Some(_)
@@ -1377,7 +1384,9 @@ impl TaskExecutor {
             if let Some(file) = task_file {
                 let exec_start = std::time::Instant::now();
                 Self::check_interruption(allow_during_interruption)?;
-                remove_auto_output(task, config).await?;
+                if !parallel_script {
+                    remove_auto_output(task, config).await?;
+                }
                 self.exec_file(config, &file, confirm_guard, exec_ctx)
                     .await?;
                 trace!(
@@ -1400,7 +1409,9 @@ impl TaskExecutor {
 
                 let exec_start = std::time::Instant::now();
                 Self::check_interruption(allow_during_interruption)?;
-                remove_auto_output(task, config).await?;
+                if !parallel_script {
+                    remove_auto_output(task, config).await?;
+                }
                 self.exec_task_run_entries(
                     rendered_run_scripts,
                     TaskRunEntriesContext {
@@ -1456,7 +1467,9 @@ impl TaskExecutor {
             );
         }
 
-        save_checksum(task, config).await?;
+        if !parallel_script {
+            save_checksum(task, config).await?;
+        }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.
         let raw_cache_key = match raw_cache_state {
@@ -1697,6 +1710,14 @@ impl TaskExecutor {
                         guard = None; // drop lock before waiting on the scripts
                     }
                     trace!("inject start: {} parallel scripts", scripts.len());
+                    // Each script resolves the task's env directives itself, so it does not
+                    // inherit the values the task resolved from them: those would be applied
+                    // twice. It inherits only the locks the task holds.
+                    let locks_env: Vec<(String, String)> = task_env
+                        .iter()
+                        .filter(|(k, _)| k == task_lock::LOCKS_ENV)
+                        .cloned()
+                        .collect();
                     let completed = self
                         .inject_tasks_and_wait(
                             scripts,
@@ -1704,7 +1725,7 @@ impl TaskExecutor {
                             TaskInjectionContext {
                                 config,
                                 parent: task,
-                                task_env,
+                                task_env: &locks_env,
                                 sched_tx: &sched_tx,
                                 completion_state: &completion_state,
                                 allow_during_interruption: exec.allow_during_interruption,
@@ -3873,15 +3894,19 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
 
 /// The task that runs `script`, the `n`th script of `parent`'s `parallel` run entries.
 ///
-/// It is `parent` reduced to that one script: the same directory, tools, shell, usage and
-/// arguments, so the script runs as a script entry of `parent` would, but without anything
-/// `parent` has already done before its run entries start (dependencies, confirmation, sources,
-/// skip check, locks, daemons, secrets). Without a `usage` spec a task's arguments are appended
-/// to its last script; a parallel script does not get them.
+/// It is `parent` reduced to that one script: the same directory, env, tools, shell, usage,
+/// arguments and secrets, so the script runs as a script entry of `parent` would, but without
+/// anything `parent` has already done before its run entries start (dependencies,
+/// confirmation, skip check, locks, daemons). It keeps `parent`'s `cache`, `sources` and
+/// `outputs` so that a cache sandbox restricts it as it restricts `parent`; its
+/// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
+/// it apart from a configured task with the same name. Without a `usage` spec a task's
+/// arguments are appended to its last script; a parallel script does not get them.
 fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     let mut t = parent.clone();
     t.name = format!("{}#{n}", parent.name);
     t.display_name = format!("{}#{n}", parent.display_name);
+    t.run_phase = TaskRunPhase::Script;
     t.aliases.clear();
     t.hide = true;
     t.run = vec![crate::task::RunEntry::Script(script.to_string())];
@@ -3898,14 +3923,6 @@ fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     t.skip_if = None;
     t.daemons = None;
     t.lock = None;
-    t.secrets = None;
-    t.late_secret_env.clear();
-    t.sources.clear();
-    t.raw_sources = None;
-    t.outputs = Default::default();
-    t.raw_outputs = Default::default();
-    t.cache = None;
-    t.rust_cache = None;
     t.watch = None;
     if parent.usage.trim().is_empty() {
         t.args.clear();

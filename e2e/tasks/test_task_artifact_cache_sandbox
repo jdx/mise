@@ -57,6 +57,12 @@ sources = ["src/app.txt"]
 outputs = ["write-dist"]
 cache = { enabled = true, sandbox = true }
 
+[tasks.write_undeclared_parallel]
+run = [{ parallel = ["cp src/app.txt stray-parallel.txt"] }]
+sources = ["src/app.txt"]
+outputs = ["write-dist"]
+cache = { enabled = true, sandbox = true }
+
 [tasks.read_shared_tmp]
 run = "cat {{env.TMPDIR}}/shared.txt > tmp-dist/out.txt"
 sources = ["src/app.txt"]
@@ -192,6 +198,9 @@ assert_fail "mise run read_unlisted_source 2>&1" "Permission denied"
 # Writes outside the declared outputs are refused.
 assert_fail "mise run write_undeclared 2>&1" "Permission denied"
 assert "test ! -e stray.txt"
+# A `{ parallel = [...] }` script runs in its task's sandbox.
+assert_fail "mise run write_undeclared_parallel 2>&1" "Permission denied"
+assert "test ! -e stray-parallel.txt"
 
 # The shared temp directory is closed: another process's files there are not
 # an input the key knows about.

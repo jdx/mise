@@ -201,12 +201,13 @@ impl Deps {
         let no_cache = Settings::get().task.remote_no_cache.unwrap_or(false);
         let fetcher = new_fetcher(no_cache);
         for t in &tasks {
-            let t = fetch_remote_task(
-                &fetcher,
-                config,
-                t.clone().with_run_phase(TaskRunPhase::Normal),
-            )
-            .await?;
+            // A root runs in its normal phase, except a `{ parallel = [...] }` script, whose
+            // phase keeps it apart from a configured task with the same name.
+            let phase = match t.run_phase {
+                TaskRunPhase::Script => TaskRunPhase::Script,
+                TaskRunPhase::Normal | TaskRunPhase::Post => TaskRunPhase::Normal,
+            };
+            let t = fetch_remote_task(&fetcher, config, t.clone().with_run_phase(phase)).await?;
             stack.push(t.clone());
             add_idx(&t, &mut graph);
         }

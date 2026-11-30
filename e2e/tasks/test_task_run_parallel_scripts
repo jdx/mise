@@ -23,6 +23,16 @@ run = [{ parallel = ["exit 3", "echo other"] }, "echo after"]
 
 [tasks.noargs]
 run = [{ parallel = ["echo x", "echo y"] }]
+
+[tasks.envonce]
+env = { FOO = "{{env.FOO}}:suffix" }
+run = [{ parallel = ["echo \"script=$FOO\""] }, "echo \"task=$FOO\""]
+
+[tasks."collide#1"]
+run = "echo from-real-task"
+
+[tasks.collide]
+run = [{ task = "collide#1" }, { parallel = ["echo from-script"] }]
 EOF
 
 # the env, the usage args, and the step order all hold
@@ -35,5 +45,13 @@ assert_not_contains "mise run fail 2>&1 || true" "after"
 
 # without a usage spec, a task's arguments are not appended to each parallel script
 assert_not_contains "mise run noargs extra" "extra"
+
+# the task's env is applied to a script once, as it is to the task's own scripts
+assert_contains "FOO=x mise run envonce" "script=x:suffix"
+assert_contains "FOO=x mise run envonce" "task=x:suffix"
+
+# a script is not mistaken for a configured task that has its generated name
+assert_contains "mise run collide" "from-real-task"
+assert_contains "mise run collide" "from-script"
 
 assert_contains "mise tasks validate" "validated successfully"

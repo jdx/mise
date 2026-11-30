@@ -99,7 +99,9 @@ run = [
 ```
 
 Each script runs as the task's own scripts do: in its directory, with its
-`env`, `tools`, `shell` and [`usage`](#usage) values. Its output is labeled with
+`env`, `tools`, `shell`, `secrets` and [`usage`](#usage) values, and in its
+[`cache.sandbox`](/tasks/caching.html#cache-sandbox). The task's `sources`
+check and cache entry cover its parallel scripts too. Its output is labeled with
 the task name and a number, such as `[check#1]`. As with `{ tasks = [...] }`,
 the step finishes when all of its scripts have, a failing script stops the
 others, and [`jobs`](/configuration/settings.html#jobs) limits how many run at

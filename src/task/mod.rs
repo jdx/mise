@@ -94,6 +94,8 @@ pub enum TaskRunPhase {
     #[default]
     Normal,
     Post,
+    /// A script of a `{ parallel = [...] }` run entry, run as a hidden copy of its task.
+    Script,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
@@ -115,7 +117,7 @@ impl Task {
 
     pub fn graph_display_name(&self) -> String {
         match self.run_phase {
-            TaskRunPhase::Normal => self.display_name.clone(),
+            TaskRunPhase::Normal | TaskRunPhase::Script => self.display_name.clone(),
             TaskRunPhase::Post => format!("{} (post)", self.display_name),
         }
     }
