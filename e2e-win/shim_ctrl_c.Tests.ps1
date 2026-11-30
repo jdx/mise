@@ -44,11 +44,19 @@ goto loop
         }
 
         $log = Join-Path $TestDrive 'shim.log'
+        $descendants = @()
         $shimPid = [MiseConsoleCtrl]::Start("`"$script:Shim`"", "$TestDrive", $log)
         try {
             (Wait-Until { (Get-Descendants $shimPid).Count -ge 2 } 60) |
                 Should -BeTrue -Because 'the shim should start `mise x` and the batch file'
             $descendants = Get-Descendants $shimPid
+
+            # Opened now, while both are running, so their exit times can still be read once they
+            # are gone. Reading Handle is what makes .NET open the process handle.
+            $miseX = Get-CimInstance Win32_Process -Filter "ParentProcessId = $shimPid" | Select-Object -First 1
+            $shimProcess = Get-Process -Id $shimPid
+            $childProcess = Get-Process -Id $miseX.ProcessId
+            $null = $shimProcess.Handle, $childProcess.Handle
 
             [MiseConsoleCtrl]::Interrupt($shimPid)
 
@@ -61,8 +69,9 @@ goto loop
             # then may the shim exit.
             [MiseConsoleCtrl]::Answer("Y`r`n")
 
-            (Wait-Until { -not (Test-Running $shimPid) } 60) |
-                Should -BeTrue -Because "the shim should exit once its child does. Output: $(Get-Content $log -Raw)"
+            (Wait-Until { $shimProcess.HasExited -and $childProcess.HasExited } 60) |
+                Should -BeTrue -Because "the shim and its child should exit. Output: $(Get-Content $log -Raw)"
+            $childProcess.ExitTime | Should -Not -BeGreaterThan $shimProcess.ExitTime -Because 'the shim should outlive its child'
             foreach ($descendant in $descendants) {
                 (Wait-Until { -not (Test-Running $descendant) } 30) |
                     Should -BeTrue -Because "process $descendant should not outlive the shim"
@@ -71,9 +80,13 @@ goto loop
             if (Test-Running $shimPid) {
                 taskkill /F /T /PID $shimPid 2>&1 | Out-Null
             }
-            foreach ($descendant in (Get-Descendants $shimPid)) {
-                taskkill /F /PID $descendant 2>&1 | Out-Null
+            # The saved list as well: once the shim is gone, a fresh walk from it finds nothing.
+            foreach ($descendant in @($descendants) + @(Get-Descendants $shimPid)) {
+                if (Test-Running $descendant) {
+                    taskkill /F /PID $descendant 2>&1 | Out-Null
+                }
             }
+            [MiseConsoleCtrl]::Release()
         }
     }
 }

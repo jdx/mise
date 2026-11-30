@@ -40,6 +40,7 @@ goto loop
 
         $mise = (Get-Command mise).Source
         $log = Join-Path $TestDrive 'run.log'
+        $descendants = @()
         $misePid = [MiseConsoleCtrl]::Start("`"$mise`" run sleeper", "$TestDrive", $log)
         try {
             (Wait-Until { (Get-Descendants $misePid).Count -gt 0 } 60) | Should -BeTrue -Because 'the task should start'
@@ -65,9 +66,12 @@ goto loop
             if (Test-Running $misePid) {
                 taskkill /F /T /PID $misePid 2>&1 | Out-Null
             }
-            foreach ($descendant in (Get-Descendants $misePid)) {
-                taskkill /F /PID $descendant 2>&1 | Out-Null
+            foreach ($descendant in @($descendants) + @(Get-Descendants $misePid)) {
+                if (Test-Running $descendant) {
+                    taskkill /F /PID $descendant 2>&1 | Out-Null
+                }
             }
+            [MiseConsoleCtrl]::Release()
         }
     }
 }

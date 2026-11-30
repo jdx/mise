@@ -92,40 +92,71 @@ public static class MiseConsoleCtrl
 
     public static int Start(string commandLine, string workingDirectory, string outputPath)
     {
+        // A previous test's handles, if it did not call Release.
+        Release();
+
         var inheritable = new SECURITY_ATTRIBUTES();
         inheritable.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
         inheritable.bInheritHandle = 1;
 
-        IntPtr stdinReadEnd;
-        if (!CreatePipe(out stdinReadEnd, out stdinWriteEnd, ref inheritable, 0))
+        // Local until the launch succeeds, so a failure closes everything it opened.
+        IntPtr stdinReadEnd = IntPtr.Zero, writeEnd = IntPtr.Zero, output = IntPtr.Zero;
+        try
         {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        IntPtr output = CreateFileW(outputPath, GENERIC_WRITE, FILE_SHARE_READ_WRITE,
-            ref inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-        if (output == new IntPtr(-1))
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
+            if (!CreatePipe(out stdinReadEnd, out writeEnd, ref inheritable, 0))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            output = CreateFileW(outputPath, GENERIC_WRITE, FILE_SHARE_READ_WRITE,
+                ref inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (output == new IntPtr(-1))
+            {
+                output = IntPtr.Zero;
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
 
-        var startupInfo = new STARTUPINFO();
-        startupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-        startupInfo.dwFlags = (int)STARTF_USESTDHANDLES;
-        startupInfo.hStdInput = stdinReadEnd;
-        startupInfo.hStdOutput = output;
-        startupInfo.hStdError = output;
+            var startupInfo = new STARTUPINFO();
+            startupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            startupInfo.dwFlags = (int)STARTF_USESTDHANDLES;
+            startupInfo.hStdInput = stdinReadEnd;
+            startupInfo.hStdOutput = output;
+            startupInfo.hStdError = output;
 
-        PROCESS_INFORMATION info;
-        if (!CreateProcessW(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true,
-                CREATE_NEW_PROCESS_GROUP, IntPtr.Zero, workingDirectory, ref startupInfo, out info))
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            PROCESS_INFORMATION info;
+            if (!CreateProcessW(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true,
+                    CREATE_NEW_PROCESS_GROUP, IntPtr.Zero, workingDirectory, ref startupInfo, out info))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            CloseHandle(info.hThread);
+            processHandle = info.hProcess;
+            stdinWriteEnd = writeEnd;
+            writeEnd = IntPtr.Zero;
+            return info.dwProcessId;
         }
-        CloseHandle(info.hThread);
-        processHandle = info.hProcess;
-        CloseHandle(stdinReadEnd);
-        CloseHandle(output);
-        return info.dwProcessId;
+        finally
+        {
+            // The child holds its own copies of the read end and the log.
+            if (stdinReadEnd != IntPtr.Zero) CloseHandle(stdinReadEnd);
+            if (output != IntPtr.Zero) CloseHandle(output);
+            if (writeEnd != IntPtr.Zero) CloseHandle(writeEnd);
+        }
+    }
+
+    // Close the child's stdin and the process handle. Call after the last ExitCode read and once
+    // the child no longer needs its stdin.
+    public static void Release()
+    {
+        if (stdinWriteEnd != IntPtr.Zero)
+        {
+            CloseHandle(stdinWriteEnd);
+            stdinWriteEnd = IntPtr.Zero;
+        }
+        if (processHandle != IntPtr.Zero)
+        {
+            CloseHandle(processHandle);
+            processHandle = IntPtr.Zero;
+        }
     }
 
     public static uint ExitCode()
