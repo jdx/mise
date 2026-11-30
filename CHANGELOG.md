@@ -1,5 +1,78 @@
 # Changelog
 
+## [2026.11.16](https://github.com/jdx/mise/releases/tag/v2026.11.16) - 2026-11-30
+
+### 🚀 Features
+
+- **(bootstrap)** install Xcode Command Line Tools headlessly with [bootstrap.macos] command_line_tools by @jdx in [#16219](https://github.com/jdx/mise/pull/16219)
+- **(bootstrap)** turn macOS Spotlight indexing on or off machine-wide by @jdx in [#16235](https://github.com/jdx/mise/pull/16235)
+- **(bootstrap)** run remote hosts in parallel, stop after failures, and ask sudo once per host by @jdx in [#16229](https://github.com/jdx/mise/pull/16229)
+- **(bootstrap)** run one-off commands on inventory hosts with `bootstrap remote exec` by @jdx in [#16224](https://github.com/jdx/mise/pull/16224)
+- **(bootstrap)** install tools as another account with [bootstrap.tools.<account>] by @jdx in [#16218](https://github.com/jdx/mise/pull/16218)
+- **(bootstrap)** manage the macOS Application Firewall from [bootstrap.macos.firewall] by @jdx in [#16223](https://github.com/jdx/mise/pull/16223)
+- **(bootstrap)** add macOS power settings, system-wide defaults, and host checks by @jdx in [#16228](https://github.com/jdx/mise/pull/16228)
+- **(bootstrap)** forward secrets resolved on this machine to remote hosts by @jdx in [#16217](https://github.com/jdx/mise/pull/16217)
+- **(bootstrap)** manage [bootstrap.users] and [bootstrap.groups] on macOS by @jdx in [#16209](https://github.com/jdx/mise/pull/16209)
+- **(bootstrap)** add pull mode that applies signed commits from a config repository as root by @jdx in [#16231](https://github.com/jdx/mise/pull/16231)
+- **(bootstrap)** record each apply and check hosts with bootstrap remote status by @jdx in [#16227](https://github.com/jdx/mise/pull/16227)
+- **(bootstrap)** declare authorized SSH keys and ~/.ssh/config Host entries with [bootstrap.ssh] by @jdx in [#16230](https://github.com/jdx/mise/pull/16230)
+- **(bootstrap)** let pull mode act for an account with `--user` by @jdx in [#16259](https://github.com/jdx/mise/pull/16259)
+- **(bootstrap)** run hooks on this machine before and after bootstrap remote and each host by @jdx in [#16257](https://github.com/jdx/mise/pull/16257)
+- **(bootstrap)** declare entries once and repeat them per item with [bootstrap.repeat] by @jdx in [#16260](https://github.com/jdx/mise/pull/16260)
+- **(bootstrap)** roll out remote applies in batches with health checks by @jdx in [#16256](https://github.com/jdx/mise/pull/16256)
+- **(bootstrap)** wait for a restart_when check before restarting a running service by @jdx in [#16261](https://github.com/jdx/mise/pull/16261)
+- **(env)** decrypt age values with hardware-backed keys (Secure Enclave, TPM, YubiKey) through age plugins by @jdx in [#16226](https://github.com/jdx/mise/pull/16226)
+- **(task)** add task.ls_global setting to leave global tasks out of mise tasks ls by @jdx in [#16264](https://github.com/jdx/mise/pull/16264)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** install cask apps without group- or world-writable modes by @jdx in [#16205](https://github.com/jdx/mise/pull/16205)
+- **(bootstrap)** provision Ruby before resolving third-party tap casks by @jdx in [#16220](https://github.com/jdx/mise/pull/16220)
+- **(bootstrap)** check file owners when the files step runs and accept numeric IDs by @jdx in [#16214](https://github.com/jdx/mise/pull/16214)
+- **(bootstrap)** keep remote's internal SSH commands out of the default output by @jdx in [#16215](https://github.com/jdx/mise/pull/16215)
+- **(bootstrap)** stop repeating brew tap metadata requests on every packages run by @jdx in [#16251](https://github.com/jdx/mise/pull/16251)
+- **(bootstrap)** skip build dependencies of brew formulae that are already installed by @jdx in [#16250](https://github.com/jdx/mise/pull/16250)
+- **(npm)** install a package whose attestation endpoint answers with non-JSON by @jdx in [#16258](https://github.com/jdx/mise/pull/16258)
+- **(shim)** preserve lazy tool shims inside command wrappers by @jdx in [#16266](https://github.com/jdx/mise/pull/16266)
+- **(task)** start daemons for prerequisites named through usage values by @jdx in [#16221](https://github.com/jdx/mise/pull/16221)
+- **(task)** let a task's env read the task's own vars by @jdx in [#16242](https://github.com/jdx/mise/pull/16242)
+- **(task)** stop a double quote in a forwarded argument from running commands under cmd on Windows by @jdx in [#16222](https://github.com/jdx/mise/pull/16222)
+- **(task)** include task-scoped tools in the tools template context of run scripts by @jdx in [#16244](https://github.com/jdx/mise/pull/16244)
+
+### 🧪 Testing
+
+- **(e2e)** fix macOS e2e startup under bash 3.2 by @jdx in [#16245](https://github.com/jdx/mise/pull/16245)
+- **(e2e)** stop cloning jdx/mise from GitHub in test_remote_task_with_tools by @jdx in [#16246](https://github.com/jdx/mise/pull/16246)
+- **(e2e)** split test_pypi_lock to keep it under the time limit by @jdx in [#16254](https://github.com/jdx/mise/pull/16254)
+- **(trust)** stop pipefail races in the implicit trust e2e test by @jdx in [#16253](https://github.com/jdx/mise/pull/16253)
+- run a compiled sleep, not a copy of /bin/sleep, on macOS by @jdx in [#16243](https://github.com/jdx/mise/pull/16243)
+- give two CPU-heavy unit tests 4s on the self-hosted Macs by @jdx in [#16263](https://github.com/jdx/mise/pull/16263)
+
+### 📦️ Dependency Updates
+
+- stop compiling unused vendored OpenSSL into release builds and gate platform-only dependencies by @jdx in [#16232](https://github.com/jdx/mise/pull/16232)
+- update curve25519-dalek to 5.1.0 for RUSTSEC-2026-0620 by @jdx in [#16247](https://github.com/jdx/mise/pull/16247)
+- update rust crate xx to v2.6.4 by @renovate[bot] in [#16252](https://github.com/jdx/mise/pull/16252)
+- update aube to v2.11.1 by @renovate[bot] in [#16207](https://github.com/jdx/mise/pull/16207)
+
+### 📦 Registry
+
+- add age-plugin-se and age-plugin-tpm, and install age plugins by name by @jdx in [#16241](https://github.com/jdx/mise/pull/16241)
+
+### Chore
+
+- **(ci)** cap unit test parallelism on shared Macs by @jdx in [#16265](https://github.com/jdx/mise/pull/16265)
+
+### Ci
+
+- give every unit test 2s on the self-hosted Macs by @jdx in [#16240](https://github.com/jdx/mise/pull/16240)
+
+### Security
+
+- **(config)** record no trust for global config and refuse writes through links out of a project by @jdx in [#16098](https://github.com/jdx/mise/pull/16098)
+- **(task)** keep safe mode, completion and task hooks from acting on untrusted project config by @jdx in [#16099](https://github.com/jdx/mise/pull/16099)
+- **(task)** gate task scripts, usage specs and tool stubs on trust by @jdx in [#16100](https://github.com/jdx/mise/pull/16100)
+
 ## [2026.11.15](https://github.com/jdx/mise/releases/tag/v2026.11.15) - 2026-11-29
 
 ### 🚀 Features
