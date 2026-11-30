@@ -105,7 +105,8 @@ check and cache entry cover its parallel scripts too. Its output is labeled with
 the task name and a number, such as `[check#1]`. As with `{ tasks = [...] }`,
 the step finishes when all of its scripts have, a failing script stops the
 others, and [`jobs`](/configuration/settings.html#jobs) limits how many run at
-once. A task without a `usage` spec appends its arguments to its last script;
+once. With `--continue-on-error`, the other scripts finish instead of being
+stopped, and the task still fails once they have. A task without a `usage` spec appends its arguments to its last script;
 it does not append them to parallel scripts.
 
 A task can use [`file`](#file) instead of `run`, inherit `run` from a template
