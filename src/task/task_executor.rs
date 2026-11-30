@@ -994,6 +994,7 @@ impl TaskExecutor {
         let artifact_cache = if !grant.is_empty()
             && self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
+            && !parallel_script
         {
             warn!(
                 "task {}: artifact caching disabled because the task receives secrets",
@@ -1359,7 +1360,8 @@ impl TaskExecutor {
         // Under `cache.sandbox` the shared temp directory is closed, so the task
         // gets one of its own. It lasts for the whole task, so that a later run
         // entry finds what an earlier one left there, and is removed after it.
-        let sandbox_tmp = task_cache_sandbox::enforced(task)
+        // A `{ parallel = [...] }` script uses its task's.
+        let sandbox_tmp = (task_cache_sandbox::enforced(task) && !parallel_script)
             .then(tempfile::tempdir)
             .transpose()?;
         let exec_ctx = TaskExecContext {
@@ -1373,7 +1375,13 @@ impl TaskExecutor {
             otel_span_cx: otel_span_cx.as_ref(),
             secrets: spawn_secrets.as_ref(),
             covered,
-            sandbox_tmp: sandbox_tmp.as_ref().map(tempfile::TempDir::path),
+            sandbox_tmp: match &sandbox_tmp {
+                Some(dir) => Some(dir.path()),
+                None if parallel_script && task_cache_sandbox::enforced(task) => {
+                    task.parallel_sandbox_tmp.as_deref()
+                }
+                None => None,
+            },
         };
 
         let timer = std::time::Instant::now();
@@ -1705,12 +1713,28 @@ impl TaskExecutor {
                     } else {
                         vec![]
                     };
+                    // The scripts' sandboxes allow the task's output directories, which have
+                    // to exist first. The task creates them and removes the ones left empty
+                    // once every script has finished, so one script's cleanup does not remove
+                    // a directory another is still writing to.
+                    let _created_output_dirs = if task_cache_sandbox::enforced(task) {
+                        let (_, output_dirs) = Box::pin(self.build_sandbox_and_output_dirs(
+                            task,
+                            config,
+                            SandboxUse::Run,
+                        ))
+                        .await?;
+                        Some(task_cache_sandbox::CreatedDirs::create(&output_dirs)?)
+                    } else {
+                        None
+                    };
                     let scripts: Vec<Task> = parallel
                         .iter()
                         .map(|script| {
                             parallel_scripts += 1;
                             let mut t = parallel_script_task(task, script, parallel_scripts);
                             t.parallel_dependency_outputs = dependency_outputs.clone();
+                            t.parallel_sandbox_tmp = exec.sandbox_tmp.map(Path::to_path_buf);
                             t
                         })
                         .collect();
@@ -3909,8 +3933,8 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
 /// confirmation, skip check, locks, daemons). It keeps `parent`'s `cache`, `sources` and
 /// `outputs` so that a cache sandbox restricts it as it restricts `parent`; its
 /// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
-/// it apart from a configured task with the same name. Without a `usage` spec a task's
-/// arguments are appended to its last script; a parallel script does not get them.
+/// it apart from a configured task with the same name, and from the arguments a task without
+/// a `usage` spec appends to its last script.
 fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     let mut t = parent.clone();
     t.name = format!("{}#{n}", parent.name);
@@ -3933,10 +3957,6 @@ fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     t.daemons = None;
     t.lock = None;
     t.watch = None;
-    if parent.usage.trim().is_empty() {
-        t.args.clear();
-        t.trailing_args.clear();
-    }
     t
 }
 

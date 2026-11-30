@@ -64,6 +64,15 @@ sources = ["src/app.txt"]
 outputs = ["parallel-dist"]
 cache = { enabled = true, sandbox = true }
 
+[tasks.tmp_parallel]
+run = [
+  "printf 'shared\\n' > \"$TMPDIR/value\"",
+  { parallel = ["cat \"$TMPDIR/value\" > tmp-parallel-dist/a.txt", "cat \"$TMPDIR/value\" > tmp-parallel-dist/b.txt"] },
+]
+sources = ["src/app.txt"]
+outputs = ["tmp-parallel-dist"]
+cache = { enabled = true, sandbox = true }
+
 [tasks.write_undeclared_parallel]
 run = [{ parallel = ["cp src/app.txt stray-parallel.txt"] }]
 sources = ["src/app.txt"]
@@ -209,6 +218,9 @@ assert "test ! -e stray.txt"
 # what the task's cached dependencies produced.
 mise run app_parallel
 assert "cat parallel-dist/app.txt" $'lib\napp'
+# and shares the task's temp directory with its other run entries.
+mise run tmp_parallel
+assert "cat tmp-parallel-dist/a.txt tmp-parallel-dist/b.txt" $'shared\nshared'
 assert_fail "mise run write_undeclared_parallel 2>&1" "Permission denied"
 assert "test ! -e stray-parallel.txt"
 

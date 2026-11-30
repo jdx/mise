@@ -389,6 +389,9 @@ pub struct Task {
     /// task's cached dependencies, which its cache sandbox lets it read. The script has no
     /// dependencies of its own to find them from.
     pub(crate) parallel_dependency_outputs: Vec<PathBuf>,
+    /// For a `{ parallel = [...] }` script under `cache.sandbox`: its task's temp directory,
+    /// which the script gets as `TMPDIR` so it shares files with the task's other run entries.
+    pub(crate) parallel_sandbox_tmp: Option<PathBuf>,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -2869,8 +2872,11 @@ impl Task {
                 .iter()
                 .enumerate()
                 .map(|(i, script)| {
-                    // only pass args to the last script if no formal args are defined
-                    match i == self.run_script_strings().len() - 1 {
+                    // only pass args to the last script if no formal args are defined,
+                    // and never to a `{ parallel = [...] }` script
+                    match i == self.run_script_strings().len() - 1
+                        && self.run_phase != TaskRunPhase::Script
+                    {
                         true => (script.clone(), args.iter().cloned().collect_vec()),
                         false => (script.clone(), vec![]),
                     }
@@ -4397,6 +4403,7 @@ impl Default for Task {
         Task {
             run_phase: TaskRunPhase::Normal,
             parallel_dependency_outputs: vec![],
+            parallel_sandbox_tmp: None,
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),
