@@ -67,6 +67,11 @@ feature-depth = 1
 #db-path = "$CARGO_HOME/advisory-dbs"
 # The url(s) of the advisory databases to use
 #db-urls = ["https://github.com/rustsec/advisory-db"]
+# Only fail on unmaintained crates that a workspace crate depends on directly.
+# This is cargo-deny's default since 0.22.0, but older releases default to
+# "all", so it is spelled out here: the daily deny-advisories workflow installs
+# cargo-deny through taiki-e/install-action, whose "latest" can lag behind.
+unmaintained = "workspace"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
