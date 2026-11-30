@@ -502,7 +502,12 @@ pub(crate) fn effective_grant(
     injected: bool,
 ) -> (SecretGrant, Vec<Problem>) {
     let (own, problems) = grant_for_task(task);
-    match cli.and_then(|c| c.for_task(task, injected)) {
+    let from_cli = if task.run_phase == TaskRunPhase::Script {
+        task.parallel_parent.cli_grant.clone()
+    } else {
+        cli.and_then(|c| c.for_task(task, injected))
+    };
+    match from_cli {
         Some(from_cli) => (own.merged(from_cli), problems),
         None => (own, problems),
     }
@@ -905,7 +910,10 @@ pub(crate) fn orchestrates_only(task: &Task) -> bool {
     use crate::task::RunEntry;
     task.file.is_none()
         && !task.run().is_empty()
-        && !task.run().iter().any(|e| matches!(e, RunEntry::Script(_)))
+        && !task
+            .run()
+            .iter()
+            .any(|e| matches!(e, RunEntry::Script(_) | RunEntry::Parallel { .. }))
 }
 
 /// G13: the sandbox would drop the granted key.

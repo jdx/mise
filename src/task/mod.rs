@@ -133,6 +133,9 @@ pub(crate) struct ParallelParent {
     /// The task's source baseline, which `task_source_files(only_changed=true)` measures
     /// against. The script writes none of its own: the task's is advanced when it succeeds.
     pub source_baseline: Option<PathBuf>,
+    /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
+    /// so it receives the same grant, which its generated name would not find.
+    pub cli_grant: Option<crate::secrets::SecretGrant>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {

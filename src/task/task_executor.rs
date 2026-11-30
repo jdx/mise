@@ -124,6 +124,8 @@ struct TaskRunEntriesContext<'a> {
     holds_locks: bool,
     /// The `tools` map of the toolset the task runs with, for its templated run entries.
     template_extras: &'a TaskTemplateExtras,
+    /// What the command line granted the task, which its parallel scripts also receive.
+    cli_grant: Option<crate::secrets::SecretGrant>,
 }
 
 struct PreparedTaskContext {
@@ -1451,6 +1453,10 @@ impl TaskExecutor {
                         permit,
                         holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
                         template_extras: &template_extras,
+                        cli_grant: self
+                            .cli_secrets
+                            .as_ref()
+                            .and_then(|cli| cli.for_task(task, injected)),
                     },
                 )
                 .await?;
@@ -1606,6 +1612,7 @@ impl TaskExecutor {
             permit,
             holds_locks,
             template_extras,
+            cli_grant,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -1764,6 +1771,7 @@ impl TaskExecutor {
                         dependency_outputs,
                         sandbox_tmp: exec.sandbox_tmp.map(Arc::downgrade),
                         created_output_dirs: created_output_dirs.as_ref().map(Arc::downgrade),
+                        cli_grant: cli_grant.clone(),
                         output_sink: exec.output_capture.map(|capture| {
                             let capture = Arc::downgrade(capture);
                             crate::task::ParallelOutputSink(Arc::new(move |output| {
