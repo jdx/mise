@@ -134,6 +134,9 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 # so they still apply, and the Namespace runner keeps the strict 1s ceiling.
 [profile.ci-self-hosted-mac]
 inherits = "ci"
+# Several runners share this host. Do not let each nextest process claim
+# every core while the other jobs are compiling or launching test processes.
+test-threads = 3
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
 # These two are pure CPU work (one reads every Rust source file, the other
