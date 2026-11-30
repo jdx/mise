@@ -6843,7 +6843,9 @@ async fn inferred_workspace_tasks(
     let project_cfs = futures_util::future::join_all(
         projects
             .iter()
-            .map(|(_, project_root)| inferred_project_config(config, project_root)),
+            .map(|(_, project_root)| {
+                inferred_project_config(config, &monorepo_root, project_root)
+            }),
     )
     .await;
 
@@ -6919,6 +6921,13 @@ async fn inferred_workspace_tasks(
             if let Some(description) = description {
                 task.description = description;
             }
+            // A package script runs in its package. With no `dir` of its own, it must not take
+            // `task_config.dir` from the config above, which `Task::dir` would read only when
+            // that config is not the current project's.
+            if task.dir.is_none() {
+                task.dir = Some(project_root.to_string_lossy().to_string());
+                task.dir_rendered = true;
+            }
             tasks.push(task);
         }
     }
@@ -6927,34 +6936,42 @@ async fn inferred_workspace_tasks(
 }
 
 /// The config a workspace project's inferred tasks run with, as a task defined in that
-/// project's own config does: its highest-precedence config, so the task gets the
-/// project's `[env]` and tools wherever it runs from. `None` when the project has no
-/// config, or when that config is already part of the current hierarchy, which the
-/// task then uses like any other task.
+/// project's own config does: the highest-precedence config of the project's directory or,
+/// when it has none, of the nearest directory above it inside the monorepo. The task then
+/// gets that hierarchy's `[env]` and tools wherever it runs from. `None` when no such config
+/// exists, or when it belongs to the current project, whose hierarchy the task then uses
+/// like any other task.
 ///
 /// A config that does not parse is left out quietly: loading that project's own tasks
 /// warns about it, while this runs on every task load, whichever task runs.
 async fn inferred_project_config(
     config: &Config,
+    monorepo_root: &Path,
     project_root: &Path,
 ) -> Option<Arc<dyn ConfigFile>> {
-    let path = config_paths_in_dir(project_root)
-        .into_iter()
-        .find(|path| !config_path_is_ignored(path, false))?;
-    if config.config_files.contains_key(&path) {
-        return None;
-    }
-    match config_file::parse(&path).await {
-        Ok(cf) => Some(cf),
-        Err(err) => {
-            debug!(
-                "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
-                display_path(&path),
-                display_path(project_root)
-            );
-            None
-        }
-    }
+    let path = project_root
+        .ancestors()
+        .take_while(|dir| file::path_starts_with_resolved(dir, monorepo_root))
+        .find_map(|dir| {
+            config_paths_in_dir(dir)
+                .into_iter()
+                .find(|path| !config_path_is_ignored(path, false))
+        })?;
+    let cf = match config.config_files.get(&path) {
+        Some(cf) => cf.clone(),
+        None => match config_file::parse(&path).await {
+            Ok(cf) => cf,
+            Err(err) => {
+                debug!(
+                    "Failed to parse config file {}: {err:#}. Inferred tasks of {} run without it.",
+                    display_path(&path),
+                    display_path(project_root)
+                );
+                return None;
+            }
+        },
+    };
+    (cf.project_root() != config.project_root).then_some(cf)
 }
 
 /// Monorepo roots that enclose the selected one.

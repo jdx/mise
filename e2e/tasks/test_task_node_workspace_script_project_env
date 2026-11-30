@@ -6,7 +6,7 @@
 mkdir -p bin
 cat <<'SH' >bin/npm
 #!/bin/sh
-printf 'FOO=%s\n' "$FOO"
+printf 'FOO=%s BAR=%s DIR=%s\n' "$FOO" "$BAR" "$(basename "$PWD")"
 SH
 chmod +x bin/npm
 export PATH="$PWD/bin:$PATH"
@@ -25,13 +25,23 @@ cat <<'JSON' >package.json
 { "name": "root", "private": true, "workspaces": ["packages/*"] }
 JSON
 
-mkdir -p packages/app packages/other
+mkdir -p packages/app/sub packages/other packages/lib
+cat <<'TOML' >packages/mise.toml
+[env]
+BAR = "from-packages"
+TOML
+cat <<'JSON' >packages/lib/package.json
+{ "name": "lib", "scripts": { "show": "echo BAR=$BAR" } }
+JSON
 cat <<'JSON' >packages/app/package.json
 { "name": "app", "scripts": { "show": "echo FOO=$FOO" } }
 JSON
 cat <<'TOML' >packages/app/mise.toml
 [env]
 FOO = "from-app"
+
+[task_config]
+dir = "sub"
 
 [tasks.show-toml]
 run = "echo FOO=$FOO"
@@ -45,7 +55,12 @@ FOO = "from-other"
 TOML
 
 assert_contains "mise run //packages/app:show-toml" "FOO=from-app"
-assert_contains "mise run //packages/app:show" "FOO=from-app"
-assert_contains "mise run node:app#show" "FOO=from-app"
-assert_contains "cd packages/app && mise run show" "FOO=from-app"
-assert_contains "cd packages/other && mise run //packages/app:show" "FOO=from-app"
+assert_contains "mise run //packages/app:show" "FOO=from-app BAR=from-packages DIR=app"
+assert_contains "mise run node:app#show" "FOO=from-app BAR=from-packages DIR=app"
+assert_contains "cd packages/app && mise run show" "FOO=from-app BAR=from-packages DIR=app"
+assert_contains "cd packages/other && mise run //packages/app:show" "FOO=from-app BAR=from-packages DIR=app"
+
+# A package with no config of its own runs with the nearest config above it.
+assert_contains "mise run //packages/lib:show" "FOO= BAR=from-packages DIR=lib"
+assert_contains "cd packages/other && mise run //packages/lib:show" "BAR=from-packages DIR=lib"
+assert_contains "cd packages/lib && mise run show" "FOO= BAR=from-packages DIR=lib"
