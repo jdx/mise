@@ -141,6 +141,9 @@ fn run() -> Result<i32, String> {
     // mutating this process's environment.
     command.env(MISE_SHIM_PATH_ENV, &exe);
     command.args(args);
+    // Before either spawn below, so an interrupt can never end the shim ahead of its child.
+    #[cfg(windows)]
+    windows_process::ignore_console_interrupts();
     #[cfg(windows)]
     let status = if windows_process::has_inherited_node_ipc() {
         windows_process::status_with_inherited_node_ipc_and_env(
