@@ -62,6 +62,13 @@
       "groupName": "sigstore crates"
     },
     {
+      "description": "notify-debouncer-full releases track a specific notify major (0.7 builds on notify 8, 0.8 on notify 9), so bumping either alone fails to compile; bump them together.",
+      "matchPackageNames": ["notify", "notify-debouncer-full"],
+      "matchManagers": ["cargo"],
+      "groupName": "notify",
+      "separateMajorMinor": false
+    },
+    {
       "description": "phf runtime and codegen must stay compatible for generated baked registry maps.",
       "matchPackageNames": ["phf", "phf_codegen"],
       "matchManagers": ["cargo"],
