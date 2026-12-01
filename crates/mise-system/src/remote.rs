@@ -2554,7 +2554,6 @@ impl ReleaseManifest {
     fn checksum(&self, asset: &str) -> Result<&str> {
         self.checksums
             .get(asset)
-            .or_else(|| self.checksums.get(&format!("./{asset}")))
             .map(String::as_str)
             .ok_or_else(|| eyre!("signed mise release manifest does not contain {asset}"))
     }
