@@ -72,11 +72,7 @@ impl CachePrune {
 
                 for p in cache_dirs {
                     if p.exists() {
-                        results += if self.tool.is_some() {
-                            cache::prune(&p, &opts)?
-                        } else {
-                            cache::prune_cache_root(&p, &opts)?
-                        };
+                        results += cache::prune_cache_root(&p, &opts)?;
                     }
                 }
             }
