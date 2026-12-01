@@ -84,6 +84,11 @@ jobs:
       # PAT, which this job must not hold.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
+          # 2026.12.0 retries GitHub's status 618 download responses (#16283).
+          # Older mise saves those responses as the download and fails a random
+          # tool's checksum. Without a pin, minimum_release_age and the cached
+          # binary keep CI on an older release.
+          version: 2026.12.0
           install_args: aube node
           github_token: ${{ github.token }}
       - run: aube install
@@ -207,6 +212,11 @@ jobs:
       # own budget instead.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
+          # 2026.12.0 retries GitHub's status 618 download responses (#16283).
+          # Older mise saves those responses as the download and fails a random
+          # tool's checksum. Without a pin, minimum_release_age and the cached
+          # binary keep CI on an older release.
+          version: 2026.12.0
           install_args: aube node
           github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,

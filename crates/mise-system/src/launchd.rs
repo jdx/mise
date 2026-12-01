@@ -32,6 +32,8 @@ pub struct LaunchdRequest {
     pub throttle_interval: Option<u64>,
     pub nice: Option<i8>,
     pub process_type: Option<String>,
+    pub low_priority_io: bool,
+    pub abandon_process_group: bool,
     pub start_calendar_interval: Option<LaunchdCalendarIntervals>,
     pub queue_directories: Vec<String>,
     pub launch_events: Dictionary,
@@ -166,6 +168,8 @@ impl LaunchdRequest {
             throttle_interval: config.throttle_interval,
             nice: config.nice,
             process_type,
+            low_priority_io: config.low_priority_io,
+            abandon_process_group: config.abandon_process_group,
             start_calendar_interval: config.start_calendar_interval,
             queue_directories: config.queue_directories,
             launch_events,
@@ -478,6 +482,12 @@ pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&s
     }
     if let Some(nice) = request.nice {
         dict.insert("Nice".into(), Value::Integer(nice.into()));
+    }
+    if request.low_priority_io {
+        dict.insert("LowPriorityIO".into(), Value::Boolean(true));
+    }
+    if request.abandon_process_group {
+        dict.insert("AbandonProcessGroup".into(), Value::Boolean(true));
     }
     if let Some(interval) = &request.start_calendar_interval {
         dict.insert(
@@ -949,6 +959,34 @@ mod tests {
     }
 
     #[test]
+    fn io_and_process_group_flags_reach_the_plist_only_when_set() {
+        let config: LaunchdTomlConfig = toml::from_str(
+            r#"
+            program = "/bin/x"
+            low_priority_io = true
+            abandon_process_group = true
+            "#,
+        )
+        .unwrap();
+        let with = LaunchdRequest::from_toml("poll".into(), config).unwrap();
+        let dict = plist_dictionary(&with, None);
+        assert_eq!(dict.get("LowPriorityIO"), Some(&Value::Boolean(true)));
+        assert_eq!(dict.get("AbandonProcessGroup"), Some(&Value::Boolean(true)));
+
+        let without = LaunchdRequest::from_toml(
+            "poll".into(),
+            LaunchdTomlConfig {
+                program: Some("/bin/x".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dict = plist_dictionary(&without, None);
+        assert!(!dict.contains_key("LowPriorityIO"));
+        assert!(!dict.contains_key("AbandonProcessGroup"));
+    }
+
+    #[test]
     fn process_type_reaches_the_plist_only_when_set() {
         let with = request_with_process_type("Background").unwrap();
         let rendered = String::from_utf8(render_plist(&with).unwrap()).unwrap();
@@ -1188,6 +1226,8 @@ mod tests {
             throttle_interval: Some(300),
             nice: None,
             process_type: None,
+            low_priority_io: false,
+            abandon_process_group: false,
             start_calendar_interval: Some(LaunchdCalendarIntervals::Single(
                 LaunchdCalendarInterval {
                     hour: Some(2),
@@ -1305,6 +1345,8 @@ mod tests {
             throttle_interval: None,
             nice: None,
             process_type: None,
+            low_priority_io: false,
+            abandon_process_group: false,
             start_calendar_interval: Some(LaunchdCalendarIntervals::Multiple(vec![
                 LaunchdCalendarInterval {
                     hour: Some(3),

@@ -47,6 +47,12 @@ pub struct LaunchdTomlConfig {
     #[serde(default)]
     #[schemars(extend("enum" = ["Background", "Standard", "Adaptive", "Interactive"]))]
     pub process_type: Option<String>,
+    /// write LowPriorityIO, so the job's disk I/O is throttled like background work without lowering its CPU priority
+    #[serde(default)]
+    pub low_priority_io: bool,
+    /// write AbandonProcessGroup, so processes the job started in the background keep running after it exits instead of being killed with its process group
+    #[serde(default)]
+    pub abandon_process_group: bool,
     /// write one or more StartCalendarInterval schedules
     #[serde(default)]
     pub start_calendar_interval: Option<LaunchdCalendarIntervals>,

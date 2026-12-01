@@ -10311,6 +10311,16 @@
                           "Interactive"
                         ]
                       },
+                      "low_priority_io": {
+                        "type": "boolean",
+                        "description": "write LowPriorityIO, so the job's disk I/O is throttled like background work without lowering its CPU priority",
+                        "default": false
+                      },
+                      "abandon_process_group": {
+                        "type": "boolean",
+                        "description": "write AbandonProcessGroup, so processes the job started in the background keep running after it exits instead of being killed with its process group",
+                        "default": false
+                      },
                       "start_calendar_interval": {
                         "description": "write one or more StartCalendarInterval schedules",
                         "oneOf": [
@@ -10507,6 +10517,16 @@
                           "Adaptive",
                           "Interactive"
                         ]
+                      },
+                      "low_priority_io": {
+                        "type": "boolean",
+                        "description": "write LowPriorityIO, so the job's disk I/O is throttled like background work without lowering its CPU priority",
+                        "default": false
+                      },
+                      "abandon_process_group": {
+                        "type": "boolean",
+                        "description": "write AbandonProcessGroup, so processes the job started in the background keep running after it exits instead of being killed with its process group",
+                        "default": false
                       },
                       "start_calendar_interval": {
                         "description": "write one or more StartCalendarInterval schedules",
