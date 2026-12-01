@@ -1,5 +1,4 @@
 use crate::path::{Path, PathBuf, PathExt};
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
@@ -9,7 +8,6 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::prelude::*;
-use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -2899,27 +2897,16 @@ pub fn untar(
     run_blocking(|| {
         let tar = open_tar(format, archive)?;
         create_dir_all(dest).wrap_err_with(err)?;
-        let mut unpack_opts = UnpackOptions::default();
-        unpack_opts.preserve_mtime = opts.preserve_mtime;
-        let saw_appledouble = Rc::new(Cell::new(false));
-        unpack_opts.on_entry = Some(Box::new({
-            let saw_appledouble = saw_appledouble.clone();
-            move |entry| {
-                trace!("extracting {}", entry.path.display());
-                if is_appledouble_name(&entry.path) {
-                    saw_appledouble.set(true);
-                }
-            }
-        }));
-        let summary = Archive::new(tar)
-            .unpack(dest, &mut unpack_opts)
-            .wrap_err_with(err)?;
-        debug!("tar extraction summary: {summary:?}");
+        let copy_limit = extract_limit(archive)?;
+        let saw_appledouble =
+            unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
         // Before stripping, which unwraps a top-level directory away from its `._<dir>` sidecar.
         #[cfg(target_os = "macos")]
-        if saw_appledouble.get() {
+        if saw_appledouble {
             merge_appledouble_files(dest).wrap_err_with(err)?;
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = saw_appledouble;
         strip_archive_path_components(dest, opts.strip_components).wrap_err_with(|| {
             format!(
                 "failed to strip path components from tar archive: {}",
@@ -2927,6 +2914,205 @@ pub fn untar(
             )
         })
     })
+}
+
+/// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
+/// entry, and so that a hard link the filesystem refuses can be written as a copy of its
+/// target, as Android requires of unprivileged apps such as Termux. Returns whether the
+/// archive holds an AppleDouble sidecar.
+///
+/// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
+/// fallback on a filesystem that allows links.
+///
+/// `copy_limit` bounds the bytes written by such copies, which the archive stream does not
+/// carry and its own limit therefore does not count.
+fn unpack_tar<R: Read>(
+    tar: R,
+    dest: &Path,
+    preserve_mtime: bool,
+    try_hard_links: bool,
+    copy_limit: u64,
+) -> Result<bool> {
+    let mut unpack_opts = UnpackOptions::default();
+    unpack_opts.preserve_mtime = preserve_mtime;
+    let mut archive = Archive::new(tar);
+    let mut unpacker = jdx_tar::EntryUnpacker::new(dest, &mut unpack_opts)?;
+    let root = fs::canonicalize(dest)?;
+    let mut saw_appledouble = false;
+    let mut copied = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        trace!("extracting {}", path.display());
+        if is_appledouble_name(&path) {
+            saw_appledouble = true;
+        }
+        if entry.entry_type() != EntryType::Hardlink {
+            unpacker
+                .unpack(&mut entry)
+                .wrap_err_with(|| format!("extract {}", path.display()))?;
+            continue;
+        }
+        let target = entry
+            .header()
+            .link_name()
+            .map(|t| t.into_owned())
+            .unwrap_or_default();
+        let link_err = if try_hard_links {
+            match unpacker.unpack(&mut entry) {
+                Ok(_) => continue,
+                Err(e) if hard_link_refused(&e) => e,
+                Err(e) => {
+                    return Err(e).wrap_err_with(|| {
+                        format!("hard link {} -> {}", path.display(), target.display())
+                    });
+                }
+            }
+        } else {
+            std::io::Error::from(std::io::ErrorKind::Unsupported)
+        };
+        debug!(
+            "hard link {} -> {} failed ({link_err}), copying it instead",
+            path.display(),
+            target.display()
+        );
+        copied = copied.saturating_add(
+            copy_hard_link_target(&root, &path, &target, copy_limit.saturating_sub(copied))
+                .wrap_err_with(|| {
+                    format!(
+                        "hard link {} -> {}: {link_err}, and copying the target instead failed",
+                        path.display(),
+                        target.display()
+                    )
+                })?,
+        );
+    }
+    unpacker.finish()?;
+    Ok(saw_appledouble)
+}
+
+/// Whether `err`, from making a hard link, says the filesystem or the platform does not allow
+/// one here, so that a copy of the target can stand in for it.
+fn hard_link_refused(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        // EPERM and EACCES: Android denies link(2) to unprivileged apps.
+        ErrorKind::PermissionDenied
+            // EXDEV, EMLINK, ENOTSUP/EOPNOTSUPP: filesystems without (enough) hard links.
+            | ErrorKind::CrossesDevices
+            | ErrorKind::TooManyLinks
+            | ErrorKind::Unsupported
+    )
+}
+
+/// The components of the archive path `path`, refusing an absolute path or `..`, which could
+/// name a file outside the extraction root.
+fn archive_relative_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => relative.push(part),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("archive path escapes the destination: {}", path.display()),
+                ));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "archive path is empty",
+        ));
+    }
+    Ok(relative)
+}
+
+/// Checks that every directory from `root` down to the parent of `relative` exists and is not
+/// a symlink, so that `root.join(relative)` stays inside `root`. With `create`, makes the
+/// missing ones.
+fn check_archive_parents(root: &Path, relative: &Path, create: bool) -> std::io::Result<()> {
+    let mut current = root.to_path_buf();
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    for part in parent.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is not a directory", current.display()),
+                ));
+            }
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Writes a copy of the archive member `target`, already extracted under `root`, to the archive
+/// path `path`, in place of a hard link between them. The copy keeps the target's permissions
+/// and modification time, which the link would have shared. Fails rather than write more than
+/// `limit` bytes. Returns the number of bytes copied.
+fn copy_hard_link_target(
+    root: &Path,
+    path: &Path,
+    target: &Path,
+    limit: u64,
+) -> std::io::Result<u64> {
+    let source_relative = archive_relative_path(target)?;
+    let output_relative = archive_relative_path(path)?;
+    check_archive_parents(root, &source_relative, false)?;
+    let source = root.join(&source_relative);
+    let source_meta = fs::symlink_metadata(&source)?;
+    if !source_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hard link target is not a regular file earlier in the archive",
+        ));
+    }
+    if source_meta.len() > limit {
+        return Err(extract_limit_error(limit));
+    }
+    check_archive_parents(root, &output_relative, true)?;
+    let output = root.join(&output_relative);
+    match fs::symlink_metadata(&output) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a directory is in the way",
+            ));
+        }
+        Ok(_) => {
+            if fs::canonicalize(&output)? == fs::canonicalize(&source)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "hard link names itself",
+                ));
+            }
+            fs::remove_file(&output)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut source_file = File::open(&source)?;
+    let mut output_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)?;
+    let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
+    let meta = source_file.metadata()?;
+    output_file.set_permissions(meta.permissions())?;
+    output_file.set_modified(meta.modified()?)?;
+    Ok(copied)
 }
 
 /// Whether `path` names an AppleDouble sidecar (`._<name>`), which bsdtar on macOS writes to
