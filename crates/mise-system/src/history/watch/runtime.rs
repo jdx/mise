@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -204,13 +204,13 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
     let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
-        COALESCE,
-        None,
+        Config::default()
+            .with_timeout(COALESCE)
+            .with_notify_config(notify::Config::default()),
         move |result| {
             let _ = tx.send(result);
         },
         NoCache,
-        notify::Config::default(),
     )?;
     let mut installed = match install(&mut debouncer, &[], &state.plan.anchors, &mut capture) {
         Ok(installed) if !installed.is_empty() => installed,
