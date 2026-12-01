@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bolt-19
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        uses: jdx/workflows/retry@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
           MISE_BOLT: ${{ matrix.bolt || '' }}
@@ -225,7 +225,7 @@ jobs:
         if: matrix.pgo
         run: rustup component add --toolchain stable llvm-tools
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        uses: jdx/workflows/retry@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
         with:
@@ -442,7 +442,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+      - uses: jdx/workflows/gpg-import@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -469,7 +469,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+      - uses: jdx/workflows/gpg-import@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -570,7 +570,7 @@ jobs:
             echo "No release found for $VERSION"
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: jdx/workflows/gpg-import@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+      - uses: jdx/workflows/gpg-import@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
