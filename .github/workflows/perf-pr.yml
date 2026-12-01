@@ -165,13 +165,18 @@ jobs:
       # the base is measured here, in this checkout, so the build reuses every
       # crate the two commits share and both sides run from the same path.
       #
-      # The tools stay the pull request's: `mise bin-paths` is read before the
-      # checkout, so a base that pins another version of tak or mbx still
-      # finds one. The note stays local to this job, like the one above.
+      # The tools stay the pull request's. mise drops its own install
+      # directories from PATH when it builds a task's environment, so the pull
+      # request's mise.toml and mise.lock go back over the base's before the
+      # task runs: the base is built and measured with the same tool versions
+      # and task definition as the pull request, and auto-install is off so the
+      # task never installs anything. The note stays local to this job, like
+      # the one above.
       - name: Measure the base commit
         env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
           HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
         run: |
           base_notes=
           if git fetch --quiet --depth 1 origin "+refs/notes/tak:refs/notes/perf-pr-base"; then
@@ -182,10 +187,10 @@ jobs:
             exit 0
           fi
           echo "no measurement of $BASE_SHA on $TAK_RUNNER; measuring it here"
-          tool_paths="$(mise bin-paths | paste -sd: - || true)"
           trap 'git checkout --quiet --force --detach "$HEAD_SHA"' EXIT
           git checkout --quiet --force --detach "$BASE_SHA"
-          PATH="$tool_paths:$PATH" taskset -c 0-3 mise run perf:record
+          git checkout --quiet "$HEAD_SHA" -- mise.toml mise.lock
+          taskset -c 0-3 mise run perf:record
 
       # Deliberately not `continue-on-error`. That would hide a compare that
       # died for an unrelated reason behind a green check. The exit code is
