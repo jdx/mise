@@ -8,7 +8,7 @@ repository = "https://github.com/jdx/mise"
 include = ["src/**/*", "build.rs", "settings.toml"]
 
 [dependencies]
-confique = { version = "0.4", default-features = false }
+confique = { version = "0.5", default-features = false }
 eyre = "0.6"
 indexmap = { version = "2", features = ["serde"] }
 itertools = "0.15"

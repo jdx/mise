@@ -153,7 +153,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-confique = { version = "0.4", default-features = false }
+confique = { version = "0.5", default-features = false }
 mockito = "1"
 insta = { version = "1", features = ["filters", "json"] }
 pretty_assertions = "1"
