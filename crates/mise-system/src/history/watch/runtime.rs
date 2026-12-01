@@ -401,10 +401,21 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                                     "changes there can be missed until the watches are reinstalled"
                                 };
                                 let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
-                                for path in &err.paths {
-                                    if !capture.partial_watch.iter().any(|(p, m)| p == path && *m == message) {
-                                        capture.partial_watch.push((path.clone(), message.clone()));
-                                    }
+                                // the owner is the deepest installed recursive anchor above the path
+                                let owner = err
+                                    .paths
+                                    .iter()
+                                    .filter_map(|path| {
+                                        installed
+                                            .iter()
+                                            .filter(|a| a.mode == Mode::Recursive && path.starts_with(&a.path))
+                                            .max_by_key(|a| a.path.components().count())
+                                    })
+                                    .next();
+                                if let Some(owner) = owner
+                                    && !capture.partial_watch.iter().any(|(a, m)| a == owner && *m == message)
+                                {
+                                    capture.partial_watch.push((owner.clone(), message.clone()));
                                 }
                                 if !capture.health.watcher.degraded.contains(&message) {
                                     capture.health.watcher.degraded.push(message);
@@ -1498,21 +1509,11 @@ fn install(
     for anchor in installed {
         if wanted.contains(anchor) {
             current.push(anchor.clone());
-            // compared by path components, so `~/foo` never claims
-            // `~/foo-backup`, and a flat watch has nothing below its root
-            for (path, message) in &previous {
-                let covered = match anchor.mode {
-                    Mode::Recursive => path.starts_with(&anchor.path),
-                    Mode::Flat => *path == anchor.path,
-                };
-                if covered {
-                    if !capture
-                        .partial_watch
-                        .iter()
-                        .any(|(p, m)| p == path && m == message)
-                    {
-                        capture.partial_watch.push((path.clone(), message.clone()));
-                    }
+            // a warning belongs to the exact anchor that missed the path, so
+            // a similarly named or enclosing anchor never keeps it alive
+            for (owner, message) in &previous {
+                if owner == anchor {
+                    capture.partial_watch.push((owner.clone(), message.clone()));
                     if !capture.health.watcher.degraded.contains(message) {
                         capture.health.watcher.degraded.push(message.clone());
                     }
@@ -1607,10 +1608,10 @@ struct Capture {
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
     anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
-    /// Paths a recursive watch failed to register below its root, with the
-    /// degraded message each produced; kept until the watch that owns the
-    /// path is reinstalled.
-    partial_watch: Vec<(PathBuf, String)>,
+    /// The recursive anchor that failed to register something below its root,
+    /// with the degraded message that produced; kept until that exact anchor
+    /// is reinstalled or removed.
+    partial_watch: Vec<(Anchor, String)>,
 }
 
 impl Capture {
