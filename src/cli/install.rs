@@ -20,7 +20,7 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::ProgressIcon;
 use crate::ui::resolve_progress;
 use crate::{config, env, exit, hooks};
-use eyre::Result;
+use eyre::{Result, eyre};
 use itertools::Itertools;
 use jiff::Timestamp;
 use path_absolutize::Absolutize;
@@ -504,43 +504,48 @@ impl Install {
 
         versions.retain(|tv| tv.install_satisfied != Some(true));
 
-        if install_error.is_ok() || !versions.is_empty() {
-            // because we may be installing a tool that is not in config, we need to restore the original tool args and reset everything
-            env::TOOL_ARGS
-                .write()
-                .unwrap()
-                .clone_from(&original_tool_args);
-            let config = Config::reset().await?;
-            let rebuild_config = self.effective_config(&config, None).await?;
-            let ts_owned;
-            let ts = if self.monorepo {
-                ts_owned =
-                    Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
-                &ts_owned
-            } else {
-                rebuild_config
-                    .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
-                    .await?
-            };
-            let current_versions = ts.list_current_versions();
-            // Match the configured package and options, not graph identity: accepting
-            // an edited sidecar deliberately changes the installed graph identity.
-            versions.retain(|tv| {
-                current_versions.iter().any(|(_, cv)| {
-                    tv.ba() == cv.ba()
-                        && tv.version == cv.version
-                        && tv.request.options() == cv.request.options()
-                })
-            });
+        let rebuild_result = if install_error.is_ok() || !versions.is_empty() {
+            async {
+                // because we may be installing a tool that is not in config, we need to restore the original tool args and reset everything
+                env::TOOL_ARGS
+                    .write()
+                    .unwrap()
+                    .clone_from(&original_tool_args);
+                let config = Config::reset().await?;
+                let rebuild_config = self.effective_config(&config, None).await?;
+                let ts_owned;
+                let ts = if self.monorepo {
+                    ts_owned =
+                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
+                    &ts_owned
+                } else {
+                    rebuild_config
+                        .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
+                        .await?
+                };
+                let current_versions = ts.list_current_versions();
+                // Match the configured package and options, not graph identity: accepting
+                // an edited sidecar deliberately changes the installed graph identity.
+                versions.retain(|tv| {
+                    current_versions.iter().any(|(_, cv)| {
+                        tv.ba() == cv.ba()
+                            && tv.version == cv.version
+                            && tv.request.options() == cv.request.options()
+                    })
+                });
 
-            config::rebuild_shims_and_runtime_symlinks(
-                &rebuild_config,
-                ts,
-                &versions,
-                crate::lockfile::LockfileUpdateMode::Normal,
-            )
-            .await?;
-        }
+                config::rebuild_shims_and_runtime_symlinks(
+                    &rebuild_config,
+                    ts,
+                    &versions,
+                    crate::lockfile::LockfileUpdateMode::Normal,
+                )
+                .await
+            }
+            .await
+        } else {
+            Ok(())
+        };
 
         // Warn about tools that were installed but not in any config file.
         // Restrict to tools that actually installed — a tool whose install
@@ -569,8 +574,7 @@ impl Install {
             );
         }
 
-        install_error?;
-        Ok(())
+        combine_install_and_rebuild(install_error, rebuild_result)
     }
 
     fn install_opts(&self) -> Result<InstallOptions> {
@@ -845,42 +849,47 @@ impl Install {
             .into_iter()
             .filter(|tv| tv.install_satisfied != Some(true))
             .collect::<Vec<_>>();
-        if install_error.is_ok() || !versions.is_empty() {
+        let rebuild_result = if install_error.is_ok() || !versions.is_empty() {
             measure!("rebuild_shims_and_runtime_symlinks", {
-                let rebuild_config = self.effective_config(&install_config, None).await?;
-                let ts_owned;
-                let ts = if self.monorepo {
-                    ts_owned =
-                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
-                    &ts_owned
-                } else {
-                    rebuild_config
-                        .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
-                        .await?
-                };
-                let current_versions = ts.list_current_versions();
-                let versions = versions
-                    .iter()
-                    .filter(|tv| {
-                        current_versions.iter().any(|(_, current)| {
-                            tv.ba() == current.ba()
-                                && tv.version == current.version
-                                && tv.request.options() == current.request.options()
+                async {
+                    let rebuild_config = self.effective_config(&install_config, None).await?;
+                    let ts_owned;
+                    let ts = if self.monorepo {
+                        ts_owned =
+                            Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone())
+                                .await?;
+                        &ts_owned
+                    } else {
+                        rebuild_config
+                            .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
+                            .await?
+                    };
+                    let current_versions = ts.list_current_versions();
+                    let versions = versions
+                        .iter()
+                        .filter(|tv| {
+                            current_versions.iter().any(|(_, current)| {
+                                tv.ba() == current.ba()
+                                    && tv.version == current.version
+                                    && tv.request.options() == current.request.options()
+                            })
                         })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                config::rebuild_shims_and_runtime_symlinks(
-                    &rebuild_config,
-                    ts,
-                    &versions,
-                    crate::lockfile::LockfileUpdateMode::Normal,
-                )
-                .await?;
-            });
-        }
-        install_error?;
-        Ok(())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    config::rebuild_shims_and_runtime_symlinks(
+                        &rebuild_config,
+                        ts,
+                        &versions,
+                        crate::lockfile::LockfileUpdateMode::Normal,
+                    )
+                    .await
+                }
+                .await
+            })
+        } else {
+            Ok(())
+        };
+        combine_install_and_rebuild(install_error, rebuild_result)
     }
 
     async fn effective_config(
@@ -906,6 +915,18 @@ impl Install {
         ts.resolve_with_opts(config, &ResolveOptions::without_lockfile_warnings())
             .await?;
         Ok(ts)
+    }
+}
+
+/// Report a failed install ahead of a failure in the shim and lockfile rebuild
+/// that follows it. The rebuild refuses to write lockfiles after any failed
+/// install, so without this its generic "previous lockfiles were preserved"
+/// error would replace the reason the tool failed to install.
+fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Result<()> {
+    match (install, rebuild) {
+        (Err(install), Err(rebuild)) => Err(eyre!("{install:#}\n{rebuild:#}")),
+        (Err(install), Ok(())) => Err(install),
+        (Ok(()), rebuild) => rebuild,
     }
 }
 
