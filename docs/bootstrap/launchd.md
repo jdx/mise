@@ -145,6 +145,25 @@ process_type = "Background"
 nice = 10
 ```
 
+`low_priority_io = true` throttles only the job's disk I/O, the way launchd
+throttles background work, and leaves its CPU priority alone. Use it with
+`nice` for a job that should keep its CPU share but stay out of the way on
+disk.
+
+## Keep background work running after the job exits
+
+When a job exits, launchd kills every process left in its process group, so
+work it started in the background dies with it. `abandon_process_group = true`
+lets those processes keep running. Use it for a short poller that starts a
+longer task and exits:
+
+```toml
+[bootstrap.macos.launchd.agents.pr-poll]
+program = "~/.local/bin/pr-poll"
+start_interval = 300
+abandon_process_group = true
+```
+
 ## Raise resource limits
 
 launchd starts agents with a soft limit of 256 open files, which a server that
@@ -253,6 +272,8 @@ Unloading stops the agent's running process.
 | `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                                                                                    |
 | `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                                                                              |
 | `nice`                    | `Nice`                                   | -20 to 20                                                                                                                           |
+| `low_priority_io`         | `LowPriorityIO`                          | Throttle disk I/O only                                                                                                              |
+| `abandon_process_group`   | `AbandonProcessGroup`                    | Leave processes the job started running after it exits                                                                              |
 | `soft_resource_limits`    | `SoftResourceLimits`                     | Table of `number_of_files`, `stack`, `core`, ...; see above                                                                         |
 | `hard_resource_limits`    | `HardResourceLimits`                     | Same keys; each soft limit must not exceed its hard limit                                                                           |
 | `environment`             | `EnvironmentVariables`                   | Table of variables                                                                                                                  |
