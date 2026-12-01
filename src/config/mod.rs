@@ -1070,6 +1070,31 @@ impl Config {
         Ok(task.sources)
     }
 
+    /// Each local file that a config `include`s, with the config files that include it.
+    ///
+    /// Covers the config files in scope and those in every `[monorepo].config_roots`
+    /// directory. Remote includes are left out: their cached copies are not
+    /// repository files.
+    pub async fn monorepo_config_includes(&self) -> Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+        let filenames = DEFAULT_CONFIG_FILENAMES.as_slice();
+        let paths = self
+            .monorepo_config_root_dirs_with_filenames(filenames)?
+            .iter()
+            .flat_map(|root| config_paths_in_dir_with_filenames(root, filenames))
+            .filter(|path| !self.config_files.contains_key(path))
+            .collect_vec();
+        let loaded = load_config_files_from_paths(&paths, &BTreeMap::new()).await?;
+        let mut includes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+        for (path, cf) in self.config_files.iter().chain(&loaded) {
+            for included in cf.included_paths() {
+                if !included.starts_with(*dirs::CACHE) {
+                    includes.entry(included).or_default().insert(path.clone());
+                }
+            }
+        }
+        Ok(includes)
+    }
+
     fn workspace_project_graph_for_task_loading(
         &self,
     ) -> Result<Arc<crate::task::workspace::WorkspaceProjectGraph>> {

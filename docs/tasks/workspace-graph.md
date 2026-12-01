@@ -240,6 +240,10 @@ mise selects:
 
 - the project that owns each changed file (the deepest project root that
   contains it);
+- every project whose config [`include`s](/configuration.html#include) a changed
+  file, as if the file were inside it, so a shared `toolsets/go.toml` selects
+  only the projects that include it, even when it belongs to no project (a file
+  that no project includes still counts as belonging to no project);
 - every project, when a changed file belongs to no project or matches
   [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task);
 - for a changed `pnpm-lock.yaml`, only the Node.js projects whose lockfile
@@ -255,8 +259,8 @@ tasks by their `sources` instead. See
 [Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
-selected (`changed path`, `workspace-global path`, `lockfile change`, or
-`depends on affected project`), then each matched task and its project:
+selected (`changed path`, `workspace-global path`, `lockfile change`,
+`included config`, or `depends on affected project`), then each matched task and its project:
 
 ```text
 Affected projects (HEAD~1...HEAD):

@@ -623,6 +623,54 @@ async fn retain_tagged(
     Ok(())
 }
 
+/// Maps each changed file that a config `include`s to the projects that own the including
+/// config files. A file included only by configs outside every project maps to nothing.
+async fn included_config_projects(
+    config: &Arc<Config>,
+    workspace_root: &std::path::Path,
+    graph: &crate::task::workspace::WorkspaceProjectGraph,
+    changed: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, BTreeSet<crate::task::workspace::ProjectId>>> {
+    let includes = config.monorepo_config_includes().await?;
+    if includes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let canonical_root = crate::file::desymlink_path(workspace_root);
+    // Includers spell the same file differently (`../../toolsets/go.toml`), so
+    // merge them under its resolved path.
+    let mut includers_by_file = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for (included, includers) in includes {
+        includers_by_file
+            .entry(crate::file::desymlink_path(&included))
+            .or_default()
+            .extend(includers);
+    }
+    let mut projects = BTreeMap::new();
+    for path in changed {
+        let Some(includers) =
+            includers_by_file.get(&crate::file::desymlink_path(&workspace_root.join(path)))
+        else {
+            continue;
+        };
+        let includer_paths = includers.iter().filter_map(|includer| {
+            crate::file::desymlink_path(includer)
+                .strip_prefix(&canonical_root)
+                .ok()
+                .map(std::path::Path::to_path_buf)
+        });
+        let owners = graph
+            .map_paths_to_projects(includer_paths)?
+            .projects_by_path
+            .into_values()
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        if !owners.is_empty() {
+            projects.insert(path.clone(), owners);
+        }
+    }
+    Ok(projects)
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
@@ -686,11 +734,14 @@ async fn get_affected_task_list(
         }
     }
 
+    let included_config_projects =
+        included_config_projects(config, &workspace_root, &graph, &changes.paths).await?;
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
         &global_inputs,
         &lockfile_projects,
+        &included_config_projects,
     )?;
     let affected_roots = affected
         .projects()
@@ -933,6 +984,9 @@ fn display_affected_explanation(
                 }
                 AffectedProjectReason::Lockfile { path } => {
                     miseprintln!("    lockfile change: {}", display_affected_path(path));
+                }
+                AffectedProjectReason::IncludedConfig { path } => {
+                    miseprintln!("    included config: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Dependent { dependency } => {
                     miseprintln!("    depends on affected project: {dependency}");
