@@ -289,7 +289,8 @@ captures() {
 				say "no recording of the captures passed the reel's tests in $tries tries"
 				return 1
 			fi
-			warn "a recording of the captures failed the reel's tests; recording again"
+			# stdout is the key this prints, and CI warnings go to stdout
+			warn "a recording of the captures failed the reel's tests; recording again" >&2
 			try=$((try + 1))
 		done
 		got=$(json_key "$out/versions.json")
