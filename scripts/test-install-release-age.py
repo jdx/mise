@@ -85,9 +85,38 @@ class ReleaseAgeTests(unittest.TestCase):
         self.assertNotEqual(self.resolve(MISE_MINIMUM_RELEASE_AGE="90d").returncode, 0)
 
     def test_failed_fetch(self):
-        result = self.run_shell("curl() { return 1; }; resolve_release")
+        result = self.run_shell(
+            "sleep() { :; }; curl() { echo CURL >&2; return 1; }; resolve_release"
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not fetch", result.stderr)
+        self.assertEqual(result.stderr.count("CURL"), 3, result.stderr)
+
+    def test_fetch_retries_transient_failure(self):
+        # GitHub's CDN sometimes answers with the nonstandard status 618
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_shell(
+                """
+                date() { echo 1000000; }
+                sleep() { echo "sleep $1" >&2; }
+                curl() {
+                    if [ ! -e "$ATTEMPTED" ]; then
+                        : >"$ATTEMPTED"
+                        echo partial
+                        echo "curl: (22) The requested URL returned error: 618" >&2
+                        return 22
+                    fi
+                    printf 'v2026.10.0 999999\nv2026.9.30 913600\n'
+                }
+                resolve_release
+                """,
+                ATTEMPTED=os.path.join(tmp, "attempted"),
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # the failed attempt's partial output would make the index invalid
+        self.assertEqual(result.stdout.strip(), "2026.9.30")
+        self.assertIn("attempt 1 of 3 failed, retrying", result.stderr)
+        self.assertIn("sleep 1", result.stderr)
 
     def test_invalid_index(self):
         for index in ["", "v2026.1.0", "latest 1", "v2026.1.0 1 extra", "v2026.1.0 1\nv2026.2.0 unknown"]:
@@ -261,8 +290,16 @@ class DownloadSourceTests(unittest.TestCase):
     """
 
     CURL_STUB = r"""
+        sleep() { :; }
         curl() {
             eval "u=\${$#}"
+            # FLAKY_URLS fail the first time only, like GitHub's status 618
+            case " $FLAKY_URLS " in *" $u "*)
+                if ! grep -qxF "$u" "$CURL_LOG"; then
+                    echo "$u" >>"$CURL_LOG"
+                    return 22
+                fi ;;
+            esac
             echo "$u" >>"$CURL_LOG"
             case " $FAIL_URLS " in *" $u "*) return 22 ;; esac
             case " $OTHER_ASSET_SUM_URLS " in *" $u "*)
@@ -291,7 +328,7 @@ class DownloadSourceTests(unittest.TestCase):
         subprocess.run(["tar", "-czf", str(tarball), "-C", str(root), "mise"], check=True)
         return tarball, hashlib.sha256(tarball.read_bytes()).hexdigest()
 
-    def install(self, version="2026.1.0", fail_urls=(), other_asset_sum_urls=(),
+    def install(self, version="2026.1.0", fail_urls=(), flaky_urls=(), other_asset_sum_urls=(),
                 tampered_mirror=False, **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -308,6 +345,7 @@ class DownloadSourceTests(unittest.TestCase):
                 CURL_LOG=str(log), TARBALL=str(tarball), SUM=digest,
                 MIRROR_TARBALL=str(mirror_tarball), MIRROR_SUM=mirror_digest,
                 FAIL_URLS=" ".join(u.format(v=version, a=asset) for u in fail_urls),
+                FLAKY_URLS=" ".join(u.format(v=version, a=asset) for u in flaky_urls),
                 # these serve a SHASUMS256.txt that only lists an unrelated asset
                 OTHER_ASSET_SUM_URLS=" ".join(
                     u.format(v=version, a=asset) for u in other_asset_sum_urls
@@ -344,9 +382,23 @@ class DownloadSourceTests(unittest.TestCase):
         self.assert_installed(result, installed)
         self.assertIn("trying GitHub Releases", result.stderr)
         self.assertEqual(urls, [
-            f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz",
+            *[f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz"] * 3,
             f"{GITHUB}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz",
             f"{GITHUB}/v2026.1.0/SHASUMS256.txt",
+        ])
+
+    def test_transient_failures_are_retried(self):
+        # GitHub's CDN sometimes answers with the nonstandard status 618; a
+        # retry gets a fresh redirect and succeeds
+        result, urls, installed = self.install(
+            flaky_urls=[MIRROR + "/v{v}/{a}", GITHUB + "/v{v}/SHASUMS256.txt"]
+        )
+        self.assert_installed(result, installed)
+        self.assertNotIn("trying GitHub Releases", result.stderr)
+        self.assertIn("attempt 1 of 3 failed, retrying", result.stderr)
+        self.assertEqual(urls, [
+            *[f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz"] * 2,
+            *[f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * 2,
         ])
 
     def assert_refused(self, result, installed, message):
@@ -368,16 +420,16 @@ class DownloadSourceTests(unittest.TestCase):
 
     def test_no_github_checksum_fails_without_mirror_fallback(self):
         github_sums = GITHUB + "/v{v}/SHASUMS256.txt"
-        for case, kwargs in [
-            ("download fails", dict(fail_urls=[github_sums])),
-            ("asset not listed", dict(other_asset_sum_urls=[github_sums])),
+        for case, kwargs, attempts in [
+            ("download fails", dict(fail_urls=[github_sums]), 3),
+            ("asset not listed", dict(other_asset_sum_urls=[github_sums]), 1),
         ]:
             with self.subTest(case=case):
                 result, urls, installed = self.install(**kwargs)
                 self.assert_refused(result, installed, "no checksum found")
                 self.assertEqual(urls, [
                     f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz",
-                    f"{GITHUB}/v2026.1.0/SHASUMS256.txt",
+                    *[f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * attempts,
                 ])
 
     def test_builtin_version_without_static_checksum_fails(self):
@@ -415,7 +467,7 @@ class DownloadSourceTests(unittest.TestCase):
         result, urls, installed = self.install(version="2026.10.0", fail_urls=[MIRROR + "/v{v}/{a}"])
         self.assert_installed(result, installed)
         self.assertEqual(urls, [
-            f"{MIRROR}/v2026.10.0/mise-v2026.10.0-linux-x64.tar.gz",
+            *[f"{MIRROR}/v2026.10.0/mise-v2026.10.0-linux-x64.tar.gz"] * 3,
             f"{GITHUB}/v2026.10.0/mise-v2026.10.0-linux-x64.tar.gz",
         ])
 
@@ -429,7 +481,7 @@ class DownloadSourceTests(unittest.TestCase):
             version="2026.10.0", MISE_TARBALL_URL=custom, fail_urls=[custom]
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(urls, [custom])
+        self.assertEqual(urls, [custom] * 3)
 
         # the override only applies to the built-in version, as before
         result, urls, installed = self.install(MISE_TARBALL_URL=custom)
