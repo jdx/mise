@@ -135,6 +135,11 @@ fn describe(path: &str) -> String {
 mod tests {
     use super::*;
 
+    /// How a path appears in a message: with the platform's separators.
+    fn shown(path: &str) -> String {
+        display_path(Path::new(path))
+    }
+
     fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         entries
             .iter()
@@ -161,7 +166,11 @@ mod tests {
         let current = map(&[("ruby", "/rubies/4.0.10/bin/ruby")]);
         assert_eq!(
             change_reason(Some(&stored), &current).unwrap(),
-            "ruby changed from /rubies/4.0.9/bin/ruby to /rubies/4.0.10/bin/ruby"
+            format!(
+                "ruby changed from {} to {}",
+                shown("/rubies/4.0.9/bin/ruby"),
+                shown("/rubies/4.0.10/bin/ruby")
+            )
         );
     }
 
@@ -171,11 +180,17 @@ mod tests {
         let missing = map(&[("ruby", NOT_FOUND)]);
         assert_eq!(
             change_reason(Some(&found), &missing).unwrap(),
-            "ruby changed from /rubies/4.0.9/bin/ruby to not found"
+            format!(
+                "ruby changed from {} to not found",
+                shown("/rubies/4.0.9/bin/ruby")
+            )
         );
         assert_eq!(
             change_reason(Some(&missing), &found).unwrap(),
-            "ruby changed from not found to /rubies/4.0.9/bin/ruby"
+            format!(
+                "ruby changed from not found to {}",
+                shown("/rubies/4.0.9/bin/ruby")
+            )
         );
     }
 

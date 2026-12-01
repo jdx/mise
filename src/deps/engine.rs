@@ -1386,9 +1386,14 @@ mod tests {
         let FreshnessResult::Stale(reason) = changed else {
             panic!("expected stale, got {changed:?}");
         };
+        let shown = |path: &str| crate::file::display_path(std::path::Path::new(path));
         assert_eq!(
             reason,
-            "ruby changed from /rubies/4.0.9/bin/ruby to /rubies/4.0.10/bin/ruby"
+            format!(
+                "ruby changed from {} to {}",
+                shown("/rubies/4.0.9/bin/ruby"),
+                shown("/rubies/4.0.10/bin/ruby")
+            )
         );
     }
 }
