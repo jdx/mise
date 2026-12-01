@@ -854,16 +854,17 @@ async fn affected_task_dependencies(
         task.args.extend(inspection.args_last.iter().cloned());
         task.trailing_args = inspection.args_last.to_vec();
     }
-    let root_name = task.display_name.clone();
+    let root_name = task.name.clone();
     let deps = Deps::new_for_inspection(config, vec![task]).await?;
     // The graph creates the root's node first; every other node is a dependency. A
-    // `depends_post` task has a node per phase, so names repeat, the root's included.
+    // `depends_post` task has a node per phase, so names repeat, the root's included. Files such
+    // as `hello.sh` and `hello.js` share a display name, so identity is the full name.
     let dependencies = deps
         .all_in_creation_order()
         .into_iter()
         .skip(1)
-        .filter(|dependency| dependency.display_name != root_name)
-        .map(|task| (task.display_name.clone(), task.clone()))
+        .filter(|dependency| dependency.name != root_name)
+        .map(|task| ((task.display_name.clone(), task.name.clone()), task.clone()))
         .collect::<BTreeMap<_, _>>();
     Ok(dependencies.into_values().collect())
 }

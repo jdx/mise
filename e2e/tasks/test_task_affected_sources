@@ -401,3 +401,10 @@ depends = ["deploy"]
 run = "true"
 EOF2
 assert "mise run --affected --affected-json deploy | jq -c '.tasks[0].dependencies'" '[{"name":"verify"}]'
+
+# File tasks that share a display name stay distinct dependencies.
+mkdir -p mise-tasks
+printf '#!/usr/bin/env bash\n#MISE depends=["hello.js"]\ntrue\n' >mise-tasks/hello.sh
+printf '#!/usr/bin/env bash\ntrue\n' >mise-tasks/hello.js
+chmod +x mise-tasks/hello.sh mise-tasks/hello.js
+assert "mise run --affected --affected-json hello.sh | jq -c '.tasks[0].dependencies'" '[{"name":"hello"}]'
