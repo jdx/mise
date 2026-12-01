@@ -86,7 +86,8 @@ jobs:
     container:
       image: ghcr.io/jdx/perf-runner:jdx-perf-v1@sha256:5263c143b12ce2234e7b0b21d3d6501c2ed05837b42937d0eaeaa191cd5c8e68
       options: --cpuset-cpus 0-7
-    timeout-minutes: 40
+    # Room for a second release build when the base has to be measured too.
+    timeout-minutes: 75
     permissions:
       # Read only. This job builds and runs code from the pull request, so it
       # must not hold a token that can write anything — see the `report` job.
@@ -156,14 +157,51 @@ jobs:
           echo "sha=$base" >> "$GITHUB_OUTPUT"
           echo "comparing against $base on $BASE_REF"
 
+      # The base needs a measurement from this runner class, or the comparison
+      # below compares nothing. `perf` measures main, but GitHub keeps only one
+      # pending run per concurrency group, so a busy day leaves most of main's
+      # commits unmeasured, and a stacked pull request's base never is. When
+      # main's notes already hold the base, they are used as they are; otherwise
+      # the base is measured here, in this checkout, so the build reuses every
+      # crate the two commits share and both sides run from the same path.
+      #
+      # The tools stay the pull request's: `mise bin-paths` is read before the
+      # checkout, so a base that pins another version of tak or mbx still
+      # finds one. The note stays local to this job, like the one above.
+      - name: Measure the base commit
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+        run: |
+          base_notes=
+          if git fetch --quiet --depth 1 origin "+refs/notes/tak:refs/notes/perf-pr-base"; then
+            base_notes="$(git notes --ref=perf-pr-base show "$BASE_SHA" 2>/dev/null || true)"
+          fi
+          if grep -qF "\"runner\":\"$TAK_RUNNER\"" <<<"$base_notes"; then
+            echo "main already measured $BASE_SHA on $TAK_RUNNER"
+            exit 0
+          fi
+          echo "no measurement of $BASE_SHA on $TAK_RUNNER; measuring it here"
+          tool_paths="$(mise bin-paths | paste -sd: - || true)"
+          trap 'git checkout --quiet --force --detach "$HEAD_SHA"' EXIT
+          git checkout --quiet --force --detach "$BASE_SHA"
+          PATH="$tool_paths:$PATH" taskset -c 0-3 mise run perf:record
+
       # Deliberately not `continue-on-error`. That would hide a compare that
       # died for an unrelated reason behind a green check. The exit code is
       # captured, the comment is posted either way, and a later step re-raises
       # it — so a regression always arrives with the table that explains it.
+      #
+      # tak fails a comparison that compared nothing, so a base that could not
+      # be measured turns the check red rather than passing it unseen.
       - name: Compare against the base
         env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
         run: |
+          # The step above checks the pull request out again; a compare run
+          # from any other commit would compare the wrong commit against the base.
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           set +e
           tak compare "$BASE_SHA" > /tmp/tak-report.md
           echo $? > /tmp/tak-gate-status
