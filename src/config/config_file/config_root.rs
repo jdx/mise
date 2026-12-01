@@ -15,6 +15,10 @@ static CONFIG_ROOT_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> =
 /// through it, a dozen times or more for each config in one run of `hook-env`, and each answer
 /// stats every directory above the file. Cleared with [`CONFIG_ROOT_CACHE`], which the answer
 /// already depends on, whenever settings are reloaded.
+///
+/// An answer can go stale while the command runs, as when a directory is replaced by a link while
+/// `mise edit` waits for the editor, so a check that guards a write or a trust approval asks
+/// [`linked_project_uncached`] instead.
 static LINKED_PROJECT_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -165,12 +169,12 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
     // A relative path is resolved against the working directory, so only absolute ones are
     // remembered.
     if !path.is_absolute() {
-        return find_linked_project(path);
+        return linked_project_uncached(path);
     }
     if let Some(cached) = LINKED_PROJECT_CACHE.lock().unwrap().get(path) {
         return cached.clone();
     }
-    let project = find_linked_project(path);
+    let project = linked_project_uncached(path);
     LINKED_PROJECT_CACHE
         .lock()
         .unwrap()
@@ -178,8 +182,9 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
     project
 }
 
-/// [`linked_project`], worked out afresh.
-fn find_linked_project(path: &Path) -> Option<PathBuf> {
+/// [`linked_project`], worked out afresh from the disk as it is now, for a check that guards a
+/// write or a trust approval.
+pub(crate) fn linked_project_uncached(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
@@ -367,13 +372,15 @@ fn is_junction(_path: &Path) -> bool {
 /// A conf.d fragment is a candidate of its own: in a `.mise` directory with no `mise.toml`, the
 /// root of a `mise.toml` there would be `.mise` itself, and a `config.toml` there may be global
 /// config, so neither would see a `.mise` that links out of the project.
+///
+/// It guards a write, so each candidate is judged afresh ([`linked_project_uncached`]).
 pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
     let conf_d_fragment = lockfile.with_file_name("conf.d").join("fragment.toml");
     ["mise.toml", "config.toml"]
         .into_iter()
         .map(|name| lockfile.with_file_name(name))
         .chain([conf_d_fragment])
-        .filter_map(|candidate| linked_project(&candidate))
+        .filter_map(|candidate| linked_project_uncached(&candidate))
         .min_by_key(|project| project.components().count())
 }
 
