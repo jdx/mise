@@ -1151,11 +1151,10 @@ fn parse_tool_option_value(key: &str, raw: &str) -> toml::Value {
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
         && trimmed.len() >= 2;
     if quoted || key == "install_env" || key.starts_with("install_env.") {
-        let toml_str = format!("_x_ = {trimmed}");
-        if let Ok(value) = toml::from_str::<toml::Value>(&toml_str)
-            && let Some(parsed) = value.get("_x_")
+        if let Some(parsed) = parse_toml_keeping_float_spelling(&format!("_x_ = {trimmed}"))
+            .and_then(|mut table| table.remove("_x_"))
         {
-            return parsed.clone();
+            return parsed;
         }
     }
 
@@ -1471,12 +1470,23 @@ mod tests {
 
             let opts = parse(r#"platforms = { linux-x64 = { python = 3.20 } }, list = [1.50]"#);
             assert_eq!(
+                opts.get_nested_string("platforms.linux-x64.python"),
+                Some("3.20".to_string())
+            );
+            assert_eq!(
                 opts.opts.get("list"),
                 Some(&toml::Value::Array(vec![toml::Value::String(
                     "1.50".into()
                 )]))
             );
         }
+        // Unquoted `os=linux` is not TOML, so this takes the manual parser, which reads
+        // `install_env` values as TOML one at a time.
+        let opts = try_parse_tool_options("install_env.PYTHON=3.10,os=linux").unwrap();
+        assert_eq!(
+            opts.install_env.get("PYTHON"),
+            Some(&EnvValue::String("3.10".to_string()))
+        );
         let table = parse_toml_keeping_float_spelling("value = 3.10").unwrap();
         assert_eq!(table["value"], toml::Value::String("3.10".into()));
         let table = parse_toml_keeping_float_spelling("value = 7").unwrap();
