@@ -55,8 +55,10 @@ pub struct TaskContextBuilder {
     /// ([`Self::hierarchy_dir`]): packages that share a parent config differ in the latter.
     toolset_cache: RwLock<IndexMap<(PathBuf, PathBuf), Arc<Toolset>>>,
     tool_request_set_cache: RwLock<IndexMap<PathBuf, Arc<crate::toolset::ToolRequestSet>>>,
-    /// Keyed like `toolset_cache`.
-    env_resolution_cache: RwLock<IndexMap<(PathBuf, PathBuf), EnvResolutionResult>>,
+    /// Keyed like `toolset_cache`, plus whether the env came from the task's own config
+    /// hierarchy: a task of the same config that runs in the project root (`dir = "{{cwd}}"`)
+    /// takes the current project's env instead, so the two must not share an entry.
+    env_resolution_cache: RwLock<IndexMap<(PathBuf, PathBuf, bool), EnvResolutionResult>>,
     /// The config-level `[env]` results of a monorepo hierarchy, run once per hierarchy: the
     /// task's own env preparation and the secrets source env both consume it, so a
     /// `_.source`/module script (a credential refresher, say) is not executed twice.
@@ -437,6 +439,7 @@ impl TaskContextBuilder {
         let cache_key = (
             config_path.clone(),
             canonicalize_path(Self::hierarchy_dir(task, task_cf)),
+            task_config_files.is_some(),
         );
 
         // Check cache first if task has no task-specific env directives or tools

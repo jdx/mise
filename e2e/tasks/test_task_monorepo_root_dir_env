@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Two tasks of one package config, one running in the package and one in the project
+# root (`dir = "{{cwd}}"`), each get the env of where they run, in whichever order they
+# run: the env cache must not hand one task's env to the other.
+export MISE_EXPERIMENTAL=1
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[env]
+FROM_ROOT = "root"
+TOML
+
+mkdir -p packages/a
+cat <<'TOML' >packages/a/mise.toml
+[env]
+FROM_PKG = "pkg"
+
+[tasks.here]
+run = 'echo "here: root=$FROM_ROOT pkg=${FROM_PKG:-unset}"'
+
+[tasks.at-root]
+dir = "{{ cwd }}"
+run = 'echo "at-root: root=$FROM_ROOT pkg=${FROM_PKG:-unset}"'
+TOML
+
+assert "mise run -q //packages/a:here" "here: root=root pkg=pkg"
+assert "mise run -q //packages/a:at-root" "at-root: root=root pkg=unset"
+
+for first in here at-root; do
+  if [[ $first == here ]]; then second=at-root; else second=here; fi
+  output=$(mise run -q -j 1 "//packages/a:$first" ::: "//packages/a:$second")
+  assert_contains "echo '$output'" "here: root=root pkg=pkg"
+  assert_contains "echo '$output'" "at-root: root=root pkg=unset"
+done
