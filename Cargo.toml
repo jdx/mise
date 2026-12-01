@@ -176,7 +176,7 @@ itertools = "0.15"
 jdx-tar = "1"
 jiff = "1"
 # rattler and packslip still take and return jiff 0.2 timestamps.
-jiff_0_2 = { package = "jiff", version = "0.2" }
+jiff_0_2 = { package = "jiff", version = "1.0" }
 log = "0.4"
 minisign-verify = "0.3"
 miette = { version = "7", features = ["fancy"] }
