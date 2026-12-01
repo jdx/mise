@@ -470,7 +470,8 @@ plus uncommitted and untracked files when the head is checked out. The
 `--affected-committed`, `--affected-uncommitted`, and `--affected-untracked`
 flags narrow that, and `--affected-json` prints the selected tasks with their
 reasons (`changed-source`, `task-config`, `task-file`, `no-sources`, or `argument-sources`
-for sources that use <span v-pre>`{{ usage.* }}`</span>). See
+for sources that use <span v-pre>`{{ usage.* }}`</span>) and the `dependencies`
+each one also runs. See
 [Run affected tasks](/tasks/workspace-graph.html#affected-tasks) for how mise
 picks the revisions in CI.
 

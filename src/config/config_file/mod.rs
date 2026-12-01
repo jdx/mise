@@ -1228,7 +1228,7 @@ pub(crate) fn trust_typed_task_source(path: &Path) -> eyre::Result<bool> {
 /// goes up from a link: see [`refuse_config_through_parent_dir_out_of_link`].
 pub fn ensure_trust_can_approve(path: &Path) -> eyre::Result<()> {
     refuse_config_through_parent_dir_out_of_link(path)?;
-    refuse_linked_in_project(path, config_root::linked_project)
+    refuse_linked_in_project(path, config_root::linked_project_uncached)
 }
 
 /// [`ensure_trust_can_approve`] for `path`, a file the caller knows is a script, such as the one
@@ -2205,7 +2205,7 @@ fn in_state_dir(destination: &Path) -> bool {
 /// as a `sub` holding `sub/mise.toml`, is checked from the project around it.
 fn write_guard_project(path: &Path, abs: &Path) -> Option<PathBuf> {
     [
-        config_root::linked_project(path),
+        config_root::linked_project_uncached(path),
         config_root::linked_lockfile_project(abs),
         config_root::project_around_linked_root(abs),
     ]

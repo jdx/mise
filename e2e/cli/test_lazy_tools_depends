@@ -57,3 +57,27 @@ mise reshim
 assert_contains "MISE_NOT_FOUND_AUTO_INSTALL=0 needs-dummy --version" "needs-dummy v1.0.0"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
+
+# A shim for a command the registry says a configured tool provides installs that
+# tool through not_found_auto_install, ahead of the lazy path. It still has to
+# install the lazy tools it depends on, and only those (#16292).
+mise uninstall --all needs-dummy
+mise uninstall --all dummy
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tools]
+dummy = { version = "2.0.0", lazy = true, lazy_bins = ["dummy"] }
+tiny = { version = "3.1.0", depends = ["dummy"], lazy = true }
+needs-dummy = { version = "1.0.0", lazy = true, lazy_bins = ["needs-dummy"] }
+EOF
+
+mise reshim
+
+# auto_install_disable_tools covers the dependencies of the provider as well: the
+# excluded dependency stays uninstalled and the provider names it.
+assert_fail_contains "MISE_AUTO_INSTALL_DISABLE_TOOLS=dummy rtx-tiny" "requires configured install dependency 'dummy@2.0.0'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/2.0.0'"
+
+assert_contains "rtx-tiny" "rtx-tiny: v3.1.0 args:"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.1.0"
+assert_fail "test -d '$MISE_DATA_DIR/installs/needs-dummy/1.0.0'"

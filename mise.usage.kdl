@@ -6635,7 +6635,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
         arg <REV>
     }
-    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+        long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+    }
     flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
         long_help #"""
 Count staged and unstaged changes to tracked files
@@ -7961,7 +7967,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
             arg <REV>
         }
-        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+            long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+        }
         flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
             long_help #"""
 Count staged and unstaged changes to tracked files

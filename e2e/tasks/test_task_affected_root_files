@@ -107,8 +107,8 @@ assert_json "mise run --affected --affected-json build" '{
     }
   ],
   "tasks": [
-    {"name": "//crates/a:build", "projects": ["cargo:a"]},
-    {"name": "//crates/b:build", "projects": ["cargo:b"]}
+    {"name": "//crates/a:build", "projects": ["cargo:a"], "dependencies": []},
+    {"name": "//crates/b:build", "projects": ["cargo:b"], "dependencies": []}
   ]
 }'
 

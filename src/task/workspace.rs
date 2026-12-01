@@ -20,6 +20,7 @@ pub mod git;
 pub mod go;
 pub mod gradle;
 pub mod node;
+mod toml_lockfile;
 pub mod uv;
 
 /// A stable, provider-namespaced identifier for a workspace project.
@@ -1034,6 +1035,17 @@ impl WorkspaceProjectGraph {
             })
             .collect::<BTreeSet<_>>();
         (!affected.is_empty()).then_some(affected)
+    }
+
+    /// Whether `path` matches the resolved `task_config.global_inputs`.
+    pub fn is_global_input(
+        &self,
+        workspace_root: &Path,
+        path: &Path,
+        resolved_global_inputs: &[String],
+    ) -> bool {
+        let matcher = build_source_matcher(workspace_root, workspace_root, resolved_global_inputs);
+        is_source(&matcher, &workspace_root.join(path))
     }
 
     /// Asks workspace providers to attribute a changed lockfile to projects.
