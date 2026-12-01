@@ -642,6 +642,11 @@ async fn get_affected_task_list(
     let graph = config.workspace_project_graph()?;
     let changes = revisions.changed_paths(&workspace_root)?;
     let global_inputs = config.monorepo_global_task_inputs().await?;
+    let ignore = crate::task::workspace::AffectedIgnore::new(
+        &workspace_root,
+        &config.monorepo_affected_ignore(),
+        &global_inputs,
+    );
     let git = crate::git::Git::new(&workspace_root);
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
@@ -652,8 +657,17 @@ async fn get_affected_task_list(
         [&cargo, &go, &gradle, &node, &uv];
     let mut regular_paths = BTreeSet::new();
     let mut lockfile_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
+    let mut manifest_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
 
     for path in changes.paths.iter().cloned() {
+        if ignore.ignores(&path) {
+            continue;
+        }
+        if let Some(projects) = graph.affected_projects_for_root_manifest(&providers, &path) {
+            manifest_projects.insert(path.clone(), projects);
+            regular_paths.insert(path);
+            continue;
+        }
         if let Some(projects) =
             crate::task::workspace::node::shared_lockfile_projects(&path, &graph)
         {
@@ -698,6 +712,7 @@ async fn get_affected_task_list(
         regular_paths,
         &global_inputs,
         &lockfile_projects,
+        &manifest_projects,
     )?;
     let affected_roots = affected
         .projects()
@@ -1043,6 +1058,9 @@ fn display_affected_explanation(
             match reason {
                 AffectedProjectReason::ChangedPath { path } => {
                     miseprintln!("    changed path: {}", display_affected_path(path));
+                }
+                AffectedProjectReason::WorkspaceManifest { path } => {
+                    miseprintln!("    workspace manifest: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::GlobalPath { path } => {
                     miseprintln!("    workspace-global path: {}", display_affected_path(path));

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+
+# Changes outside every project: `[monorepo].affected_ignore` paths select no
+# project, and a root workspace manifest selects only its provider's projects.
+
+export AFFECTED_LOG="$PWD/affected.log"
+
+cat <<'EOF' >.gitignore
+affected.log
+Cargo.lock
+EOF
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["crates/*", "packages/*"]
+affected_ignore = ["*.md", ".github/**"]
+
+[task_config]
+global_inputs = ["CHANGELOG.md"]
+EOF
+
+cat <<'EOF' >Cargo.toml
+[workspace]
+members = ["crates/a", "crates/b"]
+resolver = "2"
+EOF
+cat <<'EOF' >pnpm-workspace.yaml
+packages:
+  - packages/*
+EOF
+
+mkdir -p crates/a/src crates/b/src packages/web .github
+for crate in a b; do
+  cat <<EOF >"crates/$crate/Cargo.toml"
+[package]
+name = "$crate"
+version = "0.1.0"
+EOF
+  echo "$crate" >"crates/$crate/src/lib.rs"
+done
+cat <<'EOF' >packages/web/package.json
+{"name":"web"}
+EOF
+for project in crates/a crates/b packages/web; do
+  cat <<EOF >"$project/mise.toml"
+[tasks.build]
+run = "echo ${project#*/} >> \"\$AFFECTED_LOG\""
+EOF
+done
+echo readme >README.md
+echo readme >packages/web/README.md
+echo changelog >CHANGELOG.md
+echo '{}' >.github/renovate.json
+echo all: >Makefile
+
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm initial
+
+change() {
+  for path in "$@"; do
+    case "$path" in
+      *.json) sed -i 's/}$/,"changed":true}/' "$path" ;;
+      *) echo '# changed' >>"$path" ;;
+    esac
+  done
+  git add .
+  git commit -qm "change $*"
+  : >affected.log
+}
+
+# Ignored paths select nothing, at the root or inside a project.
+change README.md packages/web/README.md .github/renovate.json
+output=$(mise run --affected --affected-explain --jobs 1 build)
+assert_contains "echo \"$output\"" "Affected projects (HEAD~1...HEAD): none"
+assert_not_contains "echo \"$output\"" "README.md"
+assert "test ! -s affected.log"
+
+# A path in global_inputs still selects every project, even when it is ignored.
+change CHANGELOG.md
+mise run --affected --jobs 1 build
+assert "sort affected.log" $'a\nb\nweb'
+
+# The root Cargo.toml selects only the Cargo projects.
+change Cargo.toml
+output=$(mise run --affected --affected-explain --jobs 1 build)
+assert_contains "echo \"$output\"" "workspace manifest: Cargo.toml"
+assert_not_contains "echo \"$output\"" "node:web"
+assert "sort affected.log" $'a\nb'
+assert_json "mise run --affected --affected-json build" '{
+  "base": "HEAD~1",
+  "head": "HEAD",
+  "projects": [
+    {
+      "id": "cargo:a",
+      "root": "crates/a",
+      "reasons": [{"type": "workspace-manifest", "path": "Cargo.toml"}]
+    },
+    {
+      "id": "cargo:b",
+      "root": "crates/b",
+      "reasons": [{"type": "workspace-manifest", "path": "Cargo.toml"}]
+    }
+  ],
+  "tasks": [
+    {"name": "//crates/a:build", "projects": ["cargo:a"], "dependencies": []},
+    {"name": "//crates/b:build", "projects": ["cargo:b"], "dependencies": []}
+  ]
+}'
+
+# The pnpm workspace file selects only the Node.js projects.
+change pnpm-workspace.yaml
+mise run --affected --jobs 1 build
+assert "cat affected.log" "web"
+
+# Any other file outside every project still selects every project.
+change Makefile
+output=$(mise run --affected --affected-explain --jobs 1 build)
+assert_contains "echo \"$output\"" "workspace-global path: Makefile"
+assert "sort affected.log" $'a\nb\nweb'

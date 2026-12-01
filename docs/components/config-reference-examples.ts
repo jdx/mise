@@ -951,6 +951,12 @@ monorepo_root = true
 [monorepo]
 config_roots = ["projects/frontend", "projects/backend", "packages/*"]
 `,
+  "monorepo.affected_ignore": toml`
+monorepo_root = true
+
+[monorepo]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
+`,
   "monorepo.path_aliases": toml`
 [monorepo.path_aliases]
 web = "projects/frontend"
