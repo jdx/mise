@@ -145,7 +145,8 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
 
 - The [host checks](/bootstrap/macos-host.html) run as root but treat the
   account as the user running bootstrap: `auto_login = true` expects it, and
-  `screen_lock` reads the account's screen lock.
+  `screen_lock` reads the account's screen lock, in its login session
+  (`launchctl asuser`).
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
 everything else run as root. Linux systemd user units are skipped, as they
