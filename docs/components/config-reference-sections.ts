@@ -329,6 +329,10 @@ const keyGuides: Record<string, Guide> = {
     text: "Config roots",
     link: "/tasks/monorepo.html#explicit-config-roots",
   },
+  "monorepo.affected_ignore": {
+    text: "Files that select no project",
+    link: "/tasks/workspace-graph.html#affected-ignore",
+  },
   "oci.copy": {
     text: "Copy files into the image",
     link: "/dev-tools/mise-oci.html#copy-files-into-the-image",
