@@ -75,6 +75,20 @@ fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<Pa
     let mut found = vec![];
     let written = task_cache_dir.absolutize()?.to_path_buf();
     if written.starts_with(root) {
+        // A link on the way would be aged by its own access time and removed,
+        // taking the task cache out of reach, so it is left alone too.
+        found.extend(
+            written
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| *ancestor != root)
+                .filter(|ancestor| {
+                    ancestor
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_symlink())
+                })
+                .map(Path::to_path_buf),
+        );
         found.push(written);
     }
     let (resolved_root, resolved_task) = (resolve(root)?, resolve(task_cache_dir)?);
@@ -353,6 +367,38 @@ mod tests {
             prune_dirs_with_task_cache(both.clone(), elsewhere.path()).unwrap(),
             both
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_cache_root_keeps_a_link_on_the_way_to_the_task_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let link = root.path().join("task-artifacts");
+        std::os::unix::fs::symlink(external.path(), &link).unwrap();
+        let task_cache_dir = link.join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let manifest = task_cache_dir.join("entry.json");
+        fs::write(&manifest, "x").unwrap();
+        file::set_times(
+            &manifest,
+            Some(long_ago),
+            Some(std::time::SystemTime::now()),
+        )
+        .unwrap();
+        file::set_symlink_times(&link, Some(long_ago), Some(long_ago)).unwrap();
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+
+        assert!(link.symlink_metadata().is_ok(), "prune removed the link");
+        assert!(manifest.exists());
     }
 
     #[test]
