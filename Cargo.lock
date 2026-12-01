@@ -2170,12 +2170,12 @@ dependencies = [
 
 [[package]]
 name = "clx"
-version = "3.0.5"
+version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c680ee8c44bf5dabebb3c9be19a2ffe737977a5e5f10f4983dc0b190a1c0b15a"
+checksum = "5e00a7f11db35311cd8e1f2146690dfdd20d0f632ae6460fccadcbeedaf5d2ef"
 dependencies = [
  "console",
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "strum 0.28.0",
@@ -13769,7 +13769,7 @@ dependencies = [
  "libc",
  "lzma-rust2",
  "memchr",
- "nix 0.31.4",
+ "nix 0.30.1",
  "pbkdf2 0.13.0",
  "ppmd-rust",
  "sha1 0.11.0",
