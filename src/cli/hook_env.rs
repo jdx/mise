@@ -144,11 +144,13 @@ impl HookEnv {
                 String::new()
             }
         };
-        mise_env.remove(&*PATH_KEY);
+        // PATH is emitted separately below, but the deps staleness check needs
+        // the new tool paths to see which runtimes the project now resolves.
+        let mise_path = mise_env.remove(&*PATH_KEY);
 
         // Create config_paths from user_paths for display_status and build_session
         let config_paths: IndexSet<PathBuf> = user_paths.iter().cloned().collect();
-        self.display_status(&config, &ts, &mise_env, &config_paths)
+        self.display_status(&config, &ts, &mise_env, mise_path, &config_paths)
             .await?;
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
@@ -291,6 +293,7 @@ impl HookEnv {
         config: &Arc<Config>,
         ts: &Toolset,
         cur_env: &EnvMap,
+        path: Option<String>,
         config_paths: &IndexSet<PathBuf>,
     ) -> Result<()> {
         if self.status || Settings::get().status.show_tools {
@@ -379,7 +382,15 @@ impl HookEnv {
             }
         }
         ts.notify_if_versions_missing(config).await;
-        crate::deps::notify_if_stale(config, cur_env);
+        if let Some(path) = path
+            && Settings::get().status.show_deps_stale
+        {
+            let mut deps_env = cur_env.clone();
+            deps_env.insert(PATH_KEY.to_string(), path);
+            crate::deps::notify_if_stale(config, &deps_env);
+        } else {
+            crate::deps::notify_if_stale(config, cur_env);
+        }
         Ok(())
     }
 

@@ -100,6 +100,12 @@ the project by default. The `pip` provider does not create or select a virtual
 environment: set up [Python virtualenv activation](/lang/python.html#automatic-virtualenv-activation)
 first if pip should install into `.venv`.
 
+The `bundler` provider also tracks which `ruby` its environment resolves.
+Gems, and vendored gems under `vendor/bundle/ruby/<ABI>/` in particular, belong
+to one Ruby, so `bundler` is stale when the project switches Ruby, whether
+through `mise.toml`, `.tool-versions`, `.ruby-version`, or
+`MISE_RUBY_VERSION`, even if `Gemfile.lock` is unchanged.
+
 The default commands are ordinary installs, not necessarily frozen-lockfile
 installs. To require npm's clean install from the lockfile, override `run`:
 

@@ -35,6 +35,10 @@ pub(crate) struct DepsState {
     /// provider last ran against)
     #[serde(default)]
     pub stale_marker_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// provider_id → (runtime name → resolved executable path) recorded after
+    /// the last successful run. Only providers that track runtimes have an entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtimes: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl DepsState {
@@ -124,6 +128,21 @@ impl DepsState {
     ) {
         self.stale_marker_generations
             .insert(provider_id.to_string(), generations);
+    }
+
+    /// Get the runtimes recorded after a provider's last successful run.
+    pub(crate) fn get_runtimes(&self, provider_id: &str) -> Option<&BTreeMap<String, String>> {
+        self.runtimes.get(provider_id)
+    }
+
+    /// Record the runtimes a provider ran with, leaving providers that track
+    /// none without an entry.
+    pub(crate) fn set_runtimes(&mut self, provider_id: &str, runtimes: BTreeMap<String, String>) {
+        if runtimes.is_empty() {
+            self.runtimes.remove(provider_id);
+        } else {
+            self.runtimes.insert(provider_id.to_string(), runtimes);
+        }
     }
 
     /// Record the output-rule identity associated with a provider's outputs.
@@ -235,6 +254,24 @@ mod tests {
         assert!(!serialized.contains("run command"));
         let restored: DepsState = toml::from_str(&serialized).unwrap();
         assert_eq!(restored.get_command_hash("example"), Some("digest"));
+    }
+
+    #[test]
+    fn runtimes_round_trip_and_are_omitted_when_untracked() {
+        let mut state = DepsState::default();
+        state.set_runtimes("npm", BTreeMap::new());
+        assert!(!toml::to_string(&state).unwrap().contains("runtimes"));
+
+        state.set_runtimes(
+            "bundler",
+            BTreeMap::from([("ruby".to_string(), "/rubies/4.0.9/bin/ruby".to_string())]),
+        );
+        let restored: DepsState = toml::from_str(&toml::to_string(&state).unwrap()).unwrap();
+        assert_eq!(
+            restored.get_runtimes("bundler").unwrap()["ruby"],
+            "/rubies/4.0.9/bin/ruby"
+        );
+        assert!(restored.get_runtimes("npm").is_none());
     }
 
     #[test]

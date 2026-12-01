@@ -19,6 +19,7 @@ pub(crate) mod deps_ordering;
 mod engine;
 pub(crate) mod providers;
 mod rule;
+pub(crate) mod runtimes;
 pub(crate) mod state;
 
 /// Result of a freshness check for a deps provider
@@ -240,6 +241,18 @@ pub trait DepsProvider: Debug + Send + Sync {
     /// after `uv sync` triggers a re-run, but a project that never had `.venv`
     /// doesn't re-run on every invocation.
     fn optional_outputs(&self) -> Vec<PathBuf> {
+        vec![]
+    }
+
+    /// Executables whose resolved location is part of this provider's freshness.
+    ///
+    /// Used by providers whose installs belong to one interpreter, e.g. gems
+    /// that bundler builds for one Ruby ABI. The engine records which binary
+    /// each name resolves to on the provider's PATH after a successful run and
+    /// reports the provider stale when it resolves to a different one, however
+    /// that runtime was selected (`mise.toml`, `.tool-versions`,
+    /// `.ruby-version`, `MISE_RUBY_VERSION`, ...).
+    fn runtimes(&self) -> Vec<&'static str> {
         vec![]
     }
 
