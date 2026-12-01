@@ -1014,12 +1014,18 @@ fn build(
             .and_then(toml::Value::as_table)
             .map(|env| env.keys().cloned().collect())
             .unwrap_or_default();
+        let runtime_env = table
+            .get("env")
+            .and_then(|env| env.get(container::RUNTIME_ENV))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
         let built = container.build(container::Context {
             name,
             root: &root,
             namespace: &namespace,
             claim,
             env,
+            runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
         container::render_probes(name, &mut table, &built.probe_vars)?;

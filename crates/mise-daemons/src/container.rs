@@ -395,6 +395,9 @@ pub struct Context<'a> {
     /// Names of the variables the daemon's `env` sets; they are passed through
     /// to the container by name so values stay out of the command line.
     pub env: Vec<String>,
+    /// What the daemon's `env` sets [`RUNTIME_ENV`] to, which overrides the
+    /// runtime for the container's supervisor and so for its probes.
+    pub runtime_env: Option<String>,
     /// Where `data_mount` is stored when `data_dir` is not set.
     pub default_data_dir: PathBuf,
 }
@@ -431,6 +434,7 @@ impl Decl {
             namespace,
             claim,
             env,
+            runtime_env,
             default_data_dir,
         } = cx;
         let container = container_name(namespace, name);
@@ -557,6 +561,8 @@ impl Decl {
             args.push("-v".to_string());
             args.push(mount.clone());
         }
+        // Flags above are ours; what follows is the user's, and never a flag with a value.
+        let ours = args.len();
         args.extend(self.runtime_args.iter().cloned());
         args.push(self.image.clone());
         if cfg!(windows) {
@@ -571,14 +577,19 @@ impl Decl {
             };
             return Ok(Built {
                 run: launch.command_line(&mise_util::env::MISE_BIN.to_string_lossy())?,
-                probe_vars: probe_vars(&container, self.runtime.probe_program(), claim, &named),
+                probe_vars: probe_vars(
+                    &container,
+                    self.runtime.probe_program(runtime_env),
+                    claim,
+                    &named,
+                ),
                 ports: named,
                 data_dir,
             });
         }
         let mut run = vec!["\"$rt\" run --rm --name \"$name\"".to_string()];
         // Flags and their values are shell words; only the values can need quotes.
-        let mut words = args.iter();
+        let mut words = args[..ours].iter();
         while let Some(word) = words.next() {
             match word.as_str() {
                 "--label" | "-v" => run.push(format!("{word} {}", quote(words.next().unwrap()))),
@@ -586,6 +597,7 @@ impl Decl {
                 _ => run.push(quote(word)),
             }
         }
+        run.extend(args[ours..].iter().map(quote));
         match &self.command {
             Some(Command::Line(line)) => run.push(line.clone()),
             Some(Command::Argv(argv)) => run.extend(argv.iter().map(quote)),
@@ -650,9 +662,9 @@ impl Runtime {
     /// [`RUNTIME_ENV`] when set, otherwise the first candidate on PATH, by name.
     /// The probe runs with the same PATH, and a name keeps it free of the spaces
     /// in a path such as `C:\Program Files\WSL\wslc.exe`, which cmd would split.
-    fn probe_program(self) -> String {
-        let program = std::env::var(RUNTIME_ENV)
-            .ok()
+    fn probe_program(self, daemon_env: Option<String>) -> String {
+        let program = daemon_env
+            .or_else(|| std::env::var(RUNTIME_ENV).ok())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| {
                 let candidates = self.candidates();
@@ -980,6 +992,7 @@ mod tests {
             namespace: "proj-abc",
             claim,
             env: vec![],
+            runtime_env: None,
             default_data_dir: PathBuf::from("/state/data/db"),
         }
     }
@@ -1036,6 +1049,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn publishes_on_loopback_only() {
         let root = Path::new("/work/proj");
         let built = decl("image = \"postgres:18\"")
@@ -1053,6 +1067,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn container_port_defaults_to_the_base_of_an_auto_port() {
         let root = Path::new("/work/proj");
         let claim = PortClaim {
@@ -1075,6 +1090,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn named_ports_follow_the_primary_slot() {
         let root = Path::new("/work/proj");
         let claim = PortClaim {
@@ -1137,6 +1153,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_name_carries_the_checkout_identity() {
         let readable = container_name("proj-abc", "db");
         assert!(readable.starts_with("mise-proj-abc-db-"), "{readable}");
@@ -1156,6 +1173,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn stale_containers_are_removed_and_stop_is_forwarded() {
         let built = decl("image = \"x\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -1210,6 +1228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn env_is_passed_by_name_so_values_stay_out_of_the_command() {
         let mut context = cx(Path::new("/work/proj"), None);
         context.env = vec!["POSTGRES_PASSWORD".into()];
@@ -1221,6 +1240,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn command_is_shell_text_or_an_argv() {
         let line = decl("image = \"x\"\ncommand = \"start --insecure\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -1242,6 +1262,24 @@ mod tests {
     }
 
     #[test]
+    fn runtime_args_are_passed_whole() {
+        let built = decl("image = \"x\"\nruntime_args = [\"-e\", \"GREETING=hello world\"]")
+            .build(cx(Path::new("/work/proj"), None))
+            .unwrap();
+        // The script keeps the value one word; on Windows it is one argument.
+        if cfg!(windows) {
+            assert!(built.run.contains("GREETING=hello world"), "{}", built.run);
+        } else {
+            assert!(
+                built.run.contains(" '-e' 'GREETING=hello world' 'x'"),
+                "{}",
+                built.run
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn runtime_args_come_before_the_image() {
         let built = decl("image = \"x\"\nruntime_args = [\"--shm-size=1g\"]")
             .build(cx(Path::new("/work/proj"), None))
@@ -1251,6 +1289,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_runtime_can_be_picked_or_overridden() {
         let auto = decl("image = \"x\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -1350,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn probes_see_the_container_runtime_and_ports() {
         let built = decl("image = \"x\"\nports.http = 8080")
             .build(cx(Path::new("/work/proj"), Some(PortClaim::fixed(5432))))
