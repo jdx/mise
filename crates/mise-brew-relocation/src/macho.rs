@@ -199,13 +199,13 @@ pub(super) fn patch(content: &mut [u8], replacements: &[Replacement], path: &Pat
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tests::test_replacements;
 
     /// build a minimal 64-bit Mach-O: header + LC_SEGMENT_64 (one section)
     /// + LC_LOAD_DYLIB with the given name, then data at `data_off`
-    fn fake_macho(dylib_name: &[u8], pad: usize, data_off: u32) -> Vec<u8> {
+    pub(crate) fn fake_macho(dylib_name: &[u8], pad: usize, data_off: u32) -> Vec<u8> {
         let mut lc_dylib = vec![];
         lc_dylib.extend_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
         let str_off = 24u32;
@@ -239,7 +239,7 @@ mod tests {
         out
     }
 
-    fn find_dylib_name(buf: &[u8]) -> Vec<u8> {
+    pub(crate) fn find_dylib_name(buf: &[u8]) -> Vec<u8> {
         // second load command starts after the 152-byte segment command
         let lc = HEADER_SIZE_64 + 152;
         let str_off = lc + u32_at(buf, lc + 8) as usize;

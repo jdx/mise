@@ -12,11 +12,13 @@ pub(super) fn relocate_keg(
     keg: &Path,
     formula_name: &str,
     skip_linkage: bool,
+    changed_files: Option<&[PathBuf]>,
 ) -> Result<RelocationReport> {
     mise_brew_relocation::relocate_keg(
         keg,
         formula_name,
         skip_linkage,
+        changed_files,
         &super::prefix::prefix(),
         &super::prefix::repository(),
     )

@@ -6,6 +6,9 @@
 //!   @@HOMEBREW_PREFIX@@ (19) -> /opt/homebrew (13)
 //!   @@HOMEBREW_CELLAR@@ (19) -> /opt/homebrew/Cellar (20)
 //!
+//! Like brew, placeholders are replaced only in the files the bottle's receipt
+//! lists in `changed_files` (every text file when it has no list).
+//!
 //! Text files get plain string replacement. For shebang executables with binary
 //! payloads, such as zipapps, only the shebang is replaced so offsets and
 //! checksums in the payload remain intact. Mach-O binaries get in-place C-string
@@ -22,7 +25,7 @@ mod macho;
 
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use eyre::{WrapErr, bail};
 
@@ -197,13 +200,43 @@ fn replace_in_binary(
     Ok(changed)
 }
 
-/// Walk a poured keg and replace placeholders. `skip_linkage` leaves binary
-/// linkage untouched while still relocating text files, matching Homebrew's
-/// handling of `:any_skip_relocation` bottles.
+/// A `changed_files` entry as a path inside the keg, cleaned the way brew's
+/// `Keg#keg_files` cleans it. An absolute entry, or one that climbs out of the
+/// keg, names no file of the keg and is dropped.
+fn keg_relative(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// Walk a poured keg and replace placeholders, like brew's
+/// `Keg#replace_placeholders_with_locations`.
+///
+/// `changed_files` is the bottle receipt's list of the files, relative to the
+/// keg, in which bottling put placeholders. Only those files get their
+/// placeholders replaced: another file can hold the placeholder text for its
+/// own reasons (mise's own binary does) and is left alone. `None`, for a
+/// bottle whose receipt has no such list, replaces placeholders in every text
+/// file, as brew does then. Binary linkage (Mach-O load commands, the ELF
+/// interpreter and rpath) is relocated in every binary that needs it unless
+/// `skip_linkage` is set, matching Homebrew's handling of
+/// `:any_skip_relocation` bottles.
 pub fn relocate_keg(
     keg: &Path,
     formula_name: &str,
     skip_linkage: bool,
+    changed_files: Option<&[PathBuf]>,
     prefix: &Path,
     repository: &Path,
 ) -> Result<RelocationReport> {
@@ -211,6 +244,7 @@ pub fn relocate_keg(
         keg,
         formula_name,
         skip_linkage,
+        changed_files,
         prefix,
         &standard_replacements(prefix, repository),
     )
@@ -220,6 +254,7 @@ fn relocate_keg_with_replacements(
     keg: &Path,
     formula_name: &str,
     skip_linkage: bool,
+    changed_files: Option<&[PathBuf]>,
     prefix: &Path,
     replacements: &[Replacement],
 ) -> Result<RelocationReport> {
@@ -227,6 +262,8 @@ fn relocate_keg_with_replacements(
     // brew never patches glibc's own files — rewriting the dynamic linker
     // breaks it (extend/os/linux/keg_relocate.rb)
     let patch_elf = formula_name != "glibc" && !formula_name.starts_with("glibc@");
+    let listed: Option<HashSet<PathBuf>> =
+        changed_files.map(|files| files.iter().filter_map(|f| keg_relative(f)).collect());
     let mut report = RelocationReport::default();
     let mut changed_macho_inodes = HashSet::new();
     for entry in walkdir::WalkDir::new(keg).follow_links(false) {
@@ -243,6 +280,13 @@ fn relocate_keg_with_replacements(
             report.changed_files.push(path.to_path_buf());
             continue;
         }
+        let is_listed = listed
+            .as_ref()
+            .map(|set| path.strip_prefix(keg).is_ok_and(|rel| set.contains(rel)));
+        // an unlisted file can only need its linkage relocated
+        if skip_linkage && is_listed == Some(false) {
+            continue;
+        }
         let content =
             std::fs::read(path).wrap_err_with(|| format!("failed read: {}", path.display()))?;
         if !contains_any_placeholder(&content, replacements) {
@@ -251,7 +295,14 @@ fn relocate_keg_with_replacements(
         let macho = is_macho(&content);
         let elf = cfg!(target_os = "linux") && elf::is_elf(&content);
         let shebang_end = text_executable_shebang_end(&content);
-        if skip_linkage && (macho || elf || (content.contains(&0) && shebang_end.is_none())) {
+        // Non-ELF files containing NUL bytes are treated as binaries unless
+        // their shebang makes them text executables (for example zipapps).
+        let binary = macho || elf || (content.contains(&0) && shebang_end.is_none());
+        // brew replaces placeholders in the files the receipt lists, or with
+        // no list in every text file; never in a binary it was not told to
+        let relocate_strings = is_listed.unwrap_or(!binary);
+        let relocate_linkage = !skip_linkage && (macho || (elf && patch_elf));
+        if !relocate_strings && !relocate_linkage {
             continue;
         }
         let perms = metadata.permissions();
@@ -262,38 +313,25 @@ fn relocate_keg_with_replacements(
             std::os::unix::fs::PermissionsExt::mode(&perms) | 0o200,
         );
         std::fs::set_permissions(path, writable)?;
-        if macho || (!elf && content.contains(&0) && shebang_end.is_none()) {
-            // Non-ELF files containing NUL bytes are treated as binaries unless
-            // their shebang makes them text executables (for example zipapps).
+        let mut content = content;
+        let changed = if elf {
+            // Linux: patch the ELF interpreter and rpath, like brew's
+            // relocate_dynamic_linkage. Other strings inside ELF binaries are
+            // left alone, even in a listed one: patching the linkage abandons
+            // placeholder copies in the old string tables, which nothing
+            // references and which need not fit their replacement.
+            relocate_linkage && elf::patch(&mut content, &elf_opts, path)?
+        } else if binary {
             // Binary replacement cannot shift offsets. Mach-O load commands
             // first: proper rewriting that can grow a command when the
-            // replacement is longer; then the generic in-place pass for
-            // strings in data sections.
-            let mut content = content;
-            let mut changed = macho && macho::patch(&mut content, replacements, path)?;
-            changed |= replace_in_binary(&mut content, replacements, path)?;
-            if changed {
-                std::fs::write(path, &content)
-                    .wrap_err_with(|| format!("failed write: {}", path.display()))?;
-                if macho {
-                    changed_macho_inodes.insert(inode);
-                    report.changed_machos.push(path.to_path_buf());
-                }
-                report.changed_files.push(path.to_path_buf());
+            // replacement is longer; then, in a listed file, the generic
+            // in-place pass for strings in data sections.
+            let mut changed =
+                macho && relocate_linkage && macho::patch(&mut content, replacements, path)?;
+            if relocate_strings {
+                changed |= replace_in_binary(&mut content, replacements, path)?;
             }
-        } else if elf {
-            // Linux: patch the ELF interpreter and rpath, like brew's
-            // relocate_dynamic_linkage. brew does not rewrite other strings
-            // inside ELF binaries at pour time and neither do we — leftover
-            // placeholder copies in abandoned string tables are unreferenced.
-            if patch_elf {
-                let mut content = content;
-                if elf::patch(&mut content, &elf_opts, path)? {
-                    std::fs::write(path, &content)
-                        .wrap_err_with(|| format!("failed write: {}", path.display()))?;
-                    report.changed_files.push(path.to_path_buf());
-                }
-            }
+            changed
         } else {
             let new_content = if content.contains(&0) {
                 // A valid shebang is the only way a NUL-backed file reaches
@@ -302,11 +340,18 @@ fn relocate_keg_with_replacements(
             } else {
                 replace_text(&content, replacements)
             };
-            if new_content != content {
-                std::fs::write(path, &new_content)
-                    .wrap_err_with(|| format!("failed write: {}", path.display()))?;
-                report.changed_files.push(path.to_path_buf());
+            let changed = new_content != content;
+            content = new_content;
+            changed
+        };
+        if changed {
+            std::fs::write(path, &content)
+                .wrap_err_with(|| format!("failed write: {}", path.display()))?;
+            if macho {
+                changed_macho_inodes.insert(inode);
+                report.changed_machos.push(path.to_path_buf());
             }
+            report.changed_files.push(path.to_path_buf());
         }
         std::fs::set_permissions(path, perms)?;
     }

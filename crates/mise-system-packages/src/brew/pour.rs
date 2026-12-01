@@ -511,8 +511,15 @@ pub(super) fn prepare_bottle(
     let skip_linkage = bottle.cellar == ":any_skip_relocation"
         && (cfg!(target_os = "macos")
             || bottled_by_homebrew_at_least(&prepared.staged_keg, (5, 1, 15)));
+    let changed_files = bottle_changed_files(&prepared.staged_keg)
+        .wrap_err_with(|| format!("failed to read the bottle receipt for {name}"))?;
     pr.set_message("relocate".to_string());
-    let report = relocate::relocate_keg(&prepared.staged_keg, name, skip_linkage)?;
+    let report = relocate::relocate_keg(
+        &prepared.staged_keg,
+        name,
+        skip_linkage,
+        changed_files.as_deref(),
+    )?;
     // arm64 macOS kills binaries whose signature doesn't match; Linux ELF
     // files have no signatures to fix
     if cfg!(target_os = "macos") && !report.changed_machos.is_empty() {
@@ -811,6 +818,32 @@ fn bottled_by_homebrew_at_least(keg: &Path, min: (u64, u64, u64)) -> bool {
         parts.next().unwrap_or(0),
     );
     v >= min
+}
+
+/// The files the bottle's receipt (brew's tab) lists in `changed_files`: the
+/// ones bottling put placeholders in, and so the only ones whose placeholders
+/// brew replaces when it pours the bottle. `None` when the bottle ships no
+/// receipt, a blank one, or one without the list; brew then replaces
+/// placeholders in every text file. Like brew, a receipt that is not valid
+/// JSON is an error. Only a regular file is read: a shipped link can name a
+/// device or a fifo.
+fn bottle_changed_files(keg: &Path) -> Result<Option<Vec<PathBuf>>> {
+    #[derive(serde::Deserialize)]
+    struct BottleReceipt {
+        #[serde(default)]
+        changed_files: Option<Vec<PathBuf>>,
+    }
+    let receipt = keg.join("INSTALL_RECEIPT.json");
+    if !receipt.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let content = mise_util::file::read_to_string(&receipt)?;
+    if content.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: BottleReceipt = serde_json::from_str(&content)
+        .wrap_err_with(|| format!("cannot parse {}", receipt.display()))?;
+    Ok(parsed.changed_files)
 }
 
 /// brew-compatible INSTALL_RECEIPT.json so a later-installed real Homebrew
@@ -1436,6 +1469,45 @@ mod tests {
         mise_util::file::remove_all(keg.join("INSTALL_RECEIPT.json"))?;
         mise_util::file::copy(&real, keg.join("INSTALL_RECEIPT.json"))?;
         assert!(bottled_by_homebrew_at_least(&keg, (5, 1, 15)));
+        Ok(())
+    }
+
+    /// the receipt's `changed_files` decides what relocation touches; like
+    /// brew's tab, no receipt, a blank one, or a null or absent list means
+    /// none, and a receipt that is not JSON is an error
+    #[test]
+    fn test_bottle_changed_files() -> Result<()> {
+        let (_tmp, root) = canonical_tempdir()?;
+        let keg = root.join("keg");
+        mise_util::file::create_dir_all(&keg)?;
+        let receipt = keg.join("INSTALL_RECEIPT.json");
+        assert_eq!(bottle_changed_files(&keg)?, None);
+        for (content, expected) in [
+            ("", None),
+            (" \n", None),
+            ("{}", None),
+            (r#"{"changed_files":null}"#, None),
+            (r#"{"changed_files":[]}"#, Some(vec![])),
+            (
+                r#"{"homebrew_version":"5.1.15","changed_files":["share/fish/vendor_conf.d/mise-activate.fish","share/man/man1/mise.1"]}"#,
+                Some(vec![
+                    PathBuf::from("share/fish/vendor_conf.d/mise-activate.fish"),
+                    PathBuf::from("share/man/man1/mise.1"),
+                ]),
+            ),
+        ] {
+            mise_util::file::write(&receipt, content)?;
+            assert_eq!(bottle_changed_files(&keg)?, expected, "{content}");
+        }
+        mise_util::file::write(&receipt, "not json")?;
+        assert!(bottle_changed_files(&keg).is_err());
+
+        // a shipped link is not followed
+        let real = root.join("real.json");
+        mise_util::file::write(&real, r#"{"changed_files":[]}"#)?;
+        mise_util::file::remove_all(&receipt)?;
+        symlink(&real, &receipt)?;
+        assert_eq!(bottle_changed_files(&keg)?, None);
         Ok(())
     }
 
