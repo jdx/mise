@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 
+# cmd/worker imports lib through the workspace without a require, so its edge
+# comes from an override.
 cat <<'EOF' >mise.toml
 monorepo_root = true
 
-[monorepo.projects."go:example.com/acme/api"]
+[monorepo.projects."go:example.com/acme/worker"]
 depends_add = ["go:example.com/acme/lib"]
 EOF
 
@@ -12,18 +14,30 @@ go 1.25
 
 use (
   ./cmd/api
+  ./cmd/worker
   ./lib
 )
 EOF
 
-mkdir -p cmd/api lib
+mkdir -p cmd/api cmd/worker lib
 
 cat <<'EOF' >cmd/api/go.mod
 module example.com/acme/api
 
 go 1.25
 
-require example.com/acme/lib v0.0.0
+require (
+	github.com/external/thing v1.0.0
+	example.com/acme/lib v0.0.0 // indirect
+)
+
+replace example.com/acme/lib => ../../lib
+EOF
+
+cat <<'EOF' >cmd/worker/go.mod
+module example.com/acme/worker
+
+go 1.25
 EOF
 
 cat <<'EOF' >lib/go.mod
@@ -36,6 +50,7 @@ assert_contains "mise tasks graph" "go:example.com/acme/api"
 assert_contains "mise tasks graph" "cmd/api"
 assert_contains "mise tasks graph" '"workspace_source":"go.mod"'
 assert_contains "mise tasks graph --explain" "Project: go:example.com/acme/api"
+assert_contains "mise tasks graph --explain" "go:example.com/acme/lib — go (cmd/api/go.mod)"
 assert_contains "mise tasks graph --explain" "go:example.com/acme/lib — configuration"
 
 assert_json "mise tasks graph --json | jq '.projects | map({id, root, dependencies})'" '[
@@ -50,6 +65,13 @@ assert_json "mise tasks graph --json | jq '.projects | map({id, root, dependenci
     "id": "go:example.com/acme/lib",
     "root": "lib",
     "dependencies": []
+  },
+  {
+    "id": "go:example.com/acme/worker",
+    "root": "cmd/worker",
+    "dependencies": [
+      "go:example.com/acme/lib"
+    ]
   }
 ]'
 

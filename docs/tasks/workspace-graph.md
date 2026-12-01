@@ -55,7 +55,7 @@ carry field-level provenance, so other tools can tell, for example, a
 | -------- | ----------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | Cargo    | A `[workspace]` table in the root `Cargo.toml`                    | `cargo:<package.name>`         | `path` dependencies, including `workspace = true` declarations                                                  |
 | uv       | A `[tool.uv.workspace]` table in the root `pyproject.toml`        | `uv:<normalized project.name>` | `[tool.uv.sources]` entries with `workspace = true` or a `path`                                                 |
-| Go       | `use` directives in the root `go.work`                            | `go:<module path>`             | None; add them with [project overrides](#project-overrides)                                                     |
+| Go       | `use` directives in the root `go.work`                            | `go:<module path>`             | `require` directives that name another module listed in `go.work`                                               |
 | Gradle   | `include` directives in the root `settings.gradle(.kts)`          | `gradle:<project path>`        | `project(":x")` references in `dependencies {}` blocks                                                          |
 | Node.js  | `pnpm-workspace.yaml`, or `workspaces` in the root `package.json` | `node:<package name>`          | `dependencies`, `devDependencies`, `optionalDependencies`, and `peerDependencies` that name a workspace package |
 
@@ -114,9 +114,13 @@ must contain a `go.mod` with a `module` directive. Modules outside the monorepo
 root are ignored, because project roots in the graph are always relative to the
 repository.
 
-mise does not infer edges from `require` or `replace`. Those directives describe
-module selection, not necessarily the build relationships a task graph needs.
-Add the edges that matter with an override:
+A module depends on another workspace module when its `go.mod` has a `require`
+for that module's path, whether as a single `require` line or inside a
+`require ( ... )` block. An `// indirect` requirement still adds the edge, and
+no `replace` is needed. Requirements of modules outside `go.work` add no edges.
+
+In workspace mode a module can import another workspace module without a
+`require`, so `go.mod` cannot show every edge. Add those with an override:
 
 ```toml
 [monorepo.projects."go:example.com/acme/api"]
