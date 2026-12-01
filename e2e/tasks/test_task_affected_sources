@@ -12,6 +12,7 @@ EOF
 cat <<'EOF' >mise.toml
 [tasks."test:unit"]
 sources = ["src/**", "!src/**/*.snap"]
+depends = ["compile"]
 run = 'echo unit >> "$AFFECTED_LOG"'
 
 [tasks."test:docs"]
@@ -20,6 +21,9 @@ run = 'echo docs >> "$AFFECTED_LOG"'
 
 [tasks."test:smoke"]
 run = 'echo smoke >> "$AFFECTED_LOG"'
+
+[tasks.compile]
+run = "true"
 
 [tasks."test:shared"]
 dir = "app"
@@ -48,11 +52,13 @@ assert_json "mise run --affected --affected-json 'test:*'" '{
   "tasks": [
     {
       "name": "test:smoke",
-      "reasons": [{ "type": "no-sources" }]
+      "reasons": [{ "type": "no-sources" }],
+      "dependencies": []
     },
     {
       "name": "test:unit",
-      "reasons": [{ "type": "changed-source", "path": "src/lib.rs" }]
+      "reasons": [{ "type": "changed-source", "path": "src/lib.rs" }],
+      "dependencies": [{ "name": "compile" }]
     }
   ]
 }'
