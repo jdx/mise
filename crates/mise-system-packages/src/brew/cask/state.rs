@@ -858,14 +858,18 @@ pub(super) fn cask_directory_digest(root: &Path) -> Result<String> {
                 })
             })
             .collect::<Vec<_>>();
-        handles
+        // Join every worker before looking at any result, so an early error
+        // does not leave a later worker to be joined (and re-panicked) by the
+        // scope itself.
+        let joined = handles
             .into_iter()
             .map(|handle| {
                 handle
                     .join()
                     .unwrap_or_else(|_| bail!("brew-cask: fingerprint thread panicked"))
             })
-            .collect::<Result<Vec<_>>>()
+            .collect::<Vec<_>>();
+        joined.into_iter().collect::<Result<Vec<_>>>()
     })?;
     let mut digest = Sha256::new();
     for (relative, entry) in measured.into_iter().flatten() {
