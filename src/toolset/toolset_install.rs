@@ -98,17 +98,21 @@ impl Toolset {
             .is_some())
     }
 
-    /// A lazy tool's dependencies are commonly lazy themselves, so nothing else
-    /// installs them and the provider alone fails its dependency preflight. A shim is a
-    /// typed command, so a dependency is installed as [`may_install_unasked`] allows one for
-    /// a shim: under a task hook, only one that a trusted config asks for.
-    async fn lazy_install_requests(
+    /// `requests` plus the missing configured tools they depend on, transitively.
+    ///
+    /// A dependency is commonly lazy itself (a lazy npm tool and a lazy `node`), so
+    /// nothing else installs it and the dependent alone fails its dependency preflight.
+    /// The command being run is the consent to install what it needs, so a dependency
+    /// is installed as [`may_install_unasked`] allows one for that command (`typed`): for
+    /// a shim under a task hook, or the command-not-found handler, only one that a
+    /// trusted config asks for.
+    async fn with_missing_install_dependencies(
         &self,
         config: &Arc<Config>,
-        tv: &ToolVersion,
+        mut requests: Vec<ToolRequest>,
+        typed: bool,
     ) -> Vec<ToolRequest> {
         let missing = self.list_missing_versions_for_install(config).await;
-        let mut requests = vec![tv.request.clone()];
         let mut next = 0;
         while next < requests.len() {
             let declarations = install_dependency_declarations(&requests[next]);
@@ -117,7 +121,7 @@ impl Toolset {
                 // Keyed on the request, not the backend: the preflight requires every
                 // configured version of a dependency, not just the first one.
                 if declarations.matches(candidate.ba())
-                    && may_install_unasked(candidate, true)
+                    && may_install_unasked(candidate, typed)
                     && !requests.contains(&candidate.request)
                 {
                     requests.push(candidate.request.clone());
@@ -156,7 +160,9 @@ impl Toolset {
             },
             ..Default::default()
         };
-        let requests = self.lazy_install_requests(config, &tv).await;
+        let requests = self
+            .with_missing_install_dependencies(config, vec![tv.request.clone()], true)
+            .await;
         let installed = self
             .install_all_versions(config, requests, &install_options)
             .await
@@ -1171,9 +1177,17 @@ impl Toolset {
                 .map(|tv| tv.request)
                 .collect_vec();
             if !versions.is_empty() {
+                // The provider fails its dependency preflight unless the configured tools
+                // it depends on are installed as well, and those are commonly lazy (#16292).
                 let versions = self
-                    .install_all_versions(config, versions.clone(), &InstallOptions::default())
+                    .with_missing_install_dependencies(config, versions, typed)
+                    .await;
+                let mut versions = self
+                    .install_all_versions(config, versions, &InstallOptions::default())
                     .await?;
+                // Callers take the first installed version that has the bin, which has to
+                // be the provider rather than a dependency that happens to ship one too.
+                versions.sort_by_key(|tv| tv.ba() != &**plugin.ba());
                 if !versions.is_empty() {
                     let ts = config
                         .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
@@ -1186,7 +1200,7 @@ impl Toolset {
                     )
                     .await?;
                 }
-                for tv in &versions {
+                for tv in versions.iter().filter(|tv| tv.ba() == &**plugin.ba()) {
                     let backend = tv.backend()?;
                     if backend.which(config, tv, bin_name).await?.is_some() {
                         return Ok(Some(versions));
