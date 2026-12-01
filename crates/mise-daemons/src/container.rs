@@ -48,7 +48,8 @@ pub fn stop_signal() -> toml::Value {
 /// or to pick Docker, Podman or wslc without editing the project's `mise.toml`.
 /// A probe variable only on Windows: the runtime as `sh` reads it, for the script of
 /// an argv probe, where `runtime` is quoted for cmd.
-const RUNTIME_FOR_SH: &str = "runtime_for_sh";
+// Not a word character, so no `{{ name }}` template or port name can collide with it.
+const RUNTIME_FOR_SH: &str = "@runtime_for_sh";
 
 pub const RUNTIME_ENV: &str = "MISE_CONTAINER_RUNTIME";
 
@@ -906,7 +907,13 @@ fn has_drive(path: &str) -> bool {
 /// shell evaluates. `-c` can be bundled with other short options (`-ec`) or follow
 /// them (`-eu -c`).
 fn shell_script_index(args: &[&str]) -> Option<usize> {
-    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    // A Windows path uses `\\` even when this code is compiled elsewhere.
+    let program = args
+        .first()?
+        .rsplit(['/', '\\'])
+        .next()?
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
     if !matches!(program, "sh" | "bash" | "zsh" | "dash") {
         return None;
     }
@@ -1315,6 +1322,29 @@ mod tests {
             .unwrap();
         assert!(wslc.run.contains("${MISE_CONTAINER_RUNTIME:-wslc}"));
         assert!(wslc.run.contains("wslc runs only on Windows"));
+    }
+
+    #[test]
+    fn shell_script_index_accepts_windows_executable_names() {
+        assert_eq!(shell_script_index(&["sh.exe", "-c", "x"]), Some(2));
+        assert_eq!(
+            shell_script_index(&["C:\\Git\\BASH.EXE", "-c", "x"]),
+            Some(2)
+        );
+        assert_eq!(shell_script_index(&["python.exe", "-c", "x"]), None);
+    }
+
+    #[test]
+    fn a_port_named_runtime_for_sh_does_not_shadow_the_runtime() {
+        let mut vars = IndexMap::new();
+        vars.insert("runtime".to_string(), "docker".to_string());
+        vars.insert("runtime_for_sh".to_string(), "8080".to_string());
+        let mut table: toml::Table = toml::from_str(
+            "ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} ps {{ runtime_for_sh }}\"]",
+        )
+        .unwrap();
+        render_probes("db", &mut table, &vars).unwrap();
+        assert_eq!(table["ready_cmd"][2].as_str().unwrap(), "docker ps 8080");
     }
 
     #[test]
