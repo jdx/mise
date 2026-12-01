@@ -394,7 +394,8 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                             // arrives here, so it is kept as degraded
                             // coverage until the watches are reinstalled
                             if !err.paths.is_empty() {
-                                let message = format!("part of the watch could not be set up: {err}; reconciliation still saves it");
+                                let paths = err.paths.iter().map(|p| display_path(p)).collect::<Vec<_>>().join(", ");
+                                let message = format!("{PARTIAL_WATCH}{paths}: {err}; reconciliation still saves it");
                                 if !capture.health.watcher.degraded.contains(&message) {
                                     capture.health.watcher.degraded.push(message);
                                     health_changed = true;
@@ -1469,6 +1470,10 @@ fn reinstall(
     install(debouncer, &[], wanted, capture)
 }
 
+/// Opens the degraded-coverage message for a recursive watch that was
+/// installed for its root but missed paths below it.
+const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
+
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     installed: &[Anchor],
@@ -1476,10 +1481,21 @@ fn install(
     capture: &mut Capture,
 ) -> Result<Vec<Anchor>> {
     let mut current: Vec<Anchor> = vec![];
-    capture.health.watcher.degraded.clear();
+    // a retained anchor is not watched again, so a subdirectory it failed to
+    // register stays unwatched: its warning has to outlive this install
+    let previous = std::mem::take(&mut capture.health.watcher.degraded);
     for anchor in installed {
         if wanted.contains(anchor) {
             current.push(anchor.clone());
+            let root = display_path(&anchor.path);
+            for message in &previous {
+                if message.starts_with(PARTIAL_WATCH)
+                    && message.contains(&root)
+                    && !capture.health.watcher.degraded.contains(message)
+                {
+                    capture.health.watcher.degraded.push(message.clone());
+                }
+            }
         } else if let Err(err) = debouncer.unwatch(&anchor.path) {
             debug!("history watch: unwatch {}: {err}", anchor.path.display());
         }
