@@ -666,7 +666,7 @@ impl Runtime {
     /// The probe runs with the same PATH, and a name keeps it free of the spaces
     /// in a path such as `C:\Program Files\WSL\wslc.exe`, which cmd would split.
     fn probe_program(self, daemon_env: Option<String>) -> String {
-        let program = daemon_env
+        daemon_env
             .or_else(|| std::env::var(RUNTIME_ENV).ok())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| {
@@ -676,8 +676,7 @@ impl Runtime {
                     .find(|name| which::which(name).is_ok())
                     .unwrap_or(&candidates[0])
                     .to_string()
-            });
-        program
+            })
     }
 }
 
