@@ -284,6 +284,23 @@ Affected tasks:
 `head` revisions, the affected `projects` with their roots and reasons, and the
 matched `tasks` with their project IDs.
 
+Each task also lists its `dependencies`: every task that running it also runs,
+through `depends` and `depends_post`, transitively, with the projects that own
+each one. A dependency can belong to a project that is not affected. A CI
+planner can use this to restore the caches a task needs, or to skip a job for a
+selected task that another selected task already runs. With `--skip-deps` the
+list is empty, since nothing else runs.
+
+```json
+{
+  "name": "//crates/app:build",
+  "projects": ["cargo:app"],
+  "dependencies": [
+    { "name": "//crates/other:prepare", "projects": ["cargo:other"] }
+  ]
+}
+```
+
 mise picks the revisions in this order:
 
 1. `--affected-base` and `--affected-head`.

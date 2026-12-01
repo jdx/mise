@@ -54,7 +54,11 @@ EOF
 cat <<'EOF' >>crates/other/mise.toml
 
 [tasks.prepare]
+depends = [":setup"]
 run = "echo other-prepare >> \"$AFFECTED_LOG\""
+
+[tasks.setup]
+run = "true"
 EOF
 echo initial >crates/core/global.txt
 
@@ -95,15 +99,28 @@ assert_json "mise run --affected --affected-json build" '{
   "tasks": [
     {
       "name": "//crates/app:build",
-      "projects": ["cargo:app"]
+      "projects": ["cargo:app"],
+      "dependencies": [
+        {
+          "name": "//crates/other:prepare",
+          "projects": ["cargo:other"]
+        },
+        {
+          "name": "//crates/other:setup",
+          "projects": ["cargo:other"]
+        }
+      ]
     },
     {
       "name": "//crates/core:build",
-      "projects": ["cargo:core"]
+      "projects": ["cargo:core"],
+      "dependencies": []
     }
   ]
 }'
 assert "test ! -e affected.log"
+# With --skip-deps, a task runs alone, so it lists no dependencies.
+assert_contains "mise run --affected --affected-json --skip-deps build | jq -c '[.tasks[].dependencies]'" "[[],[]]"
 output=$(mise run --affected --affected-explain --jobs 1 build)
 assert_contains "echo \"$output\"" "Affected projects (HEAD~1...HEAD):"
 assert_contains "echo \"$output\"" "changed path: crates/core/src/lib.rs"
