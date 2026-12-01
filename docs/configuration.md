@@ -718,6 +718,14 @@ are available immediately. `file://` URLs are Git repositories and are cloned.
 
 `[plugins]` replaces the `shorthands_file` setting (`MISE_SHORTHANDS_FILE`),
 which was removed in 2026.12.0: move its `shortname = "backend-or-url"` rows here.
+A row whose value starts with a plugin type moves that type to the key. A
+signed packslip source drops `vfox:` from the value, so
+`foo = "vfox:packslip:github.com/example/tool"` becomes:
+
+```toml
+[plugins]
+"vfox:foo" = "packslip:github.com/example/tool"
+```
 
 ### `include` {#include}
 
