@@ -67,7 +67,7 @@ impl CachePrune {
                             }
                         })
                         .collect(),
-                    None => cache::cache_dirs()?,
+                    None => cache::prune_dirs()?,
                 };
 
                 for p in cache_dirs {

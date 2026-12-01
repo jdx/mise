@@ -89,13 +89,33 @@ fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<Pa
 
 /// Adds an external task cache to the global cache roots without double-scanning
 /// task caches already stored beneath `MISE_CACHE_DIR`.
+///
+/// Clearing works from this list, so it goes by the paths as written: a root
+/// that only reaches the task cache through a link must still list it.
 fn cache_dirs_with_task_cache(task_cache_dir: PathBuf) -> Result<Vec<PathBuf>> {
     let cache_root = dirs::CACHE.absolutize()?.to_path_buf();
+    let task_cache_dir = task_cache_dir.absolutize()?.to_path_buf();
     let mut cache_dirs = vec![cache_root.clone()];
-    if task_cache_within(&cache_root, &task_cache_dir)?.is_none() {
-        cache_dirs.push(task_cache_dir.absolutize()?.to_path_buf());
+    if !task_cache_dir.starts_with(cache_root) {
+        cache_dirs.push(task_cache_dir);
     }
     Ok(cache_dirs)
+}
+
+/// The roots [`prune_cache_root`] is called on: [`cache_dirs`] without a task
+/// cache that a root already holds, by link or not, so it is pruned once.
+pub fn prune_dirs() -> Result<Vec<PathBuf>> {
+    prune_dirs_with_task_cache(cache_dirs()?, &crate::task::task_cache::task_cache_dir())
+}
+
+fn prune_dirs_with_task_cache(
+    mut dirs: Vec<PathBuf>,
+    task_cache_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    if dirs.len() > 1 && task_cache_within(&dirs[0], task_cache_dir)?.is_some() {
+        dirs.truncate(1);
+    }
+    Ok(dirs)
 }
 
 /// Opportunistically removes stale files from each active cache root.
@@ -113,7 +133,7 @@ pub fn auto_prune() -> Result<()> {
             return Ok(());
         }
     };
-    let cache_dirs = cache_dirs()?;
+    let cache_dirs = prune_dirs()?;
     let opts = PruneOptions {
         dry_run: false,
         verbose: false,
@@ -309,6 +329,30 @@ mod tests {
 
         assert!(used.exists());
         assert!(!unused.exists());
+    }
+
+    #[test]
+    fn prune_dirs_drop_a_task_cache_a_root_reaches_through_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        let task_cache_dir = real.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let link = tempfile::tempdir().unwrap().keep().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        #[cfg(not(unix))]
+        let link = real.path().to_path_buf();
+        let both = vec![link.clone(), task_cache_dir.clone()];
+
+        assert_eq!(
+            prune_dirs_with_task_cache(both, &task_cache_dir).unwrap(),
+            vec![link]
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let both = vec![real.path().to_path_buf(), elsewhere.path().to_path_buf()];
+        assert_eq!(
+            prune_dirs_with_task_cache(both.clone(), elsewhere.path()).unwrap(),
+            both
+        );
     }
 
     #[test]
