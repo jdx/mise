@@ -394,21 +394,25 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                             // arrives here, so it is kept as degraded
                             // coverage until the watches are reinstalled
                             if !err.paths.is_empty() {
-                                let paths = err.paths.iter().map(|p| display_path(p)).collect::<Vec<_>>().join(", ");
+                                let paths = err.paths.iter().map(display_path).collect::<Vec<_>>().join(", ");
                                 let recovery = if intervals.reconcile.is_some() {
                                     "reconciliation still saves it"
                                 } else {
                                     "changes there can be missed until the watches are reinstalled"
                                 };
                                 let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
-                                // the owner is the deepest installed recursive anchor above the path
+                                // the owner is the deepest installed anchor covering the path
                                 let owner = err
                                     .paths
                                     .iter()
                                     .filter_map(|path| {
                                         installed
                                             .iter()
-                                            .filter(|a| a.mode == Mode::Recursive && path.starts_with(&a.path))
+                                            .filter(|a| match a.mode {
+                                                Mode::Recursive => path.starts_with(&a.path),
+                                                // a flat watch owns only errors about its own root
+                                                Mode::Flat => *path == a.path,
+                                            })
                                             .max_by_key(|a| a.path.components().count())
                                     })
                                     .next();
