@@ -733,7 +733,25 @@ impl RubyPlugin {
                 else {
                     return Ok(None);
                 };
-                resolved
+                // Without a locked URL, the newest build may not be the one the lockfile
+                // pins by checksum. Look for the revision that is.
+                let locked_checksum = tv
+                    .lock_platforms
+                    .get(&self.get_platform_key())
+                    .filter(|pi| pi.url.is_none())
+                    .and_then(|pi| pi.checksum.clone());
+                match locked_checksum {
+                    Some(locked) if resolved.1.as_ref().is_some_and(|c| *c != locked) => self
+                        .find_precompiled_asset_by_checksum(
+                            &tv.version,
+                            &platform,
+                            &resolved.0,
+                            &locked,
+                        )
+                        .await
+                        .unwrap_or(resolved),
+                    _ => resolved,
+                }
             }
         };
 

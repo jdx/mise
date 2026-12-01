@@ -348,6 +348,49 @@ impl RubyPlugin {
         Ok(None)
     }
 
+    /// The older build revision of `version` whose archive has the checksum a lockfile
+    /// pinned without a URL, which safe mode does to a project lockfile. The newest build
+    /// is not the one pinned once a later revision is published, and the pinned archive
+    /// is still there. `newest_url` is the newest build's, naming the revision to start
+    /// below.
+    #[cfg(not(windows))]
+    pub(super) async fn find_precompiled_asset_by_checksum(
+        &self,
+        version: &str,
+        platform: &str,
+        newest_url: &str,
+        checksum: &str,
+    ) -> Option<(String, Option<String>)> {
+        let repo = &Settings::get().ruby.precompiled_url;
+        if repo.contains("://") {
+            return None;
+        }
+        let repo_url = format!("https://github.com/{repo}");
+        let newest = crate::backend::release_tag_from_download_url(newest_url, &repo_url)?;
+        let (_, Some(newest_revision)) = Self::split_build_revision_tag(&newest) else {
+            return None;
+        };
+        let use_versions_host = Self::use_versions_host_for_precompiled_source(repo);
+        let name = format!("ruby-{version}.{platform}.tar.gz");
+        for revision in (1..newest_revision).rev() {
+            let tag = format!("{version}-{revision}");
+            let Ok(release) =
+                github::get_release_with_versions_host(repo, &tag, use_versions_host).await
+            else {
+                continue;
+            };
+            if let Some(asset) = release
+                .assets
+                .iter()
+                .find(|a| a.name == name && a.digest.as_deref() == Some(checksum))
+            {
+                debug!("ruby {version} is pinned by checksum to build revision {tag}");
+                return Some((asset.browser_download_url.clone(), asset.digest.clone()));
+            }
+        }
+        None
+    }
+
     /// Resolve precompiled binary URL and checksum for a given version and platform
     pub(super) async fn resolve_precompiled_url(
         &self,
