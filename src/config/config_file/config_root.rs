@@ -11,8 +11,20 @@ use crate::env;
 static CONFIG_ROOT_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// [`linked_project`] for each absolute path asked about. Every config's trust root is judged
+/// through it, a dozen times or more for each config in one run of `hook-env`, and each answer
+/// stats every directory above the file. Cleared with [`CONFIG_ROOT_CACHE`], which the answer
+/// already depends on, whenever settings are reloaded.
+///
+/// An answer can go stale while the command runs, as when a directory is replaced by a link while
+/// `mise edit` waits for the editor, so a check that guards a write or a trust approval asks
+/// [`linked_project_uncached`] instead.
+static LINKED_PROJECT_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn reset() {
     CONFIG_ROOT_CACHE.lock().unwrap().clear();
+    LINKED_PROJECT_CACHE.lock().unwrap().clear();
 }
 
 /// The config file a template is being rendered for, made absolute but not
@@ -154,6 +166,25 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
 /// above that link (see [`link_left_through_parent_dir`]): making the path absolute drops the
 /// `..` by name, so the components left would name a file other than the one the system opens.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
+    // A relative path is resolved against the working directory, so only absolute ones are
+    // remembered.
+    if !path.is_absolute() {
+        return linked_project_uncached(path);
+    }
+    if let Some(cached) = LINKED_PROJECT_CACHE.lock().unwrap().get(path) {
+        return cached.clone();
+    }
+    let project = linked_project_uncached(path);
+    LINKED_PROJECT_CACHE
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), project.clone());
+    project
+}
+
+/// [`linked_project`], worked out afresh from the disk as it is now, for a check that guards a
+/// write or a trust approval.
+pub(crate) fn linked_project_uncached(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
@@ -255,8 +286,11 @@ fn is_project_script(path: &Path) -> bool {
         .file_name()
         .is_some_and(|name| !names_project_config(&name.to_string_lossy()))
         && !super::looks_like_config_file(path);
+    // `is_in_default_task_dir` comes first: it returns at once for the paths most configs have,
+    // with no task directory name above them, while `has_own_config_filename` walks and globs
+    // every directory above the file. Every config's trust root is judged here, many times a run.
     let task_in_task_dir =
-        || !crate::config::has_own_config_filename(path) && is_in_default_task_dir(path);
+        || is_in_default_task_dir(path) && !crate::config::has_own_config_filename(path);
     (named_as_script || task_in_task_dir())
         && ![&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
             .iter()
@@ -338,13 +372,15 @@ fn is_junction(_path: &Path) -> bool {
 /// A conf.d fragment is a candidate of its own: in a `.mise` directory with no `mise.toml`, the
 /// root of a `mise.toml` there would be `.mise` itself, and a `config.toml` there may be global
 /// config, so neither would see a `.mise` that links out of the project.
+///
+/// It guards a write, so each candidate is judged afresh ([`linked_project_uncached`]).
 pub(crate) fn linked_lockfile_project(lockfile: &Path) -> Option<PathBuf> {
     let conf_d_fragment = lockfile.with_file_name("conf.d").join("fragment.toml");
     ["mise.toml", "config.toml"]
         .into_iter()
         .map(|name| lockfile.with_file_name(name))
         .chain([conf_d_fragment])
-        .filter_map(|candidate| linked_project(&candidate))
+        .filter_map(|candidate| linked_project_uncached(&candidate))
         .min_by_key(|project| project.components().count())
 }
 
@@ -447,7 +483,7 @@ pub fn config_root(path: &Path) -> PathBuf {
 /// The project directory a config at `path` would belong to by how `path` is spelled, as if it
 /// were not global config: the directory that holds its `.config`, `.mise` or `mise` directory,
 /// or for a `conf.d` entry, the one that holds that `conf.d`'s config directory.
-pub(crate) fn spelled_project(path: &Path) -> PathBuf {
+pub fn spelled_project(path: &Path) -> PathBuf {
     let conf_d_owner = path
         .ancestors()
         .skip(1)
@@ -1187,6 +1223,29 @@ mod canonical_form_tests {
             assert_eq!(config_root(&probe), root);
             assert_eq!(nested_root_project(&probe).as_ref(), Some(&project));
             assert_eq!(linked_project(&probe), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spelled_project_tests {
+    use super::*;
+
+    #[test]
+    fn mise_dir_layouts_belong_to_the_parent() {
+        for (config, project) in [
+            ("/w/p/mise/config.toml", "/w/p"),
+            ("/w/p/.mise/config.toml", "/w/p"),
+            ("/w/p/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/config.toml", "/w/p"),
+            ("/w/tools/mise/mise.toml", "/w/tools/mise"),
+        ] {
+            assert_eq!(
+                spelled_project(Path::new(config)),
+                Path::new(project),
+                "{config}"
+            );
         }
     }
 }

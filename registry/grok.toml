@@ -9,16 +9,18 @@ full = "http:grok"
 
 [backends.options]
 bin = "grok"
-url = 'https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-{{ os() }}-{{ arch(x64="x86_64", arm64="aarch64") }}'
-version_list_url = "https://x.ai/cli/stable"
+# Grok Build 2.x is the unified build (agent-host), published to the cli/unified feed. Earlier
+# versions are the legacy CLI, which stays installable by exact version.
+url = '{% if (version | split(pat=".") | first | int(default=0)) >= 2 %}https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-{{ version }}-{{ os() }}-{{ arch(x64="x86_64", arm64="aarch64") }}.zst{% else %}https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-{{ os() }}-{{ arch(x64="x86_64", arm64="aarch64") }}{% endif %}'
+version_list_url = "https://x.ai/cli/unified/latest"
 
 [backends.options.platforms.windows-arm64]
 bin = "grok.exe"
-url = "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-windows-aarch64.exe"
+url = '{% if (version | split(pat=".") | first | int(default=0)) >= 2 %}https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-{{ version }}-windows-aarch64.exe.zst{% else %}https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-windows-aarch64.exe{% endif %}'
 
 [backends.options.platforms.windows-x64]
 bin = "grok.exe"
-url = "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-windows-x86_64.exe"
+url = '{% if (version | split(pat=".") | first | int(default=0)) >= 2 %}https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-{{ version }}-windows-x86_64.exe.zst{% else %}https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-{{ version }}-windows-x86_64.exe{% endif %}'
 
 [[backends]]
 full = "aqua:x.ai/cli/grok"

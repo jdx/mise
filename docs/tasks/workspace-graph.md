@@ -55,7 +55,7 @@ carry field-level provenance, so other tools can tell, for example, a
 | -------- | ----------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | Cargo    | A `[workspace]` table in the root `Cargo.toml`                    | `cargo:<package.name>`         | `path` dependencies, including `workspace = true` declarations                                                  |
 | uv       | A `[tool.uv.workspace]` table in the root `pyproject.toml`        | `uv:<normalized project.name>` | `[tool.uv.sources]` entries with `workspace = true` or a `path`                                                 |
-| Go       | `use` directives in the root `go.work`                            | `go:<module path>`             | None; add them with [project overrides](#project-overrides)                                                     |
+| Go       | `use` directives in the root `go.work`                            | `go:<module path>`             | `require` directives that name another module listed in `go.work`                                               |
 | Gradle   | `include` directives in the root `settings.gradle(.kts)`          | `gradle:<project path>`        | `project(":x")` references in `dependencies {}` blocks                                                          |
 | Node.js  | `pnpm-workspace.yaml`, or `workspaces` in the root `package.json` | `node:<package name>`          | `dependencies`, `devDependencies`, `optionalDependencies`, and `peerDependencies` that name a workspace package |
 
@@ -114,9 +114,13 @@ must contain a `go.mod` with a `module` directive. Modules outside the monorepo
 root are ignored, because project roots in the graph are always relative to the
 repository.
 
-mise does not infer edges from `require` or `replace`. Those directives describe
-module selection, not necessarily the build relationships a task graph needs.
-Add the edges that matter with an override:
+A module depends on another workspace module when its `go.mod` has a `require`
+for that module's path, whether as a single `require` line or inside a
+`require ( ... )` block. An `// indirect` requirement still adds the edge, and
+no `replace` is needed. Requirements of modules outside `go.work` add no edges.
+
+In workspace mode a module can import another workspace module without a
+`require`, so `go.mod` cannot show every edge. Add those with an override:
 
 ```toml
 [monorepo.projects."go:example.com/acme/api"]
@@ -240,11 +244,29 @@ mise selects:
 
 - the project that owns each changed file (the deepest project root that
   contains it);
+- every project whose config [`include`s](/configuration.html#include) a changed
+  file, as if the file were inside it, so a shared `toolsets/go.toml` selects
+  only the projects that include it, even when it belongs to no project. A
+  config also applies to projects nested below its directory, so those are
+  selected too. A file outside every project still selects every project when
+  no project includes it, when a config outside every project (such as the
+  root `mise.toml`) includes it, or when mise could not read every config;
 - every project, when a changed file belongs to no project or matches
-  [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task);
-- for a changed `pnpm-lock.yaml`, only the Node.js projects whose lockfile
-  entries changed, comparing the merge base with your working tree when it
-  counts (other lockfiles count as ordinary files);
+  [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task),
+  except for the files below;
+- no project, for a changed file that matches
+  [`monorepo.affected_ignore`](#affected-ignore);
+- only the projects of the matching provider, for a changed root workspace
+  manifest that belongs to no project
+  ([details](#affected-root-manifests));
+- for a changed `pnpm-lock.yaml`, `uv.lock`, or `Cargo.lock`, only the projects
+  whose lockfile entries changed, comparing the merge base with your working
+  tree when it counts. For `uv.lock` and `Cargo.lock`, that is each workspace
+  member that depends, directly or through other packages, on a package whose
+  entry was added, removed, or changed. If the change cannot be attributed (the
+  lockfile does not parse, it is new or deleted, a workspace member was added
+  or removed, or something outside the package list changed), every project of
+  that ecosystem is selected. Other lockfiles count as ordinary files;
 - every project that depends on a selected project, directly or through others.
 
 Then mise runs the matching tasks in those projects. Their dependencies run as
@@ -255,8 +277,8 @@ tasks by their `sources` instead. See
 [Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
-selected (`changed path`, `workspace-global path`, `lockfile change`, or
-`depends on affected project`), then each matched task and its project:
+selected (`changed path`, `workspace-global path`, `lockfile change`,
+`workspace manifest`, `included config`, or `depends on affected project`), then each matched task and its project:
 
 ```text
 Affected projects (HEAD~1...HEAD):
@@ -275,6 +297,23 @@ Affected tasks:
 `head` revisions, the affected `projects` with their roots and reasons, and the
 matched `tasks` with their project IDs.
 
+Each task also lists its `dependencies`: every task that running it also runs,
+through `depends` and `depends_post`, transitively, with the projects that own
+each one. A dependency can belong to a project that is not affected. A CI
+planner can use this to restore the caches a task needs, or to skip a job for a
+selected task that another selected task already runs. With `--skip-deps` the
+list is empty, since nothing else runs.
+
+```json
+{
+  "name": "//crates/app:build",
+  "projects": ["cargo:app"],
+  "dependencies": [
+    { "name": "//crates/other:prepare", "projects": ["cargo:other"] }
+  ]
+}
+```
+
 mise picks the revisions in this order:
 
 1. `--affected-base` and `--affected-head`.
@@ -288,6 +327,56 @@ mise picks the revisions in this order:
 
 Both revisions must exist in the clone, so fetch enough history in CI, for
 example with `fetch-depth: 0` in `actions/checkout`.
+
+### Files that select no project {#affected-ignore}
+
+A file outside every project, such as `README.md` or `LICENSE`, selects every
+project. List the files that should not in `affected_ignore`, relative to the
+monorepo root:
+
+```toml
+[monorepo]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json", "**/docs/**/*.md"]
+```
+
+Entries use the same glob syntax as task
+[`sources`](/tasks/caching.html), so `*.md` matches a Markdown file in any
+directory and a `!` prefix excludes a path. The setting applies to every
+changed file, whether or not a project owns it, so `**/docs/**/*.md` also keeps
+edits to a project's own docs from selecting that project. `--affected-explain`
+and `--affected-json` do not list an ignored file.
+
+A file that matches both `affected_ignore` and `task_config.global_inputs` is
+not ignored: declaring it a global input is the more specific statement. With
+`affected_ignore = ["*.md"]` and `global_inputs = ["CHANGELOG.md"]`, a change to
+`CHANGELOG.md` selects every project and a change to `README.md` selects none.
+
+### Root workspace manifests {#affected-root-manifests}
+
+When no project is rooted at the monorepo root, the files that define a
+workspace belong to no project. Rather than select every project, mise selects
+the projects of the provider that reads the file, provided that provider has
+projects in this monorepo:
+
+| Changed file                                                 | Selects          |
+| ------------------------------------------------------------ | ---------------- |
+| `Cargo.toml`                                                 | Cargo projects   |
+| `pyproject.toml`                                             | uv projects      |
+| `go.work`, `go.work.sum`                                     | Go projects      |
+| `package.json`, `pnpm-workspace.yaml`, `aube-workspace.yaml` | Node.js projects |
+
+When the provider has no projects, such as an unrelated `Cargo.toml` in a
+monorepo with only Node.js projects, the file is an ordinary unowned file and
+selects every project.
+
+`--affected-explain` shows the reason as `workspace manifest` (`workspace-manifest`
+in `--affected-json`). Projects that depend on a selected project are selected
+as usual. A root manifest that matches `task_config.global_inputs` still selects
+every project.
+
+If a project is rooted at the monorepo root, for example a root `package.json`
+with a `name`, that project owns the file and mise selects it and its dependents
+only, as for any other project's file.
 
 ## Node.js package scripts {#node-package-scripts}
 

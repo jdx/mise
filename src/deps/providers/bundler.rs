@@ -45,6 +45,13 @@ impl DepsProvider for BundlerDepsProvider {
             .optional_outputs(vec![self.base.config_root().join("vendor/bundle")])
     }
 
+    fn runtimes(&self) -> Vec<&'static str> {
+        // Gems are installed for one Ruby ABI (`vendor/bundle/ruby/<ABI>/`,
+        // native extensions), so a different Ruby needs a fresh install even
+        // when Gemfile.lock is unchanged.
+        vec!["ruby"]
+    }
+
     fn install_command(&self) -> Result<DepsCommand> {
         self.base
             .install_command("bundle", &["install"], "bundle install")

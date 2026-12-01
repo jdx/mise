@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+
+# A config file that a project's config `include`s selects that project, as if
+# the file were inside it, and its dependents through the graph.
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["crates/*", "crates/nested/*"]
+EOF
+
+cat <<'EOF' >Cargo.toml
+[workspace]
+members = ["crates/app", "crates/core", "crates/other", "crates/nested/deep"]
+resolver = "2"
+EOF
+
+for crate in app core other nested/deep; do
+  name=$(basename "$crate")
+  mkdir -p "crates/$crate/src"
+  cat <<EOF >"crates/$crate/Cargo.toml"
+[package]
+name = "$name"
+version = "0.1.0"
+EOF
+  echo "$name" >"crates/$crate/src/lib.rs"
+done
+cat <<'EOF' >>crates/app/Cargo.toml
+
+[dependencies]
+core = { path = "../core" }
+EOF
+
+mkdir -p toolsets crates/nested/deep/.config
+cat <<'EOF' >toolsets/rust.toml
+[env]
+TOOLSET = "rust"
+EOF
+cat <<'EOF' >toolsets/lint.toml
+[env]
+LINT = "1"
+EOF
+
+# core includes the shared toolset from its mise.toml
+cat <<'EOF' >crates/core/mise.toml
+include = ["../../toolsets/rust.toml"]
+
+[tasks.build]
+run = "echo core"
+EOF
+# a project nested two levels down includes it from .config/mise.toml
+cat <<'EOF' >crates/nested/deep/.config/mise.toml
+include = ["../../../../toolsets/rust.toml", "../../../../toolsets/lint.toml"]
+
+[tasks.build]
+run = "echo deep"
+EOF
+# other includes a file that lives inside core
+printf '[env]\nFROM_CORE = "1"\n' >crates/core/shared.toml
+cat <<'EOF' >crates/other/mise.toml
+include = ["../core/shared.toml"]
+
+[tasks.build]
+run = "echo other"
+EOF
+cat <<'EOF' >crates/app/mise.toml
+[tasks.build]
+run = "echo app"
+EOF
+
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm initial
+
+# an included toolset selects its includers and their dependents, not every project
+echo '# bump' >>toolsets/rust.toml
+git commit -qam bump-rust
+assert_json "mise run --affected --affected-json build" '{
+  "base": "HEAD~1",
+  "head": "HEAD",
+  "projects": [
+    {
+      "id": "cargo:app",
+      "root": "crates/app",
+      "reasons": [
+        {
+          "type": "dependent",
+          "dependency": "cargo:core"
+        }
+      ]
+    },
+    {
+      "id": "cargo:core",
+      "root": "crates/core",
+      "reasons": [
+        {
+          "type": "included-config",
+          "path": "toolsets/rust.toml"
+        }
+      ]
+    },
+    {
+      "id": "cargo:deep",
+      "root": "crates/nested/deep",
+      "reasons": [
+        {
+          "type": "included-config",
+          "path": "toolsets/rust.toml"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "name": "//crates/app:build",
+      "projects": ["cargo:app"],
+      "dependencies": []
+    },
+    {
+      "name": "//crates/core:build",
+      "projects": ["cargo:core"],
+      "dependencies": []
+    },
+    {
+      "name": "//crates/nested/deep:build",
+      "projects": ["cargo:deep"],
+      "dependencies": []
+    }
+  ]
+}'
+output=$(mise run --affected --affected-explain --dry-run build 2>&1)
+assert_contains "echo \"$output\"" "included config: toolsets/rust.toml"
+assert_contains "echo \"$output\"" "depends on affected project: cargo:core"
+assert_not_contains "echo \"$output\"" "cargo:other"
+
+# the second include of the nested project selects only it
+echo '# bump' >>toolsets/lint.toml
+git commit -qam bump-lint
+assert "mise run --affected --affected-json build | jq -r '.projects[].id'" "cargo:deep"
+
+# a file inside one project that another includes selects both
+echo '# bump' >>crates/core/shared.toml
+git commit -qam bump-shared
+assert "mise run --affected --affected-json build | jq -c '[.projects[] | [.id, (.reasons | map(.type))]]'" \
+  '[["cargo:app",["dependent"]],["cargo:core",["changed-path"]],["cargo:other",["included-config"]]]'
+
+# a file outside every project that nothing includes still selects everything
+mkdir -p docs
+echo docs >docs/readme.md
+git add docs
+git commit -qm docs
+assert "mise run --affected --affected-json build | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
+
+# a sibling config whose include is gone does not fail the run
+echo '# bump' >>crates/app/src/lib.rs
+printf 'include = ["../../toolsets/missing.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git commit -qam broken-sibling
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:other"
+
+# a file the unowned root config also includes applies everywhere, so it selects every project
+printf '[env]\nROOT = "1"\n' >toolsets/root.toml
+printf 'include = ["toolsets/root.toml"]\n%s' "$(cat mise.toml)" >mise.toml
+printf 'include = ["../../toolsets/root.toml"]\n[tasks.build]\nrun = "echo app"\n' >crates/app/mise.toml
+git add -A
+git commit -qm add-root-include
+echo '# bump' >>toolsets/root.toml
+git commit -qam bump-root
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
+
+# a file inside a project that the root config includes selects every project, since they all inherit it
+sed -i 's|^include = \["toolsets/root.toml"\]|include = ["toolsets/root.toml", "crates/core/shared.toml"]|' mise.toml
+printf 'include = ["../core/shared.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git add -A
+git commit -qm root-includes-shared
+echo '# bump' >>crates/core/shared.toml
+git commit -qam bump-shared-again
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
+
+# an include map that is missing a config that failed to load does not narrow the selection
+printf '[env]\nINC = "1"\n' >toolsets/inc.toml
+printf 'include = ["../../toolsets/inc.toml"]\n[tasks.build]\nrun = "echo core"\n' >crates/core/mise.toml
+printf 'include = ["../../toolsets/inc.toml", "../../toolsets/missing.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git add -A
+git commit -qm incomplete
+echo '# bump' >>toolsets/inc.toml
+git commit -qam bump-inc
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
+
+# a file that monorepo.affected_ignore drops selects nothing through its includers either
+printf 'include = ["../../toolsets/inc.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+sed -i 's|^config_roots = |affected_ignore = ["toolsets/inc.toml"]\nconfig_roots = |' mise.toml
+git add -A
+git commit -qm ignore-config
+echo '# bump' >>toolsets/inc.toml
+git commit -qam bump-ignored
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" ""
+
+# a config in a directory above a config root applies to its projects, so a file it includes selects every project
+printf '[env]\nPAR = "1"\n' >toolsets/par.toml
+printf 'include = ["../../toolsets/par.toml"]\n' >crates/nested/mise.toml
+printf 'include = ["../../../../toolsets/par.toml"]\n[tasks.build]\nrun = "echo deep"\n' >crates/nested/deep/.config/mise.toml
+git add -A
+git commit -qm ancestor-config
+echo '# bump' >>toolsets/par.toml
+git commit -qam bump-par
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
+
+# a config outside every project includes a file inside one, so every project inherits it
+printf '[env]\nEXTRA = "1"\n' >crates/core/extra.toml
+printf 'include = ["../core/extra.toml"]\n' >crates/nested/mise.toml
+git add -A
+git commit -qm unowned-includes-owned
+echo '# bump' >>crates/core/extra.toml
+git commit -qam bump-shared-unowned
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"

@@ -3549,6 +3549,12 @@ pitchfork must be available. State is kept when mise cannot confirm that the dae
         arg <DATA>
         arg "[LEGACY_DATABASE]" help="Database name, as configurations generated before `--context` passed it." required=#false
     }
+    cmd __container hide=#true help="Runs a container daemon on Windows, where its `run` cannot be a shell script." {
+        flag --context help="The container to run, as JSON." required=#true {
+            arg <CONTEXT>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     example "mise daemons start" help="Start the default group, or every project daemon"
     example "mise daemons logs api -n 50" help="Show the last 50 lines of api's output"
     example "mise daemons stop" help="Stop every registered project daemon"
@@ -6635,7 +6641,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
         arg <REV>
     }
-    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+        long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+    }
     flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
         long_help #"""
 Count staged and unstaged changes to tracked files
@@ -7961,7 +7973,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
             arg <REV>
         }
-        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+            long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+        }
         flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
             long_help #"""
 Count staged and unstaged changes to tracked files

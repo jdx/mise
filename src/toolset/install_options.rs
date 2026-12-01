@@ -31,8 +31,8 @@ pub struct InstallOptions {
     /// Override the install directory (e.g. for --system or --shared)
     pub install_dir: Option<PathBuf>,
     /// Derive each tool's install directory from the scope of the config file that
-    /// declares it. Lazy first-use dispatch installs a provider together with its
-    /// dependencies, and those can come from different scopes.
+    /// declares it. Lazy first-use dispatch and the not-found auto-install install a
+    /// provider together with its dependencies, and those can come from different scopes.
     pub scoped_install_dirs: bool,
     /// skip confirmation prompts (e.g. installing missing plugin system deps).
     /// Defaults to the global `yes` setting; `mise bootstrap --yes` also sets it.

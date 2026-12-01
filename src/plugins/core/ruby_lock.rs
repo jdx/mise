@@ -348,6 +348,73 @@ impl RubyPlugin {
         Ok(None)
     }
 
+    /// The older build revision of `version` whose archive has the checksum a lockfile
+    /// pinned without a URL, which safe mode does to a project lockfile. The newest build
+    /// is not the one pinned once a later revision is published, and the pinned archive
+    /// is still there. `newest_url` is the newest build's, naming the revision to start
+    /// below.
+    pub(super) async fn find_precompiled_asset_by_checksum(
+        &self,
+        version: &str,
+        platform: &str,
+        newest_url: &str,
+        checksum: &str,
+    ) -> Option<(String, Option<String>)> {
+        let repo = &Settings::get().ruby.precompiled_url;
+        if repo.contains("://") {
+            return None;
+        }
+        let repo_url = format!("https://github.com/{repo}");
+        let newest = crate::backend::release_tag_from_download_url(newest_url, &repo_url)?;
+        let (_, Some(newest_revision)) = Self::split_build_revision_tag(&newest) else {
+            return None;
+        };
+        let use_versions_host = Self::use_versions_host_for_precompiled_source(repo);
+        let name = format!("ruby-{version}.{platform}.tar.gz");
+        for revision in (1..newest_revision).rev() {
+            let tag = format!("{version}-{revision}");
+            let Ok(release) =
+                github::get_release_with_versions_host(repo, &tag, use_versions_host).await
+            else {
+                continue;
+            };
+            if let Some(asset) = release
+                .assets
+                .iter()
+                .find(|a| a.name == name && a.digest.as_deref() == Some(checksum))
+            {
+                debug!("ruby {version} is pinned by checksum to build revision {tag}");
+                return Some((asset.browser_download_url.clone(), asset.digest.clone()));
+            }
+        }
+        None
+    }
+
+    /// `resolved`, the newest precompiled build, unless `tv`'s lockfile entry for
+    /// `platform_key` pins another build by checksum alone: then that build, or `None`
+    /// when no build has that checksum.
+    pub(super) async fn prefer_locked_checksum(
+        &self,
+        tv: &ToolVersion,
+        platform_key: &str,
+        platform: &str,
+        resolved: (String, Option<String>),
+    ) -> Option<(String, Option<String>)> {
+        let Some(locked) = tv
+            .lock_platforms
+            .get(platform_key)
+            .filter(|pi| pi.url.is_none())
+            .and_then(|pi| pi.checksum.as_deref())
+        else {
+            return Some(resolved);
+        };
+        if resolved.1.as_deref().is_none_or(|c| c == locked) {
+            return Some(resolved);
+        }
+        self.find_precompiled_asset_by_checksum(&tv.version, platform, &resolved.0, locked)
+            .await
+    }
+
     /// Resolve precompiled binary URL and checksum for a given version and platform
     pub(super) async fn resolve_precompiled_url(
         &self,
@@ -522,12 +589,34 @@ impl RubyPlugin {
             && let Some((url, mut checksum)) = {
                 let locked_build_revision =
                     Self::extract_build_revision_from_lock_platforms(tv, &tv.version);
-                self.resolve_precompiled_url(
-                    &tv.version,
-                    &platform,
-                    locked_build_revision.as_deref(),
-                )
-                .await?
+                let resolved = self
+                    .resolve_precompiled_url(
+                        &tv.version,
+                        &platform,
+                        locked_build_revision.as_deref(),
+                    )
+                    .await?;
+                let key = target.to_key();
+                // A checksum-only entry (safe mode keeps no URL) pins a build. Only that
+                // build, with a digest that proves it, may replace the entry: anything
+                // else, such as a newer build or the source tarball, would re-pin it.
+                let pinned = tv
+                    .lock_platforms
+                    .get(&key)
+                    .filter(|pi| pi.url.is_none() && pi.checksum.is_some());
+                match (pinned, resolved) {
+                    (Some(pinned), resolved) => {
+                        let found = match resolved {
+                            Some(r) => self.prefer_locked_checksum(tv, &key, &platform, r).await,
+                            None => None,
+                        };
+                        match found {
+                            Some(found) if found.1.is_some() => Some(found),
+                            _ => return Ok(pinned.clone()),
+                        }
+                    }
+                    (None, resolved) => resolved,
+                }
             }
         {
             // Detect provenance for precompiled binaries
@@ -564,7 +653,19 @@ impl RubyPlugin {
         }
 
         // Default: source tarball
-        match self.get_ruby_download_info(&tv.version).await? {
+        let info = self.get_ruby_download_info(&tv.version).await?;
+        // A checksum-only entry pins a build; a source tarball with another checksum
+        // is not it, so the entry stays as it is.
+        if let Some((_, checksum)) = &info
+            && let Some(pinned) = tv
+                .lock_platforms
+                .get(&target.to_key())
+                .filter(|pi| pi.url.is_none() && pi.checksum.is_some())
+            && pinned.checksum.as_deref() != Some(checksum.as_str())
+        {
+            return Ok(pinned.clone());
+        }
+        match info {
             Some((url, checksum)) => Ok(PlatformInfo {
                 url: Some(url),
                 checksum: Some(checksum),

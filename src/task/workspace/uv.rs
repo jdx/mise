@@ -8,10 +8,12 @@ use serde::Deserialize;
 use crate::config::config_file::diagnostic::hide_linked_source_below;
 
 use super::{
-    ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProvenance, WorkspaceProvider,
+    ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProjectGraph,
+    WorkspaceProvenance, WorkspaceProvider, toml_lockfile,
 };
 
 const PYPROJECT_TOML: &str = "pyproject.toml";
+const UV_LOCK: &str = "uv.lock";
 
 /// Discovers Python projects from uv workspace and local source metadata.
 #[derive(Debug, Default)]
@@ -68,6 +70,10 @@ struct ProjectManifest {
 impl WorkspaceProvider for UvWorkspaceProvider {
     fn id(&self) -> &str {
         "uv"
+    }
+
+    fn root_manifests(&self) -> &[&str] {
+        &[PYPROJECT_TOML]
     }
 
     fn discover(&self, workspace_root: &Path) -> Result<Vec<WorkspaceProject>> {
@@ -259,6 +265,26 @@ impl WorkspaceProvider for UvWorkspaceProvider {
                 Ok(workspace_project)
             })
             .collect()
+    }
+
+    fn affected_projects_for_lockfile(
+        &self,
+        lockfile_path: &Path,
+        before: Option<&str>,
+        after: Option<&str>,
+        graph: &WorkspaceProjectGraph,
+    ) -> Result<Option<BTreeSet<ProjectId>>> {
+        if lockfile_path != Path::new(UV_LOCK) {
+            return Ok(None);
+        }
+        toml_lockfile::affected_projects(
+            self.id(),
+            before,
+            after,
+            graph,
+            toml_lockfile::parse_uv_lock,
+        )
+        .map(Some)
     }
 }
 

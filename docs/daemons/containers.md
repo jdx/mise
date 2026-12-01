@@ -1,12 +1,12 @@
 ---
-description: Run a container image with Docker or Podman as a project daemon, with per-worktree ports, stale-container cleanup, and clean shutdown.
-socialDescription: Docker and Podman containers as project daemons.
+description: Run a container image with Docker, Podman or wslc as a project daemon, with per-worktree ports, stale-container cleanup, and clean shutdown.
+socialDescription: Docker, Podman and wslc containers as project daemons.
 ---
 
 # Container daemons <Badge type="warning" text="experimental" />
 
-A container daemon runs an image with Docker or Podman instead of a tool mise
-installs. It is declared with `image` and otherwise behaves like any other
+A container daemon runs an image with Docker, Podman or, on Windows,
+[wslc](#windows) instead of a tool mise installs. It is declared with `image` and otherwise behaves like any other
 daemon: it has [ports](/daemons/worktrees.html#ports) that follow the worktree,
 exports their variables, waits for a readiness check, and is started and
 stopped with `mise daemons` and [`daemons` tasks](/daemons.html#tasks-that-require-daemons).
@@ -53,7 +53,7 @@ stops.
 | `volumes`        | `source:target[:options]` mounts. A source starting with `.`, `/` or `~` is a path (relative to the project root) and is created if missing; anything else is a named volume.    |
 | `data_mount`     | A path inside the container to keep data at. See [Keep data](#keep-data).                                                                                                        |
 | `data_dir`       | The host directory for `data_mount`, relative to the project root or absolute. It requires `data_mount`.                                                                         |
-| `runtime`        | `"auto"` (the default), `"docker"` or `"podman"`. See [Docker and Podman](#docker-and-podman).                                                                                   |
+| `runtime`        | `"auto"` (the default), `"docker"`, `"podman"` or `"wslc"`. See [Docker and Podman](#docker-and-podman) and [Windows](#windows).                                                 |
 | `runtime_args`   | Extra arguments for `<runtime> run`, such as `["--shm-size=1g"]`, placed before the image.                                                                                       |
 
 `init`, `depends`, `ready_port`, `ready_cmd`, `proxy`, and the other
@@ -96,7 +96,8 @@ server inside it can answer, so a `ready_port` check can pass early. Prefer a
 use these variables, which mise fills in; other templates, such as
 pitchfork's <code v-pre>{{ name }}</code>, are left for pitchfork. `runtime` is a shell
 expression, so use it in the string form of a command or as the script of
-`["sh", "-c", "..."]`, not as another argument of an argument array:
+`["sh", "-c", "..."]`, not as another argument of an argument array. On
+Windows it is the runtime's name, such as `wslc`, instead:
 
 | Variable                           | Value                                                |
 | ---------------------------------- | ---------------------------------------------------- |
@@ -160,11 +161,38 @@ log says so.
 The runtime is not started for you: Docker's or Podman's own service (Docker
 Desktop, `podman machine`) must be running.
 
+## Windows
+
+On Windows, `runtime = "auto"` tries `docker`, then `podman`, then `wslc`, the
+container CLI that WSL 2.9.3 and later installs. Set `runtime = "wslc"` to use
+it even when Docker is installed:
+
+```toml
+[daemons.web]
+image = "nginx:alpine"
+runtime = "wslc"
+port = 8080
+container_port = 80
+```
+
+There is no POSIX shell to run the container, so mise runs it itself: the
+daemon's `run` is a hidden `mise daemons __container` command that removes a
+stale container, starts the new one, and on stop runs `<runtime> stop` before
+it exits. Because of that:
+
+- The daemon's default `stop_signal` is `SIGINT`, which pitchfork delivers on
+  Windows as Ctrl+C. Another signal ends the process without stopping the
+  container; the next start removes it.
+- A string `command` is split into words as a POSIX shell would, but nothing
+  expands variables or globs in it. Use an array, or
+  `["sh", "-c", "..."]` for a shell inside the container.
+- A `volumes` source that starts with a drive letter (`D:\data`) or `\` is a
+  host path, as one starting with `.` or `~` is.
+- <code v-pre>{{ runtime }}</code> in `ready_cmd` and `health_cmd` is the runtime's
+  name, or `MISE_CONTAINER_RUNTIME`, quoted for cmd if it has a space or another cmd special character.
+
 ## Limitations
 
-- Windows is not supported. The container's command is a POSIX shell script; on
-  Windows the configuration still loads, and starting the daemon fails with a
-  message.
 - Only TCP ports are published, and only on `127.0.0.1`.
 - Container daemons are not [shared servers](/daemons/sharing.html#shared-server-providers),
   and mise does not pull or build images; `docker run` pulls the image on first

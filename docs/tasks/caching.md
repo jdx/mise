@@ -285,6 +285,33 @@ Other environment variables, whether inherited from your shell or set in
 outside the outermost config root, such as `../../shared/file`, is keyed by its
 absolute path, so only checkouts at the same path share that entry.
 
+### Inputs from other projects
+
+A task's key reaches other projects only through the keys of its dependency
+tasks. An edge in the [workspace graph](/tasks/workspace-graph.html) does not
+add the files of the project it points to: it decides which projects
+[`--affected`](/tasks/workspace-graph.html#affected-tasks) selects, and which
+tasks an [upstream `^task` dependency](/tasks/workspace-graph.html#upstream-task-dependencies)
+runs, but it puts nothing in the key by itself.
+
+When a task reads files from another project, list them in its `sources`. This
+matters most when that project is in another language and has no task the
+dependent task could depend on. For example, a TypeScript client whose tests read
+the route contract of a Rust API in `apps/api` lists that file in
+`apps/client/mise.toml`:
+
+```mise-toml
+[tasks.test]
+run = "pnpm vitest run"
+sources = ["src/**", "package.json", "../api/routes.json"]
+outputs = []
+cache = { enabled = true }
+```
+
+With the edge from the client to the API declared, `--affected` selects the
+client when `routes.json` changes, and the changed source makes the cached test
+result stale. Without the source entry, mise would restore the earlier pass.
+
 ## External dependencies and lockfiles
 
 Declare dependency manifests and lockfiles as sources so dependency updates
@@ -616,6 +643,11 @@ bound the total size of the cache, or
 entries not used within a period. mise enforces both after storing a new entry,
 removing the least recently used entries first, and treats an entry older than
 the age limit as a miss.
+[`mise cache prune`](/cli/cache/prune.html) and the occasional automatic prune
+remove whole entries by the same last use, with `task.cache_max_age` as the
+limit, or [`cache_prune_age`](/configuration/settings.html#cache_prune_age) when
+it is unset. A job that only restores and saves a cache can prune it this way
+without storing an entry.
 
 mise verifies each entry's checksum before restoring it, and concurrent `mise`
 processes can share the cache safely. A corrupt, partial, or unreadable entry,

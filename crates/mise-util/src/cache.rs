@@ -583,15 +583,28 @@ fn create_private(path: &Path) -> std::io::Result<File> {
     File::create(path)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PruneResults {
     pub size: u64,
     pub count: u64,
 }
 
+impl std::ops::AddAssign for PruneResults {
+    fn add_assign(&mut self, other: Self) {
+        self.size = self.size.saturating_add(other.size);
+        self.count = self.count.saturating_add(other.count);
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PruneOptions {
     pub dry_run: bool,
     pub verbose: bool,
     pub age: Duration,
+    /// Paths the sweep leaves alone, along with the directories that hold
+    /// them. A cache that ages its contents by its own rule, such as the task
+    /// artifact cache, is pruned by its owner instead.
+    pub exclude: Vec<PathBuf>,
 }
 
 /// Refreshes a cache root's private auto-prune marker and reports whether the
@@ -767,6 +780,11 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     // counted from the pass that classified it rather than walked twice.
     let mut evictable: Vec<(CacheEntry, PruneResults)> = vec![];
     for entry in entries {
+        if opts.exclude.contains(&entry.path) {
+            // Kept, so the directory holding it is never evicted whole.
+            all_stale = false;
+            continue;
+        }
         if !entry.is_dir() {
             held.size += entry.metadata.len();
             held.count += 1;
@@ -1186,7 +1204,34 @@ mod tests {
             dry_run: false,
             verbose: false,
             age: Duration::from_secs(1),
+            exclude: vec![],
         }
+    }
+
+    #[test]
+    fn prune_leaves_excluded_paths_and_their_parents() {
+        let cache = tempfile::tempdir().unwrap();
+        let parent = cache.path().join("task-artifacts");
+        let excluded = parent.join("v2");
+        fs::create_dir_all(&excluded).unwrap();
+        let kept = excluded.join("entry.tar.zst");
+        fs::write(&kept, "entry").unwrap();
+        let old_version = parent.join("v1");
+        fs::create_dir_all(&old_version).unwrap();
+        let pruned = old_version.join("entry.tar.zst");
+        fs::write(&pruned, "entry").unwrap();
+        for path in [&kept, &excluded, &pruned, &old_version, &parent] {
+            backdate(path);
+        }
+
+        let opts = PruneOptions {
+            exclude: vec![excluded.clone()],
+            ..stale_prune_options()
+        };
+        prune(cache.path(), &opts).unwrap();
+
+        assert!(kept.exists(), "prune removed an excluded entry");
+        assert!(!old_version.exists(), "prune kept a stale sibling");
     }
 
     /// Backdates a path's own timestamps, leaving anything it links to alone.

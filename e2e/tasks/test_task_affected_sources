@@ -12,6 +12,7 @@ EOF
 cat <<'EOF' >mise.toml
 [tasks."test:unit"]
 sources = ["src/**", "!src/**/*.snap"]
+depends = ["compile"]
 run = 'echo unit >> "$AFFECTED_LOG"'
 
 [tasks."test:docs"]
@@ -20,6 +21,9 @@ run = 'echo docs >> "$AFFECTED_LOG"'
 
 [tasks."test:smoke"]
 run = 'echo smoke >> "$AFFECTED_LOG"'
+
+[tasks.compile]
+run = "true"
 
 [tasks."test:shared"]
 dir = "app"
@@ -48,11 +52,13 @@ assert_json "mise run --affected --affected-json 'test:*'" '{
   "tasks": [
     {
       "name": "test:smoke",
-      "reasons": [{ "type": "no-sources" }]
+      "reasons": [{ "type": "no-sources" }],
+      "dependencies": []
     },
     {
       "name": "test:unit",
-      "reasons": [{ "type": "changed-source", "path": "src/lib.rs" }]
+      "reasons": [{ "type": "changed-source", "path": "src/lib.rs" }],
+      "dependencies": [{ "name": "compile" }]
     }
   ]
 }'
@@ -369,3 +375,36 @@ echo new >sub/lib/untracked.txt
 assert_contains "mise run --affected --affected-untracked --affected-explain --dry-run sub" "changed source: sub/lib/untracked.txt"
 rm sub/lib/untracked.txt
 git reset -q sub
+
+# Arguments after `--` can name a dependency, so the JSON lists it.
+cat <<'EOF2' >>mise.toml
+
+[tasks.ship]
+usage = 'arg "<target>"'
+depends = ["build-{{usage.target}}"]
+run = "true"
+
+[tasks.build-release]
+run = "true"
+EOF2
+assert "mise run --affected --affected-json ship -- release | jq -c '.tasks[0].dependencies'" '[{"name":"build-release"}]'
+
+# A task is never its own dependency, even when its `depends_post` task depends on it.
+cat <<'EOF2' >>mise.toml
+
+[tasks.deploy]
+depends_post = ["verify"]
+run = "true"
+
+[tasks.verify]
+depends = ["deploy"]
+run = "true"
+EOF2
+assert "mise run --affected --affected-json deploy | jq -c '.tasks[0].dependencies'" '[{"name":"verify"}]'
+
+# File tasks that share a display name stay distinct dependencies.
+mkdir -p mise-tasks
+printf '#!/usr/bin/env bash\n#MISE depends=["hello.js"]\ntrue\n' >mise-tasks/hello.sh
+printf '#!/usr/bin/env bash\ntrue\n' >mise-tasks/hello.js
+chmod +x mise-tasks/hello.sh mise-tasks/hello.js
+assert "mise run --affected --affected-json hello.sh | jq -c '.tasks[0].dependencies'" '[{"name":"hello"}]'

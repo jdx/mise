@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+task.cache_dir = ".tc"
+
+[task_config.cache]
+enabled = true
+
+[tasks.build]
+run = '''
+mkdir -p dist
+cp input.txt dist/result.txt
+printf 'ran\n' >>runs.txt
+'''
+sources = ["input.txt"]
+outputs = ["dist"]
+EOF
+
+printf 'input\n' >input.txt
+cache_files="find .tc/v2 -maxdepth 1 \( -name '*.json' -o -name '*.tar.zst' \) | wc -l | tr -d ' '"
+
+mise run build
+assert "$cache_files" "2"
+
+# An entry used today stays whole even when its archive's access time is old,
+# as restoring the cache or a noatime mount can leave it.
+find .tc/v2 -name '*.tar.zst' -exec touch -a -t 202001010000 {} +
+assert_not_contains "MISE_CACHE_PRUNE_AGE=30d mise cache prune -v 2>&1" ".tar.zst"
+assert "$cache_files" "2"
+rm -rf dist
+assert_not_contains "mise run --task-cache read-only build 2>&1" "corrupt"
+assert "wc -l <runs.txt | tr -d ' '" "1"
+
+# An entry nobody has used within the prune age goes as a whole.
+find .tc/v2 -type f \( -name '*.json' -o -name '*.tar.zst' \) -exec touch -t 202001010000 {} +
+assert_contains "MISE_CACHE_PRUNE_AGE=30d mise cache prune --dry-run 2>&1" "cache pruned 2 files"
+assert "$cache_files" "2"
+
+# task.cache_max_age replaces the prune age for the task cache.
+assert_contains "MISE_TASK_CACHE_MAX_AGE=4000d MISE_CACHE_PRUNE_AGE=30d mise cache prune 2>&1" "cache pruned 0 files"
+assert "$cache_files" "2"
+
+MISE_CACHE_PRUNE_AGE=30d mise cache prune
+assert "$cache_files" "0"

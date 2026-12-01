@@ -289,6 +289,7 @@ assert_fail_contains "cd remote-include && GIT_TERMINAL_PROMPT=0 mise lock --che
 
 # Without its plugin, a config alias still finds the version an unbound
 # lockfile entry pins, as a locked install would once the plugin is installed.
+# The entry pins a download for macos-arm64, so linux-x64 lacks a URL.
 mkdir alias
 cat <<'TOML' >alias/mise.toml
 [tool_alias.tiny.versions]
@@ -301,6 +302,9 @@ cat <<'TOML' >alias/mise.lock
 [[tools.tiny]]
 version = "1.0.0"
 backend = "vfox:jdx/vfox-tiny"
+
+[tools.tiny."platforms.macos-arm64"]
+checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 TOML
 assert_fail_contains "cd alias && mise lock --check --platform linux-x64" "No lockfile URL found for tiny@1.0.0 on platform linux-x64"
 # An alias to a prefix matches the pinned versions on a separator boundary.
@@ -316,6 +320,9 @@ cat <<'TOML' >alias-prefix/mise.lock
 [[tools.tiny]]
 version = "1.0.0"
 backend = "vfox:jdx/vfox-tiny"
+
+[tools.tiny."platforms.macos-arm64"]
+checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [[tools.tiny]]
 version = "2.0.0"

@@ -163,7 +163,7 @@ jobs:
           git config --global user.email "${{ env.MAINTAINER_EMAIL }}"
 
       - name: Import GPG key
-        uses: jdx/workflows/gpg-import@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        uses: jdx/workflows/gpg-import@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
