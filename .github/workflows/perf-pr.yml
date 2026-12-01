@@ -113,6 +113,7 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           minimum_release_age: 0s
+          auto_update: true
           cache: false
         env:
           MISE_LOCKED: "1"
