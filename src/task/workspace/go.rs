@@ -42,6 +42,7 @@ impl WorkspaceProvider for GoWorkspaceProvider {
         let lexical_root = lexical_absolute(workspace_root)?;
         let module_directories = read_workfile(context, &workfile_path)?;
         let mut modules = BTreeMap::new();
+        let mut ids_by_module_path = BTreeMap::new();
 
         for directory in module_directories {
             let candidate = if directory.is_absolute() {
@@ -81,8 +82,9 @@ impl WorkspaceProvider for GoWorkspaceProvider {
                 );
             }
             let relative = normalize_relative(relative);
-            let module_path = read_module_path(context, &canonical_module.join(GO_MOD))?;
-            let id = ProjectId::new(self.id(), &module_path)?;
+            let manifest = read_go_mod(context, &canonical_module.join(GO_MOD))?;
+            let id = ProjectId::new(self.id(), &manifest.module_path)?;
+            ids_by_module_path.insert(manifest.module_path, id.clone());
             let source = relative.join(GO_MOD);
             let provenance = WorkspaceProvenance {
                 provider: Some(self.id().to_string()),
@@ -93,10 +95,30 @@ impl WorkspaceProvider for GoWorkspaceProvider {
             project
                 .metadata
                 .insert("workspace_source".to_string(), GO_MOD.to_string());
-            modules.insert(canonical_module, project);
+            modules.insert(canonical_module, (project, manifest.requires));
         }
 
-        Ok(modules.into_values().collect())
+        // A `require` naming another module of the workspace is a static edge.
+        // Workspace mode also lets a module import another without one; those
+        // edges come from project overrides.
+        Ok(modules
+            .into_values()
+            .map(|(mut project, requires)| {
+                for required in requires {
+                    let Some(dependency) = ids_by_module_path.get(&required) else {
+                        continue;
+                    };
+                    if dependency == &project.id {
+                        continue;
+                    }
+                    project.dependencies.insert(dependency.clone());
+                    project
+                        .dependency_provenance
+                        .insert(dependency.clone(), project.provenance.clone());
+                }
+                project
+            })
+            .collect())
     }
 }
 
@@ -147,25 +169,101 @@ fn parse_workfile(contents: &str) -> Result<Vec<PathBuf>> {
     Ok(directories)
 }
 
-fn read_module_path(context: &WorkspaceDiscoveryContext, path: &Path) -> Result<String> {
+/// The parts of a `go.mod` file that workspace discovery reads.
+#[derive(Debug, Eq, PartialEq)]
+struct GoMod {
+    module_path: String,
+    /// Module paths named by `require` directives, in file order.
+    requires: Vec<String>,
+}
+
+fn read_go_mod(context: &WorkspaceDiscoveryContext, path: &Path) -> Result<GoMod> {
     let contents = context
         .read_to_string(path)
         .wrap_err_with(|| format!("failed to read Go module metadata {}", path.display()))?;
+    parse_go_mod(&contents)
+        .wrap_err_with(|| format!("failed to parse Go module metadata {}", path.display()))
+}
+
+fn parse_go_mod(contents: &str) -> Result<GoMod> {
     let mut module_path = None;
+    let mut requires = Vec::new();
+    // The directive of the `( ... )` block being read, if any.
+    let mut block: Option<&str> = None;
 
     for (index, raw_line) in contents.lines().enumerate() {
         let line = strip_comment(raw_line).trim();
-        let Some(arguments) = directive_arguments(line, "module") else {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(directive) = block {
+            if line == ")" {
+                block = None;
+            } else if directive == "require"
+                && let Some(required) = required_module_path(line)
+            {
+                requires.push(required);
+            }
+            continue;
+        }
+        let Some((directive, arguments)) = line
+            .split_once(char::is_whitespace)
+            .map(|(directive, arguments)| (directive, arguments.trim()))
+        else {
             continue;
         };
-        let parsed = parse_argument(arguments)
-            .wrap_err_with(|| format!("invalid module directive on line {}", index + 1))?;
-        if module_path.replace(parsed).is_some() {
-            bail!("Go module metadata contains multiple module directives");
+        if arguments == "(" {
+            block = Some(directive);
+            continue;
+        }
+        match directive {
+            "module" => {
+                let parsed = parse_argument(arguments)
+                    .wrap_err_with(|| format!("invalid module directive on line {}", index + 1))?;
+                if module_path.replace(parsed).is_some() {
+                    bail!("Go module metadata contains multiple module directives");
+                }
+            }
+            "require" => requires.extend(required_module_path(arguments)),
+            _ => {}
         }
     }
 
-    module_path.ok_or_else(|| eyre::eyre!("Go module metadata is missing a module directive"))
+    let module_path = module_path
+        .ok_or_else(|| eyre::eyre!("Go module metadata is missing a module directive"))?;
+    Ok(GoMod {
+        module_path,
+        requires,
+    })
+}
+
+/// Returns the module path of a `require` entry such as `example.com/lib v1.2.3`.
+///
+/// Edges are best effort: an entry that cannot be read adds no edge, and the
+/// Go toolchain reports the malformed file itself.
+fn required_module_path(arguments: &str) -> Option<String> {
+    let end = match arguments.chars().next()? {
+        delimiter @ ('"' | '`') => {
+            let mut escaped = false;
+            let close = arguments[1..]
+                .char_indices()
+                .find_map(|(index, character)| {
+                    if escaped {
+                        escaped = false;
+                    } else if delimiter == '"' && character == '\\' {
+                        escaped = true;
+                    } else if character == delimiter {
+                        return Some(index);
+                    }
+                    None
+                })?;
+            close + 2
+        }
+        _ => arguments
+            .find(char::is_whitespace)
+            .unwrap_or(arguments.len()),
+    };
+    parse_argument(&arguments[..end]).ok()
 }
 
 fn directive_arguments<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
@@ -503,6 +601,97 @@ mod tests {
 
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].id.as_str(), "go:example.com/app");
+    }
+
+    #[test]
+    fn parses_single_line_and_block_requires() {
+        let go_mod = parse_go_mod(
+            "module example.com/app // the app\n\n\
+             go 1.25\n\n\
+             require example.com/lib v0.0.0\n\
+             require (\n\
+             \texample.com/util v1.2.3 // indirect\n\
+             \t\"example.com/quoted\\x2dpath\" v1.0.0\n\
+             \t`example.com/raw` v1.0.0\n\
+             \t// example.com/commented v1.0.0\n\
+             )\n\
+             replace (\n\
+             \texample.com/replaced => ../replaced\n\
+             )\n\
+             exclude example.com/excluded v1.0.0\n\
+             tool example.com/tool\n",
+        )
+        .unwrap();
+
+        assert_eq!(go_mod.module_path, "example.com/app");
+        assert_eq!(
+            go_mod.requires,
+            vec![
+                "example.com/lib",
+                "example.com/util",
+                "example.com/quoted-path",
+                "example.com/raw",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_directive_is_still_required() {
+        assert!(parse_go_mod("require example.com/lib v1.0.0\n").is_err());
+        assert!(parse_go_mod("module a\nmodule b\n").is_err());
+    }
+
+    #[test]
+    fn infers_edges_from_requires_of_workspace_modules() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(GO_WORK),
+            "go 1.25\nuse (\n ./apps/cli\n ./apps/api\n ./libs/common\n)\n",
+        );
+        write(
+            &temp.path().join("apps/cli/go.mod"),
+            "module example.com/apps/cli\n\ngo 1.25\n\n\
+             require example.com/libs/common v0.0.0\n\
+             replace example.com/libs/common => ../../libs/common\n",
+        );
+        write(
+            &temp.path().join("apps/api/go.mod"),
+            "module example.com/apps/api\n\ngo 1.25\n\n\
+             require (\n\
+             \tgithub.com/external/thing v1.0.0\n\
+             \texample.com/libs/common v0.0.0 // indirect\n\
+             \texample.com/apps/api v0.0.0\n\
+             )\n",
+        );
+        module(&temp.path().join("libs/common"), "example.com/libs/common");
+
+        let projects = GoWorkspaceProvider.discover(temp.path()).unwrap();
+        let edges = |id: &str| {
+            let project = projects
+                .iter()
+                .find(|project| project.id.as_str() == id)
+                .unwrap();
+            project
+                .dependencies
+                .iter()
+                .map(|dependency| {
+                    let provenance = &project.dependency_provenance[dependency];
+                    assert_eq!(provenance.provider.as_deref(), Some("go"));
+                    assert_eq!(provenance.source, project.provenance.source);
+                    dependency.as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            edges("go:example.com/apps/cli"),
+            vec!["go:example.com/libs/common"]
+        );
+        assert_eq!(
+            edges("go:example.com/apps/api"),
+            vec!["go:example.com/libs/common"]
+        );
+        assert!(edges("go:example.com/libs/common").is_empty());
     }
 
     #[test]
