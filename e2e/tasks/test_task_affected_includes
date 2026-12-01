@@ -116,15 +116,18 @@ assert_json "mise run --affected --affected-json build" '{
   "tasks": [
     {
       "name": "//crates/app:build",
-      "projects": ["cargo:app"]
+      "projects": ["cargo:app"],
+      "dependencies": []
     },
     {
       "name": "//crates/core:build",
-      "projects": ["cargo:core"]
+      "projects": ["cargo:core"],
+      "dependencies": []
     },
     {
       "name": "//crates/nested/deep:build",
-      "projects": ["cargo:deep"]
+      "projects": ["cargo:deep"],
+      "dependencies": []
     }
   ]
 }'

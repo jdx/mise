@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# A read-only run of a dependency that misses still passes its key on, so a
+# dependent whose own entry is cached restores it instead of rerunning.
+cat <<'TOML' >mise.toml
+[settings]
+experimental = true
+
+[tasks.a]
+run = "mkdir -p out && cat a.src > out/a.txt"
+sources = ["a.src"]
+outputs = ["out/a.txt"]
+cache = { enabled = true }
+
+[tasks.b]
+run = "cat out/a.txt b.src && printf 'ran\n' >> b-runs.txt"
+depends = ["a"]
+sources = ["b.src"]
+outputs = []
+cache = { enabled = true }
+TOML
+echo a >a.src
+echo b >b.src
+
+mise run --task-cache read-write b
+assert "cat b-runs.txt" "ran"
+
+mise cache clear --task a
+rm -rf out
+mise run --task-cache read-only b >run1.log 2>&1
+assert_contains "cat run1.log" "[a] cache miss"
+assert_not_contains "cat run1.log" "dependency completed without a cache key"
+assert_not_contains "cat run1.log" "[b] cache miss"
+assert "cat b-runs.txt" "ran"
+assert "cat out/a.txt" "a"
+
+# Read-only stored nothing for a.
+mise run --task-cache read-only a >run2.log 2>&1
+assert_contains "cat run2.log" "[a] cache miss"
+
+# A source change while a runs still drops its key.
+cat <<'TOML' >mise.toml
+[settings]
+experimental = true
+
+[tasks.a]
+run = "mkdir -p out && cat a.src > out/a.txt && echo changed >> a.src"
+sources = ["a.src"]
+outputs = ["out/a.txt"]
+cache = { enabled = true }
+
+[tasks.b]
+run = "cat out/a.txt b.src && printf 'ran\n' >> b-runs.txt"
+depends = ["a"]
+sources = ["b.src"]
+outputs = []
+cache = { enabled = true }
+TOML
+mise run --task-cache read-only b >run3.log 2>&1
+assert_contains "cat run3.log" "changed while the task ran; not caching"
+assert_contains "cat run3.log" "[b] cache miss: dependency completed without a cache key"

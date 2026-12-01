@@ -276,8 +276,26 @@ captures() {
 		cp -a "$kept/." "$out/"
 		touch "$kept"
 	else
-		say "recording the captures"
-		limit "${SHOWREEL_CAPTURE_TIMEOUT:-45m}" "$capture"
+		# A recording times its commands live, so one can run the reel past
+		# its sections' beats (a slow install or check on a busy runner). Keep
+		# only a set the reel's tests accept, and record again otherwise: a
+		# kept set that fails them would fail every later run on its key.
+		local try=1 tries=3
+		while :; do
+			say "recording the captures (try $try of $tries)"
+			limit "${SHOWREEL_CAPTURE_TIMEOUT:-45m}" "$capture"
+			if test_reel >&2; then break; fi
+			# Left in out/, the rejected set would be taken for the one for its key,
+			# even when a later recording fails before it replaces the set.
+			rm -f "$out/versions.json"
+			if [ "$try" -ge "$tries" ]; then
+				say "no recording of the captures passed the reel's tests in $tries tries"
+				return 1
+			fi
+			# stdout is the key this prints, and CI warnings go to stdout
+			warn "a recording of the captures failed the reel's tests; recording again" >&2
+			try=$((try + 1))
+		done
 		got=$(json_key "$out/versions.json")
 		tmp="$cache/captures/.$got.partial"
 		rm -rf "$tmp"
@@ -288,6 +306,12 @@ captures() {
 		mv "$tmp" "$cache/captures/$got"
 	fi
 	json_key "$out/versions.json"
+}
+
+# test_reel: the reel's tests against the captures in out/.
+test_reel() {
+	(cd "$root" && SHOWREEL_CAPTURES="$out" SHOWREEL_REQUIRE_CHROMIUM=1 SHOWREEL_REQUIRE_CAPTURES=1 \
+		mise run docs:showreel-test)
 }
 
 # keep KEY: the render in docs/public, with the facts the page quotes, in DIR.
@@ -395,8 +419,7 @@ render)
 		fi
 		# A broken reel stops here, before the minutes-long render.
 		say "testing the reel"
-		(cd "$root" && SHOWREEL_CAPTURES="$out" SHOWREEL_REQUIRE_CHROMIUM=1 SHOWREEL_REQUIRE_CAPTURES=1 \
-			mise run docs:showreel-test)
+		test_reel
 		say "rendering $rkey"
 		render_now
 		keep "$rkey"

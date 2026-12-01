@@ -41,6 +41,8 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 - **`--affected-json`** — Print the affected projects and tasks as JSON without running tasks
+
+  Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
 - **`--affected-uncommitted`** — Count staged and unstaged changes to tracked files
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNCOMMITTED`.

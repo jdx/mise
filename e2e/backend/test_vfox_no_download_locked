@@ -46,11 +46,29 @@ assert_not_contains "cat mise.lock" "url ="
 assert_succeed "mise install --locked"
 assert_contains "mise ls --installed nodl" "1.0.0"
 
-# Without the flag, the same plugin is refused in locked mode.
+# Without the flag, a plugin whose PreInstall returns no URL (it installs in
+# PostInstall, like jdx/vfox-poetry) still installs in locked mode: the locked
+# version is all there is to pin.
 rm -rf "$MISE_DATA_DIR/installs/nodl"
 grep -v 'downloads = false' "$PLUGIN_DIR/metadata.lua" >"$PLUGIN_DIR/metadata.lua.new"
 mv "$PLUGIN_DIR/metadata.lua.new" "$PLUGIN_DIR/metadata.lua"
-assert_contains "mise install --locked 2>&1 || true" "No lockfile URL found"
+rm mise.lock
+touch mise.lock
+mise lock
+assert_not_contains "cat mise.lock" "url ="
+assert_succeed "mise lock --check"
+assert_succeed "mise install --locked"
+assert_contains "mise ls --installed nodl" "1.0.0"
+
+# A plugin that returns a URL the lockfile does not pin is still refused, before
+# anything is downloaded.
+cat >"$PLUGIN_DIR/hooks/pre_install.lua" <<'LUA'
+function PLUGIN:PreInstall(ctx)
+	return { version = ctx.version, url = "https://example.com/nodl.tar.gz" }
+end
+LUA
+rm -rf "$MISE_DATA_DIR/installs/nodl"
+assert_fail_contains "mise install --locked" "No lockfile URL found"
 
 # A plugin that declares downloads = false must not return a url.
 echo 'PLUGIN.downloads = false' >>"$PLUGIN_DIR/metadata.lua"

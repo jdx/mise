@@ -1531,13 +1531,7 @@ impl TaskExecutor {
             }
             None => None,
         };
-        let cache_key = if self.task_cache.writes()
-            && let Some(cache) = artifact_cache
-        {
-            let output = output_capture
-                .as_ref()
-                .map(|output| output.lock().unwrap().clone())
-                .unwrap_or_default();
+        let cache_key = if let Some(cache) = artifact_cache {
             if let Some(source) = cache.source_changed_since_key(task, config).await {
                 warn!(
                     "task {}: {} changed while the task ran; not caching",
@@ -1545,7 +1539,15 @@ impl TaskExecutor {
                     display_path(&source)
                 );
                 None
+            } else if !self.task_cache.writes() {
+                // A read-only run stores nothing, but like a raw run its key still
+                // identifies the outputs it produced, so dependents can still hit.
+                Some(cache.key().to_string())
             } else {
+                let output = output_capture
+                    .as_ref()
+                    .map(|output| output.lock().unwrap().clone())
+                    .unwrap_or_default();
                 match cache.store(task, &output, execution_duration).await {
                     Ok(()) => {
                         if let Err(err) = cache.mark_current() {

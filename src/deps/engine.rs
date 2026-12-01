@@ -103,6 +103,10 @@ impl DepsProvider for ScopedDepsProvider {
         self.inner.optional_outputs()
     }
 
+    fn runtimes(&self) -> Vec<&'static str> {
+        self.inner.runtimes()
+    }
+
     fn install_command(&self) -> Result<super::DepsCommand> {
         self.inner.install_command()
     }
@@ -137,6 +141,7 @@ use super::providers::{
     UvDepsProvider, YarnDepsProvider,
 };
 use super::rule::BUILTIN_PROVIDERS;
+use super::runtimes;
 use super::state::{self, DepsState};
 use super::{DepsProvider, DepsProviderApplicability, FreshnessResult};
 
@@ -185,6 +190,7 @@ struct DepsJob {
     id: String,
     cmd: super::DepsCommand,
     command_hash: String,
+    runtimes: BTreeMap<String, String>,
     outputs: Vec<PathBuf>,
     depends: Vec<String>,
     timeout: Option<std::time::Duration>,
@@ -534,8 +540,10 @@ impl DepsEngine {
         effective_env: &BTreeMap<String, String>,
     ) -> Result<FreshnessResult> {
         let provider = provider.rendered(effective_env)?;
-        let command_hash = provider.install_command()?.freshness_hash();
-        self.check_freshness(provider.as_ref(), &command_hash)
+        let cmd = provider.install_command()?;
+        let command_hash = cmd.freshness_hash();
+        let runtimes = runtimes::resolve(&provider.runtimes(), effective_env, &cmd);
+        self.check_freshness(provider.as_ref(), &command_hash, &runtimes)
     }
 
     /// Check if any auto-enabled provider has stale outputs (without running)
@@ -550,8 +558,10 @@ impl DepsEngine {
             .filter(|p| matches!(p.applicability(), Applicable))
             .filter_map(|p| {
                 let result = p.rendered(effective_env).and_then(|rendered| {
-                    let command_hash = rendered.install_command()?.freshness_hash();
-                    self.check_freshness(rendered.as_ref(), &command_hash)
+                    let cmd = rendered.install_command()?;
+                    let command_hash = cmd.freshness_hash();
+                    let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);
+                    self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
                 });
                 match result {
                     Ok(r) if !r.is_fresh() => Some((p.id(), r.reason().to_string())),
@@ -657,10 +667,11 @@ impl DepsEngine {
             let provider = provider.rendered(&opts.env)?;
             let cmd = provider.install_command()?;
             let command_hash = cmd.freshness_hash();
+            let runtimes = runtimes::resolve(&provider.runtimes(), &opts.env, &cmd);
             let freshness = if opts.force {
                 FreshnessResult::Forced
             } else {
-                self.check_freshness(provider.as_ref(), &command_hash)?
+                self.check_freshness(provider.as_ref(), &command_hash, &runtimes)?
             };
 
             if !freshness.is_fresh() {
@@ -680,6 +691,7 @@ impl DepsEngine {
                         id,
                         cmd,
                         command_hash,
+                        runtimes,
                         outputs,
                         depends,
                         timeout,
@@ -745,6 +757,10 @@ impl DepsEngine {
                 .iter()
                 .map(|job| (job.id.clone(), job.command_hash.clone()))
                 .collect();
+            let job_runtimes: HashMap<String, BTreeMap<String, String>> = to_run
+                .iter()
+                .map(|job| (job.id.clone(), job.runtimes.clone()))
+                .collect();
             let has_deps = to_run.iter().any(|j| !j.depends.is_empty());
             // Read before the run: a venv mise recreates during the run gets a
             // newer generation, which keeps its providers stale.
@@ -788,6 +804,10 @@ impl DepsEngine {
                         if let Some(command_hash) = command_hashes.get(id) {
                             st.set_command_hash(provider_id, command_hash.clone());
                         }
+                        st.set_runtimes(
+                            provider_id,
+                            job_runtimes.get(id).cloned().unwrap_or_default(),
+                        );
                         st.set_output_rules(provider_id, provider.base().output_rules_hash());
                         let generations = provider
                             .outputs()
@@ -1072,6 +1092,7 @@ impl DepsEngine {
         &self,
         provider: &dyn DepsProvider,
         command_hash: &str,
+        runtimes: &BTreeMap<String, String>,
     ) -> Result<FreshnessResult> {
         if let DepsProviderApplicability::Inactive(reason) = provider.applicability() {
             return Err(eyre::eyre!(
@@ -1152,7 +1173,12 @@ impl DepsEngine {
 
         // Existing outputs without sources are fresh by definition. Command fingerprints only
         // invalidate providers whose source state can otherwise be compared across runs.
+        // A runtime the installs belong to is a freshness signal of its own, so
+        // a provider without sources still re-runs when it changes.
         if sources.is_empty() {
+            if let Some(reason) = runtimes::change_reason(st.get_runtimes(provider_id), runtimes) {
+                return Ok(FreshnessResult::Stale(reason));
+            }
             return Ok(FreshnessResult::NoSources);
         }
 
@@ -1175,6 +1201,12 @@ impl DepsEngine {
             None => {
                 return Ok(FreshnessResult::Stale("no previous state".to_string()));
             }
+        }
+
+        // A runtime the provider's installs belong to (e.g. the Ruby that built
+        // vendored gems) now resolves to a different executable.
+        if let Some(reason) = runtimes::change_reason(st.get_runtimes(provider_id), runtimes) {
+            return Ok(FreshnessResult::Stale(reason));
         }
 
         let current_hashes = state::hash_sources(&sources, project_root)?;
@@ -1309,5 +1341,59 @@ impl DepsEngine {
             style::prefix(&prefix, &name, false),
             style::prefix(prefix, name, true),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::rule::DepsProviderConfig;
+
+    fn ruby(path: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("ruby".to_string(), path.to_string())])
+    }
+
+    #[test]
+    fn runtime_change_marks_a_provider_without_sources_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Gemfile.lock"), "").unwrap();
+        std::fs::create_dir_all(tmp.path().join("vendor/bundle")).unwrap();
+        // `sources = []` with an output: freshness comes from outputs only.
+        let provider = BundlerDepsProvider::new(
+            tmp.path(),
+            DepsProviderConfig {
+                sources: Some(vec![]),
+                outputs: Some(vec!["vendor/bundle".into()]),
+                ..Default::default()
+            },
+        );
+        let engine = DepsEngine { providers: vec![] };
+        let mut st = DepsState::default();
+        st.set_runtimes("bundler", ruby("/rubies/4.0.9/bin/ruby"));
+        st.save(tmp.path()).unwrap();
+
+        let same = engine
+            .check_freshness(&provider, "", &ruby("/rubies/4.0.9/bin/ruby"))
+            .unwrap();
+        assert!(
+            matches!(same, FreshnessResult::NoSources),
+            "expected no sources, got {same:?}"
+        );
+
+        let changed = engine
+            .check_freshness(&provider, "", &ruby("/rubies/4.0.10/bin/ruby"))
+            .unwrap();
+        let FreshnessResult::Stale(reason) = changed else {
+            panic!("expected stale, got {changed:?}");
+        };
+        let shown = |path: &str| crate::file::display_path(std::path::Path::new(path));
+        assert_eq!(
+            reason,
+            format!(
+                "ruby changed from {} to {}",
+                shown("/rubies/4.0.9/bin/ruby"),
+                shown("/rubies/4.0.10/bin/ruby")
+            )
+        );
     }
 }

@@ -25,6 +25,8 @@ pub struct MonorepoConfig {
     /// Use a single lockfile at the monorepo root for descendant config roots. true opts in now, false keeps lockfiles next to subproject configs, and unset keeps the current behavior until the scheduled default flip.
     // None follows the rollout default; true opts in, false keeps colocated locks.
     pub lockfile: Option<bool>,
+    /// Paths, relative to the monorepo root, whose changes select no project for `mise run --affected`, such as README.md or .github/renovate.json. Uses the same glob syntax as task sources; a path that also matches task_config.global_inputs still selects every project.
+    pub affected_ignore: Option<Vec<String>>,
     /// Task defaults applied by task name across inferred and explicit workspace projects
     #[serde(default)]
     #[schemars(schema_with = "task_defaults")]

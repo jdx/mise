@@ -1049,6 +1049,14 @@ impl Config {
         Ok(graph)
     }
 
+    /// `[monorepo].affected_ignore` of the active monorepo root: changed paths that
+    /// select no project for `mise run --affected`.
+    pub fn monorepo_affected_ignore(&self) -> Vec<String> {
+        find_monorepo_config(&self.config_files)
+            .and_then(|config| config.monorepo.affected_ignore)
+            .unwrap_or_default()
+    }
+
     /// Resolves workspace-global task inputs using the active monorepo root context.
     pub async fn monorepo_global_task_inputs(self: &Arc<Self>) -> Result<Vec<String>> {
         let monorepo_config = find_monorepo_config(&self.config_files)
@@ -2492,6 +2500,9 @@ fn resolve_monorepo_config_at_root(
         monorepo.path_aliases.extend(layer.path_aliases.clone());
         if layer.lockfile.is_some() {
             monorepo.lockfile = layer.lockfile;
+        }
+        if layer.affected_ignore.is_some() {
+            monorepo.affected_ignore.clone_from(&layer.affected_ignore);
         }
         monorepo.projects.extend(layer.projects.clone());
         monorepo.task_defaults.extend(layer.task_defaults.clone());

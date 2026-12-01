@@ -92,6 +92,14 @@ fn env_reads_match(
         .all(|(key, seen)| get_env_var(env, key).map(|value| hash_sha256_to_str(value)) == *seen)
 }
 
+/// Whether the lockfile pins a download (a URL or checksum) for `tv` on any
+/// platform, which only a plugin whose PreInstall returned a URL leaves.
+fn lockfile_pins_a_download(tv: &ToolVersion) -> bool {
+    tv.lock_platforms
+        .values()
+        .any(|p| p.url.is_some() || p.checksum.is_some())
+}
+
 /// Whether `version` can name a plugin alias like `recommended`. Pinned
 /// versions, `latest`, `system` and `ref:`-style requests never do, so they
 /// skip the lookup.
@@ -650,6 +658,17 @@ impl Backend for VfoxBackend {
             .is_none_or(|m| m.downloads)
     }
 
+    /// A tool plugin may install without downloading anything (its PreInstall
+    /// returns no URL and PostInstall does the work), and `mise lock` then
+    /// records only the version. Whether PreInstall returns a URL is not known
+    /// offline, so locked mode asks for one up front only once the lockfile
+    /// holds a URL or checksum for some platform. Otherwise the install itself
+    /// refuses a PreInstall URL the lockfile does not pin (see
+    /// `Vfox::locked_without_url`).
+    fn requires_lockfile_url(&self, tv: &ToolVersion) -> bool {
+        self.supports_lockfile_url() && lockfile_pins_a_download(tv)
+    }
+
     fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
         // TODO: support a vfox backend plugin capability/metadata field for
         // declaring which tool options affect BackendListVersions. The
@@ -797,6 +816,13 @@ impl Backend for VfoxBackend {
             .lock_platforms
             .get(&platform_key)
             .and_then(|pi| pi.checksum.clone());
+        // In locked mode a platform the lockfile has no URL for may install only
+        // if the plugin downloads nothing for it.
+        vfox.locked_without_url = ctx.locked
+            && tv
+                .lock_platforms
+                .get(&platform_key)
+                .is_none_or(|pi| pi.url.is_none());
 
         // Save expected provenance before take() so we can detect type changes afterward,
         // then clear it so we can detect whether install re-sets it.
@@ -1663,6 +1689,42 @@ pub(crate) async fn download_with_plugin_headers(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_lockfile_pins_a_download() {
+        let ba = Arc::new(BackendArg::new_raw(
+            "poetry".to_string(),
+            Some("vfox:jdx/vfox-poetry".to_string()),
+            "poetry".to_string(),
+            None,
+            crate::args::BackendResolution::new(true),
+        ));
+        let request =
+            crate::toolset::ToolRequest::new(ba, "2.5.2", crate::toolset::ToolSource::Argument)
+                .unwrap();
+        let mut tv = ToolVersion::new(request, "2.5.2".to_string());
+        // `mise lock` records only the version for a plugin that downloads nothing
+        assert!(!lockfile_pins_a_download(&tv));
+        tv.lock_platforms
+            .insert("linux-x64".to_string(), PlatformInfo::default());
+        assert!(!lockfile_pins_a_download(&tv));
+        tv.lock_platforms.insert(
+            "macos-arm64".to_string(),
+            PlatformInfo {
+                checksum: Some("sha256:abc".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(lockfile_pins_a_download(&tv));
+        tv.lock_platforms.insert(
+            "macos-arm64".to_string(),
+            PlatformInfo {
+                url: Some("https://example.com/tool.tar.gz".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(lockfile_pins_a_download(&tv));
+    }
 
     #[test]
     fn test_could_be_alias() {
