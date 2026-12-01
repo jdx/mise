@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::Result;
 use path_absolutize::Absolutize;
@@ -29,6 +29,37 @@ pub(crate) fn register_base_cache_keys() {
 /// Returns every cache root maintained by whole-cache clear and prune operations.
 pub fn cache_dirs() -> Result<Vec<PathBuf>> {
     cache_dirs_with_task_cache(crate::task::task_cache::task_cache_dir())
+}
+
+/// Prunes one of the roots [`cache_dirs`] returns.
+///
+/// The task artifact cache is pruned an entry at a time by its last use, so the
+/// sweep of a root that holds it leaves it to [`prune_task_cache`] rather than
+/// aging its files one by one.
+///
+/// [`prune_task_cache`]: crate::task::task_cache::prune_task_cache
+pub fn prune_cache_root(root: &Path, opts: &PruneOptions) -> Result<PruneResults> {
+    prune_cache_root_with_task_cache(root, &crate::task::task_cache::task_cache_dir(), opts)
+}
+
+fn prune_cache_root_with_task_cache(
+    root: &Path,
+    task_cache_dir: &Path,
+    opts: &PruneOptions,
+) -> Result<PruneResults> {
+    let root = root.absolutize()?.to_path_buf();
+    let task_cache_dir = task_cache_dir.absolutize()?.to_path_buf();
+    if !task_cache_dir.starts_with(&root) {
+        return prune(&root, opts);
+    }
+    let mut results = PruneResults::default();
+    if task_cache_dir != root {
+        let mut opts = opts.clone();
+        opts.exclude.push(task_cache_dir.clone());
+        results += prune(&root, &opts)?;
+    }
+    results += crate::task::task_cache::prune_task_cache(&task_cache_dir, opts)?;
+    Ok(results)
 }
 
 /// Adds an external task cache to the global cache roots without double-scanning
@@ -63,6 +94,7 @@ pub fn auto_prune() -> Result<()> {
         dry_run: false,
         verbose: false,
         age,
+        exclude: vec![],
     };
     let mut prune_env_cache = false;
     for (index, cache_dir) in cache_dirs.into_iter().enumerate() {
@@ -70,7 +102,7 @@ pub fn auto_prune() -> Result<()> {
             debug!(
                 "pruning old cache files, this behavior can be modified with the MISE_CACHE_PRUNE_AGE setting"
             );
-            prune(&cache_dir, &opts)?;
+            prune_cache_root(&cache_dir, &opts)?;
             if index == 0 {
                 prune_env_cache = true;
             }
@@ -83,6 +115,7 @@ pub fn auto_prune() -> Result<()> {
             dry_run: false,
             verbose: false,
             age: settings.env_cache_ttl(),
+            exclude: vec![],
         };
         prune(&env_cache_dir, &env_opts)?;
     }
@@ -93,7 +126,10 @@ pub fn auto_prune() -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::file;
     use pretty_assertions::assert_eq;
+    use std::fs;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn test_cache() {
@@ -156,6 +192,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(val, 2);
+    }
+
+    #[test]
+    fn prune_cache_root_ages_a_nested_task_cache_by_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let task_cache_dir = root.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let write = |path: PathBuf, modified| {
+            fs::write(&path, "x").unwrap();
+            file::set_times(&path, Some(long_ago), Some(modified)).unwrap();
+            path
+        };
+        let archive = write(
+            task_cache_dir.join("entry.tar.zst"),
+            std::time::SystemTime::now(),
+        );
+        let manifest = write(
+            task_cache_dir.join("entry.json"),
+            std::time::SystemTime::now(),
+        );
+        let other = write(root.path().join("other"), long_ago);
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        let results =
+            prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+
+        assert_eq!(results.count, 1);
+        assert!(!other.exists());
+        assert!(archive.exists(), "prune split a task cache entry in use");
+        assert!(manifest.exists());
     }
 
     #[test]

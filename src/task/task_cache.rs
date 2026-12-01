@@ -1,3 +1,4 @@
+use crate::cache::{PruneOptions, PruneResults};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::dirs;
 use crate::duration;
@@ -928,10 +929,27 @@ fn task_cache_limits() -> Result<TaskCacheLimits> {
 struct TaskCacheLimitEntry {
     key: String,
     size: u64,
+    /// The manifest, plus the archive when the entry has one.
+    files: u64,
     last_accessed: SystemTime,
 }
 
 fn enforce_task_cache_limits(cache_dir: &Path, limits: TaskCacheLimits) -> Result<()> {
+    evict_task_cache_entries(cache_dir, limits, None).map(|_| ())
+}
+
+/// Removes the least recently used entries until the cache is within `limits`.
+///
+/// An entry's archive and manifest go together, aged by the entry's last use:
+/// the later modification time of the two, which a restore or a current-output
+/// replay refreshes. With `prune` set, removals are announced as `mise cache
+/// prune` reports them, and a dry run only reports.
+fn evict_task_cache_entries(
+    cache_dir: &Path,
+    limits: TaskCacheLimits,
+    prune: Option<&PruneOptions>,
+) -> Result<PruneResults> {
+    let mut results = PruneResults::default();
     let mut entries = task_cache_limit_entries(cache_dir)?;
     entries.sort_by(|a, b| {
         a.last_accessed
@@ -961,6 +979,15 @@ fn enforce_task_cache_limits(cache_dir: &Path, limits: TaskCacheLimits) -> Resul
         }
     }
     for entry in entries.iter().filter(|entry| remove.contains(&entry.key)) {
+        let manifest = cache_dir.join(format!("{}.json", entry.key));
+        if prune.is_some_and(|opts| opts.dry_run) {
+            announce_prune(&manifest, prune);
+            results += PruneResults {
+                size: entry.size,
+                count: entry.files,
+            };
+            continue;
+        }
         let _entry_lock = task_cache_entry_lock(cache_dir, &entry.key)?;
         let Some(current) = task_cache_limit_entry(cache_dir, &entry.key)? else {
             continue;
@@ -968,10 +995,92 @@ fn enforce_task_cache_limits(cache_dir: &Path, limits: TaskCacheLimits) -> Resul
         if current.last_accessed > entry.last_accessed {
             continue;
         }
+        announce_prune(&manifest, prune);
         remove_cache_file(&cache_dir.join(format!("{}.tar.zst", entry.key)))?;
-        remove_cache_file(&cache_dir.join(format!("{}.json", entry.key)))?;
+        remove_cache_file(&manifest)?;
+        results += PruneResults {
+            size: current.size,
+            count: current.files,
+        };
     }
-    Ok(())
+    Ok(results)
+}
+
+fn announce_prune(path: &Path, prune: Option<&PruneOptions>) {
+    match prune {
+        Some(opts) if opts.dry_run || opts.verbose => {
+            info!("pruning {}", file::display_path(path))
+        }
+        Some(_) => debug!("pruning {}", file::display_path(path)),
+        None => {}
+    }
+}
+
+/// Prunes the task artifact cache for `mise cache prune` and the automatic
+/// sweep.
+///
+/// The generic sweep ages each file by its access time, which can take an
+/// entry's archive and leave its manifest, a corrupt entry. This removes
+/// entries whole by their last use, the measure `task.cache_max_age` uses, and
+/// applies that setting when it is set; otherwise `age`, the prune age.
+pub(crate) fn prune_task_cache(cache_dir: &Path, opts: &PruneOptions) -> Result<PruneResults> {
+    let max_age = task_cache_limits()?.max_age.unwrap_or(opts.age);
+    prune_task_cache_entries(cache_dir, max_age, opts)
+}
+
+fn prune_task_cache_entries(
+    cache_dir: &Path,
+    max_age: Duration,
+    opts: &PruneOptions,
+) -> Result<PruneResults> {
+    if !cache_dir.is_dir() {
+        return Ok(PruneResults::default());
+    }
+    let limits = TaskCacheLimits {
+        max_age: Some(max_age),
+        max_size: None,
+    };
+    let mut results = evict_task_cache_entries(cache_dir, limits, Some(opts))?;
+    // What is left and belongs to no entry: an archive whose manifest is gone,
+    // an abandoned partial write, or the remote store's staging directory.
+    for dir_entry in fs::read_dir(cache_dir)? {
+        let path = dir_entry?.path();
+        let Ok(metadata) = path.symlink_metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            results += crate::cache::prune(&path, opts)?;
+            continue;
+        }
+        let partial_key = partial_cache_key(&path);
+        let key = partial_key.or_else(|| {
+            let filename = path.file_name()?.to_str()?;
+            filename
+                .strip_suffix(".tar.zst")
+                .or_else(|| filename.strip_suffix(".json"))
+        });
+        if partial_key.is_none()
+            && key.is_some_and(|key| cache_dir.join(format!("{key}.json")).exists())
+        {
+            // Part of an entry that is still in use.
+            continue;
+        }
+        if metadata.modified()?.elapsed().unwrap_or_default() <= max_age {
+            continue;
+        }
+        announce_prune(&path, Some(opts));
+        if !opts.dry_run {
+            let _entry_lock = key
+                .map(|key| task_cache_entry_lock(cache_dir, key))
+                .transpose()?;
+            remove_cache_file(&path)?;
+        }
+        results += PruneResults {
+            size: metadata.len(),
+            count: 1,
+        };
+    }
+    Ok(results)
 }
 
 fn task_cache_limit_entries(cache_dir: &Path) -> Result<Vec<TaskCacheLimitEntry>> {
@@ -1010,6 +1119,7 @@ fn task_cache_limit_entry(cache_dir: &Path, key: &str) -> Result<Option<TaskCach
         .unwrap_or(UNIX_EPOCH);
     Ok(Some(TaskCacheLimitEntry {
         key: key.to_string(),
+        files: 1 + u64::from(archive.is_some()),
         size: manifest
             .len()
             .saturating_add(archive.map_or(0, |metadata| metadata.len())),
@@ -2021,6 +2131,55 @@ mod tests {
 
         assert!(!cache_dir.path().join("middle.json").exists());
         assert!(cache_dir.path().join("newest.json").exists());
+    }
+
+    #[test]
+    fn prune_removes_task_cache_entries_whole_by_last_use() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let long_ago = SystemTime::now() - 60 * day;
+        let write = |name: &str, accessed: SystemTime, modified: SystemTime| {
+            let path = cache_dir.path().join(name);
+            fs::write(&path, [0_u8; 5]).unwrap();
+            file::set_times(&path, Some(accessed), Some(modified)).unwrap();
+            path
+        };
+        // Used today, though restoring the cache left its archive's access
+        // time behind: the case that left a manifest without its archive.
+        let used = [
+            write("used.json", long_ago, SystemTime::now()),
+            write("used.tar.zst", long_ago, SystemTime::now()),
+        ];
+        let unused = [
+            write("unused.json", long_ago, long_ago),
+            write("unused.tar.zst", long_ago, long_ago),
+        ];
+        let orphan = write("orphan.tar.zst", long_ago, long_ago);
+        let partial = write("busy.part-deadbeef.json", long_ago, long_ago);
+        let opts = |dry_run| PruneOptions {
+            dry_run,
+            verbose: false,
+            age: 30 * day,
+            exclude: vec![],
+        };
+
+        let dry = prune_task_cache_entries(cache_dir.path(), 30 * day, &opts(true)).unwrap();
+        assert_eq!(dry.count, 4);
+        assert!(unused.iter().chain([&orphan, &partial]).all(|p| p.exists()));
+
+        let removed = prune_task_cache_entries(cache_dir.path(), 30 * day, &opts(false)).unwrap();
+        assert_eq!(removed, PruneResults { size: 20, count: 4 });
+        assert!(used.iter().all(|p| p.exists()));
+        assert!(!unused.iter().chain([&orphan, &partial]).any(|p| p.exists()));
+
+        // `task.cache_max_age` replaces the prune age when it is set.
+        let kept = prune_task_cache_entries(cache_dir.path(), 90 * day, &opts(false)).unwrap();
+        assert_eq!(kept.count, 0);
+        let stale = write("stale.json", long_ago, long_ago);
+        prune_task_cache_entries(cache_dir.path(), 90 * day, &opts(false)).unwrap();
+        assert!(stale.exists());
+        prune_task_cache_entries(cache_dir.path(), day, &opts(false)).unwrap();
+        assert!(!stale.exists());
     }
 
     #[test]

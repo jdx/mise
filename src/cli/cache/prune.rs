@@ -11,6 +11,7 @@ use eyre::Result;
 /// Removes cache files not accessed within the `cache_prune_age` setting. Set it to
 /// `0s` to keep cache files indefinitely. mise also prunes the cache now and then
 /// on its own.
+
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -33,7 +34,7 @@ pub(super) struct CachePrune {
 impl CachePrune {
     pub(super) fn run(self) -> Result<()> {
         let settings = Settings::get();
-        let mut results = PruneResults { size: 0, count: 0 };
+        let mut results = PruneResults::default();
 
         // `cache_prune_age = "0s"` is documented as keeping cache files
         // indefinitely, and the automatic prune stops for it. Falling back to
@@ -50,6 +51,7 @@ impl CachePrune {
                     dry_run: self.dry_run,
                     verbose: self.verbose > 0,
                     age,
+                    exclude: vec![],
                 };
 
                 let cache_dirs = match &self.tool {
@@ -70,9 +72,11 @@ impl CachePrune {
 
                 for p in cache_dirs {
                     if p.exists() {
-                        let r = cache::prune(&p, &opts)?;
-                        results.size += r.size;
-                        results.count += r.count;
+                        results += if self.tool.is_some() {
+                            cache::prune(&p, &opts)?
+                        } else {
+                            cache::prune_cache_root(&p, &opts)?
+                        };
                     }
                 }
             }
@@ -85,10 +89,9 @@ impl CachePrune {
                 dry_run: self.dry_run,
                 verbose: self.verbose > 0,
                 age: settings.env_cache_ttl(),
+                exclude: vec![],
             };
-            let r = cache::prune(&env_cache_dir, &env_opts)?;
-            results.size += r.size;
-            results.count += r.count;
+            results += cache::prune(&env_cache_dir, &env_opts)?;
         }
 
         let count = results.count;
