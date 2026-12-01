@@ -3091,8 +3091,12 @@ fn copy_hard_link_target(
                 "a directory is in the way",
             ));
         }
-        Ok(_) => {
-            if fs::canonicalize(&output)? == fs::canonicalize(&source)? {
+        Ok(meta) => {
+            // A symlink in the way is replaced, not followed, whatever it points at. Any
+            // other file must not be the target itself under another spelling.
+            if !meta.file_type().is_symlink()
+                && fs::canonicalize(&output)? == fs::canonicalize(&source)?
+            {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "hard link names itself",

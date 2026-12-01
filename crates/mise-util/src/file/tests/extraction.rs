@@ -1166,6 +1166,8 @@ fn test_extract_archive_makes_hard_links() {
     let archive = dir.path().join("pkg.tar");
     let dest = dir.path().join("out");
     std::fs::write(&archive, hard_link_tar("pkg/bin/tool")).unwrap();
+    // Where the filesystem refuses hard links (Android), extraction copies instead.
+    let links_allowed = std::fs::hard_link(&archive, dir.path().join("probe")).is_ok();
 
     extract_archive(
         &archive,
@@ -1178,12 +1180,52 @@ fn test_extract_archive_makes_hard_links() {
     let tool = std::fs::read(dest.join("pkg/bin/tool")).unwrap();
     assert_eq!(std::fs::read(dest.join("pkg/libexec/tool")).unwrap(), tool);
     #[cfg(unix)]
-    assert_eq!(
-        std::fs::metadata(dest.join("pkg/bin/tool")).unwrap().ino(),
-        std::fs::metadata(dest.join("pkg/libexec/tool"))
-            .unwrap()
-            .ino()
-    );
+    if links_allowed {
+        assert_eq!(
+            std::fs::metadata(dest.join("pkg/bin/tool")).unwrap().ino(),
+            std::fs::metadata(dest.join("pkg/libexec/tool"))
+                .unwrap()
+                .ino()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = links_allowed;
+}
+
+/// The output of a hard link may already be a symlink, dangling or pointing at the target;
+/// the copy fallback replaces it rather than following it.
+#[cfg(unix)]
+#[test]
+fn test_untar_hard_link_copy_replaces_a_symlink_in_the_way() {
+    for link in ["../bin/missing", "../bin/tool"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(dest.join("pkg/libexec")).unwrap();
+        std::os::unix::fs::symlink(link, dest.join("pkg/libexec/tool")).unwrap();
+
+        unpack_tar(
+            hard_link_tar("pkg/bin/tool").as_slice(),
+            &dest,
+            true,
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+
+        let output = dest.join("pkg/libexec/tool");
+        assert!(
+            !std::fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{link}"
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            std::fs::read(dest.join("pkg/bin/tool")).unwrap(),
+            "{link}"
+        );
+    }
 }
 
 #[test]
