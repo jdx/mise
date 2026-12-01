@@ -1268,7 +1268,7 @@ impl SettingsExt for Settings {
             if let Ok(settings) = Self::parse_settings_file(&path) {
                 let mut layer = SettingsPartial::empty();
                 layer.github = settings.github;
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
         }
         let settings = builder.load()?;
@@ -1744,7 +1744,7 @@ impl SettingsInternal for Settings {
         if policy.trust == SettingsTrustPolicy::TrustedOnly && !is_loaded() {
             bail!("trusted settings resolution requires the base settings to be loaded");
         }
-        let mut builder = Self::builder().preloaded(Self::cli_settings_layer());
+        let mut builder = Self::builder().layer(Self::cli_settings_layer());
         if [
             "MISE_PYPI_UVX",
             "MISE_PIPX_UVX",
@@ -1754,7 +1754,7 @@ impl SettingsInternal for Settings {
         .iter()
         .any(|name| std::env::var_os(name).is_some())
         {
-            let mut env_aliases = Self::builder().preloaded(env_settings_layer()?).load()?;
+            let mut env_aliases = Self::builder().layer(env_settings_layer()?).load()?;
             env_aliases.normalize_pypi_aliases()?;
             let mut alias_layer = SettingsPartial::default();
             // Normalize the environment as its own source before layering it over files.
@@ -1770,12 +1770,12 @@ impl SettingsInternal for Settings {
                 alias_layer.pypi.registry_url = env_aliases.pypi.registry_url.clone();
                 alias_layer.pipx.registry_url = env_aliases.pypi.registry_url;
             }
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
         if let Some(alias_layer) = self_update_env_alias_layer()? {
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
-        builder = builder.preloaded(env_settings_layer()?);
+        builder = builder.layer(env_settings_layer()?);
         if policy.source == SettingsSourcePolicy::Hierarchy {
             for layer in Self::settings_layers_from(root, policy.trust) {
                 if matches!((&layer.pypi.uvx, &layer.pipx.uvx), (Some(a), Some(b)) if a != b)
@@ -1783,9 +1783,9 @@ impl SettingsInternal for Settings {
                 {
                     bail!("conflicting pypi and pipx settings in the same file");
                 }
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
-            builder = builder.preloaded(DEFAULT_SETTINGS.clone());
+            builder = builder.layer(DEFAULT_SETTINGS.clone());
         }
         let mut settings = builder.load()?;
         settings.normalize_pypi_aliases()?;
