@@ -415,6 +415,37 @@ impl std::fmt::Display for GithubRateLimited {
 
 impl std::error::Error for GithubRateLimited {}
 
+/// A response whose status is outside HTTP's 100–599 range.
+///
+/// reqwest's `error_for_status` only flags 4xx and 5xx, so a status such as
+/// 618 passes as success and its body is taken for the content asked for.
+/// GitHub's release-asset CDN answers some downloads with `618 jwt:expired`
+/// when the signed redirect it just issued has already lapsed; mise then saved
+/// that body as the artifact and failed later on a checksum or JSON parse.
+/// A fresh request gets a fresh redirect, so [`is_transient`] retries this.
+#[derive(Debug)]
+struct NonstandardStatus {
+    status: StatusCode,
+    url: Url,
+}
+
+impl std::fmt::Display for NonstandardStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HTTP status {} is not a valid response for {}",
+            self.status.as_u16(),
+            self.url
+        )
+    }
+}
+
+impl std::error::Error for NonstandardStatus {}
+
+fn is_nonstandard_status(status: StatusCode) -> bool {
+    !(100..600).contains(&status.as_u16())
+}
+
 /// Longest `Retry-After` the retry loop will wait out. Past this, retrying
 /// within the backoff schedule only adds requests to a limiter that is still
 /// blocking us, so the 429 is returned for the caller to fall back on.
@@ -459,6 +490,15 @@ pub fn check_status(response: &Response) -> Result<()> {
             }
             None => err.into(),
         });
+    }
+    if is_nonstandard_status(response.status()) {
+        let mut url = response.url().clone();
+        redact_url(&mut url);
+        return Err(NonstandardStatus {
+            status: response.status(),
+            url,
+        }
+        .into());
     }
     Ok(())
 }
@@ -1591,7 +1631,7 @@ impl Client {
         let resp = self
             .send_with_https_fallback(Method::GET, url, headers, "GET")
             .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -1682,7 +1722,7 @@ impl Client {
             },
         )
         .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -1699,7 +1739,7 @@ impl Client {
         let resp = self
             .send_with_https_fallback(Method::HEAD, url, headers, "HEAD")
             .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -4550,14 +4590,20 @@ fn redact_query(query: &str) -> String {
 /// keeps its kind and status, so retry decisions are unaffected.
 pub fn redact_error_url(mut err: reqwest::Error) -> reqwest::Error {
     if let Some(url) = err.url_mut() {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        if let Some(query) = url.query().map(redact_query) {
-            url.set_query(Some(&query));
-        }
-        redact_path_token(url);
+        redact_url(url);
     }
     err
+}
+
+/// Strips credentials, secret query values and path tokens from a URL that
+/// goes into an error message.
+fn redact_url(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    if let Some(query) = url.query().map(redact_query) {
+        url.set_query(Some(&query));
+    }
+    redact_path_token(url);
 }
 
 fn display_github_rate_limit(resp: &Response) {
@@ -4713,7 +4759,9 @@ pub fn is_transient(err: &Report) -> bool {
         }
         // GitHub answers a rate limit with 403, which the status check below
         // treats as deterministic. Classify it with the 429 it means.
-        if e.downcast_ref::<GithubRateLimited>().is_some() {
+        if e.downcast_ref::<GithubRateLimited>().is_some()
+            || e.downcast_ref::<NonstandardStatus>().is_some()
+        {
             return true;
         }
         let Some(reqwest_err) = e.downcast_ref::<reqwest::Error>() else {
