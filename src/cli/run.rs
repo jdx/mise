@@ -702,6 +702,11 @@ async fn included_config_projects(
         {
             continue;
         }
+        // A config that no project owns is inherited by every project, so a file it includes
+        // selects every project even when the file lies inside one.
+        if inherited {
+            owners.extend(graph.projects().map(|project| project.id.clone()));
+        }
         if !owners.is_empty() {
             projects.insert(path.clone(), owners);
         }
