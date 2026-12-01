@@ -40,6 +40,7 @@ fn test_relocate_keg_uses_caller_paths() -> Result<()> {
         tmp.path(),
         "formula",
         false,
+        None,
         Path::new("/custom/brew"),
         Path::new("/custom/repo"),
     )?;
@@ -69,6 +70,7 @@ fn test_relocate_keg_uses_caller_prefix_for_elf_linkage() -> Result<()> {
         tmp.path(),
         "xz",
         false,
+        None,
         Path::new("/custom/linuxbrew"),
         Path::new("/custom/linuxbrew/Homebrew"),
     )?;
@@ -98,6 +100,7 @@ fn test_skip_linkage_still_relocates_text_files() -> Result<()> {
         tmp.path(),
         "formula",
         true,
+        None,
         Path::new("/opt/homebrew"),
         &test_replacements(),
     )?;
@@ -129,28 +132,27 @@ fn test_relocate_macho_hard_links() -> Result<()> {
         std::os::unix::fs::symlink(&paths[0], tmp.path().join("symlink"))?;
         let untouched = tmp.path().join("untouched");
         std::fs::write(&untouched, &content[..32])?;
+        // brew lists every name of a hard-linked file; a listed file has its
+        // placeholders replaced even when linkage is skipped
+        let listed = ["fish", "fish_indent", "fish_key_reader"].map(PathBuf::from);
 
         let mut report = relocate_keg_with_replacements(
             tmp.path(),
             "fish",
             skip_linkage,
+            Some(&listed),
             Path::new("/opt/homebrew"),
             &test_replacements(),
         )?;
 
-        let expected = if skip_linkage { vec![] } else { paths.to_vec() };
         report.changed_files.sort();
         report.changed_machos.sort();
-        assert_eq!(report.changed_files, expected);
-        assert_eq!(report.changed_machos, expected);
+        assert_eq!(report.changed_files, paths, "skip_linkage={skip_linkage}");
+        assert_eq!(report.changed_machos, paths, "skip_linkage={skip_linkage}");
         for path in &paths {
             let relocated = std::fs::read(path)?;
-            if skip_linkage {
-                assert_eq!(relocated, content);
-            } else {
-                assert!(!contains_any_placeholder(&relocated, &test_replacements()));
-                assert!(memmem(&relocated, b"/opt/homebrew/lib/libpcre2.dylib").is_some());
-            }
+            assert!(!contains_any_placeholder(&relocated, &test_replacements()));
+            assert!(memmem(&relocated, b"/opt/homebrew/lib/libpcre2.dylib").is_some());
             assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o555);
         }
         assert_eq!(std::fs::read(&untouched)?, content[..32]);
@@ -243,6 +245,155 @@ fn test_replace_in_binary_growing_does_not_fit() {
     let mut content = b"@@HOMEBREW_CELLAR@@/foo\0after".to_vec();
     let res = replace_in_binary(&mut content, &replacements, Path::new("test"));
     assert!(res.is_err());
+}
+
+/// A Mach-O whose load command needs relocating and whose data holds the
+/// placeholder text as a constant, like mise's own binary does, in a slot its
+/// replacement does not fit.
+fn macho_with_placeholder_constant() -> Vec<u8> {
+    let mut content = macho::tests::fake_macho(b"@@HOMEBREW_PREFIX@@/lib/libx.dylib", 0, 4096);
+    content.extend_from_slice(b"\0@@HOMEBREW_CELLAR@@\0const");
+    content
+}
+
+fn write_file(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+/// brew replaces placeholders only in the files the receipt lists; another
+/// file that holds the placeholder text, even a binary whose constant cannot
+/// take the replacement, keeps it (#16295)
+#[test]
+fn test_relocate_keg_replaces_placeholders_only_in_listed_files() -> Result<()> {
+    for skip_linkage in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let keg = tmp.path();
+        let macho = keg.join("bin/mise");
+        let fish = keg.join("share/fish/vendor_conf.d/mise-activate.fish");
+        let man = keg.join("share/man/man1/mise.1");
+        let unlisted_text = keg.join("share/doc/placeholders.md");
+        let unlisted_binary = keg.join("libexec/data.bin");
+        let macho_content = macho_with_placeholder_constant();
+        let text = "prefix=@@HOMEBREW_PREFIX@@\n";
+        let binary = b"\0@@HOMEBREW_CELLAR@@\0";
+        write_file(&macho, &macho_content)?;
+        write_file(&fish, text)?;
+        write_file(&man, text)?;
+        write_file(&unlisted_text, text)?;
+        write_file(&unlisted_binary, binary)?;
+        let listed = [
+            "share/fish/vendor_conf.d/mise-activate.fish",
+            "./share/man/../man/man1/mise.1",
+        ]
+        .map(PathBuf::from);
+
+        let mut report = relocate_keg_with_replacements(
+            keg,
+            "mise",
+            skip_linkage,
+            Some(&listed),
+            Path::new("/opt/homebrew"),
+            &test_replacements(),
+        )?;
+
+        assert_eq!(std::fs::read_to_string(&fish)?, "prefix=/opt/homebrew\n");
+        assert_eq!(std::fs::read_to_string(&man)?, "prefix=/opt/homebrew\n");
+        assert_eq!(std::fs::read_to_string(&unlisted_text)?, text);
+        assert_eq!(std::fs::read(&unlisted_binary)?, binary);
+        let relocated = std::fs::read(&macho)?;
+        assert!(relocated.ends_with(b"\0@@HOMEBREW_CELLAR@@\0const"));
+        let mut expected = vec![fish, man];
+        if skip_linkage {
+            assert_eq!(relocated, macho_content);
+            assert!(report.changed_machos.is_empty());
+        } else {
+            assert_eq!(
+                macho::tests::find_dylib_name(&relocated),
+                b"/opt/homebrew/lib/libx.dylib"
+            );
+            assert_eq!(report.changed_machos, vec![macho.clone()]);
+            expected.push(macho);
+        }
+        report.changed_files.sort();
+        expected.sort();
+        assert_eq!(report.changed_files, expected);
+    }
+    Ok(())
+}
+
+/// with no `changed_files` in the receipt brew replaces placeholders in every
+/// text file and in no binary, though it still relocates binary linkage
+#[test]
+fn test_relocate_keg_without_list_replaces_placeholders_in_text_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let keg = tmp.path();
+    let macho = keg.join("bin/tool");
+    let text = keg.join("share/tool/config");
+    let binary = keg.join("libexec/data.bin");
+    write_file(&macho, macho_with_placeholder_constant())?;
+    write_file(&text, "prefix=@@HOMEBREW_PREFIX@@\n")?;
+    write_file(&binary, b"\0@@HOMEBREW_CELLAR@@\0")?;
+
+    let mut report = relocate_keg_with_replacements(
+        keg,
+        "tool",
+        false,
+        None,
+        Path::new("/opt/homebrew"),
+        &test_replacements(),
+    )?;
+
+    assert_eq!(std::fs::read_to_string(&text)?, "prefix=/opt/homebrew\n");
+    assert_eq!(std::fs::read(&binary)?, b"\0@@HOMEBREW_CELLAR@@\0");
+    let relocated = std::fs::read(&macho)?;
+    assert_eq!(
+        macho::tests::find_dylib_name(&relocated),
+        b"/opt/homebrew/lib/libx.dylib"
+    );
+    assert!(relocated.ends_with(b"\0@@HOMEBREW_CELLAR@@\0const"));
+    report.changed_files.sort();
+    assert_eq!(report.changed_files, vec![macho, text]);
+    Ok(())
+}
+
+/// an empty list names no file, so nothing but linkage is relocated
+#[test]
+fn test_relocate_keg_with_empty_list() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let text = tmp.path().join("config");
+    std::fs::write(&text, "prefix=@@HOMEBREW_PREFIX@@\n")?;
+    let report = relocate_keg_with_replacements(
+        tmp.path(),
+        "formula",
+        false,
+        Some(&[]),
+        Path::new("/opt/homebrew"),
+        &test_replacements(),
+    )?;
+    assert_eq!(
+        std::fs::read_to_string(&text)?,
+        "prefix=@@HOMEBREW_PREFIX@@\n"
+    );
+    assert!(report.changed_files.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_keg_relative() {
+    let rel = |p: &str| keg_relative(Path::new(p));
+    assert_eq!(
+        rel("share/man/man1/mise.1"),
+        Some("share/man/man1/mise.1".into())
+    );
+    assert_eq!(rel("./bin//mise"), Some("bin/mise".into()));
+    assert_eq!(rel("bin/../share/x"), Some("share/x".into()));
+    assert_eq!(rel("/etc/passwd"), None);
+    assert_eq!(rel("../other/1.0/bin/x"), None);
+    assert_eq!(rel("bin/../../x"), None);
+    assert_eq!(rel("."), None);
+    assert_eq!(rel(""), None);
 }
 
 #[test]
