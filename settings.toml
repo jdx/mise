@@ -4409,9 +4409,10 @@ type = "Path"
 [task.cache_max_age]
 description = "[experimental] Remove task artifact cache entries that have not been used for this long."
 docs = """
-mise enforces it after storing a new entry, and treats an older entry as a
-miss. Unset or `0s` keeps entries regardless of age. It is separate from
-[`cache_prune_age`](/configuration/settings.html#cache_prune_age).
+mise enforces it after storing a new entry, treats an older entry as a miss,
+and `mise cache prune` applies it to the task cache. Unset or `0s` leaves the
+task cache to [`cache_prune_age`](/configuration/settings.html#cache_prune_age),
+which prunes it by the same last use.
 """
 env = "MISE_TASK_CACHE_MAX_AGE"
 optional = true

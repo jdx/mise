@@ -643,6 +643,11 @@ bound the total size of the cache, or
 entries not used within a period. mise enforces both after storing a new entry,
 removing the least recently used entries first, and treats an entry older than
 the age limit as a miss.
+[`mise cache prune`](/cli/cache/prune.html) and the occasional automatic prune
+remove whole entries by the same last use, with `task.cache_max_age` as the
+limit, or [`cache_prune_age`](/configuration/settings.html#cache_prune_age) when
+it is unset. A job that only restores and saves a cache can prune it this way
+without storing an entry.
 
 mise verifies each entry's checksum before restoring it, and concurrent `mise`
 processes can share the cache safely. A corrupt, partial, or unreadable entry,

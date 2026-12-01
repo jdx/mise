@@ -166,6 +166,12 @@ mise cache prune --dry-run
 mise cache prune
 ```
 
+The [task artifact cache](/tasks/caching.html) is pruned an entry at a time:
+an entry's archive and its log go together once the entry has not been used
+for [`task.cache_max_age`](/configuration/settings.html#task.cache_max_age), or
+for `cache_prune_age` when that setting is unset. A restore, or a run that finds
+its outputs current, counts as a use.
+
 Cached environments expire by their own TTL whatever the prune age is. Set
 `cache_prune_age = "0s"` to turn off age-based pruning; both the occasional
 sweep and `mise cache prune` then stop.

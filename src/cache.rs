@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::Result;
 use path_absolutize::Absolutize;
@@ -31,8 +31,81 @@ pub fn cache_dirs() -> Result<Vec<PathBuf>> {
     cache_dirs_with_task_cache(crate::task::task_cache::task_cache_dir())
 }
 
+/// Prunes one of the roots [`cache_dirs`] returns.
+///
+/// The task artifact cache is pruned an entry at a time by its last use, so the
+/// sweep of a root that holds it leaves it to [`prune_task_cache`] rather than
+/// aging its files one by one.
+///
+/// [`prune_task_cache`]: crate::task::task_cache::prune_task_cache
+pub fn prune_cache_root(root: &Path, opts: &PruneOptions) -> Result<PruneResults> {
+    prune_cache_root_with_task_cache(root, &crate::task::task_cache::task_cache_dir(), opts)
+}
+
+fn prune_cache_root_with_task_cache(
+    root: &Path,
+    task_cache_dir: &Path,
+    opts: &PruneOptions,
+) -> Result<PruneResults> {
+    let walk_root = root.absolutize()?.to_path_buf();
+    let Some(task_cache_paths) = task_cache_within(&walk_root, task_cache_dir)? else {
+        return prune(&walk_root, opts);
+    };
+    let mut results = PruneResults::default();
+    if !task_cache_paths.contains(&walk_root) {
+        let mut opts = opts.clone();
+        opts.exclude.extend(task_cache_paths);
+        results += prune(&walk_root, &opts)?;
+    }
+    // Pruned by the path task runs lock it by, whatever the root's spelling.
+    results += crate::task::task_cache::prune_task_cache(task_cache_dir, opts)?;
+    Ok(results)
+}
+
+/// The paths a walk of `root` meets the task cache at, or `None` when the task
+/// cache is not stored under `root`.
+///
+/// A root or a task cache reached through a link is the same cache under either
+/// spelling, so both the written path and the resolved one count.
+fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .or_else(|_| path.absolutize().map(|p| p.to_path_buf()))
+    };
+    let mut found = vec![];
+    let written = task_cache_dir.absolutize()?.to_path_buf();
+    if written.starts_with(root) {
+        // A link on the way would be aged by its own access time and removed,
+        // taking the task cache out of reach, so it is left alone too.
+        found.extend(
+            written
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| *ancestor != root)
+                .filter(|ancestor| {
+                    ancestor
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_symlink())
+                })
+                .map(Path::to_path_buf),
+        );
+        found.push(written);
+    }
+    let (resolved_root, resolved_task) = (resolve(root)?, resolve(task_cache_dir)?);
+    if let Ok(relative) = resolved_task.strip_prefix(&resolved_root) {
+        let through_root = root.join(relative);
+        if !found.contains(&through_root) {
+            found.push(through_root);
+        }
+    }
+    Ok((!found.is_empty()).then_some(found))
+}
+
 /// Adds an external task cache to the global cache roots without double-scanning
 /// task caches already stored beneath `MISE_CACHE_DIR`.
+///
+/// Clearing works from this list, so it goes by the paths as written: a root
+/// that only reaches the task cache through a link must still list it.
 fn cache_dirs_with_task_cache(task_cache_dir: PathBuf) -> Result<Vec<PathBuf>> {
     let cache_root = dirs::CACHE.absolutize()?.to_path_buf();
     let task_cache_dir = task_cache_dir.absolutize()?.to_path_buf();
@@ -41,6 +114,22 @@ fn cache_dirs_with_task_cache(task_cache_dir: PathBuf) -> Result<Vec<PathBuf>> {
         cache_dirs.push(task_cache_dir);
     }
     Ok(cache_dirs)
+}
+
+/// The roots [`prune_cache_root`] is called on: [`cache_dirs`] without a task
+/// cache that a root already holds, by link or not, so it is pruned once.
+pub fn prune_dirs() -> Result<Vec<PathBuf>> {
+    prune_dirs_with_task_cache(cache_dirs()?, &crate::task::task_cache::task_cache_dir())
+}
+
+fn prune_dirs_with_task_cache(
+    mut dirs: Vec<PathBuf>,
+    task_cache_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    if dirs.len() > 1 && task_cache_within(&dirs[0], task_cache_dir)?.is_some() {
+        dirs.truncate(1);
+    }
+    Ok(dirs)
 }
 
 /// Opportunistically removes stale files from each active cache root.
@@ -58,11 +147,12 @@ pub fn auto_prune() -> Result<()> {
             return Ok(());
         }
     };
-    let cache_dirs = cache_dirs()?;
+    let cache_dirs = prune_dirs()?;
     let opts = PruneOptions {
         dry_run: false,
         verbose: false,
         age,
+        exclude: vec![],
     };
     let mut prune_env_cache = false;
     for (index, cache_dir) in cache_dirs.into_iter().enumerate() {
@@ -70,7 +160,7 @@ pub fn auto_prune() -> Result<()> {
             debug!(
                 "pruning old cache files, this behavior can be modified with the MISE_CACHE_PRUNE_AGE setting"
             );
-            prune(&cache_dir, &opts)?;
+            prune_cache_root(&cache_dir, &opts)?;
             if index == 0 {
                 prune_env_cache = true;
             }
@@ -83,6 +173,7 @@ pub fn auto_prune() -> Result<()> {
             dry_run: false,
             verbose: false,
             age: settings.env_cache_ttl(),
+            exclude: vec![],
         };
         prune(&env_cache_dir, &env_opts)?;
     }
@@ -93,7 +184,10 @@ pub fn auto_prune() -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::file;
     use pretty_assertions::assert_eq;
+    use std::fs;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn test_cache() {
@@ -156,6 +250,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(val, 2);
+    }
+
+    #[test]
+    fn prune_cache_root_ages_a_nested_task_cache_by_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let task_cache_dir = root.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let write = |path: PathBuf, modified| {
+            fs::write(&path, "x").unwrap();
+            file::set_times(&path, Some(long_ago), Some(modified)).unwrap();
+            path
+        };
+        let archive = write(
+            task_cache_dir.join("entry.tar.zst"),
+            std::time::SystemTime::now(),
+        );
+        let manifest = write(
+            task_cache_dir.join("entry.json"),
+            std::time::SystemTime::now(),
+        );
+        let other = write(root.path().join("other"), long_ago);
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        let results =
+            prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+
+        assert_eq!(results.count, 1);
+        assert!(!other.exists());
+        assert!(archive.exists(), "prune split a task cache entry in use");
+        assert!(manifest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_cache_root_protects_a_task_cache_reached_through_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        let task_cache_dir = real.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let archive = task_cache_dir.join("entry.tar.zst");
+        fs::write(&archive, "x").unwrap();
+        file::set_times(&archive, Some(long_ago), Some(std::time::SystemTime::now())).unwrap();
+        let alias = tempfile::tempdir().unwrap().keep().join("alias");
+        std::os::unix::fs::symlink(real.path(), &alias).unwrap();
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        prune_cache_root_with_task_cache(&alias, &task_cache_dir, &opts).unwrap();
+
+        assert!(archive.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_cache_root_prunes_a_task_cache_linked_from_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("task-artifacts")).unwrap();
+        let task_cache_dir = root.path().join("task-artifacts").join("v2");
+        std::os::unix::fs::symlink(elsewhere.path(), &task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let used = elsewhere.path().join("used.json");
+        let unused = elsewhere.path().join("unused.json");
+        for (path, modified) in [(&used, std::time::SystemTime::now()), (&unused, long_ago)] {
+            fs::write(path, "x").unwrap();
+            file::set_times(path, Some(long_ago), Some(modified)).unwrap();
+        }
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        assert!(
+            task_cache_within(root.path(), &task_cache_dir)
+                .unwrap()
+                .is_some()
+        );
+        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+
+        assert!(used.exists());
+        assert!(!unused.exists());
+    }
+
+    #[test]
+    fn prune_dirs_drop_a_task_cache_a_root_reaches_through_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        let task_cache_dir = real.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        #[cfg(unix)]
+        let link = {
+            let link = tempfile::tempdir().unwrap().keep().join("alias");
+            std::os::unix::fs::symlink(real.path(), &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let link = real.path().to_path_buf();
+        let both = vec![link.clone(), task_cache_dir.clone()];
+
+        assert_eq!(
+            prune_dirs_with_task_cache(both, &task_cache_dir).unwrap(),
+            vec![link]
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let both = vec![real.path().to_path_buf(), elsewhere.path().to_path_buf()];
+        assert_eq!(
+            prune_dirs_with_task_cache(both.clone(), elsewhere.path()).unwrap(),
+            both
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_cache_root_keeps_a_link_on_the_way_to_the_task_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let link = root.path().join("task-artifacts");
+        std::os::unix::fs::symlink(external.path(), &link).unwrap();
+        let task_cache_dir = link.join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let manifest = task_cache_dir.join("entry.json");
+        fs::write(&manifest, "x").unwrap();
+        file::set_times(
+            &manifest,
+            Some(long_ago),
+            Some(std::time::SystemTime::now()),
+        )
+        .unwrap();
+        file::set_symlink_times(&link, Some(long_ago), Some(long_ago)).unwrap();
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+
+        assert!(link.symlink_metadata().is_ok(), "prune removed the link");
+        assert!(manifest.exists());
     }
 
     #[test]
