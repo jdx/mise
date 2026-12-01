@@ -1080,7 +1080,9 @@ impl Config {
         let paths = self
             .monorepo_config_root_dirs_with_filenames(filenames)?
             .iter()
+            .filter(|root| !config_dir_is_ignored(root, false))
             .flat_map(|root| config_paths_in_dir_with_filenames(root, filenames))
+            .filter(|path| !config_path_is_ignored(path, false))
             .filter(|path| !self.config_files.contains_key(path))
             .collect_vec();
         // One unreadable sibling config (a deleted include, an unreachable remote)

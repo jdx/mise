@@ -652,18 +652,35 @@ async fn included_config_projects(
         else {
             continue;
         };
-        let includer_paths = includers.iter().filter_map(|includer| {
-            crate::file::desymlink_path(includer)
-                .strip_prefix(&canonical_root)
-                .ok()
-                .map(std::path::Path::to_path_buf)
-        });
-        let owners = graph
-            .map_paths_to_projects(includer_paths)?
-            .projects_by_path
-            .into_values()
-            .flatten()
-            .collect::<BTreeSet<_>>();
+        // A config applies where it was reached (a symlinked config belongs to every project
+        // that links it) and where it resolves. A config outside every project, such as the
+        // workspace root's, is inherited by projects it does not name, so a file it includes
+        // keeps selecting every project.
+        let mut owners = BTreeSet::new();
+        let mut inherited = false;
+        for includer in includers {
+            let mut owned = false;
+            for (candidate, root) in [
+                (includer.clone(), workspace_root),
+                (
+                    crate::file::desymlink_path(includer),
+                    canonical_root.as_path(),
+                ),
+            ] {
+                let Ok(relative) = candidate.strip_prefix(root) else {
+                    continue;
+                };
+                let mapped = graph.map_paths_to_projects([relative])?;
+                for ids in mapped.projects_by_path.into_values() {
+                    owned = true;
+                    owners.extend(ids);
+                }
+            }
+            inherited |= !owned;
+        }
+        if inherited {
+            continue;
+        }
         if !owners.is_empty() {
             projects.insert(path.clone(), owners);
         }

@@ -158,3 +158,14 @@ printf 'include = ["../../toolsets/missing.toml"]\n[tasks.build]\nrun = "echo ot
 git commit -qam broken-sibling
 assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
   "cargo:app cargo:other"
+
+# a file the unowned root config also includes applies everywhere, so it selects every project
+printf '[env]\nROOT = "1"\n' >toolsets/root.toml
+printf 'include = ["toolsets/root.toml"]\n%s' "$(cat mise.toml)" >mise.toml
+printf 'include = ["../../toolsets/root.toml"]\n[tasks.build]\nrun = "echo app"\n' >crates/app/mise.toml
+git add -A
+git commit -qm add-root-include
+echo '# bump' >>toolsets/root.toml
+git commit -qam bump-root
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
