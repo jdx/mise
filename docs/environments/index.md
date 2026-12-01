@@ -520,14 +520,12 @@ and env directives from project config, and never runs `_.source`.
 
 ## Deprecated syntax {#deprecated-syntax}
 
-| Deprecated                                                      | Use instead  | Removed in |
-| --------------------------------------------------------------- | ------------ | ---------- |
-| `env.mise.*`                                                    | `env._.*`    | 2026.12.0  |
-| `value` or `values` in a `_.file`, `_.path` or `_.source` table | `path`       | 2026.12.0  |
-| Top-level `env_file` or `dotenv`                                | `env._.file` | 2027.4.0   |
-| Top-level `env_path`                                            | `env._.path` | 2027.4.0   |
+| Deprecated                       | Use instead  | Removed in |
+| -------------------------------- | ------------ | ---------- |
+| Top-level `env_file` or `dotenv` | `env._.file` | 2027.4.0   |
+| Top-level `env_path`             | `env._.path` | 2027.4.0   |
 
-The `value` and `values` rule also applies to directives under `vars._`. It does
-not affect `value` in an ordinary variable table, such as
-`SECRET = { value = "...", redact = true }`, or the options of plugin
-directives.
+2026.12.0 removed `env.mise.*` (use `env._.*`) and `value` or `values` in a
+`_.file`, `_.path` or `_.source` table, including under `vars._` (use `path`).
+`value` in an ordinary variable table, such as
+`SECRET = { value = "...", redact = true }`, is unaffected.

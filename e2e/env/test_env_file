@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 
-# schema: invalid (deprecated syntax)
 cat <<EOF >mise.toml
 [env]
-mise.file = ['.test-env']
+_.file = ['.test-env']
 EOF
 echo FOO_FROM_FILE=foo_from_file >.test-env
 echo TEST_ENV2=foo >.test-env2
-assert_contains "mise env 2>&1" "deprecated [config.env.mise]"
 assert "mise x -- env | grep FOO_FROM_FILE" "FOO_FROM_FILE=foo_from_file"
 assert "MISE_ENV_FILE=.test-env2 mise x -- env | grep TEST_ENV2" "TEST_ENV2=foo"
 
@@ -24,23 +22,21 @@ EOF
 echo 'export A=1' >a
 assert "mise env | grep -v PATH" "export A=1"
 
-# schema: invalid (deprecated syntax)
+# `value` and `values` were removed from directive tables in 2026.12.0; `path` replaces them.
+# schema: invalid (removed syntax)
 cat <<EOF >mise.toml
 [env]
 _.file = { value = 'b.json' }
 EOF
 echo '{"B": 2}' >b.json
-assert_contains "mise env 2>&1" "deprecated [config.directive.value]"
-assert "mise env | grep -v PATH" "export B=2"
+assert_fail "mise env"
 
-# schema: invalid (deprecated syntax)
+# schema: invalid (removed syntax)
 cat <<EOF >mise.toml
 [env]
 _.file = { values = ['a', 'b.json'] }
 EOF
-assert_contains "mise env 2>&1" "deprecated [config.directive.values]"
-assert "mise env | grep -v PATH" "export A=1
-export B=2"
+assert_fail "mise env"
 
 cat <<EOF >mise.toml
 [env]
@@ -123,10 +119,9 @@ echo '{"B": 2}' >b.json
 assert "mise env | grep -v PATH" "export A=1
 export B=2"
 
-# schema: invalid (deprecated syntax)
 cat <<EOF >mise.toml
 [env]
-mise.file = ['{{env.HOME}}/.home-test-env']
+_.file = ['{{env.HOME}}/.home-test-env']
 EOF
 echo FOO_FROM_FILE=foo_from_file_home >~/.home-test-env
 assert "mise x -- env | grep FOO_FROM_FILE" "FOO_FROM_FILE=foo_from_file_home"

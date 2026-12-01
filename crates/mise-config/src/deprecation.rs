@@ -11,12 +11,6 @@ use std::sync::OnceLock;
 /// version it starts in and the version it is removed in belong to mise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deprecation {
-    /// `env.mise` in place of `env._`.
-    EnvMise,
-    /// `value` in a built-in `file`, `path` or `source` directive object.
-    DirectiveValue,
-    /// `values` in a built-in `file`, `path` or `source` directive object.
-    DirectiveValues,
     /// `alias.<tool>.<from> = <to>` in place of `alias.<tool>.versions.<from> = <to>`.
     ToolVersionAliases,
 }
