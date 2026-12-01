@@ -19,7 +19,7 @@ use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
     ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolSource, ToolVersion,
-    ToolVersionOptions, ToolsetBuilder,
+    ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
 };
 use crate::ui::ctrlc;
 use crate::{config, env, exit, file};
@@ -216,8 +216,7 @@ impl UseTool {
             if key.is_empty() {
                 bail!("--tool-option requires a non-empty key");
             }
-            let value = toml::from_str::<toml::Table>(&format!("value = {value}"))
-                .ok()
+            let value = parse_toml_keeping_float_spelling(&format!("value = {value}"))
                 .filter(|table| table.len() == 1)
                 .and_then(|mut table| table.remove("value"))
                 .unwrap_or_else(|| toml::Value::String(value.to_string()));

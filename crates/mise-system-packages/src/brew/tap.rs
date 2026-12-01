@@ -692,15 +692,24 @@ pub(super) fn ruby_source_url(raw_base: &str, source_path: &str) -> String {
     format!("{raw_base}/{encoded_path}")
 }
 
+/// The paths a tap may keep `name` under: at the top of `directory`, or in a
+/// subdirectory named after its first character (homebrew-cask shards that way).
+/// The shard is a whole character, not a byte, so a token that starts with a
+/// multibyte character does not split it.
+fn ruby_source_candidates(directory: &str, name: &str) -> Vec<String> {
+    let mut paths = vec![format!("{directory}/{name}.rb")];
+    if let Some(first) = name.chars().next() {
+        paths.push(format!("{directory}/{first}/{name}.rb"));
+    }
+    paths
+}
+
 async fn fetch_ruby_source(
     raw_base: &str,
     directory: &str,
     name: &str,
 ) -> Result<(String, String)> {
-    let paths = [
-        format!("{directory}/{name}.rb"),
-        format!("{directory}/{}/{name}.rb", &name[..1]),
-    ];
+    let paths = ruby_source_candidates(directory, name);
     // A cached hit on the second spelling must not cost a 404 on the first.
     for path in &paths {
         if let Some(source) = cached_immutable(&format!("{raw_base}/{path}")) {
@@ -899,6 +908,23 @@ mod tests {
             String::from_utf8_lossy(&output.stdout)
         );
         Ok(())
+    }
+
+    #[test]
+    fn shards_ruby_source_by_first_character() {
+        assert_eq!(
+            ruby_source_candidates("Casks", "firefox"),
+            ["Casks/firefox.rb", "Casks/f/firefox.rb"]
+        );
+        // A token that starts with a multibyte character must not panic.
+        assert_eq!(
+            ruby_source_candidates("Casks", "éclair"),
+            ["Casks/éclair.rb", "Casks/é/éclair.rb"]
+        );
+        assert_eq!(
+            ruby_source_candidates("Formula", "日本語"),
+            ["Formula/日本語.rb", "Formula/日/日本語.rb"]
+        );
     }
 
     #[test]
