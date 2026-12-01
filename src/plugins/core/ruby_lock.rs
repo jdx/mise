@@ -391,28 +391,28 @@ impl RubyPlugin {
     }
 
     /// `resolved`, the newest precompiled build, unless `tv`'s lockfile entry for
-    /// `platform_key` pins another build by checksum alone: then that build.
+    /// `platform_key` pins another build by checksum alone: then that build, or `None`
+    /// when no build has that checksum.
     pub(super) async fn prefer_locked_checksum(
         &self,
         tv: &ToolVersion,
         platform_key: &str,
         platform: &str,
         resolved: (String, Option<String>),
-    ) -> (String, Option<String>) {
+    ) -> Option<(String, Option<String>)> {
         let Some(locked) = tv
             .lock_platforms
             .get(platform_key)
             .filter(|pi| pi.url.is_none())
             .and_then(|pi| pi.checksum.as_deref())
         else {
-            return resolved;
+            return Some(resolved);
         };
         if resolved.1.as_deref().is_none_or(|c| c == locked) {
-            return resolved;
+            return Some(resolved);
         }
         self.find_precompiled_asset_by_checksum(&tv.version, platform, &resolved.0, locked)
             .await
-            .unwrap_or(resolved)
     }
 
     /// Resolve precompiled binary URL and checksum for a given version and platform
@@ -597,10 +597,23 @@ impl RubyPlugin {
                     )
                     .await?
                 {
-                    Some(resolved) => Some(
-                        self.prefer_locked_checksum(tv, &target.to_key(), &platform, resolved)
-                            .await,
-                    ),
+                    Some(resolved) => {
+                        let key = target.to_key();
+                        match self
+                            .prefer_locked_checksum(tv, &key, &platform, resolved)
+                            .await
+                        {
+                            Some(found) => Some(found),
+                            // The pinned build cannot be found again: keep the entry as
+                            // it is rather than re-pin it to a different build.
+                            None => {
+                                if let Some(kept) = tv.lock_platforms.get(&key) {
+                                    return Ok(kept.clone());
+                                }
+                                None
+                            }
+                        }
+                    }
                     None => None,
                 }
             }
