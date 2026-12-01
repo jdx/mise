@@ -189,7 +189,7 @@ it exits. Because of that:
 - A `volumes` source that starts with a drive letter (`D:\data`) or `\` is a
   host path, as one starting with `.` or `~` is.
 - <code v-pre>{{ runtime }}</code> in `ready_cmd` and `health_cmd` is the runtime's
-  name, or `MISE_CONTAINER_RUNTIME`, quoted for cmd if it has a space.
+  name, or `MISE_CONTAINER_RUNTIME`, quoted for cmd if it has a space or another cmd special character.
 
 ## Limitations
 

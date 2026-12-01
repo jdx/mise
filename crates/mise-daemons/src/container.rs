@@ -678,11 +678,11 @@ impl Runtime {
     }
 }
 
-/// Quotes a program for cmd.exe when it contains a space; cmd has no escape
-/// for `"`, so a name holding one is left for cmd to reject.
+/// Quotes a program for cmd.exe unless it is a plain name: a space or one of
+/// cmd's metacharacters would otherwise split or end the command.
 fn quote_for_cmd(program: String) -> String {
-    if program.contains(' ') && !program.contains('"') {
-        format!("\"{program}\"")
+    if program.contains(|c: char| " &|<>^%()!,;=\"".contains(c)) {
+        crate::presets::cmd_program(&program)
     } else {
         program
     }
@@ -1314,6 +1314,10 @@ mod tests {
         assert_eq!(
             quote_for_cmd(r"C:\Program Files\WSL\wslc.exe".into()),
             r#""C:\Program Files\WSL\wslc.exe""#
+        );
+        assert_eq!(
+            quote_for_cmd(r"C:\tools&utils\podman.exe".into()),
+            r#""C:\tools&utils\podman.exe""#
         );
     }
 
