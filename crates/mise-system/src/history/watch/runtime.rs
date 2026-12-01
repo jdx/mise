@@ -401,6 +401,11 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                                     "changes there can be missed until the watches are reinstalled"
                                 };
                                 let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
+                                for path in &err.paths {
+                                    if !capture.partial_watch.iter().any(|(p, m)| p == path && *m == message) {
+                                        capture.partial_watch.push((path.clone(), message.clone()));
+                                    }
+                                }
                                 if !capture.health.watcher.degraded.contains(&message) {
                                     capture.health.watcher.degraded.push(message);
                                     health_changed = true;
@@ -1488,17 +1493,29 @@ fn install(
     let mut current: Vec<Anchor> = vec![];
     // a retained anchor is not watched again, so a subdirectory it failed to
     // register stays unwatched: its warning has to outlive this install
-    let previous = std::mem::take(&mut capture.health.watcher.degraded);
+    capture.health.watcher.degraded.clear();
+    let previous = std::mem::take(&mut capture.partial_watch);
     for anchor in installed {
         if wanted.contains(anchor) {
             current.push(anchor.clone());
-            let root = display_path(&anchor.path);
-            for message in &previous {
-                if message.starts_with(PARTIAL_WATCH)
-                    && message.contains(&root)
-                    && !capture.health.watcher.degraded.contains(message)
-                {
-                    capture.health.watcher.degraded.push(message.clone());
+            // compared by path components, so `~/foo` never claims
+            // `~/foo-backup`, and a flat watch has nothing below its root
+            for (path, message) in &previous {
+                let covered = match anchor.mode {
+                    Mode::Recursive => path.starts_with(&anchor.path),
+                    Mode::Flat => *path == anchor.path,
+                };
+                if covered {
+                    if !capture
+                        .partial_watch
+                        .iter()
+                        .any(|(p, m)| p == path && m == message)
+                    {
+                        capture.partial_watch.push((path.clone(), message.clone()));
+                    }
+                    if !capture.health.watcher.degraded.contains(message) {
+                        capture.health.watcher.degraded.push(message.clone());
+                    }
                 }
             }
         } else if let Err(err) = debouncer.unwatch(&anchor.path) {
@@ -1590,6 +1607,10 @@ struct Capture {
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
     anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
+    /// Paths a recursive watch failed to register below its root, with the
+    /// degraded message each produced; kept until the watch that owns the
+    /// path is reinstalled.
+    partial_watch: Vec<(PathBuf, String)>,
 }
 
 impl Capture {
@@ -1632,6 +1653,7 @@ impl Capture {
             retry_at: None,
             retry_kind: None,
             anchor_ids: Default::default(),
+            partial_watch: Vec::new(),
             sync: SyncPlan::from_settings(&Settings::get(), Instant::now()),
             describe_next: std::collections::VecDeque::new(),
         }
