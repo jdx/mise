@@ -242,9 +242,14 @@ mise selects:
   contains it);
 - every project, when a changed file belongs to no project or matches
   [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task);
-- for a changed `pnpm-lock.yaml`, only the Node.js projects whose lockfile
-  entries changed, comparing the merge base with your working tree when it
-  counts (other lockfiles count as ordinary files);
+- for a changed `pnpm-lock.yaml`, `uv.lock`, or `Cargo.lock`, only the projects
+  whose lockfile entries changed, comparing the merge base with your working
+  tree when it counts. For `uv.lock` and `Cargo.lock`, that is each workspace
+  member that depends, directly or through other packages, on a package whose
+  entry was added, removed, or changed. If the change cannot be attributed (the
+  lockfile does not parse, it is new or deleted, a workspace member was added
+  or removed, or something outside the package list changed), every project of
+  that ecosystem is selected. Other lockfiles count as ordinary files;
 - every project that depends on a selected project, directly or through others.
 
 Then mise runs the matching tasks in those projects. Their dependencies run as
