@@ -353,7 +353,6 @@ impl RubyPlugin {
     /// is not the one pinned once a later revision is published, and the pinned archive
     /// is still there. `newest_url` is the newest build's, naming the revision to start
     /// below.
-    #[cfg(not(windows))]
     pub(super) async fn find_precompiled_asset_by_checksum(
         &self,
         version: &str,
@@ -389,6 +388,31 @@ impl RubyPlugin {
             }
         }
         None
+    }
+
+    /// `resolved`, the newest precompiled build, unless `tv`'s lockfile entry for
+    /// `platform_key` pins another build by checksum alone: then that build.
+    pub(super) async fn prefer_locked_checksum(
+        &self,
+        tv: &ToolVersion,
+        platform_key: &str,
+        platform: &str,
+        resolved: (String, Option<String>),
+    ) -> (String, Option<String>) {
+        let Some(locked) = tv
+            .lock_platforms
+            .get(platform_key)
+            .filter(|pi| pi.url.is_none())
+            .and_then(|pi| pi.checksum.as_deref())
+        else {
+            return resolved;
+        };
+        if resolved.1.as_deref().is_none_or(|c| c == locked) {
+            return resolved;
+        }
+        self.find_precompiled_asset_by_checksum(&tv.version, platform, &resolved.0, locked)
+            .await
+            .unwrap_or(resolved)
     }
 
     /// Resolve precompiled binary URL and checksum for a given version and platform
@@ -565,12 +589,20 @@ impl RubyPlugin {
             && let Some((url, mut checksum)) = {
                 let locked_build_revision =
                     Self::extract_build_revision_from_lock_platforms(tv, &tv.version);
-                self.resolve_precompiled_url(
-                    &tv.version,
-                    &platform,
-                    locked_build_revision.as_deref(),
-                )
-                .await?
+                match self
+                    .resolve_precompiled_url(
+                        &tv.version,
+                        &platform,
+                        locked_build_revision.as_deref(),
+                    )
+                    .await?
+                {
+                    Some(resolved) => Some(
+                        self.prefer_locked_checksum(tv, &target.to_key(), &platform, resolved)
+                            .await,
+                    ),
+                    None => None,
+                }
             }
         {
             // Detect provenance for precompiled binaries
