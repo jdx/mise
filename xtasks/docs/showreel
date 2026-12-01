@@ -285,10 +285,11 @@ captures() {
 			say "recording the captures (try $try of $tries)"
 			limit "${SHOWREEL_CAPTURE_TIMEOUT:-45m}" "$capture"
 			if test_reel >&2; then break; fi
+			# Left in out/, the rejected set would be taken for the one for its key,
+			# even when a later recording fails before it replaces the set.
+			rm -f "$out/versions.json"
 			if [ "$try" -ge "$tries" ]; then
 				say "no recording of the captures passed the reel's tests in $tries tries"
-				# Left in out/, the rejected set would be taken for the one for its key.
-				rm -f "$out/versions.json"
 				return 1
 			fi
 			# stdout is the key this prints, and CI warnings go to stdout
