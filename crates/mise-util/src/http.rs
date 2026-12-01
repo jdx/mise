@@ -258,6 +258,10 @@ impl SendOnceOptions {
     }
 }
 
+/// Initial HTTP/2 flow-control windows; see `Client::_new_with`.
+const HTTP2_STREAM_WINDOW: u32 = 32 * 1024 * 1024;
+const HTTP2_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+
 const PARTIAL_DOWNLOAD_STATE_VERSION: u8 = 3;
 const PARTIAL_DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -1521,7 +1525,12 @@ impl Client {
     /// Without it, no `Content-Encoding` is: brotli and deflate are compiled
     /// in through other dependencies and are on by default once they are.
     fn _new_with(decode: bool) -> ClientBuilder {
-        let builder = ClientBuilder::new().user_agent(crate::user_agent::get());
+        // hyper's default HTTP/2 flow-control windows (64 KiB) stall large
+        // downloads on high-latency links at under half of curl's speed.
+        let builder = ClientBuilder::new()
+            .user_agent(crate::user_agent::get())
+            .http2_initial_stream_window_size(HTTP2_STREAM_WINDOW)
+            .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
         if decode {
             builder.gzip(true).zstd(true)
         } else {
