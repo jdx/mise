@@ -386,8 +386,23 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                         }
                     }
                     Err(errors) => {
+                        let mut health_changed = false;
                         for err in errors {
                             capture.out.emit("error", &format!("watch error: {err}"), json!({ "message": err.to_string() }));
+                            // a recursive watch whose root was installed can
+                            // still miss a subdirectory: the failure only
+                            // arrives here, so it is kept as degraded
+                            // coverage until the watches are reinstalled
+                            if !err.paths.is_empty() {
+                                let message = format!("part of the watch could not be set up: {err}; reconciliation still saves it");
+                                if !capture.health.watcher.degraded.contains(&message) {
+                                    capture.health.watcher.degraded.push(message);
+                                    health_changed = true;
+                                }
+                            }
+                        }
+                        if health_changed {
+                            capture.write_health();
                         }
                     }
                 }
