@@ -3247,11 +3247,6 @@
           "description": "Directory where mise writes user shims.",
           "type": "string"
         },
-        "shorthands_file": {
-          "description": "[deprecated] File of custom tool shorthands; use `[plugins]` instead.",
-          "type": "string",
-          "deprecated": true
-        },
         "silent": {
           "description": "Hide all output from `mise run` and `mise watch`, including what tasks print, except errors; same as `--silent`.",
           "type": "boolean"

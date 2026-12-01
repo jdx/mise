@@ -1983,9 +1983,6 @@ impl SettingsInternal for Settings {
         if self.npm.bun {
             self.npm.package_manager = NpmPackageManager::Bun;
         }
-        if self.shorthands_file.is_some() {
-            warn_deprecated("shorthands_file");
-        }
         if let Some(registry_url) = self.aqua.registry_url.take() {
             warn_deprecated("aqua.registry_url");
             if self.aqua.registries.is_none() {
@@ -3463,7 +3460,7 @@ mod tests {
         let raw = toml::from_str::<toml::Value>(
             r#"
             [env]
-            MISE_SHORTHANDS_FILE = "~/.mise-shorthands"
+            MISE_ALWAYS_KEEP_DOWNLOAD = "1"
             "#,
         )
         .unwrap();

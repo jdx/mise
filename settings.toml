@@ -3869,25 +3869,6 @@ global_only = true
 optional = true
 type = "Path"
 
-[shorthands_file]
-deprecated = "Use [plugins] in mise.toml or ~/.config/mise/config.toml instead (same shortname = \"backend-or-url\" rows; see https://mise.jdx.dev/configuration.html#plugins)."
-deprecated_remove_at = "2026.12.0"
-deprecated_warn_at = "2026.6.0"
-description = "[deprecated] File of custom tool shorthands; use `[plugins]` instead."
-docs = """
-Each line maps a short name to a plugin repository, in the same format as
-`[plugins]` in `mise.toml`:
-
-```toml
-elixir = "https://github.com/my-org/mise-elixir.git"
-node = "https://github.com/my-org/mise-node.git"
-```
-"""
-env = "MISE_SHORTHANDS_FILE"
-hide = true
-optional = true
-type = "Path"
-
 [silent]
 description = "Hide all output from `mise run` and `mise watch`, including what tasks print, except errors; same as `--silent`."
 env = "MISE_SILENT"

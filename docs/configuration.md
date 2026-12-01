@@ -716,8 +716,8 @@ mise symlinks a local plugin into its plugin directory, as
 [`mise plugins link`](/cli/plugins/link.html) does, so changes to the source
 are available immediately. `file://` URLs are Git repositories and are cloned.
 
-`[plugins]` replaces the deprecated `shorthands_file` setting
-(`MISE_SHORTHANDS_FILE`): move its `shortname = "backend-or-url"` rows here.
+`[plugins]` replaces the `shorthands_file` setting (`MISE_SHORTHANDS_FILE`),
+which was removed in 2026.12.0: move its `shortname = "backend-or-url"` rows here.
 
 ### `include` {#include}
 

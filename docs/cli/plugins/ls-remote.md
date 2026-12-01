@@ -14,9 +14,8 @@ List registry tools that have an asdf or vfox plugin backend
 
 Each line is a registry shorthand that lists an asdf or vfox plugin among its
 backends; mise may still install the tool through another backend first. `*`
-marks plugins you have installed. Entries from the `shorthands_file` setting
-are listed too. Use `mise registry` to list every registry tool and its
-backends in order.
+marks plugins you have installed. Use `mise registry` to list every registry
+tool and its backends in order.
 
 ## Flags
 - **`-u --urls`** — Show the plugin source for each shorthand, e.g. vfox:jdx/vfox-poetry

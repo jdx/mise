@@ -5,7 +5,6 @@ use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use crate::deprecation::{Deprecation, report};
 use crate::env_value::EnvValue;
 
 use serde::de::Visitor;
@@ -351,21 +350,17 @@ impl<'de> de::Deserialize<'de> for EnvList {
                 let mut env = vec![];
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "_" | "mise" => {
-                            if key == "mise" {
-                                report(Deprecation::EnvMise);
-                            }
+                        "_" => {
                             #[derive(Deserialize)]
                             #[serde(untagged)]
                             enum MiseTomlEnvDirectiveValue {
                                 Single {
-                                    #[serde(alias = "value")]
                                     path: String,
                                     #[serde(flatten)]
                                     options: EnvDirectiveOptions,
                                 },
                                 Multiple {
-                                    #[serde(alias = "value", alias = "values", alias = "paths")]
+                                    #[serde(alias = "paths")]
                                     path: Vec<String>,
                                     #[serde(flatten)]
                                     options: EnvDirectiveOptions,
@@ -380,25 +375,8 @@ impl<'de> de::Deserialize<'de> for EnvList {
                                     D: Deserializer<'de>,
                                 {
                                     let value = toml::Value::deserialize(deserializer)?;
-                                    let (uses_value, uses_values) = value
-                                        .as_table()
-                                        .map(|table| {
-                                            (
-                                                table.contains_key("value"),
-                                                table.contains_key("values"),
-                                            )
-                                        })
-                                        .unwrap_or_default();
                                     let directive = MiseTomlEnvDirectiveValue::deserialize(value)
                                         .map_err(de::Error::custom)?;
-
-                                    if uses_value {
-                                        report(Deprecation::DirectiveValue);
-                                    }
-                                    if uses_values {
-                                        report(Deprecation::DirectiveValues);
-                                    }
-
                                     Ok(MiseTomlEnvDirective(directive))
                                 }
                             }
