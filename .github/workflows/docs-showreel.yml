@@ -50,6 +50,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
+          minimum_release_age: 0s
           install_args: aube node
       - run: aube install
       - name: Install Chromium and ffmpeg
