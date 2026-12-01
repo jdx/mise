@@ -2375,12 +2375,13 @@ fn replace_caskroom_app_with_symlink(caskroom_app: &Path, target: &Path) -> Resu
     let suffix = mise_util::hash::hash_to_str(&caskroom_app.display().to_string());
     let staged_link = caskroom_app.with_extension(format!("mise-link-{suffix}"));
     let staged_copy = caskroom_app.with_extension(format!("mise-copy-{suffix}"));
+    // The copy that used to be made here created this directory.
+    file::create_dir_all(caskroom_app.parent().unwrap_or(Path::new(".")))?;
     file::remove_all(&staged_link)?;
     file::remove_all(&staged_copy)?;
     file::make_symlink(target, &staged_link)?;
     if caskroom_app.symlink_metadata().is_err() {
         // Nothing to replace: the app was copied straight into the appdir.
-        file::create_dir_all(caskroom_app.parent().unwrap_or(Path::new(".")))?;
         return file::rename(&staged_link, caskroom_app)
             .wrap_err("failed to link Caskroom app to the installed app");
     }
