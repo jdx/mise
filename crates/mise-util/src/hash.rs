@@ -202,6 +202,9 @@ pub fn parse_shasums(text: &str) -> HashMap<String, String> {
             let name = parts.next()?;
             // Strip coreutils binary-mode marker (e.g. "<hash> *file.tar.gz").
             let name = name.strip_prefix('*').unwrap_or(name);
+            // `sha256sum ./file.tar.gz` writes the path as given; callers look up the
+            // bare file name, so key the row by the name without the leading `./`.
+            let name = name.strip_prefix("./").unwrap_or(name);
             Some((name.into(), hash.into()))
         })
         .collect()
@@ -210,6 +213,24 @@ pub fn parse_shasums(text: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_shasums_keys_rows_by_file_name() {
+        let digest = |c: char| c.to_string().repeat(64);
+        let text = format!(
+            "{a}  ./tool.zip\n{b} *./bin.tar.gz\n{c}  linux/tool.zip\n{d}  macos/tool.zip\n",
+            a = digest('a'),
+            b = digest('b'),
+            c = digest('c'),
+            d = digest('d'),
+        );
+        let rows = parse_shasums(&text);
+        assert_eq!(rows.get("tool.zip"), Some(&digest('a')));
+        assert_eq!(rows.get("bin.tar.gz"), Some(&digest('b')));
+        assert_eq!(rows.get("linux/tool.zip"), Some(&digest('c')));
+        assert_eq!(rows.get("macos/tool.zip"), Some(&digest('d')));
+        assert!(!rows.contains_key("./tool.zip"));
+    }
 
     #[test]
     fn parse_sum_output_drops_the_escape_prefix() {
