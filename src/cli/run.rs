@@ -680,14 +680,13 @@ async fn included_config_projects(
                 }
                 // Projects nested below the config's directory inherit it too.
                 let dir = config_scope_dir(root, relative);
-                if !dir.as_os_str().is_empty() {
-                    owners.extend(
-                        graph
-                            .projects()
-                            .filter(|project| project.root.starts_with(&dir))
-                            .map(|project| project.id.clone()),
-                    );
-                }
+                // A config at the workspace root (an empty directory) applies to every project.
+                owners.extend(
+                    graph
+                        .projects()
+                        .filter(|project| project.root.starts_with(&dir))
+                        .map(|project| project.id.clone()),
+                );
             }
             inherited |= !owned;
         }
@@ -800,8 +799,15 @@ async fn get_affected_task_list(
         }
     }
 
+    // Ignored files select nothing, including through the configs that include them.
+    let included_changes = changes
+        .paths
+        .iter()
+        .filter(|path| !ignore.ignores(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let included_config_projects =
-        included_config_projects(config, &workspace_root, &graph, &changes.paths).await?;
+        included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,

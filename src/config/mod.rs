@@ -1097,6 +1097,22 @@ impl Config {
                 complete = false;
                 vec![]
             });
+        // Tasks also inherit the configs of the directories between a root and the
+        // workspace root (`services/mise.toml` above `services/*`), so scan those too.
+        let mut roots = roots;
+        if let Some(workspace_root) = self.monorepo_root() {
+            let mut seen: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+            for root in roots.clone() {
+                for dir in root.ancestors().skip(1) {
+                    if dir == workspace_root || !dir.starts_with(&workspace_root) {
+                        break;
+                    }
+                    if seen.insert(dir.to_path_buf()) {
+                        roots.push(dir.to_path_buf());
+                    }
+                }
+            }
+        }
         let paths = roots
             .iter()
             .filter(|root| !config_dir_is_ignored(root, false))
