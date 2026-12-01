@@ -1,14 +1,17 @@
-//! Daemons that run a container image with Docker or Podman.
+//! Daemons that run a container image with Docker, Podman or wslc.
 //!
 //! A daemon with `image` is an ordinary custom daemon whose `run` command mise
 //! writes: a short POSIX shell script that removes a stale container of the same
 //! name, starts the container in the foreground with its ports published on
 //! 127.0.0.1 only, and runs `<runtime> stop` when pitchfork stops the daemon.
+//! Windows has no POSIX shell and no SIGTERM, so there `run` is the hidden
+//! `mise daemons __container` command, which does the same in [`supervise`].
 //! Everything else (ports, exports, proxy, readiness, supervision, logs) is the
 //! custom-daemon path, so a container gets the same per-worktree ports and
 //! exported variables as any other daemon.
 use eyre::{Result, bail};
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::ports::{self, PortClaim};
@@ -26,9 +29,14 @@ const STOP_SLACK_SECS: u32 = 5;
 /// pitchfork's `stop_signal` for a container daemon: SIGTERM, then SIGKILL only
 /// after the runtime's own grace period has passed. Left alone, pitchfork's
 /// 5s default would kill the script in the middle of `<runtime> stop`.
+///
+/// On Windows pitchfork can only ask a daemon to stop with Ctrl+C, which it sends
+/// for SIGINT; any other signal ends the process tree at once, and with it the
+/// chance to stop the container.
 pub fn stop_signal() -> toml::Value {
+    let signal = if cfg!(windows) { "SIGINT" } else { "SIGTERM" };
     toml::Value::Table(toml::Table::from_iter([
-        ("signal".to_string(), "SIGTERM".into()),
+        ("signal".to_string(), signal.into()),
         (
             "timeout".to_string(),
             format!("{}s", STOP_TIMEOUT_SECS + STOP_SLACK_SECS).into(),
@@ -37,7 +45,12 @@ pub fn stop_signal() -> toml::Value {
 }
 
 /// Set in the environment to run another docker-compatible CLI (`nerdctl`, a path)
-/// or to pick Docker or Podman without editing the project's `mise.toml`.
+/// or to pick Docker, Podman or wslc without editing the project's `mise.toml`.
+/// A probe variable only on Windows: the runtime as `sh` reads it, for the script of
+/// an argv probe, where `runtime` is quoted for cmd.
+// Not a word character, so no `{{ name }}` template or port name can collide with it.
+const RUNTIME_FOR_SH: &str = "@runtime_for_sh";
+
 pub const RUNTIME_ENV: &str = "MISE_CONTAINER_RUNTIME";
 
 /// Keys only a container daemon understands. Without `image` they would reach
@@ -54,13 +67,16 @@ const CONTAINER_KEYS: &[&str] = &[
 /// Names that would shadow a template variable a probe can use.
 const RESERVED_PORT_NAMES: &[&str] = &["port", "container", "runtime"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[cfg_attr(test, derive(strum::EnumIter))]
 pub(crate) enum Runtime {
-    /// Docker if it is on PATH, otherwise Podman.
+    /// Docker if it is on PATH, otherwise Podman, and on Windows otherwise wslc.
     Auto,
     Docker,
     Podman,
+    /// The container CLI that comes with WSL, on Windows only.
+    Wslc,
 }
 
 impl Runtime {
@@ -69,9 +85,46 @@ impl Runtime {
             Some("auto") => Ok(Self::Auto),
             Some("docker") => Ok(Self::Docker),
             Some("podman") => Ok(Self::Podman),
+            Some("wslc") => Ok(Self::Wslc),
             _ => bail!(
-                "[daemons.{name}].runtime must be \"auto\", \"docker\" or \"podman\"; to use another docker-compatible CLI, set {RUNTIME_ENV}"
+                "[daemons.{name}].runtime must be \"auto\", \"docker\", \"podman\" or \"wslc\"; to use another docker-compatible CLI, set {RUNTIME_ENV}"
             ),
+        }
+    }
+
+    /// The executables to look for, in order.
+    fn candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto if cfg!(windows) => &["docker", "podman", "wslc"],
+            Self::Auto => &["docker", "podman"],
+            Self::Docker => &["docker"],
+            Self::Podman => &["podman"],
+            Self::Wslc => &["wslc"],
+        }
+    }
+
+    /// The runtime's executable, for Windows, where no shell looks it up when the
+    /// daemon starts: [`RUNTIME_ENV`] when set, otherwise the first candidate on
+    /// PATH.
+    fn program(self) -> Result<PathBuf> {
+        if let Some(program) = std::env::var_os(RUNTIME_ENV).filter(|v| !v.is_empty()) {
+            return which::which(&program).map_err(|_| {
+                eyre::eyre!("{RUNTIME_ENV} is {program:?}, which was not found on PATH")
+            });
+        }
+        self.candidates()
+            .iter()
+            .find_map(|name| which::which(name).ok())
+            .ok_or_else(|| eyre::eyre!("{}", self.missing_program()))
+    }
+
+    fn missing_program(self) -> String {
+        match self {
+            Self::Auto if cfg!(windows) => {
+                "neither docker, podman nor wslc was found on PATH".into()
+            }
+            Self::Auto => "neither docker nor podman was found on PATH".into(),
+            _ => format!("{} was not found on PATH", self.candidates()[0]),
         }
     }
 
@@ -84,6 +137,7 @@ impl Runtime {
             }
             Self::Docker => "${MISE_CONTAINER_RUNTIME:-docker}",
             Self::Podman => "${MISE_CONTAINER_RUNTIME:-podman}",
+            Self::Wslc => "${MISE_CONTAINER_RUNTIME:-wslc}",
         }
     }
 
@@ -92,6 +146,7 @@ impl Runtime {
         match self {
             Self::Auto => "neither docker nor podman was found on PATH",
             Self::Docker | Self::Podman => "$rt was not found on PATH",
+            Self::Wslc => "$rt was not found on PATH, and wslc runs only on Windows",
         }
     }
 }
@@ -345,6 +400,9 @@ pub struct Context<'a> {
     /// Names of the variables the daemon's `env` sets; they are passed through
     /// to the container by name so values stay out of the command line.
     pub env: Vec<String>,
+    /// What the daemon's `env` sets [`RUNTIME_ENV`] to, which overrides the
+    /// runtime for the container's supervisor and so for its probes.
+    pub runtime_env: Option<String>,
     /// Where `data_mount` is stored when `data_dir` is not set.
     pub default_data_dir: PathBuf,
 }
@@ -381,6 +439,7 @@ impl Decl {
             namespace,
             claim,
             env,
+            runtime_env,
             default_data_dir,
         } = cx;
         let container = container_name(namespace, name);
@@ -483,32 +542,66 @@ impl Decl {
             script.push_str(&format!("[ -e {dir} ] || mkdir -p {dir} || exit 1\n"));
         }
         script.push_str("[ -n \"$stopping\" ] && exit 0\n");
-        let mut run = vec![
-            "\"$rt\" run --rm --name \"$name\"".to_string(),
-            format!(
-                "--label {}",
-                quote(format!("dev.mise.daemon={namespace}/{name}"))
-            ),
-            format!(
-                "--label {}",
-                quote(format!("dev.mise.project={}", root.to_string_lossy()))
-            ),
+        // The arguments of `<runtime> run` after `--rm --name <name>`, unquoted.
+        // There is no `--` before the image, which wslc would take for the image;
+        // an image cannot start with `-`, so the runtime never reads it as a flag.
+        let mut args = vec![
+            "--label".to_string(),
+            format!("dev.mise.daemon={namespace}/{name}"),
+            "--label".to_string(),
+            format!("dev.mise.project={}", root.to_string_lossy()),
         ];
         for (host, container_port) in &publish {
-            run.push(format!("-p 127.0.0.1:{host}:{container_port}"));
+            args.push("-p".to_string());
+            args.push(format!("127.0.0.1:{host}:{container_port}"));
         }
         for var in &env {
             if !is_env_name(var) {
                 bail!("[daemons.{name}].env: {var:?} is not a valid variable name");
             }
-            run.push(format!("-e {var}"));
+            args.push("-e".to_string());
+            args.push(var.clone());
         }
         for mount in &mounts {
-            run.push(format!("-v {}", quote(mount)));
+            args.push("-v".to_string());
+            args.push(mount.clone());
         }
-        run.extend(self.runtime_args.iter().map(quote));
-        run.push("--".to_string());
-        run.push(quote(&self.image));
+        // Flags above are ours; what follows is the user's, and never a flag with a value.
+        let ours = args.len();
+        args.extend(self.runtime_args.iter().cloned());
+        args.push(self.image.clone());
+        if cfg!(windows) {
+            if let Some(command) = &self.command {
+                args.extend(command.words(name)?);
+            }
+            let launch = Launch {
+                runtime: self.runtime,
+                container: container.clone(),
+                create,
+                args,
+            };
+            let program = self.runtime.probe_program(runtime_env);
+            let mut probe_vars = probe_vars(&container, quote_for_cmd(&program), claim, &named);
+            // An argv probe's `sh -c` script is read by sh, not by cmd.
+            probe_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
+            return Ok(Built {
+                run: launch.command_line(&mise_util::env::MISE_BIN.to_string_lossy())?,
+                probe_vars,
+                ports: named,
+                data_dir,
+            });
+        }
+        let mut run = vec!["\"$rt\" run --rm --name \"$name\"".to_string()];
+        // Flags and their values are shell words; only the values can need quotes.
+        let mut words = args[..ours].iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--label" | "-v" => run.push(format!("{word} {}", quote(words.next().unwrap()))),
+                "-p" | "-e" => run.push(format!("{word} {}", words.next().unwrap())),
+                _ => run.push(quote(word)),
+            }
+        }
+        run.extend(args[ours..].iter().map(quote));
         match &self.command {
             Some(Command::Line(line)) => run.push(line.clone()),
             Some(Command::Argv(argv)) => run.extend(argv.iter().map(quote)),
@@ -528,21 +621,217 @@ impl Decl {
         );
         script.push_str("exit \"$status\"\n}");
 
-        let mut probe_vars = IndexMap::new();
-        probe_vars.insert("container".to_string(), container.clone());
-        probe_vars.insert("runtime".to_string(), self.runtime.shell_expr().to_string());
-        if let Some(claim) = claim {
-            probe_vars.insert("port".to_string(), claim.port.to_string());
-        }
-        for (key, claim) in &named {
-            probe_vars.insert(key.clone(), claim.port.to_string());
-        }
         Ok(Built {
             run: script,
+            probe_vars: probe_vars(&container, self.runtime.shell_expr().into(), claim, &named),
             ports: named,
             data_dir,
-            probe_vars,
         })
+    }
+}
+
+fn probe_vars(
+    container: &str,
+    runtime: String,
+    claim: Option<PortClaim>,
+    named: &IndexMap<String, PortClaim>,
+) -> IndexMap<String, String> {
+    let mut vars = IndexMap::new();
+    vars.insert("container".to_string(), container.to_string());
+    vars.insert("runtime".to_string(), runtime);
+    if let Some(claim) = claim {
+        vars.insert("port".to_string(), claim.port.to_string());
+    }
+    for (key, claim) in named {
+        vars.insert(key.clone(), claim.port.to_string());
+    }
+    vars
+}
+
+impl Command {
+    /// The command as separate arguments. The string form is split as a shell
+    /// splits words, without expanding anything: on Windows no shell reads it.
+    fn words(&self, name: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Argv(argv) => Ok(argv.clone()),
+            Self::Line(line) => shell_words::split(line).map_err(|err| {
+                eyre::eyre!("[daemons.{name}].command: {err}; use an array of arguments")
+            }),
+        }
+    }
+}
+
+impl Runtime {
+    /// `{{ runtime }}` in a probe on Windows, where cmd.exe runs probes:
+    /// [`RUNTIME_ENV`] when set, otherwise the first candidate on PATH, by name.
+    /// The probe runs with the same PATH, and a name keeps it free of the spaces
+    /// in a path such as `C:\Program Files\WSL\wslc.exe`, which cmd would split.
+    fn probe_program(self, daemon_env: Option<String>) -> String {
+        daemon_env
+            .or_else(|| std::env::var(RUNTIME_ENV).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                let candidates = self.candidates();
+                candidates
+                    .iter()
+                    .find(|name| which::which(name).is_ok())
+                    .unwrap_or(&candidates[0])
+                    .to_string()
+            })
+    }
+}
+
+/// Quotes a program for cmd.exe unless it is a plain name: a space or one of
+/// cmd's metacharacters would otherwise split or end the command.
+fn quote_for_cmd(program: &str) -> String {
+    if program.contains(|c: char| " &|<>^%()!,;=\"".contains(c)) {
+        crate::presets::cmd_program(program)
+    } else {
+        program.to_string()
+    }
+}
+
+/// Everything `mise daemons __container` needs to run a container daemon.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    runtime: Runtime,
+    container: String,
+    /// Host directories to create before the container starts.
+    create: Vec<PathBuf>,
+    /// The arguments of `<runtime> run` after `--rm --name <container>`.
+    args: Vec<String>,
+}
+
+impl Launch {
+    /// The daemon's `run` on Windows, a cmd.exe command line as pitchfork runs it.
+    fn command_line(&self, mise: &str) -> Result<String> {
+        Ok(format!(
+            "{} daemons __container --context {}",
+            crate::presets::cmd_program(mise),
+            mise_util::path::escape_arg_for_cmd_line(&serde_json::to_string(self)?),
+        ))
+    }
+}
+
+/// Run a container daemon in the foreground until it exits or the daemon is
+/// stopped, and return its exit code. This is the shell script of the Unix
+/// `run`, for Windows: remove a stale container by our name, start the
+/// container, and on Ctrl+C (pitchfork's stop on Windows) stop it with the
+/// runtime's grace period and remove it again.
+pub async fn supervise(context: &str) -> Result<i32> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let launch: Launch = serde_json::from_str(context)?;
+    let name = &launch.container;
+    // Listen before anything starts, so a stop that comes early is not lost.
+    let mut stop = StopRequest::listen()?;
+    let rt = launch.runtime.program().map_err(|err| {
+        eyre::eyre!(
+            "daemon container {name} needs a container runtime, but {err}. Install Docker, Podman or WSL 2.9.3 or later (for wslc), set runtime on the daemon, or set {RUNTIME_ENV}."
+        )
+    })?;
+    let quiet = |args: &[&str]| {
+        let mut command = Command::new(&rt);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    };
+    // A previous run that was killed rather than stopped leaves its container
+    // behind; the name is ours, so it is safe to take.
+    quiet(&["rm", "-f", name]).status().await?;
+    for dir in &launch.create {
+        // The runtime would create a missing source as root (or refuse it), which
+        // is what creating it here is meant to avoid.
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| eyre::eyre!("creating {}: {err}", dir.display()))?;
+        }
+    }
+    let mut run = Command::new(&rt);
+    run.args(["run", "--rm", "--name", name]).args(&launch.args);
+    // Ctrl+C reaches every process on the console. The runtime's client would
+    // exit on it and leave the container running, so it gets none; stopping the
+    // container is this process's job.
+    #[cfg(windows)]
+    run.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    let mut client = tokio::select! {
+        biased;
+        _ = stop.requested() => return Ok(0),
+        client = async { run.spawn() } => client?,
+    };
+    tokio::select! {
+        status = client.wait() => return Ok(status?.code().unwrap_or(1)),
+        _ = stop.requested() => {}
+    }
+    let grace = STOP_TIMEOUT_SECS.to_string();
+    quiet(&["stop", "-t", &grace, name]).status().await?;
+    // The client may still be pulling the image, with no container to stop yet.
+    let _ = client.start_kill();
+    let _ = client.wait().await;
+    // A start that was already under way may have created the container after
+    // the stop.
+    quiet(&["rm", "-f", name]).status().await?;
+    Ok(0)
+}
+
+/// The ways a daemon is asked to stop: Ctrl+C, Ctrl+Break or closing the
+/// console on Windows, SIGTERM, SIGINT or SIGHUP elsewhere.
+struct StopRequest {
+    #[cfg(windows)]
+    signals: (
+        tokio::signal::windows::CtrlC,
+        tokio::signal::windows::CtrlBreak,
+        tokio::signal::windows::CtrlClose,
+    ),
+    #[cfg(unix)]
+    signals: [tokio::signal::unix::Signal; 3],
+}
+
+impl StopRequest {
+    fn listen() -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::*;
+            Ok(Self {
+                signals: (ctrl_c()?, ctrl_break()?, ctrl_close()?),
+            })
+        }
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                signals: [
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::hangup())?,
+                ],
+            })
+        }
+    }
+
+    async fn requested(&mut self) {
+        #[cfg(windows)]
+        {
+            let (c, b, close) = &mut self.signals;
+            tokio::select! {
+                _ = c.recv() => {}
+                _ = b.recv() => {}
+                _ = close.recv() => {}
+            }
+        }
+        #[cfg(unix)]
+        {
+            let [term, int, hup] = &mut self.signals;
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+                _ = hup.recv() => {}
+            }
+        }
     }
 }
 
@@ -554,18 +843,34 @@ fn is_env_name(var: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A `-v` argument. A source that is a path (starts with `.`, `/` or `~`) is
-/// resolved against the project root and created when missing, because Podman
-/// refuses a missing source and Docker would create it owned by root. Anything
-/// else is a named volume, or an anonymous one, and passes through.
+/// A `-v` argument. A source that is a path (starts with `.`, `/` or `~`, or on
+/// Windows with a drive such as `C:\`) is resolved against the project root and
+/// created when missing, because Podman refuses a missing source and Docker
+/// would create it owned by root. Anything else is a named volume, or an
+/// anonymous one, and passes through.
 fn resolve_volume(
     name: &str,
     root: &Path,
     volume: &str,
     create: &mut Vec<PathBuf>,
 ) -> Result<String> {
-    let (source, rest) = match volume.split_once(':') {
-        Some((source, rest)) => (source, Some(rest)),
+    resolve_volume_for(name, root, volume, create, cfg!(windows))
+}
+
+fn resolve_volume_for(
+    name: &str,
+    root: &Path,
+    volume: &str,
+    create: &mut Vec<PathBuf>,
+    windows: bool,
+) -> Result<String> {
+    // The colon after a drive letter does not end the source.
+    let drive = windows && has_drive(volume);
+    let split = volume[if drive { 2 } else { 0 }..]
+        .find(':')
+        .map(|at| at + if drive { 2 } else { 0 });
+    let (source, rest) = match split {
+        Some(at) => (&volume[..at], Some(&volume[at + 1..])),
         None => (volume, None),
     };
     if volume.trim().is_empty() || source.is_empty() {
@@ -574,19 +879,41 @@ fn resolve_volume(
     let Some(rest) = rest else {
         return Ok(volume.to_string());
     };
-    if !matches!(source.chars().next(), Some('.' | '/' | '~')) {
+    let is_path = drive
+        || matches!(source.chars().next(), Some('.' | '/' | '~'))
+        || (windows && source.starts_with('\\'));
+    if !is_path {
         return Ok(volume.to_string());
     }
-    let path = root.join(mise_util::file::replace_path(source));
+    let path = if drive {
+        PathBuf::from(source)
+    } else {
+        root.join(mise_util::file::replace_path(source))
+    };
     create.push(path.clone());
     Ok(format!("{}:{rest}", path.to_string_lossy()))
+}
+
+/// `C:\...` or `C:/...`.
+fn has_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 /// The index of the script in `[<shell>, <options>..., "-c", <script>, ...]`, which a
 /// shell evaluates. `-c` can be bundled with other short options (`-ec`) or follow
 /// them (`-eu -c`).
 fn shell_script_index(args: &[&str]) -> Option<usize> {
-    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    // A Windows path uses `\\` even when this code is compiled elsewhere.
+    let program = args
+        .first()?
+        .rsplit(['/', '\\'])
+        .next()?
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program);
     if !matches!(program, "sh" | "bash" | "zsh" | "dash") {
         return None;
     }
@@ -635,7 +962,14 @@ pub fn render_probes(
                 );
             }
         }
-        substitute(command, vars);
+        match command {
+            toml::Value::Array(_) if vars.contains_key(RUNTIME_FOR_SH) => {
+                let mut vars = vars.clone();
+                vars.insert("runtime".to_string(), vars[RUNTIME_FOR_SH].clone());
+                substitute(command, &vars);
+            }
+            _ => substitute(command, vars),
+        }
     }
     Ok(())
 }
@@ -674,6 +1008,7 @@ mod tests {
             namespace: "proj-abc",
             claim,
             env: vec![],
+            runtime_env: None,
             default_data_dir: PathBuf::from("/state/data/db"),
         }
     }
@@ -730,6 +1065,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn publishes_on_loopback_only() {
         let root = Path::new("/work/proj");
         let built = decl("image = \"postgres:18\"")
@@ -741,10 +1077,13 @@ mod tests {
             built.run
         );
         assert!(!built.run.contains("-p 5432"));
-        assert!(built.run.contains("-- 'postgres:18'"));
+        // No `--` before the image: wslc would take it for the image.
+        assert!(built.run.contains(" 'postgres:18'"));
+        assert!(!built.run.contains(" -- "));
     }
 
     #[test]
+    #[cfg(unix)]
     fn container_port_defaults_to_the_base_of_an_auto_port() {
         let root = Path::new("/work/proj");
         let claim = PortClaim {
@@ -767,6 +1106,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn named_ports_follow_the_primary_slot() {
         let root = Path::new("/work/proj");
         let claim = PortClaim {
@@ -829,6 +1169,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_name_carries_the_checkout_identity() {
         let readable = container_name("proj-abc", "db");
         assert!(readable.starts_with("mise-proj-abc-db-"), "{readable}");
@@ -848,6 +1189,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn stale_containers_are_removed_and_stop_is_forwarded() {
         let built = decl("image = \"x\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -902,6 +1244,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn env_is_passed_by_name_so_values_stay_out_of_the_command() {
         let mut context = cx(Path::new("/work/proj"), None);
         context.env = vec!["POSTGRES_PASSWORD".into()];
@@ -913,11 +1256,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn command_is_shell_text_or_an_argv() {
         let line = decl("image = \"x\"\ncommand = \"start --insecure\"")
             .build(cx(Path::new("/work/proj"), None))
             .unwrap();
-        assert!(line.run.contains("-- 'x' start --insecure\n} &"));
+        assert!(line.run.contains(" 'x' start --insecure\n} &"));
         // A trailing newline or comment stays inside the group.
         let multi = decl("image = \"x\"\ncommand = \"\"\"\nserve --flag # why\n\"\"\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -930,19 +1274,38 @@ mod tests {
         let argv = decl("image = \"x\"\ncommand = [\"sh\", \"-c\", \"a b\"]")
             .build(cx(Path::new("/work/proj"), None))
             .unwrap();
-        assert!(argv.run.contains("-- 'x' 'sh' '-c' 'a b'\n} &"));
+        assert!(argv.run.contains(" 'x' 'sh' '-c' 'a b'\n} &"));
     }
 
     #[test]
+    fn runtime_args_are_passed_whole() {
+        let built = decl("image = \"x\"\nruntime_args = [\"-e\", \"GREETING=hello world\"]")
+            .build(cx(Path::new("/work/proj"), None))
+            .unwrap();
+        // The script keeps the value one word; on Windows it is one argument.
+        if cfg!(windows) {
+            assert!(built.run.contains("GREETING=hello world"), "{}", built.run);
+        } else {
+            assert!(
+                built.run.contains(" '-e' 'GREETING=hello world' 'x'"),
+                "{}",
+                built.run
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn runtime_args_come_before_the_image() {
         let built = decl("image = \"x\"\nruntime_args = [\"--shm-size=1g\"]")
             .build(cx(Path::new("/work/proj"), None))
             .unwrap();
         let args = built.run.find("'--shm-size=1g'").unwrap();
-        assert!(args < built.run.find("-- 'x'").unwrap());
+        assert!(args < built.run.find(" 'x'").unwrap());
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_runtime_can_be_picked_or_overridden() {
         let auto = decl("image = \"x\"")
             .build(cx(Path::new("/work/proj"), None))
@@ -954,9 +1317,136 @@ mod tests {
             .unwrap();
         assert!(podman.run.contains("${MISE_CONTAINER_RUNTIME:-podman}"));
         assert!(!podman.run.contains("command -v docker"));
+        let wslc = decl("image = \"x\"\nruntime = \"wslc\"")
+            .build(cx(Path::new("/work/proj"), None))
+            .unwrap();
+        assert!(wslc.run.contains("${MISE_CONTAINER_RUNTIME:-wslc}"));
+        assert!(wslc.run.contains("wslc runs only on Windows"));
     }
 
     #[test]
+    fn shell_script_index_accepts_windows_executable_names() {
+        assert_eq!(shell_script_index(&["sh.exe", "-c", "x"]), Some(2));
+        assert_eq!(
+            shell_script_index(&["C:\\Git\\BASH.EXE", "-c", "x"]),
+            Some(2)
+        );
+        assert_eq!(shell_script_index(&["python.exe", "-c", "x"]), None);
+    }
+
+    #[test]
+    fn a_port_named_runtime_for_sh_does_not_shadow_the_runtime() {
+        let mut vars = IndexMap::new();
+        vars.insert("runtime".to_string(), "docker".to_string());
+        vars.insert("runtime_for_sh".to_string(), "8080".to_string());
+        let mut table: toml::Table = toml::from_str(
+            "ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} ps {{ runtime_for_sh }}\"]",
+        )
+        .unwrap();
+        render_probes("db", &mut table, &vars).unwrap();
+        assert_eq!(table["ready_cmd"][2].as_str().unwrap(), "docker ps 8080");
+    }
+
+    #[test]
+    fn an_argv_probe_script_gets_the_runtime_quoted_for_sh() {
+        let mut vars = IndexMap::new();
+        vars.insert("runtime".to_string(), "\"C:\"^%\"x\"".to_string());
+        vars.insert(RUNTIME_FOR_SH.to_string(), "'C:%x'".to_string());
+        let mut table: toml::Table = toml::from_str(
+            "ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} ps\"]\nhealth_cmd = \"{{ runtime }} ps\"",
+        )
+        .unwrap();
+        render_probes("db", &mut table, &vars).unwrap();
+        assert_eq!(table["ready_cmd"][2].as_str(), Some("'C:%x' ps"));
+        assert_eq!(table["health_cmd"].as_str(), Some("\"C:\"^%\"x\" ps"));
+    }
+
+    #[test]
+    fn a_runtime_path_with_spaces_is_quoted_for_cmd() {
+        assert_eq!(quote_for_cmd("wslc"), "wslc");
+        assert_eq!(
+            quote_for_cmd(r"C:\Program Files\WSL\wslc.exe"),
+            r#""C:\Program Files\WSL\wslc.exe""#
+        );
+        assert_eq!(
+            quote_for_cmd(r"C:\tools&utils\podman.exe"),
+            r#""C:\tools&utils\podman.exe""#
+        );
+    }
+
+    #[test]
+    fn windows_runs_the_container_through_mise() {
+        let launch = Launch {
+            runtime: Runtime::Wslc,
+            container: "mise-proj-db-1234".into(),
+            create: vec![PathBuf::from(r"C:\state\data\db")],
+            args: vec!["-e".into(), "PGPASSWORD".into(), "postgres:18".into()],
+        };
+        let line = launch
+            .command_line(r"C:\Program Files\mise\mise.exe")
+            .unwrap();
+        assert!(
+            line.starts_with(r#""C:\Program Files\mise\mise.exe" daemons __container --context "#),
+            "{line}"
+        );
+        // The context reaches the command intact through cmd.exe's quoting.
+        let context = &line[line.find("--context ").unwrap() + "--context ".len()..];
+        let json = serde_json::to_string(&launch).unwrap();
+        assert_eq!(
+            context,
+            mise_util::path::escape_arg_for_cmd_line(&json),
+            "{context}"
+        );
+        let parsed: Launch = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, launch);
+        assert!(json.contains("\"runtime\":\"wslc\""), "{json}");
+    }
+
+    #[test]
+    fn the_command_string_is_split_into_words_without_a_shell() {
+        let words = |source: &str| {
+            let Some(command) = decl(source).command else {
+                panic!("{source}")
+            };
+            command.words("db")
+        };
+        assert_eq!(
+            words("image = \"x\"\ncommand = \"start --insecure 'a b'\"").unwrap(),
+            ["start", "--insecure", "a b"]
+        );
+        assert_eq!(
+            words("image = \"x\"\ncommand = [\"sh\", \"-c\", \"a b\"]").unwrap(),
+            ["sh", "-c", "a b"]
+        );
+        let err = words("image = \"x\"\ncommand = \"start 'open\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("array of arguments"), "{err}");
+    }
+
+    #[test]
+    fn windows_volume_sources_can_start_with_a_drive() {
+        let root = Path::new(r"C:\work\proj");
+        let mut create = Vec::new();
+        let volume = |v: &str, create: &mut Vec<PathBuf>| {
+            resolve_volume_for("db", root, v, create, true).unwrap()
+        };
+        assert_eq!(volume(r"D:\data:/data", &mut create), r"D:\data:/data");
+        assert_eq!(volume("D:/data:/data:ro", &mut create), "D:/data:/data:ro");
+        assert_eq!(create.len(), 2);
+        assert_eq!(volume("named:/n", &mut create), "named:/n");
+        assert_eq!(create.len(), 2);
+        // Elsewhere, `c:/data` is the named volume `c`.
+        let mut create = Vec::new();
+        assert_eq!(
+            resolve_volume_for("db", Path::new("/work"), "c:/data", &mut create, false).unwrap(),
+            "c:/data"
+        );
+        assert!(create.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn probes_see_the_container_runtime_and_ports() {
         let built = decl("image = \"x\"\nports.http = 8080")
             .build(cx(Path::new("/work/proj"), Some(PortClaim::fixed(5432))))

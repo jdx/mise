@@ -100,7 +100,7 @@ want to run:
 | `preset = "postgres"` and `version = "18"` | A named instance of a preset, with optional overrides                                           |
 | `run = "exec npm run dev"`                 | A shell command                                                                                 |
 | `task = "dev:core"`                        | A [mise task](#daemons-that-run-a-task), with optional `args`                                   |
-| `image = "postgres:18"`                    | A [container](/daemons/containers.html) run with Docker or Podman                               |
+| `image = "postgres:18"`                    | A [container](/daemons/containers.html) run with Docker, Podman or wslc                         |
 | `project = "../services"`                  | A daemon declared in [another project](/daemons/sharing.html#use-a-daemon-from-another-project) |
 | `provider = "local-postgres"`              | A database on a [shared server](/daemons/sharing.html#shared-server-providers)                  |
 
@@ -166,7 +166,7 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                                                       |
 | `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                                                       |
-| `image`                | container                       | A container image to run with Docker or Podman. See [Container daemons](/daemons/containers.html), which also covers `command`, `container_port`, `ports`, `volumes`, `data_mount`, `runtime`, and `runtime_args`.                               |
+| `image`                | container                       | A container image to run with Docker, Podman or wslc. See [Container daemons](/daemons/containers.html), which also covers `command`, `container_port`, `ports`, `volumes`, `data_mount`, `runtime`, and `runtime_args`.                         |
 | `preset`, `version`    | preset                          | A [service preset](/daemons/presets.html) and the version request for its tool.                                                                                                                                                                  |
 | `tool`                 | preset                          | Installs the server from a different tool than the preset's default.                                                                                                                                                                             |
 | `options`              | preset                          | [Preset options](/daemons/presets.html#preset-options), such as `options.database`.                                                                                                                                                              |
@@ -437,7 +437,8 @@ filter to quote for cmd rather than a POSIX shell. A
 `args` work unchanged; with `init`, write the setup steps as cmd commands.
 
 [Service presets](/daemons/presets.html#windows) have their own Windows
-limits, and [container daemons](/daemons/containers.html#limitations) and
+limits, [container daemons](/daemons/containers.html#windows) run through
+`mise daemons __container`, and
 [shared server providers](/daemons/sharing.html#shared-server-providers) do not
 run on Windows. Start and stop with your shell needs Bash, Zsh, or Fish.
 

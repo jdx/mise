@@ -335,6 +335,7 @@ pub enum DaemonContainerRuntime {
     Auto,
     Docker,
     Podman,
+    Wslc,
 }
 
 /// The command and arguments the container runs in place of the image's default: shell text, or an argument array.
@@ -392,10 +393,10 @@ pub struct DaemonContainerPortTable {
     ]}
 ))]
 pub struct DaemonContainerDecl {
-    /// Container image the daemon runs with Docker or Podman, for example `postgres:18`. mise runs it in the foreground, so its output is the daemon's log, and stops it when the daemon stops.
+    /// Container image the daemon runs with Docker, Podman or wslc, for example `postgres:18`. mise runs it in the foreground, so its output is the daemon's log, and stops it when the daemon stops.
     #[schemars(length(min = 1))]
     pub image: String,
-    /// Docker or Podman. `auto` uses Docker when it is on PATH, otherwise Podman. The MISE_CONTAINER_RUNTIME environment variable overrides this with any docker-compatible CLI.
+    /// Docker, Podman or wslc (Windows only). `auto` uses Docker when it is on PATH, otherwise Podman, and on Windows otherwise wslc. The MISE_CONTAINER_RUNTIME environment variable overrides this with any docker-compatible CLI.
     pub runtime: Option<DaemonContainerRuntime>,
     pub command: Option<DaemonContainerCommand>,
     #[serde(default)]

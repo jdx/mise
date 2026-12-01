@@ -7137,6 +7137,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "shell-words",
  "strum 0.28.0",
  "tempfile",
  "tera 2.4.0",
