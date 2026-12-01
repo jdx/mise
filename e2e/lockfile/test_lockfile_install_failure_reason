@@ -21,7 +21,9 @@ assert_contains_text "$install_error" "Dummy couldn't install version: other-dum
 assert_contains_text "$install_error" "previous lockfiles were preserved"
 assert "test ! -e mise.lock"
 
-# The same holds when the tools are named on the command line.
-install_error=$(quiet_assert_fail "mise install dummy@other-dummy tiny@1.1.0 2>&1")
+# The same holds when the tools are named on the command line. Use a tiny
+# version that is not installed yet, so the lockfile step runs again.
+install_error=$(quiet_assert_fail "mise install dummy@other-dummy tiny@2.1.0 2>&1")
 assert_contains_text "$install_error" "Failed to install asdf:dummy@other-dummy"
 assert_contains_text "$install_error" "Dummy couldn't install version: other-dummy (on purpose)"
+assert_contains_text "$install_error" "previous lockfiles were preserved"
