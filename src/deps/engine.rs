@@ -103,6 +103,10 @@ impl DepsProvider for ScopedDepsProvider {
         self.inner.optional_outputs()
     }
 
+    fn runtimes(&self) -> Vec<&'static str> {
+        self.inner.runtimes()
+    }
+
     fn install_command(&self) -> Result<super::DepsCommand> {
         self.inner.install_command()
     }
@@ -137,6 +141,7 @@ use super::providers::{
     UvDepsProvider, YarnDepsProvider,
 };
 use super::rule::BUILTIN_PROVIDERS;
+use super::runtimes;
 use super::state::{self, DepsState};
 use super::{DepsProvider, DepsProviderApplicability, FreshnessResult};
 
@@ -185,6 +190,7 @@ struct DepsJob {
     id: String,
     cmd: super::DepsCommand,
     command_hash: String,
+    runtimes: BTreeMap<String, String>,
     outputs: Vec<PathBuf>,
     depends: Vec<String>,
     timeout: Option<std::time::Duration>,
@@ -535,7 +541,8 @@ impl DepsEngine {
     ) -> Result<FreshnessResult> {
         let provider = provider.rendered(effective_env)?;
         let command_hash = provider.install_command()?.freshness_hash();
-        self.check_freshness(provider.as_ref(), &command_hash)
+        let runtimes = runtimes::resolve(&provider.runtimes(), effective_env);
+        self.check_freshness(provider.as_ref(), &command_hash, &runtimes)
     }
 
     /// Check if any auto-enabled provider has stale outputs (without running)
@@ -551,7 +558,8 @@ impl DepsEngine {
             .filter_map(|p| {
                 let result = p.rendered(effective_env).and_then(|rendered| {
                     let command_hash = rendered.install_command()?.freshness_hash();
-                    self.check_freshness(rendered.as_ref(), &command_hash)
+                    let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env);
+                    self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
                 });
                 match result {
                     Ok(r) if !r.is_fresh() => Some((p.id(), r.reason().to_string())),
@@ -657,10 +665,11 @@ impl DepsEngine {
             let provider = provider.rendered(&opts.env)?;
             let cmd = provider.install_command()?;
             let command_hash = cmd.freshness_hash();
+            let runtimes = runtimes::resolve(&provider.runtimes(), &opts.env);
             let freshness = if opts.force {
                 FreshnessResult::Forced
             } else {
-                self.check_freshness(provider.as_ref(), &command_hash)?
+                self.check_freshness(provider.as_ref(), &command_hash, &runtimes)?
             };
 
             if !freshness.is_fresh() {
@@ -680,6 +689,7 @@ impl DepsEngine {
                         id,
                         cmd,
                         command_hash,
+                        runtimes,
                         outputs,
                         depends,
                         timeout,
@@ -745,6 +755,10 @@ impl DepsEngine {
                 .iter()
                 .map(|job| (job.id.clone(), job.command_hash.clone()))
                 .collect();
+            let job_runtimes: HashMap<String, BTreeMap<String, String>> = to_run
+                .iter()
+                .map(|job| (job.id.clone(), job.runtimes.clone()))
+                .collect();
             let has_deps = to_run.iter().any(|j| !j.depends.is_empty());
             // Read before the run: a venv mise recreates during the run gets a
             // newer generation, which keeps its providers stale.
@@ -788,6 +802,10 @@ impl DepsEngine {
                         if let Some(command_hash) = command_hashes.get(id) {
                             st.set_command_hash(provider_id, command_hash.clone());
                         }
+                        st.set_runtimes(
+                            provider_id,
+                            job_runtimes.get(id).cloned().unwrap_or_default(),
+                        );
                         st.set_output_rules(provider_id, provider.base().output_rules_hash());
                         let generations = provider
                             .outputs()
@@ -1072,6 +1090,7 @@ impl DepsEngine {
         &self,
         provider: &dyn DepsProvider,
         command_hash: &str,
+        runtimes: &BTreeMap<String, String>,
     ) -> Result<FreshnessResult> {
         if let DepsProviderApplicability::Inactive(reason) = provider.applicability() {
             return Err(eyre::eyre!(
@@ -1175,6 +1194,12 @@ impl DepsEngine {
             None => {
                 return Ok(FreshnessResult::Stale("no previous state".to_string()));
             }
+        }
+
+        // A runtime the provider's installs belong to (e.g. the Ruby that built
+        // vendored gems) now resolves to a different executable.
+        if let Some(reason) = runtimes::change_reason(st.get_runtimes(provider_id), runtimes) {
+            return Ok(FreshnessResult::Stale(reason));
         }
 
         let current_hashes = state::hash_sources(&sources, project_root)?;

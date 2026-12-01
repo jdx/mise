@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# The bundler provider is stale when the project switches Ruby, even though
+# Gemfile.lock and the outputs are unchanged (vendored gems live under
+# vendor/bundle/ruby/<ABI>/). Two fake Ruby installs stand in for real ones.
+for version in 4.0.9 4.0.10; do
+  mkdir -p "$MISE_DATA_DIR/installs/ruby/$version/bin"
+  cat >"$MISE_DATA_DIR/installs/ruby/$version/bin/ruby" <<EOF
+#!/usr/bin/env bash
+echo $version
+EOF
+  chmod +x "$MISE_DATA_DIR/installs/ruby/$version/bin/ruby"
+done
+
+touch Gemfile Gemfile.lock
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+idiomatic_version_file_enable_tools = ["ruby"]
+
+[deps.bundler]
+run = "ruby >> installed-for"
+EOF
+
+echo 4.0.9 >.ruby-version
+assert_contains "mise deps bundler 2>&1" "Installed: bundler"
+assert "cat installed-for" "4.0.9"
+assert_contains "mise deps bundler --explain" "Status: fresh"
+
+# .ruby-version selects another Ruby
+echo 4.0.10 >.ruby-version
+assert_fail_contains "mise deps bundler --explain" "ruby changed"
+assert_contains "mise deps bundler 2>&1" "Installed: bundler"
+assert "cat installed-for" $'4.0.9\n4.0.10'
+assert_contains "mise deps bundler --explain" "Status: fresh"
+
+# MISE_RUBY_VERSION selects another Ruby without touching any project file
+assert_fail_contains "MISE_RUBY_VERSION=4.0.9 mise deps bundler --explain" "ruby changed"
+assert_contains "MISE_RUBY_VERSION=4.0.9 mise deps bundler 2>&1" "Installed: bundler"
+assert "tail -n1 installed-for" "4.0.9"
+
+# mise.toml selects another Ruby
+cat >>mise.toml <<'EOF'
+
+[tools]
+ruby = "4.0.10"
+EOF
+assert_fail_contains "mise deps bundler --explain" "ruby changed"
+assert_contains "mise deps bundler 2>&1" "Installed: bundler"
+assert "tail -n1 installed-for" "4.0.10"
+assert_contains "mise deps bundler 2>&1" "All dependencies are up to date"
