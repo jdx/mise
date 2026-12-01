@@ -385,18 +385,25 @@ impl Probe for SystemProbe {
     }
 
     fn screen_lock(&self) -> Result<String> {
-        // sysadminctl reports the screen lock of the user that runs it, so a
-        // root bootstrap acting for an account (pull mode's `--user`) asks as
-        // that account. It logs to stderr, with an NSLog prefix ending in "] ".
-        let sysadminctl = "/usr/sbin/sysadminctl";
-        let args = ["-screenLock", "status"];
+        // sysadminctl reports the screen lock of the login session it runs
+        // in, not of the user it runs as: run as the account from pull mode's
+        // LaunchDaemon, outside any login session, it reports the default
+        // ("screenLock delay is immediate"). So a root bootstrap acting for an
+        // account (pull mode's `--user`) runs it in the account's session
+        // with `launchctl asuser`, which needs root. It logs to stderr, with
+        // an NSLog prefix ending in "] ".
         let output = match crate::bootstrap_user::BootstrapUser::from_env()? {
-            Some(user) => {
-                let mut cmd = user.command(std::path::Path::new(sysadminctl))?;
-                cmd.args(args);
-                run(cmd, sysadminctl, &args)?
-            }
-            None => command(sysadminctl, &args)?,
+            Some(user) => command(
+                "/bin/launchctl",
+                &[
+                    "asuser",
+                    &user.uid.to_string(),
+                    "/usr/sbin/sysadminctl",
+                    "-screenLock",
+                    "status",
+                ],
+            )?,
+            None => command("/usr/sbin/sysadminctl", &["-screenLock", "status"])?,
         };
         let line = output
             .lines()
