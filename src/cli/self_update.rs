@@ -1040,12 +1040,8 @@ impl SelfUpdate {
             .map_err(|()| eyre::eyre!("invalid release API URL"))?
             .pop_if_empty()
             .push(&tag);
-        let response = client
-            .get(url.clone())
-            .headers(Self::request_headers(source, url.as_str())?)
-            .send()
-            .await?
-            .error_for_status()?;
+        let headers = Self::request_headers(source, url.as_str())?;
+        let response = Self::get_checked(client, url.as_str(), headers).await?;
         let body = Self::read_body_limited(response, MAX_RELEASE_BYTES, "release").await?;
         serde_json::from_slice(&body)
             .map_err(|err| eyre::eyre!("error decoding release {tag} from {url}: {err}"))
@@ -1084,14 +1080,28 @@ impl SelfUpdate {
         debug!("GET {url}");
         let mut headers = Self::request_headers(source, url)?;
         headers.insert(reqwest::header::ACCEPT, "application/octet-stream".parse()?);
-        let response = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await?
-            .error_for_status()?;
+        let response = Self::get_checked(client, url, headers).await?;
         let bytes = Self::read_body_limited(response, MAX_PACKSLIP_BYTES, "packslip").await?;
         Ok(String::from_utf8(bytes)?)
+    }
+
+    /// Sends a GET and fails on an error status, retrying transient failures.
+    /// reqwest's `error_for_status` lets a status outside 100–599 through, so
+    /// the `618 jwt:expired` that GitHub's release CDN sometimes answers with
+    /// would be read as the release, packslip or archive. `check_status`
+    /// rejects it, and a fresh request gets a fresh redirect.
+    async fn get_checked(
+        client: &reqwest::Client,
+        url: &str,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<reqwest::Response> {
+        let parsed = url::Url::parse(url)?;
+        crate::http::retry_async("GET", &parsed, || async {
+            let response = client.get(url).headers(headers.clone()).send().await?;
+            crate::http::check_status(&response)?;
+            Ok(response)
+        })
+        .await
     }
 
     /// Buffers a body that must stay small. The release host decides how much
@@ -1147,12 +1157,7 @@ impl SelfUpdate {
         debug!("GET {url}");
         let mut headers = Self::request_headers(source, url)?;
         headers.insert(reqwest::header::ACCEPT, "application/octet-stream".parse()?);
-        let mut response = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut response = Self::get_checked(client, url, headers).await?;
         let progress =
             crate::ui::multi_progress_report::MultiProgressReport::get().add("self-update");
         progress.set_message("downloading release".into());
@@ -1606,6 +1611,41 @@ mod archive_tests {
         for mock in mocks {
             mock.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn self_update_requests_retry_a_nonstandard_status() {
+        let mut server = mockito::Server::new_async().await;
+        // GitHub's release CDN answers a lapsed signed redirect with 618.
+        let expired = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_status(618)
+            .with_body("jwt:expired")
+            .expect(1)
+            .create_async()
+            .await;
+        // mockito answers with the first mock still owed a hit, so the
+        // retry gets this one.
+        let bundle = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let client = SelfUpdate::http_client_builder()
+            .https_only(false)
+            .build()
+            .unwrap();
+        let url = format!("{}/packslip.sigstore.json", server.url());
+        let response = SelfUpdate::get_checked(&client, &url, Default::default())
+            .await
+            .unwrap();
+        let body = SelfUpdate::read_body_limited(response, 1024, "packslip")
+            .await
+            .unwrap();
+        assert_eq!(body, b"{}");
+        bundle.assert_async().await;
+        expired.assert_async().await;
     }
 
     #[tokio::test]
