@@ -1150,12 +1150,11 @@ fn parse_tool_option_value(key: &str, raw: &str) -> toml::Value {
     let quoted = ((trimmed.starts_with('"') && trimmed.ends_with('"'))
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
         && trimmed.len() >= 2;
-    if quoted || key == "install_env" || key.starts_with("install_env.") {
-        if let Some(parsed) = parse_toml_keeping_float_spelling(&format!("_x_ = {trimmed}"))
+    if (quoted || key == "install_env" || key.starts_with("install_env."))
+        && let Some(parsed) = parse_toml_keeping_float_spelling(&format!("_x_ = {trimmed}"))
             .and_then(|mut table| table.remove("_x_"))
-        {
-            return parsed;
-        }
+    {
+        return parsed;
     }
 
     toml::Value::String(raw.to_string())
