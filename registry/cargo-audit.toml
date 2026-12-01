@@ -1,0 +1,4 @@
+backends = ["aqua:rustsec/rustsec/cargo-audit"]
+description = "Audit Cargo.lock files for crates with security vulnerabilities"
+test = { cmd = "cargo-audit --version", expected = "cargo-audit {{version}}" }
+version_order = "semver"
