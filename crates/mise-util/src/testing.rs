@@ -154,9 +154,9 @@ pub(crate) fn reset_settings(overrides: Option<mise_settings::SettingsPartial>) 
     fallback.lockfile_mode = Some("merge".into());
     // Earlier sources win, so a test's own setting beats `MISE_*`.
     let builder = mise_settings::Settings::builder()
-        .preloaded(overrides)
+        .layer(overrides)
         .env()
-        .preloaded(fallback);
+        .layer(fallback);
     mise_settings::store(std::sync::Arc::new(builder.load().unwrap()));
 }
 
@@ -170,7 +170,7 @@ fn load_test_defaults() -> eyre::Result<std::sync::Arc<mise_settings::Settings>>
     partial.lockfile_mode = Some("merge".into());
     Ok(std::sync::Arc::new(
         mise_settings::Settings::builder()
-            .preloaded(partial)
+            .layer(partial)
             .load()?,
     ))
 }
