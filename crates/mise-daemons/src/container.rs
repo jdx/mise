@@ -646,16 +646,33 @@ impl Command {
 }
 
 impl Runtime {
-    /// `{{ runtime }}` in a probe on Windows, where cmd.exe runs probes: the
-    /// program, as found when the configuration loads.
+    /// `{{ runtime }}` in a probe on Windows, where cmd.exe runs probes:
+    /// [`RUNTIME_ENV`] when set, otherwise the first candidate on PATH, by name.
+    /// The probe runs with the same PATH, and a name keeps it free of the spaces
+    /// in a path such as `C:\Program Files\WSL\wslc.exe`, which cmd would split.
     fn probe_program(self) -> String {
-        match self.program() {
-            Ok(program) => program.to_string_lossy().into_owned(),
-            Err(_) => std::env::var(RUNTIME_ENV)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| self.candidates()[0].to_string()),
-        }
+        let program = std::env::var(RUNTIME_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                let candidates = self.candidates();
+                candidates
+                    .iter()
+                    .find(|name| which::which(name).is_ok())
+                    .unwrap_or(&candidates[0])
+                    .to_string()
+            });
+        quote_for_cmd(program)
+    }
+}
+
+/// Quotes a program for cmd.exe when it contains a space; cmd has no escape
+/// for `"`, so a name holding one is left for cmd to reject.
+fn quote_for_cmd(program: String) -> String {
+    if program.contains(' ') && !program.contains('"') {
+        format!("\"{program}\"")
+    } else {
+        program
     }
 }
 
@@ -1250,6 +1267,15 @@ mod tests {
             .unwrap();
         assert!(wslc.run.contains("${MISE_CONTAINER_RUNTIME:-wslc}"));
         assert!(wslc.run.contains("wslc runs only on Windows"));
+    }
+
+    #[test]
+    fn a_runtime_path_with_spaces_is_quoted_for_cmd() {
+        assert_eq!(quote_for_cmd("wslc".into()), "wslc");
+        assert_eq!(
+            quote_for_cmd(r"C:\Program Files\WSL\wslc.exe".into()),
+            r#""C:\Program Files\WSL\wslc.exe""#
+        );
     }
 
     #[test]
