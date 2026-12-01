@@ -350,9 +350,12 @@ mod tests {
         let real = tempfile::tempdir().unwrap();
         let task_cache_dir = real.path().join("task-artifacts").join("v2");
         fs::create_dir_all(&task_cache_dir).unwrap();
-        let link = tempfile::tempdir().unwrap().keep().join("alias");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let link = {
+            let link = tempfile::tempdir().unwrap().keep().join("alias");
+            std::os::unix::fs::symlink(real.path(), &link).unwrap();
+            link
+        };
         #[cfg(not(unix))]
         let link = real.path().to_path_buf();
         let both = vec![link.clone(), task_cache_dir.clone()];
