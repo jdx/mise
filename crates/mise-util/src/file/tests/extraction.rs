@@ -1140,3 +1140,187 @@ fn test_unzip_fails_an_entry_larger_than_it_declares() {
     );
     assert!(dest.join("tool").metadata().map_or(0, |m| m.len()) <= 1);
 }
+
+/// A tar of `pkg/bin/tool` and a hard link to `target` at `pkg/libexec/tool`, the shape of
+/// the hard links in the pnpm release tarball.
+fn hard_link_tar(target: &str) -> Vec<u8> {
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let contents = b"#!/bin/sh\necho tool\n";
+    let mut header = jdx_tar::Header::new_gnu(EntryType::File);
+    header.set_size(contents.len() as u64);
+    header.set_mode(0o755);
+    builder
+        .append_data(&mut header, "pkg/bin/tool", &contents[..])
+        .unwrap();
+    let mut header = jdx_tar::Header::new_gnu(EntryType::Hardlink);
+    header.set_mode(0o755);
+    builder
+        .append_link(&mut header, "pkg/libexec/tool", target)
+        .unwrap();
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn test_extract_archive_makes_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("pkg.tar");
+    let dest = dir.path().join("out");
+    std::fs::write(&archive, hard_link_tar("pkg/bin/tool")).unwrap();
+    // Where the filesystem refuses hard links (Android), extraction copies instead.
+    let links_allowed = std::fs::hard_link(&archive, dir.path().join("probe")).is_ok();
+
+    extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    let tool = std::fs::read(dest.join("pkg/bin/tool")).unwrap();
+    assert_eq!(std::fs::read(dest.join("pkg/libexec/tool")).unwrap(), tool);
+    #[cfg(unix)]
+    if links_allowed {
+        assert_eq!(
+            std::fs::metadata(dest.join("pkg/bin/tool")).unwrap().ino(),
+            std::fs::metadata(dest.join("pkg/libexec/tool"))
+                .unwrap()
+                .ino()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = links_allowed;
+}
+
+/// The output of a hard link may already be a symlink, dangling or pointing at the target;
+/// the copy fallback replaces it rather than following it.
+#[cfg(unix)]
+#[test]
+fn test_untar_hard_link_copy_replaces_a_symlink_in_the_way() {
+    for link in ["../bin/missing", "../bin/tool"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(dest.join("pkg/libexec")).unwrap();
+        std::os::unix::fs::symlink(link, dest.join("pkg/libexec/tool")).unwrap();
+
+        unpack_tar(
+            hard_link_tar("pkg/bin/tool").as_slice(),
+            &dest,
+            true,
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+
+        let output = dest.join("pkg/libexec/tool");
+        assert!(
+            !std::fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{link}"
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            std::fs::read(dest.join("pkg/bin/tool")).unwrap(),
+            "{link}"
+        );
+    }
+}
+
+#[test]
+fn test_untar_copies_a_hard_link_the_filesystem_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    unpack_tar(
+        hard_link_tar("pkg/bin/tool").as_slice(),
+        &dest,
+        true,
+        false,
+        u64::MAX,
+    )
+    .unwrap();
+
+    let target = dest.join("pkg/bin/tool");
+    let copy = dest.join("pkg/libexec/tool");
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(&target).unwrap()
+    );
+    let (target, copy) = (
+        std::fs::metadata(target).unwrap(),
+        std::fs::metadata(copy).unwrap(),
+    );
+    assert_eq!(copy.modified().unwrap(), target.modified().unwrap());
+    #[cfg(unix)]
+    {
+        assert_ne!(copy.ino(), target.ino());
+        assert_eq!(copy.mode() & 0o777, 0o755);
+    }
+}
+
+#[test]
+fn test_untar_hard_link_copy_stays_inside_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret"), "secret").unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    let err = unpack_tar(
+        hard_link_tar("../secret").as_slice(),
+        &dest,
+        true,
+        false,
+        u64::MAX,
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("hard link pkg/libexec/tool -> ../secret"),
+        "{err:#}"
+    );
+    assert!(!dest.join("pkg/libexec/tool").exists());
+}
+
+#[test]
+fn test_untar_hard_link_copies_count_against_the_extract_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    let err = unpack_tar(
+        hard_link_tar("pkg/bin/tool").as_slice(),
+        &dest,
+        true,
+        false,
+        4,
+    )
+    .unwrap_err();
+
+    assert!(format!("{err:#}").contains("extract_max_ratio"), "{err:#}");
+}
+
+#[test]
+fn test_untar_error_names_the_hard_link_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("pkg.tar");
+    let dest = dir.path().join("out");
+    std::fs::write(&archive, hard_link_tar("pkg/bin/missing")).unwrap();
+
+    let err = extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+
+    let err = format!("{err:#}");
+    assert!(err.contains("failed to extract tar"), "{err}");
+    assert!(
+        err.contains("hard link pkg/libexec/tool -> pkg/bin/missing"),
+        "{err}"
+    );
+}
