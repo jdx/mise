@@ -181,6 +181,12 @@ jobs:
           base_notes=
           if git fetch --quiet --depth 1 origin "+refs/notes/tak:refs/notes/perf-pr-base"; then
             base_notes="$(git notes --ref=perf-pr-base show "$BASE_SHA" 2>/dev/null || true)"
+            # Fold main's notes into the local ref now, so the compare below
+            # finds the base even if its own fetch of the notes fails. The runner
+            # has no git identity, so name one for the merge commit, as tak does.
+            git -c user.name=tak -c user.email=tak@localhost \
+              notes --ref=tak merge --quiet --strategy=cat_sort_uniq refs/notes/perf-pr-base \
+              || echo "::warning::could not merge main's notes; the compare fetches them itself"
           fi
           if grep -qF "\"runner\":\"$TAK_RUNNER\"" <<<"$base_notes"; then
             echo "main already measured $BASE_SHA on $TAK_RUNNER"
