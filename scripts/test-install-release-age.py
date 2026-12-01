@@ -265,6 +265,10 @@ class DownloadSourceTests(unittest.TestCase):
             eval "u=\${$#}"
             echo "$u" >>"$CURL_LOG"
             case " $FAIL_URLS " in *" $u "*) return 22 ;; esac
+            # fail the first two requests, like GitHub's transient status 618
+            case " $FLAKY_URLS " in *" $u "*)
+                [ "$(grep -cxF "$u" "$CURL_LOG")" -gt 2 ] || return 22 ;;
+            esac
             case " $OTHER_ASSET_SUM_URLS " in *" $u "*)
                 printf '%064d  ./mise-v0-macos-arm64.tar.gz\n' 0
                 return ;;
@@ -278,6 +282,7 @@ class DownloadSourceTests(unittest.TestCase):
                 *) printf '%s  ./%s\n' "$stub_sum" "$(basename "$TARBALL")" ;;
             esac
         }
+        sleep() { echo "sleep $1" >&2; }
         install_mise
     """
 
@@ -291,7 +296,7 @@ class DownloadSourceTests(unittest.TestCase):
         subprocess.run(["tar", "-czf", str(tarball), "-C", str(root), "mise"], check=True)
         return tarball, hashlib.sha256(tarball.read_bytes()).hexdigest()
 
-    def install(self, version="2026.1.0", fail_urls=(), other_asset_sum_urls=(),
+    def install(self, version="2026.1.0", fail_urls=(), flaky_urls=(), other_asset_sum_urls=(),
                 tampered_mirror=False, **variables):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -308,6 +313,7 @@ class DownloadSourceTests(unittest.TestCase):
                 CURL_LOG=str(log), TARBALL=str(tarball), SUM=digest,
                 MIRROR_TARBALL=str(mirror_tarball), MIRROR_SUM=mirror_digest,
                 FAIL_URLS=" ".join(u.format(v=version, a=asset) for u in fail_urls),
+                FLAKY_URLS=" ".join(u.format(v=version, a=asset) for u in flaky_urls),
                 # these serve a SHASUMS256.txt that only lists an unrelated asset
                 OTHER_ASSET_SUM_URLS=" ".join(
                     u.format(v=version, a=asset) for u in other_asset_sum_urls
@@ -368,17 +374,16 @@ class DownloadSourceTests(unittest.TestCase):
 
     def test_no_github_checksum_fails_without_mirror_fallback(self):
         github_sums = GITHUB + "/v{v}/SHASUMS256.txt"
-        for case, kwargs in [
-            ("download fails", dict(fail_urls=[github_sums])),
-            ("asset not listed", dict(other_asset_sum_urls=[github_sums])),
+        for case, kwargs, sum_requests in [
+            ("download fails", dict(fail_urls=[github_sums]), 4),
+            ("asset not listed", dict(other_asset_sum_urls=[github_sums]), 1),
         ]:
             with self.subTest(case=case):
                 result, urls, installed = self.install(**kwargs)
                 self.assert_refused(result, installed, "no checksum found")
                 self.assertEqual(urls, [
                     f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz",
-                    f"{GITHUB}/v2026.1.0/SHASUMS256.txt",
-                ])
+                ] + [f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * sum_requests)
 
     def test_builtin_version_without_static_checksum_fails(self):
         empty = {name: "" for name in re.findall(r"\$(MISE_CHECKSUM_\w+)", SCRIPT)}
@@ -396,6 +401,54 @@ class DownloadSourceTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(installed)
         self.assertIn(f"failed to download {GITHUB}/v2026.1.0/", result.stderr)
+        # the mirror is tried once, GitHub four times with backoff
+        self.assertEqual(urls, [f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz"]
+                         + [f"{GITHUB}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz"] * 4)
+        self.assertEqual(re.findall(r"^sleep (\d+)$", result.stderr, re.M), ["1", "2", "4"])
+
+    def test_transient_github_failures_are_retried(self):
+        github_sums = GITHUB + "/v{v}/SHASUMS256.txt"
+        github_asset = GITHUB + "/v{v}/{a}"
+        result, urls, installed = self.install(flaky_urls=[github_sums])
+        self.assert_installed(result, installed)
+        self.assertEqual(urls, [
+            f"{MIRROR}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz",
+        ] + [f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * 3)
+        self.assertIn("retrying in 1s", result.stderr)
+
+        result, urls, installed = self.install(
+            MISE_INSTALL_FROM_GITHUB="1", flaky_urls=[github_asset, github_sums]
+        )
+        self.assert_installed(result, installed)
+        self.assertEqual(urls, [f"{GITHUB}/v2026.1.0/mise-v2026.1.0-linux-x64.tar.gz"] * 3
+                         + [f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * 3)
+
+    def test_failed_attempt_output_is_discarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.fetch_with_partial_failure(Path(tmp) / "attempted")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "complete\n")
+
+    @staticmethod
+    def fetch_with_partial_failure(attempted):
+        return subprocess.run(
+            ["sh", "-c", SCRIPT + r"""
+                curl() {
+                    if [ ! -f "$ATTEMPTED" ]; then
+                        touch "$ATTEMPTED"
+                        printf 'partial'
+                        return 18
+                    fi
+                    printf 'complete
+'
+                }
+                sleep() { :; }
+                fetch_text https://github.com/jdx/mise/releases/download/v1/SHASUMS256.txt
+            """],
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("MISE_")},
+                 "ATTEMPTED": str(attempted)},
+            text=True, capture_output=True, check=False,
+        )
 
     def test_install_from_github(self):
         for value in ["1", "true"]:
