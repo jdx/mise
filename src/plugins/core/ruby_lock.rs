@@ -589,32 +589,33 @@ impl RubyPlugin {
             && let Some((url, mut checksum)) = {
                 let locked_build_revision =
                     Self::extract_build_revision_from_lock_platforms(tv, &tv.version);
-                match self
+                let resolved = self
                     .resolve_precompiled_url(
                         &tv.version,
                         &platform,
                         locked_build_revision.as_deref(),
                     )
-                    .await?
-                {
-                    Some(resolved) => {
-                        let key = target.to_key();
-                        match self
-                            .prefer_locked_checksum(tv, &key, &platform, resolved)
-                            .await
-                        {
-                            Some(found) => Some(found),
-                            // The pinned build cannot be found again: keep the entry as
-                            // it is rather than re-pin it to a different build.
-                            None => {
-                                if let Some(kept) = tv.lock_platforms.get(&key) {
-                                    return Ok(kept.clone());
-                                }
-                                None
-                            }
+                    .await?;
+                let key = target.to_key();
+                // A checksum-only entry (safe mode keeps no URL) pins a build. Only that
+                // build, with a digest that proves it, may replace the entry: anything
+                // else, such as a newer build or the source tarball, would re-pin it.
+                let pinned = tv
+                    .lock_platforms
+                    .get(&key)
+                    .filter(|pi| pi.url.is_none() && pi.checksum.is_some());
+                match (pinned, resolved) {
+                    (Some(pinned), resolved) => {
+                        let found = match resolved {
+                            Some(r) => self.prefer_locked_checksum(tv, &key, &platform, r).await,
+                            None => None,
+                        };
+                        match found {
+                            Some(found) if found.1.is_some() => Some(found),
+                            _ => return Ok(pinned.clone()),
                         }
                     }
-                    None => None,
+                    (None, resolved) => resolved,
                 }
             }
         {
