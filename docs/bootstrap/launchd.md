@@ -146,9 +146,8 @@ nice = 10
 ```
 
 `low_priority_io = true` throttles only the job's disk I/O, the way launchd
-throttles background work, and leaves its CPU priority alone. Use it with
-`nice` for a job that should keep its CPU share but stay out of the way on
-disk.
+throttles background work, and leaves its CPU priority alone. Use it for a job
+that should keep its CPU share but stay out of the way on disk.
 
 ## Keep background work running after the job exits
 
