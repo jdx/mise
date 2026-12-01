@@ -388,3 +388,16 @@ run = "true"
 run = "true"
 EOF2
 assert "mise run --affected --affected-json ship -- release | jq -c '.tasks[0].dependencies'" '[{"name":"build-release"}]'
+
+# A task is never its own dependency, even when its `depends_post` task depends on it.
+cat <<'EOF2' >>mise.toml
+
+[tasks.deploy]
+depends_post = ["verify"]
+run = "true"
+
+[tasks.verify]
+depends = ["deploy"]
+run = "true"
+EOF2
+assert "mise run --affected --affected-json deploy | jq -c '.tasks[0].dependencies'" '[{"name":"verify"}]'

@@ -854,13 +854,15 @@ async fn affected_task_dependencies(
         task.args.extend(inspection.args_last.iter().cloned());
         task.trailing_args = inspection.args_last.to_vec();
     }
+    let root_name = task.display_name.clone();
     let deps = Deps::new_for_inspection(config, vec![task]).await?;
     // The graph creates the root's node first; every other node is a dependency. A
-    // `depends_post` task has a node per phase, so names repeat.
+    // `depends_post` task has a node per phase, so names repeat, the root's included.
     let dependencies = deps
         .all_in_creation_order()
         .into_iter()
         .skip(1)
+        .filter(|dependency| dependency.display_name != root_name)
         .map(|task| (task.display_name.clone(), task.clone()))
         .collect::<BTreeMap<_, _>>();
     Ok(dependencies.into_values().collect())
