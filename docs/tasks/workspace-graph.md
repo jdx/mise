@@ -242,8 +242,11 @@ mise selects:
   contains it);
 - every project whose config [`include`s](/configuration.html#include) a changed
   file, as if the file were inside it, so a shared `toolsets/go.toml` selects
-  only the projects that include it, even when it belongs to no project (a file
-  that no project includes still counts as belonging to no project);
+  only the projects that include it, even when it belongs to no project. A
+  config also applies to projects nested below its directory, so those are
+  selected too. A file outside every project still selects every project when
+  no project includes it, when a config outside every project (such as the
+  root `mise.toml`) includes it, or when mise could not read every config;
 - every project, when a changed file belongs to no project or matches
   [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task);
 - for a changed `pnpm-lock.yaml`, only the Node.js projects whose lockfile

@@ -1074,11 +1074,22 @@ impl Config {
     ///
     /// Covers the config files in scope and those in every `[monorepo].config_roots`
     /// directory. Remote includes are left out: their cached copies are not
-    /// repository files.
-    pub async fn monorepo_config_includes(&self) -> Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    /// repository files. The flag is false when a config could not be scanned
+    /// (no `config_roots`, or a config that fails to load), so the map may miss
+    /// includers.
+    pub async fn monorepo_config_includes(
+        &self,
+    ) -> Result<(BTreeMap<PathBuf, BTreeSet<PathBuf>>, bool)> {
         let filenames = DEFAULT_CONFIG_FILENAMES.as_slice();
-        let paths = self
-            .monorepo_config_root_dirs_with_filenames(filenames)?
+        let mut complete = true;
+        let roots = self
+            .monorepo_config_root_dirs_with_filenames(filenames)
+            .unwrap_or_else(|err| {
+                debug!("not scanning sibling configs for includes: {err:#}");
+                complete = false;
+                vec![]
+            });
+        let paths = roots
             .iter()
             .filter(|root| !config_dir_is_ignored(root, false))
             .flat_map(|root| config_paths_in_dir_with_filenames(root, filenames))
@@ -1092,10 +1103,13 @@ impl Config {
         for path in &paths {
             match load_config_files_from_paths(std::slice::from_ref(path), &BTreeMap::new()).await {
                 Ok(cfs) => loaded.extend(cfs),
-                Err(err) => warn!(
-                    "skipping config includes of {}: {err:#}",
-                    display_path(path)
-                ),
+                Err(err) => {
+                    complete = false;
+                    warn!(
+                        "skipping config includes of {}: {err:#}",
+                        display_path(path)
+                    );
+                }
             }
         }
         let mut includes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
@@ -1106,7 +1120,7 @@ impl Config {
                 }
             }
         }
-        Ok(includes)
+        Ok((includes, complete))
     }
 
     fn workspace_project_graph_for_task_loading(

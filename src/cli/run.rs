@@ -631,7 +631,7 @@ async fn included_config_projects(
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     changed: &BTreeSet<PathBuf>,
 ) -> Result<BTreeMap<PathBuf, BTreeSet<crate::task::workspace::ProjectId>>> {
-    let includes = config.monorepo_config_includes().await?;
+    let (includes, complete) = config.monorepo_config_includes().await?;
     if includes.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -675,13 +675,29 @@ async fn included_config_projects(
                     owned = true;
                     owners.extend(ids);
                 }
+                // Projects nested below the config's directory inherit it too.
+                let mut dir = relative.parent().unwrap_or(std::path::Path::new(""));
+                while dir.file_name().is_some_and(|name| {
+                    matches!(name.to_str(), Some(".config" | "mise" | "conf.d"))
+                }) {
+                    dir = dir.parent().unwrap_or(std::path::Path::new(""));
+                }
+                if !dir.as_os_str().is_empty() {
+                    owners.extend(
+                        graph
+                            .projects()
+                            .filter(|project| project.root.starts_with(dir))
+                            .map(|project| project.id.clone()),
+                    );
+                }
             }
             inherited |= !owned;
         }
         // An unowned file stays unowned, so it keeps selecting every project. A file
         // inside a project already selects that project, and still selects the others
         // that include it.
-        if inherited
+        // The same holds when some includers could not be scanned.
+        if (inherited || !complete)
             && !graph
                 .map_paths_to_projects([path])?
                 .projects_by_path

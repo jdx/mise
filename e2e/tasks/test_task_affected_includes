@@ -179,3 +179,14 @@ echo '# bump' >>crates/core/shared.toml
 git commit -qam bump-shared-again
 assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
   "cargo:app cargo:core cargo:other"
+
+# an include map that is missing a config that failed to load does not narrow the selection
+printf '[env]\nINC = "1"\n' >toolsets/inc.toml
+printf 'include = ["../../toolsets/inc.toml"]\n[tasks.build]\nrun = "echo core"\n' >crates/core/mise.toml
+printf 'include = ["../../toolsets/inc.toml", "../../toolsets/missing.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git add -A
+git commit -qm incomplete
+echo '# bump' >>toolsets/inc.toml
+git commit -qam bump-inc
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:deep cargo:other"
