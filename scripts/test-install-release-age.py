@@ -424,7 +424,14 @@ class DownloadSourceTests(unittest.TestCase):
                          + [f"{GITHUB}/v2026.1.0/SHASUMS256.txt"] * 3)
 
     def test_failed_attempt_output_is_discarded(self):
-        result = subprocess.run(
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.fetch_with_partial_failure(Path(tmp) / "attempted")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "complete\n")
+
+    @staticmethod
+    def fetch_with_partial_failure(attempted):
+        return subprocess.run(
             ["sh", "-c", SCRIPT + r"""
                 curl() {
                     if [ ! -f "$ATTEMPTED" ]; then
@@ -439,11 +446,9 @@ class DownloadSourceTests(unittest.TestCase):
                 fetch_text https://github.com/jdx/mise/releases/download/v1/SHASUMS256.txt
             """],
             env={**{k: v for k, v in os.environ.items() if not k.startswith("MISE_")},
-                 "ATTEMPTED": str(Path(tempfile.mkdtemp()) / "attempted")},
+                 "ATTEMPTED": str(attempted)},
             text=True, capture_output=True, check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "complete\n")
 
     def test_install_from_github(self):
         for value in ["1", "true"]:
