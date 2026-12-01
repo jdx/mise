@@ -733,7 +733,16 @@ impl RubyPlugin {
                 else {
                     return Ok(None);
                 };
-                resolved
+                // Without a locked URL, the newest build may not be the one the lockfile
+                // pins by checksum.
+                self.prefer_locked_checksum(
+                    tv,
+                    &self.get_platform_key(),
+                    &platform,
+                    resolved.clone(),
+                )
+                .await
+                .unwrap_or(resolved)
             }
         };
 
