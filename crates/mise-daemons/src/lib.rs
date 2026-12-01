@@ -1023,16 +1023,7 @@ fn build(
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
         container::render_probes(name, &mut table, &built.probe_vars)?;
-        // The command is a POSIX shell script. Loading must still succeed on Windows,
-        // where `mise env` reads this project too; only starting the daemon fails.
-        let run = if cfg!(windows) {
-            format!(
-                "echo mise: daemon {name} cannot start: container daemons are not supported on Windows 1>&2 & exit /b 1"
-            )
-        } else {
-            built.run
-        };
-        table.insert("run".into(), toml::Value::String(run));
+        table.insert("run".into(), toml::Value::String(built.run));
         // pitchfork stops after 5s by default, in the middle of `<runtime> stop`.
         table
             .entry("stop_signal".to_string())

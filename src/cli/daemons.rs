@@ -137,6 +137,8 @@ enum Commands {
     Prune(Prune),
     #[usage(name = "__init", hide = true)]
     Init(Init),
+    #[usage(name = "__container", hide = true)]
+    Container(Container),
 }
 
 /// [experimental] Register project daemons for on-demand startup
@@ -245,6 +247,14 @@ struct Init {
     context: Option<String>,
 }
 
+/// Runs a container daemon on Windows, where its `run` cannot be a shell script.
+#[derive(Debug, usage_rs::Args)]
+struct Container {
+    /// The container to run, as JSON.
+    #[usage(long)]
+    context: String,
+}
+
 impl Daemons {
     pub(crate) fn starts(&self) -> bool {
         matches!(
@@ -267,6 +277,12 @@ impl Daemons {
                     args.context.as_deref(),
                     args.legacy_database.as_deref(),
                 );
+            }
+            Some(Commands::Container(args)) => {
+                return match daemons::container::supervise(&args.context).await? {
+                    0 => Ok(()),
+                    code => Err(crate::request_exit(code)),
+                };
             }
             Some(Commands::Providers(args)) => return args.run().await,
             Some(Commands::ProviderExec(args)) => return args.run(),
