@@ -35,6 +35,8 @@ jobs:
           fetch-depth: 0
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
+          minimum_release_age: 0s
+          auto_update: true
           install_args: communique
           github_token: ${{ github.token }}
       - name: Generate release notes
