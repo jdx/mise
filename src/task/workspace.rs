@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::{
     Task, TaskCacheConfig,
-    task_source_checker::{build_source_matcher, is_source},
+    task_source_checker::{SourceMatcher, build_source_matcher, is_source},
     task_sources::TaskOutputs,
 };
 
@@ -247,6 +247,13 @@ pub trait WorkspaceProvider: Debug + Send + Sync {
         self.discover_project_tasks(workspace_root, project_root)
     }
 
+    /// Workspace manifests this provider reads at the workspace root, such as
+    /// `Cargo.toml`. With no project rooted at the workspace root, a change to
+    /// one of them selects only this provider's projects instead of every project.
+    fn root_manifests(&self) -> &[&str] {
+        &[]
+    }
+
     /// Attributes a changed ecosystem lockfile to workspace projects.
     ///
     /// `lockfile_path` is workspace-relative. `None` means this provider does
@@ -425,6 +432,35 @@ pub(crate) struct WorkspaceProjectPathMap {
     pub unowned_paths: BTreeSet<PathBuf>,
 }
 
+/// Changed paths that `[monorepo].affected_ignore` keeps from selecting any
+/// project. A path that also matches `task_config.global_inputs` is not
+/// ignored: declaring it a global input is the more specific statement.
+pub struct AffectedIgnore {
+    root: PathBuf,
+    ignore: SourceMatcher,
+    global: SourceMatcher,
+}
+
+impl AffectedIgnore {
+    pub fn new(
+        workspace_root: &Path,
+        ignore: &[String],
+        resolved_global_inputs: &[String],
+    ) -> Self {
+        Self {
+            root: workspace_root.to_path_buf(),
+            ignore: build_source_matcher(workspace_root, workspace_root, ignore),
+            global: build_source_matcher(workspace_root, workspace_root, resolved_global_inputs),
+        }
+    }
+
+    /// Whether the change to this workspace-relative path selects nothing.
+    pub fn ignores(&self, path: &Path) -> bool {
+        let path = self.root.join(path);
+        is_source(&self.ignore, &path) && !is_source(&self.global, &path)
+    }
+}
+
 /// A direct or dependency-derived reason that a workspace project is affected.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -435,6 +471,8 @@ pub enum AffectedProjectReason {
     GlobalPath { path: PathBuf },
     /// A provider attributed a changed lockfile to this project.
     Lockfile { path: PathBuf },
+    /// A changed root workspace manifest of this project's provider.
+    WorkspaceManifest { path: PathBuf },
     /// This project depends on another affected project.
     Dependent { dependency: ProjectId },
 }
@@ -845,6 +883,7 @@ impl WorkspaceProjectGraph {
                 paths,
                 resolved_global_inputs,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )?
             .projects
             .into_keys()
@@ -852,12 +891,18 @@ impl WorkspaceProjectGraph {
     }
 
     /// Explains affected projects from ordinary paths and provider-attributed lockfiles.
+    ///
+    /// `manifest_projects` maps changed root workspace manifests to the projects
+    /// of the providers that own them (see [`Self::affected_projects_for_root_manifest`]).
+    /// Such a path no longer counts as belonging to no project, but it still
+    /// selects every project when it matches `resolved_global_inputs`.
     pub fn affected_projects_for_changes(
         &self,
         workspace_root: &Path,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
         resolved_global_inputs: &[String],
         lockfile_projects: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
+        manifest_projects: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
     ) -> Result<AffectedProjects> {
         let mapped = self.map_paths_to_projects(paths)?;
         let global_matcher =
@@ -872,7 +917,7 @@ impl WorkspaceProjectGraph {
             .keys()
             .chain(&mapped.unowned_paths)
             .filter(|path| {
-                mapped.unowned_paths.contains(*path)
+                (mapped.unowned_paths.contains(*path) && !manifest_projects.contains_key(*path))
                     || is_source(&global_matcher, &workspace_root.join(path))
                     || (has_gradle_projects && is_gradle_settings(path))
             })
@@ -913,6 +958,23 @@ impl WorkspaceProjectGraph {
                     .insert(AffectedProjectReason::Lockfile { path: path.clone() });
             }
         }
+        for (path, ids) in manifest_projects {
+            if global_paths.contains(path) {
+                continue;
+            }
+            for id in ids {
+                if !self.projects.contains_key(id) {
+                    bail!(
+                        "workspace manifest {:?} attributed to unknown workspace project {id:?}",
+                        path
+                    );
+                }
+                projects
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(AffectedProjectReason::WorkspaceManifest { path: path.clone() });
+            }
+        }
 
         let mut dependents = BTreeMap::<ProjectId, BTreeSet<ProjectId>>::new();
         for project in self.projects() {
@@ -938,6 +1000,40 @@ impl WorkspaceProjectGraph {
             }
         }
         Ok(AffectedProjects { projects })
+    }
+
+    /// Projects selected by a change to a root workspace manifest, such as the
+    /// root `Cargo.toml` or `go.work`: every project of the providers that read
+    /// it. `None` when the path is not a root manifest of a provider with
+    /// projects, or when a project is rooted at the workspace root, which then
+    /// owns the file like any other.
+    pub fn affected_projects_for_root_manifest(
+        &self,
+        providers: &[&dyn WorkspaceProvider],
+        path: &Path,
+    ) -> Option<BTreeSet<ProjectId>> {
+        if self
+            .projects()
+            .any(|project| project.root.as_os_str().is_empty() || project.root == Path::new("."))
+        {
+            return None;
+        }
+        let affected = providers
+            .iter()
+            .filter(|provider| {
+                provider
+                    .root_manifests()
+                    .iter()
+                    .any(|manifest| path == Path::new(manifest))
+            })
+            .flat_map(|provider| {
+                let prefix = format!("{}:", provider.id());
+                self.projects()
+                    .filter(move |project| project.id.as_str().starts_with(&prefix))
+                    .map(|project| project.id.clone())
+            })
+            .collect::<BTreeSet<_>>();
+        (!affected.is_empty()).then_some(affected)
     }
 
     /// Asks workspace providers to attribute a changed lockfile to projects.
@@ -2562,6 +2658,7 @@ mod tests {
                 ["packages/lib/src/lib.rs"],
                 &[],
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )
             .unwrap();
         let reasons = affected
@@ -2605,6 +2702,7 @@ mod tests {
                 Path::new("/workspace"),
                 ["packages/core/src/lib.rs"],
                 &[],
+                &BTreeMap::new(),
                 &BTreeMap::new(),
             )
             .unwrap();
@@ -2751,6 +2849,109 @@ mod tests {
             affected,
             BTreeSet::from([ProjectId::new("test", "docs").unwrap()])
         );
+    }
+
+    fn root_manifest_providers() -> [&'static dyn WorkspaceProvider; 2] {
+        [&cargo::CargoWorkspaceProvider, &go::GoWorkspaceProvider]
+    }
+
+    #[test]
+    fn root_manifests_select_only_their_providers_projects() {
+        let cargo = TestProvider {
+            id: "cargo",
+            projects: vec![project("cargo", "cli", "crates/cli")],
+        };
+        let go = TestProvider {
+            id: "go",
+            projects: vec![project("go", "api", "services/api")],
+        };
+        let graph =
+            WorkspaceProjectGraph::discover_all(&[&cargo, &go], Path::new("/workspace")).unwrap();
+        let providers = root_manifest_providers();
+        let cli = ProjectId::new("cargo", "cli").unwrap();
+
+        let projects = graph
+            .affected_projects_for_root_manifest(&providers, Path::new("Cargo.toml"))
+            .unwrap();
+        assert_eq!(projects, BTreeSet::from([cli.clone()]));
+        assert_eq!(
+            graph
+                .affected_projects_for_root_manifest(&providers, Path::new("go.work.sum"))
+                .unwrap(),
+            BTreeSet::from([ProjectId::new("go", "api").unwrap()])
+        );
+        assert!(
+            graph
+                .affected_projects_for_root_manifest(&providers, Path::new("crates/Cargo.toml"))
+                .is_none()
+        );
+
+        let manifests = BTreeMap::from([(PathBuf::from("Cargo.toml"), projects)]);
+        let affected = graph
+            .affected_projects_for_changes(
+                Path::new("/workspace"),
+                ["Cargo.toml"],
+                &[],
+                &BTreeMap::new(),
+                &manifests,
+            )
+            .unwrap();
+        assert_eq!(
+            affected.projects().collect::<Vec<_>>(),
+            vec![(
+                &cli,
+                &BTreeSet::from([AffectedProjectReason::WorkspaceManifest {
+                    path: PathBuf::from("Cargo.toml")
+                }])
+            )]
+        );
+
+        let affected = graph
+            .affected_projects_for_changes(
+                Path::new("/workspace"),
+                ["Cargo.toml"],
+                &["Cargo.toml".to_string()],
+                &BTreeMap::new(),
+                &manifests,
+            )
+            .unwrap();
+        assert_eq!(affected.projects().count(), 2);
+    }
+
+    #[test]
+    fn root_manifests_owned_by_a_root_project_are_not_attributed() {
+        let cargo = TestProvider {
+            id: "cargo",
+            projects: vec![
+                project("cargo", "root", "."),
+                project("cargo", "cli", "crates/cli"),
+            ],
+        };
+        let graph = WorkspaceProjectGraph::discover(&cargo, Path::new("/workspace")).unwrap();
+
+        assert!(
+            graph
+                .affected_projects_for_root_manifest(
+                    &root_manifest_providers(),
+                    Path::new("Cargo.toml")
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn affected_ignore_yields_to_global_inputs() {
+        let ignore = AffectedIgnore::new(
+            Path::new("/workspace"),
+            &["*.md".to_string(), ".github/**".to_string()],
+            &["CHANGELOG.md".to_string()],
+        );
+
+        assert!(ignore.ignores(Path::new("README.md")));
+        assert!(ignore.ignores(Path::new("packages/ui/README.md")));
+        assert!(ignore.ignores(Path::new(".github/renovate.json")));
+        assert!(!ignore.ignores(Path::new("CHANGELOG.md")));
+        assert!(!ignore.ignores(Path::new("Cargo.toml")));
     }
 
     #[test]

@@ -70,6 +70,10 @@ impl WorkspaceProvider for UvWorkspaceProvider {
         "uv"
     }
 
+    fn root_manifests(&self) -> &[&str] {
+        &[PYPROJECT_TOML]
+    }
+
     fn discover(&self, workspace_root: &Path) -> Result<Vec<WorkspaceProject>> {
         let context = WorkspaceDiscoveryContext::new();
         self.discover_with_context(workspace_root, &context)

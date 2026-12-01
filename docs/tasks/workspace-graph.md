@@ -241,7 +241,13 @@ mise selects:
 - the project that owns each changed file (the deepest project root that
   contains it);
 - every project, when a changed file belongs to no project or matches
-  [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task);
+  [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task),
+  except for the files below;
+- no project, for a changed file that matches
+  [`monorepo.affected_ignore`](#affected-ignore);
+- only the projects of the matching provider, for a changed root workspace
+  manifest that belongs to no project
+  ([details](#affected-root-manifests));
 - for a changed `pnpm-lock.yaml`, only the Node.js projects whose lockfile
   entries changed, comparing the merge base with your working tree when it
   counts (other lockfiles count as ordinary files);
@@ -255,8 +261,8 @@ tasks by their `sources` instead. See
 [Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
-selected (`changed path`, `workspace-global path`, `lockfile change`, or
-`depends on affected project`), then each matched task and its project:
+selected (`changed path`, `workspace-global path`, `lockfile change`,
+`workspace manifest`, or `depends on affected project`), then each matched task and its project:
 
 ```text
 Affected projects (HEAD~1...HEAD):
@@ -288,6 +294,51 @@ mise picks the revisions in this order:
 
 Both revisions must exist in the clone, so fetch enough history in CI, for
 example with `fetch-depth: 0` in `actions/checkout`.
+
+### Files that select no project {#affected-ignore}
+
+A file outside every project, such as `README.md` or `LICENSE`, selects every
+project. List the files that should not in `affected_ignore`, relative to the
+monorepo root:
+
+```toml
+[monorepo]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json", "docs/**/*.md"]
+```
+
+Entries use the same glob syntax as task
+[`sources`](/tasks/caching.html), so `*.md` matches a Markdown file in any
+directory and a `!` prefix excludes a path. The setting applies to every
+changed file, whether or not a project owns it, so `docs/**/*.md` also keeps
+edits to a project's own docs from selecting that project. `--affected-explain`
+and `--affected-json` do not list an ignored file.
+
+A file that matches both `affected_ignore` and `task_config.global_inputs` is
+not ignored: declaring it a global input is the more specific statement. With
+`affected_ignore = ["*.md"]` and `global_inputs = ["CHANGELOG.md"]`, a change to
+`CHANGELOG.md` selects every project and a change to `README.md` selects none.
+
+### Root workspace manifests {#affected-root-manifests}
+
+When no project is rooted at the monorepo root, the files that define a
+workspace belong to no project. Rather than select every project, mise selects
+the projects of the provider that reads the file:
+
+| Changed file                                                 | Selects          |
+| ------------------------------------------------------------ | ---------------- |
+| `Cargo.toml`                                                 | Cargo projects   |
+| `pyproject.toml`                                             | uv projects      |
+| `go.work`, `go.work.sum`                                     | Go projects      |
+| `package.json`, `pnpm-workspace.yaml`, `aube-workspace.yaml` | Node.js projects |
+
+`--affected-explain` shows the reason as `workspace manifest` (`workspace-manifest`
+in `--affected-json`). Projects that depend on a selected project are selected
+as usual. A root manifest that matches `task_config.global_inputs` still selects
+every project.
+
+If a project is rooted at the monorepo root, for example a root `package.json`
+with a `name`, that project owns the file and mise selects it and its dependents
+only, as for any other project's file.
 
 ## Node.js package scripts {#node-package-scripts}
 

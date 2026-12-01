@@ -19,6 +19,10 @@ impl WorkspaceProvider for GoWorkspaceProvider {
         "go"
     }
 
+    fn root_manifests(&self) -> &[&str] {
+        &[GO_WORK, "go.work.sum"]
+    }
+
     fn discover(&self, workspace_root: &Path) -> Result<Vec<WorkspaceProject>> {
         let context = WorkspaceDiscoveryContext::new();
         self.discover_with_context(workspace_root, &context)
