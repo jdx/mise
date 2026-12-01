@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
-use versions::Versioning;
 
 /// Where rattler links the files of a package whose path an earlier package already owns,
 /// as `__clobbers__/<package name>/<path>` (its `CLOBBERS_DIR_NAME`, which is not exported).
@@ -1733,24 +1732,46 @@ fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timest
 fn collect_version_infos<'a>(
     records: impl IntoIterator<Item = &'a PackageRecord>,
 ) -> Vec<VersionInfo> {
-    let mut by_version: BTreeMap<String, Option<jiff::Timestamp>> = BTreeMap::new();
+    type Entry = (rattler_conda_types::Version, Option<jiff::Timestamp>);
+    let mut by_version: BTreeMap<String, Entry> = BTreeMap::new();
     for record in records {
         let ts = CondaBackend::record_released_at(record);
-        let earliest = by_version.entry(record.version.to_string()).or_insert(None);
+        let (_, earliest) = by_version
+            .entry(record.version.to_string())
+            .or_insert_with(|| (record.version.version().clone(), None));
         *earliest = match (*earliest, ts) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
     }
+    // Conda's own version order (conda's `VersionOrder`), not semver: channels
+    // spell some versions in ways only conda orders right, such as tmux's
+    // `3.7_`, `3.7b_`, `3.7c_`, `3.8_`, where the trailing underscore puts the
+    // plain release before its letter releases. Versions conda considers
+    // equal (`1.0` and `1.0.0`) keep their spelling order.
     by_version
         .into_iter()
-        .map(|(version, ts)| VersionInfo {
+        .sorted_by(|(a, (va, _)), (b, (vb, _))| va.cmp(vb).then_with(|| a.cmp(b)))
+        .map(|(version, (_, ts))| VersionInfo {
             version,
             created_at: ts.map(|t| t.to_string()),
             ..Default::default()
         })
-        .sorted_by_cached_key(|v| Versioning::new(&v.version))
         .collect()
+}
+
+/// Whether `version` belongs to the fuzzy `query` for a conda package.
+///
+/// conda-forge appends `_` to some versions so that conda orders a plain
+/// release before its letter releases (tmux publishes `3.7_`, `3.7b_`, `3.8_`;
+/// conda puts `3.7` after `3.7b`). Such a version is the release its spelling
+/// without the underscore names, so the query `3.8` selects `3.8_` as it
+/// would `3.8`.
+fn conda_fuzzy_version_matches(query: &str, version: &str) -> bool {
+    crate::backend::fuzzy_version_matches(query, version)
+        || version
+            .strip_suffix('_')
+            .is_some_and(|v| !v.is_empty() && crate::backend::fuzzy_version_matches(query, v))
 }
 
 #[async_trait]
@@ -1854,6 +1875,31 @@ impl Backend for CondaBackend {
     /// listing marks the ones whose version looks like one.
     fn mark_prereleases_from_version_pattern(&self) -> bool {
         true
+    }
+
+    /// The shared matcher, plus conda-forge's trailing-underscore spellings:
+    /// `3.8` selects `3.8_`. See `conda_fuzzy_version_matches`.
+    fn fuzzy_match_filter(
+        &self,
+        versions: Vec<String>,
+        query: &str,
+        filter_prereleases: bool,
+    ) -> Vec<String> {
+        versions
+            .into_iter()
+            .filter(|v| {
+                v == query
+                    || (!(filter_prereleases
+                        && (crate::plugins::VERSION_REGEX.is_match(v)
+                            || self.is_backend_prerelease(v)))
+                        && conda_fuzzy_version_matches(query, v))
+            })
+            .collect()
+    }
+
+    /// `3.8` also selects `3.8_`, which the shared matcher does not.
+    fn fuzzy_match_stays_within_shared_matcher(&self) -> bool {
+        false
     }
 
     /// The versions available depend on the channel (the `channel` option or
@@ -2219,6 +2265,76 @@ mod tests {
         assert_eq!(infos[0].created_at, None);
         assert_eq!(infos[1].version, "9.1.0");
         assert_eq!(infos[1].created_at.as_deref(), Some("2024-03-01T00:00:00Z"));
+    }
+
+    fn listed_order(versions: &[&str]) -> Vec<String> {
+        let records: Vec<_> = versions
+            .iter()
+            .map(|v| make_record("pkg", v, "h0_0", "https://x.invalid/a.conda").package_record)
+            .collect();
+        super::collect_version_infos(&records)
+            .into_iter()
+            .map(|v| v.version)
+            .collect()
+    }
+
+    #[test]
+    fn version_infos_follow_conda_order_for_tmux() {
+        // conda-forge's tmux appends `_` so conda orders `3.7_` before `3.7b_`;
+        // without it `3.6` sorts after `3.6a` and `3.6b`. Checked against
+        // conda's `VersionOrder`.
+        let order = listed_order(&[
+            "3.8_", "2.2", "3.6b", "3.7c_", "3.0a", "3.6a", "3.7_", "3.7b_", "3.0", "2.9a", "3.6",
+        ]);
+        assert_eq!(
+            order,
+            [
+                "2.2", "2.9a", "3.0a", "3.0", "3.6a", "3.6b", "3.6", "3.7_", "3.7b_", "3.7c_",
+                "3.8_"
+            ]
+        );
+    }
+
+    #[test]
+    fn version_infos_follow_conda_order_for_plain_versions() {
+        let order = listed_order(&[
+            "1.10.0",
+            "1.2.0",
+            "1.9.1",
+            "2.0.0rc1",
+            "1.2.0.post1",
+            "2.0.0",
+            "1.2.0dev1",
+            "0.9",
+        ]);
+        assert_eq!(
+            order,
+            [
+                "0.9",
+                "1.2.0dev1",
+                "1.2.0",
+                "1.2.0.post1",
+                "1.9.1",
+                "1.10.0",
+                "2.0.0rc1",
+                "2.0.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_query_selects_trailing_underscore_version() {
+        use super::conda_fuzzy_version_matches as m;
+        assert!(m("3.8", "3.8_"));
+        assert!(m("3", "3.8_"));
+        assert!(m("3.8_", "3.8_"));
+        assert!(m("latest", "3.8_"));
+        assert!(m("3.7", "3.7_"));
+        assert!(!m("3.7", "3.7b_"));
+        assert!(!m("3.8", "3.80_"));
+        assert!(!m("3.8", "3.7_"));
+        assert!(m("3.8", "3.8.1"));
+        assert!(!m("3.8", "3.81"));
     }
 
     #[test]
