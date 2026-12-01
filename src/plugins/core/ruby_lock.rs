@@ -653,7 +653,19 @@ impl RubyPlugin {
         }
 
         // Default: source tarball
-        match self.get_ruby_download_info(&tv.version).await? {
+        let info = self.get_ruby_download_info(&tv.version).await?;
+        // A checksum-only entry pins a build; a source tarball with another checksum
+        // is not it, so the entry stays as it is.
+        if let Some((_, checksum)) = &info
+            && let Some(pinned) = tv
+                .lock_platforms
+                .get(&target.to_key())
+                .filter(|pi| pi.url.is_none() && pi.checksum.is_some())
+            && pinned.checksum.as_deref() != Some(checksum.as_str())
+        {
+            return Ok(pinned.clone());
+        }
+        match info {
             Some((url, checksum)) => Ok(PlatformInfo {
                 url: Some(url),
                 checksum: Some(checksum),
