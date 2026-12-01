@@ -151,3 +151,10 @@ git add docs
 git commit -qm docs
 assert "mise run --affected --affected-json build | jq -r '[.projects[].id] | join(\" \")'" \
   "cargo:app cargo:core cargo:deep cargo:other"
+
+# a sibling config whose include is gone does not fail the run
+echo '# bump' >>crates/app/src/lib.rs
+printf 'include = ["../../toolsets/missing.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git commit -qam broken-sibling
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:other"

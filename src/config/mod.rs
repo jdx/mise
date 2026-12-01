@@ -1083,7 +1083,19 @@ impl Config {
             .flat_map(|root| config_paths_in_dir_with_filenames(root, filenames))
             .filter(|path| !self.config_files.contains_key(path))
             .collect_vec();
-        let loaded = load_config_files_from_paths(&paths, &BTreeMap::new()).await?;
+        // One unreadable sibling config (a deleted include, an unreachable remote)
+        // must not fail the whole run: its includes stay unattributed, so a change
+        // to them keeps selecting every project.
+        let mut loaded = ConfigMap::default();
+        for path in &paths {
+            match load_config_files_from_paths(std::slice::from_ref(path), &BTreeMap::new()).await {
+                Ok(cfs) => loaded.extend(cfs),
+                Err(err) => warn!(
+                    "skipping config includes of {}: {err:#}",
+                    display_path(path)
+                ),
+            }
+        }
         let mut includes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
         for (path, cf) in self.config_files.iter().chain(&loaded) {
             for included in cf.included_paths() {
