@@ -329,13 +329,13 @@ monorepo root:
 
 ```toml
 [monorepo]
-affected_ignore = ["README.md", "LICENSE", ".github/renovate.json", "docs/**/*.md"]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json", "**/docs/**/*.md"]
 ```
 
 Entries use the same glob syntax as task
 [`sources`](/tasks/caching.html), so `*.md` matches a Markdown file in any
 directory and a `!` prefix excludes a path. The setting applies to every
-changed file, whether or not a project owns it, so `docs/**/*.md` also keeps
+changed file, whether or not a project owns it, so `**/docs/**/*.md` also keeps
 edits to a project's own docs from selecting that project. `--affected-explain`
 and `--affected-json` do not list an ignored file.
 
@@ -348,7 +348,8 @@ not ignored: declaring it a global input is the more specific statement. With
 
 When no project is rooted at the monorepo root, the files that define a
 workspace belong to no project. Rather than select every project, mise selects
-the projects of the provider that reads the file:
+the projects of the provider that reads the file, provided that provider has
+projects in this monorepo:
 
 | Changed file                                                 | Selects          |
 | ------------------------------------------------------------ | ---------------- |
@@ -356,6 +357,10 @@ the projects of the provider that reads the file:
 | `pyproject.toml`                                             | uv projects      |
 | `go.work`, `go.work.sum`                                     | Go projects      |
 | `package.json`, `pnpm-workspace.yaml`, `aube-workspace.yaml` | Node.js projects |
+
+When the provider has no projects, such as an unrelated `Cargo.toml` in a
+monorepo with only Node.js projects, the file is an ordinary unowned file and
+selects every project.
 
 `--affected-explain` shows the reason as `workspace manifest` (`workspace-manifest`
 in `--affected-json`). Projects that depend on a selected project are selected
