@@ -1190,3 +1190,26 @@ mod canonical_form_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod spelled_project_tests {
+    use super::*;
+
+    #[test]
+    fn mise_dir_layouts_belong_to_the_parent() {
+        for (config, project) in [
+            ("/w/p/mise/config.toml", "/w/p"),
+            ("/w/p/.mise/config.toml", "/w/p"),
+            ("/w/p/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/config.toml", "/w/p"),
+            ("/w/tools/mise/mise.toml", "/w/tools/mise"),
+        ] {
+            assert_eq!(
+                spelled_project(Path::new(config)),
+                Path::new(project),
+                "{config}"
+            );
+        }
+    }
+}
