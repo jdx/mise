@@ -533,6 +533,9 @@ export const commands: { [key: string]: Command } = {
   daemons: {
     hide: false,
     subcommands: {
+      __container: {
+        hide: true,
+      },
       __init: {
         hide: true,
       },

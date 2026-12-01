@@ -439,6 +439,10 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "executes a generated provider command",
     ),
     ("daemons __resource", "provisions a shared service resource"),
+    (
+        "daemons __container",
+        "runs a container daemon's runtime until it is stopped",
+    ),
     ("asdf", "proxies whatever asdf command a plugin invoked"),
     (
         "bootstrap dotfiles capture",

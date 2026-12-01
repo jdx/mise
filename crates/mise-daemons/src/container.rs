@@ -46,6 +46,10 @@ pub fn stop_signal() -> toml::Value {
 
 /// Set in the environment to run another docker-compatible CLI (`nerdctl`, a path)
 /// or to pick Docker, Podman or wslc without editing the project's `mise.toml`.
+/// A probe variable only on Windows: the runtime as `sh` reads it, for the script of
+/// an argv probe, where `runtime` is quoted for cmd.
+const RUNTIME_FOR_SH: &str = "runtime_for_sh";
+
 pub const RUNTIME_ENV: &str = "MISE_CONTAINER_RUNTIME";
 
 /// Keys only a container daemon understands. Without `image` they would reach
@@ -575,14 +579,13 @@ impl Decl {
                 create,
                 args,
             };
+            let program = self.runtime.probe_program(runtime_env);
+            let mut probe_vars = probe_vars(&container, quote_for_cmd(&program), claim, &named);
+            // An argv probe's `sh -c` script is read by sh, not by cmd.
+            probe_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
             return Ok(Built {
                 run: launch.command_line(&mise_util::env::MISE_BIN.to_string_lossy())?,
-                probe_vars: probe_vars(
-                    &container,
-                    self.runtime.probe_program(runtime_env),
-                    claim,
-                    &named,
-                ),
+                probe_vars,
                 ports: named,
                 data_dir,
             });
@@ -674,17 +677,17 @@ impl Runtime {
                     .unwrap_or(&candidates[0])
                     .to_string()
             });
-        quote_for_cmd(program)
+        program
     }
 }
 
 /// Quotes a program for cmd.exe unless it is a plain name: a space or one of
 /// cmd's metacharacters would otherwise split or end the command.
-fn quote_for_cmd(program: String) -> String {
+fn quote_for_cmd(program: &str) -> String {
     if program.contains(|c: char| " &|<>^%()!,;=\"".contains(c)) {
-        crate::presets::cmd_program(&program)
+        crate::presets::cmd_program(program)
     } else {
-        program
+        program.to_string()
     }
 }
 
@@ -953,7 +956,14 @@ pub fn render_probes(
                 );
             }
         }
-        substitute(command, vars);
+        match command {
+            toml::Value::Array(_) if vars.contains_key(RUNTIME_FOR_SH) => {
+                let mut vars = vars.clone();
+                vars.insert("runtime".to_string(), vars[RUNTIME_FOR_SH].clone());
+                substitute(command, &vars);
+            }
+            _ => substitute(command, vars),
+        }
     }
     Ok(())
 }
@@ -1309,14 +1319,28 @@ mod tests {
     }
 
     #[test]
+    fn an_argv_probe_script_gets_the_runtime_quoted_for_sh() {
+        let mut vars = IndexMap::new();
+        vars.insert("runtime".to_string(), "\"C:\"^%\"x\"".to_string());
+        vars.insert(RUNTIME_FOR_SH.to_string(), "'C:%x'".to_string());
+        let mut table: toml::Table = toml::from_str(
+            "ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} ps\"]\nhealth_cmd = \"{{ runtime }} ps\"",
+        )
+        .unwrap();
+        render_probes("db", &mut table, &vars).unwrap();
+        assert_eq!(table["ready_cmd"][2].as_str(), Some("'C:%x' ps"));
+        assert_eq!(table["health_cmd"].as_str(), Some("\"C:\"^%\"x\" ps"));
+    }
+
+    #[test]
     fn a_runtime_path_with_spaces_is_quoted_for_cmd() {
-        assert_eq!(quote_for_cmd("wslc".into()), "wslc");
+        assert_eq!(quote_for_cmd("wslc"), "wslc");
         assert_eq!(
-            quote_for_cmd(r"C:\Program Files\WSL\wslc.exe".into()),
+            quote_for_cmd(r"C:\Program Files\WSL\wslc.exe"),
             r#""C:\Program Files\WSL\wslc.exe""#
         );
         assert_eq!(
-            quote_for_cmd(r"C:\tools&utils\podman.exe".into()),
+            quote_for_cmd(r"C:\tools&utils\podman.exe"),
             r#""C:\tools&utils\podman.exe""#
         );
     }

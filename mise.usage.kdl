@@ -3549,6 +3549,12 @@ pitchfork must be available. State is kept when mise cannot confirm that the dae
         arg <DATA>
         arg "[LEGACY_DATABASE]" help="Database name, as configurations generated before `--context` passed it." required=#false
     }
+    cmd __container hide=#true help="Runs a container daemon on Windows, where its `run` cannot be a shell script." {
+        flag --context help="The container to run, as JSON." required=#true {
+            arg <CONTEXT>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     example "mise daemons start" help="Start the default group, or every project daemon"
     example "mise daemons logs api -n 50" help="Show the last 50 lines of api's output"
     example "mise daemons stop" help="Stop every registered project daemon"
