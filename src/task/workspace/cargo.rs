@@ -8,10 +8,12 @@ use serde::Deserialize;
 use crate::config::config_file::diagnostic::hide_linked_source_below;
 
 use super::{
-    ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProvenance, WorkspaceProvider,
+    ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProjectGraph,
+    WorkspaceProvenance, WorkspaceProvider, toml_lockfile,
 };
 
 const CARGO_TOML: &str = "Cargo.toml";
+const CARGO_LOCK: &str = "Cargo.lock";
 
 /// Discovers Cargo packages from a workspace manifest.
 #[derive(Debug, Default)]
@@ -224,6 +226,26 @@ impl WorkspaceProvider for CargoWorkspaceProvider {
                 Ok(project)
             })
             .collect()
+    }
+
+    fn affected_projects_for_lockfile(
+        &self,
+        lockfile_path: &Path,
+        before: Option<&str>,
+        after: Option<&str>,
+        graph: &WorkspaceProjectGraph,
+    ) -> Result<Option<BTreeSet<ProjectId>>> {
+        if lockfile_path != Path::new(CARGO_LOCK) {
+            return Ok(None);
+        }
+        toml_lockfile::affected_projects(
+            self.id(),
+            before,
+            after,
+            graph,
+            toml_lockfile::parse_cargo_lock,
+        )
+        .map(Some)
     }
 }
 

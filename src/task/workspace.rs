@@ -20,6 +20,7 @@ pub mod git;
 pub mod go;
 pub mod gradle;
 pub mod node;
+mod toml_lockfile;
 pub mod uv;
 
 /// A stable, provider-namespaced identifier for a workspace project.

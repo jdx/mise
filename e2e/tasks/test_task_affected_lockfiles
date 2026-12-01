@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+
+# A changed Cargo.lock or uv.lock selects only the projects whose locked
+# dependencies changed, plus the projects that depend on them.
+
+export AFFECTED_LOG="$PWD/affected.log"
+
+cat <<'EOF2' >.gitignore
+affected.log
+EOF2
+
+cat <<'EOF2' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["crates/*", "py/*"]
+EOF2
+
+cat <<'EOF2' >Cargo.toml
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+EOF2
+
+mkdir -p crates/app crates/core crates/other
+cat <<'EOF2' >crates/app/Cargo.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+EOF2
+for crate in core other; do
+  cat <<EOF2 >"crates/$crate/Cargo.toml"
+[package]
+name = "$crate"
+version = "0.1.0"
+EOF2
+done
+
+cat <<'EOF2' >Cargo.lock
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["core"]
+
+[[package]]
+name = "core"
+version = "0.1.0"
+dependencies = ["itoa"]
+
+[[package]]
+name = "itoa"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "other"
+version = "0.1.0"
+EOF2
+
+cat <<'EOF2' >pyproject.toml
+[tool.uv.workspace]
+members = ["py/*"]
+EOF2
+mkdir -p py/web py/cli
+cat <<'EOF2' >py/web/pyproject.toml
+[project]
+name = "web"
+version = "0.1.0"
+
+[dependency-groups]
+dev = ["pytest"]
+EOF2
+cat <<'EOF2' >py/cli/pyproject.toml
+[project]
+name = "cli"
+version = "0.1.0"
+EOF2
+
+cat <<'EOF2' >uv.lock
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+members = ["cli", "web"]
+
+[[package]]
+name = "cli"
+version = "0.1.0"
+source = { editable = "py/cli" }
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "web"
+version = "0.1.0"
+source = { editable = "py/web" }
+
+[package.dev-dependencies]
+dev = [{ name = "pytest" }]
+EOF2
+
+for project in crates/app crates/core crates/other py/web py/cli; do
+  cat <<EOF2 >"$project/mise.toml"
+[tasks.build]
+run = "echo $project >> \"\$AFFECTED_LOG\""
+EOF2
+done
+
+git init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm initial
+
+# Bumping a dev dependency of one Python project selects only that project.
+sed -i 's/8\.0\.0/8.1.0/' uv.lock
+git commit -qam bump-pytest
+output=$(mise run --affected --affected-explain --jobs 1 build)
+assert_contains "echo \"$output\"" "lockfile change: uv.lock"
+assert "cat affected.log" "py/web"
+
+# Bumping a crate selects the member that locks it and its dependents.
+sed -i 's/version = "1\.0\.0"/version = "1.0.1"/' Cargo.lock
+git commit -qam bump-itoa
+: >affected.log
+mise run --affected --jobs 1 build
+assert "sort affected.log" $'crates/app\ncrates/core'
+
+# A change that adds a workspace member selects every project of that provider.
+cat <<'EOF2' >>uv.lock
+
+[[package]]
+name = "extra"
+version = "0.1.0"
+source = { editable = "py/extra" }
+EOF2
+sed -i 's/members = \["cli", "web"\]/members = ["cli", "extra", "web"]/' uv.lock
+git commit -qam add-member
+: >affected.log
+mise run --affected --jobs 1 build
+assert "sort affected.log" $'py/cli\npy/web'
