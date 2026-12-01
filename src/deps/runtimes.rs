@@ -192,6 +192,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     const RUBY: &str = "fake-ruby-runtime";
 
     /// Two fake Ruby installs under `root/<version>/bin`, plus a `4.0` alias
@@ -213,6 +214,7 @@ mod tests {
         dirs
     }
 
+    #[cfg(unix)]
     fn path_env(path: &Path) -> BTreeMap<String, String> {
         BTreeMap::from([(PATH_KEY.to_string(), path.to_string_lossy().to_string())])
     }
@@ -228,6 +230,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn canonical(path: PathBuf) -> String {
         path.canonicalize().unwrap().to_string_lossy().to_string()
     }
