@@ -395,7 +395,12 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                             // coverage until the watches are reinstalled
                             if !err.paths.is_empty() {
                                 let paths = err.paths.iter().map(|p| display_path(p)).collect::<Vec<_>>().join(", ");
-                                let message = format!("{PARTIAL_WATCH}{paths}: {err}; reconciliation still saves it");
+                                let recovery = if intervals.reconcile.is_some() {
+                                    "reconciliation still saves it"
+                                } else {
+                                    "changes there can be missed until the watches are reinstalled"
+                                };
+                                let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
                                 if !capture.health.watcher.degraded.contains(&message) {
                                     capture.health.watcher.degraded.push(message);
                                     health_changed = true;
