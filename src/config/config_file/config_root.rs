@@ -11,8 +11,16 @@ use crate::env;
 static CONFIG_ROOT_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// [`linked_project`] for each absolute path asked about. Every config's trust root is judged
+/// through it, a dozen times or more for each config in one run of `hook-env`, and each answer
+/// stats every directory above the file. Cleared with [`CONFIG_ROOT_CACHE`], which the answer
+/// already depends on, whenever settings are reloaded.
+static LINKED_PROJECT_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn reset() {
     CONFIG_ROOT_CACHE.lock().unwrap().clear();
+    LINKED_PROJECT_CACHE.lock().unwrap().clear();
 }
 
 /// The config file a template is being rendered for, made absolute but not
@@ -154,6 +162,24 @@ pub fn config_root_by_name(path: &Path) -> PathBuf {
 /// above that link (see [`link_left_through_parent_dir`]): making the path absolute drops the
 /// `..` by name, so the components left would name a file other than the one the system opens.
 pub fn linked_project(path: &Path) -> Option<PathBuf> {
+    // A relative path is resolved against the working directory, so only absolute ones are
+    // remembered.
+    if !path.is_absolute() {
+        return find_linked_project(path);
+    }
+    if let Some(cached) = LINKED_PROJECT_CACHE.lock().unwrap().get(path) {
+        return cached.clone();
+    }
+    let project = find_linked_project(path);
+    LINKED_PROJECT_CACHE
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), project.clone());
+    project
+}
+
+/// [`linked_project`], worked out afresh.
+fn find_linked_project(path: &Path) -> Option<PathBuf> {
     if is_global_config(path) || crate::config::is_global_task_include_path(path) {
         return None;
     }
@@ -255,8 +281,11 @@ fn is_project_script(path: &Path) -> bool {
         .file_name()
         .is_some_and(|name| !names_project_config(&name.to_string_lossy()))
         && !super::looks_like_config_file(path);
+    // `is_in_default_task_dir` comes first: it returns at once for the paths most configs have,
+    // with no task directory name above them, while `has_own_config_filename` walks and globs
+    // every directory above the file. Every config's trust root is judged here, many times a run.
     let task_in_task_dir =
-        || !crate::config::has_own_config_filename(path) && is_in_default_task_dir(path);
+        || is_in_default_task_dir(path) && !crate::config::has_own_config_filename(path);
     (named_as_script || task_in_task_dir())
         && ![&*crate::dirs::CONFIG, &*crate::dirs::SYSTEM_CONFIG]
             .iter()
