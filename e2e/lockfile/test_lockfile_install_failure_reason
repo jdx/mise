@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# When one tool fails to install while another succeeds, lockfile generation is
+# refused. That refusal must not replace the reason the tool failed.
+
+export MISE_LOCKFILE_MODE=generate
+unset MISE_LOCKFILE
+
+cat <<EOF >mise.toml
+[settings]
+lockfile = true
+
+[tools]
+dummy = "other-dummy"
+tiny = "1.1.0"
+EOF
+
+install_error=$(quiet_assert_fail "mise install 2>&1")
+assert_contains_text "$install_error" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$install_error" "Dummy couldn't install version: other-dummy (on purpose)"
+assert_contains_text "$install_error" "previous lockfiles were preserved"
+assert "test ! -e mise.lock"
+
+# The same holds when the tools are named on the command line.
+install_error=$(quiet_assert_fail "mise install dummy@other-dummy tiny@1.1.0 2>&1")
+assert_contains_text "$install_error" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$install_error" "Dummy couldn't install version: other-dummy (on purpose)"
