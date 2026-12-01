@@ -906,6 +906,58 @@ impl<'a> NpmOptions<'a> {
     }
 }
 
+/// The prefix aube's store gives the tempfile a large tarball entry is
+/// decompressed into before it is renamed into its content-addressed path.
+const AUBE_STREAM_TEMP_PREFIX: &str = ".aube-stream-";
+
+/// How long since its last write before a stream tempfile counts as abandoned.
+/// aube decompresses a tarball that is already in memory, so a live writer
+/// touches its file continuously; the margin covers a process that was
+/// suspended (SIGSTOP, a sleeping laptop) rather than killed.
+const AUBE_STREAM_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Remove `.aube-stream-*` tempfiles that an interrupted install left in the
+/// store. A process killed by a signal never runs the tempfile's destructor,
+/// and nothing else ever removes or reuses the file, so repeated interruption
+/// (a lazy shim run under a timeout, say) grows the store without bound. A
+/// file written to within `max_age` may belong to a running install and is
+/// kept.
+fn sweep_stale_aube_stream_files(files_dir: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(files_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(AUBE_STREAM_TEMP_PREFIX))
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => debug!("removed abandoned aube tempfile {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => debug!("failed to remove {}: {err}", path.display()),
+        }
+    }
+}
+
 /// What [`aube_install_tree_health`] found in an install prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AubeTreeHealth {
@@ -3211,6 +3263,13 @@ impl NPMBackend {
     /// this store, so `mise cache prune npm` can reclaim it by normal cache age.
     fn aube_embed_install_overrides() -> EmbedderInstallOverrides {
         let root = crate::dirs::CACHE.join("npm").join("aube");
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| {
+            sweep_stale_aube_stream_files(
+                &root.join("store").join("v1").join("files"),
+                AUBE_STREAM_TEMP_MAX_AGE,
+            );
+        });
         EmbedderInstallOverrides {
             use_global_virtual_store: Some(false),
             cache_dir: Some(root.join("cache")),
@@ -5215,6 +5274,39 @@ packages:
         let backend = create_npm_backend("prettier");
         let deps = backend.get_dependencies().unwrap();
         assert_eq!(deps, vec!["node"]);
+    }
+
+    #[test]
+    fn sweep_removes_only_abandoned_aube_stream_tempfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = tmp.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let write = |name: &str, modified: Option<std::time::SystemTime>| {
+            let path = files.join(name);
+            std::fs::write(&path, b"partial").unwrap();
+            if let Some(modified) = modified {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            path
+        };
+        let abandoned = write(".aube-stream-abandoned", Some(old));
+        let in_progress = write(".aube-stream-in-progress", None);
+        let unrelated = write("not-a-stream-file", Some(old));
+        std::fs::create_dir(files.join(".aube-stream-dir")).unwrap();
+
+        sweep_stale_aube_stream_files(files, std::time::Duration::from_secs(600));
+
+        assert!(!abandoned.exists());
+        assert!(in_progress.exists());
+        assert!(unrelated.exists());
+        assert!(files.join(".aube-stream-dir").is_dir());
+        // A store that has not been created yet is not an error.
+        sweep_stale_aube_stream_files(&files.join("missing"), std::time::Duration::from_secs(600));
     }
 
     #[test]
