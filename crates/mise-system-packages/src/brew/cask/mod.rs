@@ -3772,6 +3772,7 @@ fn rename_trusted_generic_target(from: &Path, to: &Path, expected_parent: &Path)
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ditto(from: &Path, to: &Path) -> Result<()> {
     let status = std::process::Command::new("ditto")
         .arg(from)
