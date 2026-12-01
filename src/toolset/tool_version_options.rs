@@ -996,12 +996,58 @@ pub fn try_parse_tool_options(s: &str) -> Result<ToolVersionOptions, String> {
     parse_tool_options_manual(s)
 }
 
+/// Parse `key = value` pairs written on the command line or inside `tool[...]` as TOML,
+/// keeping what a float literal was spelled as.
+///
+/// Unquoted option text is a string, but `3.10` is also a valid TOML float, which would come
+/// back as `3.1` and turn a `python=3.10` request into Python 3.1. Floats are therefore
+/// replaced by their literal text before conversion; integers, booleans, dates, arrays and
+/// tables keep their TOML types.
+pub fn parse_toml_keeping_float_spelling(toml_str: &str) -> Option<toml::Table> {
+    let mut doc: toml_edit::DocumentMut = toml_str.parse().ok()?;
+    stringify_floats_in_table(doc.as_table_mut());
+    toml::from_str(&doc.to_string()).ok()
+}
+
+fn stringify_floats_in_table(table: &mut toml_edit::Table) {
+    for (_, item) in table.iter_mut() {
+        match item {
+            toml_edit::Item::Value(value) => stringify_floats(value),
+            toml_edit::Item::Table(table) => stringify_floats_in_table(table),
+            toml_edit::Item::ArrayOfTables(tables) => {
+                tables.iter_mut().for_each(stringify_floats_in_table)
+            }
+            toml_edit::Item::None => {}
+        }
+    }
+}
+
+fn stringify_floats(value: &mut toml_edit::Value) {
+    match value {
+        toml_edit::Value::Float(float) => {
+            let spelled = float.display_repr().trim().to_string();
+            *value = toml_edit::Value::from(spelled);
+        }
+        toml_edit::Value::Array(array) => array.iter_mut().for_each(stringify_floats),
+        toml_edit::Value::InlineTable(table) => table
+            .iter_mut()
+            .for_each(|(_, value)| stringify_floats(value)),
+        _ => {}
+    }
+}
+
+fn parse_inline_options_table(s: &str) -> Option<toml::Table> {
+    let mut outer = parse_toml_keeping_float_spelling(&format!("_x_ = {{ {s} }}"))?;
+    match outer.remove("_x_")? {
+        toml::Value::Table(table) => Some(table),
+        _ => None,
+    }
+}
+
 /// Try parsing an options string as a TOML inline table.
 /// Returns `Some(opts)` if the string is valid TOML, `None` otherwise.
 fn try_parse_as_toml(s: &str) -> Option<Result<ToolVersionOptions, String>> {
-    let toml_str = format!("_x_ = {{ {s} }}");
-    let value: toml::Value = toml::from_str(&toml_str).ok()?;
-    let table = value.get("_x_")?.as_table()?;
+    let table = parse_inline_options_table(s)?;
     let mut tvo = ToolVersionOptions::default();
     for (k, v) in table {
         if let Err(err) = tvo.insert_option(k.clone(), v.clone()) {
@@ -1012,9 +1058,7 @@ fn try_parse_as_toml(s: &str) -> Option<Result<ToolVersionOptions, String>> {
 }
 
 fn parse_as_toml_lenient(s: &str) -> Option<ToolVersionOptions> {
-    let toml_str = format!("_x_ = {{ {s} }}");
-    let value: toml::Value = toml::from_str(&toml_str).ok()?;
-    let table = value.get("_x_")?.as_table()?;
+    let table = parse_inline_options_table(s)?;
     let mut tvo = ToolVersionOptions::default();
     for (key, value) in table {
         insert_option_lenient(&mut tvo, key.clone(), value.clone());
@@ -1415,6 +1459,31 @@ mod tests {
     }
 
     #[test]
+    fn float_looking_option_values_keep_their_spelling() {
+        for parse in [parse_tool_options, |s: &str| {
+            try_parse_tool_options(s).unwrap()
+        }] {
+            let opts = parse("python=3.10,node=20.10,count=2,flag=true");
+            assert_eq!(opts.get("python"), Some("3.10"));
+            assert_eq!(opts.get("node"), Some("20.10"));
+            assert_eq!(opts.get("count"), Some("2"));
+            assert_eq!(opts.get("flag"), Some("true"));
+
+            let opts = parse(r#"platforms = { linux-x64 = { python = 3.20 } }, list = [1.50]"#);
+            assert_eq!(
+                opts.opts.get("list"),
+                Some(&toml::Value::Array(vec![toml::Value::String(
+                    "1.50".into()
+                )]))
+            );
+        }
+        let table = parse_toml_keeping_float_spelling("value = 3.10").unwrap();
+        assert_eq!(table["value"], toml::Value::String("3.10".into()));
+        let table = parse_toml_keeping_float_spelling("value = 7").unwrap();
+        assert_eq!(table["value"], toml::Value::Integer(7));
+    }
+
+    #[test]
     fn test_parse_tool_options() {
         let t = |input, expected| {
             let opts = parse_tool_options(input);
@@ -1620,7 +1689,6 @@ mod tests {
         for input in [
             "postinstall=123",
             "postinstall=true",
-            "postinstall=1.23",
             "postinstall=2026-07-17T12:34:56Z",
         ] {
             assert_eq!(

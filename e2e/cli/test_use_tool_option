@@ -41,3 +41,13 @@ mkdir legacy
   assert "cat .tool-versions" "dummy 1.0.0"
   assert_fail_contains "mise use --path .tool-versions --tool-option enabled=true dummy 2>&1" "--tool-option requires a TOML config file"
 )
+
+# Version-like values are strings, not TOML floats: 3.10 must not become 3.1.
+mkdir floats
+(
+  cd floats
+  mise use --tool-option series=3.10 'dummy[channel=20.10,level=3.20]@1.0.0'
+  assert "mise config get tools.dummy.series" "3.10"
+  assert "mise config get tools.dummy.channel" "20.10"
+  assert "mise config get tools.dummy.level" "3.20"
+)
