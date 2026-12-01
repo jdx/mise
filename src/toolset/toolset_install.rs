@@ -102,15 +102,16 @@ impl Toolset {
     ///
     /// A dependency is commonly lazy itself (a lazy npm tool and a lazy `node`), so
     /// nothing else installs it and the dependent alone fails its dependency preflight.
-    /// The command being run is the consent to install what it needs, so a dependency
-    /// is installed as [`may_install_unasked`] allows one for that command (`typed`): for
-    /// a shim under a task hook, or the command-not-found handler, only one that a
-    /// trusted config asks for.
+    /// A dependency is added only when `may_install` allows it, the same check the
+    /// caller applies to the tool it installs: trust (see [`may_install_unasked`]) and,
+    /// for the not-found path, `auto_install_disable_tools`. A dependency it refuses is
+    /// left out, and the dependent then fails its preflight with the message that says
+    /// which dependency to install.
     async fn with_missing_install_dependencies(
         &self,
         config: &Arc<Config>,
         mut requests: Vec<ToolRequest>,
-        typed: bool,
+        may_install: impl Fn(&ToolVersion) -> bool,
     ) -> Vec<ToolRequest> {
         let missing = self.list_missing_versions_for_install(config).await;
         let mut next = 0;
@@ -121,7 +122,7 @@ impl Toolset {
                 // Keyed on the request, not the backend: the preflight requires every
                 // configured version of a dependency, not just the first one.
                 if declarations.matches(candidate.ba())
-                    && may_install_unasked(candidate, typed)
+                    && may_install(candidate)
                     && !requests.contains(&candidate.request)
                 {
                     requests.push(candidate.request.clone());
@@ -161,7 +162,9 @@ impl Toolset {
             ..Default::default()
         };
         let requests = self
-            .with_missing_install_dependencies(config, vec![tv.request.clone()], true)
+            .with_missing_install_dependencies(config, vec![tv.request.clone()], |dep| {
+                may_install_unasked(dep, true)
+            })
             .await;
         let installed = self
             .install_all_versions(config, requests, &install_options)
@@ -1103,7 +1106,13 @@ impl Toolset {
         bin_name: &str,
         typed: bool,
     ) -> Result<Option<Vec<ToolVersion>>> {
-        let may_install = |tv: &ToolVersion| may_install_unasked(tv, typed);
+        let may_install = |tv: &ToolVersion| {
+            may_install_unasked(tv, typed)
+                && match &Settings::get().auto_install_disable_tools {
+                    Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
+                    None => true,
+                }
+        };
         // Registry bin metadata is the only provider signal available before a tool has ever
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
@@ -1122,10 +1131,6 @@ impl Toolset {
             .into_iter()
             .filter(provides_bin)
             .filter(may_install)
-            .filter(|tv| match &Settings::get().auto_install_disable_tools {
-                Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
-                None => true,
-            })
             .map(|tv| eyre::Ok((tv.backend()?, tv)))
             .collect::<Result<Vec<_>>>()?;
         Self::sort_by_overrides(&mut registry_providers)?;
@@ -1170,20 +1175,22 @@ impl Toolset {
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())
                 .filter(may_install)
-                .filter(|tv| match &Settings::get().auto_install_disable_tools {
-                    Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
-                    None => true,
-                })
                 .map(|tv| tv.request)
                 .collect_vec();
             if !versions.is_empty() {
                 // The provider fails its dependency preflight unless the configured tools
                 // it depends on are installed as well, and those are commonly lazy (#16292).
                 let versions = self
-                    .with_missing_install_dependencies(config, versions, typed)
+                    .with_missing_install_dependencies(config, versions, may_install)
                     .await;
+                // The batch can span config scopes, so each tool resolves its own
+                // destination, as on the lazy path.
+                let install_options = InstallOptions {
+                    scoped_install_dirs: true,
+                    ..Default::default()
+                };
                 let mut versions = self
-                    .install_all_versions(config, versions, &InstallOptions::default())
+                    .install_all_versions(config, versions, &install_options)
                     .await?;
                 // Callers take the first installed version that has the bin, which has to
                 // be the provider rather than a dependency that happens to ship one too.

@@ -71,6 +71,12 @@ needs-dummy = { version = "1.0.0", lazy = true, lazy_bins = ["needs-dummy"] }
 EOF
 
 mise reshim
+
+# auto_install_disable_tools covers the dependencies of the provider as well: the
+# excluded dependency stays uninstalled and the provider names it.
+assert_fail_contains "MISE_AUTO_INSTALL_DISABLE_TOOLS=dummy rtx-tiny" "requires configured install dependency 'dummy@2.0.0'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/2.0.0'"
+
 assert_contains "rtx-tiny" "rtx-tiny: v3.1.0 args:"
 assert_directory_exists "$MISE_DATA_DIR/installs/dummy/2.0.0"
 assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.1.0"
