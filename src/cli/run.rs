@@ -676,12 +676,7 @@ async fn included_config_projects(
                     owners.extend(ids);
                 }
                 // Projects nested below the config's directory inherit it too.
-                let mut dir = relative.parent().unwrap_or(std::path::Path::new(""));
-                while dir.file_name().is_some_and(|name| {
-                    matches!(name.to_str(), Some(".config" | "mise" | "conf.d"))
-                }) {
-                    dir = dir.parent().unwrap_or(std::path::Path::new(""));
-                }
+                let dir = config_scope_dir(relative);
                 if !dir.as_os_str().is_empty() {
                     owners.extend(
                         graph
@@ -710,6 +705,31 @@ async fn included_config_projects(
         }
     }
     Ok(projects)
+}
+
+/// The directory a config file applies to: `.config/mise/conf.d/x.toml`, `.config/mise/config.toml`
+/// and `.config/mise.toml` apply to the directory holding `.config`. A directory merely named
+/// `mise` or `conf.d` is an ordinary project directory.
+fn config_scope_dir(config: &std::path::Path) -> &std::path::Path {
+    let name = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    let mut dir = config.parent().unwrap_or(std::path::Path::new(""));
+    if name(dir).as_deref() == Some("conf.d")
+        && let Some(up) = dir.parent()
+        && name(up).as_deref() == Some("mise")
+    {
+        dir = up;
+    }
+    if name(dir).as_deref() == Some("mise")
+        && let Some(up) = dir.parent()
+        && name(up).as_deref() == Some(".config")
+    {
+        dir = up;
+    }
+    if name(dir).as_deref() == Some(".config") {
+        dir.parent().unwrap_or(std::path::Path::new(""))
+    } else {
+        dir
+    }
 }
 
 async fn get_affected_task_list(
