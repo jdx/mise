@@ -169,3 +169,13 @@ echo '# bump' >>toolsets/root.toml
 git commit -qam bump-root
 assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
   "cargo:app cargo:core cargo:deep cargo:other"
+
+# a file inside a project that the root config and another project include still selects both
+sed -i 's|^include = \["toolsets/root.toml"\]|include = ["toolsets/root.toml", "crates/core/shared.toml"]|' mise.toml
+printf 'include = ["../core/shared.toml"]\n[tasks.build]\nrun = "echo other"\n' >crates/other/mise.toml
+git add -A
+git commit -qm root-includes-shared
+echo '# bump' >>crates/core/shared.toml
+git commit -qam bump-shared-again
+assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
+  "cargo:app cargo:core cargo:other"

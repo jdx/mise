@@ -678,7 +678,15 @@ async fn included_config_projects(
             }
             inherited |= !owned;
         }
-        if inherited {
+        // An unowned file stays unowned, so it keeps selecting every project. A file
+        // inside a project already selects that project, and still selects the others
+        // that include it.
+        if inherited
+            && !graph
+                .map_paths_to_projects([path])?
+                .projects_by_path
+                .contains_key(path)
+        {
             continue;
         }
         if !owners.is_empty() {
