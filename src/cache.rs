@@ -47,8 +47,15 @@ fn prune_cache_root_with_task_cache(
     task_cache_dir: &Path,
     opts: &PruneOptions,
 ) -> Result<PruneResults> {
-    let root = root.absolutize()?.to_path_buf();
-    let task_cache_dir = task_cache_dir.absolutize()?.to_path_buf();
+    // Resolve links so one cache reached by two spellings is still seen as one.
+    let resolve = |path: &Path| -> Result<PathBuf> {
+        match path.canonicalize() {
+            Ok(path) => Ok(path),
+            Err(_) => Ok(path.absolutize()?.to_path_buf()),
+        }
+    };
+    let root = resolve(root)?;
+    let task_cache_dir = resolve(task_cache_dir)?;
     if !task_cache_dir.starts_with(&root) {
         return prune(&root, opts);
     }
@@ -228,6 +235,30 @@ mod tests {
         assert!(!other.exists());
         assert!(archive.exists(), "prune split a task cache entry in use");
         assert!(manifest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_cache_root_protects_a_task_cache_reached_through_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        let task_cache_dir = real.path().join("task-artifacts").join("v2");
+        fs::create_dir_all(&task_cache_dir).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let archive = task_cache_dir.join("entry.tar.zst");
+        fs::write(&archive, "x").unwrap();
+        file::set_times(&archive, Some(long_ago), Some(std::time::SystemTime::now())).unwrap();
+        let alias = tempfile::tempdir().unwrap().keep().join("alias");
+        std::os::unix::fs::symlink(real.path(), &alias).unwrap();
+        let opts = PruneOptions {
+            dry_run: false,
+            verbose: false,
+            age: Duration::from_secs(24 * 60 * 60),
+            exclude: vec![],
+        };
+
+        prune_cache_root_with_task_cache(&alias, &task_cache_dir, &opts).unwrap();
+
+        assert!(archive.exists());
     }
 
     #[test]

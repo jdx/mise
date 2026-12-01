@@ -1073,6 +1073,22 @@ fn prune_task_cache_entries(
             let _entry_lock = key
                 .map(|key| task_cache_entry_lock(cache_dir, key))
                 .transpose()?;
+            // A writer may have published this key while the lock was awaited.
+            // Look again at what the lock now protects.
+            if partial_key.is_none()
+                && key.is_some_and(|key| cache_dir.join(format!("{key}.json")).exists())
+            {
+                continue;
+            }
+            let Ok(current) = path.symlink_metadata() else {
+                continue;
+            };
+            if current
+                .modified()
+                .is_ok_and(|modified| modified.elapsed().unwrap_or_default() <= max_age)
+            {
+                continue;
+            }
             remove_cache_file(&path)?;
         }
         results += PruneResults {
