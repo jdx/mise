@@ -332,6 +332,7 @@ serde-saphyr = "2"
 toml = "1"
 
 [dev-dependencies]
+aube-store = "2"
 insta = { version = "1", features = ["filters", "json"] }
 jsonschema = { version = "0.61", default-features = false }
 mockito = "1"

@@ -6902,6 +6902,7 @@ dependencies = [
  "async-trait",
  "aube",
  "aube-registry",
+ "aube-store",
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-s3",

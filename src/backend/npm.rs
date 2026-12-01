@@ -910,43 +910,65 @@ impl<'a> NpmOptions<'a> {
 /// decompressed into before it is renamed into its content-addressed path.
 const AUBE_STREAM_TEMP_PREFIX: &str = ".aube-stream-";
 
-/// How long since its last write before a stream tempfile counts as abandoned.
-/// aube decompresses a tarball that is already in memory, so a live writer
-/// touches its file continuously; the margin covers a process that was
-/// suspended (SIGSTOP, a sleeping laptop) rather than killed.
-const AUBE_STREAM_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// aube-store's maintenance lock, `aube_store::MAINTENANCE_LOCK_FILE`, which
+/// sits in the store's `v1` directory.
+const AUBE_STORE_MAINTENANCE_LOCK: &str = ".maintenance.lock";
 
-/// Remove `.aube-stream-*` tempfiles that an interrupted install left in the
-/// store. A process killed by a signal never runs the tempfile's destructor,
-/// and nothing else ever removes or reuses the file, so repeated interruption
-/// (a lazy shim run under a timeout, say) grows the store without bound. A
-/// file written to within `max_age` may belong to a running install and is
-/// kept.
-fn sweep_stale_aube_stream_files(files_dir: &Path, max_age: std::time::Duration) {
-    let Ok(entries) = std::fs::read_dir(files_dir) else {
+/// Remove the `.aube-stream-*` tempfiles that interrupted installs left in
+/// aube's store at `store_dir` (the `storeDir` mise gives embedded aube).
+///
+/// A process killed by a signal never runs the tempfile's destructor, and
+/// nothing else removes or reuses the file, so repeated interruption (a lazy
+/// shim run under a timeout, say) would grow the store without bound.
+///
+/// aube's store writers take a shared lease on the store's maintenance lock
+/// when they open the store for writing and keep it for as long as the store
+/// is open, which covers every moment a stream file of theirs can exist;
+/// `aube store prune` takes the exclusive lease and deletes these files too.
+/// The sweep tries the exclusive lease without waiting. Holding it means no
+/// live process has the store open for writing, so every stream file is
+/// abandoned, however recent; the OS dropped a killed process's lease with
+/// it. When a writer holds the lease the sweep is skipped, and a later run
+/// does it.
+fn sweep_abandoned_aube_stream_files(store_dir: &Path) {
+    let v1 = store_dir.join("v1");
+    if !v1.is_dir() {
+        return;
+    }
+    let lock_path = v1.join(AUBE_STORE_MAINTENANCE_LOCK);
+    let lock = match std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(lock) => lock,
+        Err(err) => {
+            debug!("failed to open {}: {err}", lock_path.display());
+            return;
+        }
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            debug!("aube store is in use; not sweeping stream tempfiles");
+            return;
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            debug!("failed to lock {}: {err}", lock_path.display());
+            return;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(v1.join("files")) else {
         return;
     };
-    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
-        if !entry
+        let is_stream_file = entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.starts_with(AUBE_STREAM_TEMP_PREFIX))
-        {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let stale = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= max_age);
-        if !stale {
+            && entry.file_type().is_ok_and(|t| t.is_file());
+        if !is_stream_file {
             continue;
         }
         let path = entry.path();
@@ -3005,6 +3027,7 @@ impl NPMBackend {
                 verifier,
             );
             install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
+            Self::sweep_aube_store().await;
             let install = aube::embed::install_with_overrides(
                 install_options,
                 Self::aube_embed_install_overrides(),
@@ -3065,6 +3088,7 @@ impl NPMBackend {
         // the registry takes.
         ctx.pr.set_message("checking package".into());
         let package = package.to_string();
+        Self::sweep_aube_store().await;
         let install = aube::embed::add_with_overrides(
             &install_path,
             std::slice::from_ref(&package),
@@ -3258,18 +3282,23 @@ impl NPMBackend {
         }))
     }
 
+    fn aube_embed_root() -> PathBuf {
+        crate::dirs::CACHE.join("npm").join("aube")
+    }
+
+    /// Run before each embedded aube call; see
+    /// [`sweep_abandoned_aube_stream_files`].
+    async fn sweep_aube_store() {
+        let store = Self::aube_embed_root().join("store");
+        let _ =
+            tokio::task::spawn_blocking(move || sweep_abandoned_aube_stream_files(&store)).await;
+    }
+
     /// Keep embedded aube's regenerable state inside mise's npm cache tree.
     /// Project-local materialization means installed tools no longer depend on
     /// this store, so `mise cache prune npm` can reclaim it by normal cache age.
     fn aube_embed_install_overrides() -> EmbedderInstallOverrides {
-        let root = crate::dirs::CACHE.join("npm").join("aube");
-        static SWEEP: std::sync::Once = std::sync::Once::new();
-        SWEEP.call_once(|| {
-            sweep_stale_aube_stream_files(
-                &root.join("store").join("v1").join("files"),
-                AUBE_STREAM_TEMP_MAX_AGE,
-            );
-        });
+        let root = Self::aube_embed_root();
         EmbedderInstallOverrides {
             use_global_virtual_store: Some(false),
             cache_dir: Some(root.join("cache")),
@@ -3437,6 +3466,7 @@ impl NPMBackend {
             .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                 yes: Settings::cli_yes(),
             }));
+        Self::sweep_aube_store().await;
         aube::embed::install_with_overrides(install_options, Self::aube_embed_install_overrides())
             .await
             .map_err(|error| self.format_aube_install_error(error))?;
@@ -5277,36 +5307,38 @@ packages:
     }
 
     #[test]
-    fn sweep_removes_only_abandoned_aube_stream_tempfiles() {
+    fn sweep_removes_aube_stream_files_only_when_no_writer_holds_the_store() {
         let tmp = tempfile::tempdir().unwrap();
-        let files = tmp.path();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let write = |name: &str, modified: Option<std::time::SystemTime>| {
-            let path = files.join(name);
-            std::fs::write(&path, b"partial").unwrap();
-            if let Some(modified) = modified {
-                std::fs::File::options()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_modified(modified)
-                    .unwrap();
-            }
-            path
-        };
-        let abandoned = write(".aube-stream-abandoned", Some(old));
-        let in_progress = write(".aube-stream-in-progress", None);
-        let unrelated = write("not-a-stream-file", Some(old));
-        std::fs::create_dir(files.join(".aube-stream-dir")).unwrap();
+        let store = tmp.path().join("store");
+        // A store that does not exist yet is left alone.
+        sweep_abandoned_aube_stream_files(&store);
+        assert!(!store.exists());
 
-        sweep_stale_aube_stream_files(files, std::time::Duration::from_secs(600));
+        let v1 = store.join("v1");
+        let files = v1.join("files");
+        std::fs::create_dir_all(files.join(".aube-stream-dir")).unwrap();
+        let stream = files.join(".aube-stream-abc");
+        let unrelated = files.join("not-a-stream-file");
+        std::fs::write(&stream, b"partial").unwrap();
+        std::fs::write(&unrelated, b"data").unwrap();
 
-        assert!(!abandoned.exists());
-        assert!(in_progress.exists());
+        // A running install holds aube's shared writer lease, so its stream
+        // file stays, however long ago it was written.
+        let writer = aube_store::Store::with_dirs(files.clone(), tmp.path().join("cache"));
+        writer.prepare_for_write().unwrap();
+        assert_eq!(
+            writer.maintenance_lock_path(),
+            v1.join(AUBE_STORE_MAINTENANCE_LOCK)
+        );
+        sweep_abandoned_aube_stream_files(&store);
+        assert!(stream.exists());
+        drop(writer);
+
+        // No writer: every stream file is abandoned, however recent.
+        sweep_abandoned_aube_stream_files(&store);
+        assert!(!stream.exists());
         assert!(unrelated.exists());
         assert!(files.join(".aube-stream-dir").is_dir());
-        // A store that has not been created yet is not an error.
-        sweep_stale_aube_stream_files(&files.join("missing"), std::time::Duration::from_secs(600));
     }
 
     #[test]
