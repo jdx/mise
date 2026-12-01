@@ -632,7 +632,7 @@ async fn get_affected_task_list(
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     let Some(workspace_root) = config.monorepo_root() else {
@@ -716,7 +716,7 @@ async fn get_affected_task_list(
     });
     // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
-    if json {
+    if let Some(args_last) = json {
         display_affected_json(
             config,
             &revisions,
@@ -724,7 +724,10 @@ async fn get_affected_task_list(
             &graph,
             &affected,
             &tasks,
-            only,
+            DependencyInspection {
+                skip_deps: only,
+                args_last,
+            },
         )
         .await?;
     } else if explain {
@@ -741,7 +744,7 @@ async fn get_source_affected_task_list(
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     use crate::task::task_affected::affected_task_reasons;
@@ -766,10 +769,14 @@ async fn get_source_affected_task_list(
             selected.push((task, reasons));
         }
     }
-    if json {
+    if let Some(args_last) = json {
+        let inspection = DependencyInspection {
+            skip_deps: only,
+            args_last,
+        };
         let mut tasks = Vec::with_capacity(selected.len());
         for (task, reasons) in &selected {
-            let dependencies = affected_task_dependencies(config, task, only)
+            let dependencies = affected_task_dependencies(config, task, inspection)
                 .await?
                 .into_iter()
                 .map(|task| AffectedDependencyOutput {
@@ -820,18 +827,34 @@ struct AffectedDependencyOutput<'a> {
     projects: Option<Vec<&'a crate::task::workspace::ProjectId>>,
 }
 
+/// How `--affected-json` finds the dependencies of a selected task.
+#[derive(Clone, Copy)]
+struct DependencyInspection<'a> {
+    /// `--skip-deps`: the tasks run alone.
+    skip_deps: bool,
+    /// The arguments after `--`, which the run attaches to each selected task.
+    args_last: &'a [String],
+}
+
 /// Every task that `mise run` would also run for `task`, transitively, through `depends` and
 /// `depends_post`, without `task` itself. One entry per task name, sorted by name. With
 /// `--skip-deps`, nothing else runs, so there are none.
 async fn affected_task_dependencies(
     config: &Arc<Config>,
     task: &Task,
-    skip_deps: bool,
+    inspection: DependencyInspection<'_>,
 ) -> Result<Vec<Task>> {
-    if skip_deps {
+    if inspection.skip_deps {
         return Ok(vec![]);
     }
-    let deps = Deps::new_for_inspection(config, vec![task.clone()]).await?;
+    // The run hands the arguments after `--` to every selected task, and a dependency can be
+    // named from them (`depends = ["build:{{usage.target}}"]`).
+    let mut task = task.clone();
+    if !inspection.args_last.is_empty() {
+        task.args.extend(inspection.args_last.iter().cloned());
+        task.trailing_args = inspection.args_last.to_vec();
+    }
+    let deps = Deps::new_for_inspection(config, vec![task]).await?;
     // The graph creates the root's node first; every other node is a dependency. A
     // `depends_post` task has a node per phase, so names repeat.
     let dependencies = deps
@@ -918,7 +941,7 @@ async fn display_affected_json(
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
     tasks: &[Task],
-    skip_deps: bool,
+    inspection: DependencyInspection<'_>,
 ) -> Result<()> {
     // A dependency can belong to any project, affected or not.
     let mut all_projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
@@ -958,7 +981,7 @@ async fn display_affected_json(
         .collect();
     let mut outputs = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let dependencies = affected_task_dependencies(config, task, skip_deps)
+        let dependencies = affected_task_dependencies(config, task, inspection)
             .await?
             .into_iter()
             .map(|dependency| AffectedDependencyOutput {
@@ -1242,7 +1265,7 @@ impl Run {
                     },
                 ),
                 self.affected_explain,
-                self.affected_json,
+                self.affected_json.then_some(self.args_last.as_slice()),
                 TagSelection {
                     tags: &self.tag,
                     no_cache: self.no_cache,
