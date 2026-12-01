@@ -169,9 +169,7 @@ fn load_test_defaults() -> eyre::Result<std::sync::Arc<mise_settings::Settings>>
     let mut partial = mise_settings::SettingsPartial::empty();
     partial.lockfile_mode = Some("merge".into());
     Ok(std::sync::Arc::new(
-        mise_settings::Settings::builder()
-            .layer(partial)
-            .load()?,
+        mise_settings::Settings::builder().layer(partial).load()?,
     ))
 }
 
