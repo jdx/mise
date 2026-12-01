@@ -676,12 +676,12 @@ async fn included_config_projects(
                     owners.extend(ids);
                 }
                 // Projects nested below the config's directory inherit it too.
-                let dir = config_scope_dir(relative);
+                let dir = config_scope_dir(root, relative);
                 if !dir.as_os_str().is_empty() {
                     owners.extend(
                         graph
                             .projects()
-                            .filter(|project| project.root.starts_with(dir))
+                            .filter(|project| project.root.starts_with(&dir))
                             .map(|project| project.id.clone()),
                     );
                 }
@@ -707,29 +707,13 @@ async fn included_config_projects(
     Ok(projects)
 }
 
-/// The directory a config file applies to: `.config/mise/conf.d/x.toml`, `.config/mise/config.toml`
-/// and `.config/mise.toml` apply to the directory holding `.config`. A directory merely named
-/// `mise` or `conf.d` is an ordinary project directory.
-fn config_scope_dir(config: &std::path::Path) -> &std::path::Path {
-    let name = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
-    let mut dir = config.parent().unwrap_or(std::path::Path::new(""));
-    if name(dir).as_deref() == Some("conf.d")
-        && let Some(up) = dir.parent()
-        && name(up).as_deref() == Some("mise")
-    {
-        dir = up;
-    }
-    if name(dir).as_deref() == Some("mise")
-        && let Some(up) = dir.parent()
-        && name(up).as_deref() == Some(".config")
-    {
-        dir = up;
-    }
-    if name(dir).as_deref() == Some(".config") {
-        dir.parent().unwrap_or(std::path::Path::new(""))
-    } else {
-        dir
-    }
+/// The project directory a config at `relative` belongs to, by mise's own config-root rules.
+fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathBuf {
+    let project = crate::config::config_file::config_root::spelled_project(&root.join(relative));
+    project
+        .strip_prefix(root)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 async fn get_affected_task_list(

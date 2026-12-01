@@ -447,7 +447,7 @@ pub fn config_root(path: &Path) -> PathBuf {
 /// The project directory a config at `path` would belong to by how `path` is spelled, as if it
 /// were not global config: the directory that holds its `.config`, `.mise` or `mise` directory,
 /// or for a `conf.d` entry, the one that holds that `conf.d`'s config directory.
-pub(crate) fn spelled_project(path: &Path) -> PathBuf {
+pub fn spelled_project(path: &Path) -> PathBuf {
     let conf_d_owner = path
         .ancestors()
         .skip(1)
