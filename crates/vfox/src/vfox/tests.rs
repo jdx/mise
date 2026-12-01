@@ -32,6 +32,7 @@ impl Vfox {
             install_dir: PathBuf::from("test/installs"),
             skip_verification: false,
             locked_checksum: None,
+            locked_without_url: false,
             cmd_env: None,
             hook_dependencies: None,
             detach_cmds: false,
@@ -1058,4 +1059,55 @@ async fn env_hooks_get_absolute_paths() {
         .await
         .unwrap();
     assert_eq!(seen(exec_env), Some(expected));
+}
+
+/// A plugin whose PreInstall returns the `url` option as its URL, and no URL
+/// without one.
+fn locked_url_probe_plugin(plugins: &Path) {
+    let dir = plugins.join("locked-url-probe");
+    std::fs::create_dir_all(dir.join("hooks")).unwrap();
+    std::fs::write(
+        dir.join("metadata.lua"),
+        "PLUGIN = {}\nPLUGIN.name = \"locked-url-probe\"\nPLUGIN.version = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hooks/pre_install.lua"),
+        "function PLUGIN:PreInstall(ctx)\n    if ctx.options.url then\n        return { version = ctx.version, url = ctx.options.url }\n    end\n    return { version = ctx.version }\nend\n",
+    )
+    .unwrap();
+}
+
+async fn install_locked_url_probe(options: IndexMap<String, toml::Value>) -> Result<InstallResult> {
+    let plugins = tempfile::tempdir().unwrap();
+    let installs = tempfile::tempdir().unwrap();
+    locked_url_probe_plugin(plugins.path());
+    let mut vfox = Vfox::test();
+    vfox.plugin_dir = plugins.path().to_path_buf();
+    vfox.locked_without_url = true;
+    vfox.install_with_download_dir_and_options(
+        "locked-url-probe",
+        "1.0.0",
+        installs.path().join("install"),
+        installs.path().join("download"),
+        options,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn locked_without_url_installs_a_plugin_that_downloads_nothing() {
+    install_locked_url_probe(IndexMap::new()).await.unwrap();
+}
+
+#[tokio::test]
+async fn locked_without_url_refuses_a_plugin_that_returns_a_url() {
+    // Nothing listens on port 1, so a download attempt would fail with another error.
+    let err = install_locked_url_probe(IndexMap::from([(
+        "url".to_string(),
+        toml::Value::String("http://127.0.0.1:1/tool.tar.gz".to_string()),
+    )]))
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("No lockfile URL found"), "{err}");
 }
