@@ -483,7 +483,7 @@ pub fn config_root(path: &Path) -> PathBuf {
 /// The project directory a config at `path` would belong to by how `path` is spelled, as if it
 /// were not global config: the directory that holds its `.config`, `.mise` or `mise` directory,
 /// or for a `conf.d` entry, the one that holds that `conf.d`'s config directory.
-pub(crate) fn spelled_project(path: &Path) -> PathBuf {
+pub fn spelled_project(path: &Path) -> PathBuf {
     let conf_d_owner = path
         .ancestors()
         .skip(1)
@@ -1223,6 +1223,29 @@ mod canonical_form_tests {
             assert_eq!(config_root(&probe), root);
             assert_eq!(nested_root_project(&probe).as_ref(), Some(&project));
             assert_eq!(linked_project(&probe), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spelled_project_tests {
+    use super::*;
+
+    #[test]
+    fn mise_dir_layouts_belong_to_the_parent() {
+        for (config, project) in [
+            ("/w/p/mise/config.toml", "/w/p"),
+            ("/w/p/.mise/config.toml", "/w/p"),
+            ("/w/p/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/conf.d/a.toml", "/w/p"),
+            ("/w/p/.config/mise/config.toml", "/w/p"),
+            ("/w/tools/mise/mise.toml", "/w/tools/mise"),
+        ] {
+            assert_eq!(
+                spelled_project(Path::new(config)),
+                Path::new(project),
+                "{config}"
+            );
         }
     }
 }

@@ -1078,6 +1078,75 @@ impl Config {
         Ok(task.sources)
     }
 
+    /// Each local file that a config `include`s, with the config files that include it.
+    ///
+    /// Covers the config files in scope and those in every `[monorepo].config_roots`
+    /// directory. Remote includes are left out: their cached copies are not
+    /// repository files. The flag is false when a config could not be scanned
+    /// (no `config_roots`, or a config that fails to load), so the map may miss
+    /// includers.
+    pub async fn monorepo_config_includes(
+        &self,
+    ) -> Result<(BTreeMap<PathBuf, BTreeSet<PathBuf>>, bool)> {
+        let filenames = DEFAULT_CONFIG_FILENAMES.as_slice();
+        let mut complete = true;
+        let roots = self
+            .monorepo_config_root_dirs_with_filenames(filenames)
+            .unwrap_or_else(|err| {
+                debug!("not scanning sibling configs for includes: {err:#}");
+                complete = false;
+                vec![]
+            });
+        // Tasks also inherit the configs of the directories between a root and the
+        // workspace root (`services/mise.toml` above `services/*`), so scan those too.
+        let mut roots = roots;
+        if let Some(workspace_root) = self.monorepo_root() {
+            let mut seen: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+            for root in roots.clone() {
+                for dir in root.ancestors().skip(1) {
+                    if dir == workspace_root || !dir.starts_with(&workspace_root) {
+                        break;
+                    }
+                    if seen.insert(dir.to_path_buf()) {
+                        roots.push(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+        let paths = roots
+            .iter()
+            .filter(|root| !config_dir_is_ignored(root, false))
+            .flat_map(|root| config_paths_in_dir_with_filenames(root, filenames))
+            .filter(|path| !config_path_is_ignored(path, false))
+            .filter(|path| !self.config_files.contains_key(path))
+            .collect_vec();
+        // One unreadable sibling config (a deleted include, an unreachable remote)
+        // must not fail the whole run: its includes stay unattributed, so a change
+        // to them keeps selecting every project.
+        let mut loaded = ConfigMap::default();
+        for path in &paths {
+            match load_config_files_from_paths(std::slice::from_ref(path), &BTreeMap::new()).await {
+                Ok(cfs) => loaded.extend(cfs),
+                Err(err) => {
+                    complete = false;
+                    warn!(
+                        "skipping config includes of {}: {err:#}",
+                        display_path(path)
+                    );
+                }
+            }
+        }
+        let mut includes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+        for (path, cf) in self.config_files.iter().chain(&loaded) {
+            for included in cf.included_paths() {
+                if !included.starts_with(*dirs::CACHE) {
+                    includes.entry(included).or_default().insert(path.clone());
+                }
+            }
+        }
+        Ok((includes, complete))
+    }
+
     fn workspace_project_graph_for_task_loading(
         &self,
     ) -> Result<Arc<crate::task::workspace::WorkspaceProjectGraph>> {

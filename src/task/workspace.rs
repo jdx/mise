@@ -426,7 +426,7 @@ pub struct WorkspaceProjectGraph {
 
 /// Workspace-relative paths grouped with the projects that own them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct WorkspaceProjectPathMap {
+pub struct WorkspaceProjectPathMap {
     /// Owned paths and every project at the deepest matching project root.
     pub projects_by_path: BTreeMap<PathBuf, BTreeSet<ProjectId>>,
     /// Paths that are not contained by any project root.
@@ -472,6 +472,8 @@ pub enum AffectedProjectReason {
     GlobalPath { path: PathBuf },
     /// A provider attributed a changed lockfile to this project.
     Lockfile { path: PathBuf },
+    /// A changed file is a config file that this project's config includes.
+    IncludedConfig { path: PathBuf },
     /// A changed root workspace manifest of this project's provider.
     WorkspaceManifest { path: PathBuf },
     /// This project depends on another affected project.
@@ -799,7 +801,7 @@ impl WorkspaceProjectGraph {
     /// A path belongs to every project at its deepest matching project root.
     /// This preserves overlapping projects from different providers while
     /// preventing a parent project from also claiming files in a nested one.
-    pub(crate) fn map_paths_to_projects(
+    pub fn map_paths_to_projects(
         &self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<WorkspaceProjectPathMap> {
@@ -885,6 +887,7 @@ impl WorkspaceProjectGraph {
                 resolved_global_inputs,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )?
             .projects
             .into_keys()
@@ -897,6 +900,10 @@ impl WorkspaceProjectGraph {
     /// of the providers that own them (see [`Self::affected_projects_for_root_manifest`]).
     /// Such a path no longer counts as belonging to no project, but it still
     /// selects every project when it matches `resolved_global_inputs`.
+    ///
+    /// `included_config_projects` maps a changed config file to the projects
+    /// whose config includes it. Such a file selects those projects instead of
+    /// every project when no project owns it.
     pub fn affected_projects_for_changes(
         &self,
         workspace_root: &Path,
@@ -904,8 +911,13 @@ impl WorkspaceProjectGraph {
         resolved_global_inputs: &[String],
         lockfile_projects: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
         manifest_projects: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
+        included_config_projects: &BTreeMap<PathBuf, BTreeSet<ProjectId>>,
     ) -> Result<AffectedProjects> {
         let mapped = self.map_paths_to_projects(paths)?;
+        let included_config_projects = included_config_projects
+            .iter()
+            .map(|(path, ids)| Ok((normalize_workspace_path(path)?, ids)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let global_matcher =
             build_source_matcher(workspace_root, workspace_root, resolved_global_inputs);
         // A Gradle settings script decides every project's membership and
@@ -918,7 +930,9 @@ impl WorkspaceProjectGraph {
             .keys()
             .chain(&mapped.unowned_paths)
             .filter(|path| {
-                (mapped.unowned_paths.contains(*path) && !manifest_projects.contains_key(*path))
+                (mapped.unowned_paths.contains(*path)
+                    && !manifest_projects.contains_key(*path)
+                    && !included_config_projects.contains_key(*path))
                     || is_source(&global_matcher, &workspace_root.join(path))
                     || (has_gradle_projects && is_gradle_settings(path))
             })
@@ -974,6 +988,21 @@ impl WorkspaceProjectGraph {
                     .entry(id.clone())
                     .or_default()
                     .insert(AffectedProjectReason::WorkspaceManifest { path: path.clone() });
+            }
+        }
+
+        for (path, ids) in &included_config_projects {
+            for id in *ids {
+                if !self.projects.contains_key(id) {
+                    bail!(
+                        "included config {:?} attributed to unknown workspace project {id:?}",
+                        path
+                    );
+                }
+                projects
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(AffectedProjectReason::IncludedConfig { path: path.clone() });
             }
         }
 
@@ -2671,6 +2700,7 @@ mod tests {
                 &[],
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )
             .unwrap();
         let reasons = affected
@@ -2716,6 +2746,7 @@ mod tests {
                 &[],
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )
             .unwrap();
         let app_reasons = affected
@@ -2734,6 +2765,59 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn included_config_selects_its_includers_instead_of_every_project() {
+        let core_id = ProjectId::new("node", "core").unwrap();
+        let app_id = ProjectId::new("node", "app").unwrap();
+        let other_id = ProjectId::new("node", "other").unwrap();
+        let core = project("node", "core", "packages/core");
+        let mut app = project("node", "app", "apps/app");
+        app.dependencies.insert(core_id.clone());
+        let other = project("node", "other", "packages/other");
+        let provider = TestProvider {
+            id: "node",
+            projects: vec![app, core, other],
+        };
+        let graph = WorkspaceProjectGraph::discover(&provider, Path::new("/workspace")).unwrap();
+
+        let affected = graph
+            .affected_projects_for_changes(
+                Path::new("/workspace"),
+                ["toolsets/node.toml"],
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::from([(
+                    PathBuf::from("./toolsets/node.toml"),
+                    BTreeSet::from([core_id.clone()]),
+                )]),
+            )
+            .unwrap();
+        let reasons = affected
+            .projects()
+            .map(|(id, reasons)| (id.clone(), reasons.clone()))
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            reasons,
+            BTreeMap::from([
+                (
+                    app_id,
+                    BTreeSet::from([AffectedProjectReason::Dependent {
+                        dependency: core_id.clone(),
+                    }]),
+                ),
+                (
+                    core_id,
+                    BTreeSet::from([AffectedProjectReason::IncludedConfig {
+                        path: PathBuf::from("toolsets/node.toml"),
+                    }]),
+                ),
+            ])
+        );
+        assert!(!reasons.contains_key(&other_id));
     }
 
     #[test]
@@ -2906,6 +2990,7 @@ mod tests {
                 &[],
                 &BTreeMap::new(),
                 &manifests,
+                &BTreeMap::new(),
             )
             .unwrap();
         assert_eq!(
@@ -2925,6 +3010,7 @@ mod tests {
                 &["Cargo.toml".to_string()],
                 &BTreeMap::new(),
                 &manifests,
+                &BTreeMap::new(),
             )
             .unwrap();
         assert_eq!(affected.projects().count(), 2);

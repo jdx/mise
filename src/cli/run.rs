@@ -626,6 +626,103 @@ async fn retain_tagged(
     Ok(())
 }
 
+/// Maps each changed file that a config `include`s to the projects that own the including
+/// config files. A file included only by configs outside every project maps to nothing.
+async fn included_config_projects(
+    config: &Arc<Config>,
+    workspace_root: &std::path::Path,
+    graph: &crate::task::workspace::WorkspaceProjectGraph,
+    changed: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, BTreeSet<crate::task::workspace::ProjectId>>> {
+    let (includes, complete) = config.monorepo_config_includes().await?;
+    if includes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let canonical_root = crate::file::desymlink_path(workspace_root);
+    // Includers spell the same file differently (`../../toolsets/go.toml`), so
+    // merge them under its resolved path.
+    let mut includers_by_file = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for (included, includers) in includes {
+        includers_by_file
+            .entry(crate::file::desymlink_path(&included))
+            .or_default()
+            .extend(includers);
+    }
+    let mut projects = BTreeMap::new();
+    for path in changed {
+        let Some(includers) =
+            includers_by_file.get(&crate::file::desymlink_path(&workspace_root.join(path)))
+        else {
+            continue;
+        };
+        // A config applies where it was reached (a symlinked config belongs to every project
+        // that links it) and where it resolves. A config outside every project, such as the
+        // workspace root's, is inherited by projects it does not name, so a file it includes
+        // keeps selecting every project.
+        let mut owners = BTreeSet::new();
+        let mut inherited = false;
+        for includer in includers {
+            let mut owned = false;
+            for (candidate, root) in [
+                (includer.clone(), workspace_root),
+                (
+                    crate::file::desymlink_path(includer),
+                    canonical_root.as_path(),
+                ),
+            ] {
+                let Ok(relative) = candidate.strip_prefix(root) else {
+                    continue;
+                };
+                let mapped = graph.map_paths_to_projects([relative])?;
+                for ids in mapped.projects_by_path.into_values() {
+                    owned = true;
+                    owners.extend(ids);
+                }
+                // Projects nested below the config's directory inherit it too.
+                let dir = config_scope_dir(root, relative);
+                // A config at the workspace root (an empty directory) applies to every project.
+                owners.extend(
+                    graph
+                        .projects()
+                        .filter(|project| project.root.starts_with(&dir))
+                        .map(|project| project.id.clone()),
+                );
+            }
+            inherited |= !owned;
+        }
+        // An unowned file stays unowned, so it keeps selecting every project. A file
+        // inside a project already selects that project, and still selects the others
+        // that include it.
+        // The same holds when some includers could not be scanned.
+        if (inherited || !complete)
+            && !graph
+                .map_paths_to_projects([path])?
+                .projects_by_path
+                .contains_key(path)
+        {
+            continue;
+        }
+        // A config that no project owns is inherited by every project, so a file it includes
+        // selects every project even when the file lies inside one.
+        if inherited {
+            owners.extend(graph.projects().map(|project| project.id.clone()));
+        }
+        if !owners.is_empty() {
+            projects.insert(path.clone(), owners);
+        }
+    }
+    Ok(projects)
+}
+
+/// The project directory a config at `relative` belongs to, by mise's own config-root rules.
+fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathBuf {
+    let project = crate::config::config_file::config_root::spelled_project(&root.join(relative));
+    project
+        .strip_prefix(root)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
@@ -707,12 +804,22 @@ async fn get_affected_task_list(
         }
     }
 
+    // Ignored files select nothing, including through the configs that include them.
+    let included_changes = changes
+        .paths
+        .iter()
+        .filter(|path| !ignore.ignores(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let included_config_projects =
+        included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
         &global_inputs,
         &lockfile_projects,
         &manifest_projects,
+        &included_config_projects,
     )?;
     let affected_roots = affected
         .projects()
@@ -1067,6 +1174,9 @@ fn display_affected_explanation(
                 }
                 AffectedProjectReason::Lockfile { path } => {
                     miseprintln!("    lockfile change: {}", display_affected_path(path));
+                }
+                AffectedProjectReason::IncludedConfig { path } => {
+                    miseprintln!("    included config: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Dependent { dependency } => {
                     miseprintln!("    depends on affected project: {dependency}");
