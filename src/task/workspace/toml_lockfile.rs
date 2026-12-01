@@ -116,14 +116,15 @@ impl LockedPackages {
         Some(members)
     }
 
-    /// The member's own entry plus every package it reaches, without entering
-    /// other members: their changes are attributed to them, and the project
-    /// graph carries them to their dependents.
-    fn closure(&self, member: &str, members: &BTreeSet<&String>) -> BTreeSet<String> {
+    /// The member's own entry plus every package it reaches, including other
+    /// members. The project graph can miss a link the lockfile has (a path
+    /// dependency redirected through `[patch]`, for example), so a dependent is
+    /// selected from the lockfile rather than left to the graph.
+    fn closure(&self, member: &str) -> BTreeSet<String> {
         let mut reachable = BTreeSet::new();
         let mut pending = vec![member.to_string()];
         while let Some(key) = pending.pop() {
-            if (key != member && members.contains(&key)) || !reachable.insert(key.clone()) {
+            if !reachable.insert(key.clone()) {
                 continue;
             }
             if let Some(package) = self.packages.get(&key) {
@@ -180,15 +181,11 @@ pub(super) fn affected_projects(
         })
         .cloned()
         .collect::<BTreeSet<_>>();
-    let before_keys = before_members.values().collect::<BTreeSet<_>>();
-    let after_keys = after_members.values().collect::<BTreeSet<_>>();
     let mut affected = BTreeSet::new();
     for (id, before_key) in &before_members {
         let after_key = &after_members[id];
-        if !before
-            .closure(before_key, &before_keys)
-            .is_disjoint(&changed)
-            || !after.closure(after_key, &after_keys).is_disjoint(&changed)
+        if !before.closure(before_key).is_disjoint(&changed)
+            || !after.closure(after_key).is_disjoint(&changed)
         {
             affected.insert(id.clone());
         }
@@ -439,11 +436,11 @@ dependencies = ["ryu"]
         );
         assert_eq!(check(&serde), Some(ids(&["cargo:app"])));
 
-        // Only `core` reaches itoa 1.0.0; `app` follows through the project graph.
+        // `app` reaches itoa 1.0.0 through `core`.
         let itoa = CARGO_LOCK
             .replace("\"itoa 1.0.0\"", "\"itoa 1.0.1\"")
             .replace("version = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"other\"", "version = \"1.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"other\"");
-        assert_eq!(check(&itoa), Some(ids(&["cargo:core"])));
+        assert_eq!(check(&itoa), Some(ids(&["cargo:app", "cargo:core"])));
 
         // ryu is reached from `core` directly and from `app` through serde.
         let ryu = CARGO_LOCK.replace(

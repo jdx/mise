@@ -148,3 +148,16 @@ git commit -qam add-member
 : >affected.log
 mise run --affected --jobs 1 build
 assert "sort affected.log" $'py/cli\npy/web'
+
+# An explicit global input still selects every project.
+cat <<'EOF2' >>mise.toml
+
+[task_config]
+global_inputs = ["uv.lock"]
+EOF2
+git commit -qam global-input
+sed -i 's/8\.1\.0/8.2.0/' uv.lock
+git commit -qam bump-pytest-again
+: >affected.log
+mise run --affected --jobs 1 build
+assert "sort affected.log" $'crates/app\ncrates/core\ncrates/other\npy/cli\npy/web'

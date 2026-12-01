@@ -941,6 +941,17 @@ impl WorkspaceProjectGraph {
         Ok(AffectedProjects { projects })
     }
 
+    /// Whether `path` matches the resolved `task_config.global_inputs`.
+    pub fn is_global_input(
+        &self,
+        workspace_root: &Path,
+        path: &Path,
+        resolved_global_inputs: &[String],
+    ) -> bool {
+        let matcher = build_source_matcher(workspace_root, workspace_root, resolved_global_inputs);
+        is_source(&matcher, &workspace_root.join(path))
+    }
+
     /// Asks workspace providers to attribute a changed lockfile to projects.
     pub fn affected_projects_for_lockfile(
         &self,

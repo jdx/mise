@@ -671,6 +671,10 @@ async fn get_affected_task_list(
             regular_paths.insert(path);
             continue;
         }
+        // An explicit global input still selects every project.
+        if graph.is_global_input(&workspace_root, &path, &global_inputs) {
+            regular_paths.insert(path.clone());
+        }
         for (before, after) in changes.file_versions(&git, &path)? {
             if let Some(projects) = graph.affected_projects_for_lockfile(
                 &providers,
