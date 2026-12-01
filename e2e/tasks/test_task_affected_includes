@@ -215,10 +215,11 @@ assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.project
   "cargo:app cargo:core cargo:deep cargo:other"
 
 # a config outside every project includes a file inside one, so every project inherits it
-printf 'include = ["../core/shared.toml"]\n' >crates/nested/mise.toml
+printf '[env]\nEXTRA = "1"\n' >crates/core/extra.toml
+printf 'include = ["../core/extra.toml"]\n' >crates/nested/mise.toml
 git add -A
 git commit -qm unowned-includes-owned
-echo '# bump' >>crates/core/shared.toml
+echo '# bump' >>crates/core/extra.toml
 git commit -qam bump-shared-unowned
 assert "mise run --affected --affected-json build 2>/dev/null | jq -r '[.projects[].id] | join(\" \")'" \
   "cargo:app cargo:core cargo:deep cargo:other"
