@@ -5,6 +5,7 @@ local util = {}
 
 local metadata_url = "https://raw.githubusercontent.com/datacharmer/dbdeployer/master/downloads/tarball_list.json"
 local downloads_url = "https://dev.mysql.com/downloads/mysql/"
+local archives_url = "https://downloads.mysql.com/archives/community/"
 
 local function shell_quote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
@@ -94,12 +95,12 @@ local function fetch_records()
   return decoded.Tarballs
 end
 
-local function fetch_downloads(series)
-  local url = downloads_url
-  if series then
-    local os = target_os() == "Darwin" and "33" or "2"
-    url = url .. "?version=" .. series .. "&os=" .. os
-  end
+-- The OS filter shared by the downloads and archives pages.
+local function os_query()
+  return "&os=" .. (target_os() == "Darwin" and "33" or "2")
+end
+
+local function fetch_page(url)
   -- MySQL's download page rejects generic HTTP client user agents.
   local resp, err = http_get({
     url = url,
@@ -120,7 +121,14 @@ local function fetch_downloads(series)
   end
 
   local reason = resp and ("status " .. resp.status_code) or tostring(err)
-  return nil, "failed to fetch MySQL downloads: " .. reason
+  return nil, "failed to fetch " .. url .. ": " .. reason
+end
+
+local function fetch_downloads(series)
+  if series then
+    return fetch_page(downloads_url .. "?version=" .. series .. os_query())
+  end
+  return fetch_page(downloads_url)
 end
 
 local function current_versions()
@@ -130,7 +138,9 @@ local function current_versions()
   if not body then
     return versions
   end
-  for version in body:gmatch(">%s*(%d+%.%d+%.%d+)%s*[^<]*</option>") do
+  -- Respins carry a fourth component ("8.4.13.1 LTS"); keep it, since the
+  -- respin replaces the three-part tarballs on the downloads page.
+  for version in body:gmatch(">%s*(%d+%.%d+%.%d+%.?%d*)%s*[^<]*</option>") do
     if not seen[version] then
       seen[version] = true
       table.insert(versions, version)
@@ -139,7 +149,21 @@ local function current_versions()
   return versions
 end
 
-local function current_record(version)
+-- Finds this platform's full tarball for exactly `version` on a downloads or
+-- archives page. Versions may have a fourth component (respins such as
+-- 8.4.13.1), so the version in each file name is compared whole: 8.4.13 must
+-- not pick up mysql-8.4.13.1-*.
+local function find_tarball(body, version)
+  local arch = target_arch() == "arm64" and (target_os() == "Darwin" and "arm64" or "aarch64") or "x86_64"
+  for candidate, listed in body:gmatch("%((mysql%-(%d+%.%d+%.%d+%.?%d*)%-[^%)]+%.tar%.[gx]z)%)") do
+    if listed == version and candidate:find(arch, 1, true) and not candidate:find("minimal", 1, true) then
+      return candidate
+    end
+  end
+  return nil
+end
+
+local function official_record(version)
   local series = version:match("^(%d+%.%d+)")
   if not series then
     return nil
@@ -149,29 +173,24 @@ local function current_record(version)
   if not body then
     error(err)
   end
-  local arch = target_arch() == "arm64" and (target_os() == "Darwin" and "arm64" or "aarch64") or "x86_64"
-  local prefix = "mysql-" .. version .. "-"
-  local filename
-  for candidate in body:gmatch("%((mysql%-%d+%.%d+%.%d+%-[^%)]+%.tar%.[gx]z)%)") do
-    if
-      candidate:sub(1, #prefix) == prefix
-      and candidate:find(arch, 1, true)
-      and not candidate:find("minimal", 1, true)
-    then
-      filename = candidate
-      break
-    end
-  end
-  if not filename then
-    return nil
+  local filename = find_tarball(body, version)
+  if filename then
+    return { version = version, filename = filename, series = series, official = true }
   end
 
-  return {
-    version = version,
-    filename = filename,
-    series = series,
-    official = true,
-  }
+  -- The downloads page shows only the newest release of each series, so a
+  -- release drops off it once the next one (or a respin of it) ships. The
+  -- archives page keeps it. Asked for a version it does not have, that page
+  -- shows the newest release instead, which find_tarball rejects.
+  body, err = fetch_page(archives_url .. "?version=" .. version .. os_query())
+  if not body then
+    error(err)
+  end
+  filename = find_tarball(body, version)
+  if filename then
+    return { version = version, filename = filename, series = series, official = true, archived = true }
+  end
+  return nil
 end
 
 local function mysql_records()
@@ -240,7 +259,7 @@ function util.record_for_version(version)
     -- No archive for this architecture: do not hand back one that cannot run.
   end
 
-  local record = current_record(version)
+  local record = official_record(version)
   if record then
     return record
   end
@@ -248,6 +267,9 @@ function util.record_for_version(version)
 end
 
 function util.download_url(record)
+  if record.archived then
+    return "https://cdn.mysql.com/archives/mysql-" .. record.series .. "/" .. record.filename
+  end
   if record.official then
     return "https://cdn.mysql.com/Downloads/MySQL-" .. record.series .. "/" .. record.filename
   end

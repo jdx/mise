@@ -1,5 +1,40 @@
 # Changelog
 
+## [2026.12.0](https://github.com/jdx/mise/releases/tag/v2026.12.0) - 2026-12-01
+
+### 🚀 Features
+
+- **(audit)** rate advisories from CVSS v4 vectors and include CVSS in JSON by @jdx in [#16273](https://github.com/jdx/mise/pull/16273)
+- **(task)** run inline scripts in parallel with { parallel = [...] } by @jdx in [#16279](https://github.com/jdx/mise/pull/16279)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** run pull mode's macOS host checks for the --user account by @jdx in [#16269](https://github.com/jdx/mise/pull/16269)
+- **(http)** retry downloads that GitHub answers with nonstandard status 618 by @jdx in [#16283](https://github.com/jdx/mise/pull/16283)
+- **(install)** keep the real install error when lockfiles are preserved by @jdx in [#16290](https://github.com/jdx/mise/pull/16290)
+- **(self-update)** retry release downloads that GitHub answers with status 618 by @jdx in [#16294](https://github.com/jdx/mise/pull/16294)
+- **(shim)** keep Windows native shims alive through Ctrl-C by @jdx in [#16271](https://github.com/jdx/mise/pull/16271)
+- **(task)** run imported workspace scripts with their project's [env] from anywhere by @jdx in [#16278](https://github.com/jdx/mise/pull/16278)
+- **(task)** keep the calling project's [env] out of another project's task by @jdx in [#16280](https://github.com/jdx/mise/pull/16280)
+
+### 🧪 Testing
+
+- keep the compiled sleep's directory on macOS so syspolicyd can finish examining it by @jdx in [#16281](https://github.com/jdx/mise/pull/16281)
+
+### 📦️ Dependency Updates
+
+- drop stale cargo-deny ignores and the decmpfs renovate hold by @jdx in [#16267](https://github.com/jdx/mise/pull/16267)
+- update rust crate clx to v3.0.6 by @renovate[bot] in [#16291](https://github.com/jdx/mise/pull/16291)
+
+### Chore
+
+- load hk config from hk: modules and bump hk to 2.15.0 by @jdx in [#16282](https://github.com/jdx/mise/pull/16282)
+- remove deprecations due in 2026.12.0 by @jdx in [#16293](https://github.com/jdx/mise/pull/16293)
+
+### Ci
+
+- run the daily advisory check with the cargo-deny in mise.lock by @jdx in [#16277](https://github.com/jdx/mise/pull/16277)
+
 ## [2026.11.16](https://github.com/jdx/mise/releases/tag/v2026.11.16) - 2026-11-30
 
 ### 🚀 Features
