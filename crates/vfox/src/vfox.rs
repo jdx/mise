@@ -72,6 +72,11 @@ pub struct Vfox {
     /// `sha512`). Set by the caller in locked mode from the lockfile, so an artifact
     /// that differs from the locked one fails even when the plugin supplies no checksum.
     pub locked_checksum: Option<String>,
+    /// Set by the caller in locked mode when the lockfile records no URL for this
+    /// platform. A plugin whose PreInstall returns no URL then installs as usual
+    /// (the locked version is all there is to pin), but one that returns a URL
+    /// fails, since the lockfile does not pin that download.
+    pub locked_without_url: bool,
     /// Optional environment to set on plugins before executing backend hooks.
     /// When set, `plugin.set_cmd_env()` is called so Lua `cmd.exec()` uses this env
     /// instead of inheriting the process environment. This allows dependency tools'
@@ -147,6 +152,7 @@ impl std::fmt::Debug for Vfox {
             .field("download_dir", &self.download_dir)
             .field("skip_verification", &self.skip_verification)
             .field("locked_checksum", &self.locked_checksum)
+            .field("locked_without_url", &self.locked_without_url)
             .field("cmd_env", &self.cmd_env)
             .field("hook_dependencies", &self.hook_dependencies)
             .field("github_token", &self.github_token.as_deref().map(|_| "***"))
@@ -457,6 +463,7 @@ impl Default for Vfox {
             install_dir: home().join(".version-fox/installs"),
             skip_verification: false,
             locked_checksum: None,
+            locked_without_url: false,
             cmd_env: None,
             hook_dependencies: None,
             detach_cmds: false,

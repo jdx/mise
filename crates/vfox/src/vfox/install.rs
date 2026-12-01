@@ -54,6 +54,13 @@ impl Vfox {
                 "the lockfile records checksum {locked} for {sdk}@{version}, but the plugin's PreInstall returned no URL, so there is nothing to check it against; if the plugin no longer downloads this version, remove the checksum from its entry in mise.lock"
             )));
         }
+        if let Some(url) = &pre_install.url
+            && self.locked_without_url
+        {
+            return Err(crate::VfoxError::Error(format!(
+                "No lockfile URL found for {sdk}@{version}, but the plugin's PreInstall returns {url} (--locked mode)\nhint: Run `mise lock` to record the URL, or disable locked mode"
+            )));
+        }
         if pre_install.url.is_some() {
             let metadata = sdk.get_metadata()?;
             if !metadata.downloads {
