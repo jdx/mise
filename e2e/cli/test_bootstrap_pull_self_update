@@ -158,8 +158,8 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 
 # an update that fails after replacing the executable still leaves the
-# commit to apply with it, and that apply runs the pinned executable even
-# when self-update has been turned off since
+# commit to apply with it, and that apply, forced here, runs the pinned
+# executable even when self-update has been turned off since
 echo 4.0.0 >~/next-version
 touch ~/self-update-fail-after-swap
 check_due
@@ -168,7 +168,7 @@ assert_fail "$pull_run" "updating mise failed"
 assert_contains "cat '$dir/state.json'" "reapply_pending"
 rm ~/self-update-fail-after-swap ~/self-update-calls ~/mise-calls
 assert_succeed "$install --no-self-update"
-assert_succeed "$pull_run"
+assert_succeed "mise bootstrap pull run --dir '$dir' --force"
 assert "cat ~/pull-out" "v1"
 assert "cat ~/mise-calls" "bootstrap --yes"
 assert_fail "test -e ~/self-update-calls"
@@ -190,6 +190,25 @@ assert "cat ~/pull-out" "v1"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "unknown"'
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 rm ~/probe-fail-5.0.0
+
+# a check that succeeds ends the count of the one that failed before it, so
+# an apply with the new mise that fails is retried at once, not backed off
+touch ~/self-update-fail
+check_due
+assert_fail "$pull_run" "updating mise failed"
+rm ~/self-update-fail ~/pull-out
+echo 6.0.0 >~/next-version
+touch ~/apply-fail
+assert_fail "$pull_run" "mise bootstrap failed"
+assert_contains "$bin --version" "6.0.0"
+assert_fail "$pull_run" "mise bootstrap failed"
+assert_succeed "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
+rm ~/apply-fail
+perl -pi -e 's/"retry_after": \d+/"retry_after": 1/' "$dir/state.json"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "6.0.0"'
 
 # a failed update fails the run, is retried on the next one, then backs off
 touch ~/self-update-fail

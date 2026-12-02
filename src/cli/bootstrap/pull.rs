@@ -12,8 +12,8 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde_json::json;
 
 use crate::system::pull::{
-    self, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin, RunRecord,
-    SelfUpdateCheck, State,
+    self, ApplyRecord, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin,
+    RunRecord, SelfUpdateCheck, State,
 };
 
 /// Keep this host converged with a configuration repository, as root
@@ -212,6 +212,12 @@ struct BootstrapPullRun {
 }
 
 /// Show the pinned repository, the applied commit, the last run and the last error
+///
+/// Needs no root. `last apply` describes the last run that started the
+/// bootstrap: whether it applied or failed, how long it took, the mise
+/// version that ran it and the one `--self-update` replaced, and the
+/// resource counts the bootstrap recorded. The bootstrap's output stays in
+/// the root-only `pull.log`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1325,8 +1331,10 @@ impl BootstrapPullRun {
         let mut self_update = pin.self_update;
         // whether the bootstrap runs the pinned executable rather than this
         // one: a self-update replaces it, and an apply after a scheduled
-        // update must run the mise it installed
-        let mut pinned_exe = pin.self_update;
+        // update must run the mise it installed, on every path: a forced
+        // apply, a new commit, or a changed pin too, even if `install` has
+        // turned self-update off since the update
+        let mut pinned_exe = pin.self_update || state.reapply_pending.is_some();
         let principal = match decision {
             Decision::UpToDate => {
                 repair_last_applied(paths, state, &commit).map_err(rejected)?;
@@ -1399,8 +1407,39 @@ impl BootstrapPullRun {
             commit: Some(commit.clone()),
             error,
         };
-        let applied = pull::check_out(paths, &commit)
-            .and_then(|()| run_bootstrap(pin, paths, log, self_update, pinned_exe));
+        let apply_started = pull::now_secs();
+        let version_before = bootstrap_mise_version(pin, pinned_exe);
+        let run_id = format!("{}-{}", std::process::id(), apply_nanos());
+        let mut spawned = false;
+        let applied = pull::check_out(paths, &commit).and_then(|()| {
+            run_bootstrap(
+                pin,
+                paths,
+                log,
+                Bootstrap {
+                    self_update,
+                    pinned_exe,
+                    run_id: &run_id,
+                    spawned: &mut spawned,
+                },
+            )
+        });
+        // a bootstrap that never started did nothing, so the last one that
+        // did stays; the setup failure is the run's error
+        let mut applied_version = None;
+        if spawned {
+            let apply = apply_record(
+                pin,
+                pinned_exe,
+                &commit,
+                apply_started,
+                version_before,
+                applied.as_ref().ok().map(|()| run_id.as_str()),
+                log,
+            );
+            applied_version = apply.mise_version.clone();
+            state.last_apply = Some(apply);
+        }
         if let Err(error) = applied {
             // counted from when the bootstrap stopped, not from when the run began
             state.record_failure(&commit, pin.interval(), pull::now_secs());
@@ -1430,7 +1469,7 @@ impl BootstrapPullRun {
             &commit,
             principal,
             pull::rfc3339(pull::now_secs()),
-            applied_mise_version(pin, pinned_exe),
+            applied_version,
         );
         // kept first, so a run after a failed write can still repair it
         state.good_record = Some(record.clone());
@@ -1444,7 +1483,7 @@ fn last_applied(
     commit: &str,
     signer: String,
     applied_at: String,
-    mise_version: String,
+    mise_version: Option<String>,
 ) -> LastApplied {
     LastApplied {
         format: 1,
@@ -1456,23 +1495,26 @@ fn last_applied(
         env: pin.env.clone(),
         user: pin.user.clone(),
         applied_at,
-        mise_version,
+        // the mise that applied, which a self-update may have replaced. A
+        // pinned executable whose version cannot be read is `unknown`, never
+        // this process's version, which did not apply the commit
+        mise_version: mise_version.unwrap_or_else(|| "unknown".to_string()),
         hostname: pull::hostname(),
     }
 }
 
-/// The version of the mise that ran the bootstrap: the pinned executable,
-/// which may be newer than this process, when the bootstrap ran it. A
-/// version that cannot be read is recorded as `unknown`, never as this
-/// process's version, which did not apply the commit.
-fn applied_mise_version(pin: &Pin, pinned_exe: bool) -> String {
+/// The version of the mise that runs the bootstrap: this one, or the pinned
+/// executable, which may be newer, when the bootstrap runs it. `None` when
+/// the pinned executable's version cannot be read, which is never this
+/// process's version, since this process did not apply the commit.
+fn bootstrap_mise_version(pin: &Pin, pinned_exe: bool) -> Option<String> {
     if !pinned_exe {
-        return env!("CARGO_PKG_VERSION").to_string();
+        return Some(env!("CARGO_PKG_VERSION").to_string());
     }
-    version_of(&pin.mise_bin).unwrap_or_else(|_| "unknown".to_string())
+    version_of(&pin.mise_bin).ok()
 }
 
-/// What `mise --version` reports for `bin`: its first word.
+/// What `mise --version` reports for `bin`.
 fn version_of(bin: &Path) -> Result<String> {
     let output = Command::new(bin)
         .arg("--version")
@@ -1480,9 +1522,8 @@ fn version_of(bin: &Path) -> Result<String> {
         .stderr(Stdio::null())
         .output()
         .wrap_err_with(|| format!("running {} --version", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match stdout.split_whitespace().next() {
-        Some(version) if output.status.success() => Ok(version.to_string()),
+    match pull::parse_version_output(&String::from_utf8_lossy(&output.stdout)) {
+        Some(version) if output.status.success() => Ok(version),
         _ => bail!("{} --version failed with {}", bin.display(), output.status),
     }
 }
@@ -1514,7 +1555,7 @@ fn scheduled_self_update(
         let mut command = Command::new(&pin.mise_bin);
         command.args(["self-update", "--yes"]);
         in_checkout(&mut command, pin, &checkout);
-        let ran = run_logged(command, paths, log, "mise self-update");
+        let ran = run_logged(command, paths, log, "mise self-update", &mut false);
         // An update that failed can still have replaced the executable, and
         // one that succeeded may leave a version that cannot be read: unless
         // the executable is known to be unchanged, the commit must apply
@@ -1536,10 +1577,11 @@ fn scheduled_self_update(
     match updated {
         Ok(updated) => {
             state.self_update_checked_at = Some(pull::now_secs());
-            // an update that failed before is over. A pending apply of the
-            // commit never reaches a check: only the apply succeeding
-            // clears it
-            if !updated && state.failed_commit.as_deref() == Some(commit) {
+            // an update that failed before is over, whether or not this one
+            // changed mise, so an apply with a new mise that fails starts
+            // its own count. `reapply_pending` stays: only the apply
+            // succeeding clears it
+            if state.failed_commit.as_deref() == Some(commit) {
                 state.failed_commit = None;
                 state.failures = 0;
                 state.retry_after = None;
@@ -1558,6 +1600,62 @@ fn scheduled_self_update(
     }
 }
 
+/// What the bootstrap a run started did, for `status`: how long it took,
+/// which mise ran it and whether a self-update changed that, and, when it
+/// finished, the resource counts from the record it wrote. Never its output.
+/// `succeeded` is the run ID of a bootstrap that finished, whose record
+/// holds the resource counts; `None` for one that failed.
+fn apply_record(
+    pin: &Pin,
+    pinned_exe: bool,
+    commit: &str,
+    started: u64,
+    version_before: Option<String>,
+    succeeded: Option<&str>,
+    log: &mut RunLog,
+) -> ApplyRecord {
+    let finished = pull::now_secs();
+    let mise_version = if pinned_exe {
+        bootstrap_mise_version(pin, pinned_exe)
+    } else {
+        version_before.clone()
+    };
+    let mise_updated_from = match (&version_before, &mise_version) {
+        (Some(before), Some(after)) if before != after => {
+            log.line(&format!("mise self-updated from {before} to {after}"));
+            Some(before.clone())
+        }
+        _ => None,
+    };
+    // only the record this run's bootstrap wrote: another bootstrap, by hand
+    // or from another pull directory, may have finished meanwhile
+    let steps = succeeded
+        .and_then(crate::system::last_applied::read_for_run)
+        .map(|record| record.steps)
+        .unwrap_or_default();
+    ApplyRecord {
+        started_at: pull::rfc3339(started),
+        finished_at: pull::rfc3339(finished),
+        outcome: if succeeded.is_some() {
+            Outcome::Applied
+        } else {
+            Outcome::Failed
+        },
+        commit: commit.to_string(),
+        mise_version,
+        mise_updated_from,
+        steps,
+    }
+}
+
+/// Nanoseconds since the epoch, to tell this run's bootstrap from others.
+fn apply_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+}
+
 /// Rewrites `last-applied.json` for the commit that is already applied when
 /// a crash or a deleted file left it missing or naming another commit. The
 /// record kept in the state says what that apply ran with, which the
@@ -1570,6 +1668,16 @@ fn repair_last_applied(paths: &Paths, state: &State, commit: &str) -> Result<()>
         Some(record) if record.commit == commit => record.save(paths),
         _ => Ok(()),
     }
+}
+
+/// How `run_bootstrap` runs the bootstrap.
+struct Bootstrap<'a> {
+    /// Pass `--self-update`.
+    self_update: bool,
+    /// Run the pinned executable rather than this one.
+    pinned_exe: bool,
+    run_id: &'a str,
+    spawned: &'a mut bool,
 }
 
 struct RunFailure {
@@ -1585,13 +1693,17 @@ struct RunFailure {
 /// With a `user` pinned, the bootstrap acts for that account: it sees the
 /// account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, finds a `sudo` first on
 /// `PATH` that keeps them, and applies the account's parts as the account.
-fn run_bootstrap(
-    pin: &Pin,
-    paths: &Paths,
-    log: &mut RunLog,
-    self_update: bool,
-    pinned_exe: bool,
-) -> Result<()> {
+///
+/// `how` says whether it self-updates and which executable runs it, the run
+/// ID that goes into the record the bootstrap writes, and the flag set once
+/// the bootstrap has started.
+fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, how: Bootstrap<'_>) -> Result<()> {
+    let Bootstrap {
+        self_update,
+        pinned_exe,
+        run_id,
+        spawned,
+    } = how;
     let checkout = dunce::canonicalize(paths.checkout())?;
     // a self-update replaces the executable it runs, which must be the one
     // the service runs, even when someone runs `pull run` with another mise.
@@ -1628,7 +1740,8 @@ fn run_bootstrap(
         log.line(&format!("acting for {name} (uid {})", user.uid));
     }
     in_checkout(&mut command, pin, &checkout);
-    run_logged(command, paths, log, "mise bootstrap")?;
+    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
+    run_logged(command, paths, log, "mise bootstrap", spawned)?;
     log.line("bootstrap finished");
     Ok(())
 }
@@ -1647,8 +1760,15 @@ fn in_checkout(command: &mut Command, pin: &Pin, checkout: &Path) {
 
 /// Runs a mise command for the run with nobody to answer a prompt: stdin is
 /// closed, the output goes to the log, and config search stops at the pull
-/// directory. The run's timeout stops it like the bootstrap.
-fn run_logged(mut command: Command, paths: &Paths, log: &RunLog, what: &str) -> Result<()> {
+/// directory. The run's timeout stops it like the bootstrap. `spawned` is set
+/// once the command has started.
+fn run_logged(
+    mut command: Command,
+    paths: &Paths,
+    log: &RunLog,
+    what: &str,
+    spawned: &mut bool,
+) -> Result<()> {
     // config search walks up from the canonical checkout, so the ceiling must
     // be canonical too: macOS's /var is a link to /private/var
     let ceiling = dunce::canonicalize(&paths.dir)?;
@@ -1671,6 +1791,7 @@ fn run_logged(mut command: Command, paths: &Paths, log: &RunLog, what: &str) -> 
     let mut child = command
         .spawn()
         .wrap_err_with(|| format!("running {what}"))?;
+    *spawned = true;
     BOOTSTRAP_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
     let status = child.wait().wrap_err_with(|| format!("running {what}"));
     BOOTSTRAP_PID.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1784,6 +1905,12 @@ impl BootstrapPullStatus {
                 ))
                 .unwrap_or_else(none)
         );
+        if let Some(apply) = &state.last_apply {
+            miseprintln!("last apply:  {}", apply.describe());
+            if let Some(steps) = apply.describe_steps() {
+                miseprintln!("changes:     {steps}");
+            }
+        }
         if let (Some(commit), Some(until)) = (&state.failed_commit, state.retry_after) {
             miseprintln!(
                 "retry:       {commit} failed {} time(s); next try after {}",

@@ -30,6 +30,10 @@ pub const SCHEMA: u32 = 1;
 pub const SOURCE_COMMIT_ENV: &str = "__MISE_BOOTSTRAP_SOURCE_COMMIT";
 pub const SOURCE_DIRTY_ENV: &str = "__MISE_BOOTSTRAP_SOURCE_DIRTY";
 pub const SOURCE_CONTROLLER_ENV: &str = "__MISE_BOOTSTRAP_SOURCE_CONTROLLER";
+/// An ID `mise bootstrap pull run` gives the bootstrap it starts, kept in the
+/// record so the run reads back its own bootstrap's record and not one that
+/// another bootstrap wrote meanwhile.
+pub const RUN_ID_ENV: &str = "__MISE_BOOTSTRAP_RUN_ID";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastApplied {
@@ -57,6 +61,9 @@ pub struct LastApplied {
     /// resource plan taken just before the run applied anything.
     #[serde(default)]
     pub steps: IndexMap<String, StepCounts>,
+    /// The [`RUN_ID_ENV`] of the run that started this bootstrap, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// The file this record was read from; not stored.
     #[serde(skip)]
     pub path: Option<PathBuf>,
@@ -368,6 +375,27 @@ pub fn try_read_latest() -> Result<Option<LastApplied>> {
     Ok(latest(records))
 }
 
+/// The run ID the starting run passed in [`RUN_ID_ENV`], if any.
+pub fn run_id_from_env() -> Option<String> {
+    std::env::var(RUN_ID_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// The record the bootstrap started with `run_id` wrote, from either
+/// location. `None` when neither holds it, for example because another
+/// bootstrap has written its own since.
+pub fn read_for_run(run_id: &str) -> Option<LastApplied> {
+    find_run(system_path().into_iter().chain([user_path()]), run_id)
+}
+
+fn find_run(paths: impl IntoIterator<Item = PathBuf>, run_id: &str) -> Option<LastApplied> {
+    paths
+        .into_iter()
+        .filter_map(|path| read(&path).ok().flatten())
+        .find(|record| record.run_id.as_deref() == Some(run_id))
+}
+
 fn latest(records: impl IntoIterator<Item = LastApplied>) -> Option<LastApplied> {
     records.into_iter().max_by_key(LastApplied::applied_at)
 }
@@ -521,6 +549,39 @@ mod tests {
         let parsed: LastApplied =
             serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         assert_eq!(parsed, record);
+    }
+
+    #[test]
+    fn finds_only_the_record_of_its_own_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.json");
+        let user = dir.path().join("user.json");
+        // a newer record from another bootstrap is not this run's
+        let mut other = record();
+        other.applied_at = "2026-11-28T11:00:00.000Z".to_string();
+        other.run_id = Some("other".to_string());
+        std::fs::write(&system, serde_json::to_string(&other).unwrap()).unwrap();
+        let mut mine = record();
+        mine.run_id = Some("mine".to_string());
+        std::fs::write(&user, serde_json::to_string(&mine).unwrap()).unwrap();
+        let paths = || {
+            [
+                system.clone(),
+                user.clone(),
+                dir.path().join("missing.json"),
+            ]
+        };
+        let found = find_run(paths(), "mine").unwrap();
+        assert_eq!(found.run_id.as_deref(), Some("mine"));
+        assert_eq!(found.path.as_deref(), Some(user.as_path()));
+        assert_eq!(find_run(paths(), "gone"), None);
+        // a record from a bootstrap no run started has no ID to match
+        assert!(
+            serde_json::to_value(record())
+                .unwrap()
+                .get("run_id")
+                .is_none()
+        );
     }
 
     #[test]
