@@ -1378,7 +1378,21 @@ impl BootstrapPullRun {
                 // verified now, as for `--force`: the signers may have changed
                 // since the commit applied
                 let reapply = decide(true);
-                let check = state.self_update_check(pin, &commit, pull::now_secs());
+                let mut check = state.self_update_check(pin, &commit, pull::now_secs());
+                // a run stopped after saving the re-apply but before the
+                // update replaced mise left the same mise: check again
+                // rather than apply with it and wait a whole interval. A
+                // version that cannot be read keeps the re-apply
+                if check == SelfUpdateCheck::Reapply
+                    && let Some(from) = &state.reapply_from
+                    && version_of(&pin.mise_bin).is_ok_and(|now| now == *from)
+                {
+                    log.line("the last mise update did not replace mise; checking again");
+                    state.reapply_pending = None;
+                    state.reapply_from = None;
+                    state.self_update_checked_at = None;
+                    check = state.self_update_check(pin, &commit, pull::now_secs());
+                }
                 if matches!(check, SelfUpdateCheck::Off | SelfUpdateCheck::NotDue) {
                     return Ok((Outcome::UpToDate, Some(commit)));
                 }
@@ -1502,6 +1516,7 @@ impl BootstrapPullRun {
         state.retry_after = None;
         state.last_error = None;
         state.reapply_pending = None;
+        state.reapply_from = None;
         if self_update {
             state.self_update_checked_at = Some(pull::now_secs());
         }
@@ -1605,6 +1620,7 @@ fn scheduled_self_update(
         // from this attempt, however it ends: a failure is retried on the
         // backoff, not because the check stays due
         state.reapply_pending = Some(commit.to_string());
+        state.reapply_from = Some(before.clone());
         state.self_update_checked_at = Some(pull::now_secs());
         state.save(paths)?;
         let ran = run_logged(command, paths, log, "mise self-update", &mut false);
@@ -1618,6 +1634,7 @@ fn scheduled_self_update(
         let changed = after.as_ref().map_or(true, |after| *after != before);
         if !changed {
             state.reapply_pending = None;
+            state.reapply_from = None;
         }
         if let Ok(after) = &after
             && changed

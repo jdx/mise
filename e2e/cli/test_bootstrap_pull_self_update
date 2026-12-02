@@ -42,6 +42,11 @@ case "\$1" in
       echo "no release for you" >&2
       exit 1
     fi
+    # a run stopped before the update replaced mise
+    if [[ -e "\$HOME/self-update-kill-before-swap" ]]; then
+      kill -9 "\$PPID"
+      exit 1
+    fi
     if [[ -f "\$HOME/next-version" && \$(cat "\$HOME/next-version") != "\$version" ]]; then
       sed "s/^version=.*/version=\$(cat "\$HOME/next-version")/" "\$0" >"\$0.tmp"
       chmod +x "\$0.tmp"
@@ -226,6 +231,24 @@ assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 rm ~/self-update-calls
 assert_succeed "$pull_run"
 assert_fail "test -e ~/self-update-calls"
+
+# a run stopped before the update replaced mise leaves the same mise: the
+# next run checks again instead of applying with it
+echo 5.6.0 >~/next-version
+touch ~/self-update-kill-before-swap
+check_due
+rm ~/pull-out
+assert_fail "$pull_run"
+rm ~/self-update-kill-before-swap ~/self-update-calls
+assert_contains "$bin --version" "5.5.0"
+assert_contains "cat '$dir/state.json'" "reapply_pending"
+assert_succeed "$pull_run"
+assert "cat ~/self-update-calls" "self-update"
+assert_contains "cat '$dir/pull.log'" "did not replace mise; checking again"
+assert_contains "$bin --version" "5.6.0"
+assert "cat ~/pull-out" "v1"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "5.6.0"'
+assert_not_contains "cat '$dir/state.json'" "reapply_"
 
 # a check that succeeds ends the count of the one that failed before it, so
 # an apply with the new mise that fails is retried at once, not backed off

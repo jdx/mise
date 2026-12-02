@@ -510,6 +510,12 @@ pub struct State {
     /// the next check finds no newer release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reapply_pending: Option<String>,
+    /// The pinned mise's version before the update that set
+    /// `reapply_pending`. A run that finds it unchanged knows the update
+    /// never replaced mise, as when the run stopped before the swap, and
+    /// checks again rather than applying with the same mise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reapply_from: Option<String>,
 }
 
 impl State {
