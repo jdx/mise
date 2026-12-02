@@ -306,6 +306,35 @@ If `git --version` works in your shell but this prints
 `'git' is not recognized as an internal or external command`, `PATH` is over
 the limit.
 
+### Kernel memory grows when mise runs inside an MSIX app {#msix-kernel-memory}
+
+Windows leaks nonpaged pool (tag `NtFC`) each time a process started by a
+packaged (MSIX) app, such as a command run by the Claude desktop app, goes
+through a junction or symlink under `%LOCALAPPDATA%`. Only a reboot frees it.
+The leak [is in Windows](https://github.com/anthropics/claude-code/issues/96870),
+and mise's default data directory is `%LOCALAPPDATA%\mise`.
+
+When mise runs inside a package with its installs under `%LOCALAPPDATA%`, it
+puts concrete version directories such as `installs\gh\2.80.0` on `PATH`
+instead of links such as `installs\gh\latest`. A path that something saves from
+there, such as a virtual environment's interpreter, stops working once that
+version is removed.
+
+That does not keep mise or the tools it runs away from every link. To avoid the
+leak, move the data directory out of `AppData`, reinstall your tools, and
+replace the old `shims` directory on your user `Path` with the new one:
+
+```powershell
+setx MISE_DATA_DIR "$env:USERPROFILE\.local\share\mise"
+```
+
+Then, in a new terminal:
+
+```powershell
+mise install
+mise reshim
+```
+
 ### An editor reports `spawn EINVAL` {#vscode-for-windows-extension-with-error-spawn-einval}
 
 An editor extension that starts a `.cmd` shim directly fails with
