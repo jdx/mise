@@ -1414,3 +1414,41 @@ fn a_new_folder_is_claimed_after_the_staging_root_is_cleared() {
 
     slot.take().unwrap().remove();
 }
+
+// Installs of the same URL share its staged download. One install that has
+// finished with it must not take it away while another still reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_linked_downloads_of_one_url_all_land() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    let client = Client::new(Duration::from_secs(5), ClientKind::Http).unwrap();
+    for round in 0..300 {
+        // Without a validator nothing is stored and each install places the
+        // staged file itself; with one, the staged file is moved into the store.
+        let (response, body): (&'static str, &[u8]) = if round % 2 == 0 {
+            (ok_response(), b"OK")
+        } else {
+            (cacheable_download_response(), b"hello")
+        };
+        let (port, _count) = spawn_canned_server(vec![response; 3]).await;
+        let url = format!("http://127.0.0.1:{port}/artifact.bin");
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let results = futures_util::future::join_all(dirs.iter().map(|dir| {
+            let dest = dir.path().join("artifact.bin");
+            let (client, url) = (&client, &url);
+            async move {
+                client
+                    .download_file_linked(url, &dest, &HeaderMap::new(), None, None)
+                    .await
+                    .map(|_| std::fs::read(&dest).unwrap())
+            }
+        }))
+        .await;
+        for result in results {
+            assert_eq!(result.unwrap(), body, "round {round}");
+        }
+    }
+
+    *cas::TEST_ROOT.lock().unwrap() = None;
+}
