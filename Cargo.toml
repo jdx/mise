@@ -128,7 +128,7 @@ color-eyre = { version = "0.6", default-features = false, features = [
 ] }
 color-print = "0.3"
 comfy-table = "8"
-confique = { version = "0.4", default-features = false }
+confique = { version = "0.5", default-features = false }
 console = "0.16"
 contracts = "0.6"
 cvss = "3"
@@ -334,7 +334,7 @@ toml = "1"
 [dev-dependencies]
 aube-store = "2"
 insta = { version = "1", features = ["filters", "json"] }
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.63", default-features = false }
 mockito = "1"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
   "testing",
