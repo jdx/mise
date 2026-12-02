@@ -5218,6 +5218,32 @@ packages:
     }
 
     #[test]
+    fn embedded_aube_store_drops_stream_files_an_interrupted_install_left() {
+        // An install killed mid-extraction leaves `.aube-stream-*` behind. aube
+        // sweeps them when a writer opens the store and nothing else holds it,
+        // so mise relies on that for the store it hands aube.
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let files = store_dir.join("v1").join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let abandoned = files.join(format!("{}dead", aube_store::STREAM_TEMP_PREFIX));
+        let cas_file = files.join("ab-content");
+        std::fs::write(&abandoned, b"partial").unwrap();
+        std::fs::write(&cas_file, b"content").unwrap();
+
+        let store = aube_store::Store::with_dirs(files, tmp.path().join("cache"));
+        store.prepare_for_write().unwrap();
+
+        assert!(!abandoned.exists());
+        assert!(cas_file.exists());
+        // The layout mise configures is the one aube sweeps.
+        assert_eq!(
+            NPMBackend::aube_embed_install_overrides().store_dir,
+            Some(crate::dirs::CACHE.join("npm").join("aube").join("store"))
+        );
+    }
+
+    #[test]
     fn embedded_aube_uses_mise_owned_cache_and_store() {
         let overrides = NPMBackend::aube_embed_install_overrides();
         let root = crate::dirs::CACHE.join("npm").join("aube");

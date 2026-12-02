@@ -59,7 +59,7 @@ include = [
   "/vendor/aqua-registry/registry.yml",
 ]
 build = "build.rs"
-rust-version = "1.95"
+rust-version = "1.97"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -332,6 +332,7 @@ serde-saphyr = "2"
 toml = "1"
 
 [dev-dependencies]
+aube-store = "2"
 insta = { version = "1", features = ["filters", "json"] }
 jsonschema = { version = "0.61", default-features = false }
 mockito = "1"
