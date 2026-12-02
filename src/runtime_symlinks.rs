@@ -15,6 +15,7 @@ use crate::{dirs, env, file};
 use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 use versions::Versioning;
 
 /// Rebuild runtime links for the toolset. `changed` holds the paths this command
@@ -120,7 +121,18 @@ fn run_all_rebuilds<T>(
 /// what its owner sees (an install linking into a home only the owner can read),
 /// and that is no reason to elevate and rewrite it, or to fail the command.
 fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
-    !writable_by_us(installs_dir) && !changed.iter().any(|path| path.starts_with(installs_dir))
+    !writable_by_us(installs_dir) && !any_within(changed, installs_dir)
+}
+
+/// Whether one of `paths` is in `dir`. The two may spell a configured root
+/// differently (`..` is cleaned from `--system` and `--shared` destinations).
+fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
+    let clean = |p: &Path| {
+        p.absolutize()
+            .map_or_else(|_| p.to_path_buf(), |p| p.into_owned())
+    };
+    let dir = clean(dir);
+    paths.iter().any(|path| clean(path).starts_with(&dir))
 }
 
 /// All install directories to consider for a backend: the backend's primary
@@ -680,6 +692,7 @@ fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
             missing.push(path);
         } else if crate::install_layout::resolver::is_compat_link_shape(&path)
             && crate::install_layout::resolver::link_target(&path).is_none()
+            && !crate::install_layout::resolver::link_target_hidden(&path)
         {
             // A version link into the identity layout whose installation is gone.
             missing.push(path);
@@ -750,6 +763,44 @@ mod tests {
     fn interrupted_install(backend: &Arc<dyn Backend>, v: &str) -> Result<InterruptedInstall> {
         install_state::mark_incomplete(backend.ba(), v)?;
         Ok(InterruptedInstall(backend.ba().clone(), v.to_string()))
+    }
+
+    #[test]
+    fn any_within_ignores_how_a_root_is_spelled() {
+        let paths = [PathBuf::from("/opt/mise/installs/rust")];
+        assert!(any_within(
+            &paths,
+            Path::new("/opt/other/../mise/installs/rust")
+        ));
+        assert!(!any_within(&paths, Path::new("/opt/mise/installs/ruby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_symlinks_in_dir_keeps_links_to_installations_it_may_not_see() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let tool_dir = root.path().join("tool");
+        let home = root.path().join("home");
+        fs::create_dir_all(&tool_dir)?;
+        fs::create_dir_all(home.join("install"))?;
+        make_symlink_or_file(&home.join("install"), &root.path().join("tool-abcdefgh"))?;
+        let slot = tool_dir.join("1.0.0");
+        make_symlink_or_file(Path::new("../tool-abcdefgh"), &slot)?;
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000))?;
+        // Root can look anyway.
+        let hidden = home.join("install").try_exists().is_err();
+        let missing = missing_symlinks_in_dir(&tool_dir);
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755))?;
+        if hidden {
+            assert_eq!(missing?, Vec::<PathBuf>::new());
+        }
+
+        fs::remove_dir(home.join("install"))?;
+        assert_eq!(missing_symlinks_in_dir(&tool_dir)?, vec![slot]);
+        Ok(())
     }
 
     #[test]

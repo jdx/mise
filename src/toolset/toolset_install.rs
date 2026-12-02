@@ -461,6 +461,13 @@ impl Toolset {
             .filter(|tv| tv.install_satisfied != Some(true))
             .map(InstalledToolInfo::from)
             .collect();
+        // What this batch did install, whose links the rebuild after a failure
+        // may repair even in a dir this user cannot write.
+        let installed_paths = installed
+            .iter()
+            .filter(|tv| tv.install_satisfied != Some(true))
+            .map(ToolVersion::install_path)
+            .collect_vec();
         let failed_backends = attempted_failures
             .iter()
             .filter_map(|tr| tr.backend().ok())
@@ -499,8 +506,13 @@ impl Toolset {
                 debug!("error resolving versions after install: {err:#}");
             }
             if !failed_backends.is_empty()
-                && let Err(err) =
-                    runtime_symlinks::rebuild_for_backends(config, self, failed_backends, &[]).await
+                && let Err(err) = runtime_symlinks::rebuild_for_backends(
+                    config,
+                    self,
+                    failed_backends,
+                    &installed_paths,
+                )
+                .await
             {
                 warn!("failed to restore runtime symlinks after install failure: {err:#}");
             }
@@ -515,8 +527,13 @@ impl Toolset {
                 debug!("error resolving versions after install: {err:#}");
             }
             if !failed_backends.is_empty()
-                && let Err(err) =
-                    runtime_symlinks::rebuild_for_backends(config, self, failed_backends, &[]).await
+                && let Err(err) = runtime_symlinks::rebuild_for_backends(
+                    config,
+                    self,
+                    failed_backends,
+                    &installed_paths,
+                )
+                .await
             {
                 warn!("failed to restore runtime symlinks after install failure: {err:#}");
             }
