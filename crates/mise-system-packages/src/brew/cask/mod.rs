@@ -2009,7 +2009,9 @@ fn install_app_in(
         });
     }
 
-    ditto(&source, &caskroom_app)?;
+    // The bundle is copied once, from the extracted artifact straight into the
+    // appdir stage. The Caskroom entry is only ever a symlink to the installed
+    // app, so a full intermediate copy there would be written and deleted again.
     // Suffix hashes stay derived from the logical path so temporary and backup
     // names are stable across runs.
     let name_hash = mise_util::hash::hash_to_str(&logical_target.display().to_string());
@@ -2019,7 +2021,7 @@ fn install_app_in(
     let stage_name = std::ffi::OsString::from(format!(".mise-tmp-{name_hash}"));
     remove_all_at(&parent.fd, &stage_name)?;
     let stage = create_stage_dir_at(&parent.fd, &stage_name)?;
-    ditto_into(&caskroom_app, &stage, &name)?;
+    ditto_into(&source, &stage, &name)?;
     if defer_if_running && app_is_running(&logical_target) {
         remove_all_at(&parent.fd, &stage_name)?;
         file::remove_all(&caskroom_app)?;
@@ -2373,9 +2375,16 @@ fn replace_caskroom_app_with_symlink(caskroom_app: &Path, target: &Path) -> Resu
     let suffix = mise_util::hash::hash_to_str(&caskroom_app.display().to_string());
     let staged_link = caskroom_app.with_extension(format!("mise-link-{suffix}"));
     let staged_copy = caskroom_app.with_extension(format!("mise-copy-{suffix}"));
+    // The copy that used to be made here created this directory.
+    file::create_dir_all(caskroom_app.parent().unwrap_or(Path::new(".")))?;
     file::remove_all(&staged_link)?;
     file::remove_all(&staged_copy)?;
     file::make_symlink(target, &staged_link)?;
+    if caskroom_app.symlink_metadata().is_err() {
+        // Nothing to replace: the app was copied straight into the appdir.
+        return file::rename(&staged_link, caskroom_app)
+            .wrap_err("failed to link Caskroom app to the installed app");
+    }
     file::rename(caskroom_app, &staged_copy)?;
     if let Err(err) = file::rename(&staged_link, caskroom_app) {
         let _ = file::rename(&staged_copy, caskroom_app);
@@ -3763,6 +3772,7 @@ fn rename_trusted_generic_target(from: &Path, to: &Path, expected_parent: &Path)
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ditto(from: &Path, to: &Path) -> Result<()> {
     let status = std::process::Command::new("ditto")
         .arg(from)
