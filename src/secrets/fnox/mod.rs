@@ -710,6 +710,7 @@ fn catalog(doc: wire::DescribeDocument, home: &Path) -> Catalog {
             .collect(),
         tool_version: strip_control(&doc.fnox_version),
         cache: doc.daemon_enabled,
+        cache_socket: doc.daemon_socket,
     }
 }
 
@@ -816,6 +817,23 @@ mod tests {
         let unknown = &c.entries[&SecretName::new("NEW_MODE").unwrap()];
         assert_eq!(unknown.mode, Some(InjectMode::Never));
         assert!(!unknown.injectable);
+    }
+
+    #[test]
+    fn the_daemon_address_is_read_when_fnox_reports_one() {
+        let socket = |doc: &str| {
+            interpret(true, "exit status: 0", doc.as_bytes(), Path::new("/p"))
+                .ok()
+                .unwrap()
+                .cache_socket
+        };
+        assert_eq!(socket(DOC), None);
+        assert_eq!(
+            socket(
+                r#"{"schema":1,"daemon_enabled":true,"daemon_socket":"/run/fnox/a-fnoxd.sock"}"#
+            ),
+            Some(PathBuf::from("/run/fnox/a-fnoxd.sock"))
+        );
     }
 
     #[test]

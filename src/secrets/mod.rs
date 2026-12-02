@@ -552,6 +552,7 @@ mod tests {
             dynamic_leases: vec![],
             tool_version: "1".into(),
             cache: Some(true),
+            cache_socket: None,
         };
         assert_eq!(cache_status(&source, &catalog, false).await, None);
         assert_eq!(source.probes.load(Ordering::SeqCst), 0);

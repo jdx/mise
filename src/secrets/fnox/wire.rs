@@ -25,6 +25,10 @@ pub(super) struct DescribeDocument {
     /// fnox's own decision about its daemon; absent from an older fnox
     #[serde(default)]
     pub(super) daemon_enabled: Option<bool>,
+    /// Where that daemon listens, when its address does not follow from the CLI flags
+    /// (`[daemon] socket_scope = "user"`)
+    #[serde(default)]
+    pub(super) daemon_socket: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]

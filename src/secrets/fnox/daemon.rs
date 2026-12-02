@@ -27,6 +27,8 @@ pub(super) struct DaemonCall {
     pub(super) env: Vec<(String, String)>,
     /// `None` is every key in scope
     pub(super) keys: Option<Vec<String>>,
+    /// fnox's `daemon_socket`; `None` is the address that follows from `flags` and `env`
+    pub(super) socket: Option<PathBuf>,
 }
 
 impl DaemonCall {
@@ -42,6 +44,7 @@ impl DaemonCall {
             SocketKey::from_cli_env(&self.flags, &get),
             &RuntimeEnv::from_env(&get),
         )
+        .with_socket_path(self.socket.as_deref())
     }
 
     /// One `resolve_env` round trip, and the socket it used. Blocks on std I/O.
@@ -134,7 +137,7 @@ fn rejected(r: KeyRejection) -> ResolveError {
 }
 
 impl FnoxSource {
-    fn daemon_call(&self, keys: &KeySelection) -> DaemonCall {
+    fn daemon_call(&self, keys: &KeySelection, catalog: &Catalog) -> DaemonCall {
         DaemonCall {
             root: self.id.root.clone(),
             flags: self.cli_flags(),
@@ -146,6 +149,7 @@ impl FnoxSource {
             keys: keys
                 .names()
                 .map(|names| names.iter().map(|k| k.as_str().to_string()).collect()),
+            socket: catalog.cache_socket.clone(),
         }
     }
 
@@ -162,7 +166,7 @@ impl FnoxSource {
         if !cx.interactive || catalog.cache != Some(true) || self.daemon_is_stuck() {
             return Ok(None);
         }
-        let request = self.daemon_call(keys);
+        let request = self.daemon_call(keys, catalog);
         let (outcome, socket) = match off_runtime(limit, move || call(request)).await {
             Ok(done) => done,
             Err(Stuck::Elapsed) => {
@@ -226,7 +230,7 @@ impl FnoxSource {
             }
             Some(true) => {}
         }
-        let call = self.daemon_call(&KeySelection::AllInScope);
+        let call = self.daemon_call(&KeySelection::AllInScope, catalog);
         let probe = off_runtime(limit, move || {
             let client = call.client();
             (client.hello(), client.socket_path().to_path_buf())
@@ -328,6 +332,7 @@ mod tests {
             dynamic_leases: vec![],
             tool_version: "1".into(),
             cache: Some(true),
+            cache_socket: None,
         }
     }
 
@@ -406,12 +411,34 @@ mod tests {
     #[test]
     fn the_request_follows_the_cli_flags_and_the_source_env() {
         let s = source(&[("AWS_PROFILE", "x")]);
-        let call = s.daemon_call(&sel(&["B", "A"]));
+        let call = s.daemon_call(&sel(&["B", "A"]), &catalog());
         assert_eq!(call.flags.to_args(), ["-P", "dev"]);
         assert_eq!(call.root, PathBuf::from("/p"));
         assert_eq!(call.keys, Some(vec!["A".to_string(), "B".to_string()]));
         assert_eq!(call.env, [("AWS_PROFILE".to_string(), "x".to_string())]);
-        assert!(s.daemon_call(&KeySelection::AllInScope).keys.is_none());
+        assert!(
+            s.daemon_call(&KeySelection::AllInScope, &catalog())
+                .keys
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_address_fnox_reports_replaces_the_one_from_the_flags() {
+        let s = source(&[("XDG_RUNTIME_DIR", "/run/user/1")]);
+        let socket = |catalog: &Catalog| {
+            s.daemon_call(&sel(&["DATABASE_URL"]), catalog)
+                .client()
+                .socket_path()
+                .to_path_buf()
+        };
+        let reported = PathBuf::from("/elsewhere/user-fnoxd.sock");
+        let user_scope = Catalog {
+            cache_socket: Some(reported.clone()),
+            ..catalog()
+        };
+        assert_eq!(socket(&user_scope), reported);
+        assert_ne!(socket(&catalog()), reported);
     }
 
     #[tokio::test]
@@ -717,12 +744,13 @@ mod tests {
         struct Daemon {
             _run: tempfile::TempDir,
             source: FnoxSource,
+            catalog: Catalog,
             requests: std::thread::JoinHandle<()>,
         }
 
-        fn bind(source: &FnoxSource) -> UnixListener {
+        fn bind(source: &FnoxSource, catalog: &Catalog) -> UnixListener {
             let socket = source
-                .daemon_call(&sel(&["DATABASE_URL"]))
+                .daemon_call(&sel(&["DATABASE_URL"]), catalog)
                 .client()
                 .socket_path()
                 .to_path_buf();
@@ -735,12 +763,32 @@ mod tests {
             UnixListener::bind(&socket).unwrap()
         }
 
+        #[derive(Clone, Copy, Debug)]
+        enum Scope {
+            /// the address follows from the flags and env
+            Context,
+            /// fnox reports the address
+            User,
+        }
+
         fn daemon(reply: Option<Response>, serve: bool) -> Daemon {
+            scoped_daemon(Scope::Context, reply, serve)
+        }
+
+        fn scoped_daemon(scope: Scope, reply: Option<Response>, serve: bool) -> Daemon {
             let run = tempfile::tempdir().unwrap();
             let xdg = run.path().join("run");
             let source = source(&[("XDG_RUNTIME_DIR", xdg.to_str().unwrap())]);
+            let catalog = Catalog {
+                cache_socket: match scope {
+                    Scope::Context => None,
+                    // outside the runtime dir, so only the reported address reaches it
+                    Scope::User => Some(run.path().join("user/fnoxd.sock")),
+                },
+                ..catalog()
+            };
             let requests = if serve {
-                let listener = bind(&source);
+                let listener = bind(&source, &catalog);
                 std::thread::spawn(move || {
                     let (stream, _) = listener.accept().unwrap();
                     let mut line = String::new();
@@ -756,6 +804,7 @@ mod tests {
             Daemon {
                 _run: run,
                 source,
+                catalog,
                 requests,
             }
         }
@@ -765,7 +814,7 @@ mod tests {
                 .cached_with(
                     &interactive(),
                     &sel(&["DATABASE_URL"]),
-                    &catalog(),
+                    &d.catalog,
                     LIMIT,
                     |call| call.run(),
                 )
@@ -774,20 +823,23 @@ mod tests {
 
         #[tokio::test]
         async fn a_hit_over_the_socket_yields_values() {
-            let d = daemon(
-                Some(Response::Env {
-                    document: doc(&[("DATABASE_URL", "postgres://s3cr3t")]),
-                }),
-                true,
-            );
-            let r = ask(&d).await.expect("ok").expect("a hit");
-            d.requests.join().unwrap();
-            assert_eq!(r.set.len(), 1);
-            assert_eq!(
-                r.set[&SecretName::new("DATABASE_URL").unwrap()].expose(),
-                "postgres://s3cr3t"
-            );
-            assert!(!format!("{r:?}").contains("s3cr3t"));
+            for scope in [Scope::Context, Scope::User] {
+                let d = scoped_daemon(
+                    scope,
+                    Some(Response::Env {
+                        document: doc(&[("DATABASE_URL", "postgres://s3cr3t")]),
+                    }),
+                    true,
+                );
+                let r = ask(&d).await.expect("ok").expect("a hit");
+                d.requests.join().unwrap();
+                assert_eq!(r.set.len(), 1, "{scope:?}");
+                assert_eq!(
+                    r.set[&SecretName::new("DATABASE_URL").unwrap()].expose(),
+                    "postgres://s3cr3t"
+                );
+                assert!(!format!("{r:?}").contains("s3cr3t"));
+            }
         }
 
         #[tokio::test]
@@ -839,20 +891,24 @@ mod tests {
 
         #[tokio::test]
         async fn status_line_names_the_protocol() {
-            let d = daemon(
-                Some(Response::Hello {
-                    protocol: 9,
-                    min_protocol: 9,
-                    fnox_version: "1.51.0".into(),
-                    pid: 1,
-                }),
-                true,
-            );
-            assert_eq!(
-                d.source.daemon_line(&catalog(), LIMIT).await.unwrap(),
-                "daemon: running (protocol 9)"
-            );
-            d.requests.join().unwrap();
+            for scope in [Scope::Context, Scope::User] {
+                let d = scoped_daemon(
+                    scope,
+                    Some(Response::Hello {
+                        protocol: 9,
+                        min_protocol: 9,
+                        fnox_version: "1.51.0".into(),
+                        pid: 1,
+                    }),
+                    true,
+                );
+                assert_eq!(
+                    d.source.daemon_line(&d.catalog, LIMIT).await.unwrap(),
+                    "daemon: running (protocol 9)",
+                    "{scope:?}"
+                );
+                d.requests.join().unwrap();
+            }
         }
 
         #[tokio::test]
@@ -860,7 +916,7 @@ mod tests {
             let run = tempfile::tempdir().unwrap();
             let xdg = run.path().join("run");
             let source = source(&[("XDG_RUNTIME_DIR", xdg.to_str().unwrap())]);
-            let listener = bind(&source);
+            let listener = bind(&source, &catalog());
             listener.set_nonblocking(true).unwrap();
             let disabled = catalog_cache(Some(false));
             assert_eq!(
