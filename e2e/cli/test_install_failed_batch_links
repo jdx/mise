@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# When a batch fails, the tools that did install still get their version links,
+# even where nothing rebuilds them afterwards: here a lazy shim, which returns
+# the error.
+
+export MISE_SHIMS_DIR="$HOME/.local/share/mise/user-shims"
+export PATH="$MISE_SHIMS_DIR:$PATH"
+
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+tiny = { version = "3.1.0", lazy = true }
+dummy = { version = "other-dummy", depends = ["tiny"], lazy = true, lazy_bins = ["dummy"] }
+TOML
+
+mise reshim
+assert_fail "MISE_NOT_FOUND_AUTO_INSTALL=0 dummy"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/3.1.0"
+assert "readlink $MISE_DATA_DIR/installs/tiny/latest" "./3.1.0"

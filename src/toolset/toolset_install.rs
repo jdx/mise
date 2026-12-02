@@ -468,11 +468,24 @@ impl Toolset {
             .filter(|tv| tv.install_satisfied != Some(true))
             .map(ToolVersion::install_path)
             .collect_vec();
-        let failed_backends = attempted_failures
-            .iter()
-            .filter_map(|tr| tr.backend().ok())
-            .unique_by(|backend| backend.ba().installs_path().to_path_buf())
-            .collect_vec();
+        // After a failure, rebuild the links of the tools that failed and of
+        // those that did install: a caller such as a lazy shim returns the
+        // error without reaching its own rebuild.
+        let recovery_backends = if attempted_failures.is_empty() {
+            vec![]
+        } else {
+            attempted_failures
+                .iter()
+                .filter_map(|tr| tr.backend().ok())
+                .chain(
+                    installed
+                        .iter()
+                        .filter(|tv| tv.install_satisfied != Some(true))
+                        .filter_map(|tv| tv.backend().ok()),
+                )
+                .unique_by(|backend| backend.ba().installs_path().to_path_buf())
+                .collect_vec()
+        };
 
         // Update footer for errors found before install tasks are spawned.
         let pre_install_error_count = disabled_backend_errors.len() + plugin_errors.len();
@@ -505,11 +518,11 @@ impl Toolset {
             {
                 debug!("error resolving versions after install: {err:#}");
             }
-            if !failed_backends.is_empty()
+            if !recovery_backends.is_empty()
                 && let Err(err) = runtime_symlinks::rebuild_for_backends(
                     config,
                     self,
-                    failed_backends,
+                    recovery_backends,
                     &installed_paths,
                 )
                 .await
@@ -526,11 +539,11 @@ impl Toolset {
             {
                 debug!("error resolving versions after install: {err:#}");
             }
-            if !failed_backends.is_empty()
+            if !recovery_backends.is_empty()
                 && let Err(err) = runtime_symlinks::rebuild_for_backends(
                     config,
                     self,
-                    failed_backends,
+                    recovery_backends,
                     &installed_paths,
                 )
                 .await
