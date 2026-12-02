@@ -29,13 +29,20 @@ const MAX_ITEMS: usize = 1000;
 
 /// `bootstrap` with each `[bootstrap.repeat]` block replaced by the entries it expands to.
 ///
-/// A block that cannot be expanded warns and adds nothing here, so commands that only read the
-/// config keep working; `mise bootstrap` itself calls [`check`] first and fails instead.
-pub fn expand(bootstrap: BootstrapTomlConfig, config_path: &Path) -> BootstrapTomlConfig {
+/// `ctx` is the bootstrap template context of the config that holds the file, or `None` for
+/// the loaded config's. A block that cannot be expanded warns and adds nothing here, so
+/// commands that only read the config keep working; `mise bootstrap` itself calls [`check`]
+/// first and fails instead.
+pub fn expand(
+    bootstrap: BootstrapTomlConfig,
+    config_path: &Path,
+    ctx: Option<&Context>,
+) -> BootstrapTomlConfig {
     if bootstrap.repeat.is_empty() {
         return bootstrap;
     }
-    let (bootstrap, warnings, errors) = expand_with(bootstrap, &context(config_path), config_path);
+    let ctx = context(config_path, ctx);
+    let (bootstrap, warnings, errors) = expand_with(bootstrap, &ctx, config_path);
     for message in warnings.into_iter().chain(errors) {
         warn_once(message);
     }
@@ -43,12 +50,18 @@ pub fn expand(bootstrap: BootstrapTomlConfig, config_path: &Path) -> BootstrapTo
 }
 
 /// Fails when a `[bootstrap.repeat]` block of this file cannot be expanded, such as a
-/// `for_each` or a key that does not render, instead of letting it declare nothing.
-pub fn check_file(bootstrap: &BootstrapTomlConfig, config_path: &Path) -> Result<()> {
+/// `for_each` or a key that does not render, instead of letting it declare nothing. `ctx` is
+/// as for [`expand`].
+pub fn check_file(
+    bootstrap: &BootstrapTomlConfig,
+    config_path: &Path,
+    ctx: Option<&Context>,
+) -> Result<()> {
     if bootstrap.repeat.is_empty() {
         return Ok(());
     }
-    let (_, _, errors) = expand_with(bootstrap.clone(), &context(config_path), config_path);
+    let ctx = context(config_path, ctx);
+    let (_, _, errors) = expand_with(bootstrap.clone(), &ctx, config_path);
     if !errors.is_empty() {
         bail!("{}", errors.join("\n"));
     }
@@ -74,11 +87,15 @@ pub fn check(config: &crate::host::Config) -> Result<()> {
     Ok(())
 }
 
-/// The bootstrap template context for the file at `config_path`.
-fn context(config_path: &Path) -> Context {
-    let mut ctx = crate::host::loaded_config()
-        .map(|config| config.bootstrap_tera_ctx(config_path).clone())
-        .unwrap_or_default();
+/// The bootstrap template context for the file at `config_path`: `ctx`, or the loaded
+/// config's.
+fn context(config_path: &Path, ctx: Option<&Context>) -> Context {
+    let mut ctx = match ctx {
+        Some(ctx) => ctx.clone(),
+        None => crate::host::loaded_config()
+            .map(|config| config.bootstrap_tera_ctx(config_path).clone())
+            .unwrap_or_default(),
+    };
     if ctx.get("config_root").is_none() {
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
@@ -648,7 +665,7 @@ mod tests {
             [repeat.dirs.directories."/srv/{{ repeat.item }}"]
             "#,
         );
-        check_file(&ok, path).unwrap();
+        check_file(&ok, path, Some(&ctx(None))).unwrap();
         let bad = bootstrap(
             r#"
             [repeat.dirs]
@@ -656,9 +673,28 @@ mod tests {
             [repeat.dirs.directories."/srv/{{ repeat.item }}"]
             "#,
         );
-        let err = check_file(&bad, path).unwrap_err().to_string();
+        let err = check_file(&bad, path, Some(&ctx(None)))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("[bootstrap.repeat.dirs]"), "{err}");
         assert!(err.contains("failed to render for_each"), "{err}");
+    }
+
+    #[test]
+    fn check_file_renders_with_the_given_context() {
+        // such as a config a dry run simulates, whose vars the loaded config lacks
+        let path = Path::new("/home/u/proj/mise.toml");
+        let block = bootstrap(
+            r#"
+            [repeat.dirs]
+            for_each = "{{ vars.runners }}"
+            [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+            "#,
+        );
+        let mut with_vars = ctx(None);
+        with_vars.insert("vars", &serde_json::json!({ "runners": 3 }));
+        check_file(&block, path, Some(&with_vars)).unwrap();
+        assert!(check_file(&block, path, Some(&ctx(None))).is_err());
     }
 
     #[test]
