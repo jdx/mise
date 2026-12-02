@@ -7,7 +7,8 @@ PLUGIN.license = "MIT"
 PLUGIN.description = "PHP - popular general-purpose scripting language for web development"
 PLUGIN.minRuntimeVersion = "0.3.0"
 PLUGIN.notes = {
-    "Compiles PHP from source. Requires: C compiler, make, autoconf, bison, re2c.",
+    "Compiles PHP from source on Linux and macOS. Requires: C compiler, make, autoconf, bison, re2c.",
+    "Windows: installs the official prebuilt binaries from windows.php.net (no build tools needed).",
     "macOS: brew install autoconf bison re2c libxml2 openssl@3 icu4c pkg-config",
     "Linux: apt install build-essential autoconf bison re2c libxml2-dev libssl-dev libicu-dev",
     "Automatically installs Composer after PHP.",
@@ -28,7 +29,11 @@ PLUGIN.notes = {
 -- libraries are optional (informational only).
 local linux_only = 'test "$(uname -s)" = Darwin || '
 
-PLUGIN.systemDependencies = {
+-- Windows installs prebuilt binaries, so it needs none of these. RUNTIME is
+-- not set yet when metadata loads; Lua's directory separator tells Windows apart.
+local is_windows = package.config:sub(1, 1) == "\\"
+
+PLUGIN.systemDependencies = is_windows and {} or {
     -- build toolchain (required)
     { bin = "cc", packages = { apt = "build-essential", dnf = "gcc" } },
     { bin = "make", packages = { brew = "make", apt = "build-essential", dnf = "make" } },

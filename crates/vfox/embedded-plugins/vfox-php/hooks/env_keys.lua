@@ -5,6 +5,15 @@ function PLUGIN:EnvKeys(ctx)
     local sdkInfo = ctx.sdkInfo["php"]
     local installDir = sdkInfo.path
 
+    -- The prebuilt Windows binaries keep php.exe (and composer.bat) at the root
+    if RUNTIME.osType == "windows" then
+        return {
+            { key = "PATH", value = installDir },
+            { key = "PATH", value = installDir .. "\\.composer\\vendor\\bin" },
+            { key = "COMPOSER_HOME", value = installDir .. "\\.composer" },
+        }
+    end
+
     local envs = {
         {
             key = "PATH",
