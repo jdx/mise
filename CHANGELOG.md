@@ -1,5 +1,78 @@
 # Changelog
 
+## [2026.12.1](https://github.com/jdx/mise/releases/tag/v2026.12.1) - 2026-12-02
+
+### 🚀 Features
+
+- **(bootstrap)** add abandon_process_group and low_priority_io to launchd jobs by @jdx in [#16289](https://github.com/jdx/mise/pull/16289)
+- **(daemons)** run container daemons on Windows, with wslc as a runtime by @jdx in [#16347](https://github.com/jdx/mise/pull/16347)
+- **(task)** attribute uv.lock and Cargo.lock changes to the projects they affect by @jdx in [#16350](https://github.com/jdx/mise/pull/16350)
+- **(task)** infer Go workspace edges from require directives by @jdx in [#16348](https://github.com/jdx/mise/pull/16348)
+- **(task)** list each task's dependencies in --affected-json by @jdx in [#16351](https://github.com/jdx/mise/pull/16351)
+- **(task)** add monorepo.affected_ignore and attribute root workspace manifests in --affected by @jdx in [#16354](https://github.com/jdx/mise/pull/16354)
+- **(task)** select projects that include a changed config file with --affected by @jdx in [#16352](https://github.com/jdx/mise/pull/16352)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** relocate only the bottle files Homebrew lists in changed_files by @jdx in [#16331](https://github.com/jdx/mise/pull/16331)
+- **(bootstrap)** read the screen lock in the --user account's login session under pull mode by @jdx in [#16362](https://github.com/jdx/mise/pull/16362)
+- **(brew)** don't panic on cask and formula names that start with a multibyte character by @jdx in [#16320](https://github.com/jdx/mise/pull/16320)
+- **(brew-cask)** copy the app bundle once instead of through the Caskroom by @jdx in [#16366](https://github.com/jdx/mise/pull/16366)
+- **(ci)** record the showreel captures again when the reel rejects them by @jdx in [#16356](https://github.com/jdx/mise/pull/16356)
+- **(conda)** order versions the way conda does, so latest tmux resolves to 3.8_ by @jdx in [#16333](https://github.com/jdx/mise/pull/16333)
+- **(http)** find checksums listed as ./file in SHASUMS files by @jdx in [#16321](https://github.com/jdx/mise/pull/16321)
+- **(http)** raise HTTP/2 flow-control windows for faster large downloads by @jdx in [#16365](https://github.com/jdx/mise/pull/16365)
+- **(http)** keep a shared staged download until it is stored or placed by @jdx in [#16369](https://github.com/jdx/mise/pull/16369)
+- **(install)** retry GitHub downloads in the mise.run install script by @jdx in [#16319](https://github.com/jdx/mise/pull/16319)
+- **(install)** copy hard links the filesystem refuses when extracting tarballs by @jdx in [#16330](https://github.com/jdx/mise/pull/16330)
+- **(npm)** remove partial aube downloads left by interrupted installs by @jdx in [#16332](https://github.com/jdx/mise/pull/16332)
+- **(ruby)** install the build revision a checksum-only lock entry pins by @jdx in [#16357](https://github.com/jdx/mise/pull/16357)
+- **(shim)** install a lazy tool's missing dependencies when the registry provides its command by @jdx in [#16344](https://github.com/jdx/mise/pull/16344)
+- **(task)** don't share a cached env between a package task and one that runs in the monorepo root by @jdx in [#16323](https://github.com/jdx/mise/pull/16323)
+- **(task)** keep dependents cached after a read-only task cache miss by @jdx in [#16349](https://github.com/jdx/mise/pull/16349)
+- **(task)** prune task cache entries whole by last use by @jdx in [#16353](https://github.com/jdx/mise/pull/16353)
+- **(use)** read python=3.10 in tool options as 3.10, not the float 3.1 by @jdx in [#16322](https://github.com/jdx/mise/pull/16322)
+- **(vfox)** install a locked tool whose plugin downloads nothing by @jdx in [#16341](https://github.com/jdx/mise/pull/16341)
+
+### 📚 Documentation
+
+- **(task)** explain that files from other projects belong in a cached task's sources by @jdx in [#16346](https://github.com/jdx/mise/pull/16346)
+
+### ⚡ Performance
+
+- **(brew-cask)** hash bundle files in parallel when fingerprinting by @jdx in [#16367](https://github.com/jdx/mise/pull/16367)
+- **(config)** stop hook-env re-walking config dirs for every trust check by @jdx in [#16316](https://github.com/jdx/mise/pull/16316)
+
+### 🧪 Testing
+
+- **(e2e)** mark apt system install test as slow by @jdx in [#16318](https://github.com/jdx/mise/pull/16318)
+
+### 📦️ Dependency Updates
+
+- update github actions by @renovate[bot] in [#16306](https://github.com/jdx/mise/pull/16306)
+- update mise tools by @renovate[bot] in [#16308](https://github.com/jdx/mise/pull/16308)
+- update dependency cargo-deny to latest by @renovate[bot] in [#16325](https://github.com/jdx/mise/pull/16325)
+- update docker/dockerfile:1 docker digest to 572cebb by @renovate[bot] in [#16305](https://github.com/jdx/mise/pull/16305)
+- update jdx/renovate-config action to v1.2.2 by @renovate[bot] in [#16345](https://github.com/jdx/mise/pull/16345)
+- mark bundler stale when the project's Ruby changes by @jdx in [#16342](https://github.com/jdx/mise/pull/16342)
+- update jdx crates to v7.5.0 by @renovate[bot] in [#16307](https://github.com/jdx/mise/pull/16307)
+- update built to 0.9 with the jiff feature by @jdx in [#16358](https://github.com/jdx/mise/pull/16358)
+- update rust crate sigstore-verify to 0.17 by @renovate[bot] in [#16309](https://github.com/jdx/mise/pull/16309)
+- update notify to v9 with notify-debouncer-full 0.8 by @jdx in [#16359](https://github.com/jdx/mise/pull/16359)
+- update rust crates by @renovate[bot] in [#16310](https://github.com/jdx/mise/pull/16310)
+- lock file maintenance by @renovate[bot] in [#16313](https://github.com/jdx/mise/pull/16313)
+
+### 📦 Registry
+
+- install Grok Build 2.x from the unified feed by @jdx in [#16340](https://github.com/jdx/mise/pull/16340)
+- add cargo-audit by @jdx in [#16364](https://github.com/jdx/mise/pull/16364)
+
+### Ci
+
+- measure the merge base when the perf gate has no baseline for it by @jdx in [#16304](https://github.com/jdx/mise/pull/16304)
+- install new mise releases immediately so downloads retry GitHub's status 618 by @jdx in [#16327](https://github.com/jdx/mise/pull/16327)
+- keep mise's 24h release age and require 2026.12.0 with min_version by @jdx in [#16343](https://github.com/jdx/mise/pull/16343)
+
 ## [2026.12.0](https://github.com/jdx/mise/releases/tag/v2026.12.0) - 2026-12-01
 
 ### 🚀 Features
