@@ -65,3 +65,8 @@ assert_succeed "mise install tiny@1.0.0"
 assert_fail "test -e $HOME/sudo.log"
 assert_fail "mise install --system dummy@2.0.0"
 assert_contains "cat $HOME/sudo.log" "__publish-system-install"
+
+# So does `--shared` naming the system dir, for a tool no config lists.
+: >"$HOME/sudo.log"
+assert_fail "mise install --shared $MISE_SYSTEM_DATA_DIR/installs dummy@2.0.0"
+assert_contains "cat $HOME/sudo.log" "__publish-system-install"

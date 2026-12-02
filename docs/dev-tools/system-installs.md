@@ -147,8 +147,9 @@ puts the system shim directory on `PATH` behind the user's own.
 - mise keeps version links such as `latest` up to date in the system directory.
   When you cannot write a tool's directory there, mise only changes it, with
   `sudo`, for a command that installs into or removes from it, or for
-  `mise install --system`. Installing your own tools leaves it alone, including
-  versions your user cannot read.
+  `mise install --system` or a `mise install --shared` that names it.
+  Installing your own tools leaves it alone, including versions your user cannot
+  read.
 
 ## Other shared directories {#other-shared-directories}
 
