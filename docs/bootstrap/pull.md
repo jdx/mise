@@ -71,7 +71,8 @@ the bootstrap acts for; see [Act for an account](#user).
 
 The service runs the mise executable that first ran `install`. Pass
 `--mise-bin` to choose another. The executable and every directory above it must be owned
-by root and writable only by root. Otherwise another user could replace the
+by root and writable only by root, and on macOS no access control list may
+let another user change them. Otherwise another user could replace the
 program that root runs. A `~/.local/bin/mise` therefore does not qualify, so
 copy it first:
 
@@ -429,7 +430,11 @@ The design follows from that:
   its target passes through is checked the same way. The pin and
   signers file cannot be links themselves. The same applies to the mise
   executable at `install`, and to a local repository and its Git config at
-  each run.
+  each run. On macOS, each of these paths, and each directory and link on
+  the way to them, is also refused when an access control list entry lets a
+  user other than root change it, for example one added with
+  `chmod +a "staff allow add_file,delete_child"`: such an entry grants what
+  the mode bits deny. Remove it with `chmod -N`.
 - **Root-owned tools.** As root, `git`, `ssh-keygen`, and the `ssh` that Git
   starts come only from `PATH` directories that root alone can change. A
   user-owned `/opt/homebrew/bin` is skipped, so nobody can plant a `git` that
