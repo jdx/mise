@@ -12,7 +12,8 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde_json::json;
 
 use crate::system::pull::{
-    self, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin, RunRecord, State,
+    self, ApplyRecord, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin,
+    RunRecord, State,
 };
 
 /// Keep this host converged with a configuration repository, as root
@@ -164,6 +165,12 @@ struct BootstrapPullRun {
 }
 
 /// Show the pinned repository, the applied commit, the last run and the last error
+///
+/// Needs no root. `last apply` describes the last run that started the
+/// bootstrap: whether it applied or failed, how long it took, the mise
+/// version that ran it and the one `--self-update` replaced, and the
+/// resource counts the bootstrap recorded. The bootstrap's output stays in
+/// the root-only `pull.log`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -1019,7 +1026,19 @@ impl BootstrapPullRun {
             commit: Some(commit.clone()),
             error,
         };
+        let apply_started = pull::now_secs();
+        let version_before = bootstrap_mise_version(pin);
         let applied = pull::check_out(paths, &commit).and_then(|()| run_bootstrap(pin, paths, log));
+        let apply = apply_record(
+            pin,
+            &commit,
+            apply_started,
+            version_before,
+            applied.is_ok(),
+            log,
+        );
+        let applied_version = apply.mise_version.clone();
+        state.last_apply = Some(apply);
         if let Err(error) = applied {
             state.failures = if state.failed_commit.as_deref() == Some(commit.as_str()) {
                 state.failures.saturating_add(1)
@@ -1047,7 +1066,13 @@ impl BootstrapPullRun {
         state.failures = 0;
         state.retry_after = None;
         state.last_error = None;
-        let record = last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()));
+        let record = last_applied(
+            pin,
+            &commit,
+            principal,
+            pull::rfc3339(pull::now_secs()),
+            applied_version,
+        );
         // kept first, so a run after a failed write can still repair it
         state.good_record = Some(record.clone());
         record.save(paths).map_err(failed)?;
@@ -1055,7 +1080,13 @@ impl BootstrapPullRun {
     }
 }
 
-fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> LastApplied {
+fn last_applied(
+    pin: &Pin,
+    commit: &str,
+    signer: String,
+    applied_at: String,
+    mise_version: Option<String>,
+) -> LastApplied {
     LastApplied {
         format: 1,
         source: "pull".into(),
@@ -1066,8 +1097,74 @@ fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> 
         env: pin.env.clone(),
         user: pin.user.clone(),
         applied_at,
-        mise_version: env!("CARGO_PKG_VERSION").to_string(),
+        // the mise that applied, which a self-update may have replaced
+        mise_version: mise_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         hostname: pull::hostname(),
+    }
+}
+
+/// The version of the mise that runs the bootstrap. Without a self-update
+/// that is this one; with it, the pinned executable, which the update
+/// replaces, is asked.
+fn bootstrap_mise_version(pin: &Pin) -> Option<String> {
+    if !pin.self_update {
+        return Some(env!("CARGO_PKG_VERSION").to_string());
+    }
+    let output = Command::new(&pin.mise_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    pull::parse_version_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// What the bootstrap a run started did, for `status`: how long it took,
+/// which mise ran it and whether a self-update changed that, and, when it
+/// finished, the resource counts from the record it wrote. Never its output.
+fn apply_record(
+    pin: &Pin,
+    commit: &str,
+    started: u64,
+    version_before: Option<String>,
+    succeeded: bool,
+    log: &mut RunLog,
+) -> ApplyRecord {
+    let finished = pull::now_secs();
+    let mise_version = if pin.self_update {
+        bootstrap_mise_version(pin)
+    } else {
+        version_before.clone()
+    };
+    let mise_updated_from = match (&version_before, &mise_version) {
+        (Some(before), Some(after)) if before != after => {
+            log.line(&format!("mise self-updated from {before} to {after}"));
+            Some(before.clone())
+        }
+        _ => None,
+    };
+    // the bootstrap's own record, when this run's bootstrap wrote it; an
+    // older one describes some other run
+    let started_at = chrono::DateTime::from_timestamp(started as i64, 0).unwrap_or_default();
+    let steps = succeeded
+        .then(crate::system::last_applied::read_latest)
+        .flatten()
+        .filter(|record| record.applied_at().is_some_and(|at| at >= started_at))
+        .map(|record| record.steps)
+        .unwrap_or_default();
+    ApplyRecord {
+        started_at: pull::rfc3339(started),
+        finished_at: pull::rfc3339(finished),
+        outcome: if succeeded {
+            Outcome::Applied
+        } else {
+            Outcome::Failed
+        },
+        commit: commit.to_string(),
+        mise_version,
+        mise_updated_from,
+        steps,
     }
 }
 
@@ -1256,6 +1353,12 @@ impl BootstrapPullStatus {
                 ))
                 .unwrap_or_else(none)
         );
+        if let Some(apply) = &state.last_apply {
+            miseprintln!("last apply:  {}", apply.describe());
+            if let Some(steps) = apply.describe_steps() {
+                miseprintln!("changes:     {steps}");
+            }
+        }
         if let (Some(commit), Some(until)) = (&state.failed_commit, state.retry_after) {
             miseprintln!(
                 "retry:       {commit} failed {} time(s); next try after {}",

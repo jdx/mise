@@ -236,15 +236,35 @@ interval:    30m
 service:     /Library/LaunchDaemons/dev.mise.bootstrap-pull.plist
 applied:     4c1f… at 2026-11-28T18:02:11Z, signed by ops@example.com
 last run:    rejected at 2026-11-28T18:32:09Z (9a7e…)
+last apply:  applied 4c1f… at 2026-11-28T18:02:11Z in 3m12s with mise 2026.11.5 (self-updated from 2026.11.4)
+changes:     3 changed, 118 unchanged (package 2, file 1)
 last error:  rejected at 2026-11-28T18:32:09Z: 9a7e…: the commit is not signed
 log:         /var/db/mise/bootstrap-pull/pull.log
 ```
+
+`last apply` describes the last run that started the bootstrap, and stays
+while later runs find nothing new or refuse a commit:
+
+- whether the bootstrap applied or failed, the commit, when it finished, and
+  how long it took
+- the mise version that ran it. With [`--self-update`](#self-update), the
+  version is read from the pinned executable before and after the bootstrap,
+  so `self-updated from` shows when the update installed a new release
+- `changes`, when the bootstrap finished: how many resources it planned to
+  change and found unchanged, from the
+  [record a bootstrap writes](/cli/bootstrap/status.html), followed by the
+  kinds that changed. A bootstrap that counted no resources, such as one
+  with only hooks and tasks, has no `changes` line
+
+None of this includes the bootstrap's output, secret inputs, or environment
+values. Those stay in `pull.log`.
 
 `status` needs no root: the pin, the state, and the last-applied record are
 readable by every user. The log and the checkout are root's only, because a
 bootstrap's output and configuration can contain secrets. So is the run lock,
 so no other user can hold it and stop the runs. `--json` prints the
-pin, `state.json`, and `last-applied.json` together.
+pin, `state.json`, and `last-applied.json` together, with the last apply as
+`state.last_apply`.
 
 The pull directory holds:
 
@@ -252,9 +272,10 @@ The pull directory holds:
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, and `allowed_signers_sha256` |
 | `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                               |
-| `state.json`               | The last good commit, the last run, the last error, and the backoff of a failure                                                    |
+| `state.json`               | The last good commit, the last run, the last apply and its mise versions and resource counts, the last error, and the backoff       |
 | `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                 |
-| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB                                                                    |
+| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB; root's only                                                       |
+| `service.log`              | On macOS, what launchd captured from `mise bootstrap pull run` itself: its progress lines, without the bootstrap's output           |
 | `checkout/`                | The Git checkout the bootstrap runs from                                                                                            |
 | `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                |
 
