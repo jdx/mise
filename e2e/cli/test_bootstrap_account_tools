@@ -78,6 +78,26 @@ assert_contains "$mise bootstrap status 2>&1" "$account: jq@1.7.1"
 assert_contains "$mise bootstrap status --json" '"state": "installed"'
 assert_contains "$mise bootstrap --only tools --dry-run --yes 2>&1" "tools for $account: already installed"
 
+# Bootstrap run from a mise the account cannot run, here one in the test
+# directory, fails unless `mise` names one the account can run.
+mkdir private-bin
+cp "$mise" private-bin/mise
+private="$PWD/private-bin/mise"
+cat <<EOF >mise.toml
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { MISE_DATA_DIR = "$data" }
+EOF
+assert_fail "$private bootstrap --only tools --yes" "$account' cannot run $private"
+cat <<EOF >mise.toml
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { MISE_DATA_DIR = "$data" }
+mise = "$mise"
+EOF
+assert_contains "$private bootstrap --only tools --yes 2>&1" "tools for $account: already installed"
+assert_contains "$private bootstrap status --json" '"state": "installed"'
+
 # Values the account owns cannot be overridden.
 cat <<EOF >mise.toml
 [bootstrap.tools.$account]

@@ -31,6 +31,9 @@ pub struct AccountToolsRequest {
     pub account: String,
     pub tools: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// The mise executable the account runs; the one running bootstrap when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise: Option<String>,
 }
 
 impl AccountToolsRequest {
@@ -44,6 +47,7 @@ impl AccountToolsRequest {
         };
         self.account == other.account
             && self.env == other.env
+            && self.mise == other.mise
             && sorted(&self.tools) == sorted(&other.tools)
     }
 }
@@ -188,10 +192,16 @@ fn request_from_toml(
         }
         env.insert(key, value);
     }
+    if let Some(mise) = &config.mise
+        && (!std::path::Path::new(mise).is_absolute() || mise.contains('\0'))
+    {
+        bail!("[bootstrap.tools.{account}].mise must be an absolute path, not '{mise}'");
+    }
     Ok(AccountToolsRequest {
         account,
         tools,
         env,
+        mise: config.mise,
     })
 }
 
@@ -433,8 +443,7 @@ impl AccountCredentials {
     ) -> Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
 
-        let exe = std::env::current_exe()?;
-        let mut cmd = std::process::Command::new(&exe);
+        let mut cmd = std::process::Command::new(account_mise(request)?);
         cmd.arg("--no-config").args(args);
         cmd.env_clear();
         cmd.env("HOME", &self.home)
@@ -484,7 +493,7 @@ impl AccountCredentials {
         };
         let output = self
             .command(request, &["where", tool])
-            .and_then(|mut cmd| self.spawn_error(cmd.output()));
+            .and_then(|mut cmd| self.spawn_error(request, cmd.output()));
         match output {
             Ok(output) if output.status.success() => {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -514,7 +523,7 @@ impl AccountCredentials {
         let mut cmd = self.command(request, &args)?;
         // stdout carries this helper's JSON answer, so the install's output goes to stderr
         cmd.stdout(std::io::stderr());
-        let status = self.spawn_error(cmd.status())?;
+        let status = self.spawn_error(request, cmd.status())?;
         if !status.success() {
             bail!(
                 "installing {} for {} failed with {status}",
@@ -525,20 +534,40 @@ impl AccountCredentials {
         Ok(())
     }
 
-    fn spawn_error<T>(&self, result: std::io::Result<T>) -> Result<T> {
+    fn spawn_error<T>(
+        &self,
+        request: &AccountToolsRequest,
+        result: std::io::Result<T>,
+    ) -> Result<T> {
         result.map_err(|err| {
-            let exe = std::env::current_exe()
+            let exe = account_mise(request)
                 .map(|exe| exe.display().to_string())
                 .unwrap_or_else(|_| "mise".to_string());
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+            if err.kind() == std::io::ErrorKind::PermissionDenied && request.mise.is_none() {
                 eyre::eyre!(
-                    "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise",
+                    "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise, or set [bootstrap.tools.{}].mise to one",
+                    self.name,
+                    self.name
+                )
+            } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                eyre::eyre!(
+                    "account '{}' cannot run {exe}, which [bootstrap.tools.{}].mise names",
+                    self.name,
                     self.name
                 )
             } else {
                 eyre::eyre!("failed to run {exe} as '{}': {err}", self.name)
             }
         })
+    }
+}
+
+/// The mise the account runs: the declared one, or the one running this helper.
+#[cfg(unix)]
+fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
+    match &request.mise {
+        Some(mise) => Ok(mise.into()),
+        None => Ok(std::env::current_exe()?),
     }
 }
 
@@ -692,6 +721,38 @@ env = { HOME = "/tmp" }"#,
         let a = request(r#"{ node = "22", jq = "1.7.1" }"#);
         assert!(a.same_installs(&request(r#"{ jq = "1.7.1", node = "22" }"#)));
         assert!(!a.same_installs(&request(r#"{ jq = "1.7.1", node = "24" }"#)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_can_run_another_mise() {
+        let request = |extra: &str| {
+            request_from_toml(
+                "mise-ci".to_string(),
+                parse(&format!("tools = {{ rust = \"stable\" }}\n{extra}")),
+            )
+        };
+        let declared = request(r#"mise = "/usr/local/libexec/mise""#).unwrap();
+        assert_eq!(declared.mise.as_deref(), Some("/usr/local/libexec/mise"));
+        assert_eq!(
+            account_mise(&declared).unwrap(),
+            std::path::Path::new("/usr/local/libexec/mise")
+        );
+        let default = request("").unwrap();
+        assert_eq!(default.mise, None);
+        assert_eq!(
+            account_mise(&default).unwrap(),
+            std::env::current_exe().unwrap()
+        );
+        // two config roots must agree on which mise the account runs
+        assert!(!declared.same_installs(&default));
+        for mise in ["mise", "bin/mise", "~/bin/mise", ""] {
+            let err = request(&format!("mise = \"{mise}\"")).unwrap_err();
+            assert!(
+                err.to_string().contains("must be an absolute path"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

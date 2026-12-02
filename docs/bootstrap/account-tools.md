@@ -11,14 +11,18 @@ for the service account a CI runner runs as.
 
 ## Example
 
-This installs Rust for the `mise-ci` account, with rustup and cargo in
-directories outside its home:
+This installs stable Rust with rustfmt and clippy for the `mise-ci` account,
+with rustup and cargo in directories outside its home:
 
 ```toml
 [bootstrap.tools.mise-ci]
-tools = { rust = "1.91.1" }
+tools = { "rust[components=rustfmt,clippy]" = "stable" }
 env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+mise = "/usr/local/libexec/mise"
 ```
+
+`mise` names the mise executable the account runs; see
+[Which mise the account runs](#which-mise).
 
 mise installs as the account, so the account must be able to create or write
 `CARGO_HOME` and `RUSTUP_HOME`. mise does not create those directories for it;
@@ -59,11 +63,28 @@ runs `mise install` as the account:
 - with `--no-config`, so neither your config nor a `mise.toml` in the account's
   home changes what is installed.
 
-The account runs the same `mise` binary as you do, so put mise somewhere every
-account can run it, such as `/usr/local/bin/mise`. A mise under your home
-directory fails with `account 'mise-ci' cannot run ...`. With
-[`mise bootstrap remote`](/bootstrap/remote.html), set `install_mise` to such a
-path.
+### Which mise the account runs {#which-mise}
+
+By default the account runs the same `mise` executable as you do. On macOS,
+and on many Linux systems, other accounts cannot enter your home directory, so
+a mise in `~/.local/bin`, where
+[`mise bootstrap remote`](/bootstrap/remote.html) installs it, fails with
+`account 'mise-ci' cannot run ...`.
+
+Set `mise` to a mise the account can run, such as the root-owned copy that
+[pull mode](/bootstrap/pull.html) runs:
+
+```toml
+[bootstrap.tools.mise-ci]
+tools = { "rust[components=rustfmt,clippy]" = "stable" }
+mise = "/usr/local/libexec/mise"
+```
+
+mise starts it only as the account, after it has switched to the account's
+user and groups, never as root. It must be an absolute path, and it must exist
+on every host the configuration applies to. Alternatively, install mise where
+every account can run it, such as `/usr/local/bin/mise`, and run bootstrap
+with that copy.
 
 Tools that mise installs as the account land in that account's mise data
 directory, by default `~/.local/share/mise` under its home. Set `MISE_DATA_DIR`
@@ -92,15 +113,16 @@ installs it.
 
 When several config files in one config root declare the same account, the
 most local declaration is used as a whole, and an included file's declaration
-sits below the file that includes it. mise does not merge `tools` or `env`
-across files. Declarations of one account in different config roots must agree,
+sits below the file that includes it. mise does not merge `tools`, `env`,
+or `mise` across files. Declarations of one account in different config roots must agree,
 or mise stops with an error.
 
 ## Reference
 
-| Field   | Default | Effect                                                                                                  |
-| ------- | ------- | ------------------------------------------------------------------------------------------------------- |
-| `tools` | `{}`    | Tools to install, keyed by tool name; each value is a version or a list of versions                     |
-| `env`   | `{}`    | Environment variables for the install, such as `CARGO_HOME`; it cannot set `HOME`, `USER`, or `LOGNAME` |
+| Field   | Default                    | Effect                                                                                                  |
+| ------- | -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `tools` | `{}`                       | Tools to install, keyed by tool name; each value is a version or a list of versions                     |
+| `env`   | `{}`                       | Environment variables for the install, such as `CARGO_HOME`; it cannot set `HOME`, `USER`, or `LOGNAME` |
+| `mise`  | the mise running bootstrap | Absolute path of the mise executable the account runs, such as `/usr/local/libexec/mise`                |
 
 `[bootstrap.tools]` works on Linux and macOS.
