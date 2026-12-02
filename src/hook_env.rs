@@ -981,7 +981,8 @@ fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
     }
     // Activation put its copy right ahead of the original PATH, so a copy
     // appended after that point is the user's.
-    let original_start = original_start(&paths, &original);
+    let first = positions.first().copied().unwrap_or(0);
+    let original_start = original_start(&paths, &original, first);
     let added = positions
         .iter()
         .rfind(|i| **i < original_start)
@@ -992,12 +993,17 @@ fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
     join_or(paths, path)
 }
 
-/// Where the original PATH begins within `paths`: at its first intact copy, so
-/// that entries the user appends are not taken for it. If the user has since
-/// edited it, match what is left of it from the end.
-fn original_start(paths: &[PathBuf], original: &[PathBuf]) -> usize {
+/// Where the original PATH begins within `paths`: at its first intact copy at
+/// or after `from`, the first copy of the mise directory. A copy ahead of that
+/// was prepended by the user, and taking the first one after it keeps appended
+/// entries from being mistaken for the original. If the user has since edited
+/// it, match what is left of it from the end.
+fn original_start(paths: &[PathBuf], original: &[PathBuf], from: usize) -> usize {
     let intact = (!original.is_empty())
-        .then(|| paths.windows(original.len()).position(|w| w == original))
+        .then(|| {
+            let mut windows = paths[from..].windows(original.len());
+            windows.position(|w| w == original).map(|i| i + from)
+        })
         .flatten();
     intact.unwrap_or_else(|| {
         original.iter().rev().fold(paths.len(), |end, entry| {
@@ -1258,6 +1264,14 @@ mod tests {
             path.extend_from_slice(&tail);
             assert_eq!(removed(&path, &two), join(&tail));
         }
+        // nor does prepending a copy of it
+        assert_eq!(
+            removed(
+                &["/usr/bin", "/opt/mise/bin", "/usr/bin", "/opt/mise/bin"],
+                &original
+            ),
+            join(&["/usr/bin", "/usr/bin", "/opt/mise/bin"])
+        );
         // an original PATH the user has edited is still found
         assert_eq!(
             removed(&["/opt/mise/bin", "/bin", "/opt/mise/bin"], &two),
