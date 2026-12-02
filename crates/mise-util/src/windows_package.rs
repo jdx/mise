@@ -39,12 +39,19 @@ fn in_package() -> bool {
 }
 
 /// Whether `path` is `root` or inside it, comparing Windows spellings: either separator, any case,
-/// with `.` and `..` resolved as Windows does, by name.
+/// with or without the `\\?\` prefix, with `.` and `..` resolved as Windows does, by name.
 #[cfg(any(windows, test))]
 fn is_below(path: &Path, root: &Path) -> bool {
     // Split by hand: off Windows, `Path` does not take `\` for a separator.
     let comparable = |p: &Path| {
-        let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        let mut p = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        // The extended-length and device prefixes name the same files as the plain spelling.
+        if let Some(rest) = p.strip_prefix(r"\\?\").or_else(|| p.strip_prefix(r"\\.\")) {
+            p = match rest.strip_prefix(r"unc\") {
+                Some(share) => format!(r"\\{share}"),
+                None => rest.to_string(),
+            };
+        }
         // `..` stops at the volume: `C:`, or the server and share of a UNC path.
         let volume = if p.starts_with(r"\\") { 2 } else { 1 };
         let mut parts: Vec<String> = Vec::new();
@@ -79,6 +86,8 @@ mod tests {
             "C:/Users/me/AppData/Local/mise",
             r"C:\Users\me\Documents\..\AppData\.\Local\mise",
             r"C:\..\Users\me\AppData\Local\mise",
+            r"\\?\C:\Users\me\AppData\Local\mise",
+            r"\\.\C:\Users\me\AppData\Local\mise",
         ] {
             assert!(is_below(Path::new(inside), root), "{inside}");
         }
@@ -92,6 +101,10 @@ mod tests {
         }
         assert!(is_below(
             Path::new(r"\\server\share\..\..\me\Local\mise"),
+            Path::new(r"\\server\share\me\Local")
+        ));
+        assert!(is_below(
+            Path::new(r"\\?\UNC\server\share\me\Local\mise"),
             Path::new(r"\\server\share\me\Local")
         ));
         assert!(!is_below(root, Path::new("")));
