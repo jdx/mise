@@ -827,27 +827,46 @@ fn refuse(path: &Path, meta: &std::fs::Metadata) -> eyre::Report {
 /// directories inside a link's target. A symbolic link, such as macOS's
 /// `/var`, is followed only when root owns it. A sticky directory such as
 /// `/tmp` is refused: another user could have created what sits in it.
+///
+/// On macOS each of them, links included, must also have no access control
+/// list entry that lets anyone but root change it, since an entry can grant
+/// what the mode bits deny. A list that cannot be read is refused. Linux
+/// needs no such check: a POSIX ACL caps every named entry at the mask that
+/// the group mode bits show, so a mode with no group write covers them.
 #[cfg(unix)]
 pub fn check_root_only_path(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    walk_path(path, |_, meta| {
-        if meta.file_type().is_symlink() {
-            // Linux reports every link as mode 0777, and a link's own mode
-            // means nothing: only a writer of its directory, which was
-            // checked before it, can replace it
+    walk_path(path, |path, meta| {
+        // Linux reports every link as mode 0777, and a link's own mode means
+        // nothing: only a writer of its directory, which was checked before
+        // it, or an ACL entry can replace it
+        let owner_ok = if meta.file_type().is_symlink() {
             meta.uid() == 0
         } else {
             root_only(meta)
+        };
+        if !owner_ok {
+            return Err(refuse(path, meta));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(entry) = crate::macos_acl::others_can_change(path)
+            .wrap_err_with(|| format!("refusing {}", path.display()))?
+        {
+            bail!("refusing {}: {entry}", path.display());
+        }
+        Ok(())
     })
     .map(|_| ())
 }
 
 /// Resolves `path` component by component, asking `trusted` about each
-/// directory entered, each link followed, and the final file, root first.
-/// Returns the resolved path.
+/// directory entered, each link followed, and the final file, root first, and
+/// returning the first refusal. Returns the resolved path.
 #[cfg(unix)]
-fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -> Result<PathBuf> {
+fn walk_path(
+    path: &Path,
+    trusted: impl Fn(&Path, &std::fs::Metadata) -> Result<()>,
+) -> Result<PathBuf> {
     use std::collections::VecDeque;
     use std::path::Component;
     // the most links the kernel follows while resolving one path
@@ -858,9 +877,7 @@ fn walk_path(path: &Path, trusted: impl Fn(&Path, &std::fs::Metadata) -> bool) -
     let check = |path: &Path| -> Result<std::fs::Metadata> {
         let meta = std::fs::symlink_metadata(path)
             .wrap_err_with(|| format!("checking {}", path.display()))?;
-        if !trusted(path, &meta) {
-            return Err(refuse(path, &meta));
-        }
+        trusted(path, &meta)?;
         Ok(meta)
     };
     let mut resolved = PathBuf::from("/");
@@ -1637,7 +1654,12 @@ mod tests {
         symlink(&safe, base.join("direct")).unwrap();
         // only what is inside the temporary directory is judged
         let trusted = |path: &Path, meta: &std::fs::Metadata| {
-            !path.starts_with(&base) || meta.file_type().is_symlink() || meta.mode() & 0o022 == 0
+            if !path.starts_with(&base) || meta.file_type().is_symlink() || meta.mode() & 0o022 == 0
+            {
+                Ok(())
+            } else {
+                Err(refuse(path, meta))
+            }
         };
         let err = walk_path(&base.join("pull"), trusted).unwrap_err();
         assert!(err.to_string().contains("open"), "{err}");
@@ -2080,6 +2102,36 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((old.user, old.self_update), (None, false));
+    }
+
+    /// An ACL entry that lets others change a root-owned path is refused,
+    /// whatever its mode says. Only root can make such a path, so this checks
+    /// the whole walk only when the tests run as root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_only_paths_refuse_acl_grants() {
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: not running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pin.toml");
+        std::fs::write(&file, "").unwrap();
+        if check_root_only_file(&file).is_err() {
+            eprintln!("skipping: the temporary directory is not root's alone");
+            return;
+        }
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow delete_child,add_file"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = check_root_only_file(&file).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("access control list"),
+            "{err:#}"
+        );
     }
 
     #[cfg(unix)]
