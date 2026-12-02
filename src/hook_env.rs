@@ -916,41 +916,100 @@ pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {
 /// Names the directory of the mise executable when activation added it to PATH.
 pub const ACTIVATE_DIR_KEY: &str = "__MISE_ACTIVATE_DIR";
 
+/// Set by a saved Nushell module around the `mise deactivate` that resets an
+/// inherited activation, when the module does not add the mise directory itself.
+pub const RESET_KEY: &str = "__MISE_RESET";
+
 /// Take the directory activation added for the mise executable back off PATH.
 ///
 /// Only `mise deactivate` does this. [`clear_old_env_patches`] also runs inside
 /// `hook-env` and at the start of a re-activation, where the session stays
 /// activated and the directory has to remain.
 pub fn remove_activate_dir(patches: &mut EnvDiffPatches) {
+    let original = env::__MISE_ORIG_PATH.as_deref().unwrap_or_default();
+    let original = crate::windows_posix::orig_path_for_windows(original);
+    patch_activate_dir(patches, |path, dir| {
+        without_added_entry(path, &original, dir)
+    });
+}
+
+/// Keep the directory activation added through the reset that precedes a
+/// re-activation. The new activation sees it on PATH and does not add it again.
+pub fn keep_activate_dir(patches: &mut EnvDiffPatches) {
+    let current = env::var("PATH").unwrap_or_default();
+    patch_activate_dir(patches, |path, dir| with_kept_entry(path, &current, dir));
+}
+
+fn patch_activate_dir(patches: &mut EnvDiffPatches, update: impl Fn(&str, &Path) -> String) {
     let Ok(dir) = env::var(ACTIVATE_DIR_KEY) else {
         return;
     };
-    let original = env::__MISE_ORIG_PATH.as_deref().unwrap_or_default();
-    let original = crate::windows_posix::orig_path_for_windows(original);
     for patch in patches {
         if let EnvDiffOperation::Change(k, path) = patch
             && k == &*PATH_KEY
         {
-            *path = without_added_entry(path, &original, Path::new(&dir));
+            *path = update(path, Path::new(&dir));
         }
     }
 }
 
-/// Remove the last `dir` entry from `path`, unless `path` holds no more copies
-/// of it than `original` did.
+/// The positions of `dir` in `paths`. The recorded spelling wins: another
+/// spelling counts only when that one is absent, since on a case-sensitive
+/// volume it can name a different directory.
+fn entry_positions(paths: &[PathBuf], dir: &Path) -> Vec<usize> {
+    let find = |matches: &dyn Fn(&Path) -> bool| {
+        (0..paths.len())
+            .filter(|i| matches(&paths[*i]))
+            .collect::<Vec<_>>()
+    };
+    let exact = find(&|p| p.as_os_str() == dir.as_os_str());
+    if exact.is_empty() {
+        find(&|p| file::paths_eq(p, dir))
+    } else {
+        exact
+    }
+}
+
+/// Remove the copy of `dir` that activation added, unless `path` holds no more
+/// copies of it than `original` did.
 fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
-    let is_dir = |p: &PathBuf| file::paths_eq(p, dir);
     let mut paths: Vec<PathBuf> = env::split_paths(path).collect();
-    let original_count = env::split_paths(original).filter(is_dir).count();
-    if paths.iter().filter(|p| is_dir(p)).count() <= original_count {
+    let original: Vec<PathBuf> = env::split_paths(original).collect();
+    let positions = entry_positions(&paths, dir);
+    if positions.len() <= entry_positions(&original, dir).len() {
         return path.to_string();
     }
-    if let Some(i) = paths.iter().rposition(is_dir) {
-        paths.remove(i);
+    // Activation put its copy right ahead of the original PATH, so a copy
+    // appended after that point is the user's.
+    let original_start = original
+        .first()
+        .and_then(|first| paths.iter().rposition(|p| p == first))
+        .unwrap_or(paths.len());
+    let added = positions
+        .iter()
+        .rfind(|i| **i < original_start)
+        .or(positions.last());
+    if let Some(i) = added {
+        paths.remove(*i);
     }
+    join_or(paths, path)
+}
+
+/// Put `dir` back in front of `path` when `current` has it and `path` lost it.
+fn with_kept_entry(path: &str, current: &str, dir: &Path) -> String {
+    let mut paths: Vec<PathBuf> = env::split_paths(path).collect();
+    let current: Vec<PathBuf> = env::split_paths(current).collect();
+    if entry_positions(&current, dir).is_empty() || !entry_positions(&paths, dir).is_empty() {
+        return path.to_string();
+    }
+    paths.insert(0, dir.to_path_buf());
+    join_or(paths, path)
+}
+
+fn join_or(paths: Vec<PathBuf>, fallback: &str) -> String {
     env::join_paths(paths)
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string())
+        .unwrap_or_else(|_| fallback.to_string())
 }
 
 /// Clear all aliases from the previous session. Called only during deactivation.
@@ -1145,7 +1204,8 @@ pub fn build_alias_commands(
 #[cfg(test)]
 mod tests {
     use super::{
-        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag, without_added_entry,
+        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag, with_kept_entry,
+        without_added_entry,
     };
     use crate::env;
     use std::path::Path;
@@ -1173,6 +1233,21 @@ mod tests {
             ),
             join(&["/opt/mise/bin", "/user", "/usr/bin"])
         );
+        // an appended copy stays at the end
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/usr/bin", "/opt/mise/bin"], &original),
+            join(&["/usr/bin", "/opt/mise/bin"])
+        );
+        // another spelling is left alone while the recorded one is there
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/usr/bin", "/opt/Mise/bin"], &original),
+            join(&["/usr/bin", "/opt/Mise/bin"])
+        );
+        // a reset puts back the copy it lost
+        let current = join(&["/opt/mise/bin", "/usr/bin"]);
+        assert_eq!(with_kept_entry(&original, &current, dir), current);
+        assert_eq!(with_kept_entry(&current, &current, dir), current);
+        assert_eq!(with_kept_entry(&original, &original, dir), original);
         // nothing to remove once PATH is already back to the original
         assert_eq!(removed(&["/usr/bin"], &original), original);
         let had_it = join(&["/opt/mise/bin", "/usr/bin"]);

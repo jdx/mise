@@ -158,7 +158,17 @@ pub(crate) fn build_deactivation_script(shell: &dyn Shell) -> String {
         return String::new();
     }
 
-    deactivation_script(shell, hook_env::clear_old_env_patches(shell))
+    let mut patches = hook_env::clear_old_env_patches(shell);
+    hook_env::keep_activate_dir(&mut patches);
+    deactivation_script(shell, patches)
+}
+
+/// The reset a saved Nushell module asks `mise deactivate` for: it undoes an
+/// inherited activation and leaves the session able to activate again.
+pub fn build_reset_script(shell: &dyn Shell) -> String {
+    let mut out = build_deactivation_script(shell);
+    out.push_str(&shell.unset_env("__MISE_ORIG_PATH"));
+    out
 }
 
 /// The script for `mise deactivate`. Unlike the reset at the start of a

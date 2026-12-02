@@ -45,3 +45,30 @@ eval "$("$MISE_EXE" activate bash)"
 eval "$(mise hook-env -s bash)"
 mise deactivate
 assert "count_mise_dir" "1"
+
+# re-activating where mise added no other PATH entries keeps the directory
+export PATH="${PATH%:"$MISE_DIR"}"
+cd ../plain || exit 1
+export MISE_NOT_FOUND_AUTO_INSTALL=false # or activation adds the shims
+eval "$("$MISE_EXE" activate bash)"
+eval "$(mise hook-env -s bash)"
+eval "$("$MISE_EXE" activate bash)"
+assert "count_mise_dir" "1"
+mise deactivate
+assert "count_mise_dir" "0"
+unset MISE_NOT_FOUND_AUTO_INSTALL
+
+# the reset a saved Nushell module asks for keeps the directory too
+eval "$("$MISE_EXE" activate bash)"
+assert_contains "__MISE_DIFF=${__MISE_DIFF:-} __MISE_RESET=1 MISE_SHELL=bash $MISE_EXE deactivate" "$MISE_DIR"
+assert_not_contains "__MISE_RESET=1 MISE_SHELL=bash $MISE_EXE deactivate" "unset __MISE_ACTIVATE_DIR"
+mise deactivate
+
+# a copy the user appends stays at the end
+cd ../project || exit 1
+eval "$("$MISE_EXE" activate bash)"
+eval "$(mise hook-env -s bash)"
+export PATH="$PATH:$MISE_DIR"
+mise deactivate
+assert "count_mise_dir" "1"
+assert "echo ${PATH##*:}" "$MISE_DIR"
