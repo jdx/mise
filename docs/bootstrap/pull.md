@@ -171,12 +171,43 @@ sudo mise bootstrap pull install --self-update
 ```
 
 Each run that applies a commit runs `mise bootstrap --self-update`, which
-installs the newest mise release over the pinned executable, after checking
+installs the newest eligible mise release (one at least
+`self_update.minimum_release_age` old) over the pinned executable, after checking
 the release's signature, and then applies the commit with the new version.
-A run that finds no new commit changes nothing, so pushing a signed commit
-is what updates the fleet. A failed update fails the apply, which is retried
-like any other failure. It needs a mise installed from a release binary,
-not one that a package manager such as Homebrew installed.
+
+A run with no new commit to apply checks for a new release too, once a day
+by default. When it installs one, it applies the current commit again with
+the new mise, so configuration that needs a newer mise takes effect without
+anyone pushing a commit. When there is no new release, it changes nothing.
+The check runs from the applied commit, verified again, with the pinned
+environments, so the repository's settings, such as
+`self_update.minimum_release_age`, apply to it as they do to an apply.
+Choose how often with `--self-update-interval`, or pass `0` to update mise
+only with an apply, of a new commit or with `run --force`. Installing again keeps
+the interval, and `--no-self-update` removes it:
+
+```sh
+sudo mise bootstrap pull install --repo ... --allowed-signers ... \
+  --self-update --self-update-interval 12h
+```
+
+`pull.toml` records an interval other than the default as
+`self_update_interval_secs`. A mise older than this option cannot read that
+key, so `install` refuses an interval other than the default when the pinned
+mise is that old: update it first.
+
+A failed update fails the run, like a failed apply: the host stays on the
+mise and the commit it has, and the update is retried on the next run, then
+with the same growing backoff. When the update succeeds but applying the
+commit with the new mise fails, that apply is retried the same way, until it
+succeeds. `run --force` retries at once. It needs a
+mise installed from a release binary, not one that a package manager such as
+Homebrew installed.
+
+`--self-update` updates only the executable the service runs. A mise that
+the [bootstrap user](#user) runs from its own home, such as
+`~/.local/bin/mise`, stays as it is; point it at the service's copy, or
+update it from the configuration.
 
 ## What each run does
 
@@ -186,7 +217,8 @@ yourself. Each run:
 1. Fetches the pinned ref from the pinned URL into the checkout in the pull
    directory.
 2. Checks that the checkout's `origin` is still the pinned URL.
-3. Stops if the ref still names the commit that last applied.
+3. Stops if the ref still names the commit that last applied, unless a
+   [scheduled mise update](#self-update) is due.
 4. Verifies the commit's SSH signature against the pinned allowed signers.
 5. Checks that the commit descends from the last commit that applied.
 6. Checks out the commit and runs `mise bootstrap --yes` from it. The
@@ -270,16 +302,16 @@ pin, `state.json`, and `last-applied.json` together, with the last apply as
 
 The pull directory holds:
 
-| File                       | Contents                                                                                                                            |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, and `allowed_signers_sha256` |
-| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                               |
-| `state.json`               | The last good commit, the last run, the last apply and its mise versions and resource counts, the last error, and the backoff       |
-| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                 |
-| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB; root's only                                                       |
-| `service.log`              | On macOS, what launchd captured from `mise bootstrap pull run` itself: its progress lines, without the bootstrap's output           |
-| `checkout/`                | The Git checkout the bootstrap runs from                                                                                            |
-| `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                |
+| File                       | Contents                                                                                                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pull.toml`                | What `install` pinned: `repository`, `ref`, `env`, `interval_secs`, `mise_bin`, `user`, `self_update`, `self_update_interval_secs`, and `allowed_signers_sha256`        |
+| `allowed_signers.<sha256>` | The signers that `install` copied, named by the digest in `pull.toml`                                                                                                   |
+| `state.json`               | The last good commit, the last run, the last apply and its mise versions and resource counts, the last error, the backoff, and when mise last checked for a new release |
+| `last-applied.json`        | The commit that last applied, with its repository, ref, signer, time, and host name                                                                                     |
+| `pull.log`, `pull.log.1`   | Each run's progress and the bootstrap's output, rotated at 4 MiB; root's only                                                                                           |
+| `service.log`              | On macOS, what launchd captured from `mise bootstrap pull run` itself: its progress lines, without the bootstrap's output                                               |
+| `checkout/`                | The Git checkout the bootstrap runs from                                                                                                                                |
+| `bin/sudo`                 | The `sudo` wrapper for a bootstrap that [acts for an account](#user)                                                                                                    |
 
 `last-applied.json` is meant for tools that report on a fleet:
 
@@ -313,6 +345,7 @@ sudo mise bootstrap pull install --self-update
 
 ```text
 mise bootstrap pull: changed self_update: false -> true
+mise bootstrap pull: changed self_update_interval: (none) -> 24h
 ```
 
 `install` prints each value it changes, or that the pin is unchanged. Add

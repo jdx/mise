@@ -2267,14 +2267,22 @@ The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE
                 arg <NAME>
             }
             flag --no-user help="Clear the pinned account, so root acts for itself"
-            flag --self-update help="Update the mise executable to the newest release before each apply" overrides=--no-self-update {
+            flag --self-update help="Keep the mise executable at the newest release" overrides=--no-self-update {
                 long_help #"""
-Update the mise executable to the newest release before each apply
+Keep the mise executable at the newest release
 
-Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure. Installing again keeps it on.
+Runs the bootstrap with `--self-update`, which installs the newest eligible signed mise release (see `self_update.minimum_release_age`) over the executable the service runs, then applies the commit with it. Runs with no new commit also check for a new release every `--self-update-interval`, and apply the current commit again with a mise they installed. A failed update fails the run, which is retried like a failed apply. Installing again keeps it on.
 """#
             }
-            flag --no-self-update help="Stop updating the mise executable before each apply" overrides=--self-update
+            flag --no-self-update help="Stop updating the mise executable" overrides=--self-update
+            flag --self-update-interval help="How often `--self-update` checks for a new release without a new commit" {
+                long_help #"""
+How often `--self-update` checks for a new release without a new commit
+
+Such as `12h` or `7d`; `1d` when self-update is turned on, and installing again keeps the pinned one. When a run installs a new release, it applies the current commit again with it. `0` updates mise only with an apply: of a new commit, or with `pull run --force`.
+"""#
+                arg <DURATION>
+            }
             flag --dir help="Directory for the pin, state, log and checkout" {
                 long_help #"""
 Directory for the pin, state, log and checkout
