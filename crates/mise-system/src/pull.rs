@@ -388,6 +388,12 @@ pub struct State {
     /// with an apply or on the pin's self-update interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_update_checked_at: Option<u64>,
+    /// The applied commit, when a scheduled update installed a new mise and
+    /// the commit has not applied with it yet. Cleared only by an apply that
+    /// succeeds, so a failed one is retried, with the backoff, even though
+    /// the next check finds no newer release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reapply_pending: Option<String>,
 }
 
 impl State {
@@ -419,17 +425,27 @@ impl State {
     /// Whether a run whose ref still names the applied `commit` checks for a
     /// new mise release now.
     pub fn self_update_check(&self, pin: &Pin, commit: &str, now: u64) -> SelfUpdateCheck {
+        let retry = (self.failed_commit.as_deref() == Some(commit))
+            .then_some(self.retry_after)
+            .flatten();
+        // a failed apply with the new mise, or a failed update, backs off
+        // like a failed apply of the commit
+        let backing_off = retry.filter(|until| now < *until);
+        // the commit has not applied with the mise an earlier check
+        // installed: apply it, whatever the pin now says
+        if self.reapply_pending.as_deref() == Some(commit) {
+            return match backing_off {
+                Some(until) => SelfUpdateCheck::BackOff { until },
+                None => SelfUpdateCheck::Reapply,
+            };
+        }
         let Some(every) = pin.self_update_interval() else {
             return SelfUpdateCheck::Off;
         };
-        // a failed update backs off like a failed apply of the commit
-        if self.failed_commit.as_deref() == Some(commit)
-            && let Some(until) = self.retry_after
-        {
-            return if now < until {
-                SelfUpdateCheck::BackOff { until }
-            } else {
-                SelfUpdateCheck::Due
+        if retry.is_some() {
+            return match backing_off {
+                Some(until) => SelfUpdateCheck::BackOff { until },
+                None => SelfUpdateCheck::Due,
             };
         }
         // a timer that fires a little early still checks on time
@@ -450,11 +466,14 @@ pub enum SelfUpdateCheck {
     Off,
     /// The last check was recent enough.
     NotDue,
-    /// The last update failed and its retry is not due yet.
-    BackOff {
-        until: u64,
-    },
+    /// The last update, or the apply after it, failed and its retry is not
+    /// due yet.
+    BackOff { until: u64 },
+    /// Check for a new release now.
     Due,
+    /// An earlier check installed a new mise, and the commit has not applied
+    /// with it yet: apply it again, without checking.
+    Reapply,
 }
 
 /// The record of the commit pull mode last applied cleanly, in
@@ -2040,6 +2059,42 @@ mod tests {
         // a failure of another commit counts from one
         state.record_failure("c2", pin.interval(), now);
         assert_eq!(state.failures, 1);
+    }
+
+    #[test]
+    fn a_failed_apply_after_an_update_is_retried_not_forgotten() {
+        let pin = self_update_pin(Some(86400));
+        let now = 1_000_000;
+        let mut state = State {
+            good_commit: Some("c1".into()),
+            self_update_checked_at: Some(now),
+            reapply_pending: Some("c1".into()),
+            ..State::default()
+        };
+        // the check is not due, but the apply with the new mise is
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now),
+            SelfUpdateCheck::Reapply
+        );
+        // and stays due with the backoff after it fails, even with
+        // scheduled checks turned off since
+        state.record_failure("c1", pin.interval(), now);
+        state.record_failure("c1", pin.interval(), now);
+        let until = state.retry_after.unwrap();
+        let off = self_update_pin(Some(0));
+        assert_eq!(
+            state.self_update_check(&off, "c1", now + 60),
+            SelfUpdateCheck::BackOff { until }
+        );
+        assert_eq!(
+            state.self_update_check(&off, "c1", until),
+            SelfUpdateCheck::Reapply
+        );
+        // a pending apply of another commit does not count
+        assert_eq!(
+            state.self_update_check(&pin, "c2", until),
+            SelfUpdateCheck::NotDue
+        );
     }
 
     #[cfg(unix)]

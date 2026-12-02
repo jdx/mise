@@ -32,6 +32,7 @@ case "\$1" in
   --version) echo "\$version test (fake)" ;;
   self-update)
     echo self-update >>"\$HOME/self-update-calls"
+    echo "\$PWD \${MISE_ENV:-none} \${MISE_TRUSTED_CONFIG_PATHS:-none}" >"\$HOME/self-update-env"
     if [[ -e "\$HOME/self-update-fail" ]]; then
       echo "no release for you" >&2
       exit 1
@@ -64,12 +65,12 @@ git -C "$repo" config gpg.format ssh
 # shellcheck disable=SC2016 # expanded by the bootstrap task, not here
 cat <<'EOF' >"$repo/mise.toml"
 [tasks.bootstrap]
-run = 'echo v1 > "$HOME/pull-out"'
+run = 'test ! -e "$HOME/apply-fail" && echo v1 > "$HOME/pull-out"'
 EOF
 git -C "$repo" add .
 git -C "$repo" -c user.signingkey="$keys/ops" commit -qS -m v1
 
-install="mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --mise-bin '$bin'"
+install="mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --mise-bin '$bin' --env ci"
 pull_run="mise bootstrap pull run --dir '$dir'"
 # makes the next run's check for a new release due
 check_due() {
@@ -105,6 +106,10 @@ check_due
 assert_succeed "$pull_run"
 assert "cat ~/self-update-calls" "self-update"
 assert_fail "test -e ~/pull-out"
+# from the verified checkout, trusted, with the pinned environments, so the
+# repository's settings such as self_update.minimum_release_age apply
+checkout=$(cd "$dir/checkout" && pwd -P)
+assert "cat ~/self-update-env" "$checkout ci $checkout"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
 
 # with a new release, it applies the current commit again with the new mise
@@ -119,6 +124,28 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    applied"
 # the new mise does not update again
 assert "tail -1 ~/mise-calls" "bootstrap --yes"
 
+# an apply with the new mise that fails is retried with the backoff, though
+# the next check would find no newer release
+echo 3.0.0 >~/next-version
+touch ~/apply-fail
+check_due
+rm ~/pull-out ~/self-update-calls
+assert_fail "$pull_run" "mise bootstrap failed"
+assert_contains "$bin --version" "3.0.0"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
+assert_fail "$pull_run" "mise bootstrap failed"
+assert_succeed "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
+# once the retry is due, it applies, without checking for a release again
+rm ~/apply-fail
+perl -pi -e 's/"retry_after": \d+/"retry_after": 1/' "$dir/state.json"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert "cat ~/self-update-calls" "self-update"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "3.0.0"'
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
+assert_not_contains "cat '$dir/state.json'" "reapply_pending"
+
 # a failed update fails the run, is retried on the next one, then backs off
 touch ~/self-update-fail
 check_due
@@ -128,7 +155,7 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
 assert_fail "$pull_run" "updating mise failed"
 assert_succeed "$pull_run"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
-assert_contains "cat '$dir/pull.log'" "updating mise failed 2 time(s)"
+assert_contains "cat '$dir/pull.log'" "failed 2 time(s); retrying after"
 assert_fail "test -e ~/pull-out"
 # --force applies, and updates, at once
 rm ~/self-update-fail

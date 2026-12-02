@@ -12,7 +12,8 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde_json::json;
 
 use crate::system::pull::{
-    self, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin, RunRecord, State,
+    self, Decision, ErrorRecord, LastApplied, Observed, Outcome, Paths, Pin, RunRecord,
+    SelfUpdateCheck, State,
 };
 
 /// Keep this host converged with a configuration repository, as root
@@ -1027,11 +1028,21 @@ impl BootstrapPullRun {
                 // verified now, as for `--force`: the signers may have changed
                 // since the commit applied
                 let reapply = decide(true);
-                if let Some(outcome) = scheduled_self_update(pin, paths, state, &commit, log)? {
-                    return Ok((outcome, Some(commit)));
+                let check = state.self_update_check(pin, &commit, pull::now_secs());
+                if matches!(check, SelfUpdateCheck::Off | SelfUpdateCheck::NotDue) {
+                    return Ok((Outcome::UpToDate, Some(commit)));
                 }
-                // the new mise applies the current commit again, so config
-                // that needs it takes effect without a new commit
+                if let SelfUpdateCheck::BackOff { until } = check {
+                    log.line(&format!(
+                        "updating mise for {commit}, or applying it with the new mise, failed {} time(s); retrying after {}",
+                        state.failures,
+                        pull::rfc3339(until)
+                    ));
+                    return Ok((Outcome::BackingOff, Some(commit)));
+                }
+                // the update reads its settings, such as
+                // `self_update.minimum_release_age`, from the checkout, so
+                // the commit must still verify; and the new mise applies it
                 let principal = match reapply {
                     Decision::Apply { principal } => principal,
                     Decision::Reject(reason) => {
@@ -1041,7 +1052,21 @@ impl BootstrapPullRun {
                         unreachable!("a forced decision applies or rejects")
                     }
                 };
-                log.line(&format!("mise was updated; applying {commit} again"));
+                if check == SelfUpdateCheck::Due {
+                    if !scheduled_self_update(pin, paths, state, &commit, log)? {
+                        return Ok((Outcome::UpToDate, Some(commit)));
+                    }
+                    // kept until the apply succeeds, so a failed one is
+                    // retried even though no newer release turns up
+                    state.reapply_pending = Some(commit.clone());
+                    log.line(&format!("mise was updated; applying {commit} again"));
+                } else {
+                    log.line(&format!(
+                        "applying {commit} again with the mise a scheduled update installed"
+                    ));
+                }
+                // the new mise applies the current commit again, so config
+                // that needs it takes effect without a new commit
                 self_update = false;
                 principal
             }
@@ -1084,6 +1109,7 @@ impl BootstrapPullRun {
         state.failures = 0;
         state.retry_after = None;
         state.last_error = None;
+        state.reapply_pending = None;
         if self_update {
             state.self_update_checked_at = Some(pull::now_secs());
         }
@@ -1148,41 +1174,33 @@ fn version_of(bin: &Path) -> Result<String> {
     }
 }
 
-/// On a run with nothing new to apply, checks for a new mise release when
-/// the pin's self-update interval has passed, and installs it over the
-/// pinned executable. Returns the outcome of a run that ends there, or
-/// `None` when mise changed, so the run applies the current commit again
-/// with it. A failed update is a failed run, retried with the same backoff
-/// as a failed apply.
+/// Checks for a new mise release, when the pin's self-update interval has
+/// passed on a run with nothing new to apply, and installs it over the
+/// pinned executable. The update runs from the verified commit's checkout
+/// with the pinned environments, as `mise bootstrap --self-update` does, so
+/// the repository's settings, such as `self_update.minimum_release_age`,
+/// apply to it. Returns whether mise changed, in which case the run applies
+/// the current commit again with it. A failed update is a failed run,
+/// retried with the same backoff as a failed apply.
 fn scheduled_self_update(
     pin: &Pin,
     paths: &Paths,
     state: &mut State,
     commit: &str,
     log: &mut RunLog,
-) -> std::result::Result<Option<Outcome>, RunFailure> {
-    match state.self_update_check(pin, commit, pull::now_secs()) {
-        pull::SelfUpdateCheck::Off | pull::SelfUpdateCheck::NotDue => {
-            return Ok(Some(Outcome::UpToDate));
-        }
-        pull::SelfUpdateCheck::BackOff { until } => {
-            log.line(&format!(
-                "updating mise failed {} time(s); retrying after {}",
-                state.failures,
-                pull::rfc3339(until)
-            ));
-            return Ok(Some(Outcome::BackingOff));
-        }
-        pull::SelfUpdateCheck::Due => {}
-    }
+) -> std::result::Result<bool, RunFailure> {
     log.line(&format!(
         "checking for a new mise release for {}",
         pin.mise_bin.display()
     ));
     let updated = (|| {
+        // the applied commit, verified this run, is what the checkout holds
+        pull::check_out(paths, commit)?;
+        let checkout = dunce::canonicalize(paths.checkout())?;
         let before = version_of(&pin.mise_bin)?;
         let mut command = Command::new(&pin.mise_bin);
         command.args(["self-update", "--yes"]);
+        in_checkout(&mut command, pin, &checkout);
         run_logged(command, paths, log, "mise self-update")?;
         let after = version_of(&pin.mise_bin)?;
         if before != after {
@@ -1193,14 +1211,16 @@ fn scheduled_self_update(
     match updated {
         Ok(updated) => {
             state.self_update_checked_at = Some(pull::now_secs());
-            // an update that failed before is over
-            if state.failed_commit.as_deref() == Some(commit) {
+            // an update that failed before is over. A pending apply of the
+            // commit never reaches a check: only the apply succeeding
+            // clears it
+            if !updated && state.failed_commit.as_deref() == Some(commit) {
                 state.failed_commit = None;
                 state.failures = 0;
                 state.retry_after = None;
                 state.last_error = None;
             }
-            Ok((!updated).then_some(Outcome::UpToDate))
+            Ok(updated)
         }
         Err(error) => {
             state.record_failure(commit, pin.interval(), pull::now_secs());
@@ -1276,16 +1296,22 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, self_update: bool) 
         command.env("PATH", path);
         log.line(&format!("acting for {name} (uid {})", user.uid));
     }
+    in_checkout(&mut command, pin, &checkout);
+    run_logged(command, paths, log, "mise bootstrap")?;
+    log.line("bootstrap finished");
+    Ok(())
+}
+
+/// Runs `command` from the verified checkout, trusted, with the pinned
+/// config environments.
+fn in_checkout(command: &mut Command, pin: &Pin, checkout: &Path) {
     command
-        .current_dir(&checkout)
-        .env("MISE_TRUSTED_CONFIG_PATHS", &checkout);
+        .current_dir(checkout)
+        .env("MISE_TRUSTED_CONFIG_PATHS", checkout);
     match &pin.env {
         Some(env) => command.env("MISE_ENV", env.join(",")),
         None => command.env_remove("MISE_ENV"),
     };
-    run_logged(command, paths, log, "mise bootstrap")?;
-    log.line("bootstrap finished");
-    Ok(())
 }
 
 /// Runs a mise command for the run with nobody to answer a prompt: stdin is

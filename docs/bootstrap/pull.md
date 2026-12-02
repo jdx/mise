@@ -176,6 +176,9 @@ A run with no new commit to apply checks for a new release too, once a day
 by default. When it installs one, it applies the current commit again with
 the new mise, so configuration that needs a newer mise takes effect without
 anyone pushing a commit. When there is no new release, it changes nothing.
+The check runs from the applied commit, verified again, with the pinned
+environments, so the repository's settings, such as
+`self_update.minimum_release_age`, apply to it as they do to an apply.
 Choose how often with `--self-update-interval`, or pass `0` to update mise
 only when a new commit applies:
 
@@ -186,7 +189,9 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... \
 
 A failed update fails the run, like a failed apply: the host stays on the
 mise and the commit it has, and the update is retried on the next run, then
-with the same growing backoff. `run --force` retries at once. It needs a
+with the same growing backoff. When the update succeeds but applying the
+commit with the new mise fails, that apply is retried the same way, until it
+succeeds. `run --force` retries at once. It needs a
 mise installed from a release binary, not one that a package manager such as
 Homebrew installed.
 
