@@ -7,10 +7,13 @@ use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use serde_json::{Value, json};
+use toml_edit::Item;
 use url::Url;
 
 use crate::args::BackendArg;
 use crate::audit::{Finding, Report, Severity};
+use crate::daemons::presets;
+use crate::file;
 use crate::toolset::ToolSource;
 
 /// The directory result paths are relative to: the root of the git repository
@@ -27,6 +30,7 @@ pub fn log(report: &Report, root: &Path) -> Value {
     let mut results = vec![];
     let mut notifications = vec![];
     let mut files = HashMap::new();
+    let root = file::desymlink_path(root);
     for finding in &report.findings {
         let Some(path) = finding.source.path() else {
             // A result needs a location, and code scanning rejects a whole
@@ -50,7 +54,8 @@ pub fn log(report: &Report, root: &Path) -> Value {
             "message": { "text": message(finding) },
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": artifact_location(path, root),
+                    // Code scanning shows nothing on a symlink.
+                    "artifactLocation": artifact_location(&file::desymlink_path(path), &root),
                     "region": { "startLine": line },
                 },
             }],
@@ -180,17 +185,35 @@ fn source_line(finding: &Finding, text: &str) -> usize {
     let tool = &*finding.requested;
     let line = match &finding.source {
         ToolSource::MiseToml(_) => mise_toml_line(text, tool),
+        ToolSource::MiseTomlDaemon(_) => daemon_line(text, tool),
         ToolSource::ToolVersions(_) => text.lines().position(|line| {
             line.split_whitespace()
                 .next()
                 .is_some_and(|name| !name.starts_with('#') && BackendArg::from(name) == *tool)
         }),
+        ToolSource::IdiomaticVersionFile(path)
+            if path
+                .file_name()
+                .is_some_and(|name| name == "go.mod" || name == "go.work") =>
+        {
+            go_directive_line(text)
+        }
         ToolSource::IdiomaticVersionFile(_) => {
             idiomatic_line(text, &[&finding.requested_version, &finding.version])
         }
         _ => None,
     };
     line.map_or(1, |line| line + 1)
+}
+
+/// The index of the line of a `go.mod` or `go.work` that names the toolchain:
+/// `toolchain`, or else `go`. Other lines, such as a requirement, can spell the
+/// same version.
+fn go_directive_line(text: &str) -> Option<usize> {
+    ["toolchain", "go"].into_iter().find_map(|directive| {
+        text.lines()
+            .position(|line| line.split_whitespace().next() == Some(directive))
+    })
 }
 
 /// The index of the line of a version file that pins the version. Each kind of
@@ -225,12 +248,37 @@ fn spells(line: &str, version: &str) -> bool {
 
 /// The index of the line naming `tool` under `[tools]`.
 fn mise_toml_line(text: &str, tool: &BackendArg) -> Option<usize> {
+    entry_line(text, "tools", |name, _| BackendArg::from(name) == *tool)
+}
+
+/// The index of the line declaring a daemon under `[daemons]` that runs `tool`.
+fn daemon_line(text: &str, tool: &BackendArg) -> Option<usize> {
+    entry_line(text, "daemons", |name, item| {
+        daemon_tool(name, item).is_some_and(|t| BackendArg::from(t.as_str()) == *tool)
+    })
+}
+
+/// The tool a daemon declaration asks for. Only a preset daemon has one, and
+/// the short form `postgres = "18"` is the preset of that name.
+fn daemon_tool(name: &str, item: &Item) -> Option<String> {
+    let Some(table) = item.as_table_like() else {
+        return presets::default_tool(name).ok();
+    };
+    let string = |key| table.get(key).and_then(Item::as_str);
+    let preset = string("preset")?;
+    match string("tool") {
+        Some(tool) => Some(tool.to_string()),
+        None => presets::default_tool(preset).ok(),
+    }
+}
+
+/// The index of the line of the first entry of the table `section` that
+/// `matches` its name and value.
+fn entry_line(text: &str, section: &str, matches: impl Fn(&str, &Item) -> bool) -> Option<usize> {
     let doc = toml_edit::Document::parse(text).ok()?;
-    let tools = doc.get("tools")?.as_table_like()?;
-    let (name, _) = tools
-        .iter()
-        .find(|(name, _)| BackendArg::from(*name) == *tool)?;
-    let (key, item) = tools.get_key_value(name)?;
+    let table = doc.get(section)?.as_table_like()?;
+    let (name, _) = table.iter().find(|(name, item)| matches(name, item))?;
+    let (key, item) = table.get_key_value(name)?;
     let start = key.span().or_else(|| item.span())?.start;
     Some(text.get(..start)?.matches('\n').count())
 }
@@ -287,6 +335,63 @@ version = "20.0.0"
     fn other_file_lines() {
         let source = ToolSource::ToolVersions(".tool-versions".into());
         assert_eq!(line(source, "# go\ngo 1.22.0\nnode 20.0.0\n", "node"), 3);
+    }
+
+    #[test]
+    fn daemon_lines() {
+        let text = r#"[daemons]
+redis = "8"
+
+[daemons.api]
+run = "serve"
+
+[daemons.db]
+preset = "postgres"
+version = "18"
+
+[daemons.other]
+preset = "postgres"
+version = "18"
+tool = "conda:postgresql"
+"#;
+        let source = || ToolSource::MiseTomlDaemon("mise.toml".into());
+        let tool = |preset| presets::default_tool(preset).unwrap();
+        assert_eq!(line(source(), text, &tool("redis")), 2);
+        assert_eq!(line(source(), text, &tool("postgres")), 7);
+        assert_eq!(line(source(), text, "conda:postgresql"), 11);
+        assert_eq!(line(source(), text, "python"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_is_reported_at_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("shared")).unwrap();
+        std::fs::write(
+            root.path().join("shared/mise.toml"),
+            "[tools]\nnode = \"20\"\n",
+        )
+        .unwrap();
+        let link = root.path().join("mise.toml");
+        std::os::unix::fs::symlink("shared/mise.toml", &link).unwrap();
+        let report = Report {
+            findings: vec![finding("A", "node", ToolSource::MiseToml(link))],
+            ..Default::default()
+        };
+        let location =
+            log(&report, root.path())["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+                .clone();
+        assert_eq!(location["artifactLocation"]["uri"], "shared/mise.toml");
+        assert_eq!(location["region"]["startLine"], 2);
+    }
+
+    #[test]
+    fn go_mod_lines() {
+        let source = || ToolSource::IdiomaticVersionFile("go.mod".into());
+        let text = "module example.com/app\nrequire example.com/lib v20.0.0\ngo 20.0.0\n";
+        assert_eq!(line(source(), text, "go"), 3);
+        let text = "go 1.20\n\ntoolchain go20.0.0\n";
+        assert_eq!(line(source(), text, "go"), 3);
     }
 
     #[test]
