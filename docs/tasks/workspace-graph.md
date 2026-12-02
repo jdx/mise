@@ -265,8 +265,13 @@ mise selects:
   member that depends, directly or through other packages, on a package whose
   entry was added, removed, or changed. If the change cannot be attributed (the
   lockfile does not parse, it is new or deleted, a workspace member was added
-  or removed, or something outside the package list changed), every project of
-  that ecosystem is selected. Other lockfiles count as ordinary files;
+  or removed, something outside the package list changed, or no member depends
+  on the changed package), every project of that ecosystem is selected. The
+  last case is how a uv workspace root without a `[project]` table behaves: uv
+  installs its `[dependency-groups]` into the environment every member shares,
+  so a change to one of those packages selects every uv project. Declare a
+  group in the members that use it to have it select only them. Other
+  lockfiles count as ordinary files;
 - every project that depends on a selected project, directly or through others.
 
 Then mise runs the matching tasks in those projects. Their dependencies run as

@@ -138,7 +138,8 @@ impl LockedPackages {
 /// Projects of `provider` whose locked dependencies differ between `before` and
 /// `after`. Returns every project of `provider` when the change cannot be
 /// attributed: either side is missing or unparseable, something outside the
-/// package list changed, or the set of workspace members changed.
+/// package list changed, the set of workspace members changed, or a changed
+/// package is one no member reaches.
 pub(super) fn affected_projects(
     provider: &str,
     before: Option<&str>,
@@ -182,13 +183,27 @@ pub(super) fn affected_projects(
         .cloned()
         .collect::<BTreeSet<_>>();
     let mut affected = BTreeSet::new();
+    let mut before_reached = BTreeSet::new();
+    let mut after_reached = BTreeSet::new();
     for (id, before_key) in &before_members {
-        let after_key = &after_members[id];
-        if !before.closure(before_key).is_disjoint(&changed)
-            || !after.closure(after_key).is_disjoint(&changed)
-        {
+        let before_closure = before.closure(before_key);
+        let after_closure = after.closure(&after_members[id]);
+        if !before_closure.is_disjoint(&changed) || !after_closure.is_disjoint(&changed) {
             affected.insert(id.clone());
         }
+        before_reached.extend(before_closure);
+        after_reached.extend(after_closure);
+    }
+    // A package no member reaches is locked for the workspace itself. uv lists
+    // the dependency groups of a root without `[project]` under `[manifest]`
+    // and installs them into the environment every member shares, so a change
+    // to one has no narrower owner than the provider.
+    let unowned = changed.iter().any(|key| {
+        (before.packages.contains_key(key) && !before_reached.contains(key))
+            || (after.packages.contains_key(key) && !after_reached.contains(key))
+    });
+    if unowned {
+        return Ok(all_projects);
     }
     Ok(affected)
 }
@@ -625,6 +640,91 @@ dev = [{ name = "ruff", specifier = ">=0.5" }]
         assert_eq!(
             affected(&provider, &graph, "packages/app/uv.lock", None, None),
             None
+        );
+    }
+
+    /// A root without `[project]` has no package entry: uv lists its dependency
+    /// groups under `[manifest]`, and nothing in the package list refers to them.
+    const UV_LOCK_VIRTUAL_ROOT: &str = r#"version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+members = ["app", "lib"]
+
+[manifest.dependency-groups]
+dev = [{ name = "pytest", specifier = "==9.2.0" }]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "packages/app" }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+source = { editable = "packages/lib" }
+
+[[package]]
+name = "pygments"
+version = "2.19.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "9.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "pygments" }]
+
+[[package]]
+name = "requests"
+version = "2.32.0"
+source = { registry = "https://pypi.org/simple" }
+"#;
+
+    #[test]
+    fn uv_lock_selects_every_member_for_a_package_only_the_root_locks() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join("pyproject.toml"),
+            "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n[dependency-groups]\ndev = [\"pytest==9.2.0\"]\n",
+        );
+        for name in ["app", "lib"] {
+            write(
+                &temp.path().join(format!("packages/{name}/pyproject.toml")),
+                &format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        let graph = WorkspaceProjectGraph::discover(&UvWorkspaceProvider, temp.path()).unwrap();
+        let provider = UvWorkspaceProvider;
+        let check = |before: &str, after: &str| {
+            affected(&provider, &graph, "uv.lock", Some(before), Some(after))
+        };
+        let all = Some(ids(&["uv:app", "uv:lib"]));
+
+        // Reached only through the root's `dev` group.
+        let pygments = UV_LOCK_VIRTUAL_ROOT.replace("2.19.0", "2.20.0");
+        assert_eq!(check(UV_LOCK_VIRTUAL_ROOT, &pygments), all);
+        // Dropped from the lockfile, so only the earlier side has it.
+        let dropped = UV_LOCK_VIRTUAL_ROOT
+            .replace("dependencies = [{ name = \"pygments\" }]\n", "")
+            .replace(
+                "[[package]]\nname = \"pygments\"\nversion = \"2.19.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n\n",
+                "",
+            );
+        assert_eq!(check(UV_LOCK_VIRTUAL_ROOT, &dropped), all);
+        assert_eq!(check(&dropped, UV_LOCK_VIRTUAL_ROOT), all);
+
+        // A package a member reaches is still attributed to that member.
+        let requests = UV_LOCK_VIRTUAL_ROOT.replace("2.32.0", "2.33.0");
+        assert_eq!(
+            check(UV_LOCK_VIRTUAL_ROOT, &requests),
+            Some(ids(&["uv:app"]))
+        );
+        assert_eq!(
+            check(UV_LOCK_VIRTUAL_ROOT, UV_LOCK_VIRTUAL_ROOT),
+            Some(BTreeSet::new())
         );
     }
 }
