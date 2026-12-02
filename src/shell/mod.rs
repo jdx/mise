@@ -1,4 +1,5 @@
 use crate::env;
+use crate::env_diff::EnvDiffPatches;
 use crate::hook_env;
 use indoc::formatdoc;
 use itertools::Itertools;
@@ -152,12 +153,41 @@ pub struct ActivateOptions {
     pub prelude: Vec<ActivatePrelude>,
 }
 
-pub fn build_deactivation_script(shell: &dyn Shell) -> String {
+pub(crate) fn build_deactivation_script(shell: &dyn Shell) -> String {
     if !env::is_activated() {
         return String::new();
     }
 
-    let mut out = hook_env::clear_old_env(shell);
+    let mut patches = hook_env::clear_old_env_patches(shell);
+    hook_env::keep_activate_dir(&mut patches);
+    deactivation_script(shell, patches)
+}
+
+/// The reset a saved Nushell module asks `mise deactivate` for: it undoes an
+/// inherited activation and leaves the session able to activate again.
+pub fn build_reset_script(shell: &dyn Shell) -> String {
+    let mut out = build_deactivation_script(shell);
+    out.push_str(&shell.unset_env("__MISE_ORIG_PATH"));
+    out
+}
+
+/// The script for `mise deactivate`. Unlike the reset at the start of a
+/// re-activation, it also removes what the activation prelude added to PATH.
+pub fn build_deactivate_command_script(shell: &dyn Shell) -> String {
+    let mut patches = hook_env::clear_old_env_patches(shell);
+    hook_env::remove_activate_dir(&mut patches);
+    let mut out = deactivation_script(shell, patches);
+    // Only unset what is set: fish's `set -e` fails on a missing variable,
+    // which would become the status of `mise deactivate`.
+    if env::var_os(hook_env::ACTIVATE_DIR_KEY).is_some() {
+        out.push_str(&shell.unset_env(hook_env::ACTIVATE_DIR_KEY));
+    }
+    out.push_str(&shell.unset_env("__MISE_ORIG_PATH"));
+    out
+}
+
+fn deactivation_script(shell: &dyn Shell, patches: EnvDiffPatches) -> String {
+    let mut out = hook_env::build_env_commands(shell, &patches);
     out.push_str(&hook_env::clear_aliases(shell));
     out.push_str(crate::packslip::completions::clear(&shell.to_string()));
     out.push_str(&shell.deactivate());
