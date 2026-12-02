@@ -1555,15 +1555,23 @@ fn scheduled_self_update(
         let mut command = Command::new(&pin.mise_bin);
         command.args(["self-update", "--yes"]);
         in_checkout(&mut command, pin, &checkout);
+        // The re-apply is on disk before the update can replace mise: a run
+        // stopped after the swap, by a restart or the service stopping,
+        // must still leave the commit to apply with the new mise, which a
+        // later check would find already up to date.
+        state.reapply_pending = Some(commit.to_string());
+        state.save(paths)?;
         let ran = run_logged(command, paths, log, "mise self-update", &mut false);
         // An update that failed can still have replaced the executable, and
         // one that succeeded may leave a version that cannot be read: unless
         // the executable is known to be unchanged, the commit must apply
-        // with it, and that stays due until an apply succeeds.
+        // with it, and that stays due until an apply succeeds. A check is
+        // only due with no re-apply pending, so one known unchanged has
+        // nothing else to keep.
         let after = version_of(&pin.mise_bin);
         let changed = after.as_ref().map_or(true, |after| *after != before);
-        if changed {
-            state.reapply_pending = Some(commit.to_string());
+        if !changed {
+            state.reapply_pending = None;
         }
         if let Ok(after) = &after
             && changed

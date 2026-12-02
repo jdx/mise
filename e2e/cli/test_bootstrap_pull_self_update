@@ -48,6 +48,11 @@ case "\$1" in
       echo "Updated mise"
       # an update that fails after it replaced the executable
       [[ ! -e "\$HOME/self-update-fail-after-swap" ]] || exit 1
+      # a run stopped right after the swap, as by a restart
+      if [[ -e "\$HOME/self-update-kill-run" ]]; then
+        kill -9 "\$PPID"
+        exit 1
+      fi
     else
       echo "mise is already up to date"
     fi
@@ -190,6 +195,22 @@ assert "cat ~/pull-out" "v1"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "unknown"'
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 rm ~/probe-fail-5.0.0
+
+# a run stopped right after an update replaced mise still leaves the commit
+# to apply with it, though the next check would find mise up to date
+echo 5.5.0 >~/next-version
+touch ~/self-update-kill-run
+check_due
+rm ~/pull-out
+assert_fail "$pull_run"
+rm ~/self-update-kill-run
+assert_contains "$bin --version" "5.5.0"
+assert_fail "test -e ~/pull-out"
+assert_contains "cat '$dir/state.json'" "reapply_pending"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "5.5.0"'
+assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 
 # a check that succeeds ends the count of the one that failed before it, so
 # an apply with the new mise that fails is retried at once, not backed off
