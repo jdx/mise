@@ -81,7 +81,8 @@ mise = "/usr/local/libexec/mise"
 ```
 
 mise starts it only as the account, after it has switched to the account's
-user and groups, never as root. It must be an absolute path, and it must exist
+user and groups, so it runs with the account's privileges rather than
+bootstrap's. Only `[bootstrap.tools.root]` runs it as root. It must be an absolute path, and it must exist
 on every host the configuration applies to. Alternatively, install mise where
 every account can run it, such as `/usr/local/bin/mise`, and run bootstrap
 with that copy.
