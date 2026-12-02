@@ -742,6 +742,14 @@ fn templates_may_run_commands(config: &Config) -> bool {
         || system::managed_files::has_template_files(config).unwrap_or(true)
 }
 
+/// `config`, once every `[bootstrap.repeat]` block in it expands. A block that
+/// does not would otherwise declare nothing, so the full run checks the first
+/// config and each one a dotfiles pass reloads or simulates before using it.
+fn checked(config: Arc<Config>) -> Result<Arc<Config>> {
+    system::repeat::check(&*config)?;
+    Ok(config)
+}
+
 /// Every config file bootstrap reads: the loaded config and the files of each
 /// selected `[bootstrap].config_roots` root.
 fn bootstrap_config_paths(config: &Config) -> indexmap::IndexSet<&Path> {
@@ -2887,7 +2895,7 @@ impl Bootstrap {
     /// Every bootstrap part in order. Returns what ran for the generation
     /// record; declined prompts end the run early with a note.
     async fn run_phases(&self) -> Result<Summary> {
-        let mut config = Config::get().await?;
+        let mut config = checked(Config::get().await?)?;
         let mut hooks = system::hooks_from_config(&config);
         let skip = self.skip_parts();
         if self.prune_dotfiles && !skip.contains(&BootstrapPart::Dotfiles) {
@@ -3283,7 +3291,7 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Dotfiles) {
             debug!("bootstrap: dotfiles skipped");
             if !self.dry_run {
-                config = Config::reset().await?;
+                config = checked(Config::reset().await?)?;
                 hooks = system::hooks_from_config(&config);
             }
         } else if let Some(user) = &as_user {
@@ -3299,7 +3307,7 @@ impl Bootstrap {
             }
             // as in the branch below: a hook may have changed root's config
             if !self.dry_run {
-                config = Config::reset().await?;
+                config = checked(Config::reset().await?)?;
                 hooks = system::hooks_from_config(&config);
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDotfiles)
@@ -3375,11 +3383,12 @@ impl Bootstrap {
                 let apply_config = if self.dry_run {
                     let simulated =
                         simulate_dotfiles_dry_run(&config, &files, &edits, &mut simulated_bodies)?;
-                    let simulated = config.with_bootstrap_dry_run_config_files(simulated)?;
+                    let simulated =
+                        checked(config.with_bootstrap_dry_run_config_files(simulated)?)?;
                     dry_run_base = Some(simulated.clone());
                     simulated
                 } else {
-                    Config::reset().await?
+                    checked(Config::reset().await?)?
                 };
                 files = system::files::files_from_config(&apply_config)?;
                 edits = system::edits::edits_from_config(&apply_config)?;
@@ -3431,11 +3440,12 @@ impl Bootstrap {
                     &edits,
                     &mut simulated_bodies,
                 )?;
-                config = config.with_bootstrap_dry_run_config_files(config_files.clone())?;
+                config =
+                    checked(config.with_bootstrap_dry_run_config_files(config_files.clone())?)?;
                 hooks = system::hooks_from_config(&config);
                 dry_run_config_files = Some(config_files);
             } else {
-                config = Config::reset().await?;
+                config = checked(Config::reset().await?)?;
                 hooks = system::hooks_from_config(&config);
             }
             // after the reload, so a configuration entry that deselects a group
@@ -3647,7 +3657,7 @@ impl Bootstrap {
                 system::account_tools::apply(&account_tools, self.dry_run)?;
             }
             if !self.dry_run {
-                config = Config::reset().await?;
+                config = checked(Config::reset().await?)?;
                 hooks = system::hooks_from_config(&config);
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostTools)
@@ -4754,6 +4764,7 @@ impl BootstrapPlan {
             crate::ui::sudo::set_inspection_without_prompt(true);
         }
         let config = Config::get().await?;
+        system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut plan = system::resources::plan(
             &config,
@@ -6539,6 +6550,7 @@ impl BootstrapStatus {
         }
         let last_applied = system::last_applied::read_latest();
         let config = Config::get().await?;
+        system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut report = self.collect(&config, &secrets).await?;
         if self.json {

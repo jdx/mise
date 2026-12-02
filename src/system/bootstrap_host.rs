@@ -21,11 +21,14 @@ use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
 /// A loaded config file, seen through the narrow interface the system modules use.
 ///
 /// `expand_repeat` is off for a body decoded without trusting or evaluating it: expanding
-/// `[bootstrap.repeat]` renders templates.
+/// `[bootstrap.repeat]` renders templates. `ctx` is the bootstrap template context of the
+/// config the file was read from when that is not the loaded config, such as one a bootstrap
+/// dry run simulates, so its blocks render with that config's vars.
 #[derive(Debug)]
 struct FileView {
     file: Arc<dyn ConfigFile>,
     expand_repeat: bool,
+    ctx: Option<Arc<tera::Context>>,
 }
 
 impl ConfigFileView for FileView {
@@ -41,10 +44,20 @@ impl ConfigFileView for FileView {
     fn bootstrap_config(&self) -> Option<BootstrapTomlConfig> {
         let bootstrap = self.file.bootstrap_config()?;
         Some(if self.expand_repeat {
-            crate::system::repeat::expand(bootstrap, self.file.get_path())
+            crate::system::repeat::expand(bootstrap, self.file.get_path(), self.ctx.as_deref())
         } else {
             bootstrap
         })
+    }
+    fn check_bootstrap_config(&self) -> Result<()> {
+        match self.file.bootstrap_config() {
+            Some(bootstrap) if self.expand_repeat => crate::system::repeat::check_file(
+                &bootstrap,
+                self.file.get_path(),
+                self.ctx.as_deref(),
+            ),
+            _ => Ok(()),
+        }
     }
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.file.dotfiles_config()
@@ -57,23 +70,49 @@ impl ConfigFileView for FileView {
     }
 }
 
-fn view(file: Arc<dyn ConfigFile>) -> Arc<dyn ConfigFileView> {
+fn view(file: Arc<dyn ConfigFile>, ctx: Option<Arc<tera::Context>>) -> Arc<dyn ConfigFileView> {
     Arc::new(FileView {
         file,
         expand_repeat: true,
+        ctx,
     })
 }
 
 pub fn view_map(map: &config::ConfigMap) -> host::ConfigMap {
     map.iter()
-        .map(|(path, file)| (path.clone(), view(file.clone())))
+        .map(|(path, file)| (path.clone(), view(file.clone(), None)))
+        .collect()
+}
+
+/// [`view_map`] for files of `config`. When `config` is not the loaded config, such as one a
+/// bootstrap dry run simulates, each view keeps `config`'s template context for its file, so
+/// a `[bootstrap.repeat]` block renders with the vars `config` declares.
+fn view_map_of(config: &Config, map: &config::ConfigMap) -> host::ConfigMap {
+    if config::is_loaded() && std::ptr::eq(config, &*Config::get_()) {
+        return view_map(map);
+    }
+    // files of one hierarchy share one context, so clone it once
+    let mut shared: Vec<(*const tera::Context, Arc<tera::Context>)> = vec![];
+    map.iter()
+        .map(|(path, file)| {
+            let ctx = config.bootstrap_tera_ctx(path);
+            let ctx = match shared.iter().find(|(seen, _)| std::ptr::eq(*seen, ctx)) {
+                Some((_, ctx)) => ctx.clone(),
+                None => {
+                    let owned = Arc::new(ctx.clone());
+                    shared.push((ctx, owned.clone()));
+                    owned
+                }
+            };
+            (path.clone(), view(file.clone(), Some(ctx)))
+        })
         .collect()
 }
 
 #[async_trait(?Send)]
 impl BootstrapConfig for Config {
     fn config_files(&self) -> host::ConfigMap {
-        view_map(&self.config_files)
+        view_map_of(self, &self.config_files)
     }
 
     fn vars(&self) -> indexmap::IndexMap<String, String> {
@@ -81,12 +120,14 @@ impl BootstrapConfig for Config {
     }
 
     fn bootstrap_config_maps(&self) -> Vec<host::ConfigMap> {
-        Config::bootstrap_config_maps(self).map(view_map).collect()
+        Config::bootstrap_config_maps(self)
+            .map(|map| view_map_of(self, map))
+            .collect()
     }
 
     fn selected_bootstrap_config_maps(&self) -> Vec<(PathBuf, host::ConfigMap)> {
         Config::selected_bootstrap_config_maps(self)
-            .map(|(root, files)| (root.to_path_buf(), view_map(files)))
+            .map(|(root, files)| (root.to_path_buf(), view_map_of(self, files)))
             .collect()
     }
 
@@ -150,11 +191,12 @@ pub fn register() {
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)
         },
-        parse_config_file: |path| Ok(view(Arc::new(MiseToml::from_file(path)?))),
+        parse_config_file: |path| Ok(view(Arc::new(MiseToml::from_file(path)?), None)),
         parse_config_body: |body, path| {
             Ok(Arc::new(FileView {
                 file: Arc::new(MiseToml::for_history_preflight(body, path)?),
                 expand_repeat: false,
+                ctx: None,
             }))
         },
     });

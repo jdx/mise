@@ -145,9 +145,13 @@ files treat a copy exactly like an entry you wrote out by hand:
   file. mise stops managing them, and, as for any deleted entry, leaves what
   they created in place. Remove those yourself, or declare them absent before
   lowering the count where the section supports `state = "absent"`.
-- A block that cannot be expanded, for example because `for_each` is missing or
-  does not render to a number or a list, warns and declares nothing, like any other
-  invalid entry.
+- A block that cannot be expanded fails `mise bootstrap`, `mise bootstrap plan`,
+  and `mise bootstrap status` before they change or report anything. That
+  includes a `for_each` or a key or string that does not render, a `for_each`
+  that is missing or does not render to a number or a list, and a copy that is
+  not a valid entry. The error names the block, its file, and the template
+  error. A subcommand that works on one part, such as
+  `mise bootstrap files apply`, warns and leaves the block out.
 
 ## See also
 
