@@ -11,6 +11,12 @@ description: "Show the pinned repository, the applied commit, the last run and t
 
 Show the pinned repository, the applied commit, the last run and the last error
 
+Needs no root. `last apply` describes the last run that started the
+bootstrap: whether it applied or failed, how long it took, the mise
+version that ran it and the one `--self-update` replaced, and the
+resource counts the bootstrap recorded. The bootstrap's output stays in
+the root-only `pull.log`.
+
 ## Flags
 - **`--dir <DIR>`** — Directory pull mode uses (see `install --dir`)
 - **`-J --json`** — Output in JSON format

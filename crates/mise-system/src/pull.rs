@@ -20,7 +20,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use eyre::{Result, WrapErr, bail, eyre};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+
+use crate::last_applied::StepCounts;
 
 /// Overrides the directory pull mode keeps its pin, state and checkout in.
 pub const DIR_ENV: &str = "MISE_BOOTSTRAP_PULL_DIR";
@@ -327,6 +330,105 @@ pub struct ErrorRecord {
     pub message: String,
 }
 
+/// What the last run that started the bootstrap did, kept in `state.json`
+/// so `status` can answer without root. It holds no bootstrap output, no
+/// secret input and no environment values: only times, the commit, mise
+/// versions and resource counts by kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyRecord {
+    pub started_at: String,
+    pub finished_at: String,
+    /// [`Outcome::Applied`] or [`Outcome::Failed`].
+    pub outcome: Outcome,
+    pub commit: String,
+    /// The mise that ran the bootstrap, after any self-update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise_version: Option<String>,
+    /// The version `--self-update` replaced, when the update changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise_updated_from: Option<String>,
+    /// Resource counts by kind (`package`, `file`, ...) from the record the
+    /// bootstrap itself writes when it finishes (see
+    /// [`crate::last_applied`]). Empty when the bootstrap failed or counted
+    /// nothing.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub steps: IndexMap<String, StepCounts>,
+}
+
+impl ApplyRecord {
+    /// Seconds from start to finish, when both times parse.
+    pub fn duration_secs(&self) -> Option<u64> {
+        let parse = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+        let started = parse(&self.started_at)?;
+        let finished = parse(&self.finished_at)?;
+        u64::try_from((finished - started).num_seconds()).ok()
+    }
+
+    /// One line for `status`: the outcome, commit, time, duration and mise.
+    pub fn describe(&self) -> String {
+        let mut line = format!("{} {} at {}", self.outcome, self.commit, self.finished_at);
+        if let Some(secs) = self.duration_secs() {
+            line.push_str(&format!(" in {}", format_secs(secs)));
+        }
+        if let Some(version) = &self.mise_version {
+            line.push_str(&format!(" with mise {version}"));
+            if let Some(from) = &self.mise_updated_from {
+                line.push_str(&format!(" (self-updated from {from})"));
+            }
+        }
+        line
+    }
+
+    /// The resource counts for `status`: totals, then the kinds that
+    /// changed.
+    pub fn describe_steps(&self) -> Option<String> {
+        let mut total = StepCounts::default();
+        for step in self.steps.values() {
+            total.changed += step.changed;
+            total.unchanged += step.unchanged;
+            total.unknown += step.unknown;
+        }
+        // hooks are counted under their kind with no resources, so a
+        // bootstrap of only hooks and tasks has kinds but nothing to count
+        if total == StepCounts::default() {
+            return None;
+        }
+        let mut line = format!("{} changed, {} unchanged", total.changed, total.unchanged);
+        if total.unknown > 0 {
+            line.push_str(&format!(", {} unknown", total.unknown));
+        }
+        let changed = self
+            .steps
+            .iter()
+            .filter(|(_, step)| step.changed > 0)
+            .map(|(kind, step)| format!("{kind} {}", step.changed))
+            .collect::<Vec<_>>();
+        if !changed.is_empty() {
+            line.push_str(&format!(" ({})", changed.join(", ")));
+        }
+        Some(line)
+    }
+}
+
+/// A short duration such as `42s`, `3m12s` or `1h05m`.
+pub fn format_secs(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The version in what `mise --version` prints, such as
+/// `2026.12.1 macos-arm64 (2026-12-01)`.
+pub fn parse_version_output(stdout: &str) -> Option<String> {
+    let line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
+    let version = line.split_whitespace().next()?;
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| version.to_string())
+}
+
 /// What pull mode remembers between runs, in `state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -342,6 +444,10 @@ pub struct State {
     pub good_record: Option<LastApplied>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunRecord>,
+    /// The last run that started the bootstrap, kept while later runs find
+    /// nothing new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_apply: Option<ApplyRecord>,
     /// The most recent error; cleared when a commit applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ErrorRecord>,
@@ -1817,6 +1923,122 @@ mod tests {
         assert!(validate_allowed_signers("ops@example.com\n").is_err());
         // a bare public key is not an allowed signers entry
         assert!(validate_allowed_signers("ssh-ed25519 AAAA ops\n").is_err());
+    }
+
+    #[test]
+    fn state_without_last_apply_still_loads() {
+        // a state.json written before `last_apply` existed
+        let old = r#"{
+  "good_commit": "1111111111111111111111111111111111111111",
+  "good_at": "2026-12-02T12:05:13Z",
+  "last_run": {
+    "started_at": "2026-12-02T12:04:00Z",
+    "finished_at": "2026-12-02T12:05:13Z",
+    "outcome": "applied",
+    "commit": "1111111111111111111111111111111111111111"
+  },
+  "failures": 0
+}"#;
+        let state: State = serde_json::from_str(old).unwrap();
+        assert_eq!(state.last_apply, None);
+        assert_eq!(state.last_run.unwrap().outcome, Outcome::Applied);
+    }
+
+    fn apply_record() -> ApplyRecord {
+        ApplyRecord {
+            started_at: "2026-12-02T12:02:01Z".into(),
+            finished_at: "2026-12-02T12:05:13Z".into(),
+            outcome: Outcome::Applied,
+            commit: COMMIT.into(),
+            mise_version: Some("2026.12.1".into()),
+            mise_updated_from: Some("2026.11.4".into()),
+            steps: [
+                (
+                    "package".to_string(),
+                    StepCounts {
+                        changed: 2,
+                        unchanged: 40,
+                        unknown: 0,
+                    },
+                ),
+                (
+                    "file".to_string(),
+                    StepCounts {
+                        changed: 0,
+                        unchanged: 7,
+                        unknown: 1,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    #[test]
+    fn describes_the_last_apply() {
+        let record = apply_record();
+        assert_eq!(record.duration_secs(), Some(192));
+        assert_eq!(
+            record.describe(),
+            format!(
+                "applied {COMMIT} at 2026-12-02T12:05:13Z in 3m12s with mise 2026.12.1 (self-updated from 2026.11.4)"
+            )
+        );
+        assert_eq!(
+            record.describe_steps().as_deref(),
+            Some("2 changed, 47 unchanged, 1 unknown (package 2)")
+        );
+        let failed = ApplyRecord {
+            outcome: Outcome::Failed,
+            mise_version: None,
+            mise_updated_from: None,
+            steps: IndexMap::new(),
+            ..record
+        };
+        assert_eq!(
+            failed.describe(),
+            format!("failed {COMMIT} at 2026-12-02T12:05:13Z in 3m12s")
+        );
+        assert_eq!(failed.describe_steps(), None);
+        // a bootstrap of only hooks has their kind, with nothing counted
+        let hooks_only = ApplyRecord {
+            steps: [("hook".to_string(), StepCounts::default())]
+                .into_iter()
+                .collect(),
+            ..failed
+        };
+        assert_eq!(hooks_only.describe_steps(), None);
+    }
+
+    #[test]
+    fn the_apply_record_round_trips() {
+        let record = apply_record();
+        let state = State {
+            last_apply: Some(record.clone()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_apply, Some(record));
+    }
+
+    #[test]
+    fn formats_durations_and_versions() {
+        assert_eq!(format_secs(0), "0s");
+        assert_eq!(format_secs(59), "59s");
+        assert_eq!(format_secs(192), "3m12s");
+        assert_eq!(format_secs(3900), "1h05m");
+        assert_eq!(
+            parse_version_output("2026.12.1 macos-arm64 (2026-12-01)\n").as_deref(),
+            Some("2026.12.1")
+        );
+        assert_eq!(
+            parse_version_output("banner\n2026.12.1-DEBUG linux-x64 (2026-12-01)\n\n").as_deref(),
+            Some("2026.12.1-DEBUG")
+        );
+        assert_eq!(parse_version_output(""), None);
+        assert_eq!(parse_version_output("error: nope"), None);
     }
 
     #[test]

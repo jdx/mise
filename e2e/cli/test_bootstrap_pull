@@ -94,6 +94,12 @@ assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v1"
 assert_contains "mise bootstrap pull status --dir '$dir'" "signed by ops@example.com"
+# status, readable without root, says what the apply did and with which mise
+assert_contains "mise bootstrap pull status --dir '$dir'" "last apply:  applied $v1 at "
+assert_contains "mise bootstrap pull status --dir '$dir'" " with mise "
+# a bootstrap of only tasks has nothing to count
+assert_not_contains "mise bootstrap pull status --dir '$dir'" "changes:"
+assert_contains "mise bootstrap pull status --dir '$dir' --json" '"last_apply": {'
 assert_contains "cat '$dir/last-applied.json'" "\"commit\": \"$v1\""
 assert_contains "cat '$dir/last-applied.json'" '"source": "pull"'
 
@@ -103,6 +109,8 @@ assert_succeed "$pull_run"
 assert_fail "cat ~/pull-out"
 assert_contains "cat '$dir/last-applied.json'" "\"commit\": \"$v1\""
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
+# a run that finds nothing new keeps the last apply's record
+assert_contains "mise bootstrap pull status --dir '$dir'" "last apply:  applied $v1 at "
 # --force applies it again
 assert_succeed "mise bootstrap pull run --dir '$dir' --force"
 assert "cat ~/pull-out" "v1"
@@ -156,6 +164,7 @@ assert_fail "$pull_run" "mise bootstrap failed"
 assert "cat '$dir/checkout/marker'" "v4"
 assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     $v4"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last apply:  failed $v5 at "
 # the first retry is on the next run, then it waits
 assert_fail "$pull_run" "mise bootstrap failed"
 assert_succeed "$pull_run"
@@ -166,6 +175,17 @@ assert_contains "cat '$dir/pull.log'" "exit 3"
 commit ops v6
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v6"
+# a bootstrap that manages resources records how many it changed, by kind
+cat <<EOF >"$repo/mise.toml"
+[bootstrap.files."$HOME/pull-file"]
+content = "hello"
+EOF
+git -C "$repo" add .
+git -C "$repo" -c user.signingkey="$keys/ops" commit -qS -m files
+assert_succeed "$pull_run"
+assert "cat ~/pull-file" "hello"
+assert_contains "mise bootstrap pull status --dir '$dir'" "changes:     1 changed, 0 unchanged (file 1)"
+assert_contains "mise bootstrap pull status --dir '$dir' --json" '"changed": 1'
 
 # moving the branch back to an older signed commit is refused
 git -C "$repo" reset -q --hard "$v4"
