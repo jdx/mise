@@ -63,4 +63,46 @@ _.test-cmd-shell = {}
         $LASTEXITCODE | Should -Be 0
         $out | Should -BeLike '*"TEST_CMD_SHELL_RESULT": "plugin-body"*'
     }
+
+    It 'runs a plugin command with the shell the plugin names' {
+        $pluginDir = Join-Path $env:MISE_DATA_DIR 'plugins\test-shell-option'
+        New-Item -ItemType Directory -Path (Join-Path $pluginDir 'hooks') -Force | Out-Null
+        @'
+PLUGIN = {}
+PLUGIN.name = "test-shell-option"
+PLUGIN.version = "1.0.0"
+PLUGIN.homepage = "https://example.com"
+PLUGIN.license = "MIT"
+PLUGIN.description = "Test the cmd.exec shell option"
+PLUGIN.minRuntimeVersion = "0.3.0"
+'@ | Out-File (Join-Path $pluginDir 'metadata.lua') -Encoding ascii
+        @'
+local cmd = require("cmd")
+
+function PLUGIN:MiseEnv(ctx)
+    -- cmd.exe would act on the `|` and leave `$env:` unexpanded.
+    local output = cmd.exec(
+        '$env:TEST_CMD_VALUE | ForEach-Object { "[$_]" }',
+        {
+            shell = { "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" },
+            env = { TEST_CMD_VALUE = "plugin-shell" },
+        }
+    )
+    output = output:gsub("%s+$", "")
+    return {
+        env = {{key = "TEST_SHELL_OPTION_RESULT", value = output}},
+        cacheable = false,
+        watch_files = {}
+    }
+end
+'@ | Out-File (Join-Path $pluginDir 'hooks\mise_env.lua') -Encoding ascii
+        @'
+[env]
+_.test-shell-option = {}
+'@ | Out-File $env:MISE_CONFIG_FILE -Encoding ascii
+
+        $out = mise env --json 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -BeLike '*"TEST_SHELL_OPTION_RESULT": "[[]plugin-shell]"*'
+    }
 }
