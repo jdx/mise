@@ -880,6 +880,11 @@ impl ToolVersion {
         if self.locked {
             return self.install_path();
         }
+        // Inside a Windows app package each trip through a link under
+        // `%LOCALAPPDATA%` leaks kernel memory, so name the installation itself.
+        if mise_util::windows_package::links_leak_under(self.ba().installs_path()) {
+            return self.install_path();
+        }
         // Identity layout: an unlocked request puts the friendly link path on
         // PATH (`installs/node/20`, `installs/node/20.1.0`), never the hashed
         // directory it points at, whenever that link is this installation.

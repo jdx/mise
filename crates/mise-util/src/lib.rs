@@ -101,6 +101,7 @@ pub mod wildcard;
 pub mod windows_console;
 #[cfg(windows)]
 pub mod windows_job;
+pub mod windows_package;
 pub mod windows_posix;
 #[cfg(windows)]
 pub mod windows_process;
