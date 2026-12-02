@@ -63,6 +63,28 @@ assert_contains "cat '$dir/pull.toml'" "repository = \"$PWD/later\""
 assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_contains "cat '$dir/pull.toml'" "repository = \"$repo\""
 assert_contains "cat '$dir/pull.toml'" "allowed_signers_sha256 = "
+
+# a first install needs the repository and its signers
+assert_fail "mise bootstrap pull install --repo '$repo' --dir '$PWD/pull-new' --no-service" "pass --repo and --allowed-signers"
+assert_fail "mise bootstrap pull install --allowed-signers '$keys/allowed_signers' --dir '$PWD/pull-new' --no-service" "pass --repo and --allowed-signers"
+# installing again keeps what it is not given, including the pinned signers
+assert_contains "mise bootstrap pull install --dir '$dir' --no-service --env ci --dry-run" "would keep the pinned $dir/allowed_signers."
+assert_contains "mise bootstrap pull install --dir '$dir' --no-service --env ci --dry-run" "would change env: (none) -> ci"
+assert_contains "mise bootstrap pull install --dir '$dir' --no-service --interval 1h --env ci 2>&1" "changed interval: 30m -> 1h"
+assert_contains "cat '$dir/pull.toml'" "repository = \"$repo\""
+assert_contains "cat '$dir/pull.toml'" 'ref = "main"'
+assert_contains "cat '$dir/pull.toml'" "interval_secs = 3600"
+assert_contains "cat '$dir/pull.toml'" 'env = ["ci"]'
+# --no-env clears the environments
+assert_fail "mise bootstrap pull install --dir '$dir' --no-service --env ci --no-env"
+assert_contains "mise bootstrap pull install --dir '$dir' --no-service --no-env --interval 30m 2>&1" "changed env: ci -> (none)"
+assert_not_contains "cat '$dir/pull.toml'" "env ="
+assert_contains "mise bootstrap pull install --dir '$dir' --no-service 2>&1" "the pin is unchanged"
+# a pinned signers file that no longer matches its digest is not kept
+cp "$dir"/allowed_signers.* "$keys/saved"
+echo "intruder@example.com $(cat "$keys/intruder.pub")" >>"$dir"/allowed_signers.*
+assert_fail "mise bootstrap pull install --dir '$dir' --no-service" "pass --allowed-signers"
+cp "$keys/saved" "$dir"/allowed_signers.*
 assert_contains "mise bootstrap pull status --dir '$dir'" "applied:     none"
 
 # a signed commit applies
@@ -93,7 +115,7 @@ git -C "$repo" checkout -q -f main
 assert_succeed "mise bootstrap pull install --repo '$repo' --ref side --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "s1"
-assert_succeed "mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service"
+assert_contains "mise bootstrap pull install --ref main --dir '$dir' --no-service 2>&1" "changed ref: side -> main"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 

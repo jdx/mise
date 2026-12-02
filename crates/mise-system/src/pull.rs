@@ -247,9 +247,9 @@ pub fn signers_digest(content: &str) -> String {
     hex::encode(sha2::Sha256::digest(content.as_bytes()))
 }
 
-/// Reads the allowed signers that `pin` names and checks they are the ones
-/// it pinned.
-pub fn load_allowed_signers(paths: &Paths, pin: &Pin) -> Result<()> {
+/// Reads the allowed signers that `pin` names, checks they are the ones it
+/// pinned, and returns them.
+pub fn load_allowed_signers(paths: &Paths, pin: &Pin) -> Result<String> {
     let path = paths.allowed_signers(pin);
     let content =
         std::fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
@@ -261,7 +261,7 @@ pub fn load_allowed_signers(paths: &Paths, pin: &Pin) -> Result<()> {
         );
     }
     validate_allowed_signers(&content)?;
-    Ok(())
+    Ok(content)
 }
 
 /// Removes signers files that the pin no longer names.
