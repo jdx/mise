@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# The dotfiles phase of `mise bootstrap` can deploy mise's own config and read
+# it again. A `[bootstrap.repeat]` block in the new config that does not render
+# fails the run, as one in the first config does, instead of being dropped.
+
+config="$MISE_CONFIG_DIR/config.toml"
+conf_d="$MISE_CONFIG_DIR/conf.d/reviewed.toml"
+src="$HOME/dotfiles-checkout"
+mkdir -p "$src" "$MISE_CONFIG_DIR/conf.d"
+
+# the live config only deploys a conf.d file; that file has a repeat block whose
+# for_each does not parse (a Tera test takes named arguments)
+printf '[dotfiles]\n"%s" = { source = "%s/reviewed.toml", mode = "copy" }\n' "$conf_d" "$src" >"$config"
+cat >"$src/reviewed.toml" <<'TOML'
+[bootstrap.repeat.runners]
+for_each = '{% if bootstrap.host.hostname is starting_with("mini") %}3{% else %}2{% endif %}'
+
+[bootstrap.repeat.runners.directories."~/runner-{{ repeat.item }}"]
+TOML
+
+message='[bootstrap.repeat.runners] in ~/.config/mise/conf.d/reviewed.toml: failed to render for_each'
+assert_fail_contains "mise bootstrap --only dotfiles --dry-run 2>&1" "$message"
+assert_fail "test -e $conf_d"
+
+# the conf.d file the run already wrote stays, but the run fails
+assert_fail_contains "mise bootstrap --only dotfiles --yes 2>&1" "$message"
+assert_contains "cat $conf_d" "bootstrap.repeat.runners"
+assert_fail "test -e ~/runner-1"
+
+# A block in the new config renders with the vars the new config declares: a
+# dry run checks the simulated config with its own vars, not the live ones,
+# which do not declare `runners`.
+rm -f "$conf_d"
+cat >"$src/reviewed.toml" <<'TOML'
+[vars]
+runners = 3
+
+[bootstrap.repeat.runners]
+for_each = "{{ vars.runners }}"
+
+[bootstrap.repeat.runners.directories."~/runner-{{ repeat.item }}"]
+TOML
+assert_succeed "mise bootstrap --only dotfiles,files --dry-run"
+assert_fail "test -e $conf_d"
+assert_succeed "mise bootstrap --only dotfiles,files --yes"
+assert_contains "cat $conf_d" "runners = 3"
+# system files apply before dotfiles, so the next run creates the copies
+assert_succeed "mise bootstrap --only dotfiles,files --yes"
+assert_succeed "test -d ~/runner-3"
+assert_fail "test -e ~/runner-4"

@@ -29,24 +29,79 @@ const MAX_ITEMS: usize = 1000;
 
 /// `bootstrap` with each `[bootstrap.repeat]` block replaced by the entries it expands to.
 ///
-/// A block that cannot be expanded warns and adds nothing, like any other invalid entry.
-pub fn expand(bootstrap: BootstrapTomlConfig, config_path: &Path) -> BootstrapTomlConfig {
+/// `ctx` is the bootstrap template context of the config that holds the file, or `None` for
+/// the loaded config's. A block that cannot be expanded warns and adds nothing here, so
+/// commands that only read the config keep working; `mise bootstrap` itself calls [`check`]
+/// first and fails instead.
+pub fn expand(
+    bootstrap: BootstrapTomlConfig,
+    config_path: &Path,
+    ctx: Option<&Context>,
+) -> BootstrapTomlConfig {
     if bootstrap.repeat.is_empty() {
         return bootstrap;
     }
-    let mut ctx = crate::host::loaded_config()
-        .map(|config| config.bootstrap_tera_ctx(config_path).clone())
-        .unwrap_or_default();
+    let ctx = context(config_path, ctx);
+    let (bootstrap, warnings, errors) = expand_with(bootstrap, &ctx, config_path);
+    for message in warnings.into_iter().chain(errors) {
+        warn_once(message);
+    }
+    bootstrap
+}
+
+/// Fails when a `[bootstrap.repeat]` block of this file cannot be expanded, such as a
+/// `for_each` or a key that does not render, instead of letting it declare nothing. `ctx` is
+/// as for [`expand`].
+pub fn check_file(
+    bootstrap: &BootstrapTomlConfig,
+    config_path: &Path,
+    ctx: Option<&Context>,
+) -> Result<()> {
+    if bootstrap.repeat.is_empty() {
+        return Ok(());
+    }
+    let ctx = context(config_path, ctx);
+    let (_, _, errors) = expand_with(bootstrap.clone(), &ctx, config_path);
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+    Ok(())
+}
+
+/// [`check_file`] for every config file bootstrap reads.
+pub fn check(config: &crate::host::Config) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut errors = vec![];
+    for map in config.bootstrap_config_maps() {
+        for (path, file) in map {
+            if seen.insert(path)
+                && let Err(err) = file.check_bootstrap_config()
+            {
+                errors.push(format!("{err}"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+    Ok(())
+}
+
+/// The bootstrap template context for the file at `config_path`: `ctx`, or the loaded
+/// config's.
+fn context(config_path: &Path, ctx: Option<&Context>) -> Context {
+    let mut ctx = match ctx {
+        Some(ctx) => ctx.clone(),
+        None => crate::host::loaded_config()
+            .map(|config| config.bootstrap_tera_ctx(config_path).clone())
+            .unwrap_or_default(),
+    };
     if ctx.get("config_root").is_none() {
         let config_root = crate::host::config_root(config_path);
         ctx.insert("config_root", &config_root.to_string_lossy());
     }
     crate::host_context::insert(&mut ctx);
-    let (bootstrap, warnings) = expand_with(bootstrap, &ctx, config_path);
-    for warning in warnings {
-        warn_once(warning);
-    }
-    bootstrap
+    ctx
 }
 
 /// Every view of a config file expands it again, so report each problem once.
@@ -61,14 +116,16 @@ fn warn_once(message: String) {
     }
 }
 
-/// [`expand`] against an explicit context, returning the warnings instead of printing them.
+/// [`expand`] against an explicit context, returning the warnings and the errors of the blocks
+/// that could not be expanded instead of printing them. A block with an error adds nothing.
 fn expand_with(
     mut bootstrap: BootstrapTomlConfig,
     ctx: &Context,
     config_path: &Path,
-) -> (BootstrapTomlConfig, Vec<String>) {
+) -> (BootstrapTomlConfig, Vec<String>, Vec<String>) {
     let display = mise_util::file::display_path(config_path);
     let mut warnings = vec![];
+    let mut errors = vec![];
     // blocks expand in the order of the files that declared them, the file's own first, so a
     // higher-priority file's copies win
     let mut blocks = vec![];
@@ -98,10 +155,10 @@ fn expand_with(
                     ));
                 }
             }
-            Err(err) => warnings.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
+            Err(err) => errors.push(format!("[bootstrap.repeat.{name}] in {display}: {err}")),
         }
     }
-    (bootstrap, warnings)
+    (bootstrap, warnings, errors)
 }
 
 /// Render and parse one copy of the block per item, all of them together.
@@ -390,18 +447,20 @@ mod tests {
     }
 
     fn expand_ok(toml: &str, ctx: &Context) -> BootstrapTomlConfig {
-        let (out, warnings) =
+        let (out, warnings, errors) =
             expand_with(bootstrap(toml), ctx, Path::new("/home/u/proj/mise.toml"));
         assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(errors, Vec::<String>::new());
         out
     }
 
     fn expand_err(toml: &str, ctx: &Context) -> String {
-        let (out, warnings) =
+        let (out, warnings, errors) =
             expand_with(bootstrap(toml), ctx, Path::new("/home/u/proj/mise.toml"));
         assert!(out.files.is_empty() && out.directories.is_empty());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        warnings[0].clone()
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors[0].clone()
     }
 
     const RUNNERS: &str = r#"
@@ -505,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_copy_never_replaces_an_entry_declared_outside_the_block() {
-        let (out, warnings) = expand_with(
+        let (out, warnings, _) = expand_with(
             bootstrap(
                 r#"
                 [directories."/srv/2"]
@@ -569,6 +628,76 @@ mod tests {
     }
 
     #[test]
+    fn a_for_each_that_does_not_render_is_an_error() {
+        // a Tera test takes named arguments, so this does not parse
+        let err = expand_err(
+            r#"
+            [repeat.runners]
+            for_each = '{% if bootstrap.host.name is starting_with("mini") %}3{% else %}2{% endif %}'
+            [repeat.runners.directories."/srv/{{ repeat.item }}"]
+            "#,
+            &ctx(None),
+        );
+        assert!(err.starts_with("[bootstrap.repeat.runners] in "), "{err}");
+        assert!(err.contains("failed to render for_each"), "{err}");
+    }
+
+    #[test]
+    fn a_key_that_does_not_render_is_an_error() {
+        let err = expand_err(
+            r#"
+            [repeat.dirs]
+            for_each = 1
+            [repeat.dirs.directories."/srv/{{ repeat.nope }}"]
+            "#,
+            &ctx(None),
+        );
+        assert!(err.contains("item 1: failed to render"), "{err}");
+    }
+
+    #[test]
+    fn check_file_fails_on_a_block_that_does_not_expand() {
+        let path = Path::new("/home/u/proj/mise.toml");
+        let ok = bootstrap(
+            r#"
+            [repeat.dirs]
+            for_each = 1
+            [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+            "#,
+        );
+        check_file(&ok, path, Some(&ctx(None))).unwrap();
+        let bad = bootstrap(
+            r#"
+            [repeat.dirs]
+            for_each = "{{ nope }}"
+            [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+            "#,
+        );
+        let err = check_file(&bad, path, Some(&ctx(None)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[bootstrap.repeat.dirs]"), "{err}");
+        assert!(err.contains("failed to render for_each"), "{err}");
+    }
+
+    #[test]
+    fn check_file_renders_with_the_given_context() {
+        // such as a config a dry run simulates, whose vars the loaded config lacks
+        let path = Path::new("/home/u/proj/mise.toml");
+        let block = bootstrap(
+            r#"
+            [repeat.dirs]
+            for_each = "{{ vars.runners }}"
+            [repeat.dirs.directories."/srv/{{ repeat.item }}"]
+            "#,
+        );
+        let mut with_vars = ctx(None);
+        with_vars.insert("vars", &serde_json::json!({ "runners": 3 }));
+        check_file(&block, path, Some(&with_vars)).unwrap();
+        assert!(check_file(&block, path, Some(&ctx(None))).is_err());
+    }
+
+    #[test]
     fn an_invalid_copy_names_the_item() {
         let err = expand_err(
             r#"
@@ -584,7 +713,7 @@ mod tests {
 
     #[test]
     fn an_unknown_key_in_a_copy_warns() {
-        let (out, warnings) = expand_with(
+        let (out, warnings, _) = expand_with(
             bootstrap(
                 r#"
                 [repeat.dirs]
@@ -648,8 +777,8 @@ mod tests {
     }
 
     #[test]
-    fn a_block_without_for_each_warns_and_the_rest_stays() {
-        let (out, warnings) = expand_with(
+    fn a_block_without_for_each_is_an_error_and_the_rest_stays() {
+        let (out, warnings, errors) = expand_with(
             bootstrap(
                 r#"
                 [directories."/srv/static"]
@@ -660,7 +789,8 @@ mod tests {
             Path::new("/home/u/proj/mise.toml"),
         );
         assert_eq!(out.directories.keys().collect::<Vec<_>>(), ["/srv/static"]);
-        assert!(warnings[0].contains("for_each is required"), "{warnings:?}");
+        assert_eq!(warnings, Vec::<String>::new());
+        assert!(errors[0].contains("for_each is required"), "{errors:?}");
     }
 
     #[test]
@@ -685,7 +815,7 @@ mod tests {
             mode = "0755"
             "#,
         ));
-        let (out, warnings) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        let (out, warnings, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(
             out.directories.keys().collect::<Vec<_>>(),
@@ -716,7 +846,7 @@ mod tests {
             mode = "0755"
             "#,
         ));
-        let (out, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        let (out, _, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
         assert_eq!(out.directories["/srv/shared"].mode.as_deref(), Some("0700"));
     }
 
@@ -747,7 +877,7 @@ mod tests {
             mode = "0755"
             "#,
         ));
-        let (out, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
+        let (out, _, _) = expand_with(own, &ctx(None), Path::new("/home/u/proj/mise.toml"));
         assert_eq!(out.directories["/srv/shared"].mode.as_deref(), Some("0700"));
     }
 

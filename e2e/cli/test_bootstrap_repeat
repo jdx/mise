@@ -122,3 +122,25 @@ for_each = [1, 2]
 [bootstrap.repeat.dirs.directories."~/bad/shared"]
 EOF
 assert_contains "mise bootstrap files status 2>&1" 'item 2 declares directories."~/bad/shared" again'
+
+# A for_each that does not render fails the bootstrap instead of dropping the
+# block: a Tera test takes named arguments, so this one does not parse.
+cat >mise.toml <<'EOF2'
+[bootstrap.repeat.runners]
+for_each = '{% if bootstrap.host.hostname is starting_with("mini") %}3{% else %}2{% endif %}'
+
+[bootstrap.repeat.runners.directories."~/bad/runner-{{ repeat.item }}"]
+EOF2
+for cmd in "mise bootstrap --yes --only files" "mise bootstrap --dry-run" "mise bootstrap plan" "mise bootstrap status"; do
+  assert_fail_contains "$cmd 2>&1" '[bootstrap.repeat.runners] in ~/workdir/bad/mise.toml: failed to render for_each'
+done
+assert_fail "test -e ~/bad/runner-1"
+
+# So does a key that does not render.
+cat >mise.toml <<'EOF2'
+[bootstrap.repeat.dirs]
+for_each = 2
+
+[bootstrap.repeat.dirs.directories."~/bad/{{ repeat.nope }}"]
+EOF2
+assert_fail_contains "mise bootstrap --yes --only files 2>&1" 'item 1: failed to render'
