@@ -52,6 +52,7 @@ pub use tool_version_options::{
     ToolOptions, ToolVersionOptions, parse_toml_keeping_float_spelling, parse_tool_options,
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
+pub use toolset_env::SplitEnv;
 
 mod builder;
 pub mod env_cache;
