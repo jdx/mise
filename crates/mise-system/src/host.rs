@@ -26,6 +26,11 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn project_root(&self) -> Option<PathBuf>;
     fn config_root(&self) -> PathBuf;
     fn bootstrap_config(&self) -> Option<BootstrapTomlConfig>;
+    /// Fails when this file's `[bootstrap]` cannot be read whole, such as a
+    /// `[bootstrap.repeat]` block that does not render; [`Self::bootstrap_config`] only warns.
+    fn check_bootstrap_config(&self) -> Result<()> {
+        Ok(())
+    }
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig>;
     fn dotfile_groups_config(&self) -> Option<DotfileGroupsTomlConfig>;
     fn history_config(&self) -> Option<HistoryTomlConfig>;

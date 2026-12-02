@@ -15,8 +15,9 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RepeatTomlConfig {
     /// the items to repeat for: a number N (the items 1 to N), an array, or a template that renders to a number or a JSON array, such as "{{ bootstrap.host.vars.runners | default(value=1) }}"
-    // Optional to serde so a block without it warns when it expands instead of rejecting the
-    // whole file; required in the schema. An `Option` is optional to serde without
+    // Optional to serde so a block without it fails `mise bootstrap` when it expands, and only
+    // warns in other commands, instead of rejecting the whole file for every command; required
+    // in the schema. An `Option` is optional to serde without
     // `#[serde(default)]`, which would also stop schemars from marking it required.
     #[schemars(required, schema_with = "for_each_schema")]
     pub for_each: Option<toml::Value>,

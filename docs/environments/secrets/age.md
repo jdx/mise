@@ -74,6 +74,11 @@ Without recipient flags, `mise set --age-encrypt` encrypts to:
   is set
 - `~/.ssh/id_ed25519` and `~/.ssh/id_rsa`, when their `.pub` files exist
 
+age cannot encrypt one value to both a post-quantum key (`age1pq1...`, what
+`age-keygen` makes since age 1.4) and a classic one (X25519 or SSH). When the
+key file holds a post-quantum identity, mise encrypts only to the post-quantum
+keys in it, and the SSH keys are not used.
+
 If none of these exist, the command fails and asks for recipients.
 
 ### Share with a team {#share-with-a-team}
