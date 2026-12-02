@@ -21,7 +21,9 @@ use crate::args::BackendArg;
 use crate::backend::ABackend;
 use crate::backend::backend_type::BackendType;
 use crate::config::Settings;
-use crate::toolset::ToolVersion;
+use crate::toolset::{ToolSource, ToolVersion};
+
+pub mod sarif;
 
 const OSV_API: &str = "https://api.osv.dev/v1";
 /// The most queries `/v1/querybatch` takes in one request.
@@ -355,6 +357,12 @@ pub struct Finding {
     /// it names fixes only as commits.
     pub fixed: Vec<String>,
     pub url: String,
+    /// What asked for this version: a config file, an argument or an
+    /// environment variable.
+    pub source: ToolSource,
+    /// The tool as `source` names it, which `ba` need not be.
+    #[serde(skip)]
+    pub requested: Arc<BackendArg>,
 }
 
 /// A tool version that was not looked up.
@@ -364,6 +372,7 @@ pub struct Unchecked {
     pub ba: Arc<BackendArg>,
     pub tool: String,
     pub version: String,
+    pub source: ToolSource,
 }
 
 #[derive(Debug, Default)]
@@ -424,6 +433,8 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
         } else {
             vec![]
         };
+        let source = tv.request.source().clone();
+        let requested = tv.request.ba().clone();
         let version = tv.version;
         let key = (backend.id().to_string(), version.clone(), queries.clone());
         if let Some(plan) = listed.get(&key) {
@@ -435,10 +446,11 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                 ba: backend.ba().clone(),
                 tool: display_name(&backend),
                 version,
+                source,
             });
             None
         } else {
-            planned.push((backend, version, queries));
+            planned.push((backend, version, queries, source, requested));
             Some(planned.len() - 1)
         };
         listed.insert(key, plan);
@@ -448,7 +460,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
 
     let alternatives = planned
         .iter()
-        .flat_map(|(_, _, queries)| queries)
+        .flat_map(|(_, _, queries, ..)| queries)
         .filter(|q| q.packages.len() > 1)
         .flat_map(|q| q.packages.iter().cloned())
         .unique()
@@ -456,7 +468,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
     let known = known_packages(alternatives).await?;
 
     let mut lookups = vec![];
-    for (i, (_, _, queries)) in planned.iter().enumerate() {
+    for (i, (_, _, queries, ..)) in planned.iter().enumerate() {
         for query in queries {
             let package = match query.packages.as_slice() {
                 [only] => Some(only),
@@ -476,7 +488,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
     let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); planned.len()];
     let mut hit = vec![false; planned.len()];
     for (i, package, vulns) in results {
-        let (backend, version, _) = &planned[i];
+        let (backend, version, _, source, requested) = &planned[i];
         for vuln in vulns {
             let names = std::iter::once(&vuln.id)
                 .chain(&vuln.aliases)
@@ -519,6 +531,8 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                 fixed,
                 aliases: vuln.aliases,
                 id: vuln.id,
+                source: source.clone(),
+                requested: requested.clone(),
             });
         }
     }

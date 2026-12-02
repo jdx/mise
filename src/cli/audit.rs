@@ -6,7 +6,7 @@ use itertools::Itertools;
 use serde::Serialize;
 
 use crate::args::ToolArg;
-use crate::audit::{self, Finding, Severity, Unchecked};
+use crate::audit::{self, Finding, Severity, Unchecked, sarif};
 use crate::config::Config;
 use crate::exit;
 use crate::toolset::ToolsetBuilder;
@@ -28,6 +28,20 @@ use crate::ui::table::MiseTable;
 /// Severity is the rating the advisory database gives, or else the one the
 /// advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
 /// vector and its base score.
+///
+/// `--json` prints an object with two lists. Each entry of `vulnerabilities`
+/// has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
+/// `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
+/// `version` and `source`. `source` says what asked for the version: its
+/// `type`, and the `path` of the file when it is one.
+///
+/// `--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
+/// accepts. Each result points at the line of the config file that asks for
+/// the tool, relative to the root of the git repository. An advisory for a
+/// version that no file asks for, such as one named on the command line, has
+/// no location to report, so it is listed as a notification instead of a
+/// result. Nothing is printed when a version does not resolve, so a partial
+/// report cannot close alerts.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment,
     example(r###"mise audit
@@ -38,7 +52,9 @@ go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior
     example(r###"mise audit node python"###,
         help = "Check only some tools"),
     example(r###"mise audit --json"###,
-        help = "Print the advisories as JSON"))]
+        help = "Print the advisories as JSON"),
+    example(r###"mise audit --format sarif > mise-audit.sarif"###,
+        help = "Write a report for GitHub code scanning"))]
 pub(crate) struct Audit {
     /// Tools to check, such as `node` or `node@20`
     ///
@@ -46,13 +62,24 @@ pub(crate) struct Audit {
     #[usage(value_name = "TOOL@VERSION")]
     tool: Vec<ToolArg>,
 
-    /// Output in JSON format
-    #[usage(short = 'J', long)]
+    /// Output in JSON format, the same as `--format json`
+    #[usage(short = 'J', long, overrides = "format")]
     json: bool,
+
+    /// Output format [default: table]
+    #[usage(long, value_enum, overrides = "json")]
+    format: Option<AuditFormat>,
 
     /// Do not print the table header
     #[usage(long)]
     no_header: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, usage_rs::ValueEnum)]
+pub(crate) enum AuditFormat {
+    Table,
+    Json,
+    Sarif,
 }
 
 #[derive(Serialize)]
@@ -107,35 +134,28 @@ impl Audit {
             })
             .collect_vec();
         let report = audit::scan(items).await?;
-        let checked = report.checked;
+        let format = match self.format {
+            _ if self.json => AuditFormat::Json,
+            Some(format) => format,
+            None => AuditFormat::Table,
+        };
 
-        if self.json {
-            miseprintln!(
+        match format {
+            AuditFormat::Table => self.display_report(&report)?,
+            AuditFormat::Json => miseprintln!(
                 "{}",
                 serde_json::to_string_pretty(&JsonReport {
                     vulnerabilities: &report.findings,
                     unchecked: &report.unchecked,
                 })?
-            );
-        } else {
-            self.display_table(&report.findings)?;
-            report.log_unchecked();
-            if report.findings.is_empty() {
-                if checked > 0 {
-                    info!(
-                        "no known vulnerabilities in {checked} tool version{}",
-                        if checked == 1 { "" } else { "s" }
-                    );
-                }
-            } else {
-                let tools = report.findings.iter().map(|f| &f.tool).unique().count();
-                let n = report.findings.len();
-                info!(
-                    "{n} known vulnerabilit{} in {tools} tool{}. Run `mise upgrade --vulnerable` to upgrade them.",
-                    if n == 1 { "y" } else { "ies" },
-                    if tools == 1 { "" } else { "s" },
-                );
+            ),
+            // Code scanning closes the alerts a report no longer has, so an
+            // incomplete one is not printed.
+            AuditFormat::Sarif if unresolved.is_empty() => {
+                let log = sarif::log(&report, &sarif::source_root()?);
+                miseprintln!("{}", serde_json::to_string_pretty(&log)?);
             }
+            AuditFormat::Sarif => {}
         }
         ensure!(
             unresolved.is_empty(),
@@ -144,6 +164,29 @@ impl Audit {
         );
         if !report.findings.is_empty() {
             return Err(exit::request(1));
+        }
+        Ok(())
+    }
+
+    fn display_report(&self, report: &audit::Report) -> Result<()> {
+        self.display_table(&report.findings)?;
+        report.log_unchecked();
+        let checked = report.checked;
+        if report.findings.is_empty() {
+            if checked > 0 {
+                info!(
+                    "no known vulnerabilities in {checked} tool version{}",
+                    if checked == 1 { "" } else { "s" }
+                );
+            }
+        } else {
+            let tools = report.findings.iter().map(|f| &f.tool).unique().count();
+            let n = report.findings.len();
+            info!(
+                "{n} known vulnerabilit{} in {tools} tool{}. Run `mise upgrade --vulnerable` to upgrade them.",
+                if n == 1 { "y" } else { "ies" },
+                if tools == 1 { "" } else { "s" },
+            );
         }
         Ok(())
     }

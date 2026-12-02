@@ -488,8 +488,31 @@ covered. Other tools are listed as not checked.
 Severity is the rating the advisory database gives, or else the one the
 advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
 vector and its base score.
+
+`--json` prints an object with two lists. Each entry of `vulnerabilities`
+has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
+`fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
+`version` and `source`. `source` says what asked for the version: its
+`type`, and the `path` of the file when it is one.
+
+`--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
+accepts. Each result points at the line of the config file that asks for
+the tool, relative to the root of the git repository. An advisory for a
+version that no file asks for, such as one named on the command line, has
+no location to report, so it is listed as a notification instead of a
+result. Nothing is printed when a version does not resolve, so a partial
+report cannot close alerts.
 """#
-    flag "-J --json" help="Output in JSON format"
+    flag "-J --json" help="Output in JSON format, the same as `--format json`" overrides=--format
+    flag --format help="Output format [default: table]" overrides=--json {
+        arg <FORMAT> {
+            choices {
+                choice table
+                choice json
+                choice sarif
+            }
+        }
+    }
     flag --no-header help="Do not print the table header"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TOOL@VERSION]…" help="Tools to check, such as `node` or `node@20`" help_long=#"""
@@ -505,6 +528,7 @@ go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior
 """# help="Check every tool in the current config"
     example "mise audit node python" help="Check only some tools"
     example "mise audit --json" help="Print the advisories as JSON"
+    example "mise audit --format sarif > mise-audit.sarif" help="Write a report for GitHub code scanning"
 }
 cmd backends help="Manage backends" effect=read {
     alias b backend backend-list
