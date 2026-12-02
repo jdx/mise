@@ -334,24 +334,39 @@ cat <<EOF >mise.toml
 EOF
 assert_succeed "mise bootstrap --dry-run"
 
-# bootstrap prints a final follow-up section for configured parts skipped
-# because they are unavailable on the current platform
+# tables named for another OS are ignored: no step header and no follow-up item
 if [[ $(uname) == "Darwin" ]]; then
   cat <<EOF >mise.toml
-[bootstrap.linux.systemd.units.follow-up-skip]
-description = "skip summary"
-exec_start = "~/.local/bin/skip-summary"
+[bootstrap.linux.systemd.units.other-os]
+description = "other os"
+exec_start = "~/.local/bin/other-os"
 EOF
-  assert_contains "mise bootstrap --dry-run" "bootstrap: follow-up if applied"
-  assert_contains "mise bootstrap --dry-run" "systemd: 1 unit(s) skipped"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "systemd"
 else
   cat <<EOF >mise.toml
-[bootstrap.macos.launchd.agents.follow-up-skip]
-program = "~/.local/bin/skip-summary"
+[bootstrap.macos.launchd.agents.other-os]
+program = "~/.local/bin/other-os"
 run_at_load = true
+
+[bootstrap.macos.launchd.daemons.other-os]
+program = "/usr/local/bin/other-os"
+
+[bootstrap.macos.login_items]
+apps = ["/Applications/Other.app"]
+
+[bootstrap.settings.macos.spotlight]
+indexing = false
+
+[bootstrap.settings.macos.power]
+sleep = 0
+
+[bootstrap.settings.macos.expect]
+auto_login = "mise-e2e-nobody"
 EOF
-  assert_contains "mise bootstrap --dry-run" "bootstrap: follow-up if applied"
-  assert_contains "mise bootstrap --dry-run" "launchd: 1 agent(s) skipped"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "launchd"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "login items"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "skipped"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "follow-up"
 fi
 
 # bootstrap summarizes macOS defaults follow-up when values would be written
@@ -363,8 +378,8 @@ if [[ $(uname) == "Darwin" ]]; then
   assert_contains "mise bootstrap --dry-run" "bootstrap: follow-up if applied"
   assert_contains "mise bootstrap --dry-run" 'killall Dock'
 else
-  assert_contains "mise bootstrap --dry-run" "macOS defaults: 1 entry(ies) skipped"
-  assert_not_contains "mise bootstrap --dry-run" 'killall Dock'
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "system defaults"
+  assert_not_contains "mise bootstrap --dry-run 2>&1" "follow-up"
 fi
 
 # declining a standalone dotfiles apply skips its post hook

@@ -3490,51 +3490,44 @@ impl Bootstrap {
                 .await?;
             let mut defaults = system::defaults_from_config(&config);
             let login_items = system::login_items_from_config(&config);
+            // tables named for macOS are inert elsewhere: no step header, no
+            // follow-up item
+            let macos = cfg!(target_os = "macos");
             // per-user preferences and login items are the account's;
             // machine-wide preferences, Spotlight and the host settings root's
             let mut user_share = false;
             if as_user.is_some() || in_user_part {
                 let all = defaults.len();
                 defaults.retain(|request| request.is_system() != in_user_part);
-                user_share = !in_user_part && (defaults.len() < all || !login_items.is_empty());
+                user_share =
+                    macos && !in_user_part && (defaults.len() < all || !login_items.is_empty());
             }
             if defaults.is_empty() {
                 debug!("bootstrap: no [bootstrap.settings.macos] preferences configured, skipping");
+            } else if !macos {
+                debug!("bootstrap: system defaults skipped (only available on macos)");
             } else {
                 info!("bootstrap: system defaults");
-                let requested = defaults.len();
                 let report =
                     install::apply_defaults_with_report(defaults, self.dry_run, self.yes, false)
                         .await?;
                 if let Some(hint) = report.follow_up {
                     follow_up.add_macos_defaults(hint);
                 }
-                if let Some(reason) = report.skipped_reason {
-                    follow_up.add_skipped(format!(
-                        "macOS defaults: {requested} entry(ies) skipped ({reason})"
-                    ));
-                }
             }
             if let Some(user) = as_user.as_ref().filter(|_| user_share) {
                 as_user::run_part(user, BootstrapPart::Defaults, part_flags)?;
             }
             if !login_items.is_empty() && as_user.is_none() {
-                info!("bootstrap: login items");
-                let report =
-                    install::apply_login_items(login_items, self.dry_run, self.yes).await?;
-                if let Some(reason) = report.skipped_reason {
-                    follow_up.add_skipped(format!("macOS login items: skipped ({reason})"));
+                if macos {
+                    info!("bootstrap: login items");
                 }
+                install::apply_login_items(login_items, self.dry_run, self.yes).await?;
             }
             if !in_user_part {
-                if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
-                    follow_up.add_skipped(skipped);
-                }
-                let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
-                for skipped in host.skipped {
-                    follow_up.add_skipped(skipped);
-                }
-                host_check_error = host.check_error;
+                install::apply_spotlight(&config, self.dry_run, self.yes)?;
+                host_check_error =
+                    install::apply_macos_host(&config, self.dry_run, self.yes)?.check_error;
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
@@ -3546,6 +3539,8 @@ impl Bootstrap {
             let agents = system::launchd_from_config(&config);
             if agents.is_empty() {
                 debug!("bootstrap: no [bootstrap.macos.launchd.agents] configured, skipping");
+            } else if !cfg!(target_os = "macos") {
+                debug!("bootstrap: launchd agents skipped (only available on macos)");
             } else if let Some(user) = &as_user {
                 as_user::run_part(user, BootstrapPart::Launchd, part_flags)?;
             } else {
@@ -3566,6 +3561,8 @@ impl Bootstrap {
             let daemons = system::launchd_daemons_from_config(&config);
             if daemons.is_empty() {
                 debug!("bootstrap: no [bootstrap.macos.launchd.daemons] configured, skipping");
+            } else if !cfg!(target_os = "macos") {
+                debug!("bootstrap: launchd daemons skipped (only available on macos)");
             } else {
                 info!("bootstrap: launchd daemons");
                 let requested = daemons.len();
@@ -3592,6 +3589,8 @@ impl Bootstrap {
             let units = system::systemd_from_config(&config);
             if units.is_empty() {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
+            } else if !cfg!(target_os = "linux") {
+                debug!("bootstrap: systemd user services skipped (only available on linux)");
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
@@ -8803,14 +8802,8 @@ impl BootstrapMacosDefaultsApply {
             self.yes,
         )
         .await?;
-        if let Some(skipped) = install::apply_spotlight(&config, self.dry_run, self.yes)? {
-            debug!("{skipped}");
-        }
-        let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
-        for skipped in host.skipped {
-            debug!("{skipped}");
-        }
-        match host.check_error {
+        install::apply_spotlight(&config, self.dry_run, self.yes)?;
+        match install::apply_macos_host(&config, self.dry_run, self.yes)?.check_error {
             Some(err) => Err(err),
             None => Ok(()),
         }

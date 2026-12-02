@@ -329,10 +329,11 @@ newer.
 ### Follow-up items
 
 If a run leaves something for you to do, such as starting a new login session
-after a login shell change or handling a part mise skipped on this platform,
+after a login shell change or handling a part mise had to skip on this machine,
 `mise bootstrap` ends with a `bootstrap: follow-up` list. A dry run prints
 `bootstrap: follow-up if applied` instead. mise prints the list even when a
-later step fails.
+later step fails. Sections named for another OS, such as
+`[bootstrap.linux.systemd.units]` on macOS, are ignored and not listed.
 
 ## Hooks
 

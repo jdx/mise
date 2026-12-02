@@ -335,8 +335,12 @@ Unit names may contain letters, numbers, `.`, `_`, `-`, and `@`.
 ## On macOS and Windows
 
 The section is ignored on other platforms, so one config can serve several
-machines. `status` lists each unit as skipped, `apply` does nothing, and the
-full `mise bootstrap` notes the skipped units in its follow-up summary.
+machines. `status` lists each unit as skipped, and `apply` and the full
+`mise bootstrap` do nothing with it.
+
+On Linux, if systemd cannot be used (no `systemctl`, no user manager, or a run
+through `sudo`), `mise bootstrap` notes the skipped units in its follow-up
+summary.
 
 ## Troubleshooting
 
