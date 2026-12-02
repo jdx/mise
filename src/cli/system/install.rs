@@ -18,8 +18,6 @@ pub(crate) struct BootstrapApplyReport {
 /// What [`apply_macos_host`] did.
 #[derive(Debug, Default)]
 pub(crate) struct MacosHostReport {
-    /// Why parts were skipped, for the follow-up summary.
-    pub skipped: Vec<String>,
     /// The `[bootstrap.settings.macos.expect]` checks that failed, and a
     /// power setting that could not be read or set. The caller
     /// reports it after the rest of the run, so a host that needs a hand fix
@@ -49,12 +47,7 @@ pub(crate) fn apply_macos_host(
                 }
             }
         } else {
-            let reason = power::unavailable_reason();
-            debug!("power: skipping, {reason}");
-            report.skipped.push(format!(
-                "macOS power: {} setting(s) skipped ({reason})",
-                settings.len()
-            ));
+            debug!("power: skipping, {}", power::unavailable_reason());
         }
     }
     let checks = expect::from_config(config)?;
@@ -80,12 +73,7 @@ pub(crate) fn apply_macos_host(
                 }
             }
         } else {
-            let reason = expect::unavailable_reason();
-            debug!("host checks: skipping, {reason}");
-            report.skipped.push(format!(
-                "macOS host checks: {} check(s) skipped ({reason})",
-                expect::names(&checks).len()
-            ));
+            debug!("host checks: skipping, {}", expect::unavailable_reason());
         }
     }
     Ok(report)
@@ -209,13 +197,8 @@ pub(crate) async fn apply_defaults_with_report(
     }
     if !defaults::is_available() {
         // cross-platform config: [bootstrap.macos.defaults] is simply inert off-macOS
-        let reason = defaults::unavailable_reason();
-        debug!("defaults: skipping, {reason}");
-        return Ok(BootstrapApplyReport {
-            needs_follow_up: false,
-            skipped_reason: Some(reason),
-            follow_up: None,
-        });
+        debug!("defaults: skipping, {}", defaults::unavailable_reason());
+        return Ok(BootstrapApplyReport::default());
     }
     let statuses = defaults::status(&defaults).await?;
     let targets: Vec<_> = statuses
@@ -253,24 +236,22 @@ pub(crate) async fn apply_defaults_with_report(
     })
 }
 
-/// Apply `[bootstrap.settings.macos.spotlight]`. Off macOS it does nothing
-/// and returns why, for the follow-up summary.
-pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<Option<String>> {
+/// Apply `[bootstrap.settings.macos.spotlight]`. Inert off-macOS.
+pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<()> {
     use crate::system::spotlight;
     if !spotlight::is_declared(config) {
-        return Ok(None);
+        return Ok(());
     }
     // off macOS the section is skipped, so roots that disagree do not matter
     if !spotlight::is_available() {
-        let reason = spotlight::unavailable_reason();
-        debug!("spotlight: skipping, {reason}");
-        return Ok(Some(format!("macOS Spotlight: skipped ({reason})")));
+        debug!("spotlight: skipping, {}", spotlight::unavailable_reason());
+        return Ok(());
     }
     let Some(indexing) = spotlight::indexing_from_config(config)? else {
-        return Ok(None);
+        return Ok(());
     };
     spotlight::apply(indexing, dry_run, yes)?;
-    Ok(None)
+    Ok(())
 }
 
 /// Apply `[bootstrap.macos.login_items]`: add the declared apps that are not
@@ -286,13 +267,11 @@ pub(crate) async fn apply_login_items(
         return Ok(BootstrapApplyReport::default());
     }
     if !login_items::is_available() {
-        let reason = login_items::unavailable_reason();
-        debug!("login items: skipping, {reason}");
-        return Ok(BootstrapApplyReport {
-            needs_follow_up: false,
-            skipped_reason: Some(reason),
-            follow_up: None,
-        });
+        debug!(
+            "login items: skipping, {}",
+            login_items::unavailable_reason()
+        );
+        return Ok(BootstrapApplyReport::default());
     }
     let targets: Vec<_> = login_items::status(&request)
         .await?

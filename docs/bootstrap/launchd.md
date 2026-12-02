@@ -288,8 +288,8 @@ is `dev.mise.<name>`.
 ## On Linux and Windows
 
 The section is ignored on other platforms, so one config can serve several
-machines. `status` lists each agent as skipped, `apply` does nothing, and the
-full `mise bootstrap` notes the skipped agents in its follow-up summary.
+machines. `status` lists each agent as skipped, and `apply` and the full
+`mise bootstrap` do nothing with it.
 
 ## Troubleshooting
 
