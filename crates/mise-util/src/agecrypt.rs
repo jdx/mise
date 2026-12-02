@@ -250,26 +250,44 @@ pub async fn decrypt_bytes_mode(
 /// The recipients this machine's own identities imply: the public key of
 /// every native identity in the key file, and the `.pub` of every default
 /// SSH key. Empty when there is none; not an error.
+///
+/// age will not encrypt to a post-quantum recipient alongside a classic one,
+/// so when the key file holds a post-quantum identity only the post-quantum
+/// recipients are used.
 pub async fn default_recipient_strings() -> Result<Vec<String>> {
-    let mut recipients: IndexSet<String> = IndexSet::new();
+    let mut native = Vec::new();
     if let Some(key_file) = get_default_key_file().await
         && key_file.exists()
     {
         let content = file::read_to_string(&key_file)?;
-        for line in content.lines() {
-            if let Some(identity) = NativeIdentity::parse(line) {
-                recipients.insert(identity.public_string());
+        native.extend(content.lines().filter_map(NativeIdentity::parse));
+    }
+    let mut ssh = Vec::new();
+    if !native.iter().any(NativeIdentity::is_post_quantum) {
+        for path in get_default_ssh_key_paths() {
+            if path.exists()
+                && let Ok(recipient) = ssh_public_key_for_private(&path).await
+            {
+                ssh.push(recipient);
             }
         }
     }
-    for path in get_default_ssh_key_paths() {
-        if path.exists()
-            && let Ok(recipient) = ssh_public_key_for_private(&path).await
-        {
-            recipients.insert(recipient);
-        }
+    Ok(default_recipients(&native, ssh))
+}
+
+/// The public keys of `native`, then `ssh`, without duplicates; only the
+/// post-quantum ones when there is any, because age cannot mix the kinds.
+fn default_recipients(native: &[NativeIdentity], ssh: Vec<String>) -> Vec<String> {
+    let post_quantum = native.iter().any(NativeIdentity::is_post_quantum);
+    let mut recipients: IndexSet<String> = native
+        .iter()
+        .filter(|identity| !post_quantum || identity.is_post_quantum())
+        .map(NativeIdentity::public_string)
+        .collect();
+    if !post_quantum {
+        recipients.extend(ssh);
     }
-    Ok(recipients.into_iter().collect())
+    recipients.into_iter().collect()
 }
 
 /// `age1…` or `ssh-…`; `None` for anything else.
@@ -368,6 +386,10 @@ impl NativeIdentity {
         } else {
             None
         }
+    }
+
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::Pq(_))
     }
 
     pub fn to_recipient(&self) -> Box<dyn Recipient + Send> {
@@ -725,6 +747,24 @@ mod tests {
         assert_eq!(zstd::decode_all(&compressed[..])?, b"post-quantum");
 
         assert!(NativeIdentity::parse("# public key: age1pq1…").is_none());
+
+        // defaults never mix the kinds, which age would refuse to encrypt to
+        let classic = NativeIdentity::X25519(super::classic_test_identity(0));
+        let ssh =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJmkfJ8VZq4m5k7tJVts7+nR01fbRvLHLgeQCF6FWYr5";
+        let classic_public = classic.public_string();
+        assert_eq!(
+            default_recipients(std::slice::from_ref(&classic), vec![ssh.to_string()]),
+            vec![classic_public.clone(), ssh.to_string()]
+        );
+        let pq = NativeIdentity::parse(&secret).expect("an identity");
+        let defaults = default_recipients(&[classic, pq], vec![ssh.to_string()]);
+        assert_eq!(defaults, vec![public.clone()]);
+        let recipients = defaults
+            .iter()
+            .map(|r| parse_recipient(r).map(|r| r.expect("a recipient")))
+            .collect::<Result<Vec<_>>>()?;
+        encrypt_bytes(b"defaults", &recipients)?;
         assert!(parse_recipient("age1pq1notakey").is_err());
         Ok(())
     }
