@@ -1355,10 +1355,14 @@ impl BootstrapPullRun {
                 }
                 // the update reads its settings, such as
                 // `self_update.minimum_release_age`, from the checkout, so
-                // the commit must still verify; and the new mise applies it
+                // the commit must still verify; and the new mise applies it.
+                // One that no longer does, as after the signers changed,
+                // backs off like a failed update rather than failing every
+                // run until a new commit lands
                 let principal = match reapply {
                     Decision::Apply { principal } => principal,
                     Decision::Reject(reason) => {
+                        state.record_failure(&commit, pin.interval(), pull::now_secs());
                         return Err(rejected(eyre!("{commit}: {reason}")));
                     }
                     Decision::UpToDate | Decision::BackOff { .. } => {
@@ -1553,7 +1557,9 @@ fn scheduled_self_update(
         let checkout = dunce::canonicalize(paths.checkout())?;
         let before = version_of(&pin.mise_bin)?;
         let mut command = Command::new(&pin.mise_bin);
-        command.args(["self-update", "--yes"]);
+        // only mise: a check must not change plugins or run their hooks
+        // outside an apply
+        command.args(["self-update", "--yes", "--no-plugins"]);
         in_checkout(&mut command, pin, &checkout);
         // The re-apply is on disk before the update can replace mise: a run
         // stopped after the swap, by a restart or the service stopping,

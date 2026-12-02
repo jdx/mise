@@ -36,6 +36,7 @@ case "\$1" in
     ;;
   self-update)
     echo self-update >>"\$HOME/self-update-calls"
+    echo "\$*" >"\$HOME/self-update-args"
     echo "\$PWD \${MISE_ENV:-none} \${MISE_TRUSTED_CONFIG_PATHS:-none}" >"\$HOME/self-update-env"
     if [[ -e "\$HOME/self-update-fail" ]]; then
       echo "no release for you" >&2
@@ -124,6 +125,8 @@ assert_fail "test -e ~/pull-out"
 # repository's settings such as self_update.minimum_release_age apply
 checkout=$(cd "$dir/checkout" && pwd -P)
 assert "cat ~/self-update-env" "$checkout ci $checkout"
+# and it updates mise alone, never plugins
+assert "cat ~/self-update-args" "self-update --yes --no-plugins"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
 
 # with a new release, it applies the current commit again with the new mise
@@ -246,6 +249,26 @@ assert_fail "test -e ~/pull-out"
 rm ~/self-update-fail
 assert_succeed "mise bootstrap pull run --dir '$dir' --force"
 assert "cat ~/pull-out" "v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
+
+# a check whose commit no longer verifies, as after the signers changed,
+# fails and then backs off like a failed update, without updating mise
+ssh-keygen -q -t ed25519 -N '' -C other -f "$keys/other"
+echo "other@example.com namespaces=\"git\" $(cat "$keys/other.pub")" >"$keys/other_signers"
+assert_succeed "${install/allowed_signers/other_signers}"
+rm ~/self-update-calls
+check_due
+assert_fail "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  rejected"
+assert_fail "$pull_run"
+assert_succeed "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
+assert_fail "test -e ~/self-update-calls"
+# with the signers back, the retry checks and clears the failure
+assert_succeed "$install"
+perl -pi -e 's/"retry_after": \d+/"retry_after": 1/' "$dir/state.json"
+assert_succeed "$pull_run"
+assert "cat ~/self-update-calls" "self-update"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 
 # an interval of 0 updates mise only with an apply
