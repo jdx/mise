@@ -318,6 +318,11 @@ mise backends switch communique   # switch one tool
 mise backends switch --dry-run    # list every locked tool with a newer backend
 ```
 
+If the registry's backend is `aqua:` and its recipe cannot install the version on
+the current platform, the tool stays on its locked backend: mise does not suggest
+switching it, `mise backends switch` skips it, and naming it is an error.
+`mise doctor` does not suggest moving installed versions in that case either.
+
 ## Strict lockfile mode {#strict-lockfile-mode}
 
 `mise install --locked` fails instead of resolving a version when the lockfile

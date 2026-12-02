@@ -522,6 +522,19 @@ impl Backend for AquaBackend {
         self.resolve_validated_package(tv).await.map(|_| ())
     }
 
+    async fn platform_unsupported_reason(&self, version: &str) -> Option<String> {
+        // Judged from the recipe alone, with no release tag lookup. A recipe
+        // that cannot be read says nothing.
+        let pkg = AQUA_REGISTRY.package(&self.id).await.ok()?;
+        let target = PlatformTarget::from_current();
+        let (target_os, target_arch) = Self::to_aqua_platform(&target);
+        let libc = Self::target_variant_libc(&target, self.tool_libc);
+        let pkg =
+            lock_package_for_version(pkg, version, None, target_os, target_arch, libc.as_deref())
+                .ok()?;
+        validate(&pkg, version).err().map(|err| err.to_string())
+    }
+
     async fn install_version_(
         &self,
         ctx: &InstallContext,

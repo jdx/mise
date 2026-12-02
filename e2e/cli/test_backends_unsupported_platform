@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# `mise doctor` and `mise backends switch` leave a tool on its backend when the
+# registry's backend cannot install it on this platform. A custom aqua registry
+# stands in for a recipe with no build for the test host.
+export MISE_LOCKFILE=1
+detect_platform
+
+write_recipe() {
+  cat <<EOF2 >"$HOME/registry.yaml"
+packages:
+  - type: github_release
+    repo_owner: aristocratos
+    repo_name: btop
+    asset: btop-{{.OS}}-{{.Arch}}.tar.gz
+    supported_envs:
+      - $1
+EOF2
+}
+export MISE_AQUA_REGISTRIES="file://$HOME/registry.yaml"
+
+mkdir -p "$MISE_DATA_DIR/installs/btop/1.4.8/bin"
+cat <<'EOF2' >"$MISE_DATA_DIR/installs/btop/.mise.backend.toml"
+short = "btop"
+full = "conda:btop"
+explicit_backend = false
+EOF2
+cat <<'EOF2' >mise.toml
+[tools]
+btop = "1.4.8"
+EOF2
+cat <<'EOF2' >mise.lock
+lockfile_version = 2
+
+[[tools.btop]]
+version = "1.4.8"
+backend = "conda:btop"
+specifiers = ["1.4.8"]
+EOF2
+cp mise.lock mise.lock.before
+
+echo "=== a backend that supports this platform is recommended ==="
+write_recipe "$(uname -s | tr '[:upper:]' '[:lower:]')"
+assert_contains "mise doctor 2>&1 || true" "mise backends switch btop"
+assert_contains "mise backends switch --dry-run 2>&1" "would switch btop@1.4.8 from conda:btop to aqua:aristocratos/btop"
+
+echo "=== one that does not is neither recommended nor switched to ==="
+write_recipe windows
+assert_not_contains "mise doctor 2>&1 || true" "mise backends switch btop"
+assert_contains "mise backends switch 2>&1" "not switching btop@1.4.8 to aqua:aristocratos/btop: unsupported env"
+assert_fail_contains "mise backends switch btop" "cannot switch btop@1.4.8 to aqua:aristocratos/btop: unsupported env"
+assert "cmp -s mise.lock mise.lock.before && echo same" "same"
+assert_directory_exists "$MISE_DATA_DIR/installs/btop/1.4.8"
