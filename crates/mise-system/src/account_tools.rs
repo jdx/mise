@@ -583,10 +583,13 @@ fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
         Some(mise) => {
             // Resolve links once and run the resolved file, so a link retargeted after the
             // check cannot change what runs.
-            let path = std::fs::canonicalize(mise).unwrap_or_else(|_| mise.into());
+            // A path that does not resolve fails here rather than skipping the checks below:
+            // whoever could create it before exec would choose what runs.
+            let path = std::fs::canonicalize(mise)
+                .wrap_err_with(|| format!("[bootstrap.tools] mise {mise} cannot be found"))?;
             // As root, only root may be able to change the file or anything on the way to
             // it, or someone could swap in another executable between the check and exec.
-            if nix::unistd::geteuid().is_root() && std::fs::symlink_metadata(&path).is_ok() {
+            if nix::unistd::geteuid().is_root() {
                 crate::pull::check_root_only_path(&path).wrap_err_with(|| {
                     format!("{mise} must be root's alone to run for another account")
                 })?;
@@ -617,9 +620,8 @@ fn set_no_new_privs() -> std::io::Result<()> {
 #[cfg(unix)]
 fn refuse_setid(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().mode() & 0o6000 != 0
-    {
+    let meta = std::fs::metadata(path).wrap_err_with(|| format!("checking {}", path.display()))?;
+    if meta.permissions().mode() & 0o6000 != 0 {
         bail!(
             "{} is setuid or setgid; the account's mise must run with only the account's privileges",
             path.display()
@@ -791,10 +793,10 @@ env = { HOME = "/tmp" }"#,
         };
         let declared = request(r#"mise = "/usr/local/libexec/mise""#).unwrap();
         assert_eq!(declared.mise.as_deref(), Some("/usr/local/libexec/mise"));
-        assert_eq!(
-            account_mise(&declared).unwrap(),
-            std::path::Path::new("/usr/local/libexec/mise")
-        );
+        // a declared mise that does not resolve is refused, not run unchecked
+        let missing = request(r#"mise = "/nonexistent/mise-account-tools/mise""#).unwrap();
+        let err = format!("{:#}", account_mise(&missing).unwrap_err());
+        assert!(err.contains("cannot be found"), "{err}");
         let default = request("").unwrap();
         assert_eq!(default.mise, None);
         assert_eq!(
