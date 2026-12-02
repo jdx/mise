@@ -2,4 +2,4 @@ backends = ["github:roc-lang/roc"]
 bins = ["roc"]
 description = "A fast, friendly, functional programming language"
 test = { cmd = "roc version", expected = "{{version}}" }
-version_order = "semver"
+version_order = "source"
