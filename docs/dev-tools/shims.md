@@ -433,6 +433,28 @@ replaces a tool a config file does select: a pinned version that is missing
 still fails, as does a command named like a configured tool. It applies to Unix
 shims; Windows `.exe` shims still fail with the one-line error.
 
+## Shims in untrusted projects {#untrusted-config}
+
+A shim never trusts a config. In a project whose config
+[needs trust](/security.html#configuration-trust) and has none, it asks when it
+can and otherwise fails, even for a tool only your global config declares.
+Programs that start a tool without a terminal, such as an editor or a coding
+agent running an MCP server in a fresh clone or worktree, hit that error.
+
+To have shims leave untrusted config out instead, set
+[`shims.untrusted_config`](/configuration/settings.html#shims.untrusted_config)
+in global config:
+
+```toml
+[settings.shims]
+untrusted_config = "skip"
+```
+
+The shim then warns on stderr and runs with the rest of your config. Nothing in
+the skipped file applies, including its tool versions and `[env]`, so the tool
+may run at a different version than the project asks for. Run `mise trust` there
+to use the project's config.
+
 ## Keep shims out of mise activate {#activate-shims}
 
 PATH activation puts real tool directories first. While

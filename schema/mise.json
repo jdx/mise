@@ -3247,6 +3247,12 @@
               "default": false,
               "description": "Let a shim run the latest installed version of a tool that no config file selects.",
               "type": "boolean"
+            },
+            "untrusted_config": {
+              "default": "error",
+              "description": "What a shim does when it cannot load a config because it is not trusted: `error` or `skip`.",
+              "type": "string",
+              "enum": ["error", "skip"]
             }
           }
         },

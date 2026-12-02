@@ -72,6 +72,22 @@ pub enum Untrusted {
 }
 
 impl Untrusted {
+    /// What is wrong with the config at a path, to follow the path in a warning that goes on
+    /// with [`Self::remedy`].
+    pub fn problem(&self) -> String {
+        match self {
+            Untrusted::NotTrusted => "is not trusted,".to_string(),
+            Untrusted::LinkedInProject(project) => format!(
+                "is reached through a symlink inside {}, which paranoid mode cannot approve.",
+                display_path_escaped(project)
+            ),
+            Untrusted::ParentDirOutOfLink { link, .. } => format!(
+                "goes up with `..` from {}, a link, which no trust approves.",
+                display_path_escaped(link)
+            ),
+        }
+    }
+
     /// The error for the config at `path`.
     pub fn message(&self, path: &Path) -> String {
         match self {
