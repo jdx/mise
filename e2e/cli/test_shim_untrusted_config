@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# `shims.untrusted_config` decides what a shim does in a directory whose config is not
+# trusted and cannot be asked about.
+unset MISE_TRUSTED_CONFIG_PATHS CI GITHUB_ACTIONS GITHUB_ACTION
+export MISE_YES=0
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+mise install
+mise reshim
+
+mkdir -p repo
+cat >repo/mise.toml <<'TOML'
+[env]
+FROM_PROJECT = "yes"
+[tools]
+dummy = "2.0.0"
+TOML
+shim="$MISE_DATA_DIR/shims/dummy"
+
+assert_fail "cd repo && $shim </dev/null" "not trusted"
+
+assert "cd repo && MISE_SHIMS_UNTRUSTED_CONFIG=skip $shim </dev/null 2>/dev/null" "This is Dummy 1.0.0!"
+assert_contains "cd repo && MISE_SHIMS_UNTRUSTED_CONFIG=skip $shim </dev/null 2>&1" "skipping ~/workdir/repo/mise.toml"
+
+# nothing was trusted
+assert_fail "cd repo && $shim </dev/null" "not trusted"
+
+# the shim that runs `mise x` (Windows and plugin scripts) follows the setting too
+assert "cd repo && MISE_SHIMS_UNTRUSTED_CONFIG=skip __MISE_SHIM_PATH=$shim mise x -- dummy </dev/null 2>/dev/null" "This is Dummy 1.0.0!"
+assert_fail "cd repo && __MISE_SHIM_PATH=$shim mise x -- dummy </dev/null" "not trusted"
+
+# global config sets it; a project cannot
+cat >>"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[settings.shims]
+untrusted_config = "skip"
+TOML
+assert "cd repo && $shim </dev/null 2>/dev/null" "This is Dummy 1.0.0!"

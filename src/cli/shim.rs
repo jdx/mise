@@ -59,8 +59,9 @@ pub(crate) async fn handle_shim() -> Result<()> {
     }
     #[cfg(unix)]
     let fallback_chain = fallback::Chain::take_inherited();
-    let mut config = Config::get().await?;
     let mut args = env::ARGS.read().unwrap().clone();
+    apply_untrusted_config_setting(command_name_without_exe_suffix(bin_name), &args)?;
+    let mut config = Config::get().await?;
     env::PREFER_OFFLINE.store(true, Ordering::Relaxed);
     trace!("shim[{bin_name}] args: {}", args.join(" "));
     let (mut command, mut ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args).await?;
@@ -137,6 +138,16 @@ pub(crate) async fn handle_shim() -> Result<()> {
         exec.run_with_toolset(config, ts).await?;
     }
     Err(request_exit(0))
+}
+
+/// Makes config loading leave untrusted files out when `shims.untrusted_config` is `skip`.
+/// Called before a shim loads any config, with the command it was run as. Completion gets no
+/// warning, which would land on the line being typed.
+pub(crate) fn apply_untrusted_config_setting(shim_name: &str, args: &[String]) -> Result<()> {
+    if Settings::try_get()?.shims.untrusted_config == "skip" {
+        crate::config::skip_untrusted_configs_for_shim(!is_offline_completion(shim_name, args));
+    }
+    Ok(())
 }
 
 /// Runs what a wrapper-directory shim passes its command on to as if the shim were not there:

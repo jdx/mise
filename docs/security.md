@@ -176,6 +176,9 @@ When a command needs a config that is not trusted:
   It leaves the untrusted config out, so only trusted config, such as global
   config, decides what it
   [auto-installs](/configuration/settings.html#not_found_auto_install).
+- A shim that cannot ask fails the same way, unless
+  [`shims.untrusted_config`](/dev-tools/shims.html#untrusted-config) is `skip`,
+  which makes it warn, leave the untrusted config out and run the tool.
 - Shell activation never asks. It skips the untrusted config, warns
   `<path> is not trusted, run mise trust to enable it`, and still applies the
   trusted ones.

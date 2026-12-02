@@ -1312,6 +1312,11 @@ impl Cli {
         // avoid it, it only defers it: `BASE_SETTINGS` stays empty, so the next `Settings::get()`
         // repeats the same failure and unwraps it.
         measure!("settings", { Settings::try_get() })?;
+        // A shim that runs `mise x -- <tool>` stands in for `handle_shim`, so it follows the
+        // shim's setting for untrusted config.
+        if let Some(Commands::Exec(exec)) = &cli.command {
+            exec.apply_native_shim_untrusted_config()?;
+        }
         // Git may hold installation locks while asking for credentials. Do not
         // refresh registries, migrate, or auto-update from its helper process.
         if let Some(Commands::Token(token)) = &cli.command

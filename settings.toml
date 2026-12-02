@@ -3853,6 +3853,35 @@ from the one a project expects, which is why this is off by default.
 env = "MISE_SHIMS_FALLBACK_TO_INSTALLED"
 type = "Bool"
 
+[shims.untrusted_config]
+default = "error"
+description = "What a shim does when it cannot load a config because it is not trusted: `error` or `skip`."
+docs = """
+By default, a shim fails in a directory with an untrusted config when it cannot
+ask you to trust it, such as when an editor or a coding agent starts the tool.
+With `skip`, the shim warns on stderr, leaves the untrusted config out and runs
+with the rest of your config, such as global config:
+
+```toml
+[settings.shims]
+untrusted_config = "skip"
+```
+
+Nothing in a skipped file applies, including its tool versions and `[env]`, so
+the shim may run a different version than the project asks for. A tool that only
+a skipped file selects is not found. When the shim can prompt, it still asks
+first. The setting never trusts anything, and it is read only from global and
+system config and the environment. See
+[Shims in untrusted projects](/dev-tools/shims.html#untrusted-config).
+"""
+enum = [
+  { value = "error", description = "fail with the untrusted-config error" },
+  { value = "skip", description = "warn, leave the config out and run the tool" },
+]
+env = "MISE_SHIMS_UNTRUSTED_CONFIG"
+global_only = true
+type = "String"
+
 [shims_dir]
 default_docs = "`$MISE_DATA_DIR/shims`"
 description = "Directory where mise writes user shims."

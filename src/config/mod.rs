@@ -5069,6 +5069,15 @@ pub fn skip_untrusted_configs() {
     SKIP_UNTRUSTED_CONFIGS.store(true, Ordering::Relaxed);
 }
 
+static WARN_SKIPPED_UNTRUSTED_CONFIGS: AtomicBool = AtomicBool::new(false);
+
+/// [`skip_untrusted_configs`] for a shim under `shims.untrusted_config = "skip"`. The tool runs
+/// without the file, so `warn` says so as each one is skipped, ahead of any error that follows.
+pub fn skip_untrusted_configs_for_shim(warn: bool) {
+    WARN_SKIPPED_UNTRUSTED_CONFIGS.store(warn, Ordering::Relaxed);
+    skip_untrusted_configs();
+}
+
 /// Records `path` as skipped when [`skip_untrusted_configs`] is active, and says whether it did.
 pub(crate) fn skip_untrusted_path(path: &Path) -> bool {
     if !SKIP_UNTRUSTED_CONFIGS.load(Ordering::Relaxed) {
@@ -5089,8 +5098,18 @@ fn untrusted_reason(err: &eyre::Report) -> Option<&Untrusted> {
 
 fn record_skipped_untrusted(path: &Path, why: &Untrusted) {
     let mut skipped = SKIPPED_UNTRUSTED_CONFIGS.lock().unwrap();
-    if !skipped.iter().any(|(p, _)| p == path) {
-        skipped.push((path.to_path_buf(), why.clone()));
+    if skipped.iter().any(|(p, _)| p == path) {
+        return;
+    }
+    skipped.push((path.to_path_buf(), why.clone()));
+    drop(skipped);
+    if WARN_SKIPPED_UNTRUSTED_CONFIGS.load(Ordering::Relaxed) {
+        warn!(
+            "skipping {}: it {} {}",
+            style::display_path_escaped(path),
+            why.problem(),
+            why.remedy(path)
+        );
     }
 }
 

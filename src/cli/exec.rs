@@ -279,6 +279,24 @@ impl Exec {
         .await
     }
 
+    /// Applies `shims.untrusted_config` when a shim runs this `mise x`. Called before any
+    /// config loads.
+    pub(crate) fn apply_native_shim_untrusted_config(&self) -> eyre::Result<()> {
+        if env::MISE_SHIM_PATH.read().unwrap().is_none() {
+            return Ok(());
+        }
+        let Some(command) = self.command.as_deref() else {
+            return Ok(());
+        };
+        let Some(program) = command.first() else {
+            return Ok(());
+        };
+        super::shim::apply_untrusted_config_setting(
+            crate::shims::command_name_without_exe_suffix(program),
+            command,
+        )
+    }
+
     /// The bare command name `mise x -- <cmd>` launches, which `auto_update`
     /// looks up to find the tool to update. Shell bodies and paths have none.
     fn update_target(&self) -> Option<&str> {
