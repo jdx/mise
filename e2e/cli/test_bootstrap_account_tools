@@ -36,11 +36,14 @@ chmod 0755 "$root/bin/mise"
 mise="$root/bin/mise"
 home="$root/home"
 data="$root/home/data"
+# A declared mise run by a root helper must be root's alone, which a copy
+# under the sticky /tmp is not.
+shared="/usr/local/lib/mise-account-tools-$$"
 
 cleanup() {
   as_root userdel --remove "$account" >/dev/null 2>&1 || true
   as_root groupdel "$account" >/dev/null 2>&1 || true
-  as_root rm -rf "$root"
+  as_root rm -rf "$root" "$shared"
 }
 trap cleanup EXIT
 
@@ -94,6 +97,15 @@ cat <<EOF >mise.toml
 tools = { jq = "1.7.1" }
 env = { MISE_DATA_DIR = "$data" }
 mise = "$mise"
+EOF
+assert_fail "$private bootstrap --only tools --yes" "must be root's alone"
+as_root install -d -o root -g root -m 0755 "$shared"
+as_root install -o root -g root -m 0755 "$mise" "$shared/mise"
+cat <<EOF >mise.toml
+[bootstrap.tools.$account]
+tools = { jq = "1.7.1" }
+env = { MISE_DATA_DIR = "$data" }
+mise = "$shared/mise"
 EOF
 assert_contains "$private bootstrap --only tools --yes 2>&1" "tools for $account: already installed"
 assert_contains "$private bootstrap status --json" '"state": "installed"'

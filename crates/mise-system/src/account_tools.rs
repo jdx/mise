@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -467,21 +467,24 @@ impl AccountCredentials {
         let current = nix::unistd::geteuid();
         // A root helper sets the account's groups even when the account is root: the
         // caller's group and supplementary groups are not the account's.
-        if current != uid || current.is_root() {
-            if !current.is_root() {
-                bail!(
-                    "installing tools for '{}' needs root, and this helper runs as uid {current}",
-                    self.name
-                );
-            }
-            // A declared mise is not one this helper chose, so on Linux exec must not grant
-            // it privileges through setuid or setgid bits either.
-            let no_new_privs = request.mise.is_some();
+        let switch = current != uid || current.is_root();
+        if switch && !current.is_root() {
+            bail!(
+                "installing tools for '{}' needs root, and this helper runs as uid {current}",
+                self.name
+            );
+        }
+        // A declared mise is not one this helper chose, so on Linux exec must not grant it
+        // privileges through setuid or setgid bits or file capabilities either.
+        let no_new_privs = request.mise.is_some();
+        if switch || no_new_privs {
             // SAFETY: only async-signal-safe syscalls run between fork and exec. The group
             // list was built before the fork.
             unsafe {
                 cmd.pre_exec(move || {
-                    drop_privileges(uid, gid, &groups)?;
+                    if switch {
+                        drop_privileges(uid, gid, &groups)?;
+                    }
                     if no_new_privs {
                         set_no_new_privs()?;
                     }
@@ -500,9 +503,10 @@ impl AccountCredentials {
             path,
             reason,
         };
-        let output = self
-            .command(request, &["where", tool])
-            .and_then(|mut cmd| self.spawn_error(request, cmd.output()));
+        let output = self.command(request, &["where", tool]).and_then(|mut cmd| {
+            let program = cmd.get_program().to_owned();
+            self.spawn_error(request, &program, cmd.output())
+        });
         match output {
             Ok(output) if output.status.success() => {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -532,7 +536,8 @@ impl AccountCredentials {
         let mut cmd = self.command(request, &args)?;
         // stdout carries this helper's JSON answer, so the install's output goes to stderr
         cmd.stdout(std::io::stderr());
-        let status = self.spawn_error(request, cmd.status())?;
+        let program = cmd.get_program().to_owned();
+        let status = self.spawn_error(request, &program, cmd.status())?;
         if !status.success() {
             bail!(
                 "installing {} for {} failed with {status}",
@@ -546,12 +551,12 @@ impl AccountCredentials {
     fn spawn_error<T>(
         &self,
         request: &AccountToolsRequest,
+        program: &std::ffi::OsStr,
         result: std::io::Result<T>,
     ) -> Result<T> {
         result.map_err(|err| {
-            let exe = account_mise(request)
-                .map(|exe| exe.display().to_string())
-                .unwrap_or_else(|_| "mise".to_string());
+            // the executable the command ran, not the configured path resolved again
+            let exe = std::path::Path::new(program).display().to_string();
             if err.kind() == std::io::ErrorKind::PermissionDenied && request.mise.is_none() {
                 eyre::eyre!(
                     "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise, or set [bootstrap.tools.{}].mise to one",
@@ -579,6 +584,13 @@ fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
             // Resolve links once and run the resolved file, so a link retargeted after the
             // check cannot change what runs.
             let path = std::fs::canonicalize(mise).unwrap_or_else(|_| mise.into());
+            // As root, only root may be able to change the file or anything on the way to
+            // it, or someone could swap in another executable between the check and exec.
+            if nix::unistd::geteuid().is_root() && std::fs::symlink_metadata(&path).is_ok() {
+                crate::pull::check_root_only_path(&path).wrap_err_with(|| {
+                    format!("{mise} must be root's alone to run for another account")
+                })?;
+            }
             refuse_setid(&path)?;
             Ok(path)
         }
