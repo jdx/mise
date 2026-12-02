@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
+use eyre::WrapErr;
 use eyre::{Result, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,9 @@ pub struct AccountToolsRequest {
     pub account: String,
     pub tools: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// The mise executable the account runs; the one running bootstrap when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise: Option<String>,
 }
 
 impl AccountToolsRequest {
@@ -44,6 +49,7 @@ impl AccountToolsRequest {
         };
         self.account == other.account
             && self.env == other.env
+            && self.mise == other.mise
             && sorted(&self.tools) == sorted(&other.tools)
     }
 }
@@ -188,10 +194,16 @@ fn request_from_toml(
         }
         env.insert(key, value);
     }
+    if let Some(mise) = &config.mise
+        && (!std::path::Path::new(mise).is_absolute() || mise.contains('\0'))
+    {
+        bail!("[bootstrap.tools.{account}].mise must be an absolute path, not '{mise}'");
+    }
     Ok(AccountToolsRequest {
         account,
         tools,
         env,
+        mise: config.mise,
     })
 }
 
@@ -433,8 +445,7 @@ impl AccountCredentials {
     ) -> Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
 
-        let exe = std::env::current_exe()?;
-        let mut cmd = std::process::Command::new(&exe);
+        let mut cmd = std::process::Command::new(account_mise(request)?);
         cmd.arg("--no-config").args(args);
         cmd.env_clear();
         cmd.env("HOME", &self.home)
@@ -458,17 +469,29 @@ impl AccountCredentials {
         let current = nix::unistd::geteuid();
         // A root helper sets the account's groups even when the account is root: the
         // caller's group and supplementary groups are not the account's.
-        if current != uid || current.is_root() {
-            if !current.is_root() {
-                bail!(
-                    "installing tools for '{}' needs root, and this helper runs as uid {current}",
-                    self.name
-                );
-            }
+        let switch = current != uid || current.is_root();
+        if switch && !current.is_root() {
+            bail!(
+                "installing tools for '{}' needs root, and this helper runs as uid {current}",
+                self.name
+            );
+        }
+        // A declared mise is not one this helper chose, so on Linux exec must not grant it
+        // privileges through setuid or setgid bits or file capabilities either.
+        let no_new_privs = request.mise.is_some();
+        if switch || no_new_privs {
             // SAFETY: only async-signal-safe syscalls run between fork and exec. The group
             // list was built before the fork.
             unsafe {
-                cmd.pre_exec(move || drop_privileges(uid, gid, &groups));
+                cmd.pre_exec(move || {
+                    if switch {
+                        drop_privileges(uid, gid, &groups)?;
+                    }
+                    if no_new_privs {
+                        set_no_new_privs()?;
+                    }
+                    Ok(())
+                });
             }
         }
         Ok(cmd)
@@ -482,9 +505,10 @@ impl AccountCredentials {
             path,
             reason,
         };
-        let output = self
-            .command(request, &["where", tool])
-            .and_then(|mut cmd| self.spawn_error(cmd.output()));
+        let output = self.command(request, &["where", tool]).and_then(|mut cmd| {
+            let program = cmd.get_program().to_owned();
+            self.spawn_error(request, &program, cmd.output())
+        });
         match output {
             Ok(output) if output.status.success() => {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -514,7 +538,8 @@ impl AccountCredentials {
         let mut cmd = self.command(request, &args)?;
         // stdout carries this helper's JSON answer, so the install's output goes to stderr
         cmd.stdout(std::io::stderr());
-        let status = self.spawn_error(cmd.status())?;
+        let program = cmd.get_program().to_owned();
+        let status = self.spawn_error(request, &program, cmd.status())?;
         if !status.success() {
             bail!(
                 "installing {} for {} failed with {status}",
@@ -525,14 +550,25 @@ impl AccountCredentials {
         Ok(())
     }
 
-    fn spawn_error<T>(&self, result: std::io::Result<T>) -> Result<T> {
+    fn spawn_error<T>(
+        &self,
+        request: &AccountToolsRequest,
+        program: &std::ffi::OsStr,
+        result: std::io::Result<T>,
+    ) -> Result<T> {
         result.map_err(|err| {
-            let exe = std::env::current_exe()
-                .map(|exe| exe.display().to_string())
-                .unwrap_or_else(|_| "mise".to_string());
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+            // the executable the command ran, not the configured path resolved again
+            let exe = std::path::Path::new(program).display().to_string();
+            if err.kind() == std::io::ErrorKind::PermissionDenied && request.mise.is_none() {
                 eyre::eyre!(
-                    "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise",
+                    "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise, or set [bootstrap.tools.{}].mise to one",
+                    self.name,
+                    self.name
+                )
+            } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                eyre::eyre!(
+                    "account '{}' cannot run {exe}, which [bootstrap.tools.{}].mise names",
+                    self.name,
                     self.name
                 )
             } else {
@@ -540,6 +576,60 @@ impl AccountCredentials {
             }
         })
     }
+}
+
+/// The mise the account runs: the declared one, or the one running this helper.
+#[cfg(unix)]
+fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
+    match &request.mise {
+        Some(mise) => {
+            // Resolve links once and run the resolved file, so a link retargeted after the
+            // check cannot change what runs.
+            // A path that does not resolve fails here rather than skipping the checks below:
+            // whoever could create it before exec would choose what runs.
+            let path = std::fs::canonicalize(mise)
+                .wrap_err_with(|| format!("[bootstrap.tools] mise {mise} cannot be found"))?;
+            // As root, only root may be able to change the file or anything on the way to
+            // it, or someone could swap in another executable between the check and exec.
+            if nix::unistd::geteuid().is_root() {
+                crate::pull::check_root_only_path(&path).wrap_err_with(|| {
+                    format!("{mise} must be root's alone to run for another account")
+                })?;
+            }
+            refuse_setid(&path)?;
+            Ok(path)
+        }
+        None => Ok(std::env::current_exe()?),
+    }
+}
+
+/// Stops exec from granting privileges, such as through setuid or setgid bits. Linux only;
+/// elsewhere [`refuse_setid`] is the check.
+#[cfg(unix)]
+fn set_no_new_privs() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        // SAFETY: a plain syscall with constant arguments.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// A setuid or setgid executable would not run with only the account's privileges.
+#[cfg(unix)]
+fn refuse_setid(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).wrap_err_with(|| format!("checking {}", path.display()))?;
+    if meta.permissions().mode() & 0o6000 != 0 {
+        bail!(
+            "{} is setuid or setgid; the account's mise must run with only the account's privileges",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -692,6 +782,52 @@ env = { HOME = "/tmp" }"#,
         let a = request(r#"{ node = "22", jq = "1.7.1" }"#);
         assert!(a.same_installs(&request(r#"{ jq = "1.7.1", node = "22" }"#)));
         assert!(!a.same_installs(&request(r#"{ jq = "1.7.1", node = "24" }"#)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_can_run_another_mise() {
+        let request = |extra: &str| {
+            request_from_toml(
+                "mise-ci".to_string(),
+                parse(&format!("tools = {{ rust = \"stable\" }}\n{extra}")),
+            )
+        };
+        let declared = request(r#"mise = "/usr/local/libexec/mise""#).unwrap();
+        assert_eq!(declared.mise.as_deref(), Some("/usr/local/libexec/mise"));
+        // a declared mise that does not resolve is refused, not run unchecked
+        let missing = request(r#"mise = "/nonexistent/mise-account-tools/mise""#).unwrap();
+        let err = format!("{:#}", account_mise(&missing).unwrap_err());
+        assert!(err.contains("cannot be found"), "{err}");
+        let default = request("").unwrap();
+        assert_eq!(default.mise, None);
+        assert_eq!(
+            account_mise(&default).unwrap(),
+            std::env::current_exe().unwrap()
+        );
+        // two config roots must agree on which mise the account runs
+        assert!(!declared.same_installs(&default));
+        // a setuid or setgid mise is refused
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("mise");
+            std::fs::write(&bin, "").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o4755)).unwrap();
+            // checked directly: as root, account_mise refuses a file under the sticky /tmp
+            // before it gets this far
+            let err = refuse_setid(&bin).unwrap_err().to_string();
+            assert!(err.contains("setuid or setgid"), "{err}");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            refuse_setid(&bin).unwrap();
+        }
+        for mise in ["mise", "bin/mise", "~/bin/mise", ""] {
+            let err = request(&format!("mise = \"{mise}\"")).unwrap_err();
+            assert!(
+                err.to_string().contains("must be an absolute path"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

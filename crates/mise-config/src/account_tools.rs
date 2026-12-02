@@ -17,6 +17,10 @@ pub struct AccountToolsTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}))]
     pub env: IndexMap<String, String>,
+    /// absolute path of the mise executable the account runs, such as /usr/local/libexec/mise; defaults to the mise that runs bootstrap, which the account cannot run when it is under your home directory
+    #[serde(default)]
+    #[schemars(extend("pattern" = "^/"))]
+    pub mise: Option<String>,
 }
 
 /// a version, or a list of versions
