@@ -981,10 +981,7 @@ fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
     }
     // Activation put its copy right ahead of the original PATH, so a copy
     // appended after that point is the user's.
-    let original_start = original
-        .first()
-        .and_then(|first| paths.iter().rposition(|p| p == first))
-        .unwrap_or(paths.len());
+    let original_start = original_start(&paths, &original);
     let added = positions
         .iter()
         .rfind(|i| **i < original_start)
@@ -993,6 +990,20 @@ fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
         paths.remove(*i);
     }
     join_or(paths, path)
+}
+
+/// Where the original PATH begins within `paths`: at its first intact copy, so
+/// that entries the user appends are not taken for it. If the user has since
+/// edited it, match what is left of it from the end.
+fn original_start(paths: &[PathBuf], original: &[PathBuf]) -> usize {
+    let intact = (!original.is_empty())
+        .then(|| paths.windows(original.len()).position(|w| w == original))
+        .flatten();
+    intact.unwrap_or_else(|| {
+        original.iter().rev().fold(paths.len(), |end, entry| {
+            paths[..end].iter().rposition(|p| p == entry).unwrap_or(end)
+        })
+    })
 }
 
 /// Put `dir` back in front of `path` when `current` has it and `path` lost it.
@@ -1237,6 +1248,20 @@ mod tests {
         assert_eq!(
             removed(&["/opt/mise/bin", "/usr/bin", "/opt/mise/bin"], &original),
             join(&["/usr/bin", "/opt/mise/bin"])
+        );
+        // appending part or all of the original PATH does not move its start
+        let two = join(&["/usr/bin", "/bin"]);
+        for appended in [&["/usr/bin"][..], &["/usr/bin", "/bin"]] {
+            let mut tail = vec!["/usr/bin", "/bin", "/opt/mise/bin"];
+            tail.extend_from_slice(appended);
+            let mut path = vec!["/opt/mise/bin"];
+            path.extend_from_slice(&tail);
+            assert_eq!(removed(&path, &two), join(&tail));
+        }
+        // an original PATH the user has edited is still found
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/bin", "/opt/mise/bin"], &two),
+            join(&["/bin", "/opt/mise/bin"])
         );
         // another spelling is left alone while the recorded one is there
         assert_eq!(
