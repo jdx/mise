@@ -27,3 +27,9 @@ assert_contains "mise x -- mise env" "FROM_GLOBAL_PROFILE=config.ci.toml"
 # An environment no one selects does not load.
 echo 'env = ["other"]' >.miserc.toml
 assert_not_contains "mise env" "FROM_GLOBAL_PROFILE"
+
+# A project cannot turn off the auto_env the global miserc.toml turns on.
+printf '[settings]\nparanoid = true\n' >"$MISE_CONFIG_DIR/config.unix.toml"
+echo 'auto_env = true' >"$MISE_CONFIG_DIR/miserc.toml"
+echo 'auto_env = false' >.miserc.toml
+assert "mise settings get paranoid" "true"

@@ -126,6 +126,11 @@ fn expand_with(
     expanded.into_iter().collect()
 }
 
+/// Get the auto_env value from the system and global miserc files only.
+pub(crate) fn get_global_auto_env() -> Option<bool> {
+    global()?.auto_env
+}
+
 /// Get the auto_env value from miserc, if set.
 pub(crate) fn get_auto_env() -> Option<bool> {
     get().auto_env

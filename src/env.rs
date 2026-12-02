@@ -82,9 +82,16 @@ pub(crate) static MISE_OVERRIDE_CONFIG_FILENAMES: Lazy<IndexSet<String>> =
     });
 pub static MISE_ENV: Lazy<Vec<String>> = Lazy::new(|| environment(&ARGS.read().unwrap()));
 
-/// The tri-state auto_env setting: MISE_AUTO_ENV env var > .miserc.toml > unset
+/// The tri-state auto_env setting: MISE_AUTO_ENV env var > .miserc.toml > unset.
+///
+/// A project `.miserc.toml` cannot turn off an `auto_env = true` from the
+/// global or system miserc: the platform files it loads, such as
+/// `~/.config/mise/config.linux.toml`, may hold settings like `paranoid`.
 pub(crate) fn auto_env_setting() -> Option<bool> {
-    var_bool("MISE_AUTO_ENV").or_else(miserc::get_auto_env)
+    var_bool("MISE_AUTO_ENV").or_else(|| match miserc::get_global_auto_env() {
+        Some(true) => Some(true),
+        _ => miserc::get_auto_env(),
+    })
 }
 
 /// The tri-state env_conf_d setting: MISE_ENV_CONF_D env var > .miserc.toml > unset.

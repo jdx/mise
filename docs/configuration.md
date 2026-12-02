@@ -522,7 +522,9 @@ files. The `-E` flag and environment variables such as `MISE_ENV` and
 
 The environments a file found from the current directory selects, through
 `env`, `env_sets` or `auto_env`, load the matching files in `~/.config/mise`
-and `/etc/mise` too, such as `config.ci.toml`, as well as the project's own.
+and `/etc/mise` too, such as `config.ci.toml`, as well as the project's own. A
+project can turn `auto_env` on, but cannot turn off an `auto_env = true` set in
+the global or system `miserc.toml`.
 
 `ignored_config_paths` is the other exception. A file found from the current
 directory adds its entries to the list it inherits, from the global and system
