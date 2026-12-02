@@ -2238,6 +2238,14 @@ impl Client {
                 .download_file_with_pin_limited(url, dest, headers, pin, pr, options)
                 .await;
         };
+        // Installs of the same request share `staging`. Hold it from the
+        // download until the file is in the store or in place, so another
+        // install can't replace or remove it in between. The download itself
+        // locks its partial file, a different lock.
+        let lock_path = staging.clone();
+        let _staging_lock =
+            tokio::task::spawn_blocking(move || crate::lock_file::LockFile::new(&lock_path).lock())
+                .await??;
         let cache = CacheMode { pin, enabled: true };
         let fetched = self
             .download_file_inner(
