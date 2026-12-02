@@ -11699,6 +11699,11 @@
                 "propertyNames": {
                   "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
                 }
+              },
+              "mise": {
+                "type": "string",
+                "description": "absolute path of the mise executable the account runs, such as /usr/local/libexec/mise; defaults to the mise that runs bootstrap, which the account cannot run when it is under your home directory",
+                "pattern": "^/"
               }
             }
           },

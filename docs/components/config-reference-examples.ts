@@ -1651,6 +1651,11 @@ env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
 [bootstrap.tools.mise-ci.env]
 CARGO_HOME = "/opt/mise-ci/cargo"
 `,
+  "bootstrap.tools.<account>.mise": toml`
+[bootstrap.tools.mise-ci]
+tools = { "rust[components=rustfmt,clippy]" = "stable" }
+mise = "/usr/local/libexec/mise"
+`,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
 uris = "https://download.docker.com/linux/ubuntu"
