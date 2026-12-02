@@ -86,7 +86,7 @@ where
     let output = if use_rops {
         match input
             .parse::<RopsFile<EncryptedFile<AES256GCM, SHA512>, F>>()
-            .wrap_err("failed to parse sops file")
+            .map_err(|e| parse_error(input, e.into()))
             .and_then(|file| file.decrypt::<F>().wrap_err("failed to decrypt sops file"))
         {
             Ok(decrypted) => Some(decrypted.to_string()),
@@ -187,6 +187,22 @@ where
         env::remove_var("SOPS_AGE_KEY_FILE");
     }
     Ok(output.unwrap_or_default())
+}
+
+/// rops only knows x25519 age recipients, so a file that `sops` encrypted to
+/// a post-quantum one (`age1pq1…`, which `age-keygen` makes since age 1.4)
+/// fails to parse with a bare serde error. Name the cause and the way out.
+fn parse_error(input: &str, err: eyre::Report) -> eyre::Report {
+    if input.contains("age1pq1") || input.contains("age1tagpq1") {
+        err.wrap_err(
+            "failed to parse sops file: it is encrypted to a post-quantum age recipient \
+             (age1pq1…), which mise's built-in sops decryption (rops) does not support yet. \
+             Set sops.rops=false to decrypt it with the sops CLI, or encrypt it to an \
+             X25519 recipient (`age-keygen -pq=false`)",
+        )
+    } else {
+        err.wrap_err("failed to parse sops file")
+    }
 }
 
 fn resolve_age_key<PT>(env: &EnvMap, parse_template: &mut PT) -> Option<ResolvedAgeKey>

@@ -1,7 +1,9 @@
 use eyre::Result;
 
-use crate::env;
-use crate::shell::{EXAMPLE_SHELL, build_deactivation_script, require_shell};
+use crate::shell::{
+    EXAMPLE_SHELL, build_deactivate_command_script, build_reset_script, require_shell,
+};
+use crate::{env, hook_env};
 
 /// Print the script to disable mise in the current shell session
 ///
@@ -40,8 +42,11 @@ impl Deactivate {
             &format!("Re-run `mise activate {EXAMPLE_SHELL}` in your shell rc file."),
         )?;
 
-        let mut output = build_deactivation_script(&*shell);
-        output.push_str(&shell.unset_env("__MISE_ORIG_PATH"));
+        let output = if env::var_os(hook_env::RESET_KEY).is_some() {
+            build_reset_script(&*shell)
+        } else {
+            build_deactivate_command_script(&*shell)
+        };
         miseprint!("{output}")?;
 
         Ok(())

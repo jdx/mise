@@ -108,11 +108,21 @@ impl Shell for Nushell {
         // operations apply before the prelude, as in the other shells, so the `PATH` they restore
         // does not take back the directories the prelude adds.
         let inline_prelude = self.format_activate_prelude_inline(&opts.prelude);
+        // A module that adds the mise directory itself lets the reset take an
+        // inherited copy off PATH. One that does not has to ask to keep it.
+        let adds_mise_dir = opts.prelude.iter().any(
+            |p| matches!(p, ActivatePrelude::Set(k, _) if k == crate::hook_env::ACTIVATE_DIR_KEY),
+        );
+        let reset_env = if adds_mise_dir {
+            String::new()
+        } else {
+            format!(r#", {}: "1""#, crate::hook_env::RESET_KEY)
+        };
         out.push_str(&formatdoc! {r#"
           export-env {{
             let deactivation_ops = if "__MISE_DIFF" in $env {{
               try {{
-                with-env {{ MISE_SHELL: "nu" }} {{ ^{exe} deactivate }}
+                with-env {{ MISE_SHELL: "nu"{reset_env} }} {{ ^{exe} deactivate }}
                 | parse vars
                 | where name != "__MISE_ORIG_PATH"
               }} catch {{

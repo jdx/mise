@@ -350,7 +350,7 @@ mod tests {
             entries: vec![entry.clone()],
             ..Default::default()
         };
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         tracked
             .manifest
             .recipients

@@ -22,7 +22,7 @@ def --env "update-env" [] {
 export-env {
   let deactivation_ops = if "__MISE_DIFF" in $env {
     try {
-      with-env { MISE_SHELL: "nu" } { ^"/some/dir/mise" deactivate }
+      with-env { MISE_SHELL: "nu", __MISE_RESET: "1" } { ^"/some/dir/mise" deactivate }
       | parse vars
       | where name != "__MISE_ORIG_PATH"
     } catch {
