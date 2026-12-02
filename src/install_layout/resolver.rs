@@ -1659,6 +1659,20 @@ fn is_selected_install(primary: &Catalog, dir: &Path) -> bool {
 /// The installation directory a compatibility link names, if `slot` is one: a
 /// link whose target is a direct child of an install store holding a receipt.
 pub fn link_target(slot: &Path) -> Option<PathBuf> {
+    let target = linked_path(slot)?;
+    let parent = target.parent()?;
+    let is_store = stores().iter().any(|s| same_path(s, parent));
+    (is_store && target.join(RECEIPT_FILE).exists()).then_some(target)
+}
+
+/// Whether this user may not look at the receipt of what `slot` links to, so
+/// that [`link_target`] finding nothing does not mean the installation is gone.
+pub(crate) fn link_target_hidden(slot: &Path) -> bool {
+    linked_path(slot).is_some_and(|target| target.join(RECEIPT_FILE).try_exists().is_err())
+}
+
+/// The absolute path the link at `slot` points to.
+fn linked_path(slot: &Path) -> Option<PathBuf> {
     let target = file::resolve_symlink(slot).ok().flatten()?;
     let target = if target.is_absolute() {
         target
@@ -1669,10 +1683,7 @@ pub fn link_target(slot: &Path) -> Option<PathBuf> {
     // prefix the configured roots do not, so the same installation would no
     // longer compare equal to its own directory.
     use path_absolutize::Absolutize;
-    let target = target.absolutize().ok()?.into_owned();
-    let parent = target.parent()?;
-    let is_store = stores().iter().any(|s| same_path(s, parent));
-    (is_store && target.join(RECEIPT_FILE).exists()).then_some(target)
+    Some(target.absolutize().ok()?.into_owned())
 }
 
 /// One installation of the identity layout, as `mise installs` shows it.
