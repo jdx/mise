@@ -1023,6 +1023,10 @@ impl BootstrapPullRun {
         // whether the bootstrap updates mise first: an apply of a new commit
         // does, an apply after a scheduled update already did
         let mut self_update = pin.self_update;
+        // whether the bootstrap runs the pinned executable rather than this
+        // one: a self-update replaces it, and an apply after a scheduled
+        // update must run the mise it installed
+        let mut pinned_exe = pin.self_update;
         let principal = match decision {
             Decision::UpToDate => {
                 repair_last_applied(paths, state, &commit).map_err(rejected)?;
@@ -1057,9 +1061,6 @@ impl BootstrapPullRun {
                     if !scheduled_self_update(pin, paths, state, &commit, log)? {
                         return Ok((Outcome::UpToDate, Some(commit)));
                     }
-                    // kept until the apply succeeds, so a failed one is
-                    // retried even though no newer release turns up
-                    state.reapply_pending = Some(commit.clone());
                     log.line(&format!("mise was updated; applying {commit} again"));
                 } else {
                     log.line(&format!(
@@ -1067,8 +1068,11 @@ impl BootstrapPullRun {
                     ));
                 }
                 // the new mise applies the current commit again, so config
-                // that needs it takes effect without a new commit
+                // that needs it takes effect without a new commit. That is
+                // the pinned executable, even if `install` has turned
+                // self-update off since the update
                 self_update = false;
+                pinned_exe = true;
                 principal
             }
             Decision::BackOff { until } => {
@@ -1089,7 +1093,7 @@ impl BootstrapPullRun {
             error,
         };
         let applied = pull::check_out(paths, &commit)
-            .and_then(|()| run_bootstrap(pin, paths, log, self_update));
+            .and_then(|()| run_bootstrap(pin, paths, log, self_update, pinned_exe));
         if let Err(error) = applied {
             // counted from when the bootstrap stopped, not from when the run began
             state.record_failure(&commit, pin.interval(), pull::now_secs());
@@ -1119,7 +1123,7 @@ impl BootstrapPullRun {
             &commit,
             principal,
             pull::rfc3339(pull::now_secs()),
-            applied_mise_version(pin),
+            applied_mise_version(pin, pinned_exe),
         );
         // kept first, so a run after a failed write can still repair it
         state.good_record = Some(record.clone());
@@ -1150,11 +1154,11 @@ fn last_applied(
     }
 }
 
-/// The version of the mise that ran the bootstrap: with self-update, the
-/// pinned executable, which may be newer than this process.
-fn applied_mise_version(pin: &Pin) -> String {
+/// The version of the mise that ran the bootstrap: the pinned executable,
+/// which may be newer than this process, when the bootstrap ran it.
+fn applied_mise_version(pin: &Pin, pinned_exe: bool) -> String {
     let this = env!("CARGO_PKG_VERSION").to_string();
-    if !pin.self_update {
+    if !pinned_exe {
         return this;
     }
     version_of(&pin.mise_bin).unwrap_or(this)
@@ -1202,12 +1206,24 @@ fn scheduled_self_update(
         let mut command = Command::new(&pin.mise_bin);
         command.args(["self-update", "--yes"]);
         in_checkout(&mut command, pin, &checkout);
-        run_logged(command, paths, log, "mise self-update")?;
-        let after = version_of(&pin.mise_bin)?;
-        if before != after {
+        let ran = run_logged(command, paths, log, "mise self-update");
+        // An update that failed can still have replaced the executable, and
+        // one that succeeded may leave a version that cannot be read: unless
+        // the executable is known to be unchanged, the commit must apply
+        // with it, and that stays due until an apply succeeds.
+        let after = version_of(&pin.mise_bin);
+        let changed = after.as_ref().map_or(true, |after| *after != before);
+        if changed {
+            state.reapply_pending = Some(commit.to_string());
+        }
+        if let Ok(after) = &after
+            && changed
+        {
             log.line(&format!("updated mise from {before} to {after}"));
         }
-        Ok::<_, eyre::Report>(before != after)
+        ran?;
+        after?;
+        Ok::<_, eyre::Report>(changed)
     })();
     match updated {
         Ok(updated) => {
@@ -1261,12 +1277,18 @@ struct RunFailure {
 /// With a `user` pinned, the bootstrap acts for that account: it sees the
 /// account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, finds a `sudo` first on
 /// `PATH` that keeps them, and applies the account's parts as the account.
-fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, self_update: bool) -> Result<()> {
+fn run_bootstrap(
+    pin: &Pin,
+    paths: &Paths,
+    log: &mut RunLog,
+    self_update: bool,
+    pinned_exe: bool,
+) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
     // a self-update replaces the executable it runs, which must be the one
     // the service runs, even when someone runs `pull run` with another mise.
     // After a scheduled update, that executable is the new mise.
-    let exe = if pin.self_update {
+    let exe = if pinned_exe {
         pin.mise_bin.clone()
     } else {
         std::env::current_exe()?

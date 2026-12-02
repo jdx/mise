@@ -29,7 +29,11 @@ cat <<EOF >"$bin"
 #!/usr/bin/env bash
 version=1.0.0
 case "\$1" in
-  --version) echo "\$version test (fake)" ;;
+  --version)
+    # a version that cannot be read, for ~/probe-fail-<version>
+    [[ ! -e "\$HOME/probe-fail-\$version" ]] || exit 1
+    echo "\$version test (fake)"
+    ;;
   self-update)
     echo self-update >>"\$HOME/self-update-calls"
     echo "\$PWD \${MISE_ENV:-none} \${MISE_TRUSTED_CONFIG_PATHS:-none}" >"\$HOME/self-update-env"
@@ -42,6 +46,8 @@ case "\$1" in
       chmod +x "\$0.tmp"
       mv "\$0.tmp" "\$0"
       echo "Updated mise"
+      # an update that fails after it replaced the executable
+      [[ ! -e "\$HOME/self-update-fail-after-swap" ]] || exit 1
     else
       echo "mise is already up to date"
     fi
@@ -145,6 +151,38 @@ assert "cat ~/pull-out" "v1"
 assert "cat ~/self-update-calls" "self-update"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "3.0.0"'
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
+assert_not_contains "cat '$dir/state.json'" "reapply_pending"
+
+# an update that fails after replacing the executable still leaves the
+# commit to apply with it, and that apply runs the pinned executable even
+# when self-update has been turned off since
+echo 4.0.0 >~/next-version
+touch ~/self-update-fail-after-swap
+check_due
+rm ~/pull-out
+assert_fail "$pull_run" "updating mise failed"
+assert_contains "cat '$dir/state.json'" "reapply_pending"
+rm ~/self-update-fail-after-swap ~/self-update-calls ~/mise-calls
+assert_succeed "$install"
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert "cat ~/mise-calls" "bootstrap --yes"
+assert_fail "test -e ~/self-update-calls"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "4.0.0"'
+assert_not_contains "cat '$dir/state.json'" "reapply_pending"
+
+# an update whose new version cannot be read leaves the commit to apply too
+assert_succeed "$install --self-update"
+echo 5.0.0 >~/next-version
+touch ~/probe-fail-5.0.0
+check_due
+rm ~/pull-out
+assert_fail "$pull_run" "updating mise failed"
+assert_contains "cat '$dir/state.json'" "reapply_pending"
+rm ~/probe-fail-5.0.0
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "5.0.0"'
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 
 # a failed update fails the run, is retried on the next one, then backs off
