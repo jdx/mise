@@ -2198,57 +2198,83 @@ the repository can change them later. Then writes
 writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
 and enables the timer. The first run starts right away.
 
-The service runs the mise executable that runs `install`, or `--mise-bin`.
-It must be owned by root and writable only by root, as must every
+The service runs the mise executable that first ran `install`, or
+`--mise-bin`. It must be owned by root and writable only by root, as must every
 directory above it.
 
-Installing again replaces the pin. A different `--repo` or `--ref` also
+Installing again changes only what it is given and keeps the rest of the
+pin, including its signers, so `sudo mise bootstrap pull install
+--self-update` turns on self-update alone. `--no-env`, `--no-user` and
+`--no-self-update` clear a value. A different `--repo` or `--ref` also
 discards the checkout and the run state, so the new ref starts from its
-head. Different `--env` values apply the current commit again.
+head. Different `--env` or `--user` values apply the current commit again.
 """#
-            flag --repo help="The repository to apply: an HTTPS or SSH URL, or a local path" required=#true {
+            flag --repo help="The repository to apply: an HTTPS or SSH URL, or a local path" {
+                long_help #"""
+The repository to apply: an HTTPS or SSH URL, or a local path
+
+Required the first time; installing again keeps the pinned one.
+"""#
                 arg <GIT_URL>
             }
-            flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" default=main {
+            flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
+                long_help #"""
+The branch to follow, or a full ref such as `refs/tags/live`
+
+`main` the first time; installing again keeps the pinned one.
+"""#
                 arg <REF>
             }
-            flag --allowed-signers help="File of SSH keys allowed to sign applied commits" required=#true {
+            flag --allowed-signers help="File of SSH keys allowed to sign applied commits" {
                 long_help #"""
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time; installing again keeps the pinned copy.
 """#
                 arg <FILE>
             }
-            flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true {
+            flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true conflicts=--no-env {
                 long_help #"""
 Config environments for the bootstrap, as `MISE_ENV`
 
-Repeat the flag or separate names with commas. Without it, the host's own miserc chooses.
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses. Installing again keeps the pinned ones.
 """#
                 arg <ENV> delimiter=,
             }
-            flag --interval help="How often to fetch, such as `30m` or `1h` (at least one minute)" default="30m" {
+            flag --no-env help="Clear the pinned environments, so the host's own miserc chooses"
+            flag --interval help="How often to fetch, such as `30m` or `1h` (at least one minute)" {
+                long_help #"""
+How often to fetch, such as `30m` or `1h` (at least one minute)
+
+`30m` the first time; installing again keeps the pinned one.
+"""#
                 arg <DURATION>
             }
-            flag --mise-bin help="The mise executable the service runs (default: this one)" {
+            flag --mise-bin help="The mise executable the service runs" {
+                long_help #"""
+The mise executable the service runs
+
+The first time, the one that runs `install`; installing again keeps the pinned one.
+"""#
                 arg <PATH>
             }
-            flag --user help="The account the bootstrap acts for, such as the one that owns Homebrew" {
+            flag --user help="The account the bootstrap acts for, such as the one that owns Homebrew" conflicts=--no-user {
                 long_help #"""
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 """#
                 arg <NAME>
             }
-            flag --self-update help="Update the mise executable to the newest release before each apply" {
+            flag --no-user help="Clear the pinned account, so root acts for itself"
+            flag --self-update help="Update the mise executable to the newest release before each apply" overrides=--no-self-update {
                 long_help #"""
 Update the mise executable to the newest release before each apply
 
-Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure.
+Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure. Installing again keeps it on.
 """#
             }
+            flag --no-self-update help="Stop updating the mise executable before each apply" overrides=--self-update
             flag --dir help="Directory for the pin, state, log and checkout" {
                 long_help #"""
 Directory for the pin, state, log and checkout
@@ -2262,6 +2288,7 @@ Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pul
             flag "-h --help" help="Print help" action=help builtin=#true
             example "sudo mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers ./allowed_signers --env mac-ci" help="Apply the main branch of a fleet repository every 30 minutes"
             example "sudo mise bootstrap pull install --repo git@github.com:example/fleet.git --ref refs/tags/live --allowed-signers ./allowed_signers --interval 10m" help="Follow a tag instead of a branch"
+            example "sudo mise bootstrap pull install --self-update" help="Turn on self-update and keep the rest of the pin"
         }
         cmd run help="Fetch, verify and apply the pinned repository once" effect=destructive {
             long_help #"""

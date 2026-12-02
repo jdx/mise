@@ -69,8 +69,8 @@ them.
 Without it, the host's own miserc chooses them. `--user` names the account
 the bootstrap acts for; see [Act for an account](#user).
 
-The service runs the mise executable that ran `install`. Pass `--mise-bin`
-to choose another. The executable and every directory above it must be owned
+The service runs the mise executable that first ran `install`. Pass
+`--mise-bin` to choose another. The executable and every directory above it must be owned
 by root and writable only by root. Otherwise another user could replace the
 program that root runs. A `~/.local/bin/mise` therefore does not qualify, so
 copy it first:
@@ -157,15 +157,16 @@ the copy the account's tools part installed.
 The account must exist when you run `install`, and must not be root. The
 mise executable must be one the account can run, which a root-owned
 `/usr/local/bin/mise` or `/usr/local/libexec/mise` is. Changing `--user`
-applies the current commit again.
+applies the current commit again, and `--no-user` removes it.
 
 ## Keep mise up to date {#self-update}
 
 The service runs the pinned mise executable, and nothing changes it unless
-you ask. Pass `--self-update` to `install` to update it with each apply:
+you ask. Pass `--self-update` to `install` to update it with each apply, and
+`--no-self-update` to stop:
 
 ```sh
-sudo mise bootstrap pull install --repo ... --allowed-signers ... --self-update
+sudo mise bootstrap pull install --self-update
 ```
 
 Each run that applies a commit runs `mise bootstrap --self-update`, which
@@ -279,13 +280,35 @@ The pull directory holds:
 ## Change or remove the setup
 
 `install` waits for a run in progress to finish. Run `install` again to
-change the ref, the signers, the environments, the bootstrap user, or the
-interval. The new pin
-and its signers take effect together, because the pin names its signers file
-by digest. A different `--repo` or `--ref` also discards the checkout, the run
-state, and `last-applied.json`, and the new ref starts from its head, which
-need not descend from the old one. Different `--env` or `--user` values make
-the next run apply the current commit again with them.
+change the repository, the ref, the signers, the environments, the bootstrap
+user, the interval, the mise executable, or self-update. It changes only what
+you pass and keeps the rest of the pin, including the pinned copy of the
+signers, so a host that is already set up needs only the change:
+
+```sh
+sudo mise bootstrap pull install --self-update
+```
+
+```text
+mise bootstrap pull: changed self_update: false -> true
+```
+
+`install` prints each value it changes, or that the pin is unchanged. Add
+`--dry-run` to see the changes first. Kept signers must still match the
+digest in `pull.toml`; if they do not, pass `--allowed-signers` again. To
+clear a value, pass its negation:
+
+| Flag               | Effect                                                     |
+| ------------------ | ---------------------------------------------------------- |
+| `--no-env`         | Removes the environments, so the host's own miserc chooses |
+| `--no-user`        | Removes the bootstrap user, so root acts for itself        |
+| `--no-self-update` | Stops updating the mise executable                         |
+
+The new pin and its signers take effect together, because the pin names its
+signers file by digest. A different `--repo` or `--ref` also discards the
+checkout, the run state, and `last-applied.json`, and the new ref starts from
+its head, which need not descend from the old one. Different `--env` or
+`--user` values make the next run apply the current commit again with them.
 
 ```sh
 sudo mise bootstrap pull uninstall

@@ -51,13 +51,16 @@ enum BootstrapPullCommands {
 /// writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
 /// and enables the timer. The first run starts right away.
 ///
-/// The service runs the mise executable that runs `install`, or `--mise-bin`.
-/// It must be owned by root and writable only by root, as must every
+/// The service runs the mise executable that first ran `install`, or
+/// `--mise-bin`. It must be owned by root and writable only by root, as must every
 /// directory above it.
 ///
-/// Installing again replaces the pin. A different `--repo` or `--ref` also
+/// Installing again changes only what it is given and keeps the rest of the
+/// pin, including its signers, so `sudo mise bootstrap pull install
+/// --self-update` turns on self-update alone. `--no-env`, `--no-user` and
+/// `--no-self-update` clear a value. A different `--repo` or `--ref` also
 /// discards the checkout and the run state, so the new ref starts from its
-/// head. Different `--env` values apply the current commit again.
+/// head. Different `--env` or `--user` values apply the current commit again.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -68,36 +71,60 @@ enum BootstrapPullCommands {
     example(
         "sudo mise bootstrap pull install --repo git@github.com:example/fleet.git --ref refs/tags/live --allowed-signers ./allowed_signers --interval 10m",
         help = "Follow a tag instead of a branch"
+    ),
+    example(
+        "sudo mise bootstrap pull install --self-update",
+        help = "Turn on self-update and keep the rest of the pin"
     )
 )]
 struct BootstrapPullInstall {
     /// The repository to apply: an HTTPS or SSH URL, or a local path
+    ///
+    /// Required the first time; installing again keeps the pinned one.
     #[usage(long, value_name = "GIT_URL")]
-    repo: String,
+    repo: Option<String>,
 
     /// The branch to follow, or a full ref such as `refs/tags/live`
-    #[usage(long = "ref", value_name = "REF", default = "main")]
-    git_ref: String,
+    ///
+    /// `main` the first time; installing again keeps the pinned one.
+    #[usage(long = "ref", value_name = "REF")]
+    git_ref: Option<String>,
 
     /// File of SSH keys allowed to sign applied commits
     ///
     /// The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y
-    /// verify`: one `principal [options] key-type key` per line.
+    /// verify`: one `principal [options] key-type key` per line. Required the
+    /// first time; installing again keeps the pinned copy.
     #[usage(long, value_name = "FILE")]
-    allowed_signers: PathBuf,
+    allowed_signers: Option<PathBuf>,
 
     /// Config environments for the bootstrap, as `MISE_ENV`
     ///
     /// Repeat the flag or separate names with commas. Without it, the host's
-    /// own miserc chooses.
-    #[usage(long, short = 'E', value_name = "ENV", delimiter = ',')]
+    /// own miserc chooses. Installing again keeps the pinned ones.
+    #[usage(
+        long,
+        short = 'E',
+        value_name = "ENV",
+        delimiter = ',',
+        conflicts = "--no-env"
+    )]
     env: Vec<String>,
 
-    /// How often to fetch, such as `30m` or `1h` (at least one minute)
-    #[usage(long, value_name = "DURATION", default = "30m")]
-    interval: String,
+    /// Clear the pinned environments, so the host's own miserc chooses
+    #[usage(long)]
+    no_env: bool,
 
-    /// The mise executable the service runs (default: this one)
+    /// How often to fetch, such as `30m` or `1h` (at least one minute)
+    ///
+    /// `30m` the first time; installing again keeps the pinned one.
+    #[usage(long, value_name = "DURATION")]
+    interval: Option<String>,
+
+    /// The mise executable the service runs
+    ///
+    /// The first time, the one that runs `install`; installing again keeps
+    /// the pinned one.
     #[usage(long, value_name = "PATH")]
     mise_bin: Option<PathBuf>,
 
@@ -108,18 +135,26 @@ struct BootstrapPullInstall {
     /// `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew
     /// packages, per-user macOS preferences, LaunchAgents, dotfiles, shell
     /// activation, repositories and tools are applied as the account. Without
-    /// it, root acts for itself.
-    #[usage(long, value_name = "NAME")]
+    /// it, root acts for itself. Installing again keeps the pinned one.
+    #[usage(long, value_name = "NAME", conflicts = "--no-user")]
     user: Option<String>,
+
+    /// Clear the pinned account, so root acts for itself
+    #[usage(long)]
+    no_user: bool,
 
     /// Update the mise executable to the newest release before each apply
     ///
     /// Runs the bootstrap with `--self-update`, which installs the newest
     /// signed mise release over the executable the service runs, then
     /// applies the commit with it. A failed update fails the apply, which
-    /// is retried like any other failure.
-    #[usage(long)]
+    /// is retried like any other failure. Installing again keeps it on.
+    #[usage(long, overrides = "--no-self-update")]
     self_update: bool,
+
+    /// Stop updating the mise executable before each apply
+    #[usage(long, overrides = "--self-update")]
+    no_self_update: bool,
 
     /// Directory for the pin, state, log and checkout
     ///
@@ -231,28 +266,37 @@ impl BootstrapPullInstall {
             bail!("pull mode supports macOS and Linux");
         }
         let paths = paths(self.dir.as_deref())?;
-        let interval = mise_util::duration::parse_duration(&self.interval)
-            .wrap_err_with(|| format!("--interval {:?}", self.interval))?;
-        let mise_bin = match &self.mise_bin {
-            Some(bin) => bin.clone(),
-            None => std::env::current_exe()?,
+        // the pin as found, trusted or not, so a change while waiting for a
+        // run is caught even when this install replaces a pin it did not keep
+        let snapshot = read_pin_bytes(&paths);
+        let previous = load_previous_pin(
+            &paths,
+            self.repo.is_some() && self.allowed_signers.is_some(),
+        )?;
+        // the signers to pin: the given file, or the copy the previous pin
+        // names, checked against its digest
+        let (signers, signers_source) = match (&self.allowed_signers, &previous) {
+            (Some(file), _) => (
+                std::fs::read_to_string(file)
+                    .wrap_err_with(|| format!("reading {}", file.display()))?,
+                file.clone(),
+            ),
+            (None, Some(previous)) => {
+                let content = pull::check_signers_root_owned(&paths, previous)
+                    .and_then(|()| pull::load_allowed_signers(&paths, previous))
+                    .wrap_err("cannot keep the pinned allowed signers; pass --allowed-signers")?;
+                (content, paths.allowed_signers(previous))
+            }
+            (None, None) => bail!(
+                "pull mode is not set up in {}: pass --repo and --allowed-signers",
+                paths.dir.display()
+            ),
         };
-        let mise_bin = dunce::canonicalize(&mise_bin)
-            .wrap_err_with(|| format!("finding {}", mise_bin.display()))?;
-        let signers = std::fs::read_to_string(&self.allowed_signers)
-            .wrap_err_with(|| format!("reading {}", self.allowed_signers.display()))?;
         let entries = pull::validate_allowed_signers(&signers)
-            .wrap_err_with(|| format!("checking {}", self.allowed_signers.display()))?;
-        let pin = Pin {
-            repository: repository(&self.repo)?,
-            git_ref: self.git_ref.clone(),
-            env: (!self.env.is_empty()).then(|| self.env.clone()),
-            interval_secs: interval.as_secs(),
-            mise_bin,
-            user: self.user.clone(),
-            self_update: self.self_update,
-            allowed_signers_sha256: pull::signers_digest(&signers),
-        };
+            .wrap_err_with(|| format!("checking {}", signers_source.display()))?;
+        let pin = self
+            .update(&signers)?
+            .apply(previous.as_ref(), || Ok(std::env::current_exe()?))?;
         pin.validate()?;
         // a run cannot act for an account this host does not have
         if let Some(user) = &pin.user {
@@ -276,18 +320,30 @@ impl BootstrapPullInstall {
         }
 
         let pin_toml = toml::to_string(&pin)?;
+        let changes = previous
+            .as_ref()
+            .map(|previous| pin_changes(previous, &pin));
         if self.dry_run {
-            let previous = Pin::load(&paths).ok();
             // a checkout this user cannot read counts as matching
             let new_repository =
                 replaces_repository(&paths, &pin, previous.as_ref()).unwrap_or(false);
             miseprintln!("would write {}:", paths.pin().display());
             miseprintln!("{pin_toml}");
-            miseprintln!(
-                "would copy {} ({entries} signer(s)) to {}",
-                self.allowed_signers.display(),
-                paths.allowed_signers(&pin).display()
-            );
+            if self.allowed_signers.is_some() {
+                miseprintln!(
+                    "would copy {} ({entries} signer(s)) to {}",
+                    signers_source.display(),
+                    paths.allowed_signers(&pin).display()
+                );
+            } else {
+                miseprintln!(
+                    "would keep the pinned {} ({entries} signer(s))",
+                    signers_source.display()
+                );
+            }
+            for change in changes.iter().flatten() {
+                miseprintln!("would change {change}");
+            }
             if new_repository {
                 miseprintln!(
                     "would discard the checkout and run state of {}",
@@ -304,7 +360,14 @@ impl BootstrapPullInstall {
         // a run in progress would keep using the old pin, and could save its
         // state over the reset below
         let lock = wait_for_runs(&paths, None)?;
-        let previous = Pin::load(&paths).ok();
+        // what this pin kept must be what is pinned now, not what another
+        // install replaced while this one waited
+        if read_pin_bytes(&paths) != snapshot {
+            bail!(
+                "{} changed while waiting for the run in progress; run install again",
+                paths.pin().display()
+            );
+        }
         let new_repository = replaces_repository(&paths, &pin, previous.as_ref())?;
         // the signers file is named by its digest and written first, so
         // replacing the pin switches the repository and its signers at once
@@ -337,6 +400,17 @@ impl BootstrapPullInstall {
             remove_path(&paths.last_applied())?;
             remove_path(&paths.checkout())?;
         }
+        match &changes {
+            Some(changes) if changes.is_empty() => {
+                info!("bootstrap pull: the pin is unchanged");
+            }
+            Some(changes) => {
+                for change in changes {
+                    info!("bootstrap pull: changed {change}");
+                }
+            }
+            None => {}
+        }
         info!(
             "bootstrap pull: pinned {} ({}) with {entries} allowed signer(s) in {}",
             pin.repository,
@@ -356,6 +430,211 @@ impl BootstrapPullInstall {
         install_service(&pin, &paths)?;
         miseprintln!("Check on it with `mise bootstrap pull status`");
         Ok(())
+    }
+}
+
+impl BootstrapPullInstall {
+    /// What this install changes in the pin, with each flag resolved as the
+    /// pin stores it.
+    fn update(&self, signers: &str) -> Result<PinUpdate> {
+        let interval_secs = match &self.interval {
+            Some(interval) => Some(
+                mise_util::duration::parse_duration(interval)
+                    .wrap_err_with(|| format!("--interval {interval:?}"))?
+                    .as_secs(),
+            ),
+            None => None,
+        };
+        let mise_bin = match &self.mise_bin {
+            Some(bin) => Some(
+                dunce::canonicalize(bin).wrap_err_with(|| format!("finding {}", bin.display()))?,
+            ),
+            None => None,
+        };
+        let env = if self.no_env {
+            Some(None)
+        } else if self.env.is_empty() {
+            None
+        } else {
+            Some(Some(self.env.clone()))
+        };
+        let user = if self.no_user {
+            Some(None)
+        } else {
+            self.user.clone().map(Some)
+        };
+        let self_update = if self.self_update {
+            Some(true)
+        } else if self.no_self_update {
+            Some(false)
+        } else {
+            None
+        };
+        Ok(PinUpdate {
+            repository: self.repo.as_deref().map(repository).transpose()?,
+            git_ref: self.git_ref.clone(),
+            env,
+            interval_secs,
+            mise_bin,
+            user,
+            self_update,
+            allowed_signers_sha256: pull::signers_digest(signers),
+        })
+    }
+}
+
+/// The pin file's bytes, or `None` when it cannot be read. Compared before
+/// and after waiting for a run, it tells whether another install replaced
+/// the pin, whether or not this one trusted what it found.
+fn read_pin_bytes(paths: &Paths) -> Option<Vec<u8>> {
+    std::fs::read(paths.pin()).ok()
+}
+
+/// The pin `install` replaces, if there is one. As root, it must be root's
+/// alone, like everything a run trusts, because `install` keeps what it
+/// says. A pin that cannot be read is replaced when `install` was given what
+/// a first install needs, and is an error otherwise.
+fn load_previous_pin(paths: &Paths, complete: bool) -> Result<Option<Pin>> {
+    if std::fs::symlink_metadata(paths.pin()).is_err() {
+        return Ok(None);
+    }
+    match pull::check_root_owned(paths).and_then(|()| Pin::load(paths)) {
+        Ok(pin) => Ok(Some(pin)),
+        Err(err) if complete => {
+            warn!("bootstrap pull: replacing a pin that cannot be kept: {err:#}");
+            Ok(None)
+        }
+        Err(err) => Err(err.wrap_err(
+            "cannot keep the existing pin; pass --repo and --allowed-signers to replace it",
+        )),
+    }
+}
+
+/// The pin values one `install` sets. `None` keeps what the previous pin
+/// has, or the default on a first install; `Some(None)` clears an optional
+/// value.
+#[derive(Debug, Default)]
+struct PinUpdate {
+    repository: Option<String>,
+    git_ref: Option<String>,
+    env: Option<Option<Vec<String>>>,
+    interval_secs: Option<u64>,
+    mise_bin: Option<PathBuf>,
+    user: Option<Option<String>>,
+    self_update: Option<bool>,
+    /// Always set: the signers are the given file or the pinned copy.
+    allowed_signers_sha256: String,
+}
+
+/// How often a first install fetches.
+const DEFAULT_INTERVAL_SECS: u64 = 30 * 60;
+
+impl PinUpdate {
+    /// The pin this update makes of `previous`, or of the defaults when there
+    /// is none. `current_exe` gives the mise executable a first install pins.
+    fn apply(
+        self,
+        previous: Option<&Pin>,
+        current_exe: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Pin> {
+        let mut pin = match previous {
+            Some(previous) => previous.clone(),
+            None => {
+                let Some(repository) = self.repository.clone() else {
+                    bail!("pull mode is not set up: pass --repo and --allowed-signers");
+                };
+                let mise_bin = match &self.mise_bin {
+                    Some(bin) => bin.clone(),
+                    None => {
+                        let bin = current_exe()?;
+                        dunce::canonicalize(&bin)
+                            .wrap_err_with(|| format!("finding {}", bin.display()))?
+                    }
+                };
+                Pin {
+                    repository,
+                    git_ref: "main".to_string(),
+                    env: None,
+                    interval_secs: DEFAULT_INTERVAL_SECS,
+                    mise_bin,
+                    user: None,
+                    self_update: false,
+                    allowed_signers_sha256: self.allowed_signers_sha256.clone(),
+                }
+            }
+        };
+        if let Some(repository) = self.repository {
+            pin.repository = repository;
+        }
+        if let Some(git_ref) = self.git_ref {
+            pin.git_ref = git_ref;
+        }
+        if let Some(env) = self.env {
+            pin.env = env;
+        }
+        if let Some(interval_secs) = self.interval_secs {
+            pin.interval_secs = interval_secs;
+        }
+        if let Some(mise_bin) = self.mise_bin {
+            pin.mise_bin = mise_bin;
+        }
+        if let Some(user) = self.user {
+            pin.user = user;
+        }
+        if let Some(self_update) = self.self_update {
+            pin.self_update = self_update;
+        }
+        pin.allowed_signers_sha256 = self.allowed_signers_sha256;
+        Ok(pin)
+    }
+}
+
+/// What differs between two pins, one `key: old -> new` line per value,
+/// keyed as `pull.toml` names them.
+fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
+    let none = || "(none)".to_string();
+    let env = |env: &Option<Vec<String>>| env.as_ref().map(|e| e.join(",")).unwrap_or_else(none);
+    let user = |user: &Option<String>| user.clone().unwrap_or_else(none);
+    [
+        ("repository", old.repository.clone(), new.repository.clone()),
+        ("ref", old.git_ref.clone(), new.git_ref.clone()),
+        ("env", env(&old.env), env(&new.env)),
+        (
+            "interval",
+            format_interval(old.interval_secs),
+            format_interval(new.interval_secs),
+        ),
+        (
+            "mise_bin",
+            old.mise_bin.display().to_string(),
+            new.mise_bin.display().to_string(),
+        ),
+        ("user", user(&old.user), user(&new.user)),
+        (
+            "self_update",
+            old.self_update.to_string(),
+            new.self_update.to_string(),
+        ),
+        (
+            "allowed_signers_sha256",
+            old.allowed_signers_sha256.clone(),
+            new.allowed_signers_sha256.clone(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, old, new)| old != new)
+    .map(|(key, old, new)| format!("{key}: {old} -> {new}"))
+    .collect()
+}
+
+/// An interval in its largest whole unit, as `--interval` takes it.
+fn format_interval(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -1273,5 +1552,166 @@ impl BootstrapPullStatus {
         );
         miseprintln!("log:         {}", paths.log().display());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pinned() -> Pin {
+        Pin {
+            repository: "git@github.com:example/fleet.git".to_string(),
+            git_ref: "main".to_string(),
+            env: Some(vec!["mac-ci".to_string()]),
+            interval_secs: 1800,
+            mise_bin: PathBuf::from("/usr/local/libexec/mise"),
+            user: Some("admin".to_string()),
+            self_update: false,
+            allowed_signers_sha256: "a".repeat(64),
+        }
+    }
+
+    fn update() -> PinUpdate {
+        PinUpdate {
+            allowed_signers_sha256: "a".repeat(64),
+            ..Default::default()
+        }
+    }
+
+    fn no_exe() -> Result<PathBuf> {
+        panic!("only a first install without --mise-bin pins the running executable")
+    }
+
+    #[test]
+    fn reinstall_keeps_what_is_not_given() {
+        let previous = pinned();
+        let pin = PinUpdate {
+            self_update: Some(true),
+            ..update()
+        }
+        .apply(Some(&previous), no_exe)
+        .unwrap();
+        assert_eq!(
+            pin,
+            Pin {
+                self_update: true,
+                ..pinned()
+            }
+        );
+        assert_eq!(pin_changes(&previous, &pin), ["self_update: false -> true"]);
+        assert!(pin_changes(&previous, &previous).is_empty());
+    }
+
+    #[test]
+    fn reinstall_clears_optional_values() {
+        let previous = Pin {
+            self_update: true,
+            ..pinned()
+        };
+        let pin = PinUpdate {
+            env: Some(None),
+            user: Some(None),
+            self_update: Some(false),
+            ..update()
+        }
+        .apply(Some(&previous), no_exe)
+        .unwrap();
+        assert_eq!(pin.env, None);
+        assert_eq!(pin.user, None);
+        assert!(!pin.self_update);
+        assert_eq!(
+            pin_changes(&previous, &pin),
+            [
+                "env: mac-ci -> (none)",
+                "user: admin -> (none)",
+                "self_update: true -> false"
+            ]
+        );
+    }
+
+    #[test]
+    fn reinstall_replaces_given_values() {
+        let previous = pinned();
+        let pin = PinUpdate {
+            git_ref: Some("refs/tags/live".to_string()),
+            env: Some(Some(vec!["a".to_string(), "b".to_string()])),
+            interval_secs: Some(3600),
+            user: Some(Some("ci".to_string())),
+            allowed_signers_sha256: "b".repeat(64),
+            ..update()
+        }
+        .apply(Some(&previous), no_exe)
+        .unwrap();
+        assert_eq!(pin.repository, previous.repository);
+        assert_eq!(pin.mise_bin, previous.mise_bin);
+        assert_eq!(
+            pin_changes(&previous, &pin),
+            [
+                "ref: main -> refs/tags/live".to_string(),
+                "env: mac-ci -> a,b".to_string(),
+                "interval: 30m -> 1h".to_string(),
+                "user: admin -> ci".to_string(),
+                format!(
+                    "allowed_signers_sha256: {} -> {}",
+                    "a".repeat(64),
+                    "b".repeat(64)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn first_install_uses_the_defaults() {
+        let pin = PinUpdate {
+            repository: Some("https://example.com/fleet.git".to_string()),
+            mise_bin: Some(PathBuf::from("/usr/local/libexec/mise")),
+            ..update()
+        }
+        .apply(None, no_exe)
+        .unwrap();
+        assert_eq!(pin.git_ref, "main");
+        assert_eq!(pin.interval_secs, DEFAULT_INTERVAL_SECS);
+        assert_eq!(pin.env, None);
+        assert_eq!(pin.user, None);
+        assert!(!pin.self_update);
+        // a first install needs a repository
+        let err = update().apply(None, no_exe).unwrap_err();
+        assert!(err.to_string().contains("--repo"), "{err}");
+    }
+
+    #[test]
+    fn pins_from_older_versions_are_kept() {
+        // written before `user` and `self_update` existed
+        let pin: Pin = toml::from_str(&format!(
+            "repository = \"https://example.com/fleet.git\"\nref = \"main\"\ninterval_secs = 1800\nmise_bin = \"/usr/local/libexec/mise\"\nallowed_signers_sha256 = \"{}\"\n",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        assert_eq!(update().apply(Some(&pin), no_exe).unwrap(), pin);
+    }
+
+    #[test]
+    fn a_replaced_pin_that_was_not_kept_is_not_a_concurrent_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        assert_eq!(read_pin_bytes(&paths), None);
+        // a pin install does not keep, as root's check refuses an untrusted
+        // one: replacing it must not look like another install's change
+        std::fs::write(paths.pin(), "not a pin").unwrap();
+        let snapshot = read_pin_bytes(&paths);
+        assert_eq!(load_previous_pin(&paths, true).unwrap(), None);
+        assert!(load_previous_pin(&paths, false).is_err());
+        assert_eq!(read_pin_bytes(&paths), snapshot);
+        // another install writing the pin meanwhile is
+        std::fs::write(paths.pin(), "repository = \"elsewhere\"").unwrap();
+        assert_ne!(read_pin_bytes(&paths), snapshot);
+    }
+
+    #[test]
+    fn intervals_print_in_whole_units() {
+        assert_eq!(format_interval(1800), "30m");
+        assert_eq!(format_interval(7200), "2h");
+        assert_eq!(format_interval(90), "90s");
     }
 }

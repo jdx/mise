@@ -58,8 +58,18 @@ assert_contains "cat '$dir/bin/sudo'" 'exec /usr/bin/env -- "$@"'
 assert_contains "cat '$dir/last-applied.json'" "\"user\": \"$me\""
 assert_contains "cat '$dir/pull.log'" "acting for $me"
 
+# installing again keeps the user; --self-update and --no-self-update toggle
+# only self-update
+reinstall="mise bootstrap pull install --dir '$dir' --no-service"
+assert_contains "$reinstall --self-update 2>&1" "changed self_update: false -> true"
+assert_contains "cat '$dir/pull.toml'" "user = \"$me\""
+assert_contains "cat '$dir/pull.toml'" "self_update = true"
+assert_contains "$reinstall --no-self-update 2>&1" "changed self_update: true -> false"
+assert_not_contains "cat '$dir/pull.toml'" "self_update"
+assert_fail "$reinstall --user '$me' --no-user"
+
 # without a user, root acts for itself; the change applies the commit again
-assert_succeed "$install"
+assert_contains "$reinstall --no-user 2>&1" "changed user: $me -> (none)"
 assert_succeed "SUDO_USER=someone-else $pull_run"
 assert "head -1 ~/pull-out" "none none none"
 assert_not_contains "cat '$dir/last-applied.json'" '"user"'
