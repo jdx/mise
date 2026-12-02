@@ -3005,13 +3005,16 @@ the repository can change them later. Then writes
 writes `mise\-bootstrap\-pull.service` and `.timer` to `/etc/systemd/system`
 and enables the timer. The first run starts right away.
 
-The service runs the mise executable that runs `install`, or `\-\-mise\-bin`.
-It must be owned by root and writable only by root, as must every
+The service runs the mise executable that first ran `install`, or
+`\-\-mise\-bin`. It must be owned by root and writable only by root, as must every
 directory above it.
 
-Installing again replaces the pin. A different `\-\-repo` or `\-\-ref` also
+Installing again changes only what it is given and keeps the rest of the
+pin, including its signers, so `sudo mise bootstrap pull install
+\-\-self\-update` turns on self\-update alone. `\-\-no\-env`, `\-\-no\-user` and
+`\-\-no\-self\-update` clear a value. A different `\-\-repo` or `\-\-ref` also
 discards the checkout and the run state, so the new ref starts from its
-head. Different `\-\-env` values apply the current commit again.
+head. Different `\-\-env` or `\-\-user` values apply the current commit again.
 .PP
 \fBUsage:\fR mise bootstrap pull install [OPTIONS]
 .PP
@@ -3020,46 +3023,57 @@ head. Different `\-\-env` values apply the current commit again.
 .TP
 \fB\-\-repo\fR \fI<GIT_URL>\fR
 The repository to apply: an HTTPS or SSH URL, or a local path
+
+Required the first time; installing again keeps the pinned one.
 .TP
 \fB\-\-ref\fR \fI<REF>\fR
 The branch to follow, or a full ref such as `refs/tags/live`
-.RS
-\fIDefault: \fRmain
-.RE
+
+`main` the first time; installing again keeps the pinned one.
 .TP
 \fB\-\-allowed\-signers\fR \fI<FILE>\fR
 File of SSH keys allowed to sign applied commits
 
-The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line.
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh\-keygen \-Y verify`: one `principal [options] key\-type key` per line. Required the first time; installing again keeps the pinned copy.
 .TP
 \fB\-E, \-\-env\fR \fI<ENV>\fR
 Config environments for the bootstrap, as `MISE_ENV`
 
-Repeat the flag or separate names with commas. Without it, the host's own miserc chooses.
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses. Installing again keeps the pinned ones.
+.TP
+\fB\-\-no\-env\fR
+Clear the pinned environments, so the host's own miserc chooses
 .TP
 \fB\-\-interval\fR \fI<DURATION>\fR
 How often to fetch, such as `30m` or `1h` (at least one minute)
-.RS
-\fIDefault: \fR30m
-.RE
+
+`30m` the first time; installing again keeps the pinned one.
 .TP
 \fB\-\-mise\-bin\fR \fI<PATH>\fR
-The mise executable the service runs (default: this one)
+The mise executable the service runs
+
+The first time, the one that runs `install`; installing again keeps the pinned one.
 .TP
 \fB\-\-user\fR \fI<NAME>\fR
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+.TP
+\fB\-\-no\-user\fR
+Clear the pinned account, so root acts for itself
 .TP
 \fB\-\-self\-update\fR
 Keep the mise executable at the newest release
 
-Runs the bootstrap with `\-\-self\-update`, which installs the newest eligible signed mise release (see `self_update.minimum_release_age`) over the executable the service runs, then applies the commit with it. Runs with no new commit also check for a new release every `\-\-self\-update\-interval`, and apply the current commit again with a mise they installed. A failed update fails the run, which is retried like a failed apply.
+Runs the bootstrap with `\-\-self\-update`, which installs the newest eligible signed mise release (see `self_update.minimum_release_age`) over the executable the service runs, then applies the commit with it. Runs with no new commit also check for a new release every `\-\-self\-update\-interval`, and apply the current commit again with a mise they installed. A failed update fails the run, which is retried like a failed apply. Installing again keeps it on.
+.TP
+\fB\-\-no\-self\-update\fR
+Stop updating the mise executable
 .TP
 \fB\-\-self\-update\-interval\fR \fI<DURATION>\fR
 How often `\-\-self\-update` checks for a new release without a new commit
 
-Such as `12h` or `7d`; the default is `1d`. When a run installs a new release, it applies the current commit again with it. `0` updates mise only with an apply: of a new commit, or with `pull run \-\-force`.
+Such as `12h` or `7d`; `1d` when self\-update is turned on, and installing again keeps the pinned one. When a run installs a new release, it applies the current commit again with it. `0` updates mise only with an apply: of a new commit, or with `pull run \-\-force`.
 .TP
 \fB\-\-dir\fR \fI<DIR>\fR
 Directory for the pin, state, log and checkout
@@ -3086,6 +3100,12 @@ Follow a tag instead of a branch
 .PP
 .RS 4
 sudo mise bootstrap pull install \-\-repo git@github.com:example/fleet.git \-\-ref refs/tags/live \-\-allowed\-signers ./allowed_signers \-\-interval 10m
+.RE
+.PP
+Turn on self\-update and keep the rest of the pin
+.PP
+.RS 4
+sudo mise bootstrap pull install \-\-self\-update
 .RE
 .SH "MISE BOOTSTRAP PULL RUN"
 Fetch, verify and apply the pinned repository once

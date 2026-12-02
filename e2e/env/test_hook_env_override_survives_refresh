@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# A refresh reverts what the last prompt set. A variable that takes the user's runtime value
+# as it is (a get_env template, a default or required directive) must not be left unset.
+# https://github.com/jdx/mise/discussions/12389
+set -euo pipefail
+
+write_config() {
+  cat >mise.toml <<'TOML'
+[env]
+PLAIN = "plain-default"
+TMPL = '{{ get_env(name="TMPL", default="tmpl-default") }}'
+DEFAULT = { default = "default-default" }
+REQUIRED = { required = true }
+TOOLS_DEFAULT = { default = "tools-default", tools = true }
+TOML
+}
+
+show() {
+  printf '%s|%s|%s|%s|%s' "${PLAIN-unset}" "${TMPL-unset}" "${DEFAULT-unset}" \
+    "${REQUIRED-unset}" "${TOOLS_DEFAULT-unset}"
+}
+
+export REQUIRED=initial
+# `mise activate` only creates the cache key when caching is already on
+export __MISE_ENV_CACHE_KEY="dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
+write_config
+export -f show
+eval "$(mise activate bash)"
+
+for env_cache in 0 1; do
+  export MISE_ENV_CACHE="$env_cache"
+  unset TMPL DEFAULT TOOLS_DEFAULT
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|tmpl-default|default-default|initial|tools-default"
+  # a second refresh, so the overrides below meet a saved entry
+  eval "$(mise hook-env -s bash --force)"
+  if [[ $env_cache == 1 ]]; then
+    assert_contains "MISE_TRACE=1 mise hook-env -s bash --force 2>&1" "using cached environment"
+  fi
+
+  export PLAIN=over TMPL=over DEFAULT=over REQUIRED=over TOOLS_DEFAULT=over
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|over|over|over|over"
+
+  # and the values stay on later refreshes, including one after a config change
+  echo "# changed" >>mise.toml
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|over|over|over|over"
+  # dropping the overrides brings the defaults back, not the entry saved while they were set
+  unset TMPL DEFAULT TOOLS_DEFAULT
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|tmpl-default|default-default|over|tools-default"
+  export REQUIRED=initial
+  write_config
+done

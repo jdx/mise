@@ -27,7 +27,7 @@ See <https://mise.jdx.dev/bootstrap/pull.html>.
 
 ## Subcommands
 
-- [`mise bootstrap pull install <FLAGS>`](/cli/bootstrap/pull/install.html)
+- [`mise bootstrap pull install [FLAGS]`](/cli/bootstrap/pull/install.html)
 - [`mise bootstrap pull run [--dir <DIR>] [--force]`](/cli/bootstrap/pull/run.html)
 - [`mise bootstrap pull status [--dir <DIR>] [-J --json]`](/cli/bootstrap/pull/status.html)
 - [`mise bootstrap pull uninstall [--dir <DIR>] [--purge]`](/cli/bootstrap/pull/uninstall.html)

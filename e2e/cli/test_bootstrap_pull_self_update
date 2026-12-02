@@ -167,7 +167,7 @@ rm ~/pull-out
 assert_fail "$pull_run" "updating mise failed"
 assert_contains "cat '$dir/state.json'" "reapply_pending"
 rm ~/self-update-fail-after-swap ~/self-update-calls ~/mise-calls
-assert_succeed "$install"
+assert_succeed "$install --no-self-update"
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert "cat ~/mise-calls" "bootstrap --yes"
@@ -217,7 +217,13 @@ check_due
 assert_succeed "$pull_run"
 assert_fail "test -e ~/self-update-calls"
 
-# without --self-update, neither is pinned
+# installing again changes the interval alone, and otherwise keeps it
+assert_succeed "$install --self-update-interval 12h"
+assert_contains "cat '$dir/pull.toml'" "self_update_interval_secs = 43200"
 assert_succeed "$install"
+assert_contains "cat '$dir/pull.toml'" "self_update_interval_secs = 43200"
+
+# --no-self-update removes both
+assert_succeed "$install --no-self-update"
 assert_not_contains "cat '$dir/pull.toml'" "self_update ="
 assert_not_contains "cat '$dir/pull.toml'" "self_update_interval_secs"

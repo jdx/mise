@@ -82,9 +82,16 @@ pub(crate) static MISE_OVERRIDE_CONFIG_FILENAMES: Lazy<IndexSet<String>> =
     });
 pub static MISE_ENV: Lazy<Vec<String>> = Lazy::new(|| environment(&ARGS.read().unwrap()));
 
-/// The tri-state auto_env setting: MISE_AUTO_ENV env var > .miserc.toml > unset
+/// The tri-state auto_env setting: MISE_AUTO_ENV env var > .miserc.toml > unset.
+///
+/// A project `.miserc.toml` cannot turn off an `auto_env = true` from the
+/// global or system miserc: the platform files it loads, such as
+/// `~/.config/mise/config.linux.toml`, may hold settings like `paranoid`.
 pub(crate) fn auto_env_setting() -> Option<bool> {
-    var_bool("MISE_AUTO_ENV").or_else(miserc::get_auto_env)
+    var_bool("MISE_AUTO_ENV").or_else(|| match miserc::get_global_auto_env() {
+        Some(true) => Some(true),
+        _ => miserc::get_auto_env(),
+    })
 }
 
 /// The tri-state env_conf_d setting: MISE_ENV_CONF_D env var > .miserc.toml > unset.
@@ -173,28 +180,6 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
         .chain(MISE_ENV.iter())
         .cloned()
         .collect()
-});
-
-/// [`MISE_ENV_WITH_AUTO`] for the global and system config directories. It
-/// comes from `-E`, `MISE_ENV`, `MISE_AUTO_ENV` and the system and global
-/// miserc files only: a project `.miserc.toml` loads without trust, and the
-/// files of those directories need none and can set global-only settings such
-/// as `yes` and `paranoid`, so a project must not choose which of them load.
-pub(crate) static MISE_GLOBAL_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
-    let mise_env = global_environment(&ARGS.read().unwrap());
-    let enabled = var_bool("MISE_AUTO_ENV")
-        .or_else(miserc::get_global_auto_env)
-        .unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
-    let mut envs = vec![];
-    if enabled {
-        envs.extend(
-            platform_env_names()
-                .into_iter()
-                .filter(|name| !mise_env.contains(name)),
-        );
-    }
-    envs.extend(mise_env);
-    envs
 });
 
 pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -289,15 +274,6 @@ fn environment(args: &[String]) -> Vec<String> {
     miserc::expand_env_sets(names)
 }
 
-/// [`environment`] without the environments and sets of project `.miserc.toml`
-/// files.
-fn global_environment(args: &[String]) -> Vec<String> {
-    let names = explicit_environment(args)
-        .or_else(|| miserc::get_global_env().cloned())
-        .unwrap_or_default();
-    miserc::expand_global_env_sets(names)
-}
-
 /// The environments the user selected with `-E` or `MISE_ENV`, before set
 /// names expand. `None` when neither is given; an empty `MISE_ENV` is `Some` of
 /// an empty list. In a command a parent mise started, this is the selection the
@@ -389,11 +365,9 @@ const MISE_ENV_SELECTED: &str = "__MISE_ENV_SELECTED";
 
 /// The variables that give a command mise starts the active environments.
 ///
-/// A mise command among its descendants sees the environments its parent saw:
-/// the parent's list for config files outside the global config directory, and
-/// the user's selection for the files of the global and system config
-/// directories, so the environments and sets of a project `.miserc.toml` load
-/// none of those there either, also when the command runs in another directory.
+/// A mise command among its descendants sees the environments its parent saw,
+/// also when it runs in another directory, and knows which of them the user
+/// selected with `-E` or `MISE_ENV`.
 ///
 /// So `MISE_ENV` lists them all, expanded, for the command to read and for a
 /// nested mise to use as it is, and mise records next to it the list it gave

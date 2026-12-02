@@ -7,7 +7,7 @@ use crate::errors::Untrusted;
 use crate::file::{self, canonicalize_path_entry, display_rel_path};
 use crate::hook_env::{PREV_SESSION, WatchFilePattern};
 use crate::shell::{EXAMPLE_SHELL, ShellType, require_shell};
-use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, SplitEnv, Toolset, ToolsetBuilder};
 use crate::ui::style;
 use crate::{env, hook_env, hooks, watch_files};
 use console::truncate_str;
@@ -126,8 +126,16 @@ impl HookEnv {
         let old_output = hook_env::build_env_commands(&*shell, &old_patches);
 
         // Use env_with_path_and_split which handles caching internally
-        let (mut mise_env, env_remove, user_paths, tool_paths, env_watch_files) =
-            ts.env_with_path_and_split(&config).await?;
+        let SplitEnv {
+            env: mut mise_env,
+            env_remove,
+            mut caller_env_keys,
+            user_paths,
+            tool_paths,
+            watch_files: env_watch_files,
+        } = ts.env_with_path_and_split(&config).await?;
+        caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
+        caller_env_keys.retain(|key| !env_remove.contains(key));
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -174,7 +182,11 @@ impl HookEnv {
             EnvDiffOperation::Remove(key) => !cleared_keys.contains(key.as_str()),
             _ => true,
         });
+        let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
+            mise_env.contains_key(key) || caller_env_keys.contains(key)
+        });
         let mut patches = diff_patches;
+        patches.extend(kept);
 
         // Combine paths for __MISE_DIFF tracking (all mise-managed paths)
         let all_paths: Vec<PathBuf> = user_paths
@@ -687,6 +699,46 @@ impl HookEnv {
             "__MISE_SESSION".into(),
             hook_env::serialize(&session)?,
         ))
+    }
+}
+
+/// `old_patches` revert every variable the last run set, including one the user has since
+/// changed, while the new environment is computed from the changed value (`pristine`). A
+/// variable the config still declares then needs no patch of its own when it takes that value
+/// as it is (a `get_env` template, a `default` or `required` directive), so give the value
+/// back, or the revert would be the last word.
+fn kept_override_patches(
+    old_patches: &[EnvDiffOperation],
+    pristine: &EnvMap,
+    new_patches: &[EnvDiffOperation],
+    is_declared: impl Fn(&str) -> bool,
+) -> Vec<EnvDiffOperation> {
+    let patched: HashSet<&str> = new_patches.iter().map(patch_key).collect();
+    old_patches
+        .iter()
+        .filter_map(|old| {
+            let key = patch_key(old);
+            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+                return None;
+            }
+            let value = pristine.get(key)?;
+            match old {
+                EnvDiffOperation::Add(_, reverted) | EnvDiffOperation::Change(_, reverted)
+                    if reverted == value =>
+                {
+                    None
+                }
+                _ => Some(EnvDiffOperation::Add(key.into(), value.clone())),
+            }
+        })
+        .collect()
+}
+
+fn patch_key(patch: &EnvDiffOperation) -> &str {
+    match patch {
+        EnvDiffOperation::Add(k, _)
+        | EnvDiffOperation::Change(k, _)
+        | EnvDiffOperation::Remove(k) => k,
     }
 }
 
