@@ -75,6 +75,8 @@ assert_contains "mise bootstrap pull status --dir '$dir'" "signed by ops@example
 # status, readable without root, says what the apply did and with which mise
 assert_contains "mise bootstrap pull status --dir '$dir'" "last apply:  applied $v1 at "
 assert_contains "mise bootstrap pull status --dir '$dir'" " with mise "
+# a bootstrap of only tasks has nothing to count
+assert_not_contains "mise bootstrap pull status --dir '$dir'" "changes:"
 assert_contains "mise bootstrap pull status --dir '$dir' --json" '"last_apply": {'
 assert_contains "cat '$dir/last-applied.json'" "\"commit\": \"$v1\""
 assert_contains "cat '$dir/last-applied.json'" '"source": "pull"'

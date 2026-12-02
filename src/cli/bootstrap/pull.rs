@@ -1028,17 +1028,25 @@ impl BootstrapPullRun {
         };
         let apply_started = pull::now_secs();
         let version_before = bootstrap_mise_version(pin);
-        let applied = pull::check_out(paths, &commit).and_then(|()| run_bootstrap(pin, paths, log));
-        let apply = apply_record(
-            pin,
-            &commit,
-            apply_started,
-            version_before,
-            applied.is_ok(),
-            log,
-        );
-        let applied_version = apply.mise_version.clone();
-        state.last_apply = Some(apply);
+        let run_id = format!("{}-{}", std::process::id(), apply_nanos());
+        let mut spawned = false;
+        let applied = pull::check_out(paths, &commit)
+            .and_then(|()| run_bootstrap(pin, paths, log, &run_id, &mut spawned));
+        // a bootstrap that never started did nothing, so the last one that
+        // did stays; the setup failure is the run's error
+        let mut applied_version = None;
+        if spawned {
+            let apply = apply_record(
+                pin,
+                &commit,
+                apply_started,
+                version_before,
+                applied.as_ref().ok().map(|()| run_id.as_str()),
+                log,
+            );
+            applied_version = apply.mise_version.clone();
+            state.last_apply = Some(apply);
+        }
         if let Err(error) = applied {
             state.failures = if state.failed_commit.as_deref() == Some(commit.as_str()) {
                 state.failures.saturating_add(1)
@@ -1123,12 +1131,14 @@ fn bootstrap_mise_version(pin: &Pin) -> Option<String> {
 /// What the bootstrap a run started did, for `status`: how long it took,
 /// which mise ran it and whether a self-update changed that, and, when it
 /// finished, the resource counts from the record it wrote. Never its output.
+/// `succeeded` is the run ID of a bootstrap that finished, whose record
+/// holds the resource counts; `None` for one that failed.
 fn apply_record(
     pin: &Pin,
     commit: &str,
     started: u64,
     version_before: Option<String>,
-    succeeded: bool,
+    succeeded: Option<&str>,
     log: &mut RunLog,
 ) -> ApplyRecord {
     let finished = pull::now_secs();
@@ -1144,19 +1154,16 @@ fn apply_record(
         }
         _ => None,
     };
-    // the bootstrap's own record, when this run's bootstrap wrote it; an
-    // older one describes some other run
-    let started_at = chrono::DateTime::from_timestamp(started as i64, 0).unwrap_or_default();
+    // only the record this run's bootstrap wrote: another bootstrap, by hand
+    // or from another pull directory, may have finished meanwhile
     let steps = succeeded
-        .then(crate::system::last_applied::read_latest)
-        .flatten()
-        .filter(|record| record.applied_at().is_some_and(|at| at >= started_at))
+        .and_then(crate::system::last_applied::read_for_run)
         .map(|record| record.steps)
         .unwrap_or_default();
     ApplyRecord {
         started_at: pull::rfc3339(started),
         finished_at: pull::rfc3339(finished),
-        outcome: if succeeded {
+        outcome: if succeeded.is_some() {
             Outcome::Applied
         } else {
             Outcome::Failed
@@ -1166,6 +1173,14 @@ fn apply_record(
         mise_updated_from,
         steps,
     }
+}
+
+/// Nanoseconds since the epoch, to tell this run's bootstrap from others.
+fn apply_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
 }
 
 /// Rewrites `last-applied.json` for the commit that is already applied when
@@ -1195,7 +1210,16 @@ struct RunFailure {
 /// With a `user` pinned, the bootstrap acts for that account: it sees the
 /// account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, finds a `sudo` first on
 /// `PATH` that keeps them, and applies the account's parts as the account.
-fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
+///
+/// `run_id` goes into the record the bootstrap writes, and `spawned` is set
+/// once the bootstrap has started.
+fn run_bootstrap(
+    pin: &Pin,
+    paths: &Paths,
+    log: &mut RunLog,
+    run_id: &str,
+    spawned: &mut bool,
+) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
     // config search walks up from the canonical checkout, so the ceiling must
     // be canonical too: macOS's /var is a link to /private/var
@@ -1252,7 +1276,9 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
         Some(env) => command.env("MISE_ENV", env.join(",")),
         None => command.env_remove("MISE_ENV"),
     };
+    command.env(crate::system::last_applied::RUN_ID_ENV, run_id);
     let mut child = command.spawn().wrap_err("running mise bootstrap")?;
+    *spawned = true;
     BOOTSTRAP_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
     let status = child.wait().wrap_err("running mise bootstrap");
     BOOTSTRAP_PID.store(0, std::sync::atomic::Ordering::SeqCst);

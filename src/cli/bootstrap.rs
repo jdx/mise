@@ -723,6 +723,7 @@ mod last_applied_record {
         record.only = only;
         record.skip = skip;
         record.source = Source::from_env();
+        record.run_id = system::last_applied::run_id_from_env();
         record.steps = captured.steps;
         match system::last_applied::write(&record) {
             Ok(path) => debug!("bootstrap: recorded this run in {}", path.display()),

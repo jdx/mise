@@ -382,14 +382,16 @@ impl ApplyRecord {
     /// The resource counts for `status`: totals, then the kinds that
     /// changed.
     pub fn describe_steps(&self) -> Option<String> {
-        if self.steps.is_empty() {
-            return None;
-        }
         let mut total = StepCounts::default();
         for step in self.steps.values() {
             total.changed += step.changed;
             total.unchanged += step.unchanged;
             total.unknown += step.unknown;
+        }
+        // hooks are counted under their kind with no resources, so a
+        // bootstrap of only hooks and tasks has kinds but nothing to count
+        if total == StepCounts::default() {
+            return None;
         }
         let mut line = format!("{} changed, {} unchanged", total.changed, total.unchanged);
         if total.unknown > 0 {
@@ -1999,6 +2001,14 @@ mod tests {
             format!("failed {COMMIT} at 2026-12-02T12:05:13Z in 3m12s")
         );
         assert_eq!(failed.describe_steps(), None);
+        // a bootstrap of only hooks has their kind, with nothing counted
+        let hooks_only = ApplyRecord {
+            steps: [("hook".to_string(), StepCounts::default())]
+                .into_iter()
+                .collect(),
+            ..failed
+        };
+        assert_eq!(hooks_only.describe_steps(), None);
     }
 
     #[test]
