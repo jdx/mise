@@ -67,12 +67,17 @@ read those files: a pull that has to inspect or apply one fails with
 A recipient is a public key. Every machine that must read the history needs
 its own recipient in the list. mise accepts these forms:
 
-| Recipient      | Example                    | Notes                                       |
-| -------------- | -------------------------- | ------------------------------------------- |
-| age x25519     | `age1qyqszq...`            | From `age-keygen`. Works unattended.        |
-| SSH public key | `ssh-ed25519 AAAAC3Nza...` | Your existing key, if it has no passphrase. |
-| Tagged age     | `age1tag1...`              | Works unattended.                           |
-| age plugin     | `age1yubikey1...`          | Interactive only; see the warning below.    |
+| Recipient        | Example                        | Notes                                                    |
+| ---------------- | ------------------------------ | -------------------------------------------------------- |
+| age post-quantum | `age1pq1...`                   | From `age-keygen` (age 1.4 and later). Works unattended. |
+| age x25519       | `age1qyqszq...`                | From `age-keygen -pq=false`. Works unattended.           |
+| SSH public key   | `ssh-ed25519 AAAAC3Nza...`     | Your existing key, if it has no passphrase.              |
+| Tagged age       | `age1tag1...`, `age1tagpq1...` | Works unattended.                                        |
+| age plugin       | `age1yubikey1...`              | Interactive only; see the warning below.                 |
+
+age does not put a post-quantum recipient in the same file as a classic one
+(x25519, SSH, `age1tag1...`, or a plugin): a list that mixes them fails to
+encrypt. Use one kind for every recipient of a file.
 
 The matching private key is the identity mise decrypts with. mise finds
 identities at `~/.config/mise/age.txt`, `~/.ssh/id_ed25519`, and

@@ -3352,7 +3352,7 @@ mod tests {
         let plaintext = b"never-store-this-plaintext-in-git";
         std::fs::write(&path, plaintext).unwrap();
         let repo = repo(tmp.path());
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let recipients = vec![identity.to_public().to_string()];
         let mut walk = super::super::tracked::Walk {
             roots: vec![root("home", &home, &["secret"])],
