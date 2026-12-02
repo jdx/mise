@@ -36,6 +36,8 @@ testResults.xml
 .mise/*
 # mise lock writes npm dependency graphs here; mise.lock references them.
 !.mise/locks/
+# installing a locked npm tool leaves its node_modules (with aube's own lockfile) beside the graph
+**/.mise/locks/**/node_modules/
 comment.md
 
 .claude/settings.local.json
