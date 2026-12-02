@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::args::ToolArg;
+use crate::args::{BackendArg, ToolArg};
 use crate::config::Settings;
 use crate::config::{Config, SettingsExt};
 use crate::errors::split_install_result;
@@ -465,6 +465,7 @@ impl Install {
         tool_versions.extend(task_requests);
         dedup_tool_requests(&mut tool_versions);
         ensure_compatible_install_requests(&tool_versions)?;
+        let system_dirs = self.system_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()));
         let (mut versions, install_error) = if tool_versions.is_empty() {
             warn!("no runtimes to install");
             warn!("specify a version with `mise install <TOOL>@<VERSION>`");
@@ -534,10 +535,11 @@ impl Install {
                     })
                 });
 
-                config::rebuild_shims_and_runtime_symlinks(
+                config::rebuild_shims_and_runtime_symlinks_targeting(
                     &rebuild_config,
                     ts,
                     &versions,
+                    &system_dirs,
                     crate::lockfile::LockfileUpdateMode::Normal,
                 )
                 .await
@@ -575,6 +577,17 @@ impl Install {
         }
 
         combine_install_and_rebuild(install_error, rebuild_result)
+    }
+
+    /// The system install dirs of `tools` under `--system`, whose runtime links
+    /// this command repairs even when it installs nothing new there.
+    fn system_tool_dirs<'a>(&self, tools: impl Iterator<Item = &'a BackendArg>) -> Vec<PathBuf> {
+        if !self.system {
+            return vec![];
+        }
+        let root = Settings::get().system_installs_dir().to_path_buf();
+        let root = root.absolutize().map(|p| p.into_owned()).unwrap_or(root);
+        tools.map(|ba| root.join(ba.tool_dir_name())).collect()
     }
 
     fn install_opts(&self) -> Result<InstallOptions> {
@@ -876,10 +889,11 @@ impl Install {
                         })
                         .cloned()
                         .collect::<Vec<_>>();
-                    config::rebuild_shims_and_runtime_symlinks(
+                    config::rebuild_shims_and_runtime_symlinks_targeting(
                         &rebuild_config,
                         ts,
                         &versions,
+                        &self.system_tool_dirs(trs.tools.keys().map(|ba| &**ba)),
                         crate::lockfile::LockfileUpdateMode::Normal,
                     )
                     .await

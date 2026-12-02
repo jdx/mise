@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# e2e:non-root
+# A version in the system installs dir that links into a home this user cannot
+# read must not make the user's own install fail, and a command without
+# `--system` must not run sudo or change the system dir.
+# https://github.com/jdx/mise/discussions/16392
+
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: root can read and write everything"
+  exit 0
+fi
+
+export MISE_SYSTEM_DATA_DIR="$HOME/.local/share/mise-system"
+SYSTEM_TINY="$MISE_SYSTEM_DATA_DIR/installs/tiny"
+
+# The administrator's install: a link into their private home, the way
+# `mise install --system rust` links to `$CARGO_HOME/bin`.
+mkdir -p "$HOME/admin-home/bin" "$SYSTEM_TINY"
+ln -s "$HOME/admin-home/bin" "$SYSTEM_TINY/9.9.9"
+for name in 9 9.9 latest; do
+  ln -s ./9.9.9 "$SYSTEM_TINY/$name"
+done
+chmod 000 "$HOME/admin-home"
+chmod a-w "$SYSTEM_TINY"
+trap 'chmod u+rwx "$HOME/admin-home" "$SYSTEM_TINY" 2>/dev/null || true' EXIT
+
+# A passwordless sudo that only records that it was called.
+mkdir -p "$HOME/fake-sudo"
+cat >"$HOME/fake-sudo/sudo" <<SH
+#!/bin/sh
+echo "\$@" >>"$HOME/sudo.log"
+# Answer the passwordless probe; the privileged command itself fails.
+case "\$*" in *true) exit 0 ;; esac
+exit 1
+SH
+chmod +x "$HOME/fake-sudo/sudo"
+export PATH="$HOME/fake-sudo:$PATH"
+
+assert_system_links_kept() {
+  for name in 9 9.9 latest; do
+    assert "readlink $SYSTEM_TINY/$name" "./9.9.9"
+  done
+}
+
+assert_succeed "mise install tiny@1.0.0"
+assert_succeed "mise install --force tiny@1.0.0"
+assert_succeed "mise uninstall tiny@1.0.0"
+assert_fail "test -e $HOME/sudo.log"
+assert_system_links_kept
+
+# A system dir this user can write keeps links it cannot see through, too.
+chmod u+w "$SYSTEM_TINY"
+assert_succeed "mise install tiny@2.1.0"
+assert_system_links_kept
+
+# `--system` still repairs the system dir through sudo, even when the version
+# it names is already there.
+chmod -R u+w "$SYSTEM_TINY" 2>/dev/null || true
+mise install --system dummy@2.0.0
+SYSTEM_DUMMY="$MISE_SYSTEM_DATA_DIR/installs/dummy"
+rm "$SYSTEM_DUMMY/latest"
+chmod a-w "$SYSTEM_DUMMY"
+trap 'chmod u+rwx "$HOME/admin-home" "$SYSTEM_TINY" "$SYSTEM_DUMMY" 2>/dev/null || true' EXIT
+assert_succeed "mise install tiny@1.0.0"
+assert_fail "test -e $HOME/sudo.log"
+assert_fail "mise install --system dummy@2.0.0"
+assert_contains "cat $HOME/sudo.log" "__publish-system-install"

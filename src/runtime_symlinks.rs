@@ -17,14 +17,22 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use versions::Versioning;
 
-pub async fn rebuild_for_toolset(config: &Arc<Config>, ts: &Toolset) -> Result<()> {
-    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends()).await
+/// Rebuild runtime links for the toolset. `changed` holds the paths this command
+/// installed into, removed from or was explicitly pointed at; see
+/// [`leave_alone`].
+pub async fn rebuild_for_toolset(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    changed: &[PathBuf],
+) -> Result<()> {
+    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends(), changed).await
 }
 
 pub(crate) async fn rebuild_for_backends(
     config: &Arc<Config>,
     ts: &Toolset,
     backends: impl IntoIterator<Item = Arc<dyn Backend>>,
+    changed: &[PathBuf],
 ) -> Result<()> {
     let global = global_toolset(config, ConfigScope::GlobalOnly).await;
     // A shared dir belongs to the administrator: its `global` link follows the
@@ -41,6 +49,9 @@ pub(crate) async fn rebuild_for_backends(
     });
     let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
         let shared = !is_own_installs_dir(backend.ba(), &installs_dir);
+        if shared && leave_alone(&installs_dir, changed) {
+            return Ok(());
+        }
         let global = if shared {
             system.as_ref()
         } else {
@@ -104,11 +115,16 @@ fn run_all_rebuilds<T>(
     ))
 }
 
+/// Whether to skip a shared tool dir altogether: one this user cannot write,
+/// where this command changed nothing. What this user sees there may differ from
+/// what its owner sees (an install linking into a home only the owner can read),
+/// and that is no reason to elevate and rewrite it, or to fail the command.
+fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
+    !writable_by_us(installs_dir) && !changed.iter().any(|path| path.starts_with(installs_dir))
+}
+
 /// All install directories to consider for a backend: the backend's primary
-/// installs_path plus any shared/system dirs that contain the tool. Per-dir
-/// rebuilds are no-ops when desired state already matches actual state, so
-/// dirs we have no write access to (read-only system installs) only error
-/// out when we actually need to change something there.
+/// installs_path plus any shared/system dirs that contain the tool.
 fn install_dirs_for(backend: &Arc<dyn Backend>) -> Vec<PathBuf> {
     let ba = backend.ba();
     let mut dirs = vec![ba.installs_path().to_path_buf()];
@@ -658,7 +674,8 @@ fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
         // the stored target and check that instead. On unix this is equivalent
         // to following the symlink. (#5260)
         if let Some(target) = runtime_symlink_target(&path)
-            && !installs_dir.join(target).exists()
+            // A target this user may not look at is not known to be missing.
+            && matches!(installs_dir.join(target).try_exists(), Ok(false))
         {
             missing.push(path);
         } else if crate::install_layout::resolver::is_compat_link_shape(&path)

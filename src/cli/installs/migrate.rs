@@ -728,7 +728,7 @@ async fn attempt(tv: &ToolVersion, relocate: bool) -> Result<Outcome> {
             let rebuilt = async {
                 let config = Config::reset().await?;
                 let ts = config.get_toolset().await?;
-                crate::runtime_symlinks::rebuild_for_toolset(&config, ts).await
+                crate::runtime_symlinks::rebuild_for_toolset(&config, ts, &[]).await
             };
             settle(err, undone, rebuilt.await)
         }

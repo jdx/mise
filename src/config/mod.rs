@@ -6684,6 +6684,34 @@ pub async fn rebuild_shims_and_runtime_symlinks(
         ts,
         new_versions,
         &changed_install_paths,
+        &changed_install_paths,
+        lockfile_update_mode,
+    )
+    .await?;
+    generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await
+}
+
+/// [`rebuild_shims_and_runtime_symlinks`] for a command pointed at a shared
+/// install directory (`mise install --system`): runtime links in `targeted_dirs`
+/// are repaired, with sudo if needed, even when nothing new was installed there.
+pub async fn rebuild_shims_and_runtime_symlinks_targeting(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    new_versions: &[ToolVersion],
+    targeted_dirs: &[PathBuf],
+    lockfile_update_mode: lockfile::LockfileUpdateMode,
+) -> Result<()> {
+    let changed_install_paths = new_versions
+        .iter()
+        .map(ToolVersion::install_path)
+        .collect::<Vec<_>>();
+    let link_paths = [changed_install_paths.as_slice(), targeted_dirs].concat();
+    rebuild_shims_and_runtime_symlinks_for_changes(
+        config,
+        ts,
+        new_versions,
+        &changed_install_paths,
+        &link_paths,
         lockfile_update_mode,
     )
     .await?;
@@ -6736,6 +6764,7 @@ pub async fn rebuild_shims_and_runtime_symlinks_after_removal(
         ts,
         &[],
         removed_install_paths,
+        removed_install_paths,
         lockfile::LockfileUpdateMode::Normal,
     )
     .await
@@ -6759,6 +6788,7 @@ pub async fn rebuild_shims_and_runtime_symlinks_for_scope(
         ts,
         &[],
         &changed_install_paths,
+        &changed_install_paths,
         lockfile::LockfileUpdateMode::Normal,
     )
     .await
@@ -6769,10 +6799,11 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
     ts: &Toolset,
     new_versions: &[ToolVersion],
     changed_install_paths: &[PathBuf],
+    link_paths: &[PathBuf],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
     measure!("rebuilding runtime symlinks", {
-        runtime_symlinks::rebuild_for_toolset(config, ts)
+        runtime_symlinks::rebuild_for_toolset(config, ts, link_paths)
             .await
             .wrap_err("failed to rebuild runtime symlinks")?;
     });

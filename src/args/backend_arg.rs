@@ -447,7 +447,7 @@ impl BackendArg {
 
     /// Returns the kebab-cased directory name used for this tool's install path.
     /// This is the canonical name used on the filesystem (e.g. "github-user-repo").
-    pub(crate) fn tool_dir_name(&self) -> String {
+    pub fn tool_dir_name(&self) -> String {
         self.installs_path
             .file_name()
             .unwrap()

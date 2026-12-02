@@ -1471,7 +1471,11 @@ impl Upgrade {
                     ..Default::default()
                 })
                 .await?;
-            runtime_symlinks::rebuild_for_toolset(config, ts)
+            let installed_paths = successful_versions
+                .iter()
+                .map(ToolVersion::install_path)
+                .collect::<Vec<_>>();
+            runtime_symlinks::rebuild_for_toolset(config, ts, &installed_paths)
                 .await
                 .wrap_err("failed to rebuild runtime symlinks")?;
 
