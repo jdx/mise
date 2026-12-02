@@ -91,6 +91,8 @@ pub mod launchd;
 pub mod launchd_daemons;
 pub mod login_items;
 pub mod login_shell;
+#[cfg(target_os = "macos")]
+mod macos_acl;
 pub mod macos_firewall;
 pub mod managed_files;
 mod package_config;
