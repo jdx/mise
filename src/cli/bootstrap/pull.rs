@@ -1619,10 +1619,14 @@ fn scheduled_self_update(
         // later check would find already up to date. The interval counts
         // from this attempt, however it ends: a failure is retried on the
         // backoff, not because the check stays due
-        state.reapply_pending = Some(commit.to_string());
-        state.reapply_from = Some(before.clone());
-        state.self_update_checked_at = Some(pull::now_secs());
-        state.save(paths)?;
+        // Saved from a copy, so a save that fails leaves the run's state as
+        // it was rather than claiming a check and a re-apply that never ran.
+        let mut pending = state.clone();
+        pending.reapply_pending = Some(commit.to_string());
+        pending.reapply_from = Some(before.clone());
+        pending.self_update_checked_at = Some(pull::now_secs());
+        pending.save(paths)?;
+        *state = pending;
         let ran = run_logged(command, paths, log, "mise self-update", &mut false);
         // An update that failed can still have replaced the executable, and
         // one that succeeded may leave a version that cannot be read: unless
