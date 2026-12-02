@@ -266,6 +266,9 @@ impl BootstrapPullInstall {
             bail!("pull mode supports macOS and Linux");
         }
         let paths = paths(self.dir.as_deref())?;
+        // the pin as found, trusted or not, so a change while waiting for a
+        // run is caught even when this install replaces a pin it did not keep
+        let snapshot = read_pin_bytes(&paths);
         let previous = load_previous_pin(
             &paths,
             self.repo.is_some() && self.allowed_signers.is_some(),
@@ -359,7 +362,7 @@ impl BootstrapPullInstall {
         let lock = wait_for_runs(&paths, None)?;
         // what this pin kept must be what is pinned now, not what another
         // install replaced while this one waited
-        if Pin::load(&paths).ok() != previous {
+        if read_pin_bytes(&paths) != snapshot {
             bail!(
                 "{} changed while waiting for the run in progress; run install again",
                 paths.pin().display()
@@ -478,6 +481,13 @@ impl BootstrapPullInstall {
             allowed_signers_sha256: pull::signers_digest(signers),
         })
     }
+}
+
+/// The pin file's bytes, or `None` when it cannot be read. Compared before
+/// and after waiting for a run, it tells whether another install replaced
+/// the pin, whether or not this one trusted what it found.
+fn read_pin_bytes(paths: &Paths) -> Option<Vec<u8>> {
+    std::fs::read(paths.pin()).ok()
 }
 
 /// The pin `install` replaces, if there is one. As root, it must be root's
@@ -1679,6 +1689,23 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(update().apply(Some(&pin), no_exe).unwrap(), pin);
+    }
+
+    #[test]
+    fn a_replaced_pin_that_was_not_kept_is_not_a_concurrent_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        assert_eq!(read_pin_bytes(&paths), None);
+        // a pin install does not keep, as root's check refuses an untrusted
+        // one: replacing it must not look like another install's change
+        std::fs::write(paths.pin(), "not a pin").unwrap();
+        let snapshot = read_pin_bytes(&paths);
+        assert_eq!(load_previous_pin(&paths, true).unwrap(), None);
+        assert!(load_previous_pin(&paths, false).is_err());
+        assert_eq!(read_pin_bytes(&paths), snapshot);
+        // another install writing the pin meanwhile is
+        std::fs::write(paths.pin(), "repository = \"elsewhere\"").unwrap();
+        assert_ne!(read_pin_bytes(&paths), snapshot);
     }
 
     #[test]
