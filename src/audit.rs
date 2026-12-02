@@ -363,6 +363,9 @@ pub struct Finding {
     /// The tool as `source` names it, which `ba` need not be.
     #[serde(skip)]
     pub requested: Arc<BackendArg>,
+    /// The version as `source` asks for it, such as `20` for `20.18.1`.
+    #[serde(skip)]
+    pub requested_version: String,
 }
 
 /// A tool version that was not looked up.
@@ -435,6 +438,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
         };
         let source = tv.request.source().clone();
         let requested = tv.request.ba().clone();
+        let requested_version = tv.request.version();
         let version = tv.version;
         let key = (backend.id().to_string(), version.clone(), queries.clone());
         if let Some(plan) = listed.get(&key) {
@@ -450,7 +454,8 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
             });
             None
         } else {
-            planned.push((backend, version, queries, source, requested));
+            let asked = (source, requested, requested_version);
+            planned.push((backend, version, queries, asked));
             Some(planned.len() - 1)
         };
         listed.insert(key, plan);
@@ -488,7 +493,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
     let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); planned.len()];
     let mut hit = vec![false; planned.len()];
     for (i, package, vulns) in results {
-        let (backend, version, _, source, requested) = &planned[i];
+        let (backend, version, _, (source, requested, requested_version)) = &planned[i];
         for vuln in vulns {
             let names = std::iter::once(&vuln.id)
                 .chain(&vuln.aliases)
@@ -533,6 +538,7 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                 id: vuln.id,
                 source: source.clone(),
                 requested: requested.clone(),
+                requested_version: requested_version.clone(),
             });
         }
     }

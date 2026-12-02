@@ -39,7 +39,7 @@ pub fn log(report: &Report, root: &Path) -> Value {
         let text = files
             .entry(path)
             .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
-        let line = source_line(&finding.source, text, &finding.requested, &finding.version);
+        let line = source_line(finding, text);
         let rule = rules.entry(&finding.id).or_insert_with(|| rule(finding));
         let level = rule["defaultConfiguration"]["level"].clone();
         let index = rules.get_index_of(finding.id.as_str());
@@ -174,21 +174,53 @@ fn artifact_location(path: &Path, root: &Path) -> Value {
     }
 }
 
-/// The line, counted from 1, of the file `text` where `source` asks for
-/// `tool`. The first line when there is no telling.
-fn source_line(source: &ToolSource, text: &str, tool: &BackendArg, version: &str) -> usize {
-    let line = match source {
+/// The line, counted from 1, of the file `text` where the finding's source
+/// asks for its tool. The first line when there is no telling.
+fn source_line(finding: &Finding, text: &str) -> usize {
+    let tool = &*finding.requested;
+    let line = match &finding.source {
         ToolSource::MiseToml(_) => mise_toml_line(text, tool),
         ToolSource::ToolVersions(_) => text.lines().position(|line| {
             line.split_whitespace()
                 .next()
                 .is_some_and(|name| !name.starts_with('#') && BackendArg::from(name) == *tool)
         }),
-        // Each kind has its own syntax. Most spell the version out.
-        ToolSource::IdiomaticVersionFile(_) => text.lines().position(|line| line.contains(version)),
+        ToolSource::IdiomaticVersionFile(_) => {
+            idiomatic_line(text, &[&finding.requested_version, &finding.version])
+        }
         _ => None,
     };
     line.map_or(1, |line| line + 1)
+}
+
+/// The index of the line of a version file that pins the version. Each kind of
+/// file has its own syntax, so this looks for the first line spelling out one
+/// of `versions`, the one asked for first, and else takes the first line that
+/// is not blank or a comment: `lts/iron` is not spelled as mise names it.
+fn idiomatic_line(text: &str, versions: &[&str]) -> Option<usize> {
+    let lines = || {
+        text.lines().enumerate().filter(|(_, line)| {
+            let line = line.trim_start();
+            !(line.is_empty() || line.starts_with('#') || line.starts_with("//"))
+        })
+    };
+    versions
+        .iter()
+        .find_map(|version| lines().find(|(_, line)| spells(line, version)))
+        .or_else(|| lines().next())
+        .map(|(index, _)| index)
+}
+
+/// Whether `line` has `version` other than as part of another number, as `20`
+/// is part of `1.20` and of `200`.
+fn spells(line: &str, version: &str) -> bool {
+    !version.is_empty()
+        && line.match_indices(version).any(|(start, found)| {
+            let before = line[..start].chars().next_back();
+            let after = line[start + found.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                && !after.is_some_and(|c| c.is_ascii_digit())
+        })
 }
 
 /// The index of the line naming `tool` under `[tools]`.
@@ -208,8 +240,27 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    fn finding(id: &str, tool: &str, source: ToolSource) -> Finding {
+        let ba = std::sync::Arc::new(BackendArg::from(tool));
+        Finding {
+            ba: ba.clone(),
+            tool: tool.to_string(),
+            version: "20.0.0".to_string(),
+            id: id.to_string(),
+            aliases: vec![],
+            severity: None,
+            cvss: None,
+            summary: String::new(),
+            fixed: vec![],
+            url: format!("https://osv.dev/vulnerability/{id}"),
+            source,
+            requested: ba,
+            requested_version: "20.0.0".to_string(),
+        }
+    }
+
     fn line(source: ToolSource, text: &str, tool: &str) -> usize {
-        source_line(&source, text, &BackendArg::from(tool), "20.0.0")
+        source_line(&finding("X", tool, source), text)
     }
 
     #[test]
@@ -236,8 +287,111 @@ version = "20.0.0"
     fn other_file_lines() {
         let source = ToolSource::ToolVersions(".tool-versions".into());
         assert_eq!(line(source, "# go\ngo 1.22.0\nnode 20.0.0\n", "node"), 3);
-        let source = ToolSource::IdiomaticVersionFile(".nvmrc".into());
-        assert_eq!(line(source, "# pinned\n20.0.0\n", "node"), 2);
+    }
+
+    #[test]
+    fn idiomatic_file_lines() {
+        let line = |text, asked: &str, resolved| idiomatic_line(text, &[asked, resolved]);
+        assert_eq!(line("# pinned\n20.0.0\n", "20.0.0", "20.0.0"), Some(1));
+        // A fuzzy pin is not spelled as the version it resolves to.
+        assert_eq!(line("# node 20\nv20\n", "20", "20.18.1"), Some(1));
+        assert_eq!(line("1.20\n200\n20\n", "20", "20.18.1"), Some(2));
+        assert_eq!(
+            line("# pinned\n\nlts/iron\n", "lts-iron", "20.18.1"),
+            Some(2)
+        );
+        assert_eq!(line("// c\ngo 1.22.0\n", "1.22.0", "1.22.0"), Some(1));
+        assert_eq!(line("# nothing\n", "20", "20.18.1"), None);
+    }
+
+    #[test]
+    fn a_whole_log() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mise.toml");
+        std::fs::write(&path, "[tools]\nnode = \"20\"\ngo = \"1\"\n").unwrap();
+        let file = || ToolSource::MiseToml(path.clone());
+        let mut scored = finding("A", "node", file());
+        scored.severity = Some(Severity::High);
+        scored.cvss = crate::audit::Cvss::new("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H");
+        scored.summary = "Bad thing.".to_string();
+        scored.fixed = vec!["20.1.0".to_string(), "21.0.0".to_string()];
+        let mut rated = finding("B", "node", file());
+        rated.severity = Some(Severity::Low);
+        let unrated = finding("C", "node", file());
+        // The same advisory for another tool shares the rule.
+        let mut again = finding("A", "go", file());
+        again.severity = Some(Severity::High);
+        let argument = finding("D", "node", ToolSource::Argument);
+        let report = Report {
+            findings: vec![scored, rated, argument, unrated, again],
+            unchecked: vec![crate::audit::Unchecked {
+                ba: std::sync::Arc::new(BackendArg::from("zig")),
+                tool: "zig".to_string(),
+                version: "0.13.0".to_string(),
+                source: file(),
+            }],
+            ..Default::default()
+        };
+
+        let log = log(&report, root.path());
+        let run = &log["runs"][0];
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        let rule = |r: &Value| {
+            json!([
+                r["id"],
+                r["defaultConfiguration"]["level"],
+                r["properties"]["security-severity"],
+                r["shortDescription"]["text"],
+            ])
+        };
+        assert_eq!(
+            rules.iter().map(rule).collect_vec(),
+            vec![
+                json!(["A", "error", "9.8", "Bad thing."]),
+                json!(["B", "note", "2.0", "B"]),
+                json!(["C", "warning", null, "C"]),
+            ]
+        );
+        let results = run["results"].as_array().unwrap();
+        let result = |r: &Value| {
+            let location = &r["locations"][0]["physicalLocation"];
+            json!([
+                r["ruleId"],
+                r["ruleIndex"],
+                r["level"],
+                location["artifactLocation"]["uri"],
+                location["region"]["startLine"],
+            ])
+        };
+        assert_eq!(
+            results.iter().map(result).collect_vec(),
+            vec![
+                json!(["A", 0, "error", "mise.toml", 2]),
+                json!(["B", 1, "note", "mise.toml", 2]),
+                json!(["C", 2, "warning", "mise.toml", 2]),
+                json!(["A", 0, "error", "mise.toml", 3]),
+            ]
+        );
+        assert_eq!(
+            results[0]["message"]["text"],
+            "node 20.0.0 is affected by A: Bad thing. Fixed in 20.1.0, 21.0.0."
+        );
+        assert_eq!(
+            run["invocations"],
+            json!([{
+                "executionSuccessful": true,
+                "toolExecutionNotifications": [
+                    {
+                        "level": "warning",
+                        "message": { "text": "node 20.0.0 is affected by D. No file asks for this version." },
+                    },
+                    {
+                        "level": "note",
+                        "message": { "text": "not checked, no known advisory source: zig@0.13.0" },
+                    },
+                ],
+            }])
+        );
     }
 
     #[cfg(unix)]
