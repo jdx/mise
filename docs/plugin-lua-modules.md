@@ -465,8 +465,9 @@ The command is shell code, not an argument list. mise runs it with `sh -c` on
 Unix and `cmd /C` on Windows, whatever the
 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
 and [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)
-settings say, in the [hook environment](#hook-environment). Quote any value you interpolate
-for that shell: a tool option pasted into the command can run commands you did
+settings say, in the [hook environment](#hook-environment). The
+[`shell`](#choosing-the-shell) option picks another shell. Quote any value you interpolate
+for the shell that runs it: a tool option pasted into the command can run commands you did
 not intend.
 
 ### Options {#available-options}
@@ -478,6 +479,32 @@ not intend.
 | `cwd`     | string | Working directory for the command                                                                       |
 | `env`     | table  | Variables merged over the [hook environment](#hook-environment)                                         |
 | `timeout` | number | Seconds the command may run, greater than 0 (fractions allowed); then mise kills it and the call raises |
+| `shell`   | list   | Program and arguments that run the command, in place of `sh -c` or `cmd /C`                             |
+
+### Choosing the shell {#choosing-the-shell}
+
+Pass `shell` to run a command in another shell. mise starts the first item as
+the program, with the rest as its arguments and the command as the last one,
+without starting `sh` or `cmd` first:
+
+```lua
+local cmd = require("cmd")
+
+local powershell = { "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" }
+
+local arch = cmd.exec("$env:PROCESSOR_ARCHITECTURE", { shell = powershell })
+```
+
+The value must be a list of strings; anything else raises. The program is looked
+up on `PATH`, and quoting follows the shell you choose. `os.execute` and
+`io.popen` take no options and always use `sh -c` or `cmd /C`.
+
+mise 2026.12.1 and earlier ignore `shell` and run the command with `sh -c` or
+`cmd /C`, so a plugin that relies on it needs a newer mise.
+
+PowerShell's `-Command` exits with `1` when the last command in it fails, whatever
+exit code a program returned. End the command with `; exit $LASTEXITCODE` when
+you need the code.
 
 ### Output, stdin and the terminal
 
