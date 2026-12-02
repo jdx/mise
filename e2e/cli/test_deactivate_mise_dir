@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+
+# `mise activate` adds the directory of the mise executable to PATH when it is
+# not there. `mise deactivate` removes it again, whether or not mise added other
+# PATH entries.
+
+export MISE_DIR
+mkdir -p mise_dir project/tools plain
+ln -s "$(command -v mise)" mise_dir/mise
+MISE_EXE="$PWD/mise_dir/mise"
+MISE_DIR="$PWD/mise_dir"
+
+cat >project/mise.toml <<EOF
+[env]
+_.path = ["./tools"]
+EOF
+mise trust project/mise.toml
+
+count_mise_dir() {
+  echo "$PATH" | tr ':' '\n' | grep -Fxc "$MISE_DIR" || true
+}
+export -f count_mise_dir
+
+for dir in project plain; do
+  pushd "$dir" || exit 1
+  eval "$("$MISE_EXE" activate bash)"
+  eval "$(mise hook-env -s bash)"
+  assert "count_mise_dir" "1"
+
+  # activating again keeps the directory, and keeps it removable
+  eval "$("$MISE_EXE" activate bash)"
+  eval "$(mise hook-env -s bash)"
+  assert "count_mise_dir" "1"
+
+  mise deactivate
+  assert "count_mise_dir" "0"
+  assert_not_contains "env" "__MISE_ACTIVATE_DIR"
+  popd || exit 1
+done
+
+# a directory that was on PATH before activation stays
+export PATH="$PATH:$MISE_DIR"
+cd project || exit 1
+eval "$("$MISE_EXE" activate bash)"
+eval "$(mise hook-env -s bash)"
+mise deactivate
+assert "count_mise_dir" "1"

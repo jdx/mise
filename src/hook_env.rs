@@ -913,8 +913,44 @@ pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {
     patches
 }
 
-pub(crate) fn clear_old_env(shell: &dyn Shell) -> String {
-    build_env_commands(shell, &clear_old_env_patches(shell))
+/// Names the directory of the mise executable when activation added it to PATH.
+pub const ACTIVATE_DIR_KEY: &str = "__MISE_ACTIVATE_DIR";
+
+/// Take the directory activation added for the mise executable back off PATH.
+///
+/// Only `mise deactivate` does this. [`clear_old_env_patches`] also runs inside
+/// `hook-env` and at the start of a re-activation, where the session stays
+/// activated and the directory has to remain.
+pub fn remove_activate_dir(patches: &mut EnvDiffPatches) {
+    let Ok(dir) = env::var(ACTIVATE_DIR_KEY) else {
+        return;
+    };
+    let original = env::__MISE_ORIG_PATH.as_deref().unwrap_or_default();
+    let original = crate::windows_posix::orig_path_for_windows(original);
+    for patch in patches {
+        if let EnvDiffOperation::Change(k, path) = patch
+            && k == &*PATH_KEY
+        {
+            *path = without_added_entry(path, &original, Path::new(&dir));
+        }
+    }
+}
+
+/// Remove the last `dir` entry from `path`, unless `path` holds no more copies
+/// of it than `original` did.
+fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
+    let is_dir = |p: &PathBuf| file::paths_eq(p, dir);
+    let mut paths: Vec<PathBuf> = env::split_paths(path).collect();
+    let original_count = env::split_paths(original).filter(is_dir).count();
+    if paths.iter().filter(|p| is_dir(p)).count() <= original_count {
+        return path.to_string();
+    }
+    if let Some(i) = paths.iter().rposition(is_dir) {
+        paths.remove(i);
+    }
+    env::join_paths(paths)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string())
 }
 
 /// Clear all aliases from the previous session. Called only during deactivation.
@@ -1108,8 +1144,40 @@ pub fn build_alias_commands(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag};
+    use super::{
+        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag, without_added_entry,
+    };
+    use crate::env;
+    use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn without_added_entry_removes_only_the_copy_activation_added() {
+        let join = |paths: &[&str]| {
+            env::join_paths(paths)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        let dir = Path::new("/opt/mise/bin");
+        let original = join(&["/usr/bin"]);
+        let removed =
+            |path: &[&str], original: &str| without_added_entry(&join(path), original, dir);
+
+        assert_eq!(removed(&["/opt/mise/bin", "/usr/bin"], &original), original);
+        // a copy the user added after activation stays in front
+        assert_eq!(
+            removed(
+                &["/opt/mise/bin", "/user", "/opt/mise/bin", "/usr/bin"],
+                &original
+            ),
+            join(&["/opt/mise/bin", "/user", "/usr/bin"])
+        );
+        // nothing to remove once PATH is already back to the original
+        assert_eq!(removed(&["/usr/bin"], &original), original);
+        let had_it = join(&["/opt/mise/bin", "/usr/bin"]);
+        assert_eq!(removed(&["/opt/mise/bin", "/usr/bin"], &had_it), had_it);
+    }
 
     #[test]
     fn glob_in_dir_matches_like_glob_with_an_escaped_dir() {
