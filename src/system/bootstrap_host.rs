@@ -46,6 +46,14 @@ impl ConfigFileView for FileView {
             bootstrap
         })
     }
+    fn check_bootstrap_config(&self) -> Result<()> {
+        match self.file.bootstrap_config() {
+            Some(bootstrap) if self.expand_repeat => {
+                crate::system::repeat::check_file(&bootstrap, self.file.get_path())
+            }
+            _ => Ok(()),
+        }
+    }
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.file.dotfiles_config()
     }

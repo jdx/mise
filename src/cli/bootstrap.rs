@@ -2887,6 +2887,8 @@ impl Bootstrap {
     /// record; declined prompts end the run early with a note.
     async fn run_phases(&self) -> Result<Summary> {
         let mut config = Config::get().await?;
+        // a repeat block that does not expand would otherwise declare nothing
+        system::repeat::check(&*config)?;
         let mut hooks = system::hooks_from_config(&config);
         let skip = self.skip_parts();
         if self.prune_dotfiles && !skip.contains(&BootstrapPart::Dotfiles) {
@@ -4753,6 +4755,7 @@ impl BootstrapPlan {
             crate::ui::sudo::set_inspection_without_prompt(true);
         }
         let config = Config::get().await?;
+        system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut plan = system::resources::plan(
             &config,
@@ -6538,6 +6541,7 @@ impl BootstrapStatus {
         }
         let last_applied = system::last_applied::read_latest();
         let config = Config::get().await?;
+        system::repeat::check(&*config)?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
         let mut report = self.collect(&config, &secrets).await?;
         if self.json {
