@@ -169,7 +169,8 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --self-update
 ```
 
 Each run that applies a commit runs `mise bootstrap --self-update`, which
-installs the newest mise release over the pinned executable, after checking
+installs the newest eligible mise release (one at least
+`self_update.minimum_release_age` old) over the pinned executable, after checking
 the release's signature, and then applies the commit with the new version.
 
 A run with no new commit to apply checks for a new release too, once a day
@@ -180,7 +181,7 @@ The check runs from the applied commit, verified again, with the pinned
 environments, so the repository's settings, such as
 `self_update.minimum_release_age`, apply to it as they do to an apply.
 Choose how often with `--self-update-interval`, or pass `0` to update mise
-only when a new commit applies:
+only with an apply, of a new commit or with `run --force`:
 
 ```sh
 sudo mise bootstrap pull install --repo ... --allowed-signers ... \

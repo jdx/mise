@@ -116,7 +116,7 @@ struct BootstrapPullInstall {
     /// Keep the mise executable at the newest release
     ///
     /// Runs the bootstrap with `--self-update`, which installs the newest
-    /// signed mise release over the executable the service runs, then
+    /// eligible signed mise release (see `self_update.minimum_release_age`) over the executable the service runs, then
     /// applies the commit with it. Runs with no new commit also check for a
     /// new release every `--self-update-interval`, and apply the current
     /// commit again with a mise they installed. A failed update fails the
@@ -128,7 +128,7 @@ struct BootstrapPullInstall {
     ///
     /// Such as `12h` or `7d`; the default is `1d`. When a run installs a new
     /// release, it applies the current commit again with it. `0` updates mise
-    /// only when a new commit applies.
+    /// only with an apply: of a new commit, or with `pull run --force`.
     #[usage(long, value_name = "DURATION")]
     self_update_interval: Option<String>,
 
@@ -252,11 +252,12 @@ impl BootstrapPullInstall {
             .wrap_err_with(|| format!("finding {}", mise_bin.display()))?;
         let self_update_interval = match &self.self_update_interval {
             Some(_) if !self.self_update => bail!("--self-update-interval needs --self-update"),
-            Some(value) => Some(
-                mise_util::duration::parse_duration(value)
-                    .wrap_err_with(|| format!("--self-update-interval {value:?}"))?
-                    .as_secs(),
-            ),
+            Some(value) => {
+                let every = mise_util::duration::parse_duration(value)
+                    .and_then(pull::self_update_interval_secs)
+                    .wrap_err_with(|| format!("--self-update-interval {value:?}"))?;
+                Some(every)
+            }
             None if self.self_update => Some(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs()),
             None => None,
         };

@@ -214,6 +214,16 @@ impl Pin {
     }
 }
 
+/// A self-update interval as the pin stores it, in seconds: 0, which turns
+/// scheduled checks off, or at least one minute. A nonzero interval under a
+/// minute, such as `500ms`, is refused rather than rounded down to 0.
+pub fn self_update_interval_secs(every: Duration) -> Result<u64> {
+    if !every.is_zero() && every < Duration::from_secs(60) {
+        bail!("the self-update interval must be 0 or at least one minute");
+    }
+    Ok(every.as_secs())
+}
+
 /// A branch name or full ref, restricted to what `git check-ref-format`
 /// accepts and never a refspec, an option or a pattern.
 pub fn validate_ref(git_ref: &str) -> Result<()> {
@@ -448,8 +458,10 @@ impl State {
                 None => SelfUpdateCheck::Due,
             };
         }
-        // a timer that fires a little early still checks on time
-        let slack = pin.interval().as_secs() / 10;
+        // a timer that fires a little early still checks on time, but a
+        // short self-update interval is not made due at once by a long run
+        // interval
+        let slack = (pin.interval().as_secs() / 10).min(every.as_secs() / 10);
         match self.self_update_checked_at {
             Some(at) if now.saturating_add(slack) < at.saturating_add(every.as_secs()) => {
                 SelfUpdateCheck::NotDue
@@ -2002,6 +2014,14 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         assert!(self_update_pin(Some(30)).validate().is_err());
+        // a sub-minute flag value is refused, not rounded down to "off"
+        assert!(self_update_interval_secs(Duration::from_millis(500)).is_err());
+        assert!(self_update_interval_secs(Duration::from_secs(59)).is_err());
+        assert_eq!(self_update_interval_secs(Duration::ZERO).unwrap(), 0);
+        assert_eq!(
+            self_update_interval_secs(Duration::from_secs(3600)).unwrap(),
+            3600
+        );
         let mut off = self_update_pin(Some(3600));
         off.self_update = false;
         assert!(off.validate().is_err());
@@ -2036,6 +2056,13 @@ mod tests {
         assert_eq!(
             state.self_update_check(&self_update_pin(Some(0)), "c1", now + 86400 * 2),
             SelfUpdateCheck::Off
+        );
+        // a long run interval does not make a short check interval due at once
+        let mut hourly = self_update_pin(Some(3600));
+        hourly.interval_secs = 86400;
+        assert_eq!(
+            state.self_update_check(&hourly, "c1", now + 60),
+            SelfUpdateCheck::NotDue
         );
 
         // the first failure retries on the next run, the second backs off

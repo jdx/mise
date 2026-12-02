@@ -79,6 +79,7 @@ check_due() {
 
 assert_fail "$install --self-update-interval 1d" "--self-update-interval needs --self-update"
 assert_fail "$install --self-update --self-update-interval 5s" "0 or at least one minute"
+assert_fail "$install --self-update --self-update-interval 500ms" "0 or at least one minute"
 
 # --self-update checks daily unless told otherwise
 assert_succeed "$install --self-update"
