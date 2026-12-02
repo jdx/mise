@@ -1316,6 +1316,7 @@ mod tests {
             dynamic_leases: vec![],
             tool_version: "1".into(),
             cache: None,
+            cache_socket: None,
         }
     }
 

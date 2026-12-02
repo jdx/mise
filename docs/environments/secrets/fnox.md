@@ -388,6 +388,9 @@ enabled = true
   trip: no provider calls and no prompt. `MISE_DEBUG=1` shows
   `secrets: fnox daemon hit`. mise still runs `fnox env --json --describe` once
   per run to check the grants.
+- This includes the daemon that fnox's `[daemon] socket_scope = "user"` shares
+  between profiles and flags: `fnox env --json --describe` reports its address,
+  and mise reads from it there.
 - On a miss, when a key is not cached or needs a lease, mise runs
   `fnox env --json` on your terminal. fnox resolves the values, prompts if it
   must, and stores them in the daemon, so the next run hits for every key that
@@ -405,10 +408,6 @@ enabled = true
   interactively.
 - Optional keys that resolve to nothing, and keys that need a lease, always go
   through the CLI.
-- mise does not read from the daemon that fnox's
-  `[daemon] socket_scope = "user"` shares between profiles and flags. It looks
-  only on the default per-context socket, so with that option it runs the fnox
-  CLI.
 
 ## How mise protects values {#where-values-go-and-where-they-never-go}
 

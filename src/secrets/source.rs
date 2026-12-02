@@ -47,6 +47,9 @@ pub struct Catalog {
     /// The source's own cache (fnox: its daemon) is enabled for this project and env; `None`
     /// when the source did not say.
     pub cache: Option<bool>,
+    /// The socket the source says its cache listens on; `None` when the client's own
+    /// default address applies.
+    pub cache_socket: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
