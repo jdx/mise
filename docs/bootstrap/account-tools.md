@@ -84,7 +84,9 @@ mise starts it only as the account, after it has switched to the account's
 user and groups, so it runs with the account's privileges rather than
 bootstrap's. An account with UID 0, such as `root`, therefore runs it as root.
 mise refuses a setuid or setgid executable, which would not run with only the
-account's privileges. It must be an absolute path, and it must exist
+account's privileges. It resolves links before that check and runs the resolved
+file, and on Linux it also stops exec from granting privileges
+(`PR_SET_NO_NEW_PRIVS`). It must be an absolute path, and it must exist
 on every host the configuration applies to. Alternatively, install mise where
 every account can run it, such as `/usr/local/bin/mise`, and run bootstrap
 with that copy.

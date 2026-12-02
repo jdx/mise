@@ -474,10 +474,19 @@ impl AccountCredentials {
                     self.name
                 );
             }
+            // A declared mise is not one this helper chose, so on Linux exec must not grant
+            // it privileges through setuid or setgid bits either.
+            let no_new_privs = request.mise.is_some();
             // SAFETY: only async-signal-safe syscalls run between fork and exec. The group
             // list was built before the fork.
             unsafe {
-                cmd.pre_exec(move || drop_privileges(uid, gid, &groups));
+                cmd.pre_exec(move || {
+                    drop_privileges(uid, gid, &groups)?;
+                    if no_new_privs {
+                        set_no_new_privs()?;
+                    }
+                    Ok(())
+                });
             }
         }
         Ok(cmd)
@@ -567,11 +576,29 @@ impl AccountCredentials {
 fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
     match &request.mise {
         Some(mise) => {
-            refuse_setid(std::path::Path::new(mise))?;
-            Ok(mise.into())
+            // Resolve links once and run the resolved file, so a link retargeted after the
+            // check cannot change what runs.
+            let path = std::fs::canonicalize(mise).unwrap_or_else(|_| mise.into());
+            refuse_setid(&path)?;
+            Ok(path)
         }
         None => Ok(std::env::current_exe()?),
     }
+}
+
+/// Stops exec from granting privileges, such as through setuid or setgid bits. Linux only;
+/// elsewhere [`refuse_setid`] is the check.
+#[cfg(unix)]
+fn set_no_new_privs() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        // SAFETY: a plain syscall with constant arguments.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A setuid or setgid executable would not run with only the account's privileges.
