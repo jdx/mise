@@ -100,9 +100,10 @@ pub fn unusable_identity_hint(unusable: &[(PathBuf, UnusableSshIdentity)]) -> St
 pub struct LoadedIdentities {
     pub identities: Vec<Box<dyn Identity + Send + Sync>>,
     pub unusable: Vec<(PathBuf, UnusableSshIdentity)>,
-    /// The public keys of the x25519 identities among them (`age1…`), so a
-    /// caller can tell whether this machine is among a set of recipients.
-    pub x25519_public: Vec<String>,
+    /// The public keys of the native identities among them (`age1…` for
+    /// x25519, `age1pq1…` for post-quantum), so a caller can tell whether
+    /// this machine is among a set of recipients.
+    pub native_public: Vec<String>,
     /// How many `AGE-PLUGIN-…` identity lines were found, loaded or not.
     pub plugins: usize,
     /// The plugin identities among `identities`, for [`LoadedIdentities::prefetch`].
@@ -247,7 +248,7 @@ pub async fn decrypt_bytes_mode(
 }
 
 /// The recipients this machine's own identities imply: the public key of
-/// every x25519 identity in the key file, and the `.pub` of every default
+/// every native identity in the key file, and the `.pub` of every default
 /// SSH key. Empty when there is none; not an error.
 pub async fn default_recipient_strings() -> Result<Vec<String>> {
     let mut recipients: IndexSet<String> = IndexSet::new();
@@ -256,11 +257,8 @@ pub async fn default_recipient_strings() -> Result<Vec<String>> {
     {
         let content = file::read_to_string(&key_file)?;
         for line in content.lines() {
-            let line = line.trim();
-            if line.starts_with("AGE-SECRET-KEY-")
-                && let Ok(identity) = line.parse::<age::x25519::Identity>()
-            {
-                recipients.insert(identity.to_public().to_string());
+            if let Some(identity) = NativeIdentity::parse(line) {
+                recipients.insert(identity.public_string());
             }
         }
     }
@@ -285,22 +283,26 @@ pub fn parse_recipient_mode(
 ) -> Result<Option<Box<dyn Recipient + Send>>> {
     let trimmed = recipient_str.trim();
     if trimmed.starts_with("age1tag1") {
+        return classic::tag(trimmed).map(Some);
+    }
+    if trimmed.starts_with("age1tagpq1") {
         return trimmed
-            .parse::<age::tag::Recipient>()
+            .parse::<age::tagpq::Recipient>()
             .map(|r| Some(Box::new(r) as Box<dyn Recipient + Send>))
-            .map_err(|e| eyre!("invalid tagged age recipient: {e}"));
+            .map_err(|e| eyre!("invalid tagged post-quantum age recipient: {e}"));
+    }
+    // `age1pq1…` is also a well-formed plugin recipient (for a plugin named
+    // `pq`), so it has to be claimed before the plugin check below.
+    if trimmed.starts_with("age1pq1") {
+        return trimmed
+            .parse::<age::pq::Recipient>()
+            .map(|r| Some(Box::new(r) as Box<dyn Recipient + Send>))
+            .map_err(|e| eyre!("invalid post-quantum age recipient {trimmed:?}: {e}"));
     }
     if trimmed.starts_with("age1") && trimmed.parse::<age::plugin::Recipient>().is_err() {
-        match trimmed.parse::<age::x25519::Recipient>() {
-            Ok(r) => Ok(Some(Box::new(r))),
-            Err(e) => Err(eyre!("invalid age recipient {trimmed:?}: {e}")),
-        }
+        classic::x25519(trimmed).map(Some)
     } else if trimmed.starts_with("ssh-") {
-        // the age crate validates the key material
-        match trimmed.parse::<ssh::Recipient>() {
-            Ok(r) => Ok(Some(Box::new(r))),
-            Err(e) => Err(eyre!("invalid SSH recipient: {e:?}")),
-        }
+        classic::ssh(trimmed).map(Some)
     } else if let Ok(recipient) = trimmed.parse::<age::plugin::Recipient>() {
         if !interactive {
             return Err(eyre!(
@@ -312,6 +314,81 @@ pub fn parse_recipient_mode(
         Ok(Some(Box::new(plugin)))
     } else {
         Ok(None)
+    }
+}
+
+/// The pre-post-quantum recipient types: X25519 (`age1…`), tagged
+/// (`age1tag1…`) and SSH. age 0.13 deprecates them for new keys, but mise
+/// keeps encrypting to the ones users have already configured, as age itself
+/// advises.
+#[expect(
+    deprecated,
+    reason = "existing classic recipients must stay usable; age keeps them for compatibility"
+)]
+mod classic {
+    use age::Recipient;
+    use eyre::{Result, eyre};
+
+    pub(super) fn x25519(s: &str) -> Result<Box<dyn Recipient + Send>> {
+        s.parse::<age::x25519::Recipient>()
+            .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
+            .map_err(|e| eyre!("invalid age recipient {s:?}: {e}"))
+    }
+
+    pub(super) fn tag(s: &str) -> Result<Box<dyn Recipient + Send>> {
+        s.parse::<age::tag::Recipient>()
+            .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
+            .map_err(|e| eyre!("invalid tagged age recipient: {e}"))
+    }
+
+    /// The age crate validates the key material.
+    pub(super) fn ssh(s: &str) -> Result<Box<dyn Recipient + Send>> {
+        s.parse::<age::ssh::Recipient>()
+            .map(|r| Box::new(r) as Box<dyn Recipient + Send>)
+            .map_err(|e| eyre!("invalid SSH recipient: {e:?}"))
+    }
+}
+
+/// A native age secret key: x25519 (`AGE-SECRET-KEY-1…`) or post-quantum
+/// (`AGE-SECRET-KEY-PQ-1…`, what `age-keygen` makes since age 1.4).
+pub enum NativeIdentity {
+    X25519(age::x25519::Identity),
+    Pq(age::pq::Identity),
+}
+
+impl NativeIdentity {
+    /// One line of a key file or `MISE_AGE_KEY`; `None` for anything that is
+    /// not a native secret key (comments, plugin identities, garbage).
+    pub fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line.starts_with("AGE-SECRET-KEY-PQ-") {
+            line.parse().ok().map(Self::Pq)
+        } else if line.starts_with("AGE-SECRET-KEY-") {
+            line.parse().ok().map(Self::X25519)
+        } else {
+            None
+        }
+    }
+
+    pub fn to_recipient(&self) -> Box<dyn Recipient + Send> {
+        match self {
+            Self::X25519(identity) => Box::new(identity.to_public()),
+            Self::Pq(identity) => Box::new(identity.to_public()),
+        }
+    }
+
+    pub fn public_string(&self) -> String {
+        match self {
+            Self::X25519(identity) => identity.to_public().to_string(),
+            Self::Pq(identity) => identity.to_public().to_string(),
+        }
+    }
+
+    pub fn into_identity(self) -> Box<dyn Identity + Send + Sync> {
+        match self {
+            Self::X25519(identity) => Box::new(identity),
+            Self::Pq(identity) => Box::new(identity),
+        }
     }
 }
 
@@ -357,12 +434,9 @@ async fn load_identities(interactive: bool) -> LoadedIdentities {
         let age_key = software_identity_text(&age_key);
         // raw secret keys first
         for line in age_key.lines() {
-            let line = line.trim();
-            if line.starts_with("AGE-SECRET-KEY-")
-                && let Ok(identity) = line.parse::<age::x25519::Identity>()
-            {
-                loaded.x25519_public.push(identity.to_public().to_string());
-                loaded.identities.push(Box::new(identity));
+            if let Some(identity) = NativeIdentity::parse(line) {
+                loaded.native_public.push(identity.public_string());
+                loaded.identities.push(identity.into_identity());
             }
         }
         // else the whole value as an identity file
@@ -388,11 +462,8 @@ async fn load_identities(interactive: bool) -> LoadedIdentities {
                     loaded.identities.append(&mut file_identities);
                 }
                 for line in content.lines() {
-                    let line = line.trim();
-                    if line.starts_with("AGE-SECRET-KEY-")
-                        && let Ok(identity) = line.parse::<age::x25519::Identity>()
-                    {
-                        loaded.x25519_public.push(identity.to_public().to_string());
+                    if let Some(identity) = NativeIdentity::parse(line) {
+                        loaded.native_public.push(identity.public_string());
                     }
                 }
             }
@@ -549,6 +620,20 @@ fn get_default_ssh_key_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Fixed X25519 identities for tests. Plugin recipients carry no labels, and
+/// age will not put one in a file beside a post-quantum recipient, so tests
+/// that mix a software key with a plugin use classic keys. age 0.13
+/// deprecates generating those, so they are parsed.
+#[cfg(test)]
+fn classic_test_identity(which: usize) -> age::x25519::Identity {
+    [
+        "AGE-SECRET-KEY-1F9KKUD7Z3YM3T3MNTS8WF9Z80K9JPVLKW7N2UL365R3JQVKN4G9SAV3NYZ",
+        "AGE-SECRET-KEY-17MASMF7X4DVMH6M7G63X6SKEJCRF4D8MV9TC6XS2LE8XUY63QSLSFNAW3L",
+    ][which]
+        .parse()
+        .expect("a valid X25519 identity")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,10 +704,35 @@ mod tests {
         Ok(())
     }
 
+    /// `age-keygen` makes post-quantum keys since age 1.4. `age1pq1…` also
+    /// reads as a recipient for a plugin named `pq`, which does not exist.
+    #[test]
+    fn test_parse_post_quantum_recipient_and_identity() -> Result<()> {
+        use age::secrecy::ExposeSecret;
+        let identity = age::pq::Identity::generate();
+        let public = identity.to_public().to_string();
+        assert!(public.starts_with("age1pq1"), "{public}");
+        let recipient = parse_recipient_mode(&public, false)?.expect("a recipient");
+        let ciphertext = encrypt_bytes(b"post-quantum", &[recipient])?;
+
+        let secret = identity.to_string().expose_secret().to_string();
+        let parsed = NativeIdentity::parse(&format!("  {secret}  ")).expect("an identity");
+        assert_eq!(parsed.public_string(), public);
+        let mut reader = Decryptor::new(&ciphertext[..])?.decrypt(std::iter::once(
+            parsed.into_identity().as_ref() as &dyn Identity,
+        ))?;
+        let compressed = read_bounded(&mut reader, MAX_ENCRYPTED_BYTES)?;
+        assert_eq!(zstd::decode_all(&compressed[..])?, b"post-quantum");
+
+        assert!(NativeIdentity::parse("# public key: age1pq1…").is_none());
+        assert!(parse_recipient("age1pq1notakey").is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_encrypt_bytes_round_trips_and_compresses() -> Result<()> {
         use age::secrecy::ExposeSecret;
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let recipients: Vec<Box<dyn Recipient + Send>> = vec![Box::new(key.to_public())];
 
         let small = b"a few bytes".to_vec();
@@ -647,8 +757,8 @@ mod tests {
     #[tokio::test]
     async fn test_decrypt_bytes_reports_the_wrong_identity() -> Result<()> {
         use age::secrecy::ExposeSecret;
-        let key = age::x25519::Identity::generate();
-        let other = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
+        let other = age::pq::Identity::generate();
         let recipients: Vec<Box<dyn Recipient + Send>> = vec![Box::new(key.to_public())];
         let ciphertext = encrypt_bytes(b"payload", &recipients)?;
 
@@ -735,7 +845,7 @@ mod plugin_tests {
                 .to_string()
                 .contains("require interactive synchronization")
         );
-        let software = age::x25519::Identity::generate();
+        let software = super::classic_test_identity(0);
         let recipients: Vec<Box<dyn Recipient + Send>> = vec![
             parse_recipient(recipient).unwrap().unwrap(),
             Box::new(software.to_public()),
@@ -866,8 +976,8 @@ mod plugin_session_tests {
     #[tokio::test]
     async fn the_plugin_does_not_start_when_no_value_needs_it() {
         let mut fake = FakePlugin::install();
-        let software = age::x25519::Identity::generate();
-        let other = age::x25519::Identity::generate();
+        let software = super::classic_test_identity(0);
+        let other = super::classic_test_identity(1);
         fake.vars.set(
             "MISE_AGE_KEY",
             format!(
@@ -983,7 +1093,7 @@ mod plugin_session_tests {
             .unwrap()
             .to_string();
         fake.vars.set("MISE_AGE_KEY", &identity);
-        let other = age::x25519::Identity::generate();
+        let other = super::classic_test_identity(1);
         let native: Vec<Box<dyn Recipient + Send>> = vec![Box::new(other.to_public())];
         let ciphertext = encrypt_bytes(b"native only", &native).unwrap();
         // the fixture cannot read X25519, so this fails, but only after asking it

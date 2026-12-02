@@ -8,7 +8,7 @@ repository = "https://github.com/jdx/mise"
 include = ["src/**/*", "assets/*", "build.rs"]
 
 [dependencies]
-age = { version = "0.12", features = ["ssh", "plugin"] }
+age = { version = "0.13", features = ["ssh", "plugin"] }
 async-trait = "0.1"
 base64 = "0.23"
 blake3 = "1"
