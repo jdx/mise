@@ -190,6 +190,11 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... \
   --self-update --self-update-interval 12h
 ```
 
+`pull.toml` records an interval other than the default as
+`self_update_interval_secs`. A mise older than this option cannot read that
+key, so `install` refuses an interval other than the default when the pinned
+mise is that old: update it first.
+
 A failed update fails the run, like a failed apply: the host stays on the
 mise and the commit it has, and the update is retried on the next run, then
 with the same growing backoff. When the update succeeds but applying the

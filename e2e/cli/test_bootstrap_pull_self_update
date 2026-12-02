@@ -98,8 +98,16 @@ assert_fail "$install --self-update --self-update-interval 500ms" "0 or at least
 # --self-update checks daily unless told otherwise
 assert_succeed "$install --self-update"
 assert_contains "cat '$dir/pull.toml'" "self_update = true"
-assert_contains "cat '$dir/pull.toml'" "self_update_interval_secs = 86400"
+# the default is left out of the pin, so an older pinned mise can read it
+assert_not_contains "cat '$dir/pull.toml'" "self_update_interval_secs"
 assert_contains "mise bootstrap pull status --dir '$dir'" "self-update: with each apply, and every 24h"
+
+# an older pinned mise, which cannot read another interval, is refused one
+old="$PWD/bin/old-mise"
+printf '#!/usr/bin/env bash\necho "usage: mise bootstrap pull install [--self-update]"\n' >"$old"
+chmod +x "$old"
+assert_fail "${install/"$bin"/"$old"} --self-update-interval 12h" "too old to read a self-update interval"
+assert_not_contains "cat '$dir/pull.toml'" "old-mise"
 
 # a new commit applies with `mise bootstrap --self-update`, which counts as a
 # check
@@ -214,6 +222,10 @@ assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "5.5.0"'
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
+# the stopped attempt counted as the check, so the next run does not check
+rm ~/self-update-calls
+assert_succeed "$pull_run"
+assert_fail "test -e ~/self-update-calls"
 
 # a check that succeeds ends the count of the one that failed before it, so
 # an apply with the new mise that fails is retried at once, not backed off

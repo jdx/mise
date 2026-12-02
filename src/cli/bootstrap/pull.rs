@@ -37,7 +37,7 @@ pub(super) struct BootstrapPull {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum BootstrapPullCommands {
-    Install(BootstrapPullInstall),
+    Install(Box<BootstrapPullInstall>),
     Run(BootstrapPullRun),
     Status(BootstrapPullStatus),
     Uninstall(BootstrapPullUninstall),
@@ -337,6 +337,9 @@ impl BootstrapPullInstall {
         if is_root() || !self.no_service {
             check_executable_is_root_owned(&pin.mise_bin)?;
         }
+        if pin.self_update_interval_secs.is_some() {
+            check_reads_self_update_interval(&pin.mise_bin)?;
+        }
 
         let pin_toml = toml::to_string(&pin)?;
         let changes = previous
@@ -614,20 +617,46 @@ impl PinUpdate {
         if let Some(self_update) = self.self_update {
             pin.self_update = self_update;
         }
-        // the interval belongs to self-update: given, kept, the default when
-        // self-update is on without one, and gone when it is off
+        // the interval belongs to self-update: given, kept, and gone when
+        // self-update is off. The default is left out of the pin, which an
+        // older pinned mise, which refuses keys it does not know, can then
+        // still read
         pin.self_update_interval_secs = match (pin.self_update, self.self_update_interval_secs) {
             (false, Some(_)) => bail!("--self-update-interval needs --self-update"),
             (false, None) => None,
             (true, Some(secs)) => Some(secs),
-            (true, None) => Some(
-                pin.self_update_interval_secs
-                    .unwrap_or(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs()),
-            ),
-        };
+            (true, None) => pin.self_update_interval_secs,
+        }
+        .filter(|secs| *secs != pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs());
         pin.allowed_signers_sha256 = self.allowed_signers_sha256;
         Ok(pin)
     }
+}
+
+/// Refuses a pin with `self_update_interval_secs` for a pinned mise too old
+/// to read it: the pin refuses keys it does not know, so every run of that
+/// mise would fail. Asks the pinned mise whether `install` takes
+/// `--self-update-interval` rather than comparing versions.
+fn check_reads_self_update_interval(mise_bin: &Path) -> Result<()> {
+    let this = std::env::current_exe().and_then(dunce::canonicalize).ok();
+    if this.is_some() && dunce::canonicalize(mise_bin).ok() == this {
+        return Ok(());
+    }
+    let output = Command::new(mise_bin)
+        .args(["bootstrap", "pull", "install", "--help"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .wrap_err_with(|| format!("running {}", mise_bin.display()))?;
+    if !output.status.success()
+        || !String::from_utf8_lossy(&output.stdout).contains("--self-update-interval")
+    {
+        bail!(
+            "{} is a mise too old to read a self-update interval; update it first, or leave the interval at its default",
+            mise_bin.display()
+        );
+    }
+    Ok(())
 }
 
 /// What differs between two pins, one `key: old -> new` line per value,
@@ -658,12 +687,8 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
         ),
         (
             "self_update_interval",
-            old.self_update_interval_secs
-                .map(format_interval)
-                .unwrap_or_else(none),
-            new.self_update_interval_secs
-                .map(format_interval)
-                .unwrap_or_else(none),
+            self_update_interval(old),
+            self_update_interval(new),
         ),
         (
             "allowed_signers_sha256",
@@ -678,6 +703,18 @@ fn pin_changes(old: &Pin, new: &Pin) -> Vec<String> {
 }
 
 /// An interval in its largest whole unit, as `--interval` takes it.
+/// The self-update interval a pin checks on, which is the default when it
+/// records none, for `pin_changes`.
+fn self_update_interval(pin: &Pin) -> String {
+    if !pin.self_update {
+        return "(none)".to_string();
+    }
+    format_interval(
+        pin.self_update_interval_secs
+            .unwrap_or(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs()),
+    )
+}
+
 fn format_interval(secs: u64) -> String {
     if secs > 0 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
@@ -1564,8 +1601,11 @@ fn scheduled_self_update(
         // The re-apply is on disk before the update can replace mise: a run
         // stopped after the swap, by a restart or the service stopping,
         // must still leave the commit to apply with the new mise, which a
-        // later check would find already up to date.
+        // later check would find already up to date. The interval counts
+        // from this attempt, however it ends: a failure is retried on the
+        // backoff, not because the check stays due
         state.reapply_pending = Some(commit.to_string());
+        state.self_update_checked_at = Some(pull::now_secs());
         state.save(paths)?;
         let ran = run_logged(command, paths, log, "mise self-update", &mut false);
         // An update that failed can still have replaced the executable, and
@@ -1987,7 +2027,8 @@ mod tests {
             pin,
             Pin {
                 self_update: true,
-                self_update_interval_secs: Some(86400),
+                // the default is left out, for an older pinned mise
+                self_update_interval_secs: None,
                 ..pinned()
             }
         );
@@ -2035,7 +2076,8 @@ mod tests {
         .apply(Some(&pinned()), no_exe)
         .unwrap_err();
         assert!(err.to_string().contains("--self-update"), "{err}");
-        // a pin written before the interval existed gets the default
+        // the default is never written, given or not, so a pin an older
+        // mise can read stays readable
         let old = Pin {
             self_update: true,
             ..pinned()
@@ -2045,7 +2087,18 @@ mod tests {
                 .apply(Some(&old), no_exe)
                 .unwrap()
                 .self_update_interval_secs,
-            Some(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs())
+            None
+        );
+        let default = PinUpdate {
+            self_update_interval_secs: Some(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs()),
+            ..update()
+        }
+        .apply(Some(&previous), no_exe)
+        .unwrap();
+        assert_eq!(default.self_update_interval_secs, None);
+        assert_eq!(
+            pin_changes(&previous, &default),
+            ["self_update_interval: 12h -> 24h"]
         );
     }
 
@@ -2071,7 +2124,8 @@ mod tests {
             [
                 "env: mac-ci -> (none)",
                 "user: admin -> (none)",
-                "self_update: true -> false"
+                "self_update: true -> false",
+                "self_update_interval: 24h -> (none)"
             ]
         );
     }
