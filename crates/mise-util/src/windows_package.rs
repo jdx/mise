@@ -11,7 +11,7 @@ use std::path::Path;
 pub fn links_leak_under(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        in_package() && is_below(dir, &crate::env::WINDOWS_LOCAL_APP_DATA)
+        in_package() && is_below(dir, &crate::env::LOCAL_APPDATA)
     }
     #[cfg(not(windows))]
     {
@@ -38,18 +38,26 @@ fn in_package() -> bool {
     *IN_PACKAGE
 }
 
-/// Whether `path` is `root` or inside it, comparing Windows spellings: either separator, any case.
+/// Whether `path` is `root` or inside it, comparing Windows spellings: either separator, any case,
+/// with `.` and `..` resolved as Windows does, by name.
 #[cfg(any(windows, test))]
 fn is_below(path: &Path, root: &Path) -> bool {
+    // Split by hand: off Windows, `Path` does not take `\` for a separator.
     let comparable = |p: &Path| {
-        let p = p.to_string_lossy().replace('/', "\\").to_lowercase();
-        p.trim_end_matches('\\').to_string()
+        let mut parts: Vec<String> = Vec::new();
+        for part in p.to_string_lossy().to_lowercase().split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part.to_string()),
+            }
+        }
+        parts
     };
     let (path, root) = (comparable(path), comparable(root));
-    !root.is_empty()
-        && path
-            .strip_prefix(&root)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    !root.is_empty() && path.starts_with(&root)
 }
 
 #[cfg(test)]
@@ -64,6 +72,7 @@ mod tests {
             r"C:\Users\me\AppData\Local\mise\installs\node",
             r"c:\users\ME\appdata\local\mise",
             "C:/Users/me/AppData/Local/mise",
+            r"C:\Users\me\Documents\..\AppData\.\Local\mise",
         ] {
             assert!(is_below(Path::new(inside), root), "{inside}");
         }
@@ -71,6 +80,7 @@ mod tests {
             r"C:\Users\me\.local\share\mise",
             r"C:\Users\me\AppData\LocalLow\mise",
             r"C:\Users\me\AppData",
+            r"C:\Users\me\AppData\Local\..\..\mise",
         ] {
             assert!(!is_below(Path::new(outside), root), "{outside}");
         }
