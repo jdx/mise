@@ -153,6 +153,8 @@ assert_contains "cat '$dir/pull.log'" "updated mise from 1.0.0 to 2.0.0"
 assert_contains "cat ~/state-during-bootstrap" "reapply_pending"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "2.0.0"'
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    applied"
+# status says which mise the scheduled update replaced
+assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 2.0.0 (self-updated from 1.0.0)"
 # the new mise does not update again
 assert "tail -1 ~/mise-calls" "bootstrap --yes"
 
@@ -175,6 +177,8 @@ assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert "cat ~/self-update-calls" "self-update"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "3.0.0"'
+# a retried apply still says which mise the update replaced
+assert_contains "mise bootstrap pull status --dir '$dir'" "with mise 3.0.0 (self-updated from 2.0.0)"
 assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
 

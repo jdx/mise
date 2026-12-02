@@ -1463,7 +1463,12 @@ impl BootstrapPullRun {
             error,
         };
         let apply_started = pull::now_secs();
-        let version_before = bootstrap_mise_version(pin, pinned_exe);
+        // after a scheduled update, the mise it replaced: the pinned one is
+        // already the new mise, including when a failed apply is retried
+        let version_before = match &state.reapply_from {
+            Some(from) if state.reapply_pending.is_some() => Some(from.clone()),
+            _ => bootstrap_mise_version(pin, pinned_exe),
+        };
         let run_id = format!("{}-{}", std::process::id(), apply_nanos());
         let mut spawned = false;
         let applied = pull::check_out(paths, &commit).and_then(|()| {
