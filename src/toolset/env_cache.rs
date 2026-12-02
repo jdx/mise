@@ -15,7 +15,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
+use crate::env;
+use crate::env_diff::EnvMap;
 use crate::file;
+
+/// A hash of what the caller's environment held, or `None` if unset, for each variable a
+/// cache entry decides. A template or `default` can render the caller's own value, so an
+/// entry only applies to a caller holding the same ones.
+pub(crate) type CallerValues = BTreeMap<String, Option<String>>;
+
+/// PATH is left out: it is part of the cache key and rebuilt on every load.
+pub(crate) fn caller_values<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+    caller: &EnvMap,
+) -> CallerValues {
+    keys.into_iter()
+        .filter(|key| key.as_str() != env::PATH_KEY.as_str())
+        .map(|key| {
+            let value = caller
+                .get(key)
+                .map(|value| blake3::hash(value.as_bytes()).to_hex().to_string());
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+fn caller_values_match(saved: &CallerValues, caller: &EnvMap) -> bool {
+    caller_values(saved.keys(), caller) == *saved
+}
 
 fn get_encryption_key() -> Option<[u8; 32]> {
     std::env::var("__MISE_ENV_CACHE_KEY").ok().and_then(|s| {
@@ -105,6 +132,8 @@ pub struct CachedEnv {
     /// Keys whose value the tool-aware env (`tools = true`) leaves to the caller. Names only.
     #[serde(default)]
     pub caller_env_keys: BTreeSet<String>,
+    /// What the caller held for the variables above and in `env`
+    pub(crate) caller_values: CallerValues,
     /// Time when the cache was created
     pub created_at: u64,
     /// Files to watch for changes (from modules and _.source directives)
@@ -142,6 +171,8 @@ pub(crate) struct CachedNonToolEnv {
     /// Names only — caller-supplied values are never cached.
     #[serde(default)]
     pub caller_env_keys: BTreeSet<String>,
+    /// hashes of what the caller held for `env` and `caller_env_keys`
+    pub caller_values: CallerValues,
     /// Files to watch for changes (from modules and _.source directives)
     pub watch_files: Vec<PathBuf>,
     /// mtimes of watch files at cache creation time
@@ -287,6 +318,11 @@ impl CachedEnv {
             return Ok(None);
         }
 
+        if !caller_values_match(&cached.caller_values, &env::PRISTINE_ENV) {
+            debug!("env_cache: the caller environment changed");
+            return Ok(None);
+        }
+
         trace!("env_cache: loaded cache for key {}", cache_key);
         Ok(Some(cached))
     }
@@ -347,7 +383,7 @@ impl CachedNonToolEnv {
         let mut hasher = Hasher::new();
 
         // scope to non-tool env cache
-        hasher.update(b"non-tool-env");
+        hasher.update(b"non-tool-env-v2");
 
         // mise version
         hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -434,6 +470,11 @@ impl CachedNonToolEnv {
         if let Err(e) = validate_watch_files(&cached.watch_files, &cached.watch_file_mtimes) {
             debug!("env_cache: watch file validation failed: {}", e);
             let _ = file::remove_file(&cache_file);
+            return Ok(None);
+        }
+
+        if !caller_values_match(&cached.caller_values, &env::PRISTINE_ENV) {
+            debug!("env_cache: the caller environment changed");
             return Ok(None);
         }
 

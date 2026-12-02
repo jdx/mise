@@ -14,7 +14,7 @@ use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
 use crate::toolset::Toolset;
-use crate::toolset::env_cache::{CachedEnv, compute_settings_hash, get_file_mtime};
+use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
 use crate::{dirs, env, file, github, parallel, uv};
 
@@ -396,8 +396,9 @@ impl Toolset {
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
                 );
-            } else if let Err(e) =
-                self.save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+            } else if let Err(e) = self
+                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+                .await
             {
                 debug!("env_cache: failed to save: {}", e);
             }
@@ -461,8 +462,9 @@ impl Toolset {
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
                 );
-            } else if let Err(e) =
-                self.save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+            } else if let Err(e) = self
+                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+                .await
             {
                 debug!("env_cache: failed to save: {}", e);
             }
@@ -499,7 +501,7 @@ impl Toolset {
     }
 
     /// Save environment to cache with split paths
-    fn save_env_cache_split(
+    async fn save_env_cache_split(
         &self,
         config: &Arc<Config>,
         env: &EnvMap,
@@ -542,6 +544,17 @@ impl Toolset {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        // The non-tool env's caller keys count too: a `default` that yielded is not in
+        // `env`, and has to render once the caller drops its value.
+        let non_tool_results = config.env_results().await?;
+        let caller_values = caller_values(
+            env_without_path
+                .keys()
+                .chain(&env_results.caller_env_keys)
+                .chain(&non_tool_results.caller_env_keys),
+            &env::PRISTINE_ENV,
+        );
+
         let cached = CachedEnv {
             env: env_without_path,
             env_remove: env_results.env_remove.clone(),
@@ -550,6 +563,7 @@ impl Toolset {
             redactions: env_results.redactions.clone(),
             redaction_exclusions: env_results.redaction_exclusions.clone(),
             caller_env_keys: env_results.caller_env_keys.clone(),
+            caller_values,
             created_at: now,
             watch_files,
             watch_file_mtimes,

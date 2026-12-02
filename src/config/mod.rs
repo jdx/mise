@@ -44,7 +44,9 @@ use crate::task::{
 use crate::tera::{
     DryRunRender, contains_template_syntax, get_empty_tera, render_str, take_tera_accessed_files,
 };
-use crate::toolset::env_cache::{CachedNonToolEnv, compute_settings_hash, get_file_mtime};
+use crate::toolset::env_cache::{
+    CachedNonToolEnv, caller_values, compute_settings_hash, get_file_mtime,
+};
 use crate::toolset::{
     ResolveOptions, ResolvedToolOptions, ToolOptions, ToolRequest, ToolRequestSet,
     ToolRequestSetBuilder, ToolSource, ToolVersion, ToolVersionOptions, Toolset, install_state,
@@ -2033,6 +2035,10 @@ impl Config {
                 redactions: env_results.redactions.clone(),
                 redaction_exclusions: env_results.redaction_exclusions.clone(),
                 caller_env_keys: env_results.caller_env_keys.clone(),
+                caller_values: caller_values(
+                    env_results.env.keys().chain(&env_results.caller_env_keys),
+                    &env::PRISTINE_ENV,
+                ),
                 watch_files,
                 watch_file_mtimes,
                 created_at: now,
