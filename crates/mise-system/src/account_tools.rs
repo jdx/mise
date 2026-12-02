@@ -566,9 +566,27 @@ impl AccountCredentials {
 #[cfg(unix)]
 fn account_mise(request: &AccountToolsRequest) -> Result<std::path::PathBuf> {
     match &request.mise {
-        Some(mise) => Ok(mise.into()),
+        Some(mise) => {
+            refuse_setid(std::path::Path::new(mise))?;
+            Ok(mise.into())
+        }
         None => Ok(std::env::current_exe()?),
     }
+}
+
+/// A setuid or setgid executable would not run with only the account's privileges.
+#[cfg(unix)]
+fn refuse_setid(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.permissions().mode() & 0o6000 != 0
+    {
+        bail!(
+            "{} is setuid or setgid; the account's mise must run with only the account's privileges",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -746,6 +764,19 @@ env = { HOME = "/tmp" }"#,
         );
         // two config roots must agree on which mise the account runs
         assert!(!declared.same_installs(&default));
+        // a setuid or setgid mise is refused
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("mise");
+            std::fs::write(&bin, "").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o4755)).unwrap();
+            let setuid = request(&format!("mise = \"{}\"", bin.display())).unwrap();
+            let err = account_mise(&setuid).unwrap_err().to_string();
+            assert!(err.contains("setuid or setgid"), "{err}");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            account_mise(&setuid).unwrap();
+        }
         for mise in ["mise", "bin/mise", "~/bin/mise", ""] {
             let err = request(&format!("mise = \"{mise}\"")).unwrap_err();
             assert!(
