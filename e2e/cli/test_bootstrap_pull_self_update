@@ -54,6 +54,8 @@ case "\$1" in
     ;;
   *)
     echo "\$*" >>"\$HOME/mise-calls"
+    # what the run had saved when the bootstrap started
+    cp "$dir/state.json" "\$HOME/state-during-bootstrap" 2>/dev/null || true
     args=()
     for arg in "\$@"; do
       [[ \$arg == --self-update ]] || args+=("\$arg")
@@ -126,6 +128,8 @@ assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
 assert_contains "$bin --version" "2.0.0"
 assert_contains "cat '$dir/pull.log'" "updated mise from 1.0.0 to 2.0.0"
+# the pending re-apply was on disk before the bootstrap started
+assert_contains "cat ~/state-during-bootstrap" "reapply_pending"
 assert_contains "cat '$dir/last-applied.json'" '"mise_version": "2.0.0"'
 assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    applied"
 # the new mise does not update again
@@ -179,11 +183,13 @@ check_due
 rm ~/pull-out
 assert_fail "$pull_run" "updating mise failed"
 assert_contains "cat '$dir/state.json'" "reapply_pending"
-rm ~/probe-fail-5.0.0
+# the apply that follows records the version it could not read as unknown,
+# not as the pull runner's own
 assert_succeed "$pull_run"
 assert "cat ~/pull-out" "v1"
-assert_contains "cat '$dir/last-applied.json'" '"mise_version": "5.0.0"'
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "unknown"'
 assert_not_contains "cat '$dir/state.json'" "reapply_pending"
+rm ~/probe-fail-5.0.0
 
 # a failed update fails the run, is retried on the next one, then backs off
 touch ~/self-update-fail

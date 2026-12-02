@@ -1061,6 +1061,13 @@ impl BootstrapPullRun {
                     if !scheduled_self_update(pin, paths, state, &commit, log)? {
                         return Ok((Outcome::UpToDate, Some(commit)));
                     }
+                    // on disk before the bootstrap starts: a run stopped
+                    // during it must still leave the re-apply due
+                    state.save(paths).map_err(|error| RunFailure {
+                        outcome: Outcome::Failed,
+                        commit: Some(commit.clone()),
+                        error,
+                    })?;
                     log.line(&format!("mise was updated; applying {commit} again"));
                 } else {
                     log.line(&format!(
@@ -1155,13 +1162,14 @@ fn last_applied(
 }
 
 /// The version of the mise that ran the bootstrap: the pinned executable,
-/// which may be newer than this process, when the bootstrap ran it.
+/// which may be newer than this process, when the bootstrap ran it. A
+/// version that cannot be read is recorded as `unknown`, never as this
+/// process's version, which did not apply the commit.
 fn applied_mise_version(pin: &Pin, pinned_exe: bool) -> String {
-    let this = env!("CARGO_PKG_VERSION").to_string();
     if !pinned_exe {
-        return this;
+        return env!("CARGO_PKG_VERSION").to_string();
     }
-    version_of(&pin.mise_bin).unwrap_or(this)
+    version_of(&pin.mise_bin).unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// What `mise --version` reports for `bin`: its first word.
