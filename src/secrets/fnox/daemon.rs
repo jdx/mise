@@ -841,16 +841,16 @@ mod tests {
         async fn status_line_names_the_protocol() {
             let d = daemon(
                 Some(Response::Hello {
-                    protocol: 8,
-                    min_protocol: 8,
-                    fnox_version: "1.50.0".into(),
+                    protocol: 9,
+                    min_protocol: 9,
+                    fnox_version: "1.51.0".into(),
                     pid: 1,
                 }),
                 true,
             );
             assert_eq!(
                 d.source.daemon_line(&catalog(), LIMIT).await.unwrap(),
-                "daemon: running (protocol 8)"
+                "daemon: running (protocol 9)"
             );
             d.requests.join().unwrap();
         }
