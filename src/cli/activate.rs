@@ -8,7 +8,7 @@ use crate::shell::{
     ActivateOptions, ActivatePrelude, EXAMPLE_SHELL, Shell, ShellType, require_shell,
 };
 use crate::toolset::env_cache::CachedEnv;
-use crate::{dirs, env};
+use crate::{dirs, env, hook_env};
 use eyre::Result;
 
 /// Print the script to activate mise in an interactive shell
@@ -196,6 +196,12 @@ impl Activate {
         }
         flags.extend(forwarded_logging_flags(&env::ARGS.read().unwrap()));
         if let Some(prepend_path) = self.prepend_path(exe_dir) {
+            // Remember that this entry is ours so `mise deactivate` can remove
+            // it. A later re-activation finds it on PATH and keeps the record.
+            prelude.push(ActivatePrelude::Set(
+                hook_env::ACTIVATE_DIR_KEY.to_string(),
+                exe_dir.to_string_lossy().to_string(),
+            ));
             prelude.push(prepend_path);
         }
 

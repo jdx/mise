@@ -16,8 +16,8 @@ use base64::Engine;
 use eyre::{Result, WrapErr, eyre};
 
 use super::{
-    ZSTD_COMPRESSION_LEVEL, default_recipient_strings, load_all_identities, parse_recipient,
-    ssh_public_key_for_private,
+    NativeIdentity, ZSTD_COMPRESSION_LEVEL, default_recipient_strings, load_all_identities,
+    parse_recipient, ssh_public_key_for_private,
 };
 use crate::config::Settings;
 use crate::config::env_directive::{AgeFormat, EnvDirective, EnvDirectiveOptions};
@@ -47,8 +47,9 @@ pub async fn create_age_directive(
     writer.write_all(value.as_bytes())?;
     writer.finish()?;
 
-    // Determine format based on size and compression
-    let (encoded, format) = if encrypted.len() > COMPRESSION_THRESHOLD {
+    // Compress large values. Decide on the value, not the ciphertext: a
+    // post-quantum recipient stanza alone is over the threshold.
+    let (encoded, format) = if value.len() > COMPRESSION_THRESHOLD {
         let compressed = zstd::encode_all(&encrypted[..], ZSTD_COMPRESSION_LEVEL)?;
         let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&compressed);
         (encoded, Some(AgeFormat::Zstd))
@@ -195,14 +196,10 @@ pub async fn load_recipients_from_key_file(path: &Path) -> Result<Vec<Box<dyn Re
 
     let content = file::read_to_string(path)?;
 
-    // Parse age x25519 identities and convert to recipients
+    // Parse native age identities (x25519 and post-quantum) into recipients
     for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with("AGE-SECRET-KEY-")
-            && let Ok(identity) = line.parse::<age::x25519::Identity>()
-        {
-            let public_key = identity.to_public();
-            recipients.push(Box::new(public_key));
+        if let Some(identity) = NativeIdentity::parse(line) {
+            recipients.push(identity.to_recipient());
         }
     }
 
@@ -222,16 +219,15 @@ pub async fn load_ssh_recipient_from_path(path: &Path) -> Result<Box<dyn Recipie
 
     // Check if it's a public key
     if trimmed.starts_with("ssh-") {
-        match trimmed.parse::<age::ssh::Recipient>() {
-            Ok(r) => return Ok(Box::new(r)),
-            Err(e) => {
-                return Err(eyre!(
-                    "[experimental] Invalid SSH public key at {}: {:?}",
-                    path.display(),
-                    e
-                ));
-            }
-        }
+        let invalid = || {
+            format!(
+                "[experimental] Invalid SSH public key at {}",
+                path.display()
+            )
+        };
+        return parse_recipient(trimmed)
+            .wrap_err_with(invalid)?
+            .ok_or_else(|| eyre!(invalid()));
     }
 
     // Try to load as private key and derive public
@@ -251,70 +247,70 @@ pub async fn load_ssh_recipient_from_path(path: &Path) -> Result<Box<dyn Recipie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use age::secrecy::ExposeSecret;
+
+    /// A classic key, parsed rather than generated: age 0.13 deprecates
+    /// generating them, but mise still decrypts values encrypted to them.
+    const X25519_KEY: &str =
+        "AGE-SECRET-KEY-1F9KKUD7Z3YM3T3MNTS8WF9Z80K9JPVLKW7N2UL365R3JQVKN4G9SAV3NYZ";
+
+    fn pq_key() -> String {
+        age::pq::Identity::generate()
+            .to_string()
+            .expose_secret()
+            .to_string()
+    }
+
+    /// Encrypts `plaintext` to the public key of `secret_key`, decrypts it
+    /// with `secret_key` as `MISE_AGE_KEY`, and returns the format used.
+    async fn round_trip(secret_key: &str, plaintext: &str) -> Result<Option<AgeFormat>> {
+        let identity = NativeIdentity::parse(secret_key).expect("a native age secret key");
+        let recipients = vec![identity.to_recipient()];
+        let directive =
+            create_age_directive("TEST_VAR".to_string(), plaintext, &recipients).await?;
+        let EnvDirective::Age { value, format, .. } = directive else {
+            panic!("Expected Age directive");
+        };
+        let mut environment = crate::test::EnvVarGuard::new();
+        environment.set("MISE_AGE_KEY", secret_key);
+        let decrypted = decrypt_age_directive(&EnvDirective::Age {
+            key: "TEST_VAR".to_string(),
+            value,
+            format: format.clone(),
+            options: Default::default(),
+        })
+        .await?;
+        assert_eq!(decrypted, plaintext);
+        Ok(format)
+    }
 
     #[tokio::test]
     async fn test_age_x25519_round_trip_small() -> Result<()> {
-        let key = age::x25519::Identity::generate();
-        let recipient = key.to_public();
-
         // Small value should not be compressed
-        let plaintext = "secret value";
-        let recipients: Vec<Box<dyn Recipient + Send>> = vec![Box::new(recipient)];
-        let directive =
-            create_age_directive("TEST_VAR".to_string(), plaintext, &recipients).await?;
-
-        if let EnvDirective::Age { value, format, .. } = directive {
-            // Small value should not be compressed (format should be None/Raw)
-            assert!(format.is_none() || matches!(format, Some(AgeFormat::Raw)));
-
-            use age::secrecy::ExposeSecret;
-            let mut environment = crate::test::EnvVarGuard::new();
-            environment.set("MISE_AGE_KEY", key.to_string().expose_secret());
-            let decrypted = decrypt_age_directive(&EnvDirective::Age {
-                key: "TEST_VAR".to_string(),
-                value,
-                format,
-                options: Default::default(),
-            })
-            .await?;
-
-            assert_eq!(decrypted, plaintext);
-        } else {
-            panic!("Expected Age directive");
-        }
+        let format = round_trip(X25519_KEY, "secret value").await?;
+        assert!(format.is_none() || matches!(format, Some(AgeFormat::Raw)));
         Ok(())
     }
 
     #[tokio::test]
     async fn test_age_x25519_round_trip_large() -> Result<()> {
-        let key = age::x25519::Identity::generate();
-        let recipient = key.to_public();
-
         // Large value should be compressed (>1KB)
-        let plaintext = "x".repeat(2000);
-        let recipients: Vec<Box<dyn Recipient + Send>> = vec![Box::new(recipient)];
-        let directive =
-            create_age_directive("TEST_VAR".to_string(), &plaintext, &recipients).await?;
+        let format = round_trip(X25519_KEY, &"x".repeat(2000)).await?;
+        assert_eq!(format, Some(AgeFormat::Zstd));
+        Ok(())
+    }
 
-        if let EnvDirective::Age { value, format, .. } = directive {
-            // Large value should be compressed
-            assert_eq!(format, Some(AgeFormat::Zstd));
+    #[tokio::test]
+    async fn test_age_pq_round_trip_small() -> Result<()> {
+        let format = round_trip(&pq_key(), "secret value").await?;
+        assert!(format.is_none() || matches!(format, Some(AgeFormat::Raw)));
+        Ok(())
+    }
 
-            use age::secrecy::ExposeSecret;
-            let mut environment = crate::test::EnvVarGuard::new();
-            environment.set("MISE_AGE_KEY", key.to_string().expose_secret());
-            let decrypted = decrypt_age_directive(&EnvDirective::Age {
-                key: "TEST_VAR".to_string(),
-                value,
-                format,
-                options: Default::default(),
-            })
-            .await?;
-
-            assert_eq!(decrypted, plaintext);
-        } else {
-            panic!("Expected Age directive");
-        }
+    #[tokio::test]
+    async fn test_age_pq_round_trip_large() -> Result<()> {
+        let format = round_trip(&pq_key(), &"x".repeat(2000)).await?;
+        assert_eq!(format, Some(AgeFormat::Zstd));
         Ok(())
     }
 }

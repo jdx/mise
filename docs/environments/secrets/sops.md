@@ -26,9 +26,14 @@ Reuse an existing age identity, or create one:
 
 ```sh
 mkdir -p ~/.config/mise
-mise exec -- age-keygen -o ~/.config/mise/age.txt
+mise exec -- age-keygen -pq=false -o ~/.config/mise/age.txt
 # Public key: age1...
 ```
+
+`-pq=false` makes a classic X25519 key, the kind mise's built-in decryption
+reads. Since age 1.4, `age-keygen` makes post-quantum keys (`age1pq1...`) by
+default; to use one, decrypt with the `sops` CLI (see
+[Choose a decryption method](#choose-a-decryption-method)).
 
 Keep `age.txt` outside the repository.
 
@@ -87,6 +92,11 @@ strict mode reports `sops command not found`.
 
 The `sops` CLI cannot read TOML. With `sops.rops = false`, use `.env.json` or
 `.env.yaml`; an encrypted `.env.toml` fails with an error.
+
+The built-in decryption reads only classic X25519 age recipients (`age1...`). A
+file encrypted to a post-quantum recipient (`age1pq1...`, what `age-keygen`
+makes since age 1.4) fails with an error that names it; set `sops.rops = false`
+to decrypt it with the `sops` CLI.
 
 By default, mise stops with an error when it cannot decrypt a file, for example
 when no key is found, the key is wrong, or the `sops` CLI is missing. Set

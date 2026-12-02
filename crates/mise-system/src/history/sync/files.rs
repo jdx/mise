@@ -526,7 +526,7 @@ mod tests {
             1
         );
 
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let recipients: Vec<Box<dyn age::Recipient + Send>> = vec![Box::new(key.to_public())];
         let encrypted = repo
             .hash_blob(&encode("home/secret", "100644", b"plain", "test", &recipients).unwrap())
@@ -570,7 +570,7 @@ mod tests {
     fn encrypted_tip_does_not_hide_plaintext_in_ancestry_or_merge_parents() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = HistoryRepo::open_or_init_in(tmp.path()).unwrap().unwrap();
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let recipients: Vec<Box<dyn age::Recipient + Send>> = vec![Box::new(key.to_public())];
         let path = "home/secret";
         let plain = repo.hash_blob(b"private").unwrap();
@@ -645,7 +645,7 @@ mod tests {
         use age::secrecy::ExposeSecret;
         let tmp = tempfile::tempdir().unwrap();
         let repo = HistoryRepo::open_or_init_in(tmp.path()).unwrap().unwrap();
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let mut environment = mise_util::testing::EnvVarGuard::new();
         environment.set("MISE_AGE_KEY", key.to_string().expose_secret());
         let recipients: Vec<Box<dyn age::Recipient + Send>> = vec![Box::new(key.to_public())];
@@ -690,7 +690,7 @@ mod tests {
         use age::secrecy::ExposeSecret;
         let tmp = tempfile::tempdir().unwrap();
         let repo = HistoryRepo::open_or_init_in(tmp.path()).unwrap().unwrap();
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let mut environment = mise_util::testing::EnvVarGuard::new();
         environment.set("MISE_AGE_KEY", key.to_string().expose_secret());
         let outer = Envelope {
@@ -711,7 +711,7 @@ mod tests {
 
         // and one this machine's key does not open is
         let other: Vec<Box<dyn age::Recipient + Send>> =
-            vec![Box::new(age::x25519::Identity::generate().to_public())];
+            vec![Box::new(age::pq::Identity::generate().to_public())];
         let sealed = repo
             .hash_blob(
                 &encode(
