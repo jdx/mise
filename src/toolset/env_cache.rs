@@ -102,6 +102,9 @@ pub struct CachedEnv {
     /// Keys excluded from `redactions`
     #[serde(default)]
     pub redaction_exclusions: BTreeSet<String>,
+    /// Keys whose value the tool-aware env (`tools = true`) leaves to the caller. Names only.
+    #[serde(default)]
+    pub caller_env_keys: BTreeSet<String>,
     /// Time when the cache was created
     pub created_at: u64,
     /// Files to watch for changes (from modules and _.source directives)
@@ -168,7 +171,7 @@ impl CachedEnv {
         let mut hasher = Hasher::new();
 
         // Bump when CachedEnv gains fields whose absence changes behavior.
-        hasher.update(b"env-cache-v2");
+        hasher.update(b"env-cache-v3");
 
         // mise version
         hasher.update(env!("CARGO_PKG_VERSION").as_bytes());

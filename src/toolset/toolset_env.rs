@@ -119,7 +119,11 @@ impl Toolset {
     /// forward.
     pub async fn managed_path_entries(&self, config: &Arc<Config>) -> Result<Vec<PathBuf>> {
         // The cache-aware lookup `mise env` uses, so the two cannot disagree.
-        let (_, _, user_paths, tool_paths, _) = self.env_with_path_and_split(config).await?;
+        let SplitEnv {
+            user_paths,
+            tool_paths,
+            ..
+        } = self.env_with_path_and_split(config).await?;
         Ok(self
             .child_path_env(user_paths.into_iter().chain(tool_paths))
             .managed_entries())
@@ -227,6 +231,22 @@ impl Toolset {
         env.extend(self.env_with_path_without_tools(config).await?);
         Ok(env)
     }
+}
+
+/// What `Toolset::env_with_path_and_split` builds
+pub struct SplitEnv {
+    /// the mise env, with PATH
+    pub env: EnvMap,
+    /// the keys env directives unset
+    pub env_remove: BTreeSet<String>,
+    /// keys a `tools = true` directive leaves to the caller's value
+    pub caller_env_keys: BTreeSet<String>,
+    /// `_.path` and other config-provided directories
+    pub user_paths: Vec<PathBuf>,
+    /// tool bin directories
+    pub tool_paths: Vec<PathBuf>,
+    /// files whose changes invalidate this env
+    pub watch_files: Vec<PathBuf>,
 }
 
 /// What `Toolset::task_base_env` builds for a task of another monorepo project.
@@ -397,16 +417,7 @@ impl Toolset {
     /// Get environment with split paths (user_paths and tool_paths separate)
     /// This method uses the env cache when available and returns paths separately
     /// for proper handling in hook_env.
-    pub async fn env_with_path_and_split(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<(
-        EnvMap,
-        BTreeSet<String>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-    )> {
+    pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
         if CachedEnv::is_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
@@ -420,13 +431,14 @@ impl Toolset {
             }
             env.insert(PATH_KEY.to_string(), path_env.to_string());
             github::oauth::inject_token_env(&mut env);
-            return Ok((
+            return Ok(SplitEnv {
                 env,
-                cached.env_remove,
-                cached.user_paths,
-                cached.tool_paths,
-                cached.watch_files,
-            ));
+                env_remove: cached.env_remove,
+                caller_env_keys: cached.caller_env_keys,
+                user_paths: cached.user_paths,
+                tool_paths: cached.tool_paths,
+                watch_files: cached.watch_files,
+            });
         }
 
         // Compute fresh
@@ -460,13 +472,14 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok((
+        Ok(SplitEnv {
             env,
-            env_results.env_remove,
+            env_remove: env_results.env_remove,
+            caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
-            env_results.watch_files,
-        ))
+            watch_files: env_results.watch_files,
+        })
     }
 
     /// Try to load environment from cache (returns full CachedEnv)
@@ -536,6 +549,7 @@ impl Toolset {
             tool_paths: tool_paths.to_vec(),
             redactions: env_results.redactions.clone(),
             redaction_exclusions: env_results.redaction_exclusions.clone(),
+            caller_env_keys: env_results.caller_env_keys.clone(),
             created_at: now,
             watch_files,
             watch_file_mtimes,

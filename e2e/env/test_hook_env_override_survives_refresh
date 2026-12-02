@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# A refresh reverts what the last prompt set. A variable that takes the user's runtime value
+# as it is (a get_env template, a default or required directive) must not be left unset.
+# https://github.com/jdx/mise/discussions/12389
+set -euo pipefail
+
+write_config() {
+  cat >mise.toml <<'TOML'
+[env]
+PLAIN = "plain-default"
+TMPL = '{{ get_env(name="TMPL", default="tmpl-default") }}'
+DEFAULT = { default = "default-default" }
+REQUIRED = { required = true }
+TOOLS_DEFAULT = { default = "tools-default", tools = true }
+TOML
+}
+
+show() {
+  printf '%s|%s|%s|%s|%s' "${PLAIN-unset}" "${TMPL-unset}" "${DEFAULT-unset}" \
+    "${REQUIRED-unset}" "${TOOLS_DEFAULT-unset}"
+}
+
+export REQUIRED=initial
+write_config
+export -f show
+eval "$(mise activate bash)"
+
+for env_cache in 0 1; do
+  export MISE_ENV_CACHE="$env_cache"
+  unset TMPL DEFAULT TOOLS_DEFAULT
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|tmpl-default|default-default|initial|tools-default"
+
+  export PLAIN=over TMPL=over DEFAULT=over REQUIRED=over TOOLS_DEFAULT=over
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|over|over|over|over"
+
+  # and the values stay on later refreshes, including one after a config change
+  echo "# changed" >>mise.toml
+  eval "$(mise hook-env -s bash --force)"
+  assert "show" "plain-default|over|over|over|over"
+  export REQUIRED=initial
+  write_config
+done
