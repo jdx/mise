@@ -38,6 +38,9 @@ const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
 /// Errors kept in the state file are cut to this many bytes.
 const MAX_ERROR_BYTES: usize = 4096;
+/// How often a pin with `self_update` checks for a new mise release when it
+/// names no interval of its own.
+pub const DEFAULT_SELF_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The directory pull mode uses when [`DIR_ENV`] is not set.
 pub fn default_dir() -> PathBuf {
@@ -118,6 +121,12 @@ pub struct Pin {
     /// (`mise bootstrap --self-update`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub self_update: bool,
+    /// With `self_update`, how often a run that has no new commit to apply
+    /// checks for a new mise release, and applies the current commit again
+    /// with it. 0 checks only with an apply. Unset, as in a pin written
+    /// before this existed, is [`DEFAULT_SELF_UPDATE_INTERVAL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_update_interval_secs: Option<u64>,
     /// SHA-256 of the allowed signers, which live in
     /// `allowed_signers.<digest>` beside the pin. Naming the file by its
     /// content makes the pin and its signers one atomic change: replacing
@@ -138,6 +147,19 @@ impl Pin {
 
     pub fn interval(&self) -> Duration {
         Duration::from_secs(self.interval_secs.max(1))
+    }
+
+    /// How often a run with no new commit checks for a new mise release, or
+    /// `None` when only an apply updates mise, or nothing does.
+    pub fn self_update_interval(&self) -> Option<Duration> {
+        if !self.self_update {
+            return None;
+        }
+        match self.self_update_interval_secs {
+            None => Some(DEFAULT_SELF_UPDATE_INTERVAL),
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+        }
     }
 
     pub fn load(paths: &Paths) -> Result<Self> {
@@ -165,6 +187,15 @@ impl Pin {
         }
         if self.interval_secs < 60 {
             bail!("the interval must be at least one minute");
+        }
+        match self.self_update_interval_secs {
+            Some(_) if !self.self_update => {
+                bail!("a self-update interval needs self-update");
+            }
+            Some(secs) if secs != 0 && secs < 60 => {
+                bail!("the self-update interval must be 0 or at least one minute");
+            }
+            _ => {}
         }
         if !self.mise_bin.is_absolute() {
             bail!("the mise executable must be an absolute path");
@@ -353,6 +384,10 @@ pub struct State {
     /// Unix seconds before which `failed_commit` is not tried again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
+    /// Unix seconds of the last successful check for a new mise release,
+    /// with an apply or on the pin's self-update interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_update_checked_at: Option<u64>,
 }
 
 impl State {
@@ -368,6 +403,58 @@ impl State {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         write_file(&paths.state(), serde_json::to_string_pretty(self)?, 0o644)
     }
+
+    /// Records that applying `commit`, or updating mise for it, failed: the
+    /// commit is retried on the next run, then after a growing [`backoff`].
+    pub fn record_failure(&mut self, commit: &str, interval: Duration, now: u64) {
+        self.failures = if self.failed_commit.as_deref() == Some(commit) {
+            self.failures.saturating_add(1)
+        } else {
+            1
+        };
+        self.failed_commit = Some(commit.to_string());
+        self.retry_after = Some(now + backoff(self.failures, interval).as_secs());
+    }
+
+    /// Whether a run whose ref still names the applied `commit` checks for a
+    /// new mise release now.
+    pub fn self_update_check(&self, pin: &Pin, commit: &str, now: u64) -> SelfUpdateCheck {
+        let Some(every) = pin.self_update_interval() else {
+            return SelfUpdateCheck::Off;
+        };
+        // a failed update backs off like a failed apply of the commit
+        if self.failed_commit.as_deref() == Some(commit)
+            && let Some(until) = self.retry_after
+        {
+            return if now < until {
+                SelfUpdateCheck::BackOff { until }
+            } else {
+                SelfUpdateCheck::Due
+            };
+        }
+        // a timer that fires a little early still checks on time
+        let slack = pin.interval().as_secs() / 10;
+        match self.self_update_checked_at {
+            Some(at) if now.saturating_add(slack) < at.saturating_add(every.as_secs()) => {
+                SelfUpdateCheck::NotDue
+            }
+            _ => SelfUpdateCheck::Due,
+        }
+    }
+}
+
+/// What a run with nothing new to apply does about updating mise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfUpdateCheck {
+    /// The pin does not update mise between applies.
+    Off,
+    /// The last check was recent enough.
+    NotDue,
+    /// The last update failed and its retry is not due yet.
+    BackOff {
+        until: u64,
+    },
+    Due,
 }
 
 /// The record of the commit pull mode last applied cleanly, in
@@ -1798,6 +1885,7 @@ mod tests {
             mise_bin: "/usr/local/bin/mise".into(),
             user: None,
             self_update: false,
+            self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
         };
         assert_eq!(pin("main").full_ref(), "refs/heads/main");
@@ -1830,6 +1918,7 @@ mod tests {
             mise_bin: std::env::current_exe().unwrap(),
             user: Some("admin".into()),
             self_update: true,
+            self_update_interval_secs: Some(3600),
             allowed_signers_sha256: signers_digest("x"),
         };
         let text = toml::to_string(&pin).unwrap();
@@ -1858,6 +1947,99 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((old.user, old.self_update), (None, false));
+        // and so does one written with `self_update` but before its interval
+        let old: Pin = toml::from_str(&format!(
+            "repository = \"{PINNED}\"\nref = \"main\"\ninterval_secs = 1800\nmise_bin = \"/usr/local/bin/mise\"\nself_update = true\nallowed_signers_sha256 = \"{}\"\n",
+            signers_digest("x")
+        ))
+        .unwrap();
+        assert_eq!(
+            old.self_update_interval(),
+            Some(DEFAULT_SELF_UPDATE_INTERVAL)
+        );
+    }
+
+    fn self_update_pin(interval_secs: Option<u64>) -> Pin {
+        Pin {
+            repository: PINNED.into(),
+            git_ref: "main".into(),
+            env: None,
+            interval_secs: 1800,
+            mise_bin: std::env::current_exe().unwrap(),
+            user: None,
+            self_update: true,
+            self_update_interval_secs: interval_secs,
+            allowed_signers_sha256: signers_digest("x"),
+        }
+    }
+
+    #[test]
+    fn the_self_update_interval_needs_self_update_and_a_minute() {
+        let pin = self_update_pin(Some(0));
+        pin.validate().unwrap();
+        assert_eq!(pin.self_update_interval(), None);
+        assert_eq!(
+            self_update_pin(Some(3600)).self_update_interval(),
+            Some(Duration::from_secs(3600))
+        );
+        assert!(self_update_pin(Some(30)).validate().is_err());
+        let mut off = self_update_pin(Some(3600));
+        off.self_update = false;
+        assert!(off.validate().is_err());
+        off.self_update_interval_secs = None;
+        off.validate().unwrap();
+        assert_eq!(off.self_update_interval(), None);
+    }
+
+    #[test]
+    fn self_update_checks_on_the_interval_and_backs_off_after_a_failure() {
+        let pin = self_update_pin(Some(86400));
+        let now = 1_000_000;
+        let mut state = State {
+            good_commit: Some("c1".into()),
+            ..State::default()
+        };
+        // never checked
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now),
+            SelfUpdateCheck::Due
+        );
+        state.self_update_checked_at = Some(now);
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now + 3600),
+            SelfUpdateCheck::NotDue
+        );
+        // a run a little early, within a tenth of the run interval, is due
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now + 86400 - 60),
+            SelfUpdateCheck::Due
+        );
+        assert_eq!(
+            state.self_update_check(&self_update_pin(Some(0)), "c1", now + 86400 * 2),
+            SelfUpdateCheck::Off
+        );
+
+        // the first failure retries on the next run, the second backs off
+        state.record_failure("c1", pin.interval(), now);
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now),
+            SelfUpdateCheck::Due
+        );
+        state.record_failure("c1", pin.interval(), now);
+        let until = state.retry_after.unwrap();
+        assert!(until > now);
+        assert_eq!(state.failures, 2);
+        assert_eq!(
+            state.self_update_check(&pin, "c1", now + 60),
+            SelfUpdateCheck::BackOff { until }
+        );
+        assert_eq!(
+            state.self_update_check(&pin, "c1", until),
+            SelfUpdateCheck::Due
+        );
+        // a failure of another commit counts from one
+        state.record_failure("c2", pin.interval(), now);
+        assert_eq!(state.failures, 1);
     }
 
     #[cfg(unix)]
@@ -1891,6 +2073,7 @@ mod tests {
             mise_bin: "/usr/local/bin/mise".into(),
             user: None,
             self_update: false,
+            self_update_interval_secs: None,
             allowed_signers_sha256: signers_digest("x"),
         };
         let paths = Paths::new("/var/lib/mise/bootstrap-pull".into());

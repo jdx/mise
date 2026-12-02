@@ -44,9 +44,12 @@ head. Different `--env` values apply the current commit again.
 - **`--user <NAME>`** — The account the bootstrap acts for, such as the one that owns Homebrew
 
   The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself.
-- **`--self-update`** — Update the mise executable to the newest release before each apply
+- **`--self-update`** — Keep the mise executable at the newest release
 
-  Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. A failed update fails the apply, which is retried like any other failure.
+  Runs the bootstrap with `--self-update`, which installs the newest signed mise release over the executable the service runs, then applies the commit with it. Runs with no new commit also check for a new release every `--self-update-interval`, and apply the current commit again with a mise they installed. A failed update fails the run, which is retried like a failed apply.
+- **`--self-update-interval <DURATION>`** — How often `--self-update` checks for a new release without a new commit
+
+  Such as `12h` or `7d`; the default is `1d`. When a run installs a new release, it applies the current commit again with it. `0` updates mise only when a new commit applies.
 - **`--dir <DIR>`** — Directory for the pin, state, log and checkout
 
   Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.

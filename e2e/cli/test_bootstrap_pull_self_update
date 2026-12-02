@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+
+# Pull mode's self-update: an apply updates mise first, and a run with no new
+# commit checks for a new release on the pin's interval and applies the
+# current commit again with a mise it installed. A stand-in for the pinned
+# mise fakes the release, so nothing is downloaded.
+
+if ! command -v ssh-keygen >/dev/null; then
+  echo "skipping: ssh-keygen is not installed"
+  exit 0
+fi
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: pull mode's non-root test cannot run as root"
+  exit 0
+fi
+
+repo="$PWD/fleet"
+keys="$PWD/keys"
+dir="$PWD/pull"
+bin="$PWD/bin/mise"
+mkdir -p "$keys" "$PWD/bin"
+ssh-keygen -q -t ed25519 -N '' -C ops -f "$keys/ops"
+echo "ops@example.com namespaces=\"git\" $(cat "$keys/ops.pub")" >"$keys/allowed_signers"
+
+# the pinned mise: reports its version, "updates" itself to the version in
+# ~/next-version, and runs every other command with the real mise, without
+# --self-update
+cat <<EOF >"$bin"
+#!/usr/bin/env bash
+version=1.0.0
+case "\$1" in
+  --version) echo "\$version test (fake)" ;;
+  self-update)
+    echo self-update >>"\$HOME/self-update-calls"
+    if [[ -e "\$HOME/self-update-fail" ]]; then
+      echo "no release for you" >&2
+      exit 1
+    fi
+    if [[ -f "\$HOME/next-version" && \$(cat "\$HOME/next-version") != "\$version" ]]; then
+      sed "s/^version=.*/version=\$(cat "\$HOME/next-version")/" "\$0" >"\$0.tmp"
+      chmod +x "\$0.tmp"
+      mv "\$0.tmp" "\$0"
+      echo "Updated mise"
+    else
+      echo "mise is already up to date"
+    fi
+    ;;
+  *)
+    echo "\$*" >>"\$HOME/mise-calls"
+    args=()
+    for arg in "\$@"; do
+      [[ \$arg == --self-update ]] || args+=("\$arg")
+    done
+    exec "$(command -v mise)" "\${args[@]}"
+    ;;
+esac
+EOF
+chmod +x "$bin"
+
+git init -q -b main "$repo"
+git -C "$repo" config user.email ops@example.com
+git -C "$repo" config user.name "mise test"
+git -C "$repo" config gpg.format ssh
+# shellcheck disable=SC2016 # expanded by the bootstrap task, not here
+cat <<'EOF' >"$repo/mise.toml"
+[tasks.bootstrap]
+run = 'echo v1 > "$HOME/pull-out"'
+EOF
+git -C "$repo" add .
+git -C "$repo" -c user.signingkey="$keys/ops" commit -qS -m v1
+
+install="mise bootstrap pull install --repo '$repo' --allowed-signers '$keys/allowed_signers' --dir '$dir' --no-service --mise-bin '$bin'"
+pull_run="mise bootstrap pull run --dir '$dir'"
+# makes the next run's check for a new release due
+check_due() {
+  perl -pi -e 's/"self_update_checked_at": \d+/"self_update_checked_at": 1/' "$dir/state.json"
+}
+
+assert_fail "$install --self-update-interval 1d" "--self-update-interval needs --self-update"
+assert_fail "$install --self-update --self-update-interval 5s" "0 or at least one minute"
+
+# --self-update checks daily unless told otherwise
+assert_succeed "$install --self-update"
+assert_contains "cat '$dir/pull.toml'" "self_update = true"
+assert_contains "cat '$dir/pull.toml'" "self_update_interval_secs = 86400"
+assert_contains "mise bootstrap pull status --dir '$dir'" "self-update: with each apply, and every 24h"
+
+# a new commit applies with `mise bootstrap --self-update`, which counts as a
+# check
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "tail -1 ~/mise-calls" "bootstrap --yes --self-update"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "1.0.0"'
+assert_contains "mise bootstrap pull status --dir '$dir'" "last checked at"
+
+# so the next run, with nothing new, does not check again
+rm ~/pull-out
+assert_succeed "$pull_run"
+assert_fail "test -e ~/self-update-calls"
+assert_fail "test -e ~/pull-out"
+
+# once the interval has passed, a run checks; with no new release it changes
+# nothing
+check_due
+assert_succeed "$pull_run"
+assert "cat ~/self-update-calls" "self-update"
+assert_fail "test -e ~/pull-out"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    up to date"
+
+# with a new release, it applies the current commit again with the new mise
+echo 2.0.0 >~/next-version
+check_due
+assert_succeed "$pull_run"
+assert "cat ~/pull-out" "v1"
+assert_contains "$bin --version" "2.0.0"
+assert_contains "cat '$dir/pull.log'" "updated mise from 1.0.0 to 2.0.0"
+assert_contains "cat '$dir/last-applied.json'" '"mise_version": "2.0.0"'
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    applied"
+# the new mise does not update again
+assert "tail -1 ~/mise-calls" "bootstrap --yes"
+
+# a failed update fails the run, is retried on the next one, then backs off
+touch ~/self-update-fail
+check_due
+rm ~/pull-out
+assert_fail "$pull_run" "updating mise failed"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  failed"
+assert_fail "$pull_run" "updating mise failed"
+assert_succeed "$pull_run"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last run:    backing off"
+assert_contains "cat '$dir/pull.log'" "updating mise failed 2 time(s)"
+assert_fail "test -e ~/pull-out"
+# --force applies, and updates, at once
+rm ~/self-update-fail
+assert_succeed "mise bootstrap pull run --dir '$dir' --force"
+assert "cat ~/pull-out" "v1"
+assert_contains "mise bootstrap pull status --dir '$dir'" "last error:  none"
+
+# an interval of 0 updates mise only with an apply
+assert_succeed "$install --self-update --self-update-interval 0"
+assert_contains "cat '$dir/pull.toml'" "self_update_interval_secs = 0"
+assert_contains "mise bootstrap pull status --dir '$dir'" "self-update: with each apply;"
+rm ~/self-update-calls
+check_due
+assert_succeed "$pull_run"
+assert_fail "test -e ~/self-update-calls"
+
+# without --self-update, neither is pinned
+assert_succeed "$install"
+assert_not_contains "cat '$dir/pull.toml'" "self_update ="
+assert_not_contains "cat '$dir/pull.toml'" "self_update_interval_secs"

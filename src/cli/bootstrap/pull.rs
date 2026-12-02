@@ -112,14 +112,24 @@ struct BootstrapPullInstall {
     #[usage(long, value_name = "NAME")]
     user: Option<String>,
 
-    /// Update the mise executable to the newest release before each apply
+    /// Keep the mise executable at the newest release
     ///
     /// Runs the bootstrap with `--self-update`, which installs the newest
     /// signed mise release over the executable the service runs, then
-    /// applies the commit with it. A failed update fails the apply, which
-    /// is retried like any other failure.
+    /// applies the commit with it. Runs with no new commit also check for a
+    /// new release every `--self-update-interval`, and apply the current
+    /// commit again with a mise they installed. A failed update fails the
+    /// run, which is retried like a failed apply.
     #[usage(long)]
     self_update: bool,
+
+    /// How often `--self-update` checks for a new release without a new commit
+    ///
+    /// Such as `12h` or `7d`; the default is `1d`. When a run installs a new
+    /// release, it applies the current commit again with it. `0` updates mise
+    /// only when a new commit applies.
+    #[usage(long, value_name = "DURATION")]
+    self_update_interval: Option<String>,
 
     /// Directory for the pin, state, log and checkout
     ///
@@ -239,6 +249,16 @@ impl BootstrapPullInstall {
         };
         let mise_bin = dunce::canonicalize(&mise_bin)
             .wrap_err_with(|| format!("finding {}", mise_bin.display()))?;
+        let self_update_interval = match &self.self_update_interval {
+            Some(_) if !self.self_update => bail!("--self-update-interval needs --self-update"),
+            Some(value) => Some(
+                mise_util::duration::parse_duration(value)
+                    .wrap_err_with(|| format!("--self-update-interval {value:?}"))?
+                    .as_secs(),
+            ),
+            None if self.self_update => Some(pull::DEFAULT_SELF_UPDATE_INTERVAL.as_secs()),
+            None => None,
+        };
         let signers = std::fs::read_to_string(&self.allowed_signers)
             .wrap_err_with(|| format!("reading {}", self.allowed_signers.display()))?;
         let entries = pull::validate_allowed_signers(&signers)
@@ -251,6 +271,7 @@ impl BootstrapPullInstall {
             mise_bin,
             user: self.user.clone(),
             self_update: self.self_update,
+            self_update_interval_secs: self_update_interval,
             allowed_signers_sha256: pull::signers_digest(&signers),
         };
         pin.validate()?;
@@ -997,10 +1018,32 @@ impl BootstrapPullRun {
                 _ => decide(true),
             };
         }
+        // whether the bootstrap updates mise first: an apply of a new commit
+        // does, an apply after a scheduled update already did
+        let mut self_update = pin.self_update;
         let principal = match decision {
             Decision::UpToDate => {
                 repair_last_applied(paths, state, &commit).map_err(rejected)?;
-                return Ok((Outcome::UpToDate, Some(commit)));
+                // verified now, as for `--force`: the signers may have changed
+                // since the commit applied
+                let reapply = decide(true);
+                if let Some(outcome) = scheduled_self_update(pin, paths, state, &commit, log)? {
+                    return Ok((outcome, Some(commit)));
+                }
+                // the new mise applies the current commit again, so config
+                // that needs it takes effect without a new commit
+                let principal = match reapply {
+                    Decision::Apply { principal } => principal,
+                    Decision::Reject(reason) => {
+                        return Err(rejected(eyre!("{commit}: {reason}")));
+                    }
+                    Decision::UpToDate | Decision::BackOff { .. } => {
+                        unreachable!("a forced decision applies or rejects")
+                    }
+                };
+                log.line(&format!("mise was updated; applying {commit} again"));
+                self_update = false;
+                principal
             }
             Decision::BackOff { until } => {
                 log.line(&format!(
@@ -1019,17 +1062,11 @@ impl BootstrapPullRun {
             commit: Some(commit.clone()),
             error,
         };
-        let applied = pull::check_out(paths, &commit).and_then(|()| run_bootstrap(pin, paths, log));
+        let applied = pull::check_out(paths, &commit)
+            .and_then(|()| run_bootstrap(pin, paths, log, self_update));
         if let Err(error) = applied {
-            state.failures = if state.failed_commit.as_deref() == Some(commit.as_str()) {
-                state.failures.saturating_add(1)
-            } else {
-                1
-            };
-            state.failed_commit = Some(commit.clone());
             // counted from when the bootstrap stopped, not from when the run began
-            state.retry_after =
-                Some(pull::now_secs() + pull::backoff(state.failures, pin.interval()).as_secs());
+            state.record_failure(&commit, pin.interval(), pull::now_secs());
             // the files on disk stay those of the last good commit
             if let Some(good) = state.good_commit.clone()
                 && let Err(err) = pull::check_out(paths, &good)
@@ -1047,7 +1084,16 @@ impl BootstrapPullRun {
         state.failures = 0;
         state.retry_after = None;
         state.last_error = None;
-        let record = last_applied(pin, &commit, principal, pull::rfc3339(pull::now_secs()));
+        if self_update {
+            state.self_update_checked_at = Some(pull::now_secs());
+        }
+        let record = last_applied(
+            pin,
+            &commit,
+            principal,
+            pull::rfc3339(pull::now_secs()),
+            applied_mise_version(pin),
+        );
         // kept first, so a run after a failed write can still repair it
         state.good_record = Some(record.clone());
         record.save(paths).map_err(failed)?;
@@ -1055,7 +1101,13 @@ impl BootstrapPullRun {
     }
 }
 
-fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> LastApplied {
+fn last_applied(
+    pin: &Pin,
+    commit: &str,
+    signer: String,
+    applied_at: String,
+    mise_version: String,
+) -> LastApplied {
     LastApplied {
         format: 1,
         source: "pull".into(),
@@ -1066,8 +1118,98 @@ fn last_applied(pin: &Pin, commit: &str, signer: String, applied_at: String) -> 
         env: pin.env.clone(),
         user: pin.user.clone(),
         applied_at,
-        mise_version: env!("CARGO_PKG_VERSION").to_string(),
+        mise_version,
         hostname: pull::hostname(),
+    }
+}
+
+/// The version of the mise that ran the bootstrap: with self-update, the
+/// pinned executable, which may be newer than this process.
+fn applied_mise_version(pin: &Pin) -> String {
+    let this = env!("CARGO_PKG_VERSION").to_string();
+    if !pin.self_update {
+        return this;
+    }
+    version_of(&pin.mise_bin).unwrap_or(this)
+}
+
+/// What `mise --version` reports for `bin`: its first word.
+fn version_of(bin: &Path) -> Result<String> {
+    let output = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .wrap_err_with(|| format!("running {} --version", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match stdout.split_whitespace().next() {
+        Some(version) if output.status.success() => Ok(version.to_string()),
+        _ => bail!("{} --version failed with {}", bin.display(), output.status),
+    }
+}
+
+/// On a run with nothing new to apply, checks for a new mise release when
+/// the pin's self-update interval has passed, and installs it over the
+/// pinned executable. Returns the outcome of a run that ends there, or
+/// `None` when mise changed, so the run applies the current commit again
+/// with it. A failed update is a failed run, retried with the same backoff
+/// as a failed apply.
+fn scheduled_self_update(
+    pin: &Pin,
+    paths: &Paths,
+    state: &mut State,
+    commit: &str,
+    log: &mut RunLog,
+) -> std::result::Result<Option<Outcome>, RunFailure> {
+    match state.self_update_check(pin, commit, pull::now_secs()) {
+        pull::SelfUpdateCheck::Off | pull::SelfUpdateCheck::NotDue => {
+            return Ok(Some(Outcome::UpToDate));
+        }
+        pull::SelfUpdateCheck::BackOff { until } => {
+            log.line(&format!(
+                "updating mise failed {} time(s); retrying after {}",
+                state.failures,
+                pull::rfc3339(until)
+            ));
+            return Ok(Some(Outcome::BackingOff));
+        }
+        pull::SelfUpdateCheck::Due => {}
+    }
+    log.line(&format!(
+        "checking for a new mise release for {}",
+        pin.mise_bin.display()
+    ));
+    let updated = (|| {
+        let before = version_of(&pin.mise_bin)?;
+        let mut command = Command::new(&pin.mise_bin);
+        command.args(["self-update", "--yes"]);
+        run_logged(command, paths, log, "mise self-update")?;
+        let after = version_of(&pin.mise_bin)?;
+        if before != after {
+            log.line(&format!("updated mise from {before} to {after}"));
+        }
+        Ok::<_, eyre::Report>(before != after)
+    })();
+    match updated {
+        Ok(updated) => {
+            state.self_update_checked_at = Some(pull::now_secs());
+            // an update that failed before is over
+            if state.failed_commit.as_deref() == Some(commit) {
+                state.failed_commit = None;
+                state.failures = 0;
+                state.retry_after = None;
+                state.last_error = None;
+            }
+            Ok((!updated).then_some(Outcome::UpToDate))
+        }
+        Err(error) => {
+            state.record_failure(commit, pin.interval(), pull::now_secs());
+            Err(RunFailure {
+                outcome: Outcome::Failed,
+                commit: Some(commit.to_string()),
+                error: error.wrap_err("updating mise failed"),
+            })
+        }
     }
 }
 
@@ -1098,13 +1240,11 @@ struct RunFailure {
 /// With a `user` pinned, the bootstrap acts for that account: it sees the
 /// account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, finds a `sudo` first on
 /// `PATH` that keeps them, and applies the account's parts as the account.
-fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
+fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog, self_update: bool) -> Result<()> {
     let checkout = dunce::canonicalize(paths.checkout())?;
-    // config search walks up from the canonical checkout, so the ceiling must
-    // be canonical too: macOS's /var is a link to /private/var
-    let ceiling = dunce::canonicalize(&paths.dir)?;
     // a self-update replaces the executable it runs, which must be the one
-    // the service runs, even when someone runs `pull run` with another mise
+    // the service runs, even when someone runs `pull run` with another mise.
+    // After a scheduled update, that executable is the new mise.
     let exe = if pin.self_update {
         pin.mise_bin.clone()
     } else {
@@ -1112,7 +1252,7 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     };
     let mut command = Command::new(exe);
     command.args(["bootstrap", "--yes"]);
-    if pin.self_update {
+    if self_update {
         command.arg("--self-update");
     }
     // whatever the service's environment says, root acts for the pinned
@@ -1138,41 +1278,58 @@ fn run_bootstrap(pin: &Pin, paths: &Paths, log: &mut RunLog) -> Result<()> {
     }
     command
         .current_dir(&checkout)
-        .stdin(Stdio::null())
-        .stdout(log.file.try_clone()?)
-        .stderr(log.file.try_clone()?)
-        .env("MISE_TRUSTED_CONFIG_PATHS", &checkout)
-        // config search stops at the pull directory: a mise.toml above it is
-        // not part of what was verified
-        .env("MISE_CEILING_PATHS", &ceiling)
-        .env("MISE_YES", "1")
-        // a MISE_CD from the service's environment would move the bootstrap
-        // out of the verified checkout
-        .env_remove("MISE_CD")
-        .env_remove("MISE_PROFILE")
-        .env_remove("MISE_ENVIRONMENT");
+        .env("MISE_TRUSTED_CONFIG_PATHS", &checkout);
     match &pin.env {
         Some(env) => command.env("MISE_ENV", env.join(",")),
         None => command.env_remove("MISE_ENV"),
     };
-    let mut child = command.spawn().wrap_err("running mise bootstrap")?;
+    run_logged(command, paths, log, "mise bootstrap")?;
+    log.line("bootstrap finished");
+    Ok(())
+}
+
+/// Runs a mise command for the run with nobody to answer a prompt: stdin is
+/// closed, the output goes to the log, and config search stops at the pull
+/// directory. The run's timeout stops it like the bootstrap.
+fn run_logged(mut command: Command, paths: &Paths, log: &RunLog, what: &str) -> Result<()> {
+    // config search walks up from the canonical checkout, so the ceiling must
+    // be canonical too: macOS's /var is a link to /private/var
+    let ceiling = dunce::canonicalize(&paths.dir)?;
+    if command.get_current_dir().is_none() {
+        command.current_dir(&ceiling);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(log.file.try_clone()?)
+        .stderr(log.file.try_clone()?)
+        // config search stops at the pull directory: a mise.toml above it is
+        // not part of what was verified
+        .env("MISE_CEILING_PATHS", &ceiling)
+        .env("MISE_YES", "1")
+        // a MISE_CD from the service's environment would move the command
+        // out of the verified checkout
+        .env_remove("MISE_CD")
+        .env_remove("MISE_PROFILE")
+        .env_remove("MISE_ENVIRONMENT");
+    let mut child = command
+        .spawn()
+        .wrap_err_with(|| format!("running {what}"))?;
     BOOTSTRAP_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
-    let status = child.wait().wrap_err("running mise bootstrap");
+    let status = child.wait().wrap_err_with(|| format!("running {what}"));
     BOOTSTRAP_PID.store(0, std::sync::atomic::Ordering::SeqCst);
     let status = status?;
     // a task that handled the timeout's SIGTERM may have stopped early and
     // still exited zero: the commit did not apply, so a later run retries it
     #[cfg(unix)]
     if TIMED_OUT.load(std::sync::atomic::Ordering::SeqCst) {
-        bail!("mise bootstrap was stopped before it finished ({status})");
+        bail!("{what} was stopped before it finished ({status})");
     }
     if !status.success() {
         bail!(
-            "mise bootstrap failed with {status}; its output is in {}",
+            "{what} failed with {status}; its output is in {}",
             paths.log().display()
         );
     }
-    log.line("bootstrap finished");
     Ok(())
 }
 
@@ -1207,7 +1364,21 @@ impl BootstrapPullStatus {
             miseprintln!("user:        {user}");
         }
         if pin.self_update {
-            miseprintln!("self-update: on");
+            miseprintln!(
+                "self-update: {}{}",
+                match pin.self_update_interval() {
+                    // friendly units, such as `24h`
+                    Some(every) => format!(
+                        "with each apply, and every {:#}",
+                        jiff::SignedDuration::try_from(every).unwrap_or(jiff::SignedDuration::MAX)
+                    ),
+                    None => "with each apply".to_string(),
+                },
+                state
+                    .self_update_checked_at
+                    .map(|at| format!("; last checked at {}", pull::rfc3339(at)))
+                    .unwrap_or_default()
+            );
         }
         miseprintln!(
             "interval:    {}",
