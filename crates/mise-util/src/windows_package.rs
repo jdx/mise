@@ -44,12 +44,17 @@ fn in_package() -> bool {
 fn is_below(path: &Path, root: &Path) -> bool {
     // Split by hand: off Windows, `Path` does not take `\` for a separator.
     let comparable = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        // `..` stops at the volume: `C:`, or the server and share of a UNC path.
+        let volume = if p.starts_with(r"\\") { 2 } else { 1 };
         let mut parts: Vec<String> = Vec::new();
-        for part in p.to_string_lossy().to_lowercase().split(['/', '\\']) {
+        for part in p.split('\\') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if parts.len() > volume {
+                        parts.pop();
+                    }
                 }
                 part => parts.push(part.to_string()),
             }
@@ -73,6 +78,7 @@ mod tests {
             r"c:\users\ME\appdata\local\mise",
             "C:/Users/me/AppData/Local/mise",
             r"C:\Users\me\Documents\..\AppData\.\Local\mise",
+            r"C:\..\Users\me\AppData\Local\mise",
         ] {
             assert!(is_below(Path::new(inside), root), "{inside}");
         }
@@ -84,6 +90,10 @@ mod tests {
         ] {
             assert!(!is_below(Path::new(outside), root), "{outside}");
         }
+        assert!(is_below(
+            Path::new(r"\\server\share\..\..\me\Local\mise"),
+            Path::new(r"\\server\share\me\Local")
+        ));
         assert!(!is_below(root, Path::new("")));
     }
 }
