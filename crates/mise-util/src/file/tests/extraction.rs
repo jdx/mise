@@ -290,6 +290,46 @@ fn test_unzip_directories_without_entries_are_not_owner_only() {
     );
 }
 
+/// A new directory takes the default ACL of the directory it is created under,
+/// which can be stricter than the destination's.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_unzip_directories_follow_the_default_acl_of_their_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let private = dest.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    // Version 2, then `user::rwx`, `group::---` and `other::---`.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01u16, 7u16), (0x04, 0), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    if let Err(err) = xattr::set(&private, "system.posix_acl_default", &acl) {
+        eprintln!("skipping: no default ACLs here: {err}");
+        return;
+    }
+
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    zip.start_file(
+        "private/new/deep/file",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    for new in ["private/new", "private/new/deep"] {
+        let mode = dest.join(new).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{new}");
+    }
+}
+
 #[test]
 fn test_extract_archive_7z_dest_with_parent_dir() {
     use tempfile::tempdir;
