@@ -147,6 +147,7 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     /// agent skills mise fetches from a GitHub repository and links with `mise skills sync`, keyed by the name each is linked under
     #[serde(default, deserialize_with = "crate::skills::deserialize_skills")]
     #[schemars(transform = crate::experimental::SKILLS.labels())]
+    #[schemars(extend("propertyNames" = {"pattern": crate::skills::SKILL_NAME_PATTERN}))]
     pub skills: IndexMap<String, SkillDecl>,
     /// dev tools to use
     #[serde(default)]

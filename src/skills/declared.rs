@@ -26,6 +26,8 @@ pub(super) fn store_dir() -> PathBuf {
 struct Declaration {
     name: String,
     decl: SkillDecl,
+    /// The config file that declares it.
+    config: PathBuf,
 }
 
 impl Declaration {
@@ -34,10 +36,13 @@ impl Declaration {
     }
 
     /// Where the commit a branch or tag resolved to is remembered, so that a
-    /// fetched skill needs no network until its entry changes.
+    /// fetched skill needs no network until its entry changes. Each config file
+    /// remembers its own: what another project resolved, under settings of its
+    /// own, is not this one's choice.
     fn resolution_file(&self) -> PathBuf {
         let key = format!(
-            "{}\0{}",
+            "{}\0{}\0{}",
+            self.config.display(),
             self.decl.git_ref.as_deref().unwrap_or("HEAD"),
             self.decl.path_for(&self.name)
         );
@@ -79,7 +84,7 @@ impl Declaration {
 /// The `[skills]` entries of the config files in `scope`. Where two files
 /// declare a name, the one that ranks higher wins.
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
-    let mut entries: IndexMap<String, SkillDecl> = IndexMap::new();
+    let mut entries: IndexMap<String, (&PathBuf, SkillDecl)> = IndexMap::new();
     for (path, cf) in &config.config_files {
         let global = is_global_config(path);
         if match scope {
@@ -90,7 +95,7 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
             continue;
         }
         for (name, decl) in cf.skills_config() {
-            entries.entry(name).or_insert(decl);
+            entries.entry(name).or_insert((path, decl));
         }
     }
     if entries.is_empty() {
@@ -104,7 +109,7 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
         return Ok(vec![]);
     }
     if settings.paranoid.config() {
-        let unpinned = entries.iter().find(|(_, decl)| {
+        let unpinned = entries.iter().find(|(_, (_, decl))| {
             !decl
                 .git_ref
                 .as_deref()
@@ -118,7 +123,11 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
     }
     Ok(entries
         .into_iter()
-        .map(|(name, decl)| Declaration { name, decl })
+        .map(|(name, (config, decl))| Declaration {
+            name,
+            decl,
+            config: config.clone(),
+        })
         .collect())
 }
 
