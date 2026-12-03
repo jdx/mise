@@ -1292,6 +1292,9 @@ fn descends(commits: &HashMap<String, ListedCommit>, commit: &str, ancestor: &st
 /// one, or any other ref is followed back along its first parents to the newest
 /// commit made by `cutoff`. While the ref still holds `keep`, the commit already
 /// in use, a cutoff only moves anyone from it to a commit that descends from it.
+/// That is as far as [`HISTORY_PAGES`] of history tell: a `keep` not among them
+/// holds nothing back, since holding on to it would pin an active ref's skill
+/// for good once it fell that far behind, or was rewritten away.
 pub async fn resolve_commit_before(
     repo: &str,
     git_ref: &str,

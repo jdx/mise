@@ -311,7 +311,9 @@ holds back installs and leaves upgrades to move them.
 [`minimum_release_age`](/security.html#minimum-release-age), 24 hours by
 default, holds back new commits of a branch or of the default branch: mise takes
 the newest commit on the branch that is old enough, by its commit date, and never
-moves back past the commit you already have. A tag or a commit SHA is taken as it
+moves back past the commit you already have. It reads at most 1000 commits of
+history, and a commit you have that is not among them no longer holds an upgrade
+back. A tag or a commit SHA is taken as it
 is. Pass `--minimum-release-age 0s` to take the newest commit now, or list
 `github:owner/repo` in
 [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes).

@@ -443,6 +443,49 @@ async fn test_resolve_commit_before_reads_on_for_the_commit_in_use() {
     assert_eq!(resolve('f').await, sha('b'));
 }
 
+#[tokio::test]
+async fn test_resolve_commit_before_stops_looking_for_the_commit_in_use() {
+    // every page is full and none holds the commit in use
+    let filler = |from: usize| {
+        (from..HISTORY_PAGE).map(|i| {
+            serde_json::json!({
+                "sha": format!("{i:040}"),
+                "commit": {"committer": {"date": "2026-05-20T00:00:00Z"}},
+                "parents": [],
+            })
+        })
+    };
+    let mut first: Vec<serde_json::Value> = serde_json::from_str(&listed(&[
+        ('a', "2026-06-10T00:00:00Z", &['b']),
+        ('b', "2026-06-01T00:00:00Z", &['c']),
+    ]))
+    .unwrap();
+    first.extend(filler(first.len()));
+    let mut server = mockito::Server::new_async().await;
+    let _first = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::UrlEncoded("page".into(), "1".into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::Value::Array(first).to_string())
+        .create_async()
+        .await;
+    let rest = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::Regex("&page=([2-9]|10)(&|$)".into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::Value::Array(filler(0).collect()).to_string())
+        .expect(HISTORY_PAGES - 1)
+        .create_async()
+        .await;
+    let cutoff = "2026-06-05T00:00:00Z".parse().unwrap();
+    let resolved =
+        resolve_commit_before_from(&server.url(), "o/r", "HEAD", cutoff, Some(&sha('f')))
+            .await
+            .unwrap();
+    assert_eq!(resolved, sha('b'));
+    rest.assert_async().await;
+}
+
 /// A page of commits as GitHub lists them: id, committer date and parents.
 fn listed(commits: &[(char, &str, &[char])]) -> String {
     let commits = commits.iter().map(|(id, date, parents)| {
