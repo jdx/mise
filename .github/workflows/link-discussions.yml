@@ -53,4 +53,4 @@ jobs:
       discussions: write
     uses: jdx/workflows/.github/workflows/link-discussions.yml@5209f775cc466a4df9d8a75b400a15632b11062c
     with:
-      pr_number: ${{ fromJSON(needs.find-pull-request.outputs.number) }}
+      pr_number: ${{ fromJSON(needs.find-pull-request.outputs.number || '0') }}
