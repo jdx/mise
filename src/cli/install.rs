@@ -750,7 +750,9 @@ impl Install {
             ba.backend()?;
         }
         // Before the tools, so the sync that follows their install links these
-        let skills = crate::skills::fetch_declared(&install_config, self.is_dry_run()).await?;
+        let skills =
+            crate::skills::fetch_declared(&install_config, self.monorepo, self.is_dry_run())
+                .await?;
         let opts = self.install_opts()?;
         let install_candidates = install_candidates
             .into_iter()

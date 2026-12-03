@@ -291,6 +291,10 @@ depends on the [`lockfile` setting](#enabling-lockfiles).
 | `mise lock --bump`          | No       | No                                         | Yes (newest versions within the requests) |
 | `mise lock node@24.11.0`    | No       | Only if the version is outside the request | Yes                                       |
 
+The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-declared-skills):
+`mise install` without a tool argument records them, and so do `mise lock` and
+`mise lock --bump` without one.
+
 ### Switching to a new registry backend {#registry-backend-changes}
 
 The registry sometimes moves a tool to a different backend, for example from

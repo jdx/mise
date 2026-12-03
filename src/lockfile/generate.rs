@@ -941,6 +941,7 @@ pub async fn generate(
         lockfile_version: previous.lockfile_version,
         generated_header_url: previous.generated_header_url.clone(),
         tool_stubs: previous.tool_stubs.clone(),
+        skills: previous.skills.clone(),
         ..Default::default()
     };
     // Compared with lockfile keys, which are credential-free.

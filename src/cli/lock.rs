@@ -750,6 +750,22 @@ fn prepare_lockfile_rollback(
         .collect()
 }
 
+/// Run `publish`, and put the files of `rollbacks` back as they were if it fails.
+fn publish_or_restore(
+    rollbacks: Vec<PreparedLockfileRollback>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(err) = publish() else {
+        return Ok(());
+    };
+    if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
+        return Err(err.wrap_err(format!(
+            "failed to roll back lockfile format upgrade: {rollback_err:?}"
+        )));
+    }
+    Err(err)
+}
+
 fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> Result<()> {
     let mut errors = Vec::new();
     for rollback in rollbacks.into_iter().rev() {
@@ -1054,10 +1070,29 @@ impl Lock {
             effective_config_files,
             tasks: &tasks,
         };
-        // The generation locks stay held until the command finishes.
-        let (inputs, _generation_locks) = self.snapshot_inputs(&setup)?;
+        // The generation locks stay held until the tools are locked.
+        let (inputs, generation_locks) = self.snapshot_inputs(&setup)?;
+        // `[skills]` entries are locked by a run over every tool; an install
+        // records its own.
+        let locks_skills = installed.is_none() && self.tool.is_empty();
         if self.check {
-            return self.check_lockfiles(&setup, &inputs).await;
+            let skill_problems = if locks_skills {
+                crate::skills::check_declared(
+                    &config,
+                    effective_config_files,
+                    &inputs.lockfile_targets,
+                )?
+            } else {
+                vec![]
+            };
+            for problem in &skill_problems {
+                warn!("{problem}");
+            }
+            self.check_lockfiles(&setup, &inputs).await?;
+            if !skill_problems.is_empty() {
+                bail!("`[skills]` is not locked as configured; run `mise lock`");
+            }
+            return Ok(());
         }
 
         let ts_owned;
@@ -1094,18 +1129,39 @@ impl Lock {
         if generate && installed.is_none() {
             self.reject_unconfigured_tool_args(&run, &prepared_targets)?;
         }
+        // Skills are fetched before anything is written, so that one that cannot
+        // be leaves every lockfile as it was.
+        let mut skill_locks = if locks_skills {
+            Some(
+                crate::skills::lock_declared(
+                    &config,
+                    run.setup.effective_config_files,
+                    &run.inputs.lockfile_targets,
+                    self.bump,
+                    self.dry_run,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         for target in prepared_targets {
             self.lock_target(&run, &mut outcome, target).await?;
         }
 
-        self.report_no_lock_targets(&run, &outcome)?;
+        if !skill_locks
+            .as_ref()
+            .is_some_and(crate::skills::SkillLocks::declares)
+        {
+            self.report_no_lock_targets(&run, &outcome)?;
+        }
         let deferred_config_bumps = self.plan_config_bumps(&run)?;
 
         let LockOutcome {
             resolution_errors,
             mut platform_regressions,
             changes,
-            staged_writes,
+            mut staged_writes,
             ..
         } = outcome;
         platform_regressions.extend(resolution_errors);
@@ -1117,7 +1173,17 @@ impl Lock {
         // resolved and bound successfully. This also keeps legacy monorepo
         // lockfiles untouched on failure.
         if !self.dry_run && atomic {
+            // Skill entries are published with the tools', all or none.
+            if let Some(skill_locks) = &mut skill_locks {
+                self.stage_skills(&run, skill_locks, &mut staged_writes)?;
+            }
             self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
+        }
+
+        if let Some(skill_locks) = skill_locks {
+            // Writing skills takes each lockfile's lock for itself.
+            drop(generation_locks);
+            skill_locks.write()?;
         }
 
         if self.json && installed.is_none() {
@@ -2064,6 +2130,36 @@ impl Lock {
 
     /// Commit every staged write, deferred config bump and monorepo migration
     /// as one transaction, rolling all of it back if any step fails.
+    /// Put the skill entries into the lockfiles waiting to be published, adding
+    /// the ones that only skills change.
+    fn stage_skills(
+        &self,
+        run: &LockRun<'_>,
+        skill_locks: &mut crate::skills::SkillLocks,
+        staged_writes: &mut Vec<StagedUpgradeWrite>,
+    ) -> Result<()> {
+        for path in skill_locks.lockfiles() {
+            if let Some(staged) = staged_writes.iter_mut().find(|s| s.path == path) {
+                skill_locks.stage(&path, &mut staged.lockfile);
+                continue;
+            }
+            let original_content = read_optional_file(&path)?;
+            let mut lockfile = self.read_lockfile(run, &path)?;
+            if skill_locks.stage(&path, &mut lockfile) {
+                staged_writes.push(StagedUpgradeWrite {
+                    path,
+                    original_content,
+                    lockfile,
+                    summary: None,
+                    format_changed: false,
+                    stale_tools: BTreeSet::new(),
+                    stale_versions: BTreeMap::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn publish_staged_writes(
         &self,
         run: &LockRun<'_>,
@@ -2143,7 +2239,7 @@ impl Lock {
         let rollbacks = prepare_lockfile_rollback(&snapshots)?;
         let mut graph_cleanups = Vec::new();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
-        let commit_result = (|| -> Result<()> {
+        publish_or_restore(rollbacks, || {
             crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
@@ -2161,16 +2257,7 @@ impl Lock {
                     })
                     .as_ref(),
             )
-        })();
-        if let Err(err) = commit_result {
-            if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
-                return Err(err.wrap_err(format!(
-                    "failed to roll back lockfile format upgrade: {rollback_err:?}"
-                )));
-            }
-            return Err(err);
-        }
-        drop(rollbacks);
+        })?;
         for cleanup in graph_cleanups {
             cleanup.prune()?;
         }
@@ -4307,6 +4394,65 @@ mod tests {
 
         assert_eq!(fs::read_to_string(replaced).unwrap(), "original");
         assert!(!created.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_write_that_fails_puts_earlier_skill_entries_back() {
+        use crate::lockfile::Lockfile;
+        use crate::lockfile::skills::{LockedSkill, change_skills};
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("mise.lock");
+        let second = temp.path().join("mise.local.lock");
+        let original = "lockfile_version = 5\n";
+        for file in ["mise.lock", "real.lock", "other.lock"] {
+            fs::write(temp.path().join(file), original).unwrap();
+        }
+        symlink("real.lock", &second).unwrap();
+        let paths = [&first, &second];
+        let writes: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let mut lockfile = Lockfile::read(path).unwrap();
+                let entry = LockedSkill {
+                    source: "github:o/r".into(),
+                    path: "skills/web".into(),
+                    git_ref: None,
+                    commit: "0".repeat(40),
+                    checksum: "blake3:00".into(),
+                };
+                assert!(change_skills(&mut lockfile, path, |l| l.lock_skill("web", entry)));
+                lockfile.prepare_write(path).unwrap().unwrap()
+            })
+            .collect();
+        let snapshots: Vec<_> = paths
+            .iter()
+            .map(|path| LockfileSnapshot {
+                path: path.to_path_buf(),
+                content: Some(original.as_bytes().to_vec()),
+            })
+            .collect();
+        let rollbacks = prepare_lockfile_rollback(&snapshots).unwrap();
+        // the second write refuses a link that moved since it was prepared
+        fs::remove_file(&second).unwrap();
+        symlink("other.lock", &second).unwrap();
+
+        let result = super::publish_or_restore(rollbacks, || {
+            for write in writes {
+                write.publish_deferred()?;
+                assert!(
+                    fs::read_to_string(&first)
+                        .unwrap()
+                        .contains("[[skills.web]]")
+                );
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(first).unwrap(), original);
     }
 
     #[cfg(unix)]
