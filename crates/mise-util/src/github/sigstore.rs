@@ -118,8 +118,15 @@ fn routed_api_url(
 type TufMirror = (String, Option<reqwest::header::HeaderValue>);
 
 /// Use mise's configured TUF route for a verification performed by an embedded backend.
-pub async fn verify_with_tuf_mirror<F: std::future::Future>(verification: F) -> F::Output {
-    mise_sigstore::with_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization), verification).await
+pub fn verify_with_tuf_mirror<'a, F>(verification: F) -> futures_util::future::BoxFuture<'a, F::Output>
+where
+    F: std::future::Future + Send + 'a,
+{
+    // Keep the scoped verification's future layout out of the backend's async
+    // state machine. Deep install paths otherwise exceed the MSRV query limit.
+    Box::pin(async move {
+        mise_sigstore::with_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization), verification).await
+    })
 }
 
 fn tuf_netrc_authorization(
