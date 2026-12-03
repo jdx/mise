@@ -93,6 +93,10 @@ EOF
 assert_succeed "mise lock --global"
 sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
 rm -f .agents/skills/registry-submission
-assert_succeed "mise skills upgrade --global"
+assert_contains "MISE_LOCKED=1 mise skills upgrade --global 2>&1" "stay at their locked commits"
+assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "$old"
+# locked mode that leaves the global scope out lets its skills move
+assert_succeed "MISE_LOCKED=1 MISE_LOCKED_SCOPES=project mise skills upgrade --global"
+assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "commit = \"$new\""
 assert_contains "readlink $HOME/.agents/skills/global-submission" "$new"
 assert_fail "test -e .agents/skills/registry-submission"

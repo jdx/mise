@@ -53,6 +53,12 @@ declare_skill "$sha"
 assert_fail "mise lock --check" "is not locked"
 assert_fail "MISE_LOCKED=1 mise install" "is not in the lockfile"
 assert_contains "MISE_LOCKED=1 mise skills ls 2>&1" "it is not in mise.lock"
+# Locked mode leaves alone the scopes `locked_scopes` leaves out.
+cp mise.lock mise.lock.before
+assert_succeed "MISE_LOCKED=1 MISE_LOCKED_SCOPES=global mise install"
+assert_not_contains "MISE_LOCKED=1 MISE_LOCKED_SCOPES=global mise skills ls 2>&1" "is not installed"
+assert "diff mise.lock mise.lock.before"
+rm mise.lock.before
 
 # Neither safe mode nor experimental being off reads as the skill being removed.
 cp mise.lock mise.lock.before
@@ -106,6 +112,10 @@ EOF
 assert_succeed "mise lock --global"
 assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "[[skills.global-skill]]"
 assert "mise lock --global --check"
+mv "$MISE_CONFIG_DIR/mise.lock" global.lock
+assert_fail "mise lock --global --check" "skill global-skill is not locked"
+assert_succeed "MISE_LOCKED_SCOPES=project mise lock --global --check"
+mv global.lock "$MISE_CONFIG_DIR/mise.lock"
 
 # Projects of a monorepo share a lockfile and may declare a name differently.
 rm "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"

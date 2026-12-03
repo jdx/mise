@@ -44,6 +44,9 @@ struct Declaration {
     lockfile: Option<PathBuf>,
     /// The entry of that lockfile that answers this declaration.
     locked: Option<LockedSkill>,
+    /// Whether locked mode reaches the scope of that config, which
+    /// `locked_scopes` decides as it does for a tool.
+    in_locked_scope: bool,
 }
 
 /// A skill in the store.
@@ -81,6 +84,8 @@ impl Declaration {
             config: path.to_path_buf(),
             lockfile,
             locked,
+            in_locked_scope: config
+                .invocation_locked_for(&ToolSource::MiseToml(path.to_path_buf()), true),
         }
     }
 
@@ -154,10 +159,15 @@ impl Declaration {
         })
     }
 
-    /// `locked = true` takes nothing a lockfile does not name, which with
-    /// lockfiles off is every skill.
+    /// Whether this run holds the skill to its lockfile.
+    fn held_by_locked_mode(&self) -> bool {
+        Settings::get().locked && self.in_locked_scope
+    }
+
+    /// Locked mode takes nothing a lockfile does not name, which with
+    /// lockfiles off is every skill it holds.
     fn needs_lock(&self) -> bool {
-        Settings::get().locked && self.locked.is_none()
+        self.held_by_locked_mode() && self.locked.is_none()
     }
 
     /// The skill to link, if it is in the store and is what is locked.
@@ -601,16 +611,17 @@ pub async fn upgrade_declared(
         warn!("skills.fetch is off, so declared skills are not upgraded");
         return Ok(outcome);
     }
-    if settings.locked {
-        warn!("`locked` is on, so declared skills stay at their locked commits");
-        return Ok(outcome);
-    }
+    let mut held = vec![];
     for declaration in &declarations {
         // nothing to move to
         if !declaration.pins_a_name() {
             continue;
         }
         let name = &declaration.name;
+        if declaration.held_by_locked_mode() {
+            held.push(name.as_str());
+            continue;
+        }
         match upgrade(config, declaration, cutoff, dry_run).await {
             Ok(true) => outcome.upgraded += 1,
             Ok(false) => {}
@@ -622,6 +633,12 @@ pub async fn upgrade_declared(
                 outcome.failed.push(name.clone());
             }
         }
+    }
+    if !held.is_empty() {
+        warn!(
+            "`locked` is on, so these skills stay at their locked commits: {}",
+            held.join(", ")
+        );
     }
     Ok(outcome)
 }
@@ -941,7 +958,13 @@ pub fn check_declared(
     for target in targets(config, config_files, lockfiles)? {
         let lockfile = display_path(&target.lockfile);
         for declaration in target.distinct() {
-            if declaration.locked.is_none() {
+            // only what a locked install there would refuse, as for tools
+            let enforced = declaration.in_locked_scope
+                || lockfile::locked_by_tool_config(
+                    config_files,
+                    std::slice::from_ref(&declaration.config),
+                );
+            if enforced && declaration.locked.is_none() {
                 problems.push(format!(
                     "skill {} is not locked in {lockfile}",
                     declaration.name

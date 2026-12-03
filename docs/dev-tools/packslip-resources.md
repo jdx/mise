@@ -279,6 +279,8 @@ match the digest. An entry stands while the config's `source`, `path` and `ref`
 stay as they were; after a change the skill is locked afresh. With
 [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode), a declared skill with
 no entry is an error.
+[`locked_scopes`](/dev-tools/mise-lock.html#locking-selected-scopes) applies to
+skills by the config that declares them.
 
 A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an
