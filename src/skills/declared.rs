@@ -93,10 +93,13 @@ impl Declaration {
     }
 
     /// Where the commit a branch or tag resolved to is remembered, so that a
-    /// fetched skill needs no network until its entry changes.
+    /// fetched skill needs no network until its entry changes. Each config file
+    /// remembers its own: what another project resolved, under settings of its
+    /// own, is not this one's choice.
     fn resolution_file(&self) -> PathBuf {
         let key = format!(
-            "{}\0{}",
+            "{}\0{}\0{}",
+            self.config.display(),
             self.decl.git_ref.as_deref().unwrap_or("HEAD"),
             self.path()
         );
@@ -292,16 +295,40 @@ fn tree_digest(dir: &Path) -> Result<String> {
     Ok(format!("blake3:{}", hasher.finalize().to_hex()))
 }
 
-/// The `[skills]` entries of the files of `config_files` that `keep` accepts.
-/// Where two files declare a name, the one that ranks higher wins; with
-/// `by_project` each project of a monorepo has its own, as the lockfile they
-/// share pins each.
+/// The [`entries`] of `[skills]` this run may use.
 fn collect(
     config: &Config,
     config_files: &ConfigMap,
     by_project: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
+    let declarations = entries(config, config_files, by_project, keep);
+    if Settings::get().paranoid.config() {
+        let unpinned = declarations.iter().find(|d| {
+            !d.decl
+                .git_ref
+                .as_deref()
+                .is_some_and(github::is_full_commit_sha)
+        });
+        if let Some(Declaration { name, .. }) = unpinned {
+            bail!(
+                "paranoid mode binds trust to content, so skill {name} needs `ref` set to a full commit SHA"
+            );
+        }
+    }
+    Ok(declarations)
+}
+
+/// The `[skills]` entries of the files of `config_files` that `keep` accepts.
+/// Where two files declare a name, the one that ranks higher wins; with
+/// `by_project` each project of a monorepo has its own, as the lockfile they
+/// share pins each.
+fn entries(
+    config: &Config,
+    config_files: &ConfigMap,
+    by_project: bool,
+    keep: impl Fn(&Path) -> bool,
+) -> Vec<Declaration> {
     let mut entries: IndexMap<(String, Option<PathBuf>), (&PathBuf, SkillDecl)> = IndexMap::new();
     for (path, cf) in config_files {
         if !keep(path) {
@@ -315,32 +342,18 @@ fn collect(
         }
     }
     if entries.is_empty() {
-        return Ok(vec![]);
+        return vec![];
     }
-    let settings = Settings::get();
-    if !settings.experimental_enabled(&mise_config::experimental::SKILLS) {
+    if !Settings::get().experimental_enabled(&mise_config::experimental::SKILLS) {
         warn_once!(
             "[skills] is experimental, so mise ignores it. Enable it with `mise settings experimental=true`"
         );
-        return Ok(vec![]);
+        return vec![];
     }
-    if settings.paranoid.config() {
-        let unpinned = entries.iter().find(|(_, (_, decl))| {
-            !decl
-                .git_ref
-                .as_deref()
-                .is_some_and(github::is_full_commit_sha)
-        });
-        if let Some(((name, _), _)) = unpinned {
-            bail!(
-                "paranoid mode binds trust to content, so skill {name} needs `ref` set to a full commit SHA"
-            );
-        }
-    }
-    Ok(entries
+    entries
         .into_iter()
         .map(|((name, _), (path, decl))| Declaration::new(config, path, name, decl))
-        .collect())
+        .collect()
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
@@ -712,10 +725,12 @@ fn targets(
         let declarations = collect(config, config_files, shared, |path| {
             config_paths.iter().any(|p| p == path)
         })?;
+        // only read to tell which pins are still wanted, never fetched, so
+        // what a run may not use does not fail it
         let writers = if shared {
-            collect(config, config_files, true, |path| {
+            entries(config, config_files, true, |path| {
                 writes(config, path, lockfile)
-            })?
+            })
         } else {
             vec![]
         };
@@ -950,8 +965,14 @@ async fn fetch(
                     Ok(checksum) => (Ok(()), checksum),
                     Err(err) => (Err(err), String::new()),
                 };
+                // The digest is gone while the files are swapped, so an
+                // interrupted run leaves none that speaks for other files.
+                let digest = digest_file(&dest);
+                if built.is_ok() && digest.exists() {
+                    file::remove_file(&digest)?;
+                }
                 packslip::into_place(&staging, &dest, built)?;
-                file::write_atomic(digest_file(&dest), &checksum)?;
+                file::write_atomic(digest, &checksum)?;
                 Fetched {
                     commit: commit.clone(),
                     checksum,
