@@ -1,4 +1,4 @@
-backends = ["aqua:skaji/relocatable-perl", "asdf:ouest/asdf-perl"]
+backends = ["aqua:skaji/relocatable-perl"]
 bins = [
   "change-shebang",
   "corelist",

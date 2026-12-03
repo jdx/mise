@@ -1,7 +1,9 @@
 use crate::cmd::cmd;
+use crate::config::env_directive::SKIP_TOOLS_ENV_ENV;
 use crate::config::{Config, Settings, SettingsExt, config_file};
+use crate::env_diff::EnvMap;
 use crate::shell::Shell;
-use crate::toolset::{ToolVersion, Toolset};
+use crate::toolset::{ResolveOptions, ToolVersion, Toolset};
 use crate::{dirs, hook_env};
 use eyre::Result;
 use indexmap::IndexSet;
@@ -39,6 +41,64 @@ impl From<&ToolVersion> for InstalledToolInfo {
             backend: hook_backend_identifier(&tv.ba().full_without_opts()),
             install_path: tv.install_path().to_string_lossy().to_string(),
         }
+    }
+}
+
+/// Represents a tool version that mise removes, for uninstall hooks
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UninstalledToolInfo {
+    pub name: String,
+    pub version: String,
+    /// Canonical backend identifier, without options or URL credentials
+    pub backend: String,
+    /// The installation directory being removed
+    pub install_path: String,
+    /// `install_path` as the file system spells it, which a JSON string may not
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl UninstalledToolInfo {
+    /// Whether the installation was removed. An uninstall can fail after that, while
+    /// cleaning up the download or cache, and a retry would find nothing to uninstall.
+    pub fn is_removed(&self) -> bool {
+        // Only a missing entry counts: one that cannot be inspected may still be there.
+        matches!(
+            std::fs::symlink_metadata(&self.path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+}
+
+/// Collect this before removing: the install path cannot always be found afterwards.
+impl From<&ToolVersion> for UninstalledToolInfo {
+    fn from(tv: &ToolVersion) -> Self {
+        let installed = InstalledToolInfo::from(tv);
+        Self {
+            name: installed.name,
+            version: installed.version,
+            backend: installed.backend,
+            install_path: installed.install_path,
+            path: tv.install_path(),
+        }
+    }
+}
+
+/// The tools an install or uninstall hook is told about
+#[derive(Debug, Clone, Copy)]
+pub enum HookTools<'a> {
+    Installed(&'a [InstalledToolInfo]),
+    Uninstalled(&'a [UninstalledToolInfo]),
+}
+
+impl HookTools<'_> {
+    /// The variable that hands the list to a hook, as a JSON array
+    fn env_var(self) -> Option<(&'static str, String)> {
+        let (name, json) = match self {
+            Self::Installed(tools) => ("MISE_INSTALLED_TOOLS", serde_json::to_string(tools)),
+            Self::Uninstalled(tools) => ("MISE_UNINSTALLED_TOOLS", serde_json::to_string(tools)),
+        };
+        json.ok().map(|json| (name, json))
     }
 }
 
@@ -295,14 +355,74 @@ pub(crate) async fn run_one_hook(
     run_one_hook_with_context(config, ts, hook, shell, None, dry_run, false).await
 }
 
-/// Run a hook with optional installed tools context (for postinstall hooks)
+/// Run the `preuninstall` or `postuninstall` hooks for the versions in `tools`. Does nothing
+/// when the list is empty.
+#[async_backtrace::framed]
+pub async fn run_uninstall_hooks(
+    config: &Arc<Config>,
+    hook: Hooks,
+    tools: &[UninstalledToolInfo],
+    dry_run: bool,
+) {
+    if tools.is_empty() || Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) {
+        return;
+    }
+    // Most removals have no hook to run, and resolving a toolset for them would be wasted.
+    match config.hooks().await {
+        Ok(hooks) if hooks.iter().any(|(_, _, h)| h.hook == hook) => {}
+        Ok(_) => return,
+        Err(err) => {
+            warn!("failed to load {hook} hooks: {err:#}");
+            return;
+        }
+    }
+    let ts = if dry_run {
+        Toolset::default()
+    } else {
+        toolset_for_uninstall_hooks(config).await
+    };
+    run_one_hook_with_context(
+        config,
+        &ts,
+        hook,
+        None,
+        Some(HookTools::Uninstalled(tools)),
+        dry_run,
+        false,
+    )
+    .await;
+}
+
+/// The tools of an uninstall hook's environment. Resolved here rather than through
+/// `get_toolset`, which caches on the config a toolset that would still list the versions
+/// being removed, and offline, since removing a tool should not wait on version lookups.
+/// A failure costs the hook some of its environment, never its run.
+async fn toolset_for_uninstall_hooks(config: &Arc<Config>) -> Toolset {
+    let mut ts = match config.get_tool_request_set().await {
+        Ok(requests) => Toolset::from(requests.clone()),
+        Err(err) => {
+            warn!("failed to load tools for uninstall hooks: {err:#}");
+            return Toolset::default();
+        }
+    };
+    let opts = ResolveOptions {
+        offline: true,
+        ..ResolveOptions::without_lockfile_warnings()
+    };
+    if let Err(err) = ts.resolve_with_opts(config, &opts).await {
+        warn!("failed to resolve tools for uninstall hooks: {err:#}");
+    }
+    ts
+}
+
+/// Run a hook with optional context about the tools being installed or removed
 #[async_backtrace::framed]
 pub async fn run_one_hook_with_context(
     config: &Arc<Config>,
     ts: &Toolset,
     hook: Hooks,
     shell: Option<&dyn Shell>,
-    installed_tools: Option<&[InstalledToolInfo]>,
+    tools: Option<HookTools<'_>>,
     dry_run: bool,
     global_only: bool,
 ) {
@@ -350,8 +470,14 @@ pub async fn run_one_hook_with_context(
                 (Hooks::Cd, Some((_old, new))) if !new.starts_with(root) => {
                     continue;
                 }
-                // Pre/postinstall hooks only run if CWD is under the config root
-                (Hooks::Preinstall | Hooks::Postinstall, _) => {
+                // Install and uninstall hooks only run if CWD is under the config root
+                (
+                    Hooks::Preinstall
+                    | Hooks::Postinstall
+                    | Hooks::Preuninstall
+                    | Hooks::Postuninstall,
+                    _,
+                ) => {
                     if let Some(cwd) = dirs::CWD.as_ref()
                         && !cwd.starts_with(root)
                     {
@@ -375,7 +501,7 @@ pub async fn run_one_hook_with_context(
             },
             h,
             shell,
-            installed_tools,
+            tools,
             dry_run,
         )
         .await;
@@ -476,7 +602,7 @@ async fn run_matched_hook(
     roots: HookRoots<'_>,
     hook: &Hook,
     shell: Option<&dyn Shell>,
-    installed_tools: Option<&[InstalledToolInfo]>,
+    tools: Option<HookTools<'_>>,
     dry_run: bool,
 ) {
     if dry_run {
@@ -492,8 +618,7 @@ async fn run_matched_hook(
     let hook_type = hook.hook;
     match &hook.action {
         HookAction::Task { task_name } => {
-            if let Err(e) = execute_task(config, ts, roots, hook, task_name, installed_tools).await
-            {
+            if let Err(e) = execute_task(config, ts, roots, hook, task_name, tools).await {
                 warn!(
                     "{hook_type} hook in {} failed: {e}",
                     roots.project.display()
@@ -516,10 +641,8 @@ async fn run_matched_hook(
                     out.push_str(&shell.set_env("MISE_PREVIOUS_DIR", &old.to_string_lossy()));
                     out.push('\n');
                 }
-                if let Some(tools) = installed_tools
-                    && let Ok(json) = serde_json::to_string(tools)
-                {
-                    out.push_str(&shell.set_env("MISE_INSTALLED_TOOLS", &json));
+                if let Some((name, json)) = tools.and_then(HookTools::env_var) {
+                    out.push_str(&shell.set_env(name, &json));
                     out.push('\n');
                 }
             }
@@ -532,16 +655,7 @@ async fn run_matched_hook(
             }
         }
         HookAction::Run { .. } => {
-            if let Err(e) = execute(
-                config,
-                ts,
-                roots.config,
-                roots.project,
-                hook,
-                installed_tools,
-            )
-            .await
-            {
+            if let Err(e) = execute(config, ts, roots.config, roots.project, hook, tools).await {
                 // Warn but continue running remaining hooks of this type
                 warn!(
                     "{hook_type} hook in {} failed: {e}",
@@ -598,13 +712,37 @@ fn matches_shell(hook: &Hook, shell_name: &str) -> bool {
     }
 }
 
+/// The environment a hook starts from, before its own `MISE_*` variables.
+async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
+    match hook {
+        // Preinstall hooks skip `tools=true` env directives since the tools
+        // providing those env vars aren't installed yet (fixes #6162)
+        Hooks::Preinstall => ts.full_env_without_tools(config).await,
+        // Those directives can also need a version being removed. The cleanup must still
+        // run, since there is no second chance at it.
+        Hooks::Preuninstall | Hooks::Postuninstall => match ts.full_env(config).await {
+            Ok(env) => Ok(env),
+            Err(err) => {
+                warn!("running {hook} hook without `tools = true` env: {err:#}");
+                let mut env = ts.full_env_without_tools(config).await?;
+                // A `mise` the hook starts, as a task hook does, would fail on them too.
+                env.insert(SKIP_TOOLS_ENV_ENV.to_string(), "1".to_string());
+                // The cache does not know about the entries left out.
+                env.insert("MISE_ENV_CACHE".to_string(), "0".to_string());
+                Ok(env)
+            }
+        },
+        _ => ts.full_env(config).await,
+    }
+}
+
 async fn execute(
     config: &Arc<Config>,
     ts: &Toolset,
     config_root: &Path,
     project_root: &Path,
     hook: &Hook,
-    installed_tools: Option<&[InstalledToolInfo]>,
+    tools: Option<HookTools<'_>>,
 ) -> Result<()> {
     let HookAction::Run {
         shell,
@@ -623,7 +761,7 @@ async fn execute(
             "hook tables using `script` or `scripts` for spawned commands are deprecated. Use `run` instead."
         );
     }
-    if ignored_shell.is_some() && matches!(hook.hook, Hooks::Preinstall | Hooks::Postinstall) {
+    if ignored_shell.is_some() && !matches!(hook.hook, Hooks::Enter | Hooks::Leave | Hooks::Cd) {
         let hook_name = hook.hook.to_string().to_lowercase();
         warn!(
             "`shell` is ignored for {} hooks that use `script`/`scripts`; use `run = ...` with `shell = \"bash -c\"` to choose an inline shell command.",
@@ -641,13 +779,7 @@ async fn execute(
         .unwrap_or(Settings::get().default_inline_shell()?);
     Settings::get().maybe_no_profile(&mut shell);
 
-    // Preinstall hooks skip `tools=true` env directives since the tools
-    // providing those env vars aren't installed yet (fixes #6162)
-    let mut env = if hook.hook == Hooks::Preinstall {
-        ts.full_env_without_tools(config).await?
-    } else {
-        ts.full_env(config).await?
-    };
+    let mut env = base_hook_env(config, ts, hook.hook).await?;
 
     // `run` was rendered once, when the hook was loaded from its config file.
     // Do not render it again: what that pass substituted (cwd, env values,
@@ -674,11 +806,8 @@ async fn execute(
             old.to_string_lossy().to_string(),
         );
     }
-    // Add installed tools info for postinstall hooks
-    if let Some(tools) = installed_tools
-        && let Ok(json) = serde_json::to_string(tools)
-    {
-        env.insert("MISE_INSTALLED_TOOLS".to_string(), json);
+    if let Some((name, json)) = tools.and_then(HookTools::env_var) {
+        env.insert(name.to_string(), json);
     }
     env.insert(
         "MISE_CONFIG_ROOT".to_string(),
@@ -746,14 +875,16 @@ async fn execute(
     Ok(())
 }
 
-/// The working directory of a spawned hook. Install hooks and a project's `enter` and `leave`
+/// The working directory of a spawned hook. Install and uninstall hooks and a project's `enter` and `leave`
 /// hooks run in the project root, so a relative path in the command names the project's own
 /// file, not one in whichever directory the shell entered the project through or left it for.
 /// `cd` hooks, which act on the directory just entered, and global hooks, which have no
 /// project, keep the shell's directory.
 fn hook_cwd<'a>(hook: &Hook, project_root: &'a Path) -> Option<&'a Path> {
     match hook.hook {
-        Hooks::Preinstall | Hooks::Postinstall => Some(project_root),
+        Hooks::Preinstall | Hooks::Postinstall | Hooks::Preuninstall | Hooks::Postuninstall => {
+            Some(project_root)
+        }
         Hooks::Enter | Hooks::Leave if !hook.global => Some(project_root),
         _ => None,
     }
@@ -765,7 +896,7 @@ async fn execute_task(
     roots: HookRoots<'_>,
     hook: &Hook,
     task_name: &str,
-    installed_tools: Option<&[InstalledToolInfo]>,
+    tools: Option<HookTools<'_>>,
 ) -> Result<()> {
     let HookRoots {
         config: config_root,
@@ -773,11 +904,7 @@ async fn execute_task(
     } = roots;
     let mise_bin = crate::shims::running_mise_bin();
 
-    let mut env = if hook.hook == Hooks::Preinstall {
-        ts.full_env_without_tools(config).await?
-    } else {
-        ts.full_env(config).await?
-    };
+    let mut env = base_hook_env(config, ts, hook.hook).await?;
     if let Some(cwd) = dirs::CWD.as_ref() {
         env.insert(
             "MISE_ORIGINAL_CWD".to_string(),
@@ -798,10 +925,8 @@ async fn execute_task(
             old.to_string_lossy().to_string(),
         );
     }
-    if let Some(tools) = installed_tools
-        && let Ok(json) = serde_json::to_string(tools)
-    {
-        env.insert("MISE_INSTALLED_TOOLS".to_string(), json);
+    if let Some((name, json)) = tools.and_then(HookTools::env_var) {
+        env.insert(name.to_string(), json);
     }
     env.insert("MISE_NO_HOOKS".to_string(), "1".to_string());
     env.insert(
@@ -831,7 +956,12 @@ fn task_hook_args(root: &Path, hook: Hooks, task_name: &str) -> Vec<String> {
         root.to_string_lossy().into_owned(),
         "run".to_string(),
     ];
-    if hook == Hooks::Preinstall {
+    // Before an install the tools are not there yet, and around a removal installing the
+    // missing ones would put back what is being removed.
+    if matches!(
+        hook,
+        Hooks::Preinstall | Hooks::Preuninstall | Hooks::Postuninstall
+    ) {
         args.push("--skip-tools".to_string());
     }
     args.push(task_name.to_string());

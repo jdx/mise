@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# `mise audit --monorepo` checks every config root in one run, and
+# `--no-global` leaves out what only the user's own setup asks for.
+
+export MISE_EXPERIMENTAL=1
+
+mkdir -p "$HOME/.config/mise"
+cat <<EOF >"$HOME/.config/mise/config.toml"
+[tools]
+go = "1.22.0"
+EOF
+
+mkdir -p repo/.git repo/a repo/b
+cat <<EOF >repo/mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[tools]
+zig = "0.13.0"
+EOF
+cat <<EOF >repo/a/mise.toml
+[tools]
+"npm:lodash" = "4.17.15"
+EOF
+cat <<EOF >repo/b/mise.toml
+# the same version as the sibling asks for
+[tools]
+"npm:lodash" = "4.17.15"
+EOF
+cd repo || exit 1
+
+# Without --monorepo only the current directory's tools are checked.
+assert_not_contains "mise audit 2>&1 || true" "npm:lodash"
+assert_fail_contains "mise audit --monorepo" "GHSA-35jh-r3h4-6jhm"
+# The root's own tools are checked too.
+assert_contains "mise audit --monorepo zig 2>&1" "not checked, no known advisory source: zig@0.13.0"
+# The result is the same from inside a project.
+assert_fail_contains "cd b && mise audit --monorepo" "GHSA-35jh-r3h4-6jhm"
+assert_fail_contains "MISE_MONOREPO=1 mise audit npm:lodash" "GHSA-35jh-r3h4-6jhm"
+
+# A version two projects ask for is listed once, and SARIF has a result for each.
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq '[.vulnerabilities[] | select(.id == \"GHSA-35jh-r3h4-6jhm\")] | length'" "1"
+mise audit --monorepo --format sarif >../audit.sarif 2>/dev/null || true
+cat <<'EOF' >../location.jq
+.runs[0].results[] | select(.ruleId == "GHSA-35jh-r3h4-6jhm")
+| .locations[0].physicalLocation
+| "\(.artifactLocation.uri):\(.region.startLine)"
+EOF
+assert "jq -r -f ../location.jq ../audit.sarif | sort | paste -sd, -" "a/mise.toml:2,b/mise.toml:3"
+
+# The global go is checked unless --no-global leaves it out.
+assert_fail_contains "mise audit --monorepo" "GO-2024-2887"
+assert_not_contains "mise audit --monorepo --no-global 2>&1 || true" "GO-2024-2887"
+assert_fail_contains "mise audit" "GO-2024-2887"
+assert_succeed "mise audit --no-global"
+assert_succeed "MISE_GO_VERSION=1.22.0 mise audit --no-global"
+assert_fail_contains "mise audit --no-global go" "no version of go is configured"
+
+assert_fail_contains "mise audit --monorepo npm:lodash@4.17.15" "TOOL@VERSION cannot be combined with --monorepo"
+assert_fail_contains "mise audit --monorepo node" "no version of node is configured"
+assert_not_contains "mise audit --monorepo node 2>&1 || true" "@VERSION"
+assert_fail_contains "cd .. && mise audit --monorepo" "monorepo_root = true"
+
+# Each directory's own version aliases pick the release it is checked at.
+cat <<EOF >a/mise.toml
+[tools]
+"npm:lodash" = "pinned"
+
+[tool_alias."npm:lodash".versions]
+pinned = "4.17.15"
+EOF
+cat <<EOF >b/mise.toml
+[tools]
+"npm:lodash" = "pinned"
+
+[tool_alias."npm:lodash".versions]
+pinned = "4.17.20"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.20"
+
+# Version templates render with each directory's vars, also those of a file
+# the directory inherits.
+cat <<EOF >>mise.toml
+
+[vars]
+release = "4.17.21"
+EOF
+cat <<EOF >a/mise.toml
+[vars]
+release = "4.17.15"
+
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+cat <<EOF >b/mise.toml
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[vars]
+release = "4.17.21"
+
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+echo "" >b/mise.toml
+cat <<EOF >a/mise.toml
+[vars]
+release = "4.17.15"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+
+# Likewise for env, inherited from the monorepo root unless the directory
+# overrides it.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[env]
+RELEASE = "4.17.21"
+
+[tools]
+"npm:lodash" = "{{ env.RELEASE }}"
+EOF
+cat <<EOF >a/mise.toml
+[env]
+RELEASE = "4.17.15"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+assert "cd a && mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+
+# Dotenv files are found from each directory, not from the current one.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[tools]
+"npm:lodash" = "{{ env.RELEASE }}"
+EOF
+echo "" >a/mise.toml
+echo "RELEASE=4.17.21" >.env
+echo "RELEASE=4.17.15" >a/.env
+assert "MISE_ENV_FILE=.env mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+assert "cd a && MISE_ENV_FILE=.env mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+rm .env a/.env
+
+# `cwd` in templates is the audited directory.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[env]
+RELEASE = '{% if "/repo/a" in cwd %}4.17.15{% else %}4.17.21{% endif %}'
+
+[tools]
+"npm:lodash" = "{{ env.RELEASE }}"
+EOF
+echo "" >a/mise.toml
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[tools]
+"npm:lodash" = '{% if "/repo/a" in cwd %}4.17.15{% else %}4.17.21{% endif %}'
+EOF
+echo "" >a/mise.toml
+assert "cd a && mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+
+# Each directory's own `no_env` setting decides whether its env loads.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[settings]
+no_env = true
+EOF
+cat <<EOF >a/mise.toml
+[settings]
+no_env = false
+env_file = ".env"
+
+[tools]
+"npm:lodash" = "{{ env.RELEASE | default(value='4.17.21') }}"
+EOF
+echo "RELEASE=4.17.15" >a/.env
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15"
+rm a/.env
+
+# A directory with only an idiomatic version file counts by its own settings,
+# even when mise runs in a directory that disables those files.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b", "c"]
+
+[settings]
+idiomatic_version_file_enable_tools = ["go"]
+EOF
+cat <<EOF >a/mise.toml
+[settings]
+idiomatic_version_file_enable_tools = []
+EOF
+rm b/mise.toml
+mkdir c
+echo "1.22.0" >c/.go-version
+assert_fail_contains "mise audit --monorepo --no-global go" "GO-2024-2887"
+assert_fail_contains "cd a && mise audit --monorepo --no-global go" "GO-2024-2887"
+
+# A directory that gives a tool name another backend than the current one does
+# is refused instead of checked as the wrong tool.
+cat <<EOF >a/mise.toml
+[tool_alias]
+lodash = "npm:lodash"
+
+[tools]
+lodash = "4.17.15"
+EOF
+assert_fail_contains "mise audit --monorepo" "[tool_alias] gives lodash another backend"

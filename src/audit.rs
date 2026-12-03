@@ -340,6 +340,16 @@ fn cvss4_base(vector: &str) -> Option<String> {
     Some(std::iter::once("CVSS:4.0").chain(metrics).join("/"))
 }
 
+/// A request for a tool version.
+#[derive(Debug, Clone)]
+pub struct Asked {
+    pub source: ToolSource,
+    /// The tool as `source` names it.
+    pub requested: Arc<BackendArg>,
+    /// The version as `source` asks for it, such as `20` for `20.18.1`.
+    pub requested_version: String,
+}
+
 /// One advisory that affects one tool version.
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
@@ -366,6 +376,10 @@ pub struct Finding {
     /// The version as `source` asks for it, such as `20` for `20.18.1`.
     #[serde(skip)]
     pub requested_version: String,
+    /// The other sources that ask for this version, such as other projects of
+    /// a monorepo.
+    #[serde(skip)]
+    pub also_asked_by: Vec<Asked>,
 }
 
 /// A tool version that was not looked up.
@@ -442,6 +456,16 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
         let version = tv.version;
         let key = (backend.id().to_string(), version.clone(), queries.clone());
         if let Some(plan) = listed.get(&key) {
+            if let Some(i) = *plan {
+                let (.., asked): &mut (_, _, _, Vec<Asked>) = &mut planned[i];
+                if asked.iter().all(|a| a.source != source) {
+                    asked.push(Asked {
+                        source,
+                        requested,
+                        requested_version,
+                    });
+                }
+            }
             item_plan.push(*plan);
             continue;
         }
@@ -454,7 +478,11 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
             });
             None
         } else {
-            let asked = (source, requested, requested_version);
+            let asked = vec![Asked {
+                source,
+                requested,
+                requested_version,
+            }];
             planned.push((backend, version, queries, asked));
             Some(planned.len() - 1)
         };
@@ -493,7 +521,10 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
     let mut seen: Vec<HashSet<String>> = vec![HashSet::new(); planned.len()];
     let mut hit = vec![false; planned.len()];
     for (i, package, vulns) in results {
-        let (backend, version, _, (source, requested, requested_version)) = &planned[i];
+        let (backend, version, _, asked) = &planned[i];
+        let (first, others) = asked
+            .split_first()
+            .expect("a planned version was asked for");
         for vuln in vulns {
             let names = std::iter::once(&vuln.id)
                 .chain(&vuln.aliases)
@@ -536,9 +567,10 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
                 fixed,
                 aliases: vuln.aliases,
                 id: vuln.id,
-                source: source.clone(),
-                requested: requested.clone(),
-                requested_version: requested_version.clone(),
+                source: first.source.clone(),
+                requested: first.requested.clone(),
+                requested_version: first.requested_version.clone(),
+                also_asked_by: others.to_vec(),
             });
         }
     }

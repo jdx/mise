@@ -45,6 +45,19 @@ mod tests {
     use super::version_lt;
 
     #[test]
+    fn no_experimental_feature_is_past_its_revisit_version() {
+        let due: Vec<_> = mise_config::experimental::revisits()
+            .filter(|(_, revisit)| !version_lt(env!("CARGO_PKG_VERSION"), revisit))
+            .collect();
+        assert!(
+            due.is_empty(),
+            "mise has reached the version to revisit these experimental features by: {due:?}. \
+             Make each one stable or remove it, or ask jdx for a later version in \
+             crates/mise-config/src/experimental.rs"
+        );
+    }
+
+    #[test]
     fn version_lt_compares_each_number() {
         assert!(version_lt("2026.10.3", "2027.1.0"));
         assert!(version_lt("2026.9.9", "2026.10.0"));

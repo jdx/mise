@@ -78,7 +78,7 @@
 - [SOPS files](https://mise.jdx.dev/environments/secrets/sops.html): Commit a SOPS-encrypted .env.json, .env.yaml or .env.toml file and load it with env._.file. mise decrypts it each time it loads the environment.
 - [age values (experimental)](https://mise.jdx.dev/environments/secrets/age.html): Store individual secrets in mise.toml as age encrypted values. mise encrypts and decrypts them itself, so you need only an age identity or an SSH key.
 - [Shell aliases](https://mise.jdx.dev/shell-aliases.html): Define shell aliases in mise.toml. In a Bash, Zsh or Fish shell where mise is activated, mise sets them when you enter the directory and removes them when you leave.
-- [Hooks](https://mise.jdx.dev/hooks.html): Hooks run commands when something happens: a shell with mise activate changes directory (including entering or leaving a project) or detects a change to a watched file, or mise installs tools.
+- [Hooks](https://mise.jdx.dev/hooks.html): Hooks run commands when something happens: a shell with mise activate changes directory or detects a change to a watched file, or mise installs or removes tools.
 - [Migrating from direnv](https://mise.jdx.dev/direnv.html): mise sets environment variables, loads dotenv files and adds PATH entries when you enter a directory, so a project that uses direnv for those things can drop it.
 
 ## Tasks

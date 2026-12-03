@@ -13,9 +13,9 @@ assert_contains "mise doctor" "/tmp/fake-system-bin"
 # Restore PATH for remaining tests
 export PATH="${PATH#/tmp/fake-system-bin:}"
 
-mise p add uv
-mise use uv
-assert_contains "mise doctor" "asdf:uv@"
+mise p add jq
+mise use jq@1.7.1
+assert_contains "mise doctor" "asdf:jq@"
 assert_contains "mise doctor" "self_update_available"
 assert_contains "mise doctor -J" "dummy"
 assert_contains "mise doctor -J" "self_update_available"

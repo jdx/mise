@@ -26,6 +26,17 @@ Severity is the rating the advisory database gives, or else the one the
 advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
 vector and its base score.
 
+`--monorepo` checks the monorepo root and every directory in
+`[monorepo].config_roots` in one run, each with the configs it would see if
+mise ran there. The table and `--json` list a tool version once however many
+of them ask for it, while SARIF has a result for each file that asks. A
+`[tool_alias]` that gives a tool another backend has to be the same in all
+of these directories and in the current one, or the audit fails.
+
+`--no-global` leaves out the tools that only global and system configs or
+`MISE_<TOOL>_VERSION` environment variables ask for, so that the result
+depends on the project alone.
+
 `--json` prints an object with two lists. Each entry of `vulnerabilities`
 has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 `fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
@@ -50,6 +61,13 @@ report cannot close alerts.
 - **`--format <FORMAT>`** — Output format [default: table]
 
   **Choices:** `table`, `json`, `sarif`
+- **`--monorepo`** — Also check the tools of every config root in `[monorepo].config_roots`
+
+  Requires `monorepo_root = true` and an explicit `config_roots` list in the
+  monorepo root's config. Uses the active MISE_ENV.
+
+  **Environment Variable:** `MISE_MONOREPO`
+- **`--no-global`** — Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables
 - **`--no-header`** — Do not print the table header
 - **`-h --help`** — Print help
 
@@ -74,6 +92,12 @@ Print the advisories as JSON
 
 ```
 mise audit --json
+```
+
+Check every project of a monorepo, without your global tools
+
+```
+mise audit --monorepo --no-global
 ```
 
 Write a report for GitHub code scanning

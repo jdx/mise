@@ -9,6 +9,7 @@ use crate::backend::pipx::PIPXBackend;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::errors::split_install_result;
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
     resolve_cli_minimum_release_age,
@@ -1257,6 +1258,18 @@ impl Upgrade {
                     PruneMode::None => unreachable!(),
                 }
             }
+            if matches!(prune_mode, PruneMode::Immediate) {
+                let uninstalling = to_remove
+                    .iter()
+                    .map(|(o, current)| {
+                        let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
+                        UninstalledToolInfo::from(&tv)
+                    })
+                    .collect::<Vec<_>>();
+                for hook in [Hooks::Preuninstall, Hooks::Postuninstall] {
+                    hooks::run_uninstall_hooks(config, hook, &uninstalling, true).await;
+                }
+            }
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
             }
@@ -1679,7 +1692,13 @@ impl Upgrade {
                         .iter()
                         .map(|tv| (format!("{}@{}", tv.ba().short, tv.version), tv.style())),
                 );
-                for old_tv in immediate {
+                let uninstalling = immediate
+                    .iter()
+                    .map(UninstalledToolInfo::from)
+                    .collect::<Vec<_>>();
+                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
+                let mut uninstalled = Vec::with_capacity(uninstalling.len());
+                for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
                     let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
                     let tool = progress
                         .as_ref()
@@ -1693,6 +1712,9 @@ impl Upgrade {
                         .await;
                     if let Some(tool) = &tool {
                         tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                    }
+                    if result.is_ok() || info.is_removed() {
+                        uninstalled.push(info);
                     }
                     match result {
                         Err(e) => warn!(
@@ -1711,6 +1733,7 @@ impl Upgrade {
             if let Some(progress) = progress.as_mut() {
                 progress.finish(vec![]);
             }
+            hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
         }
 
         mpr.finish_progress();

@@ -249,6 +249,119 @@ fn test_extract_archive_zip() {
     assert_eq!(content, "hello world");
 }
 
+/// Directories with no entry of their own get the mode of any new directory,
+/// not the 0700 the zip crate creates them with.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_without_entries_are_not_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("lib/app/ebin", options.unix_permissions(0o750))
+        .unwrap();
+    zip.start_file("lib/app/ebin/mod.beam", options).unwrap();
+    zip.start_file("share/doc/README", options).unwrap();
+    zip.start_file("kept/file", options).unwrap();
+    zip.start_file("win\\sub\\file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let kept = dest.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    for implicit in ["lib", "lib/app", "share", "share/doc", "win", "win/sub"] {
+        assert_eq!(mode(&dest.join(implicit)), mode(&reference), "{implicit}");
+    }
+    // Stored modes and directories that were already there are left alone.
+    assert_eq!(mode(&dest.join("lib/app/ebin")), 0o750);
+    assert_eq!(mode(&kept), 0o700);
+    assert_eq!(
+        ls(&dest).unwrap().len(),
+        4,
+        "the probe directory is removed"
+    );
+}
+
+/// An existing directory that the archive makes read-only does not keep what is
+/// created below it owner-only.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_below_one_the_archive_makes_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("parent", options.unix_permissions(0o555))
+        .unwrap();
+    zip.start_file("parent/child/file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let parent = dest.join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    assert_eq!(mode(&parent.join("child")), mode(&reference));
+    assert_eq!(mode(&parent), 0o555);
+    // So the temporary directory can be removed.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A new directory takes the default ACL of the directory it is created under,
+/// which can be stricter than the destination's.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_unzip_directories_follow_the_default_acl_of_their_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let private = dest.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    // Version 2, then `user::rwx`, `group::---` and `other::---`.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01u16, 7u16), (0x04, 0), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    if let Err(err) = xattr::set(&private, "system.posix_acl_default", &acl) {
+        eprintln!("skipping: no default ACLs here: {err}");
+        return;
+    }
+
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    zip.start_file(
+        "private/new/deep/file",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    for new in ["private/new", "private/new/deep"] {
+        let mode = dest.join(new).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{new}");
+    }
+}
+
 #[test]
 fn test_extract_archive_7z_dest_with_parent_dir() {
     use tempfile::tempdir;

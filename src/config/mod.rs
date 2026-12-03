@@ -152,6 +152,23 @@ pub struct MonorepoUnion {
     pub repo_urls: HashMap<String, String>,
 }
 
+/// `dir`'s full hierarchy (ancestors up to the filesystem ceiling, then global
+/// and system config), as if mise ran there. Siblings are never ancestors, so
+/// their overrides cannot leak.
+async fn load_config_hierarchy(
+    dir: &Path,
+    idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+) -> Result<ConfigMap> {
+    let dir_idiomatic_filenames = idiomatic_filenames_for_root(dir, idiomatic_filenames).await?;
+    let dir_config_filenames = dir_idiomatic_filenames
+        .keys()
+        .chain(DEFAULT_CONFIG_FILENAMES.iter())
+        .cloned()
+        .collect_vec();
+    let paths = load_config_paths_from(dir, &dir_config_filenames, false);
+    load_config_files_from_paths(&paths, &dir_idiomatic_filenames).await
+}
+
 fn extend_monorepo_tool_request_set(union: &mut ToolRequestSet, requests: &ToolRequestSet) {
     union
         .unknown_tools
@@ -188,6 +205,9 @@ pub struct Config {
     /// needs something a dry run must not do, such as running `exec()`.
     bootstrap_dry_run_unresolved_vars: IndexSet<String>,
     pub project_root: Option<PathBuf>,
+    /// The dotenv files of another directory, for a config that views it.
+    /// `None` uses the current directory's.
+    dir_view: Option<settings::DirView>,
     pub all_aliases: AliasMap,
     pub repo_urls: HashMap<String, String>,
     pub vars: IndexMap<String, String>,
@@ -354,6 +374,7 @@ impl Config {
             project_root,
             repo_urls,
             shell_aliases: self.shell_aliases.clone(),
+            dir_view: self.dir_view.clone(),
             tera_files: self.tera_files.clone(),
             vars: self.vars.clone(),
             vars_results: OnceCell::new(),
@@ -423,6 +444,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: Default::default(),
+            dir_view: None,
             aliases: Default::default(),
             project_root: Default::default(),
             repo_urls: Default::default(),
@@ -449,6 +471,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: config.all_aliases.clone(),
+            dir_view: config.dir_view.clone(),
             aliases: config.aliases.clone(),
             project_root: config.project_root.clone(),
             repo_urls: config.repo_urls.clone(),
@@ -785,6 +808,19 @@ impl Config {
                 Ok(ts)
             })
             .await
+    }
+
+    /// The directory this config is seen from: `cwd` in its templates.
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        match &self.dir_view {
+            Some(view) => view.cwd.as_deref(),
+            None => dirs::CWD.as_deref(),
+        }
+    }
+
+    /// The backend a `[tool_alias]` gives the tool `short`.
+    pub fn aliased_backend(&self, short: &str) -> Option<&str> {
+        self.all_aliases.get(short)?.backend.as_deref()
     }
 
     fn has_tool_alias(&self, short: &str) -> bool {
@@ -1212,6 +1248,52 @@ impl Config {
         monorepo_config_root_dirs_for(&self.config_files, filenames)
     }
 
+    /// The config of the monorepo root and of each of `[monorepo].config_roots`,
+    /// seen from there: its config files, vars, env, dotenv files and aliases.
+    /// Unlike [`Self::monorepo_union`], a request stays with the directory
+    /// that sees it. The result does not depend on which directory of the
+    /// monorepo mise runs in.
+    pub async fn monorepo_config_hierarchies(&self) -> Result<Vec<Arc<Self>>> {
+        let idiomatic_filenames = load_idiomatic_filenames().await;
+        // Every declared directory, whatever files it holds: which idiomatic
+        // version files count is up to each directory's own settings.
+        let roots = self.monorepo_config_root_dirs(None)?;
+        let mut hierarchies = vec![];
+        for dir in self.monorepo_root().into_iter().chain(roots).unique() {
+            let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
+            // The directory's vars, resolved without those of the current one.
+            let mut vars_config = self.with_config_files(config_files.clone());
+            let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
+            own.tera_ctx.remove("vars");
+            own.vars.clear();
+            let view = settings::DirView::resolve_from(&dir)?;
+            own.dir_view = Some(view.clone());
+            let vars: IndexMap<String, String> = load_vars(&vars_config)
+                .await?
+                .vars
+                .into_iter()
+                .map(|(key, (value, _))| (key, value))
+                .collect();
+            for cf in config_files.values() {
+                cf.set_template_view(&dir, &vars);
+            }
+            let mut config = self.with_config_files(config_files);
+            let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+            own.tera_ctx.insert("vars", &vars);
+            own.vars = vars;
+            own.aliases = load_aliases(&own.config_files)?;
+            own.all_aliases = own.load_all_aliases();
+            own.dir_view = Some(view);
+            // Not from the env cache, whose key does not tell directories apart.
+            let env = config.load_env(false).await?;
+            for cf in config.config_files.values() {
+                cf.set_template_env(&env);
+            }
+            hierarchies.push(config);
+        }
+        Ok(hierarchies)
+    }
+
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
         Ok(self.monorepo_union().await?.tool_request_set)
     }
@@ -1252,19 +1334,7 @@ impl Config {
 
         let mut union = ToolRequestSet::new();
         for root in roots {
-            let root_idiomatic_filenames =
-                idiomatic_filenames_for_root(&root, &idiomatic_filenames).await?;
-            let root_config_filenames = root_idiomatic_filenames
-                .keys()
-                .chain(DEFAULT_CONFIG_FILENAMES.iter())
-                .cloned()
-                .collect_vec();
-            // The root's full hierarchy (ancestors up to the filesystem
-            // ceiling, then global and system config), as if mise ran there.
-            // Siblings are never ancestors, so their overrides cannot leak.
-            let root_paths = load_config_paths_from(&root, &root_config_filenames, false);
-            let root_config_files =
-                load_config_files_from_paths(&root_paths, &root_idiomatic_filenames).await?;
+            let root_config_files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
             for (path, cf) in root_config_files.clone() {
                 config_files.entry(path).or_insert(cf);
             }
@@ -1815,7 +1885,11 @@ impl Config {
     /// caller reaches this directly, not through the `OnceCell`) and the
     /// on-disk `CachedNonToolEnv`, in either direction.
     async fn load_env(self: &Arc<Self>, use_cache: bool) -> Result<EnvResults> {
-        if Settings::no_env() || Settings::get().no_env.unwrap_or(false) {
+        let dotenv = self
+            .dir_view
+            .clone()
+            .unwrap_or_else(settings::DirView::current);
+        if Settings::no_env() || dotenv.no_env {
             return Ok(EnvResults::default());
         }
         time!("load_env start");
@@ -1936,18 +2010,16 @@ impl Config {
                 .env_paths
                 .insert(0, dirs::COMMAND_WRAPPERS.clone());
         }
-        let settings = Settings::get();
-        for env_file in settings.env_files() {
+        for env_file in dotenv.files {
             if env_results.env_files.contains(&env_file) {
                 continue;
             }
             // An absolute entry names one file the operator chose, which safe mode keeps. A
             // relative one is searched for upward from the working directory, so it can be a
             // file a repository supplies.
-            let named = settings
-                .env_file
+            let named = dotenv
+                .names
                 .iter()
-                .flatten()
                 .any(|name| name.is_absolute() && *name == env_file);
             let allowed = if named {
                 config_file::named_env_file_trust_check(&env_file, None)?

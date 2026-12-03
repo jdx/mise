@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+
+# A version alias pointing at a `path:` directory still marks the tool as the provider of
+# that directory's commands, so its other missing version is installed.
+
+mkdir -p local/bin
+printf '#!/usr/bin/env bash\n' >local/bin/dummy
+chmod +x local/bin/dummy
+
+cat >mise.toml <<EOF
+[tools]
+dummy = ["mine", "2.0.0"]
+
+[tool_alias.dummy.versions]
+mine = "path:$PWD/local"
+EOF
+
+assert_succeed "mise hook-not-found -s bash -- dummy"
+assert_contains "mise ls dummy --installed" "2.0.0"

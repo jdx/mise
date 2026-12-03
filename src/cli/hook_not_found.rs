@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use crate::request_exit;
 
 use eyre::Result;
@@ -41,25 +43,41 @@ impl HookNotFound {
                 .filter(|(path, _)| is_global_config(path) || is_path_trusted(path))
                 .map(|(path, cf)| (path.clone(), cf.clone()))
                 .collect();
-            let mut ts = ToolsetBuilder::new()
-                .with_config_files(trusted)
-                .build(&config)
-                .await?;
-            if ts
-                .install_missing_bin(&mut config, &self.bin, false)
-                .await?
-                .is_some()
-            {
-                return Ok(());
+            // Most commands that reach here are typos. Resolving versions can wait on the
+            // network, even offline resolution for aliases such as `dotnet@lts`, so nothing
+            // is resolved unless a configured tool could provide the command (#16420).
+            let unresolved = ToolsetBuilder::new()
+                .with_config_files(trusted.clone())
+                .build_unresolved(&config)?;
+            // Read off the requests: a version whose lookup fails is still the config's
+            // choice of that tool, which the registry fallback must not answer.
+            let configured: Vec<&str> = unresolved
+                .versions
+                .iter()
+                .filter(|(_, tvl)| tvl.requests.iter().any(|r| r.is_os_supported()))
+                .map(|(ba, _)| ba.short.as_str())
+                .collect();
+            if unresolved.may_provide_bin(&config, &self.bin).await {
+                let mut ts = ToolsetBuilder::new()
+                    .with_config_files(trusted)
+                    .build(&config)
+                    .await?;
+                if ts
+                    .install_missing_bin(&mut config, &self.bin, false)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
             }
             if settings.not_found_auto_install_registry
                 && let Some(tool) = registry_bin_provider(&self.bin, &settings)
-                && !ts
-                    .list_current_versions()
-                    .into_iter()
-                    .any(|(_, version)| version.ba().short == tool)
+                && !configured.contains(&tool)
                 && !untrusted_config_may_request(&config, tool)
             {
+                // The user asked for this install, so it gets the network budget of
+                // `mise use`, not the one this command has for answering a typo.
+                crate::env::PREFER_OFFLINE.store(false, Ordering::Relaxed);
                 Use::use_global_registry_tool(tool).await?;
                 return Ok(());
             }

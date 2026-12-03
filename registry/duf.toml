@@ -1,3 +1,3 @@
-backends = ["aqua:muesli/duf", "asdf:NeoHsu/asdf-duf"]
+backends = ["aqua:muesli/duf"]
 description = "Disk Usage/Free Utility - a better 'df' alternative"
 version_order = "semver"

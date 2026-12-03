@@ -312,6 +312,14 @@ const keyGuides: Record<string, Guide> = {
     text: "Install hooks",
     link: "/hooks.html#preinstall-postinstall-hook",
   },
+  "hooks.preuninstall": {
+    text: "Uninstall hooks",
+    link: "/hooks.html#preuninstall-postuninstall-hook",
+  },
+  "hooks.postuninstall": {
+    text: "Uninstall hooks",
+    link: "/hooks.html#preuninstall-postuninstall-hook",
+  },
   watch_files: { text: "Watch files", link: "/hooks.html#watch-files-hook" },
   "tasks.<name>.run": {
     text: "Task commands",

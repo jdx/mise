@@ -839,7 +839,7 @@ impl Install {
                     ts,
                     Hooks::Postinstall,
                     None,
-                    Some(&[]),
+                    Some(hooks::HookTools::Installed(&[])),
                     self.is_dry_run(),
                     false,
                 )

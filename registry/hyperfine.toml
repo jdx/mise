@@ -1,7 +1,3 @@
-backends = [
-  "aqua:sharkdp/hyperfine",
-  "asdf:volf52/asdf-hyperfine",
-  "cargo:hyperfine",
-]
+backends = ["aqua:sharkdp/hyperfine", "cargo:hyperfine"]
 description = "A command-line benchmarking tool"
 version_order = "semver"

@@ -4,6 +4,3 @@ version_order = "semver"
 
 [[backends]]
 full = "github:protocolbuffers/protobuf-javascript"
-
-[[backends]]
-full = "asdf:pbr0ck3r/asdf-protoc-gen-js"

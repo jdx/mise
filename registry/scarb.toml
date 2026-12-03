@@ -1,4 +1,4 @@
-backends = ["github:software-mansion/scarb", "asdf:software-mansion/asdf-scarb"]
+backends = ["github:software-mansion/scarb"]
 bins = [
   "scarb",
   "scarb-cairo-language-server",
