@@ -1390,15 +1390,7 @@ impl Run {
                 &config,
                 &args,
                 self.skip_deps,
-                crate::task::workspace::git::WorkspaceGitRevisions::resolve(
-                    self.affected_base.as_deref(),
-                    self.affected_head.as_deref(),
-                    crate::task::workspace::git::AffectedSources {
-                        committed: self.affected_committed,
-                        uncommitted: self.affected_uncommitted,
-                        untracked: self.affected_untracked,
-                    },
-                ),
+                self.affected_revisions(),
                 self.affected_explain,
                 self.affected_json.then_some(self.args_last.as_slice()),
                 TagSelection {
@@ -2353,6 +2345,19 @@ impl Run {
         Ok(())
     }
 
+    /// The Git revisions `--affected` compares.
+    fn affected_revisions(&self) -> crate::task::workspace::git::WorkspaceGitRevisions {
+        crate::task::workspace::git::WorkspaceGitRevisions::resolve(
+            self.affected_base.as_deref(),
+            self.affected_head.as_deref(),
+            crate::task::workspace::git::AffectedSources {
+                committed: self.affected_committed,
+                uncommitted: self.affected_uncommitted,
+                untracked: self.affected_untracked,
+            },
+        )
+    }
+
     /// Create TaskExecutor after tool installation to ensure caches are populated
     fn setup_executor(&mut self) -> Result<()> {
         let executor_config = crate::task::task_executor::TaskExecutorConfig {
@@ -2375,6 +2380,7 @@ impl Run {
             secrets_file_dir: self.tmpdir.join("secrets"),
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
+            affected: self.affected.then(|| self.affected_revisions()),
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,

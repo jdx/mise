@@ -333,6 +333,48 @@ mise picks the revisions in this order:
 Both revisions must exist in the clone, so fetch enough history in CI, for
 example with `fetch-depth: 0` in `actions/checkout`.
 
+### Narrow the work inside a task {#affected-env}
+
+mise picks which tasks run. A tool such as Vitest can narrow the work further
+inside each one. Under `--affected`, every task in the run, dependencies
+included, gets these variables:
+
+| Variable             | Value                           |
+| -------------------- | ------------------------------- |
+| `MISE_AFFECTED`      | `1`                             |
+| `MISE_AFFECTED_BASE` | The base revision mise resolved |
+| `MISE_AFFECTED_HEAD` | The head revision mise resolved |
+
+```mise-toml
+[tasks.test]
+run = '''
+if [ "${MISE_AFFECTED:-}" = 1 ]; then
+  exec vitest run --changed="$MISE_AFFECTED_BASE"
+fi
+exec vitest run
+'''
+```
+
+```sh
+mise run --affected --affected-base origin/main '//packages/...:test'
+```
+
+The revisions are the names mise was given or picked, such as `origin/main` or
+`HEAD~1`, not commit hashes. They are set whichever
+[sources of change](#affected-tasks) count, and the tool applies its own rules
+to choose what to run.
+
+A `mise run` that one of these tasks starts inherits the variables, and if it
+passes `--affected` it compares the same base and head by default.
+
+::: warning
+[`sources`](/tasks/caching.html) and the artifact cache cannot tell that a
+script narrowed its work: a successful narrowed run counts as a full one, so a
+later full run can be skipped. For a task that narrows its work, leave out
+`sources`, or enable the [artifact cache](/tasks/caching.html) with
+`MISE_AFFECTED` and `MISE_AFFECTED_BASE` in `cache.env`.
+:::
+
 ### Files that select no project {#affected-ignore}
 
 A file outside every project, such as `README.md` or `LICENSE`, selects every
