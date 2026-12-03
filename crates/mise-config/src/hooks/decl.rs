@@ -2,7 +2,7 @@
 //!
 //! What an untagged [`HookDefItem`](super::HookDefItem) means depends on the event: a `script`
 //! with a `shell` is evaluated in the active shell for `enter`, `leave` and `cd`, while the
-//! install hooks ignore the `shell`. The parser reads one table for all of them
+//! install and uninstall hooks ignore the `shell`. The parser reads one table for all of them
 //! ([`HookTable`](super::HookTable)), so the shapes an event accepts are described here, and
 //! nothing parses into these types. A test checks that they name exactly the keys the parser
 //! reads. The doc comments are the descriptions in `schema/mise.json`; notes for Rust readers
@@ -74,15 +74,15 @@ pub struct HookSpawnedScriptsTable {
     pub scripts: Vec<String>,
 }
 
-// `script` and `scripts` in a preinstall or postinstall hook, which ignore the `shell`.
+// `script` and `scripts` in an install or uninstall hook, which ignore the `shell`.
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated, extend("deprecated" = true))]
 pub struct HookInstallScriptTable {
-    /// deprecated alias for run in preinstall/postinstall hooks; executes in a subprocess
+    /// deprecated alias for run in install/uninstall hooks; executes in a subprocess
     #[schemars(schema_with = "refs::hook_script_value", extend("deprecated" = true))]
     pub script: HookScripts,
-    /// ignored for preinstall/postinstall hooks that use script; use a run hook to select an inline shell
+    /// ignored for install/uninstall hooks that use script; use a run hook to select an inline shell
     #[schemars(extend("deprecated" = true))]
     pub shell: Option<String>,
 }
@@ -91,10 +91,10 @@ pub struct HookInstallScriptTable {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated, extend("deprecated" = true))]
 pub struct HookInstallScriptsTable {
-    /// deprecated alias for run in preinstall/postinstall hooks; joins the scripts and executes them in a subprocess
+    /// deprecated alias for run in install/uninstall hooks; joins the scripts and executes them in a subprocess
     #[schemars(schema_with = "refs::hook_scripts_value", extend("deprecated" = true))]
     pub scripts: Vec<String>,
-    /// ignored for preinstall/postinstall hooks that use scripts; use a run hook to select an inline shell
+    /// ignored for install/uninstall hooks that use scripts; use a run hook to select an inline shell
     #[schemars(extend("deprecated" = true))]
     pub shell: Option<String>,
 }
@@ -135,7 +135,7 @@ fn hook_definition_items(_: &mut schemars::SchemaGenerator) -> schemars::Schema 
     schemars::json_schema!({"items": {"$ref": "#/$defs/hook_definition_item"}, "type": "array"})
 }
 
-// One hook of a `preinstall` or `postinstall` event.
+// One hook of an install or uninstall event.
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
@@ -152,7 +152,7 @@ pub enum HookInstallDefinitionItem {
 #[schemars(transform = crate::schema::one_of)]
 pub enum HookInstallDefinition {
     One(#[schemars(schema_with = "refs::hook_install_definition_item")] ()),
-    /// install hooks to run
+    /// install or uninstall hooks to run
     Many(#[schemars(schema_with = "hook_install_definition_items")] ()),
 }
 
@@ -187,4 +187,12 @@ pub struct HooksDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::hook_install_definition")]
     pub postinstall: Option<HookInstallDefinition>,
+    /// hooks to run before mise removes installed tool versions
+    #[serde(default)]
+    #[schemars(schema_with = "refs::hook_install_definition")]
+    pub preuninstall: Option<HookInstallDefinition>,
+    /// hooks to run after mise removes installed tool versions
+    #[serde(default)]
+    #[schemars(schema_with = "refs::hook_install_definition")]
+    pub postuninstall: Option<HookInstallDefinition>,
 }

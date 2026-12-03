@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# preuninstall and postuninstall run whenever mise removes an installed version.
+# https://github.com/jdx/mise/discussions/16440
+
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+preuninstall = '''
+echo "PRE $MISE_UNINSTALLED_TOOLS"
+test -d "$MISE_DATA_DIR/installs/dummy/1.0.0" && echo "PRE-PRESENT"
+true
+'''
+postuninstall = 'echo "POST $MISE_UNINSTALLED_TOOLS"'
+EOF
+
+assert_succeed "mise install"
+
+# a dry run previews the hooks without running them
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run preuninstall hook"
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook"
+
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "PRE-PRESENT"
+assert_succeed "mise install"
+output="$(mise uninstall dummy@1.0.0 2>&1)"
+assert_contains "echo '$output'" 'PRE [{"name":"dummy","version":"1.0.0","backend":'
+assert_contains "echo '$output'" 'POST [{"name":"dummy","version":"1.0.0","backend":'
+assert_contains "echo '$output'" 'installs/dummy/1.0.0"}]'
+# a task hook must not install the missing tool back
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# nothing to remove, nothing to run
+assert_not_contains "mise uninstall dummy@1.0.0 2>&1" "POST"
+
+# hooks turned off
+assert_succeed "mise install"
+assert_not_contains "MISE_NO_HOOKS=1 mise uninstall dummy@1.0.0 2>&1" "POST"
+
+# prune
+assert_succeed "mise install dummy@2.0.0"
+assert_contains "mise prune --dry-run dummy 2>&1" "Would run postuninstall hook"
+assert_contains "mise prune --yes dummy 2>&1" 'POST [{"name":"dummy","version":"2.0.0"'
+
+# upgrade --prune removes the replaced version
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[tasks.cleanup]
+run = 'echo "TASK $MISE_UNINSTALLED_TOOLS"'
+
+[hooks]
+postuninstall = { task = "cleanup" }
+EOF
+assert_succeed "mise install dummy@1.0.0"
+assert_contains "mise upgrade --prune --dry-run dummy 2>&1" "Would run postuninstall hook"
+assert_contains "mise upgrade --prune dummy 2>&1" 'TASK [{"name":"dummy","version":"1.0.0"'
+
+# deferred pruning runs the hooks from whichever command removes the version
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1"
+
+[hooks]
+preuninstall = 'echo "DEFERRED-PRE $MISE_UNINSTALLED_TOOLS"'
+postuninstall = 'echo "DEFERRED-POST $MISE_UNINSTALLED_TOOLS"'
+EOF
+assert_succeed "MISE_NO_HOOKS=1 mise uninstall --all dummy"
+assert_succeed "mise install dummy@1.0.0"
+export MISE_UPGRADE_PRUNE_AFTER=0s
+# the upgrade only schedules the removal
+assert_not_contains "mise upgrade dummy 2>&1" "DEFERRED-POST"
+output="$(mise ls dummy 2>&1)"
+assert_contains "echo '$output'" 'DEFERRED-PRE [{"name":"dummy","version":"1.0.0"'
+assert_contains "echo '$output'" 'DEFERRED-POST [{"name":"dummy","version":"1.0.0"'

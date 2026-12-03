@@ -12,6 +12,7 @@ use crate::backend::backend_type::BackendType;
 use crate::config::project::{nearest_project_tool_requests, tool_request_set};
 use crate::config::{Config, Settings};
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::install_progress::removal_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -192,6 +193,18 @@ impl Uninstall {
             }
         }
 
+        let uninstalling = to_remove
+            .iter()
+            .map(|(_, tv)| UninstalledToolInfo::from(tv))
+            .collect::<Vec<_>>();
+        hooks::run_uninstall_hooks(
+            &config,
+            Hooks::Preuninstall,
+            &uninstalling,
+            self.is_dry_run(),
+        )
+        .await;
+
         // A dry run keeps its per-line report: it exists to be read.
         let mut progress = if self.is_dry_run() {
             None
@@ -203,7 +216,9 @@ impl Uninstall {
                     .map(|(_, tv)| (crate::cli::prune::removal_key(tv), tv.style())),
             )
         };
-        for (plugin, tv) in to_remove {
+        let mut uninstalled = Vec::with_capacity(uninstalling.len());
+        let mut failure = None;
+        for ((plugin, tv), info) in to_remove.into_iter().zip(uninstalling) {
             let key = crate::cli::prune::removal_key(&tv);
             let tool = progress
                 .as_ref()
@@ -220,8 +235,10 @@ impl Uninstall {
             }
             if let Err(err) = result {
                 error!("{err}");
-                return Err(eyre!(err).wrap_err(format!("failed to uninstall {tv}")));
+                failure = Some(eyre!(err).wrap_err(format!("failed to uninstall {tv}")));
+                break;
             }
+            uninstalled.push(info);
             if self.is_dry_run() {
                 pr.finish_with_message("uninstalled (dry-run)".into());
             } else {
@@ -237,6 +254,17 @@ impl Uninstall {
         }
         if let Some(progress) = progress.as_mut() {
             progress.finish(vec![]);
+        }
+        // Runs for what was removed even when a later removal failed.
+        hooks::run_uninstall_hooks(
+            &config,
+            Hooks::Postuninstall,
+            &uninstalled,
+            self.is_dry_run(),
+        )
+        .await;
+        if let Some(err) = failure {
+            return Err(err);
         }
 
         if self.is_dry_run() {

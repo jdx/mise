@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::args::BackendArg;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::toolset::{ToolVersion, ToolsetBuilder};
 use crate::ui::multi_progress_report::MultiProgressReport;
 
@@ -254,6 +255,16 @@ pub async fn auto_prune() -> Result<()> {
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
 
+    // The due versions the loop below will uninstall.
+    let uninstalling = due
+        .iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
+        .map(|(_, tv)| UninstalledToolInfo::from(tv))
+        .collect::<Vec<_>>();
+    hooks::run_uninstall_hooks(&config, Hooks::Preuninstall, &uninstalling, false).await;
+    let mut uninstalled = Vec::with_capacity(uninstalling.len());
+
     let mpr = MultiProgressReport::get();
     let mut install_state_changed = false;
     let mut entries_awaiting_reconciliation = vec![];
@@ -308,6 +319,7 @@ pub async fn auto_prune() -> Result<()> {
             None => Ok(()),
         };
         if let Some((backend, tv)) = prunable_by_path.get(install_path) {
+            let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
             match backend
                 .uninstall_version(&config, tv, pr.as_ref(), false)
@@ -315,6 +327,7 @@ pub async fn auto_prune() -> Result<()> {
             {
                 Ok(()) => {
                     pr.finish();
+                    uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
                         Ok(()) => entries_awaiting_reconciliation.push((key, entry)),
@@ -360,6 +373,7 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     mpr.finish_progress();
+    hooks::run_uninstall_hooks(&config, Hooks::Postuninstall, &uninstalled, false).await;
     if install_state_changed {
         // The removed paths say which install roots lost a version, so a system
         // version's shims are rebuilt as well as the user's.

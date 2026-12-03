@@ -656,7 +656,7 @@ impl Toolset {
                 &hook_ts,
                 Hooks::Postinstall,
                 None,
-                Some(&installed_tools),
+                Some(hooks::HookTools::Installed(&installed_tools)),
                 opts.dry_run,
                 opts.global_hooks_only,
             )
