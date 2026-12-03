@@ -24,9 +24,16 @@ pub fn source_root() -> Result<PathBuf> {
     Ok(root.unwrap_or(&cwd).to_path_buf())
 }
 
+/// A file a config includes, as it was read.
+pub struct Include {
+    pub path: PathBuf,
+    /// A remote include is a cached copy, which is no file of the repository.
+    pub remote: bool,
+}
+
 /// The log for `report`, with paths relative to `root`. `includes` has the
-/// local files each config includes, the one that wins first.
-pub fn log(report: &Report, root: &Path, includes: &HashMap<PathBuf, Vec<PathBuf>>) -> Value {
+/// files each config includes, the one that wins first.
+pub fn log(report: &Report, root: &Path, includes: &HashMap<PathBuf, Vec<Include>>) -> Value {
     let mut rules: IndexMap<String, Value> = IndexMap::new();
     let mut results = vec![];
     let mut notifications = vec![];
@@ -133,7 +140,7 @@ fn location(
     finding: &Finding,
     asker: Asker,
     path: &Path,
-    includes: &HashMap<PathBuf, Vec<PathBuf>>,
+    includes: &HashMap<PathBuf, Vec<Include>>,
     files: &mut Files,
 ) -> (PathBuf, usize) {
     let (source, tool, _) = asker;
@@ -142,13 +149,20 @@ fn location(
         if let Some(line) = mise_toml_line(text, tool) {
             return (path.to_path_buf(), line + 1);
         }
-        let include = key_line(text, "include");
-        for included in includes.get(path).into_iter().flatten() {
-            if let Some(line) = mise_toml_line(files.text(included), tool) {
-                return (included.clone(), line + 1);
-            }
-        }
-        return (path.to_path_buf(), include.map_or(1, |line| line + 1));
+        let include_line = key_line(text, "include");
+        // The first include that sets the tool is the one in effect, so a remote
+        // one ends the search too.
+        let winner = includes
+            .get(path)
+            .into_iter()
+            .flatten()
+            .find_map(|include| {
+                mise_toml_line(files.text(&include.path), tool).map(|line| (include, line))
+            });
+        return match winner {
+            Some((include, line)) if !include.remote => (include.path.clone(), line + 1),
+            _ => (path.to_path_buf(), include_line.map_or(1, |line| line + 1)),
+        };
     }
     (
         path.to_path_buf(),
@@ -489,9 +503,20 @@ tool = "conda:postgresql"
             "c/mise.toml",
             "# shared tools\ninclude = [\"git::x\"]\n\n[tools]\nzig = \"0.13\"\n",
         );
+        // The cached copy of a remote include.
+        let cached = write("cache/fragment.toml", "[tools]\nnode = \"20\"\n");
+        let local = |path: &PathBuf| Include {
+            path: path.clone(),
+            remote: false,
+        };
+        let fragment = Include {
+            path: cached,
+            remote: true,
+        };
         let includes = HashMap::from([
-            (a.clone(), vec![shared.clone(), lower.clone()]),
-            (b.clone(), vec![shared.clone()]),
+            (a.clone(), vec![local(&shared), local(&lower)]),
+            (b.clone(), vec![local(&shared)]),
+            (remote.clone(), vec![fragment, local(&shared)]),
         ]);
         let mut node = finding("A", "node", ToolSource::MiseToml(a.clone()));
         node.also_asked_by = [b, remote.clone()]
@@ -523,7 +548,8 @@ tool = "conda:postgresql"
             })
             .collect_vec();
         // Both projects get node from the same line, which is one result. A
-        // remote include has no file to point at.
+        // remote include has no file to point at, also when it overrides a
+        // local one.
         assert_eq!(
             locations,
             vec![

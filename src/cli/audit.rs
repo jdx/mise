@@ -141,14 +141,16 @@ impl Audit {
             .iter()
             .map(|t| t.ba.clone())
             .collect::<HashSet<_>>();
-        // The local files each config includes, for SARIF to find a tool in. A
-        // remote include is a cached copy, which is no file of the repository.
+        // The files each config includes, for SARIF to find a tool in.
         let mut includes = HashMap::new();
         for (path, cf) in configs.iter().flat_map(|c| &c.config_files) {
             includes.entry(path.clone()).or_insert_with(|| {
                 cf.included_paths()
                     .into_iter()
-                    .filter(|p| !p.starts_with(*dirs::CACHE))
+                    .map(|path| sarif::Include {
+                        remote: path.starts_with(*dirs::CACHE),
+                        path,
+                    })
                     .collect_vec()
             });
         }
