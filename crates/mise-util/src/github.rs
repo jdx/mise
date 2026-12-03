@@ -1255,22 +1255,24 @@ struct MatchingRef {
 }
 
 impl ListedCommit {
-    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
-        let date: jiff::Timestamp = self
-            .commit
+    fn date(&self) -> Result<jiff::Timestamp> {
+        self.commit
             .committer
             .date
             .parse()
-            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))?;
-        Ok(date <= cutoff)
+            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))
+    }
+
+    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
+        Ok(self.date()? <= cutoff)
     }
 }
 
 /// [`resolve_commit`] under a release-age cutoff. A tag or a SHA names its
 /// commit, which is answered however new it is. A branch, `HEAD` for the default
 /// one, or any other ref is followed back along its first parents to the newest
-/// commit made by `cutoff`, stopping early at `keep`, the commit already in use,
-/// so a cutoff never moves anyone back past it.
+/// commit made by `cutoff`. A cutoff never moves anyone back from `keep`, the
+/// commit already in use, to an older one while the ref still holds it.
 pub async fn resolve_commit_before(
     repo: &str,
     git_ref: &str,
@@ -1299,8 +1301,11 @@ async fn resolve_commit_before_from(
         bail!("{git_ref} of {repo} has no commits");
     };
     let tip = tip.sha.clone();
-    if wanted(&history[0])? || names_a_fixed_commit(api_url, repo, git_ref, &tip).await? {
+    if wanted(&history[0])? {
         return Ok(tip.to_ascii_lowercase());
+    }
+    if let Some(fixed) = fixed_commit(api_url, repo, git_ref, &tip).await? {
+        return Ok(fixed.to_ascii_lowercase());
     }
     let mut current = tip.clone();
     let mut page = 1;
@@ -1310,6 +1315,14 @@ async fn resolve_commit_before_from(
         commits.extend(history.drain(..).map(|c| (c.sha.clone(), c)));
         while let Some(commit) = commits.get(&current) {
             if wanted(commit)? {
+                // `keep` may have come in through a merge, off the first
+                // parents. The history is listed newest first, so were it newer
+                // than this commit it would have been read by now.
+                if let Some(kept) = keep.and_then(|keep| commits.get(&keep.to_ascii_lowercase()))
+                    && kept.date()? > commit.date()?
+                {
+                    return Ok(kept.sha.to_ascii_lowercase());
+                }
                 return Ok(current.to_ascii_lowercase());
             }
             match commit.parents.first() {
@@ -1349,22 +1362,34 @@ async fn list_history(
         .wrap_err_with(|| format!("failed to list the commits of {git_ref} of {repo}"))
 }
 
-/// Whether `git_ref`, which names `tip`, is a tag or an abbreviated SHA. What
-/// is neither, a branch that has just been deleted included, is not taken to be.
-async fn names_a_fixed_commit(api_url: &str, repo: &str, git_ref: &str, tip: &str) -> Result<bool> {
+/// The commit `git_ref`, whose history starts at `tip`, names for good if it is
+/// a tag or an abbreviated SHA. What is neither, a branch that has just been
+/// deleted included, is not taken to be.
+async fn fixed_commit(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    tip: &str,
+) -> Result<Option<String>> {
     if git_ref == "HEAD" || git_ref.starts_with("refs/heads/") {
-        return Ok(false);
+        return Ok(None);
     }
     if git_ref.starts_with("refs/tags/") {
-        return Ok(true);
+        return Ok(Some(tip.to_string()));
     }
     if has_ref(api_url, repo, "heads", git_ref).await? {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(has_ref(api_url, repo, "tags", git_ref).await?
-        || tip
-            .to_ascii_lowercase()
-            .starts_with(&git_ref.to_ascii_lowercase()))
+    if has_ref(api_url, repo, "tags", git_ref).await? {
+        // asked of the tag itself: `tip` may be that of a branch of the same
+        // name which the tag has replaced since the history was read
+        let tag = format!("refs/tags/{git_ref}");
+        return resolve_commit_from(api_url, repo, &tag).await.map(Some);
+    }
+    let abbreviates = tip
+        .to_ascii_lowercase()
+        .starts_with(&git_ref.to_ascii_lowercase());
+    Ok(abbreviates.then(|| tip.to_string()))
 }
 
 /// Whether `repo` has the ref `refs/<namespace>/<name>`.

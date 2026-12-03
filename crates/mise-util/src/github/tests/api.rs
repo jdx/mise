@@ -383,8 +383,8 @@ fn sha(digit: char) -> String {
     std::iter::repeat_n(digit, 40).collect()
 }
 
-/// `a` is the tip, merged an hour before the cutoff's day; `s` is a side commit
-/// of that merge, older than the cutoff but never the branch's own.
+/// `a` is the tip, merged after the cutoff; `e` is a side commit of that merge,
+/// older than the cutoff but never the branch's own.
 fn history() -> String {
     let commit = |id: char, date: &str, parents: &[char]| {
         serde_json::json!({
@@ -426,6 +426,8 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
         ("tags/gone", r#"[{"ref": "refs/tags/gone-2"}]"#),
         ("heads/aaaaaaa", "[]"),
         ("tags/aaaaaaa", "[]"),
+        ("heads/moved", "[]"),
+        ("tags/moved", r#"[{"ref": "refs/tags/moved"}]"#),
     ] {
         let mock = server
             .mock(
@@ -434,6 +436,17 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
             )
             .with_header("content-type", "application/json")
             .with_body(body)
+            .create_async()
+            .await;
+        refs.push(mock);
+    }
+    for (tag, commit) in [("v1", 'a'), ("moved", 'c')] {
+        let mock = server
+            .mock(
+                "GET",
+                format!("/repos/o/r/commits/refs/tags/{tag}").as_str(),
+            )
+            .with_body(sha(commit))
             .create_async()
             .await;
         refs.push(mock);
@@ -457,12 +470,18 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
     // the commit in use is not left for an older one
     assert_eq!(resolve("main", june, Some('b')).await.unwrap(), sha('b'));
     assert_eq!(resolve("main", june, Some('B')).await.unwrap(), sha('b'));
+    // nor is one that a merge brought in
+    assert_eq!(resolve("main", june, Some('e')).await.unwrap(), sha('e'));
+    // a commit the ref no longer holds does not hold it back
+    assert_eq!(resolve("main", june, Some('f')).await.unwrap(), sha('c'));
     // a tag names its commit, and so does a SHA cut short
     assert_eq!(resolve("v1", june, None).await.unwrap(), sha('a'));
     assert_eq!(resolve("refs/tags/v1", june, None).await.unwrap(), sha('a'));
     assert_eq!(resolve("aaaaaaa", june, None).await.unwrap(), sha('a'));
     // a branch deleted since its history was read is still held back
     assert_eq!(resolve("gone", june, None).await.unwrap(), sha('c'));
+    // and a tag that has replaced one names its own commit, not the old tip
+    assert_eq!(resolve("moved", june, None).await.unwrap(), sha('c'));
     assert_eq!(
         resolve("main", "2026-07-01T00:00:00Z", None).await.unwrap(),
         sha('a')
