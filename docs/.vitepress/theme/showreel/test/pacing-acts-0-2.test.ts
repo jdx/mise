@@ -8,7 +8,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BEAT, type ReelFacts, type SectionId, sec } from "../bible";
-import type { Capture, CaptureId, ReelData } from "../captures";
+import {
+  type Capture,
+  type CaptureId,
+  type ReelData,
+  stepOf,
+} from "../captures";
 import { beatOf, type Play } from "../kit/grey";
 import type { Pace } from "../kit/pace";
 import { GAP } from "../kit/pace";
@@ -59,6 +64,70 @@ test("acts 0-II: one focal motion at a time, and each section long enough for it
         `${id} needs ${pace.need({ half: true })} beats of ${sec(id).beats}`,
       );
     }
+});
+
+/** The sections whose terminal acts keep to the plan's beats (STORYBOARD.md "Pacing", rule 9). */
+const FITTED: SectionId[] = ["use", "backends", "switch", "packslip"];
+
+/**
+ * Take `c` as a recording on a busier runner or a slower network has it:
+ * step `name`'s output arrives `wait` seconds later, and so does everything
+ * after it. The Enter's own echo is on screen within a few milliseconds.
+ */
+function waiting(c: Capture, name: string, wait: number): Capture {
+  const { enter } = stepOf(c, name);
+  const later = (t: number) => (t > enter + 0.006 ? t + wait : t);
+  return {
+    ...c,
+    frames: c.frames.map((f) => ({ ...f, t: later(f.t) })),
+    marks: c.marks.map((m) => ({ ...m, t: later(m.t) })),
+    keys: c.keys.map(([t, k]) => [later(t), k] as const),
+  };
+}
+
+test("acts 0-II: a recording whose commands wait longer than the plan's takes still fits its sections", (t) => {
+  const f = needFacts(t);
+  if (!f) return;
+  // As recorded on 2026-12-03: `mise use github:cli/cli` looked its version
+  // up for half a second longer than the reference take, which ran backends
+  // to 36 beats of 34 in every recording. packslip's `mise use hk@…` waits
+  // on the same lookup; a check, and a command that only prints, wait on a
+  // busy runner.
+  const waits: [CaptureId, string, number][] = [
+    ["C3", "jq", 0.2],
+    ["C5", "check", 0.3],
+    ["C6", "use", 0.6],
+    ["C6", "gh", 0.2],
+    ["C7", "node-api", 0.2],
+    ["C8", "use", 0.6],
+    ["C8", "sync", 0.2],
+  ];
+  const captures = { ...f.captures };
+  for (const [cid, name, wait] of waits) {
+    const c = captures[cid];
+    assert.ok(c, `the capture set has no ${cid}`);
+    captures[cid] = waiting(c, name, wait);
+  }
+  const slow: ReelData = { ...f, captures };
+  for (const [id, m] of SCENES) {
+    const { pace } = m.pacing(slow as unknown as ReelFacts);
+    assert.deepEqual(pace.issues, [], `${id}`);
+    assert.ok(
+      pace.need({ half: true }) <= sec(id).beats,
+      `${id} needs ${pace.need({ half: true })} beats of ${sec(id).beats}`,
+    );
+    // Where the terminal acts fit the plan (Pace.term `fit`), nothing is
+    // later than the plan has it: every event is still by its beat.
+    if (!FITTED.includes(id)) continue;
+    const plan = new Map(
+      (boardOf(id).plan ?? []).map((e) => [e.name, e.end] as const),
+    );
+    for (const [name, end] of Object.entries(pace.events())) {
+      const by = plan.get(name);
+      if (by !== undefined)
+        assert.ok(end <= by + 2e-3, `${id} ${name}: b${end}, planned b${by}`);
+    }
+  }
 });
 
 test("acts 0-II: no take types more than 12 keys in any second on screen", (t) => {

@@ -24,7 +24,7 @@ import { BEAT, type SectionId, sec } from "../bible";
 import type { Capture, CaptureId, ReelData } from "../captures";
 import { lerp, progress } from "../math";
 import { boardOf, type CaptionTimes, captionTimes } from "../storyboard";
-import { type Play, playsEnd } from "./grey";
+import { endBy, lapseBy, type Play, playsEnd } from "./grey";
 import { DUR, EASE, PACE } from "./style";
 
 /**
@@ -159,15 +159,24 @@ export class Pace {
    * out; its own output then holds readHold(`lines`) (termReady). `lines`
    * counts the output lines to read (default 1; 0 for a command that
    * prints nothing, like `cd`, whose prompt change still holds 2 s).
+   *
+   * `fit` is the take the plays show. The section is as long as its plan,
+   * made from one recording, and every recording times its keys and its
+   * commands a little differently. With `fit`, an act that would stop
+   * after the beat the plan stops it on gives up still time to stop
+   * there (kit/grey.ts endBy), so a slower take holds a frame for less
+   * instead of pushing every later motion, and the section, past its
+   * beats. An act the plan does not name is left as it is. A planner
+   * that writes the plan from a take schedules it without `fit`.
    */
   term(
     name: string,
     plays: (at: number) => readonly Play[],
-    o: { lines?: number; after?: number } = {},
+    o: { lines?: number; after?: number; fit?: Capture } = {},
   ): Span & { plays: readonly Play[]; held: number; enter: number } {
     const lead = enterOf(plays(0));
     const at = Math.max(this.next(o.after), this.termFree - lead);
-    const ps = plays(at);
+    const ps = o.fit ? endBy(o.fit, plays(at), this.planned(name)) : plays(at);
     const end = playsEnd(ps);
     this.termFree = end + readHold(o.lines ?? 1);
     this.readHeld = Math.max(this.readHeld, this.termFree);
@@ -183,19 +192,31 @@ export class Pace {
    * An install's rows under the time-lapse badge: the plays (install())
    * from next(), and the rows' unit kept up PACE.lapseUp from the first
    * row (the tail holds the command and the badge for what the rows lack).
+   * With `fit`, rows that would still be moving after the beat the plan
+   * stops the install on play faster to stop there (kit/grey.ts lapseBy),
+   * and never before PACE.lapseUp is over.
    */
   lapse(
     name: string,
     plays: (at: number) => readonly Play[],
     rowsFrom: (ps: readonly Play[]) => number,
+    o: { fit?: boolean } = {},
   ): Span & { plays: readonly Play[] } {
     const lead = enterOf(plays(0));
     const at = Math.max(this.next(), this.termFree - lead);
-    const ps = plays(at);
+    let ps = plays(at);
+    if (o.fit)
+      ps = lapseBy(ps, Math.max(this.planned(name), rowsFrom(ps) + lapseUp()));
     const rows = rowsFrom(ps);
     const end = Math.max(playsEnd(ps), rows + lapseUp());
     this.termFree = end;
     return { ...this.put(name, { at, end }), plays: ps };
+  }
+
+  /** The beat the storyboard's event plan has event `name` still, or Infinity where it plans none. */
+  planned(name: string): number {
+    const e = boardOf(this.id).plan?.find((x) => x.name === name);
+    return e ? e.end : Infinity;
   }
 
   /** Hold everything until the terminal's output has been read (before it clears or leaves). */
