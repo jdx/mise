@@ -435,14 +435,6 @@ pub(crate) fn extract_spki_der(cert_der: &[u8]) -> Result<Vec<u8>> {
         })
 }
 
-/// Process-global override for the Sigstore public-good TUF repository URL.
-///
-/// Set by the embedding crate from `settings.url_replacements` so the TUF root
-/// fetch follows the same mirror/proxy as the rest of mise's HTTP traffic.
-/// `None` means "use the crate default" (unchanged behavior).
-pub(crate) static TUF_URL_OVERRIDE: std::sync::RwLock<Option<String>> =
-    std::sync::RwLock::new(None);
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -8,6 +8,3 @@ full = "github:RedMadRobot/figma-export"
 
 [backends.options]
 bin_path = "Release"
-
-[[backends]]
-full = "asdf:younke/asdf-figma-export"

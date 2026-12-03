@@ -1,3 +1,3 @@
-backends = ["aqua:hasura/graphql-engine", "asdf:gurukulkarni/asdf-hasura"]
+backends = ["aqua:hasura/graphql-engine"]
 description = "Hasura GraphQL Engine CLI"
 version_order = "semver"

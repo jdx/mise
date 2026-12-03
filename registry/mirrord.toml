@@ -1,4 +1,4 @@
-backends = ["aqua:metalbear-co/mirrord", "asdf:metalbear-co/asdf-mirrord"]
+backends = ["aqua:metalbear-co/mirrord"]
 description = "Connect your local process and your cloud environment, and run local code in cloud conditions"
 version_order = "semver"
 # test = ["mirrord --version", "mirrord {{version}}"]

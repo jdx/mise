@@ -1,6 +1,3 @@
-backends = [
-  "aqua:telepresenceio/telepresence",
-  "asdf:pirackr/asdf-telepresence",
-]
+backends = ["aqua:telepresenceio/telepresence"]
 description = "Local development against a remote Kubernetes or OpenShift cluster"
 version_order = "semver"

@@ -58,11 +58,14 @@ add a `platforms` entry.
 ### Link names
 
 Because mise matches release links by display name, write `asset_pattern` and
-`matching` against the names shown on the Releases page. mise names the
-downloaded file after the link too, so when a link's name has no file
-extension, set [`bin`](/dev-tools/backends/github.html#bin) for a single
-binary, as in the example above, or
-[`format`](/dev-tools/backends/github.html#format) for an archive.
+`matching` against the names shown on the Releases page. mise also names the
+downloaded file after the link, unless the link's name has no archive or
+executable extension and the file name in its URL does: a link named
+`for Linux x86_64` that points at `tool-linux.tar.gz` is downloaded as
+`tool-linux.tar.gz` and extracted. When neither name has an extension, set
+[`bin`](/dev-tools/backends/github.html#bin) for a single binary, as in the
+example above, or [`format`](/dev-tools/backends/github.html#format) for an
+archive.
 
 ### Version listing
 

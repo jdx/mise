@@ -1,4 +1,4 @@
-backends = ["aqua:inovex/CalendarSync", "asdf:FeryET/asdf-calendarsync"]
+backends = ["aqua:inovex/CalendarSync"]
 description = "Stateless CLI tool to sync calendars across different calendaring systems"
 test = { cmd = "CalendarSync --version", expected = "Version: {{version}}" }
 version_order = "semver"

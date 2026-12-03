@@ -1,7 +1,4 @@
 aliases = ["protobuf"]
-backends = [
-  "aqua:protocolbuffers/protobuf/protoc",
-  "asdf:paxosglobal/asdf-protoc",
-]
+backends = ["aqua:protocolbuffers/protobuf/protoc"]
 description = "Protocol Buffers Compiler - Google's data interchange format"
 version_order = "source"

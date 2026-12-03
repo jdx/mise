@@ -114,27 +114,55 @@ fn routed_api_url(
     }
 }
 
-/// Apply mise's `url_replacements` to the Sigstore public-good TUF URL.
-///
-/// Returns `Some(replaced)` only when a replacement actually changed the URL,
-/// otherwise `None` (meaning: keep the sigstore crate's default behavior). The
-/// result is pushed into `mise-sigstore` via [`mise_sigstore::set_tuf_url`] so
-/// the TUF root fetch follows the same mirror as the rest of mise's traffic.
-fn routed_tuf_url() -> Option<String> {
-    let Ok(mut url) = url::Url::parse(mise_sigstore::DEFAULT_TUF_URL) else {
-        debug!(
-            "invalid Sigstore TUF URL, skipping url_replacements: {}",
-            mise_sigstore::DEFAULT_TUF_URL
-        );
-        return None;
-    };
-    let original = url.clone();
+/// Route the public-good TUF repository through an explicit URL replacement.
+type TufMirror = (String, Option<reqwest::header::HeaderValue>);
+
+/// Use mise's configured TUF route for a verification performed by an embedded backend.
+pub fn verify_with_tuf_mirror<'a, F>(
+    verification: F,
+) -> futures_util::future::BoxFuture<'a, F::Output>
+where
+    F: std::future::Future + Send + 'a,
+{
+    // Keep the scoped verification's future layout out of the backend's async
+    // state machine. Deep install paths otherwise exceed the MSRV query limit.
+    Box::pin(async move {
+        mise_sigstore::with_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization), verification)
+            .await
+    })
+}
+
+fn tuf_netrc_authorization(
+    destination: &url::Url,
+    original: &url::Url,
+) -> Option<reqwest::header::HeaderValue> {
+    crate::http::rewritten_request_netrc_headers(destination, original)
+        .remove(reqwest::header::AUTHORIZATION)
+}
+
+fn routed_tuf_mirror(
+    netrc_authorization: impl FnOnce(&url::Url, &url::Url) -> Option<reqwest::header::HeaderValue>,
+) -> Option<TufMirror> {
+    let original = url::Url::parse(mise_sigstore::DEFAULT_TUF_URL).ok()?;
+    let mut url = original.clone();
     crate::http::apply_url_replacements(&mut url);
+    if url == original {
+        return None;
+    }
+
+    // Resolve credentials only after rewriting and only for HTTPS. Explicit
+    // mirror userinfo keeps precedence, as it does in the shared HTTP client.
     if let Err(err) = crate::http::ensure_secure_url_replacement(&original, &url, false) {
         warn!("{err}; ignoring insecure Sigstore TUF URL replacement");
         return None;
     }
-    (url != original).then(|| url.to_string())
+    let authorization =
+        if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() {
+            netrc_authorization(&url, &original)
+        } else {
+            None
+        };
+    Some((url.to_string(), authorization))
 }
 
 /// Build a [`RetryConfig`] from mise's HTTP settings so attestation requests
@@ -217,7 +245,6 @@ async fn verify_attestation_uncached(
     api_url: Option<&str>,
     use_versions_host: bool,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
     let mut digest = None;
     let mut mirror_err = None;
     let mut rejected = None;
@@ -256,18 +283,20 @@ async fn verify_attestation_uncached(
         api_url.unwrap_or(crate::github::API_URL),
         resolve_token_for_wrapper(api_url),
     )?;
-    let result = mise_sigstore::verify_github_attestation_with_base_url_and_digest(
-        mise_sigstore::GithubAttestationRequest {
-            artifact_path,
-            owner,
-            repo,
-            tags,
-            token: token.as_deref(),
-            signer_workflow: expected_workflow,
-            base_url: Some(&base_url),
-            digest: digest.as_deref(),
-            retry_config: mise_retry_config(),
-        },
+    let result = verify_with_tuf_mirror(
+        mise_sigstore::verify_github_attestation_with_base_url_and_digest(
+            mise_sigstore::GithubAttestationRequest {
+                artifact_path,
+                owner,
+                repo,
+                tags,
+                token: token.as_deref(),
+                signer_workflow: expected_workflow,
+                base_url: Some(&base_url),
+                digest: digest.as_deref(),
+                retry_config: mise_retry_config(),
+            },
+        ),
     )
     .await;
     let result = accept_renamed_repository(owner, repo, api_url, result).await;
@@ -335,7 +364,6 @@ pub async fn verify_attestation_with_predicate_type(
         api_url,
         use_versions_host,
     } = request;
-    mise_sigstore::set_tuf_url(routed_tuf_url());
     let Some(predicate_type) = predicate_type else {
         return verify_attestation(
             artifact_path,
@@ -392,15 +420,16 @@ pub async fn verify_attestation_with_predicate_type(
         .await
     {
         Ok(attestations) => {
-            let result = mise_sigstore::verify_github_attestation_with_attestations(
-                artifact_path,
-                &attestations,
-                owner,
-                repo,
-                tags,
-                expected_workflow,
-            )
-            .await;
+            let result =
+                verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_with_attestations(
+                    artifact_path,
+                    &attestations,
+                    owner,
+                    repo,
+                    tags,
+                    expected_workflow,
+                ))
+                .await;
             accept_renamed_repository(owner, repo, api_url, result).await
         }
         Err(err) => Err(rejection_stands(
@@ -1355,12 +1384,12 @@ async fn verify_with_mirror(
                 continue;
             }
             match classify_cached_attestation_verification(
-                mise_sigstore::verify_github_attestation_sources(
+                verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_sources(
                     artifact_path,
                     &selected,
                     tags,
                     expected_workflow,
-                )
+                ))
                 .await,
             ) {
                 // Anyone can attest any digest from their own repository;
@@ -1637,18 +1666,17 @@ pub async fn verify_slsa_provenance(
     min_level: u8,
     signer: SlsaSignerIdentity<'_>,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
     let verify = async {
-        let result = mise_sigstore::verify_slsa_provenance(
+        let result = verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance(
             artifact_path,
             provenance_path,
             min_level,
             signer,
-        )
+        ))
         .await;
         match renamed_slsa_source(&result, provenance_path, signer, None).await {
             Some(renamed) => {
-                mise_sigstore::verify_slsa_provenance(
+                verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance(
                     artifact_path,
                     provenance_path,
                     min_level,
@@ -1656,7 +1684,7 @@ pub async fn verify_slsa_provenance(
                         source_repository: Some(&renamed),
                         ..signer
                     },
-                )
+                ))
                 .await
             }
             None => result,
@@ -1693,17 +1721,16 @@ async fn verify_slsa_provenance_artifacts_with(
     signer: SlsaSignerIdentity<'_>,
     confirm: ConfirmRename<'_>,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
-    let result = mise_sigstore::verify_slsa_provenance_artifacts(
+    let result = verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance_artifacts(
         provenance_path,
         artifacts,
         min_level,
         signer,
-    )
+    ))
     .await;
     match renamed_slsa_source(&result, provenance_path, signer, confirm).await {
         Some(renamed) => {
-            mise_sigstore::verify_slsa_provenance_artifacts(
+            verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance_artifacts(
                 provenance_path,
                 artifacts,
                 min_level,
@@ -1711,7 +1738,7 @@ async fn verify_slsa_provenance_artifacts_with(
                     source_repository: Some(&renamed),
                     ..signer
                 },
-            )
+            ))
             .await
         }
         None => result,
@@ -1776,10 +1803,13 @@ pub async fn verify_cosign_signature(
     sig_or_bundle_path: &Path,
     identity: &CosignIdentity,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
     if !mise_settings::Settings::get().generate_lockfiles() {
-        return mise_sigstore::verify_cosign_signature(artifact_path, sig_or_bundle_path, identity)
-            .await;
+        return verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature(
+            artifact_path,
+            sig_or_bundle_path,
+            identity,
+        ))
+        .await;
     }
     let artifact_digest = mise_sigstore::calculate_file_digest(artifact_path).await?;
     let signature_digest = mise_sigstore::calculate_file_digest(sig_or_bundle_path).await?;
@@ -1788,7 +1818,11 @@ pub async fn verify_cosign_signature(
     let key = format!("cosign:{artifact_digest}:{signature_digest}:{identity:?}");
     shared_verification(
         key,
-        mise_sigstore::verify_cosign_signature(artifact_path, sig_or_bundle_path, identity),
+        verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature(
+            artifact_path,
+            sig_or_bundle_path,
+            identity,
+        )),
     )
     .await
 }
@@ -1799,12 +1833,11 @@ pub async fn verify_cosign_signature_with_key(
     sig_or_bundle_path: &Path,
     public_key_path: &Path,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
-    mise_sigstore::verify_cosign_signature_with_key(
+    verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature_with_key(
         artifact_path,
         sig_or_bundle_path,
         public_key_path,
-    )
+    ))
     .await
 }
 
@@ -1816,12 +1849,11 @@ pub async fn verify_github_attestation_sources_for_sha512(
     attestations: &[Attestation],
     signer_workflow: Option<&str>,
 ) -> AttestationResult<Vec<String>> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
-    mise_sigstore::verify_github_attestation_sources_for_sha512(
+    verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_sources_for_sha512(
         sha512,
         attestations,
         signer_workflow,
-    )
+    ))
     .await
 }
 
@@ -1832,8 +1864,11 @@ pub async fn verify_forge_attestation_sources_for_sha512(
     sha512: &[u8],
     attestations: &[Attestation],
 ) -> AttestationResult<Vec<String>> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
-    mise_sigstore::verify_forge_attestation_sources_for_sha512(sha512, attestations).await
+    verify_with_tuf_mirror(mise_sigstore::verify_forge_attestation_sources_for_sha512(
+        sha512,
+        attestations,
+    ))
+    .await
 }
 
 #[cfg(test)]
@@ -2560,16 +2595,30 @@ mod tests {
                 => "https://tuf-mirror.example.com".to_string(),
         }));
 
-        let routed = routed_tuf_url();
+        let expected = reqwest::header::HeaderValue::from_static("Basic dGVzdDp0ZXN0");
+        let routed = routed_tuf_mirror(|url, original| {
+            assert_eq!(original.host_str(), Some("tuf-repo-cdn.sigstore.dev"));
+            assert_eq!(url.host_str(), Some("tuf-mirror.example.com"));
+            Some(expected.clone())
+        });
 
-        assert_eq!(routed.as_deref(), Some("https://tuf-mirror.example.com/"));
+        assert_eq!(
+            routed,
+            Some((
+                "https://tuf-mirror.example.com/".to_string(),
+                Some(expected)
+            ))
+        );
     }
 
     #[test]
     fn test_routed_tuf_url_none_without_replacement() {
         let _settings = SettingsGuard::new(None);
 
-        assert_eq!(routed_tuf_url(), None);
+        assert_eq!(
+            routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
+            None
+        );
     }
 
     #[test]
@@ -2579,7 +2628,81 @@ mod tests {
                 => "http://user:password@tuf-mirror.example.com".to_string(),
         }));
 
-        assert_eq!(routed_tuf_url(), None);
+        assert_eq!(
+            routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_routed_tuf_url_does_not_add_netrc_for_http_or_explicit_credentials() {
+        for replacement in [
+            "http://tuf-mirror.example.com/",
+            "https://explicit:password@tuf-mirror.example.com/",
+        ] {
+            let _settings = SettingsGuard::new(Some(indexmap::indexmap! {
+                format!("{}/", mise_sigstore::DEFAULT_TUF_URL) => replacement.to_string(),
+            }));
+            assert_eq!(
+                routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
+                Some((replacement.to_string(), None)),
+            );
+        }
+    }
+
+    #[test]
+    fn test_tuf_mirror_netrc_in_project_tool_scope() {
+        // netrc is cached for the lifetime of the process. Isolate this test
+        // so it neither reads a real login nor shares state with other tests.
+        const CHILD: &str = "MISE_TEST_TUF_NETRC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "github::sigstore::tests::test_tuf_mirror_netrc_in_project_tool_scope",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let netrc_file = dir.path().join("netrc");
+        std::fs::write(
+            &netrc_file,
+            "machine tuf-mirror.example.com login test password test\n",
+        )
+        .unwrap();
+        let mut settings = mise_settings::SettingsPartial::empty();
+        settings.netrc = Some(true);
+        settings.netrc_file = Some(netrc_file);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            format!("{}/", mise_sigstore::DEFAULT_TUF_URL)
+                => "https://tuf-mirror.example.com/tuf/".to_string(),
+        });
+        crate::testing::reset_settings(Some(settings));
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::untrusted_hosts::with_tool_scope(false, async {
+                let (route, auth) = routed_tuf_mirror(tuf_netrc_authorization).unwrap();
+                let route = url::Url::parse(&route).unwrap();
+                assert!(crate::http::netrc_headers(&route).is_empty());
+                assert_eq!(
+                    auth.unwrap(),
+                    reqwest::header::HeaderValue::from_static("Basic dGVzdDp0ZXN0"),
+                );
+            }));
     }
 
     #[test]

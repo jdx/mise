@@ -1,8 +1,4 @@
-backends = [
-  "aqua:stepchowfun/docuum",
-  "cargo:docuum",
-  "asdf:bradym/asdf-docuum",
-]
+backends = ["aqua:stepchowfun/docuum", "cargo:docuum"]
 description = "Docuum performs least recently used (LRU) eviction of Docker images"
 test = { cmd = "docuum --version", expected = "Docuum {{version}}" }
 version_order = "semver"

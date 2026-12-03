@@ -9,6 +9,3 @@ full = "github:tursodatabase/libsql"
 
 [backends.options]
 version_prefix = "libsql-server-v"
-
-[[backends]]
-full = "asdf:jonasb/asdf-libsql-server"

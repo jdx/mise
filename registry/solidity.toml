@@ -8,6 +8,3 @@ full = "github:ethereum/solidity"
 
 [backends.options]
 bin = "solc"
-
-[[backends]]
-full = "asdf:diegodorado/asdf-solidity"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+# A typo leaves installed tools as they are: the options of a version that is not installed
+# are not applied to one that is, where `filter_bins` would rewrite the links on PATH.
+
+mkdir -p pkg/tools
+for bin in first second; do
+  printf '#!/usr/bin/env bash\n' >"pkg/tools/$bin"
+  chmod +x "pkg/tools/$bin"
+done
+tar -czf mytool.tar.gz -C pkg tools
+
+opts="url = \"file://$PWD/mytool.tar.gz\", bin_path = \"tools\", strip_components = 0"
+
+cat >mise.toml <<EOF
+[tools]
+"http:mytool" = { version = "1.0.0", $opts, filter_bins = ["first"] }
+EOF
+mise install
+bins="$MISE_DATA_DIR/installs/http-mytool/1.0.0/.mise-bins"
+assert "ls $bins" "first"
+
+cat >mise.toml <<EOF
+[tools]
+"http:mytool" = [
+  { version = "1.0.0", $opts, filter_bins = ["first"] },
+  { version = "2.0.0", $opts, filter_bins = ["second"] },
+]
+EOF
+assert_fail "mise hook-not-found -s bash -- zzz-not-a-command"
+assert "ls $bins" "first"

@@ -5,6 +5,3 @@ version_order = "source"
 bins = ["purs"]
 [[backends]]
 full = "github:purescript/purescript"
-
-[[backends]]
-full = "asdf:jrrom/asdf-purescript"

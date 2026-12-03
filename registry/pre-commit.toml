@@ -6,7 +6,6 @@ backends = [
     "linux",
     "macos",
   ] },
-  "asdf:jonathanmorley/asdf-pre-commit",
   "pipx:pre-commit",
 ]
 bins = ["pre-commit"]

@@ -834,15 +834,18 @@ impl Backend for VfoxBackend {
             .and_then(|pi| pi.provenance.take());
 
         // Use default vfox behavior for traditional plugins
-        let result = vfox
-            .install_with_download_dir_and_options(
+        // vfox verifies the artifact directly through mise-sigstore. Give
+        // that future the same TUF route as mise's own verifier.
+        let result = crate::github::sigstore::verify_with_tuf_mirror(
+            vfox.install_with_download_dir_and_options(
                 &self.pathname,
                 &tv.version,
                 tv.install_path(),
                 tv.download_path(),
                 tool_options.into_backend_options().into_map(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         // Record provenance if attestation verification succeeded
         if let Some(att) = result.verified_attestation {

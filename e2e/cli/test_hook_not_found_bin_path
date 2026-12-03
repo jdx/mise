@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+# A command only a tool's `bin_path` leads to still marks that tool as the provider, so its
+# other missing version is installed.
+
+mkdir -p pkg/tools
+printf '#!/usr/bin/env bash\n' >pkg/tools/mybin
+chmod +x pkg/tools/mybin
+tar -czf mytool.tar.gz -C pkg tools
+
+opts="url = \"file://$PWD/mytool.tar.gz\", bin_path = \"tools\", strip_components = 0"
+
+# An installed version picked by a selector that does not spell its name.
+cat >mise.toml <<EOF
+[tools]
+"http:mytool" = { version = "1.0.0", $opts }
+EOF
+mise install
+
+cat >mise.toml <<EOF
+[tools]
+"http:mytool" = [{ version = "sub-1:2.0.0", $opts }, { version = "3.0.0", $opts }]
+EOF
+assert_succeed "mise hook-not-found -s bash -- mybin"
+assert_contains "mise ls http:mytool --installed" "3.0.0"

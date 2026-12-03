@@ -1,8 +1,4 @@
-backends = [
-  "aqua:etcd-io/etcd",
-  "asdf:particledecay/asdf-etcd",
-  "vfox:jdx/vfox-etcd",
-]
+backends = ["aqua:etcd-io/etcd", "vfox:jdx/vfox-etcd"]
 bins = ["etcd", "etcdctl", "etcdutl"]
 description = "Distributed reliable key-value store for the most critical data of a distributed system"
 test = { cmd = "etcd --version", expected = "etcd Version: {{version}}" }

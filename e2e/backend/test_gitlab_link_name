@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# A GitLab release link's name is free text. When it says nothing about the
+# file type, the file name in the link's URL does, so the archive is extracted.
+#
+# Served from a local stand-in for the GitLab API so the test needs no network.
+
+mkdir -p fixture/bin
+cat <<'SH' >fixture/bin/hello-tool
+#!/usr/bin/env sh
+echo "hello from the archive"
+SH
+chmod +x fixture/bin/hello-tool
+tar -czf hello-tool-linux.tar.gz -C fixture bin
+
+start_http_server --handler - "$PWD/hello-tool-linux.tar.gz" <<'PY'
+import http.server
+import json
+import sys
+
+ARCHIVE = open(sys.argv[1], "rb").read()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        download = base + "/downloads/hello-tool-linux.tar.gz"
+        release = {
+            "tag_name": "v1.0.0",
+            "description": "",
+            "created_at": "2024-01-01T00:00:00.000Z",
+            "released_at": "2024-01-01T00:00:00.000Z",
+            "assets": {
+                "sources": [],
+                "links": [
+                    {
+                        "id": 1,
+                        "name": "for Everyone",
+                        "url": download,
+                        "direct_asset_url": download,
+                        "link_type": "package",
+                    }
+                ],
+            },
+        }
+        path = self.path.split("?")[0]
+        if path.startswith("/downloads/"):
+            body = ARCHIVE
+        elif path.endswith("/releases"):
+            body = json.dumps([release]).encode()
+        elif "/releases/" in path:
+            body = json.dumps(release).encode()
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+
+export MISE_USE_VERSIONS_HOST=0
+
+cat <<EOF >mise.toml
+[tools]
+"gitlab:acme/hello-tool" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v4", asset_pattern = "for Everyone" }
+EOF
+
+mise install
+assert_contains "mise x -- hello-tool" "hello from the archive"

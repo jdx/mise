@@ -6,6 +6,3 @@ version_order = "semver"
 bins = ["fluttergen"]
 [[backends]]
 full = "github:FlutterGen/flutter_gen"
-
-[[backends]]
-full = "asdf:FlutterGen/asdf-fluttergen"

@@ -5,6 +5,3 @@ version_order = "source"
 bins = ["controller-gen"]
 [[backends]]
 full = "github:kubernetes-sigs/controller-tools"
-
-[[backends]]
-full = "asdf:jimmidyson/asdf-kube-controller-tools"

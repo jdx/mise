@@ -1,4 +1,4 @@
-backends = ["aqua:lima-vm/lima", "asdf:CrouchingMuppet/asdf-lima"]
+backends = ["aqua:lima-vm/lima"]
 bins = [
   "apptainer.lima",
   "docker.lima",

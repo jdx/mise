@@ -1,4 +1,4 @@
-backends = ["aqua:open-policy-agent/gatekeeper", "asdf:MxNxPx/asdf-gator"]
+backends = ["aqua:open-policy-agent/gatekeeper"]
 description = "Gatekeeper - Policy Controller for Kubernetes"
 test = { cmd = "gator --version", expected = "gator version v{{version}}" }
 version_order = "semver"

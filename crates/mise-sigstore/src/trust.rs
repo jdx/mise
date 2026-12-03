@@ -1,33 +1,58 @@
 use super::*;
 
+type TufMirror = (String, Option<HeaderValue>);
+
+static TUF_URL_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+tokio::task_local! {
+    static TUF_MIRROR: Option<TufMirror>;
+}
+
 /// Override the Sigstore public-good TUF URL (e.g. a mirror derived from mise's
 /// `settings.url_replacements`). Passing a mirror URL still bootstraps from the
 /// embedded production root ([`SigstoreInstance::tuf_root`]), so a mirror cannot forge
 /// the chain of trust — TUF verifies all fetched metadata against that pinned
 /// root. Passing `None` restores the default behavior.
 pub fn set_tuf_url(url: Option<String>) {
-    // Recover from a poisoned lock rather than silently dropping the override:
-    // the guarded data is just a String, so a poisoned lock still holds a valid
-    // value and we must still apply the (mirror) URL.
-    let mut guard = TUF_URL_OVERRIDE.write().unwrap_or_else(|e| e.into_inner());
-    *guard = url;
+    *TUF_URL_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = url;
+}
+
+/// Bind the public-good TUF route and mirror-only authorization to one future.
+/// A scoped `None` uses the default rather than the legacy URL override.
+pub async fn with_tuf_mirror<F: Future>(
+    mirror: Option<(String, Option<HeaderValue>)>,
+    verification: F,
+) -> F::Output {
+    TUF_MIRROR.scope(mirror, verification).await
+}
+
+fn current_tuf_mirror() -> Option<TufMirror> {
+    TUF_MIRROR.try_with(Clone::clone).unwrap_or_else(|_| {
+        TUF_URL_OVERRIDE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|url| (url.clone(), None))
+    })
 }
 
 /// Build the [`TufConfig`] for the Sigstore public-good root, honoring an
 /// optional URL override.
-pub(crate) fn select_tuf_config(override_url: Option<String>) -> Result<TufConfig> {
-    let config = match override_url {
+pub(crate) fn select_tuf_config(
+    mirror: Option<(String, Option<HeaderValue>)>,
+) -> Result<TufConfig> {
+    let config = match mirror {
         // SECURITY: pin the embedded production root even when fetching from a
         // mirror. A custom URL has no embedded-root fallback, and the mirror
         // serves identical TUF content; bootstrapping with the production root
         // means every metadata file is verified against the canonical root.
-        Some(url) => {
+        Some((url, fallback)) => {
             let (url, credentials) = credentials_as_header(url)?;
             let config = TufConfig::custom(
                 url,
                 TufBootstrap::trusted(SigstoreInstance::PublicGood.tuf_root()),
             );
-            with_http_client(config, credentials)?
+            with_http_client(config, credentials.or(fallback))?
         }
         // Equivalent to `TrustedRoot::production()` (which is itself
         // `from_tuf(TufConfig::production())`) — the default path is unchanged.
@@ -78,15 +103,29 @@ fn credentials_as_header(url: String) -> Result<(String, Option<HeaderValue>)> {
 }
 
 /// The TUF client's own default HTTP client (the same timeouts, so a mirror
-/// cannot hang the refresh), plus the mirror's credentials. reqwest drops the
-/// header on a redirect to another host, as it did the userinfo.
+/// cannot hang the refresh), plus the mirror's credentials. An authenticated
+/// request may only redirect within the same origin.
 fn tuf_http_client(credentials: Option<HeaderValue>) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
-    if let Some(credentials) = credentials {
+    let authenticated = credentials.is_some();
+    if let Some(mut credentials) = credentials {
+        credentials.set_sensitive(true);
         headers.insert(AUTHORIZATION, credentials);
     }
     mise_tls::build_client(|| {
-        reqwest::Client::builder()
+        let mut client = reqwest::Client::builder();
+        if authenticated {
+            client = client.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if let Some(original) = attempt.previous().first()
+                    && original.origin() != attempt.url().origin()
+                {
+                    return attempt
+                        .error("refusing cross-origin redirect for authenticated TUF mirror");
+                }
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }));
+        }
+        client
             .default_headers(headers.clone())
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(60))
@@ -97,11 +136,7 @@ fn tuf_http_client(credentials: Option<HeaderValue>) -> Result<reqwest::Client> 
 }
 
 pub(crate) async fn production_trusted_root() -> Result<TrustedRoot> {
-    let override_url = TUF_URL_OVERRIDE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    TrustedRoot::from_tuf(select_tuf_config(override_url)?)
+    TrustedRoot::from_tuf(select_tuf_config(current_tuf_mirror())?)
         .await
         .map_err(|e| AttestationError::TrustRoot(e.to_string()))
 }
@@ -222,4 +257,25 @@ fn identity_ends_with_workflow(identity: &str, expected: &str) -> bool {
         return false;
     };
     prefix.is_empty() || prefix.ends_with('/') || expected.starts_with('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlapping_tuf_verifications_keep_their_own_mirror_authorization() {
+        let url = "https://mirror.example.test/tuf".to_string();
+        let authorized = Some(HeaderValue::from_static("Basic dGVzdDp0ZXN0"));
+        let check = |authorization: Option<HeaderValue>| {
+            let mirror = (url.clone(), authorization);
+            with_tuf_mirror(Some(mirror.clone()), async move {
+                assert_eq!(current_tuf_mirror(), Some(mirror.clone()));
+                tokio::task::yield_now().await;
+                assert_eq!(current_tuf_mirror(), Some(mirror));
+            })
+        };
+        tokio::join!(check(authorized), check(None));
+        assert!(TUF_MIRROR.try_with(|_| ()).is_err());
+    }
 }

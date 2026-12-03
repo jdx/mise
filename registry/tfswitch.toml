@@ -5,6 +5,3 @@ version_order = "semver"
 bins = ["tfswitch"]
 [[backends]]
 full = "github:warrensbox/terraform-switcher"
-
-[[backends]]
-full = "asdf:iul1an/asdf-tfswitch"

@@ -1,5 +1,5 @@
 //! `[hooks]`: commands, scripts and tasks run on `cd`, on entering or leaving a project, and
-//! around tool installs.
+//! around tool installs and removals.
 
 mod decl;
 pub use decl::*;
@@ -30,6 +30,8 @@ pub enum Hooks {
     Cd,
     Preinstall,
     Postinstall,
+    Preuninstall,
+    Postuninstall,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -256,7 +258,13 @@ mod tests {
     fn the_hook_events_are_the_events_of_the_schema() {
         // Naming every variant, so a new event fails to compile here until the schema has it.
         let _ = |event: Hooks| match event {
-            Hooks::Enter | Hooks::Leave | Hooks::Cd | Hooks::Preinstall | Hooks::Postinstall => {}
+            Hooks::Enter
+            | Hooks::Leave
+            | Hooks::Cd
+            | Hooks::Preinstall
+            | Hooks::Postinstall
+            | Hooks::Preuninstall
+            | Hooks::Postuninstall => {}
         };
         let declared = keys::<HooksDecl>();
         let events: BTreeSet<String> = [
@@ -265,6 +273,8 @@ mod tests {
             Hooks::Cd,
             Hooks::Preinstall,
             Hooks::Postinstall,
+            Hooks::Preuninstall,
+            Hooks::Postuninstall,
         ]
         .iter()
         .map(|event| event.to_string().to_lowercase())

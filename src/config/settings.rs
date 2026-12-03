@@ -67,6 +67,47 @@ impl SettingsLoadPolicy {
     };
 }
 
+/// What loading env depends on the directory mise runs in: `cwd` in templates,
+/// the `no_env` setting and the dotenv files the `env_file` setting selects.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirView {
+    pub(crate) cwd: Option<PathBuf>,
+    /// The `no_env` setting.
+    pub(crate) no_env: bool,
+    /// The `env_file` setting's entries, as configured.
+    pub(crate) names: Vec<PathBuf>,
+    /// The files found for them, in the order they load.
+    pub(crate) files: Vec<PathBuf>,
+}
+
+impl DirView {
+    fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
+        Self {
+            cwd,
+            no_env: settings.no_env.unwrap_or(false),
+            names: settings.env_file.iter().flatten().cloned().collect(),
+            files,
+        }
+    }
+
+    /// The current directory's.
+    pub(crate) fn current() -> Self {
+        let settings = Settings::get();
+        Self::from_settings(&settings, dirs::CWD.clone(), settings.env_files())
+    }
+
+    /// What mise would use if it ran in `dir`.
+    pub(crate) fn resolve_from(dir: &Path) -> Result<Self> {
+        let settings =
+            Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+        Ok(Self::from_settings(
+            &settings,
+            Some(dir.to_path_buf()),
+            settings.env_files_from(dir),
+        ))
+    }
+}
+
 /// Settings that control idiomatic version-file discovery for one config root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IdiomaticVersionFileSettings {
@@ -1099,6 +1140,9 @@ pub trait SettingsExt: Sized {
 
     fn env_files(&self) -> Vec<PathBuf>;
 
+    /// [`Self::env_files`] as found from `dir`.
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf>;
+
     fn as_dict(&self) -> eyre::Result<toml::Table>;
 
     fn cache_prune_age_duration(&self) -> Option<Duration>;
@@ -1464,10 +1508,15 @@ impl SettingsExt for Settings {
     }
 
     fn env_files(&self) -> Vec<PathBuf> {
+        dirs::CWD
+            .as_ref()
+            .map(|cwd| self.env_files_from(cwd))
+            .unwrap_or_default()
+    }
+
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf> {
         let mut files = vec![];
-        if let Some(cwd) = &*dirs::CWD
-            && let Some(env_file) = &self.env_file
-        {
+        if let Some(env_file) = &self.env_file {
             let names = env_file
                 .iter()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1476,7 +1525,7 @@ impl SettingsExt for Settings {
             // occurrence. Reversed below, the loader would otherwise see it at the farthest
             // directory and let a nearer `.env` override a file the user listed after it.
             let mut seen = HashSet::new();
-            for p in FindUp::new(cwd, &names) {
+            for p in FindUp::new(dir, &names) {
                 if seen.insert(p.clone()) {
                     files.push(p);
                 }

@@ -57,9 +57,11 @@ code that runs on your machine.
 
 The [registry](https://github.com/jdx/mise/blob/main/registry/) avoids asdf
 plugins whenever a safer backend works, preferring packslip, aqua and GitHub
-releases. The asdf plugins it still uses are hosted in the
+releases. The asdf plugins it still uses are hosted under
+[jdx](https://github.com/jdx) or the
 [mise-plugins org](https://github.com/mise-plugins), so you do not rely on
-plugins maintained by anyone except me. If you _manually_ add plugins from
+plugins maintained by anyone except me, and a test fails if a registry entry
+names an asdf plugin anywhere else. If you _manually_ add plugins from
 elsewhere, make sure they come from a trusted source.
 
 To help move a tool off an asdf plugin, check whether it works with the

@@ -8,6 +8,3 @@ full = "github:podman-container-tools/podman"
 
 [backends.options]
 rename_exe = "podman-remote"
-
-[[backends]]
-full = "asdf:tvon/asdf-podman"
