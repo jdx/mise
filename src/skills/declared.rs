@@ -593,10 +593,7 @@ pub struct SkillLocks {
 /// Put `commit` in the resolution file at `path`, if it is still `wanted` once
 /// no other run is writing it.
 fn write_resolution(path: &Path, commit: &str, wanted: impl FnOnce() -> bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        file::create_dir_all(parent)?;
-    }
-    let _lock = LockFile::new(path).lock()?;
+    let _lock = store_lock(path).lock()?;
     if wanted() {
         file::write_atomic(path, commit)?;
     }
@@ -793,7 +790,7 @@ async fn fetch(
     };
     let dest = declaration.skill_dir(&commit);
     let fetched = {
-        let _lock = LockFile::new(&dest).lock()?;
+        let _lock = store_lock(&dest).lock()?;
         let kept = declaration
             .stored(&commit)
             .filter(|f| expected.is_none_or(|e| e == f.checksum));
@@ -852,6 +849,13 @@ async fn fetch(
     Ok(fetched)
 }
 
+/// The lock on `path` in the store, kept beside it: runs that share the data
+/// directory need not share a cache directory.
+fn store_lock(path: &Path) -> LockFile {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    LockFile::at(&path.with_file_name(format!(".{name}.lock")))
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
@@ -876,5 +880,14 @@ mod tests {
         assert_ne!(base, digest(&[("SKILL.md", "a"), ("refs/x.md", "c")]));
         assert_ne!(base, digest(&[("SKILL.md", "a"), ("refs/y.md", "b")]));
         assert_ne!(base, digest(&[("SKILL.md", "a")]));
+    }
+
+    #[test]
+    fn the_store_is_locked_beside_what_it_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = dir.path().join("refs");
+        let _held = store_lock(&refs.join("0123")).lock().unwrap();
+        let beside = refs.join(".0123.lock");
+        assert!(LockFile::at(&beside).try_lock().unwrap().is_none());
     }
 }
