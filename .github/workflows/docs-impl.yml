@@ -158,7 +158,7 @@ jobs:
       # The volume is often mounted empty or with an old snapshot, so the
       # fallback above can find no last good render while a recording keeps
       # failing. Then take the showreel artifact of the newest successful run
-      # outside pull requests: its docs job built the site with that render,
+      # on main, of a release or of a dispatch: its docs job built the site with that render,
       # and the artifact already holds the files and facts the stage takes.
       - name: Fetch the last published showreel
         continue-on-error: true
@@ -176,18 +176,22 @@ jobs:
               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" "$@"
           }
-          # Only trusted runs outside pull requests have a showreel job, so
-          # every showreel artifact comes from one; keep those whose run
-          # succeeded, which means its docs job built the site with it.
-          candidates=$(api "https://api.github.com/repos/$REPO/actions/artifacts?name=showreel&per_page=30" |
-            jq -r '.artifacts[] | select(.expired | not) | "\(.workflow_run.id) \(.id)"')
+          # Take artifacts only from successful docs.yml runs that need write
+          # access to start: a push to main, a release, or a manual dispatch on
+          # main. A pull request's run, a fork's included, can change the
+          # workflow to upload an artifact named showreel, so neither the name
+          # nor the files show who made it. Newest first, at most 30 runs.
+          runs=$(for query in "event=push&branch=main" "event=release" "event=workflow_dispatch&branch=main"; do
+            api "https://api.github.com/repos/$REPO/actions/workflows/docs.yml/runs?status=success&$query&per_page=20" |
+              jq -c --arg repo "$REPO" '.workflow_runs[] | select(.head_repository.full_name == $repo and .path == ".github/workflows/docs.yml") | {id, created_at}'
+          done | jq -rs 'sort_by(.created_at) | reverse | .[:30] | .[].id')
           dir="$RUNNER_TEMP/showreel-last"
           tries=0
-          while read -r run artifact; do
-            [ -n "$artifact" ] || continue
+          for run in $runs; do
             [ "$run" != "$GITHUB_RUN_ID" ] || continue
-            conclusion=$(api "https://api.github.com/repos/$REPO/actions/runs/$run" | jq -r '.conclusion // empty')
-            [ "$conclusion" = success ] || continue
+            artifact=$(api "https://api.github.com/repos/$REPO/actions/runs/$run/artifacts?name=showreel" |
+              jq -r '[.artifacts[] | select(.expired | not)][0].id // empty') || continue
+            [ -n "$artifact" ] || continue
             # Each artifact is about 60 MB; three downloads are enough.
             tries=$((tries + 1))
             [ "$tries" -le 3 ] || break
@@ -204,7 +208,7 @@ jobs:
             if [ -s "$dir/overview-chapters.json" ]; then echo "SHOWREEL_OVERVIEW_CHAPTERS=$dir/overview-chapters.json" >>"$GITHUB_ENV"; fi
             echo "::warning title=Showreel::No render here or on the cache volume, so the site keeps the showreel of run $run"
             exit 0
-          done <<<"$candidates"
+          done
           echo "::warning title=Showreel::No earlier run has a showreel artifact left to keep"
       # Only the files the page serves and the facts it quotes, by name.
       - name: Stage the showreel for the site
