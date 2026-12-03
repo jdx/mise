@@ -73,6 +73,24 @@ mise uninstall dummy@1.0.0 >cleanup.log 2>&1
 assert_contains "cat cleanup.log" 'CLEANUP [{"name":"dummy","version":"1.0.0"'
 assert_contains "cat cleanup.log" "running Postuninstall hook without"
 
+# nor a task hook, whose own `mise run` loads the same entry
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[env]
+NEEDS_DUMMY = { value = "{{ exec(command='test -d $MISE_DATA_DIR/installs/dummy/1.0.0') }}", tools = true }
+
+[tasks.cleanup]
+run = 'echo "TASK-CLEANUP $MISE_UNINSTALLED_TOOLS"'
+
+[hooks]
+postuninstall = { task = "cleanup" }
+EOF
+assert_succeed "mise install"
+mise uninstall dummy@1.0.0 >cleanup.log 2>&1
+assert_contains "cat cleanup.log" 'TASK-CLEANUP [{"name":"dummy","version":"1.0.0"'
+
 # the version is gone even when cleaning up after it fails, so its cleanup runs
 cat <<'EOF' >mise.toml
 [tools]

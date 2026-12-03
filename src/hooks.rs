@@ -1,4 +1,5 @@
 use crate::cmd::cmd;
+use crate::config::env_directive::SKIP_TOOLS_ENV_ENV;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::env_diff::EnvMap;
 use crate::shell::Shell;
@@ -704,22 +705,34 @@ fn matches_shell(hook: &Hook, shell_name: &str) -> bool {
 }
 
 /// The environment a hook starts from, before its own `MISE_*` variables.
-async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
-    match hook {
+struct BaseHookEnv {
+    env: EnvMap,
+    /// an uninstall hook's `tools = true` entries failed, so it runs without them
+    skipped_tools_env: bool,
+}
+
+async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<BaseHookEnv> {
+    let mut skipped_tools_env = false;
+    let env = match hook {
         // Preinstall hooks skip `tools=true` env directives since the tools
         // providing those env vars aren't installed yet (fixes #6162)
-        Hooks::Preinstall => ts.full_env_without_tools(config).await,
+        Hooks::Preinstall => ts.full_env_without_tools(config).await?,
         // Those directives can also need a version being removed. The cleanup must still
         // run, since there is no second chance at it.
         Hooks::Preuninstall | Hooks::Postuninstall => match ts.full_env(config).await {
-            Ok(env) => Ok(env),
+            Ok(env) => env,
             Err(err) => {
                 warn!("running {hook} hook without `tools = true` env: {err:#}");
-                ts.full_env_without_tools(config).await
+                skipped_tools_env = true;
+                ts.full_env_without_tools(config).await?
             }
         },
-        _ => ts.full_env(config).await,
-    }
+        _ => ts.full_env(config).await?,
+    };
+    Ok(BaseHookEnv {
+        env,
+        skipped_tools_env,
+    })
 }
 
 async fn execute(
@@ -765,7 +778,7 @@ async fn execute(
         .unwrap_or(Settings::get().default_inline_shell()?);
     Settings::get().maybe_no_profile(&mut shell);
 
-    let mut env = base_hook_env(config, ts, hook.hook).await?;
+    let mut env = base_hook_env(config, ts, hook.hook).await?.env;
 
     // `run` was rendered once, when the hook was loaded from its config file.
     // Do not render it again: what that pass substituted (cwd, env values,
@@ -890,7 +903,15 @@ async fn execute_task(
     } = roots;
     let mise_bin = crate::shims::running_mise_bin();
 
-    let mut env = base_hook_env(config, ts, hook.hook).await?;
+    let BaseHookEnv {
+        mut env,
+        skipped_tools_env,
+    } = base_hook_env(config, ts, hook.hook).await?;
+    if skipped_tools_env {
+        env.insert(SKIP_TOOLS_ENV_ENV.to_string(), "1".to_string());
+        // The cache does not know about the entries left out.
+        env.insert("MISE_ENV_CACHE".to_string(), "0".to_string());
+    }
     if let Some(cwd) = dirs::CWD.as_ref() {
         env.insert(
             "MISE_ORIGINAL_CWD".to_string(),
