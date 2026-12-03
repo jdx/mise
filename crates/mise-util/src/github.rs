@@ -8,7 +8,7 @@ use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock as Lazy, Mutex};
@@ -1229,6 +1229,233 @@ async fn resolve_commit_from(api_url: &str, repo: &str, git_ref: &str) -> Result
         bail!("unexpected response resolving {git_ref} of {repo}");
     }
     Ok(sha.to_ascii_lowercase())
+}
+
+/// How many pages of a branch's history [`resolve_commit_before`] reads.
+const HISTORY_PAGES: usize = 10;
+const HISTORY_PAGE: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct ListedCommit {
+    sha: String,
+    commit: GithubCommitInfo,
+    #[serde(default)]
+    parents: Vec<CommitParent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitParent {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MatchingRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+impl ListedCommit {
+    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
+        let date: jiff::Timestamp = self
+            .commit
+            .committer
+            .date
+            .parse()
+            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))?;
+        Ok(date <= cutoff)
+    }
+}
+
+/// Whether `ancestor` is a parent of `commit`, a parent of one of those, and so
+/// on, as far as the commits read tell.
+fn descends(commits: &HashMap<String, ListedCommit>, commit: &str, ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![commit];
+    while let Some(sha) = pending.pop() {
+        let Some(commit) = commits.get(sha) else {
+            continue;
+        };
+        for parent in &commit.parents {
+            if parent.sha == ancestor {
+                return true;
+            }
+            if seen.insert(parent.sha.as_str()) {
+                pending.push(&parent.sha);
+            }
+        }
+    }
+    false
+}
+
+/// [`resolve_commit`] under a release-age cutoff. A tag or a SHA names its
+/// commit, which is answered however new it is. A branch, `HEAD` for the default
+/// one, or any other ref is followed back along its first parents to the newest
+/// commit made by `cutoff`. While the ref still holds `keep`, the commit already
+/// in use, a cutoff only moves anyone from it to a commit that descends from it,
+/// and leaves them on it where no commit is old enough.
+/// That is as far as [`HISTORY_PAGES`] of history tell: a `keep` not among them
+/// holds nothing back, since holding on to it would pin an active ref's skill
+/// for good once it fell that far behind, or was rewritten away.
+pub async fn resolve_commit_before(
+    repo: &str,
+    git_ref: &str,
+    cutoff: jiff::Timestamp,
+    keep: Option<&str>,
+) -> Result<String> {
+    resolve_commit_before_from(API_URL, repo, git_ref, cutoff, keep).await
+}
+
+async fn resolve_commit_before_from(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    cutoff: jiff::Timestamp,
+    keep: Option<&str>,
+) -> Result<String> {
+    if is_full_commit_sha(git_ref) {
+        return Ok(git_ref.to_ascii_lowercase());
+    }
+    let wanted = |commit: &ListedCommit| -> Result<bool> {
+        let kept = keep.is_some_and(|keep| keep.eq_ignore_ascii_case(&commit.sha));
+        Ok(kept || commit.is_at_or_before(cutoff)?)
+    };
+    let mut history = list_history(api_url, repo, git_ref, 1).await?;
+    let Some(tip) = history.first() else {
+        bail!("{git_ref} of {repo} has no commits");
+    };
+    let tip = tip.sha.clone();
+    if wanted(&history[0])? {
+        return Ok(tip.to_ascii_lowercase());
+    }
+    if let Some(fixed) = fixed_commit(api_url, repo, git_ref, &tip).await? {
+        return Ok(fixed.to_ascii_lowercase());
+    }
+    let keep = keep.map(str::to_ascii_lowercase);
+    let mut current = tip.clone();
+    let mut page = 1;
+    let mut more = history.len() == HISTORY_PAGE;
+    let mut commits: HashMap<String, ListedCommit> = HashMap::new();
+    loop {
+        commits.extend(history.drain(..).map(|c| (c.sha.clone(), c)));
+        let mut found = false;
+        // the walk reached the first commit, so no older page continues it
+        let mut rooted = false;
+        while let Some(commit) = commits.get(&current) {
+            if wanted(commit)? {
+                found = true;
+                break;
+            }
+            match commit.parents.first() {
+                Some(parent) => current = parent.sha.clone(),
+                None => {
+                    rooted = true;
+                    break;
+                }
+            }
+        }
+        let readable = more && page < HISTORY_PAGES;
+        if found {
+            // `keep` may have come in through a merge, off the first parents. It
+            // is only left for a commit that holds it, which dates, set by
+            // whoever commits, cannot tell.
+            let Some(keep) = keep
+                .as_deref()
+                .filter(|keep| current != *keep && !descends(&commits, &current, keep))
+            else {
+                return Ok(current.to_ascii_lowercase());
+            };
+            // until the history read runs out, an older page may still show
+            // that it does, or that the ref holds `keep` at all
+            if !readable {
+                let held = commits.contains_key(keep);
+                return Ok(if held { keep } else { &current }.to_ascii_lowercase());
+            }
+        } else if rooted || !readable {
+            // Nothing on the first parents is old enough. A ref that holds
+            // `keep` off them stays on it, and an older page may yet show that
+            // it does.
+            match keep.as_deref() {
+                Some(keep) if commits.contains_key(keep) => return Ok(keep.to_string()),
+                Some(_) if readable => {}
+                _ if rooted => bail!(
+                    "{git_ref} of {repo} has no commit older than the minimum_release_age cutoff {cutoff}"
+                ),
+                _ => bail!(
+                    "found no commit of {git_ref} of {repo} older than the minimum_release_age cutoff {cutoff} in its recent history"
+                ),
+            }
+        }
+        page += 1;
+        // from the tip already seen, so that a ref moving meanwhile does not
+        // shift the pages
+        history = list_history(api_url, repo, &tip, page).await?;
+        more = history.len() == HISTORY_PAGE;
+    }
+}
+
+async fn list_history(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    page: usize,
+) -> Result<Vec<ListedCommit>> {
+    let mut url = format!("{api_url}/repos/{repo}/commits?per_page={HISTORY_PAGE}&page={page}");
+    if git_ref != "HEAD" {
+        url.push_str(&format!("&sha={}", urlencoding::encode(git_ref)));
+    }
+    let headers = get_headers(&url, api_url)?;
+    crate::http::HTTP_FETCH
+        .json_with_headers(&url, &headers)
+        .await
+        .wrap_err_with(|| format!("failed to list the commits of {git_ref} of {repo}"))
+}
+
+/// The commit `git_ref`, whose history starts at `tip`, names for good if it is
+/// a tag or an abbreviated SHA. What is neither, a branch that has just been
+/// deleted included, is not taken to be.
+async fn fixed_commit(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    if git_ref == "HEAD" || git_ref.starts_with("refs/heads/") {
+        return Ok(None);
+    }
+    if git_ref.starts_with("refs/tags/") {
+        return Ok(Some(tip.to_string()));
+    }
+    if has_ref(api_url, repo, "heads", git_ref).await? {
+        return Ok(None);
+    }
+    if has_ref(api_url, repo, "tags", git_ref).await? {
+        // asked of the tag itself: `tip` may be that of a branch of the same
+        // name which the tag has replaced since the history was read
+        let tag = format!("refs/tags/{git_ref}");
+        return resolve_commit_from(api_url, repo, &tag).await.map(Some);
+    }
+    let abbreviates = tip
+        .to_ascii_lowercase()
+        .starts_with(&git_ref.to_ascii_lowercase());
+    Ok(abbreviates.then(|| tip.to_string()))
+}
+
+/// Whether `repo` has the ref `refs/<namespace>/<name>`.
+async fn has_ref(api_url: &str, repo: &str, namespace: &str, name: &str) -> Result<bool> {
+    let encoded = name
+        .split('/')
+        .map(|segment| urlencoding::encode(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    // every ref that starts with the name, so a missing one is an empty list
+    let url = format!("{api_url}/repos/{repo}/git/matching-refs/{namespace}/{encoded}");
+    let headers = get_headers(&url, api_url)?;
+    let refs: Vec<MatchingRef> = crate::http::HTTP_FETCH
+        .json_with_headers(&url, &headers)
+        .await
+        .wrap_err_with(|| format!("failed to look up {name} in the {namespace} of {repo}"))?;
+    let full = format!("refs/{namespace}/{name}");
+    Ok(refs.iter().any(|r| r.name == full))
 }
 
 /// The committer date of the commit `tag` points at: one request, for a single

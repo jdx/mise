@@ -279,14 +279,50 @@ match the digest. An entry stands while the config's `source`, `path` and `ref`
 stay as they were; after a change the skill is locked afresh. With
 [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode), a declared skill with
 no entry is an error.
+[`locked_scopes`](/dev-tools/mise-lock.html#locking-selected-scopes) applies to
+skills by the config that declares them, and a directory that sets
+[`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
+needs an entry for each of its skills.
 
 A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an
 earlier format than 5 needs `mise lock --upgrade` before it can record skills.
 
 Without a lockfile, mise remembers the commit a branch or tag first resolved to
-and keeps using it, with no network access, until the entry's `ref` or `path`
-changes. Another machine resolves the branch for itself.
+and keeps using it, with no network access, until you upgrade the skill or its
+`ref` or `path` changes. Another machine resolves the branch for itself.
+
+#### Upgrading declared skills {#upgrading-declared-skills}
+
+```sh
+mise upgrade                       # tools and skills
+mise skills upgrade                # every declared skill
+mise skills upgrade --dry-run      # name the commits it would move between
+mise skills upgrade web-design-guidelines
+```
+
+An upgrade resolves each skill's `ref` again, fetches the commit it names, and
+records it in `mise.lock`. A `ref` that is a full commit SHA never moves, and
+`mise upgrade` that names tools, or uses `--interactive` or `--vulnerable`,
+leaves skills alone. Links follow with
+[`skills.auto_sync`](#keep-project-links-up-to-date); otherwise run `mise skills
+sync`, with `--global` for the global config's skills. A skill that cannot be
+upgraded fails the command, after the others have moved. The
+[`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode) setting keeps skills
+where they are;
+[`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
+holds back installs and leaves upgrades to move them, given a lockfile to record
+the move in.
+
+[`minimum_release_age`](/security.html#minimum-release-age), 24 hours by
+default, holds back new commits of a branch or of the default branch: mise takes
+the newest commit on the branch that is old enough, by its commit date, and never
+moves back past the commit you already have. It reads at most 1000 commits of
+history, and a commit you have that is not among them no longer holds an upgrade
+back. A tag or a commit SHA is taken as it
+is. Pass `--minimum-release-age 0s` to take the newest commit now, or list
+`github:owner/repo` in
+[`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes).
 
 A skill is instructions, and often scripts, that your coding agent acts on, so
 read what you declare. mise downloads files and links them; it runs nothing from

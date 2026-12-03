@@ -293,7 +293,8 @@ depends on the [`lockfile` setting](#enabling-lockfiles).
 
 The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-declared-skills):
 `mise install` without a tool argument records them, and so do `mise lock` and
-`mise lock --bump` without one.
+`mise lock --bump` without one. `mise upgrade` without a tool argument, and
+`mise skills upgrade`, move them.
 
 ### Switching to a new registry backend {#registry-backend-changes}
 
@@ -379,10 +380,13 @@ locked_scopes = ["project"]
 
 Valid scopes are `project`, `global` and `system`. Tools given on the command
 line or in environment variables stay locked, because they do not belong to a
-config scope. Excluding a scope relaxes locked mode for that scope; mise still
-uses an existing lockfile there. If global tools should be locked and are
-missing from the lockfile, run `mise lock --global`. `locked_scopes` is
-global-only, so a project cannot weaken your locked-mode policy.
+config scope. [Declared
+skills](/dev-tools/packslip-resources.html#declared-skills) follow the scope
+of the config that declares them. Excluding a scope relaxes locked mode for
+that scope; mise still uses an existing lockfile there. If global tools should
+be locked and are missing from the lockfile, run `mise lock --global`.
+`locked_scopes` is global-only, so a project cannot weaken your locked-mode
+policy.
 
 ### Locking one configuration root
 
@@ -398,9 +402,11 @@ node = "24"
 ```
 
 The policy covers the tools declared by every config in that root, such as
-`mise.toml` and `mise.local.toml`, each checked against its own lockfile. Tools
-inherited from the global config or a parent config root keep their own
-policy. The policy applies even when `locked_scopes` excludes its scope.
+`mise.toml` and `mise.local.toml`, each checked against its own lockfile. It
+covers the [declared
+skills](/dev-tools/packslip-resources.html#declared-skills) of those configs
+too. Tools inherited from the global config or a parent config root keep their
+own policy. The policy applies even when `locked_scopes` excludes its scope.
 
 As in locked mode, installing or running tools does not update that root's
 lockfiles: run `mise lock` to record new versions or platforms and prune

@@ -28,6 +28,7 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#skills>
 
 - [`mise skills ls [-J --json]`](/cli/skills/ls.html)
 - [`mise skills sync [FLAGS]`](/cli/skills/sync.html)
+- [`mise skills upgrade [FLAGS] [NAME]…`](/cli/skills/upgrade.html)
 
 <!-- generated reference navigation -->
 

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+
+# `mise upgrade` moves the skills `[skills]` declares to what their `ref` names
+# now. A tag that moved is staged with a lockfile that remembers where it was.
+new=0fcd81954543cce79e4777fda01ad3d32872efcf
+old=0598cd2e63273c447f436eab9643907c3b36e200
+skill=.agents/skills/registry-submission
+
+mkdir project
+cd project || exit 1
+git init -q .
+
+declare_skill() {
+  cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$1"
+EOF
+}
+
+declare_skill "$old"
+assert_succeed "mise lock"
+# a commit never moves
+assert_contains "mise skills upgrade 2>&1" "up to date"
+
+# the lock now says the tag named the old commit
+declare_skill v2026.12.2
+sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" mise.lock && rm mise.lock.bak
+export MISE_SKILLS_AUTO_SYNC=1
+assert_succeed "mise install"
+assert_contains "mise skills ls" "${old:0:12}"
+assert_contains "readlink .agents/skills/registry-submission" "$old"
+
+assert_contains "mise upgrade --dry-run 2>&1" "Would upgrade skill registry-submission ${old:0:12}..${new:0:12}"
+assert_fail "mise upgrade --dry-run-code"
+assert_contains "mise skills upgrade --dry-run 2>&1" "${old:0:12}..${new:0:12}"
+assert_contains "cat mise.lock" "$old"
+
+assert_fail "mise skills upgrade nope" "no skill nope is declared"
+assert_contains "MISE_LOCKED=1 mise skills upgrade 2>&1" "stay at their locked commits"
+assert_contains "cat mise.lock" "$old"
+
+# naming tools leaves skills alone
+assert_succeed "mise use tiny@3.1.0"
+assert_succeed "mise upgrade tiny"
+assert_contains "cat mise.lock" "$old"
+
+assert_contains "mise upgrade 2>&1" "upgraded ${old:0:12}..${new:0:12}"
+assert_contains "cat mise.lock" "commit = \"$new\""
+assert_not_contains "cat mise.lock" "$old"
+assert_contains "mise skills ls" "${new:0:12}"
+assert_contains "readlink .agents/skills/registry-submission" "$new"
+assert_succeed "mise upgrade --dry-run-code"
+
+# without a lockfile mise's own memory of the ref moves
+rm mise.lock
+export MISE_LOCKFILE=0
+declare_skill v2026.12.2
+assert_contains "mise skills upgrade 2>&1" "up to date"
+assert_fail "test -e mise.lock"
+
+# `mise lock --bump` moves skills too
+unset MISE_LOCKFILE
+declare_skill "$old"
+assert_succeed "mise lock"
+declare_skill v2026.12.2
+sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" mise.lock && rm mise.lock.bak
+assert_succeed "mise lock --bump"
+assert_contains "cat mise.lock" "commit = \"$new\""
+
+# a skill that cannot be upgraded fails the run
+declare_skill no-such-ref
+assert_fail "mise upgrade" "could not upgrade skills: registry-submission"
+
+# a root that locks its tools keeps installs from writing, not upgrades
+declare_skill "$old"
+assert_succeed "mise lock"
+declare_skill v2026.12.2
+sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" mise.lock && rm mise.lock.bak
+printf '\n[tool_config]\nlocked = true\n' >>mise.toml
+assert_succeed "mise upgrade"
+assert_contains "cat mise.lock" "commit = \"$new\""
+
+# with no lockfile to record the move in, such a root cannot take it
+cp mise.toml mise.toml.locked
+mv mise.lock mise.lock.locked
+sed -i.bak 's/^ref = .*/ref = "main"/' mise.toml
+assert_fail "mise skills upgrade" "could not upgrade skills: registry-submission"
+assert_contains "mise skills upgrade --dry-run 2>&1 || true" "there is no lockfile to keep one in"
+assert_fail "test -e mise.lock"
+mv mise.toml.locked mise.toml
+mv mise.lock.locked mise.lock
+
+# upgrading only the global skills leaves the project's links alone
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.global-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$old"
+EOF
+assert_succeed "mise lock --global"
+sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
+rm -f .agents/skills/registry-submission
+assert_contains "MISE_LOCKED=1 mise skills upgrade --global 2>&1" "stay at their locked commits"
+assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "$old"
+# locked mode that leaves the global scope out lets its skills move
+assert_succeed "MISE_LOCKED=1 MISE_LOCKED_SCOPES=project mise skills upgrade --global"
+assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "commit = \"$new\""
+assert_contains "readlink $HOME/.agents/skills/global-submission" "$new"
+assert_fail "test -e .agents/skills/registry-submission"
+
+# Put the skill that the config $1 declares back on the old commit, with a tag
+# that has moved since. The rest are arguments to `mise lock`.
+stage_old() {
+  sed -i.bak "s/^ref = \".*\"/ref = \"$old\"/" "$1"
+  mise lock "${@:2}"
+  sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" "$1" "$(dirname "$1")/mise.lock"
+}
+
+# the hint names the sync that links what moved
+stage_old "$MISE_CONFIG_DIR/config.toml" --global
+assert_contains "MISE_SKILLS_AUTO_SYNC=0 mise skills upgrade 2>&1" "mise skills sync --global"
+
+# upgrading only the project's skills leaves the links under home alone
+stage_old ./mise.toml
+rm -f "$HOME/.agents/skills/global-submission"
+assert_succeed "mise upgrade --no-global"
+assert_contains "readlink .agents/skills/registry-submission" "$new"
+assert_fail "test -e $HOME/.agents/skills/global-submission"

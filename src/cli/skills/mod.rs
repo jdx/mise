@@ -2,6 +2,7 @@ use eyre::Result;
 
 mod ls;
 mod sync;
+mod upgrade;
 
 /// List and link agent skills
 ///
@@ -24,6 +25,7 @@ pub(crate) struct Skills {
 enum Commands {
     Ls(ls::SkillsLs),
     Sync(sync::SkillsSync),
+    Upgrade(upgrade::SkillsUpgrade),
 }
 
 impl Commands {
@@ -31,6 +33,7 @@ impl Commands {
         match self {
             Self::Ls(cmd) => cmd.run().await,
             Self::Sync(cmd) => cmd.run().await,
+            Self::Upgrade(cmd) => cmd.run().await,
         }
     }
 }

@@ -981,6 +981,9 @@ export const commands: { [key: string]: Command } = {
       sync: {
         hide: false,
       },
+      upgrade: {
+        hide: false,
+      },
     },
   },
   sponsors: {

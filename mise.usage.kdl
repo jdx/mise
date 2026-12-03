@@ -7629,6 +7629,31 @@ With no skills.dir set, that follows the same rule as in a project.
         example "mise skills sync --dir .agents/skills --prune" help="Link into .agents/skills and remove links for skills that are no longer active"
         complete dir type=dir
     }
+    cmd upgrade help="Move declared skills to the newest commit their `ref` names" effect=write {
+        long_help #"""
+Move declared skills to the newest commit their `ref` names
+
+Re-resolves the branch, tag or default branch of each `[skills]` entry,
+fetches the new commit, and records it in `mise.lock`. A `ref` that is a full
+commit SHA never moves. `minimum_release_age` holds back new commits of a
+branch. `mise upgrade` without a tool argument does the same for every skill.
+Skills that tools ship move with their tools.
+
+See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
+"""#
+        flag "-g --global" help="Only upgrade the skills of the global config"
+        flag "-n --dry-run" help="Show what would change without changing anything"
+        flag --minimum-release-age help="Only move to commits made before this date or older than this duration" {
+            long_help #"""
+Only move to commits made before this date or older than this duration
+
+Overrides the `minimum_release_age` setting. Supports absolute dates such as "2024-06-01" and relative durations such as "90d".
+"""#
+            arg <MINIMUM_RELEASE_AGE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[NAME]…" help="Skills to upgrade, by their names in `[skills]`; all of them when omitted" required=#false var=#true
+    }
 }
 cmd sponsors help="Show the companies sponsoring mise and the jdx.dev open source tools" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -8897,6 +8922,9 @@ By default, keeps the range in mise.toml: with `node = "20"`, it installs the
 newest 20.x release. Use `--bump` to upgrade to the newest release overall
 and update the version in mise.toml. Also updates mise.lock when lockfiles
 are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
+
+A run that names no tools also moves the skills `[skills]` declares to what
+their `ref` names now, unless it is `--interactive` or `--vulnerable`.
 
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.

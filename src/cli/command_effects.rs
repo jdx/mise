@@ -353,6 +353,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("skills", Read),
     ("skills ls", Read),
     ("skills sync", Write),
+    ("skills upgrade", Write),
     ("sponsors", Read),
     ("sync", Read),
     ("sync node", Write),

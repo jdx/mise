@@ -699,6 +699,10 @@ backdated commit passes the cutoff at once. To avoid picking up a new tag
 automatically, review a version first, then pin it exactly or record it in
 [`mise.lock`](/dev-tools/mise-lock.html).
 
+A branch of a [declared skill](/dev-tools/packslip-resources.html#upgrading-declared-skills)
+is held back the same way, by committer dates, which whoever pushes sets too.
+Review a skill's changes before committing the new commit in `mise.lock`.
+
 Backends other than `conda:`, `npm:` and `pypi:` can hold back the tool's own
 version, but not the dependencies its installer or compiler fetches. See the
 [npm](/dev-tools/backends/npm.html) and [PyPI](/dev-tools/backends/pypi.html)
