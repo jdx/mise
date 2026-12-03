@@ -622,7 +622,7 @@ fn test_copy_dmg_volume_preserves_app_directory_xattrs() -> Result<()> {
 
     create_dir_all(app.join("Contents"))?;
     cmd!("/usr/bin/xattr", "-wx", attr, value, &app).run()?;
-    copy_dmg_volume(&volume, &dest)?;
+    copy_dmg_volume(&volume, &dest, None)?;
 
     // Parallels' preflight fails if the attribute is absent on the staged bundle.
     cmd!("/usr/bin/xattr", "-d", attr, dest.join("Example.app")).run()?;
@@ -647,7 +647,7 @@ fn test_copy_dmg_volume_skips_unreadable_volume_metadata() {
     fs::create_dir(volume.join(".Trashes")).unwrap();
     fs::set_permissions(volume.join(".Trashes"), fs::Permissions::from_mode(0o333)).unwrap();
 
-    let result = copy_dmg_volume(&volume, &dest);
+    let result = copy_dmg_volume(&volume, &dest, None);
     fs::set_permissions(volume.join(".Trashes"), fs::Permissions::from_mode(0o755)).unwrap();
     result.unwrap();
 

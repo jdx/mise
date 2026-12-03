@@ -4022,7 +4022,7 @@ impl AquaBackend {
             file::copy(&tarball_path, first_bin_path)?;
             make_executable = true;
         } else if format == "dmg" {
-            file::un_dmg(&tarball_path, &install_path)?;
+            file::un_dmg(&tarball_path, &install_path, extract_opts.pr)?;
         } else if format == "pkg" {
             file::un_pkg(&tarball_path, &install_path)?;
         } else if extraction_format.is_compressed_file() {

@@ -937,6 +937,10 @@ impl BrewCaskManager {
             // Nothing durable has happened yet if the journal is still empty,
             // which is what makes the cleanup below safe.
             let journal_empty = journal.completed.is_empty();
+            if let Some(pr) = pr {
+                let target = cask_app_target_path(&cask, app.target_name()?)?;
+                pr.set_message(format!("install {}", file::display_path(&target)));
+            }
             let installed = install_app_for(
                 &stage,
                 &tmp_caskroom,
@@ -981,6 +985,9 @@ impl BrewCaskManager {
             record_cask_action(cask.manager, &mut journal, &format!("app[{index}]"))?;
         }
         for (index, pkg) in artifacts.pkgs.iter().enumerate() {
+            if let Some(pr) = pr {
+                pr.set_message(format!("install {}", pkg.source));
+            }
             install_pkg(&stage, pkg)?;
             record_cask_action(cask.manager, &mut journal, &format!("pkg[{index}]"))?;
         }
