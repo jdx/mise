@@ -1673,6 +1673,9 @@ impl Upgrade {
                     if let Some(tool) = &tool {
                         tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
                     }
+                    if result.is_ok() || info.is_removed() {
+                        uninstalled.push(info);
+                    }
                     match result {
                         Err(e) => warn!(
                             "Failed to uninstall old version of {}: {}",
@@ -1680,7 +1683,6 @@ impl Upgrade {
                             e
                         ),
                     Ok(()) => {
-                        uninstalled.push(info);
                         if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
                         {
                             warn!("failed to clear tool purgatory entry: {err:#}");

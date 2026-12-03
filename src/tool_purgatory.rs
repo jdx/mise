@@ -338,7 +338,12 @@ pub async fn auto_prune() -> Result<()> {
                         }
                     }
                 }
-                Err(err) => warn!("failed to prune deferred {display}: {err:#}"),
+                Err(err) => {
+                    warn!("failed to prune deferred {display}: {err:#}");
+                    if info.is_removed() {
+                        uninstalled.push(info);
+                    }
+                }
             }
         } else if !install_path.exists() {
             // A missing version is already gone, but backend discovery may no

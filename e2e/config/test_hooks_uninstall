@@ -73,6 +73,24 @@ mise uninstall dummy@1.0.0 >cleanup.log 2>&1
 assert_contains "cat cleanup.log" 'CLEANUP [{"name":"dummy","version":"1.0.0"'
 assert_contains "cat cleanup.log" "running Postuninstall hook without"
 
+# the version is gone even when cleaning up after it fails, so its cleanup runs
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[hooks]
+postuninstall = 'echo "CLEANUP $MISE_UNINSTALLED_TOOLS"'
+EOF
+assert_succeed "mise install"
+# root can delete from a read-only directory
+if [[ $(id -u) != 0 ]]; then
+  mkdir -p "$MISE_DATA_DIR/downloads/dummy/1.0.0"
+  chmod a-w "$MISE_DATA_DIR/downloads/dummy"
+  assert_fail "mise uninstall dummy@1.0.0 >failed.log 2>&1"
+  chmod u+w "$MISE_DATA_DIR/downloads/dummy"
+  assert_contains "cat failed.log" 'CLEANUP [{"name":"dummy","version":"1.0.0"'
+fi
+
 # deferred pruning runs the hooks from whichever command removes the version
 cat <<'EOF' >mise.toml
 [tools]

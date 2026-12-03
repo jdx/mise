@@ -236,6 +236,9 @@ impl Uninstall {
             if let Err(err) = result {
                 error!("{err}");
                 failure = Some(eyre!(err).wrap_err(format!("failed to uninstall {tv}")));
+                if info.is_removed() {
+                    uninstalled.push(info);
+                }
                 break;
             }
             uninstalled.push(info);

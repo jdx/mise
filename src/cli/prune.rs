@@ -329,6 +329,9 @@ async fn delete(
         }
         if let Err(err) = result {
             failure = Some(err);
+            if info.is_removed() {
+                uninstalled.push(info);
+            }
             break;
         }
         uninstalled.push(info);

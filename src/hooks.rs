@@ -54,6 +54,14 @@ pub struct UninstalledToolInfo {
     pub install_path: String,
 }
 
+impl UninstalledToolInfo {
+    /// Whether the installation was removed. An uninstall can fail after that, while
+    /// cleaning up the download or cache, and a retry would find nothing to uninstall.
+    pub fn is_removed(&self) -> bool {
+        !crate::file::entry_exists(&self.install_path)
+    }
+}
+
 /// Collect this before removing: the install path cannot always be found afterwards.
 impl From<&ToolVersion> for UninstalledToolInfo {
     fn from(tv: &ToolVersion) -> Self {

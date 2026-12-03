@@ -267,8 +267,9 @@ A failing `preuninstall` hook prints a warning and does not stop the removal.
 If an [`[env]`](/environments/#lazy-eval) entry with `tools = true` fails, for
 example because it needs a removed tool, these hooks warn and run without those
 entries.
-When a removal fails, `postuninstall` still runs for the versions removed before
-it. As a task, these hooks run without installing the task's missing tools.
+When a removal fails, `postuninstall` still runs for the versions whose
+installation was removed, including one whose download or cache could not be
+cleaned up. As a task, these hooks run without installing the task's missing tools.
 `--dry-run` prints the hooks it would run.
 
 ## Watch files {#watch-files-hook}
