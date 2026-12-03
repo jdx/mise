@@ -1942,11 +1942,18 @@ pub fn is_trust_hash_in_writing(name: &str) -> bool {
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
 /// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
 /// file approval when `env_file` is set.
+///
+/// A record that already says exactly this is left alone, without taking the record lock: a
+/// command that implies trust records it on every run, and must still run where the state
+/// directory is read-only, as in a sandbox, once the record is there.
 fn write_trust_record(
     canonicalized_path: &Path,
     hash: Option<String>,
     env_file: bool,
 ) -> Result<()> {
+    if is_trust_record_written(canonicalized_path, hash.as_deref(), env_file) {
+        return Ok(());
+    }
     let _lock = lock_trust_records()?;
     // Written under the current name: a record under an older name does not say what it approves
     // (see `TrustRecord::is_env_file_approval`), so it is replaced below.
@@ -1992,6 +1999,24 @@ fn write_trust_record(
         file::remove_file(&legacy)?;
     }
     Ok(())
+}
+
+/// Whether [`write_trust_record`] with these arguments would find nothing to change: the record
+/// under the current name points at the path, its sidecars say the same, and no record under an
+/// older name is left to migrate. Anything that cannot be read counts as a change.
+fn is_trust_record_written(canonicalized_path: &Path, hash: Option<&str>, env_file: bool) -> bool {
+    let record = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
+    let hash_path = with_appended_extension(&record, "hash");
+    let hash_is_written = match hash {
+        Some(hash) => std::fs::read_to_string(hash_path).is_ok_and(|written| written == hash),
+        None => matches!(hash_path.try_exists(), Ok(false)),
+    };
+    record_points_at(&record, canonicalized_path)
+        && hash_is_written
+        && with_appended_extension(&record, ENV_FILE_APPROVAL)
+            .try_exists()
+            .is_ok_and(|exists| exists == env_file)
+        && legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path).is_empty()
 }
 
 /// The sidecar of a trust record that approves an env file and not a config.
@@ -4379,6 +4404,37 @@ mod env_file_trust_tests {
         assert!(!has_trust_record(&path));
         assert!(!has_trust_hash(&path));
         assert!(!is_path_trusted_for_content(&path, "version = \"3\"\n"));
+        Settings::reset(None);
+    }
+
+    /// [`write_trust_record`] leaves a record alone, and the lock untaken, only when the write
+    /// would change nothing.
+    #[test]
+    fn a_trust_record_counts_as_written_only_when_nothing_would_change() {
+        let _held = crate::test::SettingsGuard::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "").unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let hash = hash::hash_sha256_to_str("");
+
+        assert!(!is_trust_record_written(&canonical, None, false));
+        trust(&path).unwrap();
+        assert!(is_trust_record_written(&canonical, None, false));
+        // a record that would have to say more
+        assert!(!is_trust_record_written(&canonical, Some(&hash), false));
+        assert!(!is_trust_record_written(&canonical, None, true));
+
+        // a hash left behind, which trust by path removes
+        std::fs::write(TrustRecord::find(&canonical).sidecar("hash"), &hash).unwrap();
+        assert!(!is_trust_record_written(&canonical, None, false));
+        assert!(is_trust_record_written(&canonical, Some(&hash), false));
+        assert!(!is_trust_record_written(&canonical, Some("other"), false));
+        trust(&path).unwrap();
+        assert!(is_trust_record_written(&canonical, None, false));
+
+        untrust(&path).unwrap();
+        assert!(!is_trust_record_written(&canonical, None, false));
         Settings::reset(None);
     }
 

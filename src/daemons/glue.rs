@@ -426,19 +426,47 @@ impl DaemonSetExt for DaemonSet {
         if self.daemons.values().all(|d| d.task.is_none()) {
             return Ok(());
         }
-        let all_tasks = config.tasks().await?;
-        let tasks = crate::task::build_task_ref_map(all_tasks.iter());
         for daemon in self.daemons.values() {
             let Some(task) = &daemon.task else {
                 continue;
             };
-            // Resolve like `mise run`, so a file task matches without its extension.
-            if tasks.get_matching(task)?.is_empty() {
+            let dir = match daemon.table.get("dir").and_then(toml::Value::as_str) {
+                Some(dir) => daemon.root.join(dir),
+                None => daemon.root.clone(),
+            };
+            if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
             }
         }
         Ok(())
     }
+}
+
+/// Whether `mise run <task>` started in `dir`, which is how a task daemon runs, finds a task.
+async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<bool> {
+    // In a monorepo, a bare or `:task` name belongs to the project it is run from.
+    let name = crate::task::expand_colon_task_syntax_in(task, config, Some(dir))?;
+    // A `//path:task` name can be in a project outside the current directory, whose
+    // tasks are only loaded when asked for.
+    let ctx = name
+        .starts_with("//")
+        .then(|| crate::task::TaskLoadContext::from_pattern(&name));
+    let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let tasks = crate::task::build_task_ref_map(all_tasks.iter());
+    // Match like `mise run`, so a file task matches without its extension.
+    if !tasks.get_matching(&name)?.is_empty() {
+        return Ok(true);
+    }
+    if name == task || task.starts_with(':') {
+        return Ok(false);
+    }
+    // A bare name with no match in the project can still be a global task. Leave other
+    // projects' tasks out, or `a:b` would be found as task `b` of project `//a`, which
+    // is loaded here only if the current directory happens to be in it.
+    let unscoped = crate::task::build_task_ref_map(
+        all_tasks.iter().filter(|(name, _)| !name.starts_with("//")),
+    );
+    Ok(!unscoped.get_matching(task)?.is_empty())
 }
 
 /// A loaded config file, seen through the narrow interface the daemon modules use.

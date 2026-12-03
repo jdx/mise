@@ -401,3 +401,27 @@ fn unix_is_never_annotated() {
         assert!(windows_io_hint(path, &io(raw)).is_none(), "{path:?}");
     }
 }
+
+/// A chmod fails on a read-only filesystem even when the mode stays the same, so a file that
+/// already has the bits is not touched. Any chmod, also a no-op one, moves the change time.
+#[cfg(unix)]
+#[test]
+fn make_executable_leaves_a_file_with_the_bits_untouched() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let changed = |path: &std::path::Path| {
+        let metadata = path.metadata().unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    let before = changed(&path);
+    // change times advance in steps of a few milliseconds
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    make_executable(&path).unwrap();
+
+    assert_eq!(changed(&path), before);
+}

@@ -180,6 +180,16 @@ pub fn expand_colon_task_syntax(
     task: &str,
     config: &crate::config::Config,
 ) -> eyre::Result<String> {
+    expand_colon_task_syntax_in(task, config, crate::dirs::CWD.as_deref())
+}
+
+/// [`expand_colon_task_syntax`] for a `mise run` started in `cwd` rather than in the
+/// current directory.
+pub(crate) fn expand_colon_task_syntax_in(
+    task: &str,
+    config: &crate::config::Config,
+    cwd: Option<&Path>,
+) -> eyre::Result<String> {
     // Skip expansion for absolute monorepo paths or explicit global tasks
     if task.starts_with("//") || task.starts_with("::") || is_workspace_project_task(task) {
         return Ok(task.to_string());
@@ -219,7 +229,7 @@ pub fn expand_colon_task_syntax(
     // scope plus declared [monorepo].config_roots, which may hold only file
     // tasks and no config. Scope to the nearest such root above cwd, not cwd
     // itself; the monorepo root bounds the walk and counts as a root.
-    if let Some(cwd) = &*crate::dirs::CWD {
+    if let Some(cwd) = cwd {
         let scope_dir: &Path = if cwd.starts_with(&monorepo_root) {
             let roots: Vec<PathBuf> = config
                 .config_files

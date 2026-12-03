@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+export AFFECTED_LOG="$PWD/affected.log"
+echo affected.log >.gitignore
+
+cat <<'EOF' >mise.toml
+[tasks.setup]
+run = 'echo "setup ${MISE_AFFECTED:-unset} ${MISE_AFFECTED_BASE:-unset} ${MISE_AFFECTED_HEAD:-unset}" >> "$AFFECTED_LOG"'
+
+[tasks.test]
+depends = ["setup"]
+sources = ["src/**"]
+run = 'echo "test ${MISE_AFFECTED:-unset} ${MISE_AFFECTED_BASE:-unset} ${MISE_AFFECTED_HEAD:-unset}" >> "$AFFECTED_LOG"'
+
+[tasks.nested]
+run = "mise run setup"
+EOF
+mkdir src
+echo initial >src/lib.txt
+
+git -c init.defaultBranch=main init -q
+git config user.email test@example.com
+git config user.name Test
+git add .
+git commit -qm initial
+echo changed >>src/lib.txt
+git commit -qam change
+
+# Without --affected, nothing is set.
+mise run --force --jobs 1 test
+assert "cat affected.log" $'setup unset unset unset\ntest unset unset unset'
+
+# The default revisions are passed to the selected task and its dependencies.
+: >affected.log
+mise run --affected --force --jobs 1 test
+assert "cat affected.log" $'setup 1 HEAD~1 HEAD\ntest 1 HEAD~1 HEAD'
+
+# Revisions from flags, and from the environment, are passed on as resolved.
+: >affected.log
+mise run --affected --affected-base main~1 --affected-head main --force --jobs 1 test
+assert "cat affected.log" $'setup 1 main~1 main\ntest 1 main~1 main'
+: >affected.log
+MISE_AFFECTED_BASE=main~1 mise run --affected --force --jobs 1 test
+assert "cat affected.log" $'setup 1 main~1 HEAD\ntest 1 main~1 HEAD'
+
+# A run that an affected task starts inherits them.
+: >affected.log
+mise run --affected --affected-base main~1 nested
+assert "cat affected.log" "setup 1 main~1 HEAD"

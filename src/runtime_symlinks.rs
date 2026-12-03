@@ -705,10 +705,26 @@ pub fn is_runtime_symlink(path: &Path) -> bool {
     runtime_symlink_target(path).is_some()
 }
 
+/// [`is_runtime_symlink`] for a directory entry whose own file type already
+/// says it is a link (a symlink or, on Windows, a junction), so its target is
+/// read once without looking at the path first.
+pub fn is_runtime_link_entry(path: &Path) -> bool {
+    std::fs::read_link(path)
+        .ok()
+        .and_then(|link| runtime_target_of(path, link))
+        .is_some()
+}
+
 /// Returns the (relative) target a runtime symlink points to, or None if
 /// `path` is not a runtime symlink.
 fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
     let link = file::resolve_symlink(path).ok().flatten()?;
+    runtime_target_of(path, link)
+}
+
+/// The runtime link `path`, read as `link`, written as `./name`; None when
+/// `link` leads somewhere other than a sibling of `path`.
+fn runtime_target_of(path: &Path, link: PathBuf) -> Option<PathBuf> {
     if link.starts_with("./") {
         return Some(link);
     }
@@ -718,8 +734,30 @@ fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let (parent, name) = (link.parent()?, link.file_name()?);
-    (std::fs::canonicalize(parent).ok()? == std::fs::canonicalize(path.parent()?).ok()?)
-        .then(|| Path::new(".").join(name))
+    let dir = path.parent()?;
+    // mise writes a junction's target with the spelling of the directory the
+    // junction is in, so an identical spelling settles nearly every one without
+    // opening anything. Any other spelling, even one differing only in case,
+    // which a case-sensitive directory keeps apart, is settled by
+    // canonicalizing both directories.
+    let same = same_spelling(parent, dir)
+        || std::fs::canonicalize(parent)
+            .ok()
+            .zip(std::fs::canonicalize(dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    same.then(|| Path::new(".").join(name))
+}
+
+/// Whether two Windows paths are spelled the same, letter case included,
+/// apart from separators, a trailing separator and the `\\?\` prefix that
+/// reading a junction adds.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    let spelling = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches('\\').to_string()
+    };
+    spelling(a) == spelling(b)
 }
 
 /// A pre-junction Windows alias: a regular file holding the target path.
@@ -735,6 +773,26 @@ mod tests {
 
     fn npm_test_backend() -> Arc<dyn Backend> {
         Arc::new(crate::backend::npm::test_backend("happy", None, None))
+    }
+
+    #[test]
+    fn same_spelling_ignores_only_prefix_and_separators() {
+        let dir = Path::new(r"C:\Users\me\AppData\Local\mise\installs\node");
+        for same in [
+            r"\\?\C:\Users\me\AppData\Local\mise\installs\node",
+            r"C:\Users\me\AppData\Local\mise\installs\node\",
+            "C:/Users/me/AppData/Local/mise/installs/node",
+        ] {
+            assert!(same_spelling(Path::new(same), dir), "{same}");
+        }
+        // Left to canonicalize: a case-sensitive directory keeps these apart.
+        for other in [
+            r"C:\Users\me\AppData\Local\mise\installs\Node",
+            r"C:\Users\me\AppData\Local\mise\installs\node2",
+            r"\\?\UNC\server\share\installs\node",
+        ] {
+            assert!(!same_spelling(Path::new(other), dir), "{other}");
+        }
     }
 
     /// A backend whose name no other test shares. The incomplete marker lives
