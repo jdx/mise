@@ -624,11 +624,10 @@ async fn upgrade(
     let commit = declaration
         .resolve(cutoff, current.as_deref(), None)
         .await?;
-    if current.as_deref() == Some(commit.as_str()) {
-        return Ok(false);
-    }
-    if declaration.locked.is_some() && declaration.locked_by_config(config) {
-        warn!("skill {name} is locked by its config file's tool settings, so it is not upgraded");
+    if current
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&commit))
+    {
         return Ok(false);
     }
     let change = format!(
@@ -645,9 +644,8 @@ async fn upgrade(
         .await
         .inspect_err(|_| pr.finish_with_message("not upgraded".into()))?;
     declaration.remember(&fetched.commit, true)?;
-    if !declaration.locked_by_config(config)
-        && let Some(path) = declaration.maintained_lockfile(config)
-    {
+    // written even where `tool_config.locked` keeps installs from doing so
+    if let Some(path) = declaration.maintained_lockfile(config) {
         write_entries(
             config,
             path,

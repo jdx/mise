@@ -15,7 +15,7 @@ use crate::install_before::{
 };
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
-use crate::skills::SkillsScope;
+use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
@@ -369,11 +369,11 @@ impl Upgrade {
     }
 
     /// Move the skills `[skills]` declares, when every tool is being upgraded:
-    /// naming tools, or choosing among them, leaves skills alone. Returns how
-    /// many moved, or would.
-    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<usize> {
+    /// naming tools, or choosing among them, leaves skills alone. The links of
+    /// the ones that moved follow at once, whatever happens to the tools.
+    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<DeclaredUpgrade> {
         if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
-            return Ok(0);
+            return Ok(DeclaredUpgrade::default());
         }
         let scope = match self.scope() {
             ConfigScope::GlobalOnly | ConfigScope::SystemOnly => SkillsScope::Global,
@@ -388,7 +388,13 @@ impl Upgrade {
             self.is_dry_run(),
         )
         .await?;
-        Ok(upgrade.upgraded)
+        if upgrade.upgraded > 0 && !self.is_dry_run() {
+            crate::skills::auto_sync_skills(config).await;
+            if !Settings::get().skills.auto_sync {
+                info!("run `mise skills sync` to link the upgraded skills");
+            }
+        }
+        Ok(upgrade)
     }
 
     fn scope(&self) -> ConfigScope {
@@ -903,16 +909,11 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
-        if skills > 0 {
-            if self.dry_run_code {
-                return Err(exit::request(1));
-            }
-            if !self.dry_run {
-                crate::skills::auto_sync_skills(&config).await;
-                if !Settings::get().skills.auto_sync {
-                    info!("run `mise skills sync` to link the upgraded skills");
-                }
-            }
+        if !skills.failed.is_empty() {
+            eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
+        }
+        if skills.upgraded > 0 && self.dry_run_code {
+            return Err(exit::request(1));
         }
 
         Ok(())

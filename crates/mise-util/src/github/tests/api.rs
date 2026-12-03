@@ -418,12 +418,26 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
         .with_body(r#"[{"ref": "refs/heads/main"}]"#)
         .create_async()
         .await;
-    let _tags = server
-        .mock("GET", "/repos/o/r/git/matching-refs/heads/v1")
-        .with_header("content-type", "application/json")
-        .with_body(r#"[{"ref": "refs/heads/v1-next"}]"#)
-        .create_async()
-        .await;
+    let mut refs = vec![];
+    for (path, body) in [
+        ("heads/v1", r#"[{"ref": "refs/heads/v1-next"}]"#),
+        ("tags/v1", r#"[{"ref": "refs/tags/v1"}]"#),
+        ("heads/gone", "[]"),
+        ("tags/gone", r#"[{"ref": "refs/tags/gone-2"}]"#),
+        ("heads/aaaaaaa", "[]"),
+        ("tags/aaaaaaa", "[]"),
+    ] {
+        let mock = server
+            .mock(
+                "GET",
+                format!("/repos/o/r/git/matching-refs/{path}").as_str(),
+            )
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+        refs.push(mock);
+    }
     let url = server.url();
     let resolve = async |git_ref: &str, cutoff: &str, keep: Option<char>| {
         let keep = keep.map(sha);
@@ -442,8 +456,13 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
     assert_eq!(resolve("HEAD", june, None).await.unwrap(), sha('c'));
     // the commit in use is not left for an older one
     assert_eq!(resolve("main", june, Some('b')).await.unwrap(), sha('b'));
-    // a tag names its commit
+    assert_eq!(resolve("main", june, Some('B')).await.unwrap(), sha('b'));
+    // a tag names its commit, and so does a SHA cut short
     assert_eq!(resolve("v1", june, None).await.unwrap(), sha('a'));
+    assert_eq!(resolve("refs/tags/v1", june, None).await.unwrap(), sha('a'));
+    assert_eq!(resolve("aaaaaaa", june, None).await.unwrap(), sha('a'));
+    // a branch deleted since its history was read is still held back
+    assert_eq!(resolve("gone", june, None).await.unwrap(), sha('c'));
     assert_eq!(
         resolve("main", "2026-07-01T00:00:00Z", None).await.unwrap(),
         sha('a')

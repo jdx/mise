@@ -302,7 +302,11 @@ records it in `mise.lock`. A `ref` that is a full commit SHA never moves, and
 `mise upgrade` that names tools, or uses `--interactive` or `--vulnerable`,
 leaves skills alone. Links follow with
 [`skills.auto_sync`](#keep-project-links-up-to-date); otherwise run
-`mise skills sync`.
+`mise skills sync`. A skill that cannot be upgraded fails the command, after the
+others have moved. The [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode)
+setting keeps skills where they are;
+[`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
+holds back installs and leaves upgrades to move them.
 
 [`minimum_release_age`](/security.html#minimum-release-age), 24 hours by
 default, holds back new commits of a branch or of the default branch: mise takes

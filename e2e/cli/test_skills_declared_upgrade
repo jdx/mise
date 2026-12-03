@@ -68,3 +68,16 @@ declare_skill v2026.12.2
 sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" mise.lock && rm mise.lock.bak
 assert_succeed "mise lock --bump"
 assert_contains "cat mise.lock" "commit = \"$new\""
+
+# a skill that cannot be upgraded fails the run
+declare_skill no-such-ref
+assert_fail "mise upgrade" "could not upgrade skills: registry-submission"
+
+# a root that locks its tools keeps installs from writing, not upgrades
+declare_skill "$old"
+assert_succeed "mise lock"
+declare_skill v2026.12.2
+sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" mise.lock && rm mise.lock.bak
+printf '\n[tool_config]\nlocked = true\n' >>mise.toml
+assert_succeed "mise upgrade"
+assert_contains "cat mise.lock" "commit = \"$new\""

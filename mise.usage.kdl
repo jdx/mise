@@ -7608,7 +7608,7 @@ With no skills.dir set, that follows the same rule as in a project.
         example "mise skills sync --dir .agents/skills --prune" help="Link into .agents/skills and remove links for skills that are no longer active"
         complete dir type=dir
     }
-    cmd upgrade help="Move declared skills to the newest commit their `ref` names" {
+    cmd upgrade help="Move declared skills to the newest commit their `ref` names" effect=write {
         long_help #"""
 Move declared skills to the newest commit their `ref` names
 

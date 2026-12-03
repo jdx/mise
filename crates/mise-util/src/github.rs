@@ -1266,11 +1266,11 @@ impl ListedCommit {
     }
 }
 
-/// [`resolve_commit`] under a release-age cutoff. A branch, or `HEAD` for the
-/// default one, is followed back along its first parents to the newest commit
-/// made by `cutoff`, stopping early at `keep`, the commit already in use, so a
-/// cutoff never moves anyone back past it. A tag or a SHA names its commit,
-/// which is answered however new it is.
+/// [`resolve_commit`] under a release-age cutoff. A tag or a SHA names its
+/// commit, which is answered however new it is. A branch, `HEAD` for the default
+/// one, or any other ref is followed back along its first parents to the newest
+/// commit made by `cutoff`, stopping early at `keep`, the commit already in use,
+/// so a cutoff never moves anyone back past it.
 pub async fn resolve_commit_before(
     repo: &str,
     git_ref: &str,
@@ -1291,16 +1291,18 @@ async fn resolve_commit_before_from(
         return Ok(git_ref.to_ascii_lowercase());
     }
     let wanted = |commit: &ListedCommit| -> Result<bool> {
-        Ok(keep == Some(commit.sha.as_str()) || commit.is_at_or_before(cutoff)?)
+        let kept = keep.is_some_and(|keep| keep.eq_ignore_ascii_case(&commit.sha));
+        Ok(kept || commit.is_at_or_before(cutoff)?)
     };
     let mut history = list_history(api_url, repo, git_ref, 1).await?;
     let Some(tip) = history.first() else {
         bail!("{git_ref} of {repo} has no commits");
     };
-    if wanted(tip)? || git_ref != "HEAD" && !is_branch(api_url, repo, git_ref).await? {
-        return Ok(tip.sha.to_ascii_lowercase());
+    let tip = tip.sha.clone();
+    if wanted(&history[0])? || names_a_fixed_commit(api_url, repo, git_ref, &tip).await? {
+        return Ok(tip.to_ascii_lowercase());
     }
-    let mut current = tip.sha.clone();
+    let mut current = tip.clone();
     let mut page = 1;
     let mut more = history.len() == HISTORY_PAGE;
     let mut commits: HashMap<String, ListedCommit> = HashMap::new();
@@ -1323,7 +1325,9 @@ async fn resolve_commit_before_from(
             );
         }
         page += 1;
-        history = list_history(api_url, repo, git_ref, page).await?;
+        // from the tip already seen, so that a ref moving meanwhile does not
+        // shift the pages
+        history = list_history(api_url, repo, &tip, page).await?;
         more = history.len() == HISTORY_PAGE;
     }
 }
@@ -1345,20 +1349,39 @@ async fn list_history(
         .wrap_err_with(|| format!("failed to list the commits of {git_ref} of {repo}"))
 }
 
-async fn is_branch(api_url: &str, repo: &str, name: &str) -> Result<bool> {
+/// Whether `git_ref`, which names `tip`, is a tag or an abbreviated SHA. What
+/// is neither, a branch that has just been deleted included, is not taken to be.
+async fn names_a_fixed_commit(api_url: &str, repo: &str, git_ref: &str, tip: &str) -> Result<bool> {
+    if git_ref == "HEAD" || git_ref.starts_with("refs/heads/") {
+        return Ok(false);
+    }
+    if git_ref.starts_with("refs/tags/") {
+        return Ok(true);
+    }
+    if has_ref(api_url, repo, "heads", git_ref).await? {
+        return Ok(false);
+    }
+    Ok(has_ref(api_url, repo, "tags", git_ref).await?
+        || tip
+            .to_ascii_lowercase()
+            .starts_with(&git_ref.to_ascii_lowercase()))
+}
+
+/// Whether `repo` has the ref `refs/<namespace>/<name>`.
+async fn has_ref(api_url: &str, repo: &str, namespace: &str, name: &str) -> Result<bool> {
     let encoded = name
         .split('/')
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect::<Vec<_>>()
         .join("/");
     // every ref that starts with the name, so a missing one is an empty list
-    let url = format!("{api_url}/repos/{repo}/git/matching-refs/heads/{encoded}");
+    let url = format!("{api_url}/repos/{repo}/git/matching-refs/{namespace}/{encoded}");
     let headers = get_headers(&url, api_url)?;
     let refs: Vec<MatchingRef> = crate::http::HTTP_FETCH
         .json_with_headers(&url, &headers)
         .await
-        .wrap_err_with(|| format!("failed to look up the branch {name} of {repo}"))?;
-    let full = format!("refs/heads/{name}");
+        .wrap_err_with(|| format!("failed to look up {name} in the {namespace} of {repo}"))?;
+    let full = format!("refs/{namespace}/{name}");
     Ok(refs.iter().any(|r| r.name == full))
 }
 

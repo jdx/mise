@@ -6,6 +6,7 @@ description: "Move declared skills to the newest commit their `ref` names"
 # `mise skills upgrade`
 
 - **Usage:** `mise skills upgrade [FLAGS] [NAME]…`
+- **Effect:** modifies state
 - **Source code:** [`src/cli/skills/upgrade.rs`](https://github.com/jdx/mise/blob/main/src/cli/skills/upgrade.rs)
 
 Move declared skills to the newest commit their `ref` names
