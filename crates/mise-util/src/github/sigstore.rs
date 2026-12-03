@@ -118,13 +118,19 @@ fn routed_api_url(
 type TufMirror = (String, Option<reqwest::header::HeaderValue>);
 
 fn configure_tuf_mirror() {
-    mise_sigstore::set_tuf_mirror(routed_tuf_mirror(|url| {
-        crate::http::netrc_headers(url).remove(reqwest::header::AUTHORIZATION)
-    }));
+    mise_sigstore::set_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization));
+}
+
+fn tuf_netrc_authorization(
+    destination: &url::Url,
+    original: &url::Url,
+) -> Option<reqwest::header::HeaderValue> {
+    crate::http::rewritten_request_netrc_headers(destination, original)
+        .remove(reqwest::header::AUTHORIZATION)
 }
 
 fn routed_tuf_mirror(
-    netrc_authorization: impl FnOnce(&url::Url) -> Option<reqwest::header::HeaderValue>,
+    netrc_authorization: impl FnOnce(&url::Url, &url::Url) -> Option<reqwest::header::HeaderValue>,
 ) -> Option<TufMirror> {
     let original = url::Url::parse(mise_sigstore::DEFAULT_TUF_URL).ok()?;
     let mut url = original.clone();
@@ -141,7 +147,7 @@ fn routed_tuf_mirror(
     }
     let authorization =
         if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() {
-            netrc_authorization(&url)
+            netrc_authorization(&url, &original)
         } else {
             None
         };
@@ -2572,7 +2578,8 @@ mod tests {
         }));
 
         let expected = reqwest::header::HeaderValue::from_static("Basic dGVzdDp0ZXN0");
-        let routed = routed_tuf_mirror(|url| {
+        let routed = routed_tuf_mirror(|url, original| {
+            assert_eq!(original.host_str(), Some("tuf-repo-cdn.sigstore.dev"));
             assert_eq!(url.host_str(), Some("tuf-mirror.example.com"));
             Some(expected.clone())
         });
@@ -2591,7 +2598,7 @@ mod tests {
         let _settings = SettingsGuard::new(None);
 
         assert_eq!(
-            routed_tuf_mirror(|_| panic!("must not look up credentials")),
+            routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
             None
         );
     }
@@ -2604,7 +2611,7 @@ mod tests {
         }));
 
         assert_eq!(
-            routed_tuf_mirror(|_| panic!("must not look up credentials")),
+            routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
             None
         );
     }
@@ -2616,13 +2623,68 @@ mod tests {
             "https://explicit:password@tuf-mirror.example.com/",
         ] {
             let _settings = SettingsGuard::new(Some(indexmap::indexmap! {
-                mise_sigstore::DEFAULT_TUF_URL.to_string() => replacement.to_string(),
+                format!("{}/", mise_sigstore::DEFAULT_TUF_URL) => replacement.to_string(),
             }));
             assert_eq!(
-                routed_tuf_mirror(|_| panic!("must not look up credentials")),
+                routed_tuf_mirror(|_, _| panic!("must not look up credentials")),
                 Some((replacement.to_string(), None)),
             );
         }
+    }
+
+    #[test]
+    fn test_tuf_mirror_netrc_in_project_tool_scope() {
+        // netrc is cached for the lifetime of the process. Isolate this test
+        // so it neither reads a real login nor shares state with other tests.
+        const CHILD: &str = "MISE_TEST_TUF_NETRC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "github::sigstore::tests::test_tuf_mirror_netrc_in_project_tool_scope",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let netrc_file = dir.path().join("netrc");
+        std::fs::write(
+            &netrc_file,
+            "machine tuf-mirror.example.com login test password test\n",
+        )
+        .unwrap();
+        let mut settings = mise_settings::SettingsPartial::empty();
+        settings.netrc = Some(true);
+        settings.netrc_file = Some(netrc_file);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            format!("{}/", mise_sigstore::DEFAULT_TUF_URL)
+                => "https://tuf-mirror.example.com/tuf/".to_string(),
+        });
+        crate::testing::reset_settings(Some(settings));
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::untrusted_hosts::with_tool_scope(false, async {
+                let (route, auth) = routed_tuf_mirror(tuf_netrc_authorization).unwrap();
+                let route = url::Url::parse(&route).unwrap();
+                assert!(crate::http::netrc_headers(&route).is_empty());
+                assert_eq!(
+                    auth.unwrap(),
+                    reqwest::header::HeaderValue::from_static("Basic dGVzdDp0ZXN0"),
+                );
+            }));
     }
 
     #[test]
