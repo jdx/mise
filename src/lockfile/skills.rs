@@ -127,20 +127,35 @@ pub fn update_skills(path: &Path, change: impl FnOnce(&mut Lockfile)) -> Result<
         .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
         .lock()?;
     let mut lockfile = Lockfile::read(path)?;
-    let before = lockfile.skills.clone();
-    change(&mut lockfile);
-    if lockfile.skills == before {
+    if !change_skills(&mut lockfile, path, change) {
         return Ok(false);
+    }
+    lockfile.save(path)?;
+    Ok(true)
+}
+
+/// Apply `change` to `lockfile`, read from `path`, for the caller to write.
+/// Returns whether its skills changed, which they do not in a revision that has
+/// no room for them.
+pub fn change_skills(
+    lockfile: &mut Lockfile,
+    path: &Path,
+    change: impl FnOnce(&mut Lockfile),
+) -> bool {
+    let before = lockfile.skills.clone();
+    change(lockfile);
+    if lockfile.skills == before {
+        return false;
     }
     if !lockfile.can_record_skills() {
         warn!(
             "{} cannot record skills in its lockfile revision; run `mise lock --upgrade`",
             display_path(path)
         );
-        return Ok(false);
+        lockfile.skills = before;
+        return false;
     }
-    lockfile.save(path)?;
-    Ok(true)
+    true
 }
 
 #[cfg(test)]

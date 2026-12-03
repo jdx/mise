@@ -1115,7 +1115,7 @@ impl Lock {
         }
         // Skills are fetched before anything is written, so that one that cannot
         // be leaves every lockfile as it was.
-        let skill_locks = if locks_skills {
+        let mut skill_locks = if locks_skills {
             Some(
                 crate::skills::lock_declared(
                     &config,
@@ -1145,7 +1145,7 @@ impl Lock {
             resolution_errors,
             mut platform_regressions,
             changes,
-            staged_writes,
+            mut staged_writes,
             ..
         } = outcome;
         platform_regressions.extend(resolution_errors);
@@ -1157,6 +1157,10 @@ impl Lock {
         // resolved and bound successfully. This also keeps legacy monorepo
         // lockfiles untouched on failure.
         if !self.dry_run && atomic {
+            // Skill entries are published with the tools', all or none.
+            if let Some(skill_locks) = &mut skill_locks {
+                self.stage_skills(&run, skill_locks, &mut staged_writes)?;
+            }
             self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
         }
 
@@ -2110,6 +2114,36 @@ impl Lock {
 
     /// Commit every staged write, deferred config bump and monorepo migration
     /// as one transaction, rolling all of it back if any step fails.
+    /// Put the skill entries into the lockfiles waiting to be published, adding
+    /// the ones that only skills change.
+    fn stage_skills(
+        &self,
+        run: &LockRun<'_>,
+        skill_locks: &mut crate::skills::SkillLocks,
+        staged_writes: &mut Vec<StagedUpgradeWrite>,
+    ) -> Result<()> {
+        for path in skill_locks.lockfiles() {
+            if let Some(staged) = staged_writes.iter_mut().find(|s| s.path == path) {
+                skill_locks.stage(&path, &mut staged.lockfile);
+                continue;
+            }
+            let original_content = read_optional_file(&path)?;
+            let mut lockfile = self.read_lockfile(run, &path)?;
+            if skill_locks.stage(&path, &mut lockfile) {
+                staged_writes.push(StagedUpgradeWrite {
+                    path,
+                    original_content,
+                    lockfile,
+                    summary: None,
+                    format_changed: false,
+                    stale_tools: BTreeSet::new(),
+                    stale_versions: BTreeMap::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn publish_staged_writes(
         &self,
         run: &LockRun<'_>,

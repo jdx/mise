@@ -17,7 +17,7 @@ use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::file::{self, display_path};
 use crate::lock_file::LockFile;
-use crate::lockfile::skills::{LockedSkill, update_skills};
+use crate::lockfile::skills::{LockedSkill, change_skills, update_skills};
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -609,6 +609,19 @@ struct SkillWrite {
     /// What `--bump` moved, to be remembered once it is locked.
     bumped: Vec<(PathBuf, String)>,
     prune: bool,
+    /// The caller publishes the entries, with the rest of the lockfile.
+    staged: bool,
+}
+
+impl SkillWrite {
+    fn apply(&self, lockfile: &mut Lockfile) {
+        if self.prune {
+            lockfile.retain_skills(|name, entry| self.target.wants(name, entry));
+        }
+        for (name, entry) in &self.fetched {
+            lockfile.lock_skill(name, entry.clone());
+        }
+    }
 }
 
 impl SkillLocks {
@@ -617,24 +630,35 @@ impl SkillLocks {
         self.declares
     }
 
+    /// The lockfiles with entries to write.
+    pub fn lockfiles(&self) -> Vec<PathBuf> {
+        self.writes
+            .iter()
+            .map(|write| write.target.lockfile.clone())
+            .collect()
+    }
+
+    /// Make the changes for the lockfile at `path` to `lockfile`, a copy the
+    /// caller publishes, so that [`Self::write`] leaves that file alone.
+    /// Returns whether its skills changed.
+    pub fn stage(&mut self, path: &Path, lockfile: &mut Lockfile) -> bool {
+        let mut changed = false;
+        for write in self.writes.iter_mut().filter(|w| w.target.lockfile == path) {
+            changed |= change_skills(lockfile, path, |lockfile| write.apply(lockfile));
+            write.staged = true;
+        }
+        changed
+    }
+
+    /// Write what was not [staged](Self::stage), and remember what was bumped.
+    /// Call it once the staged lockfiles are published.
     pub fn write(self) -> Result<()> {
         for write in self.writes {
-            let SkillWrite {
-                target,
-                fetched,
-                bumped,
-                prune,
-            } = write;
-            update_skills(&target.lockfile, |lockfile| {
-                if prune {
-                    lockfile.retain_skills(|name, entry| target.wants(name, entry));
-                }
-                for (name, entry) in fetched {
-                    lockfile.lock_skill(&name, entry);
-                }
-            })?;
-            for (resolution, commit) in bumped {
-                write_resolution(&resolution, &commit, || true)?;
+            if !write.staged {
+                update_skills(&write.target.lockfile, |lockfile| write.apply(lockfile))?;
+            }
+            for (resolution, commit) in &write.bumped {
+                write_resolution(resolution, commit, || true)?;
             }
         }
         Ok(())
@@ -712,6 +736,7 @@ pub async fn lock_declared(
             fetched,
             bumped,
             prune,
+            staged: false,
         });
     }
     Ok(locks)
