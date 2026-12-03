@@ -177,6 +177,7 @@ pub(crate) fn installed_check(key: InstalledCheck, check: impl FnOnce() -> bool)
 /// marks a version calls this, so the next check reads the disk again.
 pub(crate) fn forget_installed_checks() {
     INSTALLED_CHECKS.forget();
+    crate::install_layout::resolver::forget_legacy_installs();
 }
 
 static INSTALL_STATE_TOOL_MEMO: Mutex<Option<HashMap<String, Option<InstallStateTool>>>> =

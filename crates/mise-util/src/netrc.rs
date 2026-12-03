@@ -103,20 +103,81 @@ fn configured_netrc_path(path: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Look up credentials for a given host from the netrc file
+/// Look up credentials for a given host, and the port a request goes to, from
+/// the netrc file.
 ///
 /// Returns `Some((login, password))` if credentials are found, `None` otherwise
-pub fn get_credentials(host: &str) -> Option<(String, String)> {
+pub fn get_credentials(host: &str, port: Option<u16>) -> Option<(String, String)> {
     let netrc = NETRC.as_ref()?;
 
-    let (login, password) = netrc.credentials(host)?;
+    let (login, password) = credentials(netrc, host, port)?;
     trace!("Found netrc credentials for host: {}", host);
     Some((login.to_string(), password.to_string()))
+}
+
+/// The entry for `host`. A `machine host:port` entry for the request's port
+/// comes first, so a mirror such as `mirror.example.com:8443` can keep its own
+/// login. The bare `machine host` entry, then `default`, follow as before.
+fn credentials<'a>(netrc: &'a Netrc, host: &str, port: Option<u16>) -> Option<(&'a str, &'a str)> {
+    port.and_then(|port| {
+        let name = format!("{host}:{port}");
+        netrc
+            .machines
+            .iter()
+            .find(|m| {
+                m.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+            })
+            .and_then(|m| Some((m.login.as_deref()?, m.password.as_deref()?)))
+    })
+    .or_else(|| netrc.credentials(host))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_prefer_an_entry_for_the_port() {
+        let netrc = Netrc::parse(
+            "machine mirror.example.com login host password h\n\
+             machine mirror.example.com:8443 login port password p\n\
+             default login any password d\n",
+        )
+        .unwrap();
+        assert_eq!(
+            credentials(&netrc, "mirror.example.com", Some(8443)),
+            Some(("port", "p"))
+        );
+        assert_eq!(
+            credentials(&netrc, "MIRROR.example.com", Some(8443)),
+            Some(("port", "p"))
+        );
+        assert_eq!(
+            credentials(&netrc, "mirror.example.com", Some(443)),
+            Some(("host", "h"))
+        );
+        assert_eq!(
+            credentials(&netrc, "mirror.example.com", None),
+            Some(("host", "h"))
+        );
+        assert_eq!(
+            credentials(&netrc, "other.example.com", Some(8443)),
+            Some(("any", "d"))
+        );
+    }
+
+    #[test]
+    fn credentials_for_a_port_only_entry() {
+        let netrc = Netrc::parse("machine localhost:8443 login user password pass\n").unwrap();
+        assert_eq!(
+            credentials(&netrc, "localhost", Some(8443)),
+            Some(("user", "pass"))
+        );
+        assert_eq!(credentials(&netrc, "localhost", Some(443)), None);
+        assert_eq!(credentials(&netrc, "localhost", None), None);
+    }
 
     #[test]
     fn credentials_skip_comment_lines() {

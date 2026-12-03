@@ -416,7 +416,12 @@ The name of an
 [alternate registry](https://doc.rust-lang.org/cargo/reference/registries.html#using-an-alternate-registry)
 defined in your Cargo configuration (`[registries.<name>]`), such as a private
 mirror. mise passes it to `cargo install` as `--registry`, and does not use its
-own prebuilt-binary installer while it is set.
+own prebuilt-binary installer while it is set. A tool's
+[`registry`](/dev-tools/backends/cargo.html#registry) option overrides it.
+
+mise lists versions from the registry's index when it is a sparse index. For
+other indexes, and for a registry that requires authentication when mise finds
+no token, it lists them from crates.io, which suits a crates.io mirror.
 """
 env = "MISE_CARGO_REGISTRY_NAME"
 optional = true
@@ -2457,6 +2462,10 @@ machine artifactory.example.com
   login myuser
   password mytoken
 ```
+
+A `machine` can also name a port, such as `machine mirror.example.com:8443`.
+mise uses that entry for requests to that port, ahead of an entry for the bare
+host.
 """
 env = "MISE_NETRC"
 type = "Bool"

@@ -15,9 +15,10 @@ use std::{
     },
 };
 
-/// Headers for every request to mise-versions. In CI they add `x-mise-ci: true`
-/// and a trailing ` ci` token on the User-Agent, which the host's request logs
-/// record so CI traffic can be left out of usage counts.
+/// Headers for every request to mise-versions, and to the other jdx.dev hosts
+/// whose request logs count users (mise-java, mise.jdx.dev's release index). In
+/// CI they add `x-mise-ci: true` and a trailing ` ci` token on the User-Agent,
+/// which the logs record so CI traffic can be left out of usage counts.
 pub static VERSIONS_HOST_HEADERS: LazyLock<HeaderMap> =
     LazyLock::new(|| versions_host_headers(*crate::env::IS_CI, crate::user_agent::get()));
 

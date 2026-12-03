@@ -21,6 +21,7 @@ use crate::platform::OS;
 use crate::platform::Platform;
 use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::progress_report::SingleReport;
+use crate::versions_host::VERSIONS_HOST_HEADERS;
 use crate::{file, plugins};
 use async_trait::async_trait;
 use color_eyre::eyre::Result;
@@ -384,8 +385,10 @@ impl JavaPlugin {
             java_arch(platform)
         );
 
+        // Marked in CI like mise-versions requests, so mise-java's logs can
+        // leave CI out of usage counts.
         let metadata = HTTP_FETCH
-            .json::<Vec<JavaMetadata>, _>(url)
+            .json_with_headers::<Vec<JavaMetadata>, _>(url, &VERSIONS_HOST_HEADERS)
             .await?
             .into_iter()
             .filter(|m| {

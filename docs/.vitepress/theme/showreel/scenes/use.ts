@@ -93,7 +93,10 @@ const schedule = perFacts((d: ReelData | null) => {
   const c = takeIn(d, "C3");
   const p = new Pace("use", { d });
   const nf = c
-    ? p.term("notFound", (at) => [step(c, "not-found", at)], { lines: 1 })
+    ? p.term("notFound", (at) => [step(c, "not-found", at)], {
+        lines: 1,
+        fit: c,
+      })
     : { ...p.move("notFound", 2.68), plays: [] as Play[] };
   const sl = p.move("slam", SLAM_DUR);
   const install = c
@@ -101,6 +104,7 @@ const schedule = perFacts((d: ReelData | null) => {
         "install",
         (at) => enteredInstall(c, "use", at),
         (ps) => ps[1].at,
+        { fit: true },
       )
     : { ...p.move("install", 1.875), plays: [] as Play[] };
   const seat = p.move("seat", DUR.seatGap + DUR.seat);
@@ -108,7 +112,7 @@ const schedule = perFacts((d: ReelData | null) => {
   const clear = p.move("clear", CLEAR_DUR, { after: p.termReady });
   const press = clear.at + DUR.keycapLead;
   const ok = c
-    ? p.term("ok", (at) => [step(c, "jq", at)], { lines: 1 })
+    ? p.term("ok", (at) => [step(c, "jq", at)], { lines: 1, fit: c })
     : { ...p.move("ok", 2.66), plays: [] as Play[] };
   p.readTerm();
   const leave = p.move("leave", DUR.exit);

@@ -360,13 +360,22 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
 }
 
 /// Every declaration `scope` has a link for. A project and the global config
-/// may declare one name, and each links its own.
-fn every_declaration(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
-    if scope != SkillsScope::Active {
+/// may declare one name, and each links its own. So does each project of a
+/// monorepo, which `monorepo` asks for where `config` covers them all.
+fn every_declaration(
+    config: &Config,
+    scope: SkillsScope,
+    monorepo: bool,
+) -> Result<Vec<Declaration>> {
+    if scope == SkillsScope::Global {
         return declarations(config, scope);
     }
-    let mut wanted = declarations(config, SkillsScope::Project)?;
-    wanted.extend(declarations(config, SkillsScope::Global)?);
+    let mut wanted = collect(config, &config.config_files, monorepo, |path| {
+        !is_global_config(path)
+    })?;
+    if scope == SkillsScope::Active {
+        wanted.extend(declarations(config, SkillsScope::Global)?);
+    }
     Ok(wanted)
 }
 
@@ -409,13 +418,14 @@ pub struct DeclaredFetch {
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and left for the next run; one that is not what a lockfile says
-/// is an error.
+/// is an error. With `monorepo`, `config` covers every project of one.
 pub async fn fetch_declared(
     config: &Arc<Config>,
     cutoff: Option<Timestamp>,
+    monorepo: bool,
     dry_run: bool,
 ) -> Result<DeclaredFetch> {
-    let declarations = every_declaration(config, SkillsScope::Active)?;
+    let declarations = every_declaration(config, SkillsScope::Active, monorepo)?;
     let mut outcome = DeclaredFetch {
         declared: !declarations.is_empty(),
         pending: false,
@@ -560,7 +570,7 @@ pub async fn upgrade_declared(
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
-    let mut declarations = every_declaration(config, scope)?;
+    let mut declarations = every_declaration(config, scope, false)?;
     if let Some(unknown) = names
         .iter()
         .find(|name| !declarations.iter().any(|d| &d.name == *name))

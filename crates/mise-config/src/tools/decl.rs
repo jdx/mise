@@ -318,6 +318,8 @@ pub struct ToolCargoOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub locked: Option<bool>,
+    /// name of a Cargo registry to install from, overriding cargo.registry_name; "crates-io" for crates.io
+    pub registry: Option<String>,
 }
 
 #[derive(JsonSchema)]

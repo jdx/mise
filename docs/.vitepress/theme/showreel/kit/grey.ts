@@ -687,6 +687,61 @@ export function playsEnd(plays: readonly Play[]): number {
   return p.at + playLen(p);
 }
 
+/**
+ * `plays` stopped by beat `by`, as far as take `c`'s still time allows. A
+ * recording times its keys and its commands live, so a take can run a few
+ * frames past the beats its section's plan gives it (kit/pace.ts Pace.term
+ * `fit`). Only the last play gives way, and only while the screen does not
+ * change: a cut lands sooner after the play before it (the entered command
+ * holds for less than its real time), and a play ends sooner after its last
+ * new frame (the quiet the rig waits out before a step's mark). The
+ * frames and their order stay as recorded; one of them holds for less.
+ * Plays that still end after `by` are returned as far as they went, for the
+ * section's own check to report (test/pacing-acts-0-2.test.ts).
+ */
+export function endBy(c: Capture, plays: readonly Play[], by: number): Play[] {
+  const out = [...plays];
+  const last = out[out.length - 1];
+  if (!last) return out;
+  const over = playsEnd(out) - by;
+  if (over <= 1e-9) return out;
+  const before = out.slice(0, -1);
+  const ps = pieces(last);
+  const [, from, to, rate] = ps[ps.length - 1];
+  if (rate <= 0 || to <= from + 1e-9) {
+    // A cut holds a frame from the moment it lands, so it can land as soon
+    // as the plays before it have run out. A typed play that stops on its
+    // Enter has no still time to give.
+    if (ps.length > 1 || !before.length) return out;
+    out[out.length - 1] = { ...last, at: Math.max(playsEnd(before), by) };
+    return out;
+  }
+  // The frame on screen as the play ends has been up since `still`.
+  const still = Math.max(from, c.frames[frameAt(c, to)].t);
+  out[out.length - 1] = {
+    ...last,
+    to: Math.max(still, to - over * BEAT * rate),
+  };
+  return out;
+}
+
+/**
+ * Install plays (install(), enteredInstall()) whose rows are over by beat
+ * `by`: the rows play as much faster as that takes, still under the
+ * time-lapse badge and never slower than they were (LAPSE at least). A slow
+ * download then shows as faster rows, not as a longer section.
+ */
+export function lapseBy(plays: readonly Play[], by: number): Play[] {
+  const out = [...plays];
+  const rows = out[out.length - 1];
+  if (!rows || rows.typed || rows.to <= rows.from) return out;
+  const len = playLen(rows);
+  const room = by - rows.at;
+  if (len <= room + 1e-9 || room <= 1e-9) return out;
+  out[out.length - 1] = { ...rows, rate: (rows.rate * len) / room };
+  return out;
+}
+
 export interface ShotOptions {
   /** Screen crops (captures.ts ScreenOptions), fixed or by take time. */
   screen?: ScreenOptions | ((ct: number) => ScreenOptions);

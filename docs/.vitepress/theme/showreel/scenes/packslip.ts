@@ -174,8 +174,9 @@ function tabPlays(c: Capture, name: string, at: number): Play[] {
  * `mise use hk@…` from beat `at`, typed from the frame after the Ctrl-C,
  * at TYPE_RATE, a beat of anticipation, Enter; the progress header it
  * flashes (a version installed beforehand) is cut: the entered command
- * holds for its real time and the tools line prints with the prompt after
- * it.
+ * holds for its real time (or for less where the section's plan has no
+ * room for a slow version lookup: Pace.term `fit`) and the tools line
+ * prints with the prompt after it.
  */
 function usePlays(c: Capture, at: number): Play[] {
   const u = stepOf(c, "use");
@@ -206,17 +207,23 @@ const schedule = perFacts((d: ReelData | null) => {
   const slipS = p.move("slip", DUR.tick + DUR.enter + DUR.tick);
   p.caption(0);
   const tabOld = c
-    ? p.term("tabOld", (at) => tabPlays(c, "tab-old", at), { lines: 2 })
+    ? p.term("tabOld", (at) => tabPlays(c, "tab-old", at), {
+        lines: 2,
+        fit: c,
+      })
     : held(p.move("tabOld", 1.85), 2);
   // The Ctrl-C that closes a list clears it: the list holds its read first.
   p.wait(tabOld.held);
   const use = c
-    ? p.term("use", (at) => usePlays(c, at), { lines: 1 })
+    ? p.term("use", (at) => usePlays(c, at), { lines: 1, fit: c })
     : { ...p.move("use", 2.13), ...none };
   const flip = p.move("flip", DUR.std);
   const restamp = p.move("restamp", DUR.std);
   const tabNew = c
-    ? p.term("tabNew", (at) => tabPlays(c, "tab-new", at), { lines: 3 })
+    ? p.term("tabNew", (at) => tabPlays(c, "tab-new", at), {
+        lines: 3,
+        fit: c,
+      })
     : held(p.move("tabNew", 1.84), 3);
   const junit = p.move("junit", DUR.light);
   p.caption(1);
@@ -235,7 +242,7 @@ const schedule = perFacts((d: ReelData | null) => {
           }),
         ],
         // Its `linked` rows are texture: the drawn link reads them.
-        { lines: 0 },
+        { lines: 0, fit: c },
       )
     : { ...p.move("sync", 2.36), ...none };
   const n = 2;

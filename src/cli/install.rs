@@ -753,6 +753,7 @@ impl Install {
         let skills = crate::skills::fetch_declared(
             &install_config,
             self.get_before_date()?,
+            self.monorepo,
             self.is_dry_run(),
         )
         .await?;

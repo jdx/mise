@@ -87,6 +87,7 @@ export const values: Record<string, string> = {
   "tools.<aqua:…>.vars.<name>": '"full"',
   "tools.<cargo:…>.default-features": "false",
   "tools.<cargo:…>.crate": '"cargo-edit"',
+  "tools.<cargo:…>.registry": '"my-registry"',
   "tools.<cargo:…>.locked": "false",
   "tools.<npm:…>.allow_builds": '["esbuild"]',
   "tools.<npm:…>.trust_policy_excludes": '["chokidar@4.0.0"]',

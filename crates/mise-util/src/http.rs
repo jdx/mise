@@ -4208,7 +4208,7 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
 fn netrc_credential_headers(url: &Url) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Some(host) = url.host_str()
-        && let Some((login, password)) = netrc::get_credentials(host)
+        && let Some((login, password)) = netrc::get_credentials(host, url.port_or_known_default())
         && let Some(value) = netrc_authorization(url, &login, &password)
     {
         headers.insert(reqwest::header::AUTHORIZATION, value);
