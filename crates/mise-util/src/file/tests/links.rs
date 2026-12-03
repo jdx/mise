@@ -38,7 +38,34 @@ image-path      : /cache/wanted.dmg
 #[cfg(unix)]
 #[test]
 fn un_dmg_detaches_image_left_attached_by_interrupted_run() -> Result<()> {
-    check_dmg_extraction_with("ordinary.dmg", true)
+    check_dmg_extraction_with("ordinary.dmg", true, Detach::Hdiutil)
+}
+
+#[cfg(unix)]
+#[test]
+fn un_dmg_detaches_with_diskutil() -> Result<()> {
+    check_dmg_extraction_with("ordinary.dmg", true, Detach::Diskutil)
+}
+
+#[cfg(unix)]
+#[test]
+fn un_dmg_falls_back_to_hdiutil_when_diskutil_fails() -> Result<()> {
+    check_dmg_extraction_with("ordinary.dmg", true, Detach::DiskutilFails)
+}
+
+#[test]
+fn macos_major_version_reads_the_first_component() {
+    assert_eq!(macos_major_version("27.2.1\n"), Some(27));
+    assert_eq!(macos_major_version("26.0"), Some(26));
+    assert_eq!(macos_major_version(""), None);
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Detach {
+    Hdiutil,
+    Diskutil,
+    DiskutilFails,
 }
 
 /// Records the progress calls a copy makes, in order.
@@ -67,11 +94,11 @@ impl crate::progress::SingleReport for CopyReport {
 
 #[cfg(unix)]
 fn check_dmg_extraction(archive: &str) -> Result<()> {
-    check_dmg_extraction_with(archive, false)
+    check_dmg_extraction_with(archive, false, Detach::Hdiutil)
 }
 
 #[cfg(unix)]
-fn check_dmg_extraction_with(archive: &str, stale: bool) -> Result<()> {
+fn check_dmg_extraction_with(archive: &str, stale: bool, detach: Detach) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let hdiutil = tmp.path().join("hdiutil");
     // Emulate the external tool, including a bounded license prompt so a
@@ -113,6 +140,27 @@ esac
 "#,
     )?;
     make_executable(&hdiutil)?;
+    // `diskutil eject [force] <target>`, which records its calls and hands the work to the
+    // fake `hdiutil`.
+    let diskutil = tmp.path().join("diskutil");
+    write(
+        &diskutil,
+        r#"#!/bin/bash
+set -eu
+echo "$*" >> "$0.log"
+[[ "$1" == eject ]] || exit 44
+[[ ! -f "$0.fails" ]] || exit 1
+hdiutil="$(dirname "$0")/hdiutil"
+if [[ "$2" == force ]]; then
+  exec "$hdiutil" detach -force "$3"
+fi
+exec "$hdiutil" detach "$2"
+"#,
+    )?;
+    make_executable(&diskutil)?;
+    if detach == Detach::DiskutilFails {
+        write(tmp.path().join("diskutil.fails"), "")?;
+    }
     let mut env = crate::testing::EnvVarGuard::new();
     let mut paths = vec![tmp.path().to_path_buf()];
     paths.extend(std::env::split_paths(
@@ -129,7 +177,12 @@ esac
     }
 
     let report = CopyReport::default();
-    un_dmg(&tmp.path().join(archive), &dest, Some(&report))?;
+    un_dmg_detaching_with(
+        &tmp.path().join(archive),
+        &dest,
+        Some(&report),
+        detach != Detach::Hdiutil,
+    )?;
     // Neither the symlink nor the volume metadata counts toward the bytes.
     assert_eq!(
         *report.0.lock().unwrap(),
@@ -141,6 +194,13 @@ esac
             "inc 11",
         ]
     );
+
+    if detach == Detach::Hdiutil {
+        assert!(!tmp.path().join("diskutil.log").exists());
+    } else {
+        let log = read_to_string(tmp.path().join("diskutil.log"))?;
+        assert!(log.starts_with("eject force /dev/disk9\neject "), "{log}");
+    }
 
     assert_eq!(
         read_to_string(dest.join("Example.app/Contents/payload"))?,

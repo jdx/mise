@@ -1,5 +1,6 @@
 use crate::path::{Path, PathBuf, PathExt};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
 use std::fs::File;
@@ -3630,7 +3631,53 @@ fn dmg_attached_devices(info: &str, archive: &Path) -> Vec<String> {
     devices
 }
 
-fn detach_stale_dmg(archive: &Path) {
+/// Whether DMGs are detached with `diskutil eject`, which macOS 27 asks for: every
+/// `hdiutil detach` there prints a deprecation warning. Older releases keep `hdiutil`.
+fn diskutil_replaces_hdiutil_detach() -> bool {
+    static REPLACES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(target_os = "macos")
+            && cmd!("/usr/bin/sw_vers", "-productVersion")
+                .read()
+                .is_ok_and(|version| macos_major_version(&version).is_some_and(|v| v >= 27))
+    });
+    *REPLACES
+}
+
+fn macos_major_version(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// Detaches the disk image behind `target`, a mount point or a whole-disk device.
+/// Falls back to `hdiutil` if `diskutil` fails.
+fn detach_dmg(target: &OsStr, force: bool, use_diskutil: bool) -> std::io::Result<()> {
+    let force_arg = |arg: &'static str| force.then(|| OsString::from(arg));
+    if use_diskutil {
+        let mut args = vec![OsString::from("eject")];
+        args.extend(force_arg("force"));
+        args.push(target.to_owned());
+        match duct::cmd("diskutil", args)
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+        {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => debug!(
+                "diskutil eject failed: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim()
+            ),
+            Err(err) => debug!("failed to run diskutil eject: {err}"),
+        }
+    }
+    let mut args = vec![OsString::from("detach")];
+    args.extend(force_arg("-force"));
+    args.push(target.to_owned());
+    duct::cmd("hdiutil", args).run()?;
+    Ok(())
+}
+
+fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
     let output = match std::process::Command::new("hdiutil").arg("info").output() {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
@@ -3644,14 +3691,23 @@ fn detach_stale_dmg(archive: &Path) {
     };
     let info = String::from_utf8_lossy(&output.stdout);
     for dev in dmg_attached_devices(&info, archive) {
-        debug!("hdiutil detach {dev} (left attached by an interrupted run)");
-        if let Err(err) = cmd!("hdiutil", "detach", "-force", dev.as_str()).run() {
+        debug!("detaching {dev} (left attached by an interrupted run)");
+        if let Err(err) = detach_dmg(OsStr::new(&dev), true, use_diskutil) {
             debug!("failed to detach stale DMG {dev}: {err}");
         }
     }
 }
 
 pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+}
+
+fn un_dmg_detaching_with(
+    archive: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    use_diskutil: bool,
+) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
         dest.display(),
@@ -3666,7 +3722,7 @@ pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Res
         let mut lock_path = canonicalize_or_self(archive).into_os_string();
         lock_path.push(".lock");
         let _lock = crate::lock_file::LockFile::at(Path::new(&lock_path)).lock()?;
-        detach_stale_dmg(archive);
+        detach_stale_dmg(archive, use_diskutil);
         if let Some(pr) = pr {
             // macOS verifies the image while attaching it, which takes a while for a big one.
             pr.set_message("open disk image".to_string());
@@ -3688,13 +3744,13 @@ pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Res
         .stdin_bytes("Y\n")
         .run()?;
         let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
-        let detach_result = cmd!("hdiutil", "detach", tmp.path()).run();
+        let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
                 .wrap_err_with(|| format!("additionally failed to detach DMG: {detach_err}")),
             (Err(copy_err), _) => Err(copy_err),
             (Ok(()), Err(detach_err)) => Err(detach_err.into()),
-            (Ok(()), Ok(_)) => Ok(()),
+            (Ok(()), Ok(())) => Ok(()),
         }
     })
 }
