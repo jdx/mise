@@ -183,9 +183,9 @@ impl Scheduler {
             if task_failed && !continue_on_error && !killed {
                 killed = true;
                 #[cfg(unix)]
-                CmdLineRunner::kill_all(SIGTERM);
+                CmdLineRunner::kill_unspared(SIGTERM);
                 #[cfg(windows)]
-                CmdLineRunner::kill_all();
+                CmdLineRunner::kill_unspared();
             }
         }
         Ok(())
@@ -347,13 +347,14 @@ impl Scheduler {
             if should_stop() && (!continue_on_error || was_interrupted()) && !stop_cleanup_done {
                 stop_cleanup_done = true;
                 trace!("scheduler: stopping early, cleaning up non-post-dep tasks");
-                // Clean up tasks that shouldn't run: non-post-deps and post-deps whose
-                // parent was never started. Use batch removal so intermediate emit_leaves
-                // calls don't schedule post-deps of never-started tasks.
+                // Clean up tasks that shouldn't run: everything except the cleanup
+                // chains of tasks that started, at any depth. Use batch removal so
+                // intermediate emit_leaves calls don't schedule post-deps of
+                // never-started tasks.
                 let mut deps = lock_driving(&main_deps, &mut pending_jobs).await?;
                 let tasks_to_remove: Vec<Task> = deps
                     .all()
-                    .filter(|t| !deps.is_runnable_post_dep(t))
+                    .filter(|t| !deps.is_owed_as_cleanup(t))
                     .cloned()
                     .collect();
                 // Only the ones that never started: a task already executing

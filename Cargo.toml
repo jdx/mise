@@ -340,6 +340,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = [
   "testing",
 ] }
 pretty_assertions = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
 test-log = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]

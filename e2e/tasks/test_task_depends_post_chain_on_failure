@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# A failing run still runs the whole depends_post chain of every task that
+# started: the post of a post, and so on, not only the first level.
+
+cat <<EOF >mise.toml
+[tasks.deploy]
+run = "echo deploying && exit 1"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+run = "echo cleanup-ran"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo notify-ran"
+depends_post = ["audit"]
+
+[tasks.audit]
+run = "echo audit-ran"
+EOF
+
+# Whether the second level ran used to depend on timing, so try several runs.
+for _ in 1 2 3 4 5; do
+  output="$(mise run deploy 2>&1)" && fail "mise run deploy should fail"
+  for step in cleanup notify audit; do
+    [[ $output == *"$step-ran"* ]] || fail "depends_post chain stopped before $step: $output"
+  done
+done
+ok "the whole depends_post chain runs when the task fails"
+
+# The same chain, owned by a task that mise cancels because another task failed.
+cat <<EOF >mise.toml
+[tasks.broken]
+run = "sleep 0.2; exit 1"
+
+[tasks.server]
+run = "sleep 5"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+run = "echo cleanup-ran"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo notify-ran"
+EOF
+
+for _ in 1 2 3; do
+  output="$(mise run broken ::: server 2>&1)" && fail "mise run should fail"
+  for step in cleanup notify; do
+    [[ $output == *"$step-ran"* ]] || fail "depends_post chain of a cancelled task stopped before $step: $output"
+  done
+done
+ok "the whole depends_post chain runs when the task is cancelled"

@@ -3038,6 +3038,8 @@ impl TaskExecutor {
         // first, or whose program is missing or not executable, keeps the last log.
         let spawned_log = run_log.clone();
         let result = cmd
+            // Cleanup the run owes keeps running when another task fails.
+            .spare_from_failure_kill(allow_during_interruption)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()

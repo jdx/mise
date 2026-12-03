@@ -338,6 +338,8 @@ pub struct CmdLineRunner<'a> {
     inherit_env: bool,
     stdio: PendingStdio,
     kill_on_drop: bool,
+    /// Left running by [`Self::kill_unspared`], see [`Self::spare_from_failure_kill`].
+    spared: bool,
     /// The arguments to show in place of the real ones, see [`Self::display_args`].
     display_args: Option<Vec<String>>,
     /// Indices of the arguments added with `raw_arg`, which a Ctrl+C group
@@ -737,6 +739,9 @@ static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_LOCK: Lazy<tokio::sync::RwLock<()>> = Lazy::new(|| tokio::sync::RwLock::new(()));
 
 static RUNNING_PIDS: Lazy<Mutex<HashSet<u32>>> = Lazy::new(Default::default);
+/// Running commands that [`CmdLineRunner::kill_unspared`] leaves alone, see
+/// [`CmdLineRunner::spare_from_failure_kill`].
+static SPARED_PIDS: Lazy<Mutex<HashSet<u32>>> = Lazy::new(Default::default);
 /// Set by [`CmdLineRunner::terminate_all`]; nothing started afterwards may keep running.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
@@ -804,6 +809,7 @@ pub fn kill_all_on_panic() {
 /// Stop tracking a command that has finished.
 fn unregister_running_pid(pid: u32) {
     RUNNING_PIDS.lock().unwrap().remove(&pid);
+    SPARED_PIDS.lock().unwrap().remove(&pid);
     #[cfg(windows)]
     forget_job(pid);
 }
@@ -1108,6 +1114,7 @@ impl<'a> CmdLineRunner<'a> {
             inherit_env: true,
             stdio: PendingStdio::defaults(),
             kill_on_drop: false,
+            spared: false,
             display_args: None,
             #[cfg(windows)]
             raw_args: Vec::new(),
@@ -1123,13 +1130,40 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Keep this command running when [`Self::kill_unspared`] stops the others:
+    /// a task's `depends_post` cleanup, which a failure elsewhere in the run must
+    /// not cut short. Ctrl-C and [`Self::kill_all`] still stop it.
+    pub fn spare_from_failure_kill(mut self, spared: bool) -> Self {
+        self.spared = spared;
+        self
+    }
+
+    fn mark_spared(&self, pid: u32) {
+        if self.spared {
+            SPARED_PIDS.lock().unwrap().insert(pid);
+        }
+    }
+
     #[cfg(unix)]
     pub fn kill_all(signal: nix::sys::signal::Signal) {
+        Self::kill_where(signal, |_| true);
+    }
+
+    /// Like [`Self::kill_all`], but leaves the commands started with
+    /// [`Self::spare_from_failure_kill`] running.
+    #[cfg(unix)]
+    pub fn kill_unspared(signal: nix::sys::signal::Signal) {
+        let spared = SPARED_PIDS.lock().unwrap().clone();
+        Self::kill_where(signal, |pid| !spared.contains(&pid));
+    }
+
+    #[cfg(unix)]
+    fn kill_where(signal: nix::sys::signal::Signal, select: impl Fn(u32) -> bool) {
         let use_pgroup = should_use_pgroup();
         let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp();
         let own_pgid = nix::unistd::getpgrp();
         let pids = RUNNING_PIDS.lock().unwrap();
-        for pid in pids.iter() {
+        for pid in pids.iter().filter(|&&pid| select(pid)) {
             let pid = *pid as i32;
             let nix_pid = nix::unistd::Pid::from_raw(pid);
             // A terminal Ctrl-C, or an outer mise's `killpg`, already reached
@@ -1163,9 +1197,23 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(windows)]
     pub fn kill_all() {
+        Self::kill_where(|_| true);
+    }
+
+    /// Like [`Self::kill_all`], but leaves the commands started with
+    /// [`Self::spare_from_failure_kill`] running.
+    #[cfg(windows)]
+    pub fn kill_unspared() {
+        let spared = SPARED_PIDS.lock().unwrap().clone();
+        Self::kill_where(|pid| !spared.contains(&pid));
+    }
+
+    #[cfg(windows)]
+    fn kill_where(select: impl Fn(u32) -> bool) {
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
             pids.iter()
+                .filter(|pid| select(**pid))
                 .filter(|pid| !kill_job(**pid))
                 .filter_map(|pid| {
                     std::process::Command::new("taskkill")
@@ -1529,6 +1577,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
         register_running_pid(id);
+        self.mark_spared(id);
         trace!("Started process: {id} for {}", self.get_program());
         let (tx, rx) = channel();
         if let Some(stdout) = cp.stdout.take() {
@@ -1731,6 +1780,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
         register_running_pid(id);
+        self.mark_spared(id);
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
