@@ -156,6 +156,33 @@ assert "MISE_ENV_FILE=.env mise audit --monorepo npm:lodash --json 2>/dev/null |
 assert "cd a && MISE_ENV_FILE=.env mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
 rm .env a/.env
 
+# `cwd` in templates is the audited directory.
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[env]
+RELEASE = '{% if "/repo/a" in cwd %}4.17.15{% else %}4.17.21{% endif %}'
+
+[tools]
+"npm:lodash" = "{{ env.RELEASE }}"
+EOF
+echo "" >a/mise.toml
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[tools]
+"npm:lodash" = '{% if "/repo/a" in cwd %}4.17.15{% else %}4.17.21{% endif %}'
+EOF
+echo "" >a/mise.toml
+assert "cd a && mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+
 # A directory with only an idiomatic version file counts by its own settings,
 # even when mise runs in a directory that disables those files.
 cat <<EOF >mise.toml

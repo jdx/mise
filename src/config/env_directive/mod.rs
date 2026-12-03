@@ -921,7 +921,7 @@ impl EnvResults {
             //     &source
             // );
             let config_root = crate::config::config_file::config_root::config_root(&source);
-            ctx.insert("cwd", &dirs::CWD.as_ref().map(|p| p.to_string_lossy()));
+            ctx.insert("cwd", &config.cwd().map(|p| p.to_string_lossy()));
             ctx.insert("config_root", &config_root.to_string_lossy());
             ctx.insert(
                 "config_source",

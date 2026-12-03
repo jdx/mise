@@ -808,8 +808,8 @@ pub struct MiseToml {
     custom: Option<toml::Value>,
     min_version: Option<MinVersionSpec>,
     context: TeraContext,
-    /// See [`ConfigFile::set_template_vars`].
-    template_vars: std::sync::OnceLock<IndexMap<String, String>>,
+    /// See [`ConfigFile::set_template_view`].
+    template_view: std::sync::OnceLock<(PathBuf, IndexMap<String, String>)>,
     /// See [`ConfigFile::set_template_env`].
     template_env: std::sync::OnceLock<EnvResults>,
     path: PathBuf,
@@ -1816,7 +1816,7 @@ impl MiseToml {
         // A file that sees another directory's config takes that directory's
         // env, never the current one's.
         let current = Config::maybe_get();
-        let env_results = if self.template_vars.get().is_some() {
+        let env_results = if self.template_view.get().is_some() {
             self.template_env.get()
         } else {
             current
@@ -2035,7 +2035,8 @@ impl MiseToml {
     }
 
     fn insert_resolved_vars(&self, context: &mut TeraContext) {
-        if let Some(vars) = self.template_vars.get() {
+        if let Some((cwd, vars)) = self.template_view.get() {
+            context.insert("cwd", &cwd.to_string_lossy());
             context.insert("vars", vars);
             return;
         }
@@ -2747,8 +2748,8 @@ impl ConfigFile for MiseToml {
         ToolSource::MiseToml(self.path.clone())
     }
 
-    fn set_template_vars(&self, vars: &IndexMap<String, String>) {
-        let _ = self.template_vars.set(vars.clone());
+    fn set_template_view(&self, cwd: &Path, vars: &IndexMap<String, String>) {
+        let _ = self.template_view.set((cwd.to_path_buf(), vars.clone()));
     }
 
     fn set_template_env(&self, env: &EnvResults) {
@@ -3510,7 +3511,7 @@ impl Debug for MiseToml {
 impl Clone for MiseToml {
     fn clone(&self) -> Self {
         Self {
-            template_vars: self.template_vars.clone(),
+            template_view: self.template_view.clone(),
             template_env: self.template_env.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),

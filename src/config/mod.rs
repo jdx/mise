@@ -207,7 +207,7 @@ pub struct Config {
     pub project_root: Option<PathBuf>,
     /// The dotenv files of another directory, for a config that views it.
     /// `None` uses the current directory's.
-    dir_env_files: Option<settings::DirEnvFiles>,
+    dir_view: Option<settings::DirView>,
     pub all_aliases: AliasMap,
     pub repo_urls: HashMap<String, String>,
     pub vars: IndexMap<String, String>,
@@ -374,7 +374,7 @@ impl Config {
             project_root,
             repo_urls,
             shell_aliases: self.shell_aliases.clone(),
-            dir_env_files: self.dir_env_files.clone(),
+            dir_view: self.dir_view.clone(),
             tera_files: self.tera_files.clone(),
             vars: self.vars.clone(),
             vars_results: OnceCell::new(),
@@ -444,7 +444,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: Default::default(),
-            dir_env_files: None,
+            dir_view: None,
             aliases: Default::default(),
             project_root: Default::default(),
             repo_urls: Default::default(),
@@ -471,7 +471,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: config.all_aliases.clone(),
-            dir_env_files: config.dir_env_files.clone(),
+            dir_view: config.dir_view.clone(),
             aliases: config.aliases.clone(),
             project_root: config.project_root.clone(),
             repo_urls: config.repo_urls.clone(),
@@ -808,6 +808,14 @@ impl Config {
                 Ok(ts)
             })
             .await
+    }
+
+    /// The directory this config is seen from: `cwd` in its templates.
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        match &self.dir_view {
+            Some(view) => view.cwd.as_deref(),
+            None => dirs::CWD.as_deref(),
+        }
     }
 
     /// The backend a `[tool_alias]` gives the tool `short`.
@@ -1241,7 +1249,7 @@ impl Config {
     }
 
     /// The config of the monorepo root and of each of `[monorepo].config_roots`,
-    /// with that directory's config files, vars, env and aliases.
+    /// seen from there: its config files, vars, env, dotenv files and aliases.
     /// Unlike [`Self::monorepo_union`], a request stays with the directory
     /// that sees it. The result does not depend on which directory of the
     /// monorepo mise runs in.
@@ -1258,6 +1266,8 @@ impl Config {
             let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
             own.tera_ctx.remove("vars");
             own.vars.clear();
+            let view = settings::DirView::resolve_from(&dir)?;
+            own.dir_view = Some(view.clone());
             let vars: IndexMap<String, String> = load_vars(&vars_config)
                 .await?
                 .vars
@@ -1265,7 +1275,7 @@ impl Config {
                 .map(|(key, (value, _))| (key, value))
                 .collect();
             for cf in config_files.values() {
-                cf.set_template_vars(&vars);
+                cf.set_template_view(&dir, &vars);
             }
             let mut config = self.with_config_files(config_files);
             let own = Arc::get_mut(&mut config).expect("a new config is not shared");
@@ -1273,7 +1283,7 @@ impl Config {
             own.vars = vars;
             own.aliases = load_aliases(&own.config_files)?;
             own.all_aliases = own.load_all_aliases();
-            own.dir_env_files = Some(settings::DirEnvFiles::resolve_from(&dir)?);
+            own.dir_view = Some(view);
             // Not from the env cache, whose key does not tell directories apart.
             let env = config.load_env(false).await?;
             for cf in config.config_files.values() {
@@ -1997,9 +2007,9 @@ impl Config {
                 .insert(0, dirs::COMMAND_WRAPPERS.clone());
         }
         let dotenv = self
-            .dir_env_files
+            .dir_view
             .clone()
-            .unwrap_or_else(settings::DirEnvFiles::current);
+            .unwrap_or_else(settings::DirView::current);
         for env_file in dotenv.files {
             if env_results.env_files.contains(&env_file) {
                 continue;

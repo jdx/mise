@@ -253,12 +253,12 @@ pub struct ToolOptionTemplate {
 
 pub trait ConfigFile: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
-    /// The `vars` this file's templates render with, instead of those of the
-    /// current directory's config. For a file loaded to see another directory's
+    /// The `cwd` and `vars` this file's templates render with, instead of those
+    /// of the current directory. For a file loaded to see another directory's
     /// config. Only the first call takes effect.
-    fn set_template_vars(&self, _vars: &IndexMap<String, String>) {}
+    fn set_template_view(&self, _cwd: &Path, _vars: &IndexMap<String, String>) {}
     /// The resolved `[env]` that the tool templates of a file given
-    /// [`Self::set_template_vars`] render with. Only the first call takes effect.
+    /// [`Self::set_template_view`] render with. Only the first call takes effect.
     fn set_template_env(&self, _env: &EnvResults) {}
     fn provenance(&self) -> ConfigProvenance {
         ConfigProvenance::from_path(self.get_path())

@@ -67,34 +67,41 @@ impl SettingsLoadPolicy {
     };
 }
 
-/// The dotenv files the `env_file` setting selects for one directory.
+/// What loading env depends on the directory mise runs in: `cwd` in templates,
+/// and the dotenv files the `env_file` setting selects.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DirEnvFiles {
-    /// The setting's entries, as configured.
+pub(crate) struct DirView {
+    pub(crate) cwd: Option<PathBuf>,
+    /// The `env_file` setting's entries, as configured.
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
     pub(crate) files: Vec<PathBuf>,
 }
 
-impl DirEnvFiles {
-    fn from_settings(settings: &Settings, files: Vec<PathBuf>) -> Self {
+impl DirView {
+    fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
         Self {
+            cwd,
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
         }
     }
 
-    /// Those of the current directory.
+    /// The current directory's.
     pub(crate) fn current() -> Self {
         let settings = Settings::get();
-        Self::from_settings(&settings, settings.env_files())
+        Self::from_settings(&settings, dirs::CWD.clone(), settings.env_files())
     }
 
-    /// Those mise would use if it ran in `dir`.
+    /// What mise would use if it ran in `dir`.
     pub(crate) fn resolve_from(dir: &Path) -> Result<Self> {
         let settings =
             Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
-        Ok(Self::from_settings(&settings, settings.env_files_from(dir)))
+        Ok(Self::from_settings(
+            &settings,
+            Some(dir.to_path_buf()),
+            settings.env_files_from(dir),
+        ))
     }
 }
 
