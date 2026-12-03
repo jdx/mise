@@ -595,6 +595,33 @@ mod tests {
         }
     }
 
+    /// Sets or clears a variable for one test, restoring it afterwards. Hold
+    /// `ENV_LOCK` while one is alive.
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = mise_util::env::var(key).ok();
+            match value {
+                Some(value) => mise_util::env::set_var(key, value),
+                None => mise_util::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(previous) => mise_util::env::set_var(self.key, previous),
+                None => mise_util::env::remove_var(self.key),
+            }
+        }
+    }
+
     fn write_keg(prefix: &Path, name: &str, version: &str, receipt: &str) -> Result<PathBuf> {
         let keg = prefix.join("Cellar").join(name).join(version);
         file::create_dir_all(keg.join("bin"))?;
@@ -1087,6 +1114,8 @@ mod tests {
         let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
         let tmp = tempfile::tempdir()?;
         let _guard = BrewPrefixGuard::set(tmp.path());
+        // the user's own opt-outs must not reach the test
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
         write_rack(
             tmp.path(),
             "jq",
@@ -1124,7 +1153,6 @@ mod tests {
             "aliases": ["gadget"],
             "versions": {"stable": "1.0"},
         }))?;
-        let previous = mise_util::env::var("HOMEBREW_NO_CLEANUP_FORMULAE").ok();
         for (list, excluded) in [
             ("widget", true),
             ("jq, acme/tools/widget", true),
@@ -1132,12 +1160,8 @@ mod tests {
             ("other/tools/widget", false),
             ("", false),
         ] {
-            mise_util::env::set_var("HOMEBREW_NO_CLEANUP_FORMULAE", list);
+            let _env = EnvGuard::set("HOMEBREW_NO_CLEANUP_FORMULAE", Some(list));
             assert_eq!(cleanup_excluded(&formula), excluded, "{list}");
-        }
-        match previous {
-            Some(list) => mise_util::env::set_var("HOMEBREW_NO_CLEANUP_FORMULAE", list),
-            None => mise_util::env::remove_var("HOMEBREW_NO_CLEANUP_FORMULAE"),
         }
         Ok(())
     }
