@@ -499,6 +499,81 @@ fn listed(commits: &[(char, &str, &[char])]) -> String {
 }
 
 #[tokio::test]
+async fn test_resolve_commit_before_stays_when_no_first_parent_is_old_enough() {
+    // `c` came in through a merge, and the first parents of a young repository
+    // end before the cutoff is reached
+    let mut server = mockito::Server::new_async().await;
+    let _history = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(listed(&[
+            ('a', "2026-06-10T00:00:00Z", &['b', 'c']),
+            ('b', "2026-06-09T00:00:00Z", &[]),
+            ('c', "2026-06-08T00:00:00Z", &['b']),
+        ]))
+        .create_async()
+        .await;
+    // neither a tag nor an abbreviated SHA
+    let _other = server
+        .mock("GET", mockito::Matcher::Regex("/(git|commits/)".into()))
+        .with_status(404)
+        .create_async()
+        .await;
+    let url = server.url();
+    let resolve = async |keep: Option<char>| {
+        let cutoff = "2026-06-05T00:00:00Z".parse().unwrap();
+        let keep = keep.map(sha);
+        resolve_commit_before_from(&url, "o/r", "HEAD", cutoff, keep.as_deref()).await
+    };
+    assert_eq!(resolve(Some('c')).await.unwrap(), sha('c'));
+    // with nothing in use, or nothing the ref holds, there is no commit to give
+    for keep in [None, Some('f')] {
+        let err = resolve(keep).await.unwrap_err().to_string();
+        assert!(err.contains("has no commit older"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn test_resolve_commit_before_looks_past_the_first_commit_for_the_one_in_use() {
+    // a full first page ends the first parents, and the next holds `c`
+    let mut first: Vec<serde_json::Value> = serde_json::from_str(&listed(&[
+        ('a', "2026-06-10T00:00:00Z", &['b', 'c']),
+        ('b', "2026-06-09T00:00:00Z", &[]),
+    ]))
+    .unwrap();
+    first.extend((first.len()..HISTORY_PAGE).map(|i| {
+        serde_json::json!({
+            "sha": format!("{i:040}"),
+            "commit": {"committer": {"date": "2026-06-08T00:00:00Z"}},
+            "parents": [],
+        })
+    }));
+    let mut server = mockito::Server::new_async().await;
+    let _first = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::UrlEncoded("page".into(), "1".into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::Value::Array(first).to_string())
+        .create_async()
+        .await;
+    let second = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::UrlEncoded("page".into(), "2".into()))
+        .with_header("content-type", "application/json")
+        .with_body(listed(&[('c', "2026-06-07T00:00:00Z", &['b'])]))
+        .create_async()
+        .await;
+    let cutoff = "2026-06-05T00:00:00Z".parse().unwrap();
+    let resolved =
+        resolve_commit_before_from(&server.url(), "o/r", "HEAD", cutoff, Some(&sha('c')))
+            .await
+            .unwrap();
+    assert_eq!(resolved, sha('c'));
+    second.assert_async().await;
+}
+
+#[tokio::test]
 async fn test_resolve_commit_before_keeps_a_commit_by_ancestry_not_date() {
     // `c`, the first commit, is dated after its descendants
     let mut server = mockito::Server::new_async().await;

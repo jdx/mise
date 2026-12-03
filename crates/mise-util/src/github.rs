@@ -1291,7 +1291,8 @@ fn descends(commits: &HashMap<String, ListedCommit>, commit: &str, ancestor: &st
 /// commit, which is answered however new it is. A branch, `HEAD` for the default
 /// one, or any other ref is followed back along its first parents to the newest
 /// commit made by `cutoff`. While the ref still holds `keep`, the commit already
-/// in use, a cutoff only moves anyone from it to a commit that descends from it.
+/// in use, a cutoff only moves anyone from it to a commit that descends from it,
+/// and leaves them on it where no commit is old enough.
 /// That is as far as [`HISTORY_PAGES`] of history tell: a `keep` not among them
 /// holds nothing back, since holding on to it would pin an active ref's skill
 /// for good once it fell that far behind, or was rewritten away.
@@ -1337,6 +1338,8 @@ async fn resolve_commit_before_from(
     loop {
         commits.extend(history.drain(..).map(|c| (c.sha.clone(), c)));
         let mut found = false;
+        // the walk reached the first commit, so no older page continues it
+        let mut rooted = false;
         while let Some(commit) = commits.get(&current) {
             if wanted(commit)? {
                 found = true;
@@ -1344,9 +1347,10 @@ async fn resolve_commit_before_from(
             }
             match commit.parents.first() {
                 Some(parent) => current = parent.sha.clone(),
-                None => bail!(
-                    "{git_ref} of {repo} has no commit older than the minimum_release_age cutoff {cutoff}"
-                ),
+                None => {
+                    rooted = true;
+                    break;
+                }
             }
         }
         let readable = more && page < HISTORY_PAGES;
@@ -1366,10 +1370,20 @@ async fn resolve_commit_before_from(
                 let held = commits.contains_key(keep);
                 return Ok(if held { keep } else { &current }.to_ascii_lowercase());
             }
-        } else if !readable {
-            bail!(
-                "found no commit of {git_ref} of {repo} older than the minimum_release_age cutoff {cutoff} in its recent history"
-            );
+        } else if rooted || !readable {
+            // Nothing on the first parents is old enough. A ref that holds
+            // `keep` off them stays on it, and an older page may yet show that
+            // it does.
+            match keep.as_deref() {
+                Some(keep) if commits.contains_key(keep) => return Ok(keep.to_string()),
+                Some(_) if readable => {}
+                _ if rooted => bail!(
+                    "{git_ref} of {repo} has no commit older than the minimum_release_age cutoff {cutoff}"
+                ),
+                _ => bail!(
+                    "found no commit of {git_ref} of {repo} older than the minimum_release_age cutoff {cutoff} in its recent history"
+                ),
+            }
         }
         page += 1;
         // from the tip already seen, so that a ref moving meanwhile does not
