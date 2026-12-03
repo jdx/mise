@@ -118,6 +118,7 @@ such as `postinstall` and `os`, are described in
 | [`filter_bins`](#filter-bins)                                                                | Put only some executables on `PATH`                                |
 | [`checksum`](#checksum), [`size`](#size)                                                     | Pin the artifact's digest and size                                 |
 | [`github_attestations`](#github-attestations)                                                | Skip GitHub artifact attestation checks for one tool (GitHub only) |
+| [`attestations_since`](#attestations-since)                                                  | Require attestations from a version on (GitHub only)               |
 | [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                               |
 | [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                 |
 
@@ -585,6 +586,36 @@ names one, and so does build provenance from a workflow run that a tag started.
 Without that check, an older release's asset and its attestation would pass for
 a newer version. Build provenance from a run on a branch names no tag and still
 counts.
+
+#### `attestations_since` {#attestations-since}
+
+A release asset with no attestation is normally installed without that check.
+If a project attests every release asset from some version on, set
+`attestations_since` to that version to make a missing attestation fail:
+
+```toml
+[tools]
+"github:myorg/mytool" = { version = "latest", attestations_since = "1.2.0" }
+```
+
+From that version on, `mise install` fails unless a GitHub attestation
+verifies every asset, including
+[`additional_asset_patterns`](#additional-asset-patterns) assets, and
+`mise lock` warns and writes no entry for a platform whose assets do not
+verify. SLSA provenance does not count. The value must be a complete semantic version in
+quotes. Versions are compared the same way as for the registry's
+[required attestations](/contributing/registry.html#required-attestations):
+earlier versions and names that are not numbers, such as `nightly`, are
+unaffected. The option adds to a requirement the registry already has for the
+tool and cannot lower it.
+
+It has no effect when attestations are turned off with the
+[`github_attestations`](#github-attestations) option or the
+[`github_attestations`](/configuration/settings.html#github_attestations) or
+[`github.github_attestations`](/configuration/settings.html#github.github_attestations)
+settings. With a custom [`api_url`](#api-url), which serves no attestations, a
+version that needs one fails. A version that is already installed is not checked
+again until you reinstall it. This option is GitHub only.
 
 #### `slsa_signer_identity` and `slsa_signer_issuer` {#slsa-signer-identity-and-slsa-signer-issuer}
 

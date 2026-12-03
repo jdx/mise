@@ -5707,6 +5707,10 @@
           "description": "verify github artifact attestations when available",
           "$ref": "#/$defs/tool_bool"
         },
+        "attestations_since": {
+          "type": "string",
+          "description": "first version that must have a verified github artifact attestation, a complete semantic version"
+        },
         "slsa_signer_identity": {
           "type": "string",
           "description": "expected fulcio certificate identity for slsa provenance, tera templated"

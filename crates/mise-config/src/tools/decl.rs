@@ -177,6 +177,8 @@ pub struct ToolGithubOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub github_attestations: Option<bool>,
+    /// first version that must have a verified github artifact attestation, a complete semantic version
+    pub attestations_since: Option<String>,
     /// expected fulcio certificate identity for slsa provenance, tera templated
     pub slsa_signer_identity: Option<String>,
     /// expected oidc issuer for slsa provenance; requires slsa_signer_identity
