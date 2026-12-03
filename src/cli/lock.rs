@@ -1290,11 +1290,13 @@ impl Lock {
                 .collect();
             reject_unverified_versions(&tools, &cli_versions)?;
             for (_, tv) in &tools {
-                tv.ba().warn_if_locked_backend_superseded(
-                    &tv.version,
-                    tv.request.lockfile_owner_source(),
-                    tv.request.options().opts.contains_key("checksum"),
-                );
+                tv.ba()
+                    .warn_if_locked_backend_superseded(
+                        &tv.version,
+                        tv.request.lockfile_owner_source(),
+                        tv.request.options().opts.contains_key("checksum"),
+                    )
+                    .await;
             }
             let configured_selectors = self.configured_tool_selectors_for_target(
                 config,

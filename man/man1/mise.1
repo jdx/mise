@@ -1482,6 +1482,10 @@ newer one. This moves those lock entries to the registry's backend at the
 same versions, relocks them to record the new backend's checksums and URLs,
 and reinstalls installed versions so they come from the new backend.
 
+A tool is left alone when the registry's backend is an `aqua:` recipe that
+does not support this platform. Naming such a tool is an error, and nothing
+is switched. Other backends and release assets are not checked.
+
 It covers the lockfiles `mise lock` writes: the current project's, or the
 global config's with `\-\-global`.
 .PP

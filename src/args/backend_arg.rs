@@ -1020,13 +1020,20 @@ impl BackendArg {
     /// replaced, and how to adopt the new one. `source` is where the tool is
     /// configured: `mise backends switch` only reads the global config's
     /// lockfile with `--global`.
-    pub fn warn_if_locked_backend_superseded(
+    pub async fn warn_if_locked_backend_superseded(
         &self,
         version: &str,
         source: &ToolSource,
         checksum_forced: bool,
     ) {
         if let Some((locked, registry)) = self.superseded_locked_backend(version, checksum_forced) {
+            // `mise backends switch` refuses a backend that cannot install here.
+            if crate::backend::platform_unsupported_reason(&self.short, &registry, version)
+                .await
+                .is_some()
+            {
+                return;
+            }
             let global = source.path().is_some_and(config::is_global_config);
             warn_once!(
                 "{short} is locked to {locked}, but the registry now installs it from {registry}. \
