@@ -131,7 +131,7 @@ get_latest_crates_version() {
 	local version
 	version=$(cargo info --registry "crates-io" --color never --quiet "$crate" 2>/dev/null | grep "^version:" | cut -d' ' -f2 || true)
 	if [[ -z $version ]]; then
-		version=$(curl -fsSL --max-time 30 --retry 3 --retry-max-time 120 -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$crate" 2>/dev/null | jq -r '.crate.max_version // empty' || true)
+		version=$(curl -fsSL --max-time 30 -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$crate" 2>/dev/null | jq -r '.crate.max_version // empty' || true)
 	fi
 	echo "$version"
 }
