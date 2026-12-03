@@ -147,3 +147,28 @@ ref = "$sha"
 EOF
 assert_fail "mise lock" "could not lock skill missing"
 assert "diff mise.lock mise.lock.before"
+
+# Entries go out with the tools' in both lockfile modes, and with a format
+# upgrade.
+mkdir ../modes
+cd ../modes || exit 1
+cat >mise.toml <<EOF
+[tools]
+tiny = "3.1.0"
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+EOF
+for mode in generate merge; do
+  rm -f mise.lock
+  assert_succeed "MISE_LOCKFILE_MODE=$mode mise lock"
+  assert_contains "cat mise.lock" "[[tools.tiny]]"
+  assert_contains "cat mise.lock" "commit = \"$sha\""
+done
+printf 'lockfile_version = 2\n' >mise.lock
+assert_succeed "mise lock --upgrade"
+assert_contains "cat mise.lock" "lockfile_version = 6"
+assert_contains "cat mise.lock" "[[tools.tiny]]"
+assert_contains "cat mise.lock" "commit = \"$sha\""
