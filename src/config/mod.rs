@@ -152,6 +152,23 @@ pub struct MonorepoUnion {
     pub repo_urls: HashMap<String, String>,
 }
 
+/// `dir`'s full hierarchy (ancestors up to the filesystem ceiling, then global
+/// and system config), as if mise ran there. Siblings are never ancestors, so
+/// their overrides cannot leak.
+async fn load_config_hierarchy(
+    dir: &Path,
+    idiomatic_filenames: &BTreeMap<String, Vec<String>>,
+) -> Result<ConfigMap> {
+    let dir_idiomatic_filenames = idiomatic_filenames_for_root(dir, idiomatic_filenames).await?;
+    let dir_config_filenames = dir_idiomatic_filenames
+        .keys()
+        .chain(DEFAULT_CONFIG_FILENAMES.iter())
+        .cloned()
+        .collect_vec();
+    let paths = load_config_paths_from(dir, &dir_config_filenames, false);
+    load_config_files_from_paths(&paths, &dir_idiomatic_filenames).await
+}
+
 fn extend_monorepo_tool_request_set(union: &mut ToolRequestSet, requests: &ToolRequestSet) {
     union
         .unknown_tools
@@ -1212,6 +1229,26 @@ impl Config {
         monorepo_config_root_dirs_for(&self.config_files, filenames)
     }
 
+    /// The config files in effect in the monorepo root and in each of
+    /// `[monorepo].config_roots`, one map per directory, as if mise ran there.
+    /// Unlike [`Self::monorepo_union`], a request stays with the directory
+    /// that sees it. The result does not depend on which directory of the
+    /// monorepo mise runs in.
+    pub async fn monorepo_config_hierarchies(&self) -> Result<Vec<ConfigMap>> {
+        let idiomatic_filenames = load_idiomatic_filenames().await;
+        let config_filenames = idiomatic_filenames
+            .keys()
+            .chain(DEFAULT_CONFIG_FILENAMES.iter())
+            .cloned()
+            .collect_vec();
+        let roots = self.monorepo_config_root_dirs_with_filenames(&config_filenames)?;
+        let mut hierarchies = vec![];
+        for dir in self.monorepo_root().into_iter().chain(roots).unique() {
+            hierarchies.push(load_config_hierarchy(&dir, &idiomatic_filenames).await?);
+        }
+        Ok(hierarchies)
+    }
+
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
         Ok(self.monorepo_union().await?.tool_request_set)
     }
@@ -1252,19 +1289,7 @@ impl Config {
 
         let mut union = ToolRequestSet::new();
         for root in roots {
-            let root_idiomatic_filenames =
-                idiomatic_filenames_for_root(&root, &idiomatic_filenames).await?;
-            let root_config_filenames = root_idiomatic_filenames
-                .keys()
-                .chain(DEFAULT_CONFIG_FILENAMES.iter())
-                .cloned()
-                .collect_vec();
-            // The root's full hierarchy (ancestors up to the filesystem
-            // ceiling, then global and system config), as if mise ran there.
-            // Siblings are never ancestors, so their overrides cannot leak.
-            let root_paths = load_config_paths_from(&root, &root_config_filenames, false);
-            let root_config_files =
-                load_config_files_from_paths(&root_paths, &root_idiomatic_filenames).await?;
+            let root_config_files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
             for (path, cf) in root_config_files.clone() {
                 config_files.entry(path).or_insert(cf);
             }

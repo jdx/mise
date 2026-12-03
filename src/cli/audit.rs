@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use console::style;
 use eyre::{Result, ensure};
+use indexmap::IndexSet;
 use itertools::Itertools;
 use serde::Serialize;
 
@@ -9,7 +10,7 @@ use crate::args::ToolArg;
 use crate::audit::{self, Finding, Severity, Unchecked, sarif};
 use crate::config::Config;
 use crate::exit;
-use crate::toolset::ToolsetBuilder;
+use crate::toolset::{ConfigScope, ToolsetBuilder};
 use crate::ui::table::MiseTable;
 
 /// Check tool versions for known vulnerabilities
@@ -28,6 +29,15 @@ use crate::ui::table::MiseTable;
 /// Severity is the rating the advisory database gives, or else the one the
 /// advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
 /// vector and its base score.
+///
+/// `--monorepo` checks the monorepo root and every directory in
+/// `[monorepo].config_roots` in one run, each with the configs it would see if
+/// mise ran there. The table and `--json` list a tool version once however many
+/// of them ask for it, while SARIF has a result for each file that asks.
+///
+/// `--no-global` leaves out the tools that only global and system configs or
+/// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
+/// depends on the project alone.
 ///
 /// `--json` prints an object with two lists. Each entry of `vulnerabilities`
 /// has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
@@ -53,6 +63,8 @@ go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior
         help = "Check only some tools"),
     example(r###"mise audit --json"###,
         help = "Print the advisories as JSON"),
+    example(r###"mise audit --monorepo --no-global"###,
+        help = "Check every project of a monorepo, without your global tools"),
     example(r###"mise audit --format sarif > mise-audit.sarif"###,
         help = "Write a report for GitHub code scanning"))]
 pub(crate) struct Audit {
@@ -69,6 +81,18 @@ pub(crate) struct Audit {
     /// Output format [default: table]
     #[usage(long, value_enum, overrides = "json")]
     format: Option<AuditFormat>,
+
+    /// Also check the tools of every config root in `[monorepo].config_roots`
+    ///
+    /// Requires `monorepo_root = true` and an explicit `config_roots` list in the
+    /// monorepo root's config. Uses the active MISE_ENV.
+    #[usage(long, env = "MISE_MONOREPO", verbatim_doc_comment)]
+    monorepo: bool,
+
+    /// Skip tools from global and system configs and `MISE_<TOOL>_VERSION`
+    /// environment variables
+    #[usage(long)]
+    no_global: bool,
 
     /// Do not print the table header
     #[usage(long)]
@@ -90,49 +114,82 @@ struct JsonReport<'a> {
 
 impl Audit {
     pub(crate) async fn run(self) -> Result<()> {
-        let config = Config::get().await?;
-        let ts = ToolsetBuilder::new()
-            .with_args(&self.tool)
-            .build(&config)
-            .await?;
-        for t in &self.tool {
+        if self.monorepo {
             ensure!(
-                ts.versions
-                    .get(&t.ba)
-                    .is_some_and(|tvl| !tvl.requests.is_empty()),
-                "no version of {ba} is configured. Pass {ba}@VERSION to check one.",
-                ba = t.ba
+                self.tool.iter().all(|t| t.tvr.is_none()),
+                "TOOL@VERSION cannot be combined with --monorepo. Name the tool alone."
             );
         }
+        let config = Config::get().await?;
+        // One config per directory to audit.
+        let configs = if self.monorepo {
+            config
+                .monorepo_config_hierarchies()
+                .await?
+                .into_iter()
+                .map(|files| config.with_config_files(files))
+                .collect()
+        } else {
+            vec![config]
+        };
+        let scope = if self.no_global {
+            ConfigScope::LocalOnly
+        } else {
+            ConfigScope::All
+        };
         let tool_set = self
             .tool
             .iter()
             .map(|t| t.ba.clone())
             .collect::<HashSet<_>>();
-        let items = ts
-            .list_current_versions()
-            .into_iter()
-            .filter(|(_, tv)| tool_set.is_empty() || tool_set.contains(tv.ba()))
-            // A version can resolve to another backend than its group's.
-            .map(|(backend, tv)| (tv.backend().unwrap_or(backend), tv))
-            .collect_vec();
-        // A version that failed to resolve was only warned about. Don't let it
-        // drop out of the audit unnoticed.
-        let unresolved = ts
-            .versions
-            .iter()
-            .filter(|(ba, _)| tool_set.is_empty() || tool_set.contains(*ba))
-            .flat_map(|(ba, tvl)| {
-                // Requests resolve in order, one version each, and resolution
-                // stops at the first failure. Comparing the requests themselves
-                // would not work: a lockfile can rewrite a request's options.
-                tvl.requests
+        let mut configured = HashSet::new();
+        let mut items = vec![];
+        let mut unresolved = IndexSet::new();
+        for config in &configs {
+            let ts = ToolsetBuilder::new()
+                .with_args(&self.tool)
+                .with_scope(scope)
+                .build(config)
+                .await?;
+            configured.extend(
+                ts.versions
                     .iter()
-                    .skip(tvl.versions.len())
-                    .filter(|r| r.is_os_supported())
-                    .map(move |r| format!("{ba}@{}", r.version()))
-            })
-            .collect_vec();
+                    .filter(|(_, tvl)| !tvl.requests.is_empty())
+                    .map(|(ba, _)| ba.clone()),
+            );
+            items.extend(
+                ts.list_current_versions()
+                    .into_iter()
+                    .filter(|(_, tv)| tool_set.is_empty() || tool_set.contains(tv.ba()))
+                    // A version can resolve to another backend than its group's.
+                    .map(|(backend, tv)| (tv.backend().unwrap_or(backend), tv)),
+            );
+            // A version that failed to resolve was only warned about. Don't let
+            // it drop out of the audit unnoticed.
+            unresolved.extend(
+                ts.versions
+                    .iter()
+                    .filter(|(ba, _)| tool_set.is_empty() || tool_set.contains(*ba))
+                    .flat_map(|(ba, tvl)| {
+                        // Requests resolve in order, one version each, and
+                        // resolution stops at the first failure. Comparing the
+                        // requests themselves would not work: a lockfile can
+                        // rewrite a request's options.
+                        tvl.requests
+                            .iter()
+                            .skip(tvl.versions.len())
+                            .filter(|r| r.is_os_supported())
+                            .map(move |r| format!("{ba}@{}", r.version()))
+                    }),
+            );
+        }
+        for t in &self.tool {
+            ensure!(
+                configured.contains(&t.ba),
+                "no version of {ba} is configured. Pass {ba}@VERSION to check one.",
+                ba = t.ba
+            );
+        }
         let report = audit::scan(items).await?;
         let format = match self.format {
             _ if self.json => AuditFormat::Json,
@@ -160,7 +217,7 @@ impl Audit {
         ensure!(
             unresolved.is_empty(),
             "not checked, the version did not resolve: {}",
-            unresolved.join(", ")
+            unresolved.iter().join(", ")
         );
         if !report.findings.is_empty() {
             return Err(exit::request(1));

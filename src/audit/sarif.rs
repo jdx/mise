@@ -1,5 +1,6 @@
 //! A [`Report`] as a SARIF 2.1.0 log, the format GitHub code scanning takes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -26,12 +27,13 @@ pub fn source_root() -> Result<PathBuf> {
 
 /// The log for `report`, with paths relative to `root`.
 pub fn log(report: &Report, root: &Path) -> Value {
-    let mut rules: IndexMap<&str, Value> = IndexMap::new();
+    let mut rules: IndexMap<String, Value> = IndexMap::new();
     let mut results = vec![];
     let mut notifications = vec![];
     let mut files = HashMap::new();
     let root = file::desymlink_path(root);
-    for finding in &report.findings {
+    for finding in report.findings.iter().flat_map(per_source) {
+        let finding = &*finding;
         let Some(path) = finding.source.path() else {
             // A result needs a location, and code scanning rejects a whole
             // upload over one without.
@@ -41,10 +43,12 @@ pub fn log(report: &Report, root: &Path) -> Value {
             continue;
         };
         let text = files
-            .entry(path)
+            .entry(path.to_path_buf())
             .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
         let line = source_line(finding, text);
-        let rule = rules.entry(&finding.id).or_insert_with(|| rule(finding));
+        let rule = rules
+            .entry(finding.id.clone())
+            .or_insert_with(|| rule(finding));
         let level = rule["defaultConfiguration"]["level"].clone();
         let index = rules.get_index_of(finding.id.as_str());
         results.push(json!({
@@ -95,6 +99,21 @@ pub fn log(report: &Report, root: &Path) -> Value {
             "results": results,
         }],
     })
+}
+
+/// `finding` once for each source that asks for its version, so that each of
+/// them gets a result.
+fn per_source(finding: &Finding) -> impl Iterator<Item = Cow<'_, Finding>> {
+    let others = finding.also_asked_by.iter().map(|asked| {
+        Cow::Owned(Finding {
+            source: asked.source.clone(),
+            requested: asked.requested.clone(),
+            requested_version: asked.requested_version.clone(),
+            also_asked_by: vec![],
+            ..finding.clone()
+        })
+    });
+    std::iter::once(Cow::Borrowed(finding)).chain(others)
 }
 
 fn notification(level: &str, text: String) -> Value {
@@ -291,6 +310,7 @@ mod tests {
     fn finding(id: &str, tool: &str, source: ToolSource) -> Finding {
         let ba = std::sync::Arc::new(BackendArg::from(tool));
         Finding {
+            also_asked_by: vec![],
             ba: ba.clone(),
             tool: tool.to_string(),
             version: "20.0.0".to_string(),
