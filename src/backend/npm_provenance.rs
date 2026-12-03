@@ -171,6 +171,13 @@ async fn verify_subject(
             };
             return unverified(pinned, name, version, &why);
         }
+        // A registry that answered with more than can be read answered, so
+        // this is refused like a malformed body, not a failed lookup.
+        Err(err) if mise_util::http::BodyTooLarge::is_cause_of(&err) => {
+            return Err(err.wrap_err(format!(
+                "npm attestations for {name}@{version} are malformed"
+            )));
+        }
         Err(err) => {
             // As for the other provenance lookups, an unreachable API is
             // `provenance_api_failures_fatal`'s to say, unless the lockfile
