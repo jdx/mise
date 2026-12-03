@@ -2768,8 +2768,9 @@ docs = """
 On by default. `mise install` fetches the attestations the public npm registry holds
 for the tool's package and requires the SLSA provenance among them to verify
 against the integrity hash the install locks. A package that publishes no
-provenance, or a private registry that serves none, installs as it does with
-this off. Provenance must come from GitHub Actions or from CI on gitlab.com;
+provenance, or one from another registry, installs as it does with this off;
+list a mirror of the public registry in
+[`npm.provenance_mirrors`](#npm.provenance_mirrors) to verify packages from it. Provenance must come from GitHub Actions or from CI on gitlab.com;
 provenance built anywhere else, such as on a self-hosted GitLab, is not accepted
 yet, so such a package fails to install while this is on.
 
@@ -2790,6 +2791,38 @@ network that blocks Sigstore's trust roots.
 """
 env = "MISE_NPM_PROVENANCE"
 type = "Bool"
+
+[npm.provenance_mirrors]
+default = []
+description = "npm registries that mirror registry.npmjs.org, attestations included, so mise verifies provenance through them."
+docs = """
+[`npm.provenance`](#npm.provenance) asks only the public registry for a package's
+attestations, so a package that `.npmrc` routes to another registry installs
+unverified. List a registry here when it is a pull-through mirror of
+`https://registry.npmjs.org/` that also serves npm's attestations endpoint
+(`/-/npm/v1/attestations/<name>@<version>`), such as an Artifactory or Nexus npm
+remote:
+
+```toml
+[settings.npm]
+provenance_mirrors = ["https://artifactory.example.com/artifactory/api/npm/npm-remote/"]
+```
+
+A package from a listed registry is verified as one from npmjs.org is: the same
+Sigstore checks, against the same integrity, with
+[`provenance_api_failures_fatal`](/configuration/settings.html#provenance_api_failures_fatal)
+deciding what a failed lookup does. mise sends the attestation request with the
+TLS, proxy and credential settings `.npmrc` gives that registry. Each entry must
+equal the `registry` URL `.npmrc` routes the package to; a trailing `/` is
+ignored.
+
+A registry that is not listed is still asked when `mise.lock` pins the package's
+provenance repository, since that install fails without its attestations.
+"""
+env = "MISE_NPM_PROVENANCE_MIRRORS"
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
 
 [npm.shell_out]
 default = false
