@@ -1166,6 +1166,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_keg_survives_a_commit_lock_failure_and_goes_later() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[("1.0", BREW_RECEIPT), ("2.0", MISE_RECEIPT)],
+        )?;
+        mark_replaced_keg("jq", "1.0");
+        // a file where the lock directory belongs makes taking the lock fail
+        let locks = tmp.path().join("var/homebrew/locks");
+        file::create_dir_all(locks.parent().unwrap())?;
+        file::write(&locks, "")?;
+        let report = mise_ui::progress_report::QuietReport::new();
+        let old = tmp.path().join("Cellar/jq/1.0");
+
+        remove_superseded_kegs(&[("jq".to_string(), Some("1.0".to_string()))], &report);
+        assert!(old.exists());
+
+        file::remove_file(&locks)?;
+        remove_superseded_kegs(&[("jq".to_string(), Some("2.0".to_string()))], &report);
+        assert!(!old.exists());
+        Ok(())
+    }
+
+    #[test]
     fn remove_superseded_kegs_removes_the_old_keg_and_its_leftover_links() -> Result<()> {
         let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
         let tmp = tempfile::tempdir()?;
