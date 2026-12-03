@@ -350,3 +350,31 @@ async fn test_confirmed_asset_id_is_remembered() {
 
     let _ = std::fs::remove_file(confirmed_asset_path(browser_url, &api_url));
 }
+
+#[tokio::test]
+async fn test_resolve_commit_asks_github_only_for_a_name() {
+    let sha = "0fcd81954543cce79e4777fda01ad3d32872efcf";
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("GET", "/repos/o/r/commits/release/1.x")
+        .match_header("accept", "application/vnd.github.sha")
+        .with_body(sha)
+        .expect(1)
+        .create_async()
+        .await;
+    let url = server.url();
+    assert_eq!(
+        resolve_commit_from(&url, "o/r", "release/1.x")
+            .await
+            .unwrap(),
+        sha
+    );
+    // a full SHA is its own answer
+    assert_eq!(
+        resolve_commit_from(&url, "o/r", &sha.to_ascii_uppercase())
+            .await
+            .unwrap(),
+        sha
+    );
+    mock.assert_async().await;
+}

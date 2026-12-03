@@ -1,6 +1,7 @@
-//! Agent skills: the ones active tools declare, and the links `mise skills
-//! sync` makes to them.
+//! Agent skills: the ones active tools ship and the ones `[skills]` declares,
+//! and the links `mise skills sync` makes to them.
 
+mod declared;
 mod exclude;
 
 use std::collections::BTreeMap;
@@ -14,8 +15,11 @@ use crate::file;
 use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
-/// A skill one of the active tools declares: a directory holding
-/// `SKILL.md`, for the exact version that is active here.
+pub use declared::{DeclaredFetch, fetch_declared};
+
+/// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
+/// `version` are the exact version that is active here; for one `[skills]`
+/// declares, its source and commit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Skill {
     pub name: String,
@@ -24,9 +28,9 @@ pub struct Skill {
     pub path: PathBuf,
 }
 
-/// A skill a packslip declares that the install does not hold. Without
-/// this, a skill that never arrived is indistinguishable from a tool that
-/// declares none, and both look like an empty `mise skills ls`.
+/// A declared skill that mise does not hold. Without this, a skill that never
+/// arrived is indistinguishable from one nobody declared, and both look like
+/// an empty `mise skills ls`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MissingSkill {
     pub name: String,
@@ -34,10 +38,19 @@ pub struct MissingSkill {
     pub version: String,
     /// Why it is not there.
     pub why: String,
+    /// Declared by `[skills]` rather than shipped by a tool.
+    pub from_config: bool,
 }
 
 impl std::fmt::Display for MissingSkill {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.from_config {
+            return write!(
+                f,
+                "skill {} from {}@{} is not installed: {}",
+                self.name, self.tool, self.version, self.why
+            );
+        }
         write!(
             f,
             "{}@{} declares a skill {} that is not installed: {}",
@@ -46,12 +59,18 @@ impl std::fmt::Display for MissingSkill {
     }
 }
 
-/// What a packslip declares: the skills the install holds, and the ones it
-/// declares that are not there.
+/// The declared skills that are there to link, and the ones that are not.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DeclaredSkills {
     pub found: Vec<Skill>,
     pub missing: Vec<MissingSkill>,
+}
+
+impl DeclaredSkills {
+    fn append(&mut self, mut other: DeclaredSkills) {
+        self.found.append(&mut other.found);
+        self.missing.append(&mut other.missing);
+    }
 }
 
 /// Where `sync_skills` records which links in a directory it made, so
@@ -99,8 +118,12 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
 
 /// The skills of every tool active in the current directory.
 pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+    // Declared skills come first: where a tool ships one of the same name,
+    // the config is what keeps it.
+    let mut skills = declared::skills(config, SkillsScope::Active)?;
     let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |_| true)
+    skills.append(skills_of_toolset(config, ts, |_| true)?);
+    Ok(skills)
 }
 
 /// The skills of the active tools, leaving out the tools only the global
@@ -109,27 +132,31 @@ pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
 /// selects.
 pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+    let mut skills = declared::skills(config, SkillsScope::Project)?;
     let local = ToolsetBuilder::new()
         .with_scope(ConfigScope::LocalOnly)
         .without_runtime_env()
         .build_unresolved(config)?;
     let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |tv| {
+    skills.append(skills_of_toolset(config, ts, |tv| {
         matches!(tv.request.source(), ToolSource::Environment(..))
             || local.versions.keys().any(|ba| ba.short == tv.ba().short)
-    })
+    })?);
+    Ok(skills)
 }
 
 /// The skills of the tools the global and system config select, wherever
 /// the command runs and whatever a project or `MISE_*_VERSION` asks for. It
 /// is what belongs in the home directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+    let mut skills = declared::skills(config, SkillsScope::Global)?;
     let ts = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
         .without_runtime_env()
         .build(config)
         .await?;
-    skills_of_toolset(config, &ts, |_| true)
+    skills.append(skills_of_toolset(config, &ts, |_| true)?);
+    Ok(skills)
 }
 
 /// Where skills are linked under `root`, a project root or the home
@@ -319,12 +346,7 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsS
         if skills.found.is_empty() && !settings.skills.prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(
-            &dir,
-            &skills.found,
-            &[*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE],
-            settings.skills.prune,
-        )
+        sync_skills(&dir, &skills.found, &link_roots(), settings.skills.prune)
     }
     .await;
     match result {
@@ -371,9 +393,19 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
     }
     hint!(
         "skills",
-        "the active tools ship agent skills; link them into this project with",
+        "agent skills are available; link them into this project with",
         "mise skills sync"
     );
+}
+
+/// The directories whose contents mise links to as skills. A link into
+/// anywhere else is never taken for one of mise's.
+pub fn link_roots() -> Vec<PathBuf> {
+    vec![
+        crate::dirs::INSTALLS.to_path_buf(),
+        crate::dirs::INSTALL_STORE.to_path_buf(),
+        declared::store_dir(),
+    ]
 }
 
 /// What [`sync_skills`] did.
@@ -388,13 +420,13 @@ pub struct SyncReport {
 
 /// Link each skill into `dir` under its name. Only links mise made, which
 /// it records in [`SYNC_STATE`] beside them and which point into one of
-/// `installs` (the installs directory and the install store), are ever
+/// `roots` (see [`link_roots`]), are ever
 /// replaced or, with `prune`, removed; anything else at a skill's name is
 /// left alone.
 pub fn sync_skills(
     dir: &Path,
     skills: &[Skill],
-    installs: &[&Path],
+    roots: &[PathBuf],
     prune: bool,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
@@ -429,7 +461,7 @@ pub fn sync_skills(
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
                 && points_at(link, target)
-                && installs
+                && roots
                     .iter()
                     .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false))
         })
@@ -543,7 +575,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap();
@@ -554,7 +586,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap();
@@ -562,7 +594,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("t", "tool", "2", &v2)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap();
@@ -582,7 +614,7 @@ mod tests {
                 skill("o", "other", "1", &other),
                 skill("o", "tool", "2", &v2),
             ],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             true,
         )
         .unwrap();
@@ -611,7 +643,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             true,
         )
         .unwrap();
@@ -630,7 +662,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap();
@@ -645,7 +677,7 @@ mod tests {
                 skill("handmade", "tool", "2", &v2),
                 skill("o", "other", "1", &other),
             ],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             true,
         )
         .unwrap();
@@ -662,7 +694,7 @@ mod tests {
         let report = sync_skills(
             &target,
             &[skill("same", "other", "1", &other)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap();
@@ -677,7 +709,7 @@ mod tests {
         let err = sync_skills(
             &target,
             &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
+            std::slice::from_ref(&installs),
             false,
         )
         .unwrap_err();
@@ -685,7 +717,7 @@ mod tests {
 
         // Nothing to link creates nothing.
         let empty = dir.path().join("empty");
-        let report = sync_skills(&empty, &[], &[installs.as_path()], false).unwrap();
+        let report = sync_skills(&empty, &[], std::slice::from_ref(&installs), false).unwrap();
         assert_eq!(report, SyncReport::default());
         assert!(!empty.exists());
     }

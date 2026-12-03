@@ -2,7 +2,7 @@
 //! settings, or filesystem access. So far this covers `[bootstrap]`, the `[daemons]` sections,
 //! `[doctor]`, `[dotfiles]`, `[env]`, `[dotfile_groups]`, `[history]`, `[hooks]`, `[oci]`,
 //! `[tool_config]`, `[vars]`, `[watch_files]`, `[wrappers]`, `[deps]`, `[task_config]`,
-//! `[tool_alias]`, `[monorepo]`, `min_version`, `[tools]`, and the `[tasks]` and
+//! `[tool_alias]`, `[monorepo]`, `min_version`, `[tools]`, `[skills]`, and the `[tasks]` and
 //! `[task_templates]` declarations. [`mise_toml::MiseTomlDecl`] names every top-level key, and
 //! [`schema`] generates mise's JSON schemas from these types.
 //!
@@ -42,6 +42,7 @@ pub mod restart_when;
 pub mod schema;
 pub mod secrets;
 pub mod services_common;
+pub mod skills;
 pub mod ssh;
 pub mod systemd;
 pub mod task;

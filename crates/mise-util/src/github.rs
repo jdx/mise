@@ -1188,21 +1188,53 @@ fn undated_tags(tags: Vec<String>) -> Vec<GithubTagWithDate> {
         .collect()
 }
 
-/// A tag's name goes in the path as GitHub resolves a ref: each segment is
-/// encoded, the `/` between them is not.
-fn tag_commit_url(api_url: &str, repo: &str, tag: &str) -> String {
-    let tag = tag
+/// A ref goes in the path as GitHub resolves it: each segment is encoded, the
+/// `/` between them is not.
+fn commit_url(api_url: &str, repo: &str, git_ref: &str) -> String {
+    let git_ref = git_ref
         .split('/')
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    format!("{api_url}/repos/{repo}/commits/{tag}")
+    format!("{api_url}/repos/{repo}/commits/{git_ref}")
+}
+
+/// Whether `git_ref` is a full commit SHA, which names one commit for good.
+pub fn is_full_commit_sha(git_ref: &str) -> bool {
+    matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit `git_ref`, a branch, tag, SHA or `HEAD` for the default branch,
+/// names in `repo` now. A full SHA is answered without a request.
+pub async fn resolve_commit(repo: &str, git_ref: &str) -> Result<String> {
+    resolve_commit_from(API_URL, repo, git_ref).await
+}
+
+async fn resolve_commit_from(api_url: &str, repo: &str, git_ref: &str) -> Result<String> {
+    if is_full_commit_sha(git_ref) {
+        return Ok(git_ref.to_ascii_lowercase());
+    }
+    let url = commit_url(api_url, repo, git_ref);
+    let mut headers = get_headers(&url, api_url)?;
+    headers.insert(
+        reqwest::header::ACCEPT,
+        HeaderValue::from_static("application/vnd.github.sha"),
+    );
+    let body = crate::http::HTTP_FETCH
+        .get_bytes_with_headers(&url, headers)
+        .await
+        .wrap_err_with(|| format!("failed to resolve {git_ref} of {repo}"))?;
+    let sha = String::from_utf8_lossy(body.as_ref()).trim().to_string();
+    if !is_full_commit_sha(&sha) {
+        bail!("unexpected response resolving {git_ref} of {repo}");
+    }
+    Ok(sha.to_ascii_lowercase())
 }
 
 /// The committer date of the commit `tag` points at: one request, for a single
 /// tag whose date a release-age cutoff needs.
 pub async fn tag_commit_date(repo: &str, tag: &str) -> Result<Option<String>> {
-    let url = tag_commit_url(API_URL, repo, tag);
+    let url = commit_url(API_URL, repo, tag);
     let headers = get_headers(&url, API_URL)?;
     let commit = crate::http::HTTP_FETCH
         .json_with_headers::<GithubCommit, _>(&url, &headers)

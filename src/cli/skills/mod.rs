@@ -3,12 +3,13 @@ use eyre::Result;
 mod ls;
 mod sync;
 
-/// List and link the agent skills that active tools ship
+/// List and link agent skills
 ///
-/// A tool installed with the `packslip:` backend may declare an agent skill: a
-/// directory holding `SKILL.md` and whatever it references, in the Agent Skills
-/// format. mise knows which version of each tool is active here, so it can hand
-/// an agent the skill for exactly that version.
+/// An agent skill is a directory holding `SKILL.md` and whatever it references,
+/// in the Agent Skills format. A tool installed with the `packslip:` backend may
+/// ship one, and mise knows which version of each tool is active here, so it can
+/// hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
+/// declares others, from GitHub repositories.
 ///
 /// With no subcommand, lists the skills (same as `mise skills ls`).
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills

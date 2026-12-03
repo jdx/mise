@@ -5,10 +5,11 @@ use eyre::Result;
 use crate::config::{Config, Settings};
 use crate::dirs;
 
-/// Link the active tools' skills where an agent looks for them
+/// Link skills where an agent looks for them
 ///
 /// Writes one symlink per skill into DIR, named after the skill and pointing
-/// at the directory of the version that is active here. DIR defaults to the
+/// at the directory of the tool version that is active here, or at the fetched
+/// copy of a skill `[skills]` declares. DIR defaults to the
 /// `skills.dir` setting under the project root: the directory of the nearest
 /// mise config. Unset, that is `.agents/skills` if it exists, then
 /// `.claude/skills` if it exists; with neither, mise creates `.agents/skills`
@@ -16,8 +17,9 @@ use crate::dirs;
 /// a version and the links follow, or set `skills.auto_sync` to have mise do
 /// that after every install and `mise use`.
 ///
-/// mise replaces only the links it made, which point into its installs
-/// directory, and removes them only with --prune or the `skills.prune` setting.
+/// mise replaces only the links it made, which point into its installs and
+/// skills directories, and removes them only with --prune or the `skills.prune`
+/// setting.
 /// A real directory or a link of your own at a skill's name is left alone and
 /// reported.
 #[derive(Debug, usage_rs::Args)]
@@ -86,18 +88,14 @@ impl SkillsSync {
         let prune = self.prune || settings.skills.prune;
         if skills.is_empty() && !prune {
             if nothing_declared {
-                miseprintln!("no skills declared by the active tools; nothing to link");
+                miseprintln!("no skills declared by the active tools or [skills]; nothing to link");
             } else {
                 miseprintln!("no skills installed; nothing to link");
             }
             return Ok(());
         }
-        let report = crate::skills::sync_skills(
-            &dir,
-            &skills,
-            &[*dirs::INSTALLS, *dirs::INSTALL_STORE],
-            prune,
-        )?;
+        let report =
+            crate::skills::sync_skills(&dir, &skills, &crate::skills::link_roots(), prune)?;
         if let Err(err) = target.link_alias() {
             warn!("could not update .claude/skills: {err}");
         }
