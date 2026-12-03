@@ -750,6 +750,22 @@ fn prepare_lockfile_rollback(
         .collect()
 }
 
+/// Run `publish`, and put the files of `rollbacks` back as they were if it fails.
+fn publish_or_restore(
+    rollbacks: Vec<PreparedLockfileRollback>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(err) = publish() else {
+        return Ok(());
+    };
+    if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
+        return Err(err.wrap_err(format!(
+            "failed to roll back lockfile format upgrade: {rollback_err:?}"
+        )));
+    }
+    Err(err)
+}
+
 fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> Result<()> {
     let mut errors = Vec::new();
     for rollback in rollbacks.into_iter().rev() {
@@ -2223,7 +2239,7 @@ impl Lock {
         let rollbacks = prepare_lockfile_rollback(&snapshots)?;
         let mut graph_cleanups = Vec::new();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
-        let commit_result = (|| -> Result<()> {
+        publish_or_restore(rollbacks, || {
             crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
@@ -2241,16 +2257,7 @@ impl Lock {
                     })
                     .as_ref(),
             )
-        })();
-        if let Err(err) = commit_result {
-            if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
-                return Err(err.wrap_err(format!(
-                    "failed to roll back lockfile format upgrade: {rollback_err:?}"
-                )));
-            }
-            return Err(err);
-        }
-        drop(rollbacks);
+        })?;
         for cleanup in graph_cleanups {
             cleanup.prune()?;
         }
@@ -4387,6 +4394,65 @@ mod tests {
 
         assert_eq!(fs::read_to_string(replaced).unwrap(), "original");
         assert!(!created.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_write_that_fails_puts_earlier_skill_entries_back() {
+        use crate::lockfile::Lockfile;
+        use crate::lockfile::skills::{LockedSkill, change_skills};
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("mise.lock");
+        let second = temp.path().join("mise.local.lock");
+        let original = "lockfile_version = 5\n";
+        for file in ["mise.lock", "real.lock", "other.lock"] {
+            fs::write(temp.path().join(file), original).unwrap();
+        }
+        symlink("real.lock", &second).unwrap();
+        let paths = [&first, &second];
+        let writes: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let mut lockfile = Lockfile::read(path).unwrap();
+                let entry = LockedSkill {
+                    source: "github:o/r".into(),
+                    path: "skills/web".into(),
+                    git_ref: None,
+                    commit: "0".repeat(40),
+                    checksum: "blake3:00".into(),
+                };
+                assert!(change_skills(&mut lockfile, path, |l| l.lock_skill("web", entry)));
+                lockfile.prepare_write(path).unwrap().unwrap()
+            })
+            .collect();
+        let snapshots: Vec<_> = paths
+            .iter()
+            .map(|path| LockfileSnapshot {
+                path: path.to_path_buf(),
+                content: Some(original.as_bytes().to_vec()),
+            })
+            .collect();
+        let rollbacks = prepare_lockfile_rollback(&snapshots).unwrap();
+        // the second write refuses a link that moved since it was prepared
+        fs::remove_file(&second).unwrap();
+        symlink("other.lock", &second).unwrap();
+
+        let result = super::publish_or_restore(rollbacks, || {
+            for write in writes {
+                write.publish_deferred()?;
+                assert!(
+                    fs::read_to_string(&first)
+                        .unwrap()
+                        .contains("[[skills.web]]")
+                );
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(first).unwrap(), original);
     }
 
     #[cfg(unix)]
