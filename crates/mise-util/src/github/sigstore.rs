@@ -117,7 +117,8 @@ fn routed_api_url(
 /// Route the public-good TUF repository through an explicit URL replacement.
 type TufMirror = (String, Option<reqwest::header::HeaderValue>);
 
-async fn verify_with_tuf_mirror<F: std::future::Future>(verification: F) -> F::Output {
+/// Use mise's configured TUF route for a verification performed by an embedded backend.
+pub async fn verify_with_tuf_mirror<F: std::future::Future>(verification: F) -> F::Output {
     mise_sigstore::with_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization), verification).await
 }
 
