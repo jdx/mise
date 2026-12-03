@@ -12,9 +12,9 @@
 //! exists in the legacy location and has no identity-layout counterpart is used
 //! in place, never moved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dashmap::DashMap;
 use eyre::Result;
@@ -356,6 +356,79 @@ pub(crate) fn reset_cache() {
     if let Some(cache) = INSTALLS_OF_CACHE.get() {
         cache.clear();
     }
+    forget_legacy_installs();
+}
+
+/// What names the legacy installation a request uses in place: the request's
+/// identity, the tool (its short names the tool directory and the incomplete
+/// marker) and the version's directory name.
+type LegacyInstallKey = (String, Arc<crate::args::BackendArg>, String);
+
+/// The legacy installation [`locate`] found for each request that uses one in
+/// place. [`LOCATE_CACHE`] holds only installations the catalog lists, so a tool
+/// installed before the identity layout was looked for in the catalog and on
+/// disk again for every path, environment variable and install check asked of
+/// it, a couple of dozen times in one `hook-env`.
+///
+/// An answer stands while the installation does: it is forgotten with the rest
+/// of what is remembered here, and with the install checks, which every install,
+/// removal and incomplete marker forgets.
+static LEGACY_INSTALLS: LegacyInstalls = LegacyInstalls::new();
+
+struct LegacyInstalls(Mutex<LegacyAnswers>);
+
+struct LegacyAnswers {
+    /// How many times the answers were forgotten.
+    forgotten: u64,
+    answers: Option<HashMap<LegacyInstallKey, PathBuf>>,
+}
+
+impl LegacyInstalls {
+    const fn new() -> Self {
+        Self(Mutex::new(LegacyAnswers {
+            forgotten: 0,
+            answers: None,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LegacyAnswers> {
+        self.0.lock().expect("LEGACY_INSTALLS lock failed")
+    }
+
+    /// The remembered installation for `key`, or how many times the answers had
+    /// been forgotten when there was none.
+    fn get(&self, key: &LegacyInstallKey) -> std::result::Result<PathBuf, u64> {
+        let remembered = self.lock();
+        remembered
+            .answers
+            .as_ref()
+            .and_then(|answers| answers.get(key))
+            .cloned()
+            .ok_or(remembered.forgotten)
+    }
+
+    /// Remembers `dir` for `key`, unless the answers were forgotten since
+    /// `forgotten` was read: the lookup that found `dir` may predate the change.
+    fn remember(&self, key: LegacyInstallKey, forgotten: u64, dir: PathBuf) {
+        let mut remembered = self.lock();
+        if remembered.forgotten == forgotten {
+            remembered.answers.get_or_insert_default().insert(key, dir);
+        }
+    }
+
+    fn forget(&self) {
+        let mut remembered = self.lock();
+        remembered.forgotten += 1;
+        remembered.answers = None;
+    }
+}
+
+/// Forgets the legacy installations [`locate`] found. Called with
+/// [`reset_cache`], and when the install checks are forgotten: an install that
+/// starts marks its version incomplete, and the version is then not used in
+/// place.
+pub(crate) fn forget_legacy_installs() {
+    LEGACY_INSTALLS.forget();
 }
 
 /// A complete installation: the directory exists and its receipt is intact.
@@ -377,6 +450,11 @@ pub(crate) fn locate(tv: &ToolVersion) -> Option<Located> {
     }
     let identity = identity_of(tv)?;
     let digest = identity.digest().to_base32();
+    let legacy_key = (digest.clone(), tv.request.ba().clone(), tv.tv_pathname());
+    let forgotten = match LEGACY_INSTALLS.get(&legacy_key) {
+        Ok(legacy) => return Some(legacy_located(legacy)),
+        Err(forgotten) => forgotten,
+    };
     let key = identity.request_key();
     let unlocked = pin_of(&identity).is_none();
     let mut ambiguous = false;
@@ -422,6 +500,13 @@ pub(crate) fn locate(tv: &ToolVersion) -> Option<Located> {
             }
         }
     } else {
+        // The user's own root is searched first, so an answer remembered for it
+        // needs no list of the roots, which asks the disk whether the system
+        // installs directory exists.
+        let cache_key = (dirs::INSTALLS.to_path_buf(), digest.clone());
+        if let Some(hit) = locate_cache().get(&cache_key) {
+            return Some(hit.clone());
+        }
         for root in roots() {
             let cache_key = (root.clone(), digest.clone());
             if let Some(hit) = locate_cache().get(&cache_key) {
@@ -445,6 +530,7 @@ pub(crate) fn locate(tv: &ToolVersion) -> Option<Located> {
     }
     // An install made before the identity layout, in place.
     if !ambiguous && let Some(legacy) = legacy_dir(tv, &identity) {
+        LEGACY_INSTALLS.remember(legacy_key, forgotten, legacy.clone());
         return Some(legacy_located(legacy));
     }
     // A version named on the command line means whatever is installed of it, as
@@ -2600,6 +2686,43 @@ mod tests {
                 base.join("data/alias/age-p4n6w2ra")
             );
         }
+    }
+
+    fn legacy_install_key(short: &str, version: &str) -> LegacyInstallKey {
+        (
+            "digest".to_string(),
+            Arc::new(crate::args::BackendArg::from(short)),
+            version.to_string(),
+        )
+    }
+
+    #[test]
+    fn a_legacy_installation_is_remembered_until_it_is_forgotten() {
+        let installs = LegacyInstalls::new();
+        let key = || legacy_install_key("tiny", "1.0.0");
+        let dir = PathBuf::from("/installs/tiny/1.0.0");
+
+        let forgotten = installs.get(&key()).unwrap_err();
+        installs.remember(key(), forgotten, dir.clone());
+        assert_eq!(installs.get(&key()), Ok(dir));
+        // Another version, and the same version of another tool, are asked for.
+        assert!(installs.get(&legacy_install_key("tiny", "2.0.0")).is_err());
+        assert!(installs.get(&legacy_install_key("other", "1.0.0")).is_err());
+
+        installs.forget();
+        assert!(installs.get(&key()).is_err());
+    }
+
+    #[test]
+    fn a_legacy_installation_found_before_a_change_is_not_remembered() {
+        let installs = LegacyInstalls::new();
+        let key = || legacy_install_key("tiny", "1.0.0");
+
+        // An install of the version starts while the lookup that found it runs.
+        let forgotten = installs.get(&key()).unwrap_err();
+        installs.forget();
+        installs.remember(key(), forgotten, "/installs/tiny/1.0.0".into());
+        assert!(installs.get(&key()).is_err());
     }
 
     #[test]
