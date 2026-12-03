@@ -138,3 +138,16 @@ cat >mise.toml <<'EOF2'
 EOF2
 mise install
 assert_contains "cat ~/cargo-install.log" "demo-tool@0.4.0 --locked --registry=gitreg"
+
+# one registry name, two indexes: set in `install_env`, each gets its own
+# install under the identity layout
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+for name in a b; do
+  cat >mise.toml <<EOF2
+[tools]
+"cargo:demo-tool" = { version = "2.0.0", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://$name.example.invalid/" } }
+EOF2
+  mise install
+  mise where cargo:demo-tool >"$HOME/where-$name"
+done
+assert_fail "cmp -s ~/where-a ~/where-b"

@@ -244,6 +244,20 @@ that has the `registry` option, so request an exact version such as `"0.2.1"`. F
 a registry selected by `cargo.registry_name`, it lists them from crates.io in
 both cases.
 
+If projects point the same registry name at different indexes, set the index in
+the tool's [`install_env`](/dev-tools/backends/cargo.html#install-env), or give each index its own name:
+
+```toml
+[tools]
+"cargo:my-tool" = { version = "0.2.1", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://a.example.com/index/" } }
+```
+
+With [`install_layout = "identity"`](/configuration/settings.html#install_layout),
+`install_env` is part of what identifies an install, so each index gets its own.
+An index set in `[env]`, the shell or Cargo's config files is not, and projects
+that differ only there share one install. The default `legacy` layout keeps one
+install per tool version either way.
+
 ## Settings
 
 <script setup>
