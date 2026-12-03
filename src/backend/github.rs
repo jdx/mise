@@ -1123,9 +1123,6 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "rename_exe".into(),
         "bin_path".into(),
         "libc".into(),
-        // Not part of the artifact's identity, but a requirement removed from
-        // config must not come back from cached install options.
-        "attestations_since".into(),
     ]
 }
 
@@ -5226,6 +5223,34 @@ mod tests {
             assert!(
                 err.to_string().contains("invalid attestations_since"),
                 "{invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_attestations_since_is_a_github_only_install_time_key() {
+        let is_key = |backend_type| {
+            crate::backend::is_install_time_option_key_for_type(&backend_type, "attestations_since")
+        };
+        assert!(is_key(BackendType::Github));
+        // Listed for gitlab or forgejo, it would count as an option they read
+        // and the requirement would be ignored without a word.
+        assert!(!is_key(BackendType::Gitlab));
+        assert!(!is_key(BackendType::Forgejo));
+        for full in ["gitlab:example/tool", "forgejo:example/tool"] {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(full));
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert(
+                "attestations_since".into(),
+                toml::Value::String("1.0.0".into()),
+            );
+            assert_eq!(
+                backend
+                    .option_spec()
+                    .unwrap()
+                    .unknown_keys(&backend.ba.backend_type(), &opts),
+                ["attestations_since"],
+                "{full}"
             );
         }
     }

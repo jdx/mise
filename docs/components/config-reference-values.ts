@@ -53,6 +53,7 @@ export const values: Record<string, string> = {
   "tools.<*:…>.version_json_path": '".[].version"',
   "tools.<*:…>.version_expr": '"versions"',
   "tools.<github:…>.github_attestations": "true",
+  "tools.<github:…>.attestations_since": '"1.2.0"',
   "tools.<github:…>.slsa_signer_identity":
     '"https://github.com/owner/tool/.github/workflows/release.yml@refs/tags/v{{ version }}"',
   "tools.<github:…>.slsa_signer_issuer":
