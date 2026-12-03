@@ -47,6 +47,8 @@ struct Declaration {
     /// Whether locked mode reaches the scope of that config, which
     /// `locked_scopes` decides as it does for a tool.
     in_locked_scope: bool,
+    /// Whether that config's root sets `tool_config.locked`.
+    in_locked_root: bool,
 }
 
 /// A skill in the store.
@@ -86,6 +88,7 @@ impl Declaration {
             locked,
             in_locked_scope: config
                 .invocation_locked_for(&ToolSource::MiseToml(path.to_path_buf()), true),
+            in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
         }
     }
 
@@ -159,15 +162,16 @@ impl Declaration {
         })
     }
 
-    /// Whether this run holds the skill to its lockfile.
+    /// Whether locked mode is on for the skill, which keeps upgrades off it.
     fn held_by_locked_mode(&self) -> bool {
         Settings::get().locked && self.in_locked_scope
     }
 
-    /// Locked mode takes nothing a lockfile does not name, which with
-    /// lockfiles off is every skill it holds.
+    /// Locked mode, and a root that sets `tool_config.locked`, install and
+    /// link nothing a lockfile does not name, which with lockfiles off is every
+    /// skill they cover.
     fn needs_lock(&self) -> bool {
-        self.held_by_locked_mode() && self.locked.is_none()
+        (self.held_by_locked_mode() || self.in_locked_root) && self.locked.is_none()
     }
 
     /// The skill to link, if it is in the store and is what is locked.
@@ -210,10 +214,6 @@ impl Declaration {
         let maintained =
             path.exists() || config.lockfile_creation_enabled() && !is_global_config(&self.config);
         maintained.then_some(path)
-    }
-
-    fn locked_by_config(&self, config: &Config) -> bool {
-        lockfile::locked_by_tool_config(&config.config_files, std::slice::from_ref(&self.config))
     }
 
     /// The commit `ref` names now, held back by `minimum_release_age` as a
@@ -453,8 +453,13 @@ pub async fn fetch_declared(
                 hint: Remove `lockfile = false` or set `lockfile = true`, or disable locked mode"
             );
         }
+        let policy = if unlocked.held_by_locked_mode() {
+            "locked"
+        } else {
+            "tool_config.locked"
+        };
         bail!(
-            "skill {} is not in the lockfile, and `locked` is on. Run `mise lock`{} to add it",
+            "skill {} is not in the lockfile, and `{policy}` is on. Run `mise lock`{} to add it",
             unlocked.name,
             if is_global_config(&unlocked.config) {
                 " --global"
@@ -525,7 +530,7 @@ fn record(config: &Config, declarations: &[Declaration]) {
         let Some(path) = declaration.maintained_lockfile(config) else {
             continue;
         };
-        if declaration.locked.is_some() || declaration.locked_by_config(config) {
+        if declaration.locked.is_some() || declaration.in_locked_root {
             continue;
         }
         if let Some(fetched) = declaration.fetched() {

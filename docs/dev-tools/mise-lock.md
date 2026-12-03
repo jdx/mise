@@ -402,9 +402,11 @@ node = "24"
 ```
 
 The policy covers the tools declared by every config in that root, such as
-`mise.toml` and `mise.local.toml`, each checked against its own lockfile. Tools
-inherited from the global config or a parent config root keep their own
-policy. The policy applies even when `locked_scopes` excludes its scope.
+`mise.toml` and `mise.local.toml`, each checked against its own lockfile. It
+covers the [declared
+skills](/dev-tools/packslip-resources.html#declared-skills) of those configs
+too. Tools inherited from the global config or a parent config root keep their
+own policy. The policy applies even when `locked_scopes` excludes its scope.
 
 As in locked mode, installing or running tools does not update that root's
 lockfiles: run `mise lock` to record new versions or platforms and prune

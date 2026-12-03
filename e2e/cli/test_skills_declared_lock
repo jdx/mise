@@ -58,6 +58,18 @@ cp mise.lock mise.lock.before
 assert_succeed "MISE_LOCKED=1 MISE_LOCKED_SCOPES=global mise install"
 assert_not_contains "MISE_LOCKED=1 MISE_LOCKED_SCOPES=global mise skills ls 2>&1" "is not installed"
 assert "diff mise.lock mise.lock.before"
+
+# A root that sets `tool_config.locked` takes skills only from its lockfile,
+# whatever `locked_scopes` leaves out.
+printf '\n[tool_config]\nlocked = true\n' >>mise.toml
+assert_fail "mise install" "is not in the lockfile"
+assert_fail "MISE_LOCKED=1 MISE_LOCKED_SCOPES=global mise install" "tool_config.locked"
+assert_contains "mise skills ls 2>&1" "it is not in mise.lock"
+assert "diff mise.lock mise.lock.before"
+assert_succeed "mise lock"
+assert_succeed "mise install"
+cp mise.lock.before mise.lock
+declare_skill "$sha"
 rm mise.lock.before
 
 # Neither safe mode nor experimental being off reads as the skill being removed.
