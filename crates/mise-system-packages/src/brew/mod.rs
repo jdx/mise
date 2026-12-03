@@ -279,6 +279,11 @@ impl BrewManager {
             .iter()
             .map(|rf| rf.formula.pkg_version())
             .collect::<Result<Vec<_>>>()?;
+        // what each formula's `opt` points to before the pour replaces it
+        let previous: Vec<_> = to_pour
+            .iter()
+            .map(|rf| pour::linked_version(&rf.formula.name))
+            .collect();
         // Keep one report for both phases so every concurrent transfer has
         // independent progress, then the same row advances through pouring.
         let reports = to_pour
@@ -440,6 +445,13 @@ impl BrewManager {
                 }
             }
         }
+        let poured: Vec<_> = to_pour
+            .iter()
+            .zip(previous)
+            .enumerate()
+            .filter(|(index, _)| completed.contains(index))
+            .map(|(_, (rf, previous))| (rf.formula.name.clone(), previous))
+            .collect();
         if let Some((failed, err)) = failure {
             for (index, pending) in reports.iter().enumerate() {
                 if index != failed && !completed.contains(&index) {
@@ -454,11 +466,16 @@ impl BrewManager {
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
                 )));
             }
+            maintenance::remove_superseded_kegs(&poured, &*reports[failed]);
             return Err(err);
         }
         mpr.footer_finish();
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
+        // only once every dependent is in place, and after ld.so has moved
+        if let Some(report) = reports.last() {
+            maintenance::remove_superseded_kegs(&poured, &**report);
+        }
         Ok(())
     }
 }
