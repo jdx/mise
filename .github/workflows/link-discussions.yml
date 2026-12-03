@@ -4,26 +4,53 @@ name: link-discussions
 # ones it fixes. See jdx/workflows for the workflow implementation.
 
 on:
-  # A merged pull request from a fork only gets a write token under
-  # pull_request_target, which the shared workflow needs to comment on and
-  # close discussions. It reads the pull request body through the API and
-  # never checks out or runs its code.
-  # jactionlint ignore=dangerous-triggers
-  pull_request_target:
-    types: [closed]
+  # GitHub blocks pull_request_target in public repositories by default, and
+  # pull_request only gets a read-only token when a fork pull request merges.
+  # The push that a merge makes to main can write discussions either way.
+  push:
+    branches: [main]
 
 concurrency:
-  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-caller-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions: {}
 
 jobs:
+  find-pull-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.find.outputs.number }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # GitHub can take a moment to associate a new commit with its pull
+        # request. A commit pushed without one leaves the number empty.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq "map(select(.merged_at and .merge_commit_sha == \"$GITHUB_SHA\" and .base.ref == \"$GITHUB_REF_NAME\")) | .[0].number // empty")
+            if [[ -n "$number" || "$attempt" == 5 ]]; then
+              break
+            fi
+            sleep 10
+          done
+          echo "Pull request: ${number:-none}"
+          echo "number=$number" >>"$GITHUB_OUTPUT"
+
   link-discussions:
-    if: github.event.pull_request.merged == true
+    needs: find-pull-request
+    if: needs.find-pull-request.outputs.number != ''
     permissions:
       contents: read
       issues: read
       pull-requests: read
       discussions: write
     uses: jdx/workflows/.github/workflows/link-discussions.yml@5209f775cc466a4df9d8a75b400a15632b11062c
+    with:
+      pr_number: ${{ fromJSON(needs.find-pull-request.outputs.number || '0') }}
