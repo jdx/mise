@@ -19,11 +19,13 @@ pub struct SkillDecl {
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted
     #[serde(default, deserialize_with = "deserialize_path")]
-    #[schemars(regex(pattern = r"^(?!.*(^|/)\.{0,2}(/|$))[^\\:]+$"))]
+    #[schemars(regex(pattern = r"^(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+$"))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
     #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
-    #[schemars(regex(pattern = r"^(?!-)(?!HEAD$)(?!.*(^|/)\.{0,2}(/|$))\S+$"))]
+    #[schemars(regex(
+        pattern = r"^(?!-)(?!HEAD$)(?!.*(^|/)\.{0,2}(/|$))[^\s\x00-\x1f\x7f-\x9f]+$"
+    ))]
     pub git_ref: Option<String>,
 }
 

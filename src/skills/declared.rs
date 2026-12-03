@@ -12,6 +12,7 @@ use itertools::Itertools;
 use mise_config::skills::SkillDecl;
 
 use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
+use crate::config::config_file::config_root::config_root;
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::file::{self, display_path};
@@ -173,6 +174,32 @@ impl Declaration {
         }
     }
 
+    /// Whether `ref` is a name that can move, and not a commit.
+    fn pins_a_name(&self) -> bool {
+        !self
+            .decl
+            .git_ref
+            .as_deref()
+            .is_some_and(github::is_full_commit_sha)
+    }
+
+    /// Remember what `ref` resolved to, for when no lockfile says. Of two runs
+    /// resolving at once the first to finish is kept, unless `replace` moves it.
+    fn remember(&self, commit: &str, replace: bool) -> Result<()> {
+        if !self.pins_a_name() {
+            return Ok(());
+        }
+        let resolution = self.resolution_file();
+        if let Some(parent) = resolution.parent() {
+            file::create_dir_all(parent)?;
+        }
+        let _lock = LockFile::new(&resolution).lock()?;
+        if replace || self.resolved_commit().is_none() {
+            file::write_atomic(&resolution, commit)?;
+        }
+        Ok(())
+    }
+
     fn lock_entry(&self, fetched: &Fetched) -> LockedSkill {
         LockedSkill {
             source: self.decl.source.clone(),
@@ -182,6 +209,15 @@ impl Declaration {
             checksum: fetched.checksum.clone(),
         }
     }
+}
+
+/// The files fetched are not the ones a lockfile names.
+#[derive(Debug, thiserror::Error)]
+#[error("the files at {commit} are {found}, and the lockfile says {expected}")]
+struct Mismatch {
+    commit: String,
+    found: String,
+    expected: String,
 }
 
 fn digest_file(skill_dir: &Path) -> PathBuf {
@@ -219,19 +255,25 @@ fn tree_digest(dir: &Path) -> Result<String> {
 }
 
 /// The `[skills]` entries of the files of `config_files` that `keep` accepts.
-/// Where two files declare a name, the one that ranks higher wins.
+/// Where two files declare a name, the one that ranks higher wins; with
+/// `by_project` each project of a monorepo has its own, as the lockfile they
+/// share pins each.
 fn collect(
     config: &Config,
     config_files: &ConfigMap,
+    by_project: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
-    let mut entries: IndexMap<String, (&PathBuf, SkillDecl)> = IndexMap::new();
+    let mut entries: IndexMap<(String, Option<PathBuf>), (&PathBuf, SkillDecl)> = IndexMap::new();
     for (path, cf) in config_files {
         if !keep(path) {
             continue;
         }
+        let project = by_project.then(|| config_root(path));
         for (name, decl) in cf.skills_config() {
-            entries.entry(name).or_insert((path, decl));
+            entries
+                .entry((name, project.clone()))
+                .or_insert((path, decl));
         }
     }
     if entries.is_empty() {
@@ -251,7 +293,7 @@ fn collect(
                 .as_deref()
                 .is_some_and(github::is_full_commit_sha)
         });
-        if let Some((name, _)) = unpinned {
+        if let Some(((name, _), _)) = unpinned {
             bail!(
                 "paranoid mode binds trust to content, so skill {name} needs `ref` set to a full commit SHA"
             );
@@ -259,12 +301,12 @@ fn collect(
     }
     Ok(entries
         .into_iter()
-        .map(|(name, (path, decl))| Declaration::new(config, path, name, decl))
+        .map(|((name, _), (path, decl))| Declaration::new(config, path, name, decl))
         .collect())
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
-    collect(config, &config.config_files, |path| match scope {
+    collect(config, &config.config_files, false, |path| match scope {
         SkillsScope::Active => true,
         SkillsScope::Project => !is_global_config(path),
         SkillsScope::Global => is_global_config(path),
@@ -355,17 +397,12 @@ pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<Decla
         )
         .await
         {
-            Ok(fetched) if expected.is_some_and(|e| e != fetched.checksum) => {
-                pr.finish_with_message("does not match mise.lock".into());
-                mismatched.push(format!(
-                    "{name}: the files at {} are {}, and the lockfile says {}",
-                    fetched.commit,
-                    fetched.checksum,
-                    expected.unwrap_or_default()
-                ));
-            }
             Ok(fetched) => {
                 pr.finish_with_message(format!("fetched {}", short(&fetched.commit)));
+            }
+            Err(err) if err.downcast_ref::<Mismatch>().is_some() => {
+                pr.finish_with_message("does not match mise.lock".into());
+                mismatched.push(format!("{name}: {err:#}"));
             }
             Err(err) => {
                 pr.finish_with_message("not fetched".into());
@@ -422,6 +459,13 @@ fn record(config: &Config, declarations: &[Declaration]) {
         let replaces = Settings::get().lockfile_auto_prune && !is_shared(config, path);
         let written = update_skills(path, |lockfile| {
             for (name, entry) in entries {
+                // another run may have pinned it since the declarations were read
+                let pinned = lockfile
+                    .locked_skill(name, &entry.source, &entry.path, entry.git_ref.as_deref())
+                    .is_some();
+                if pinned {
+                    continue;
+                }
                 // what the name was locked to before its declaration changed
                 if replaces {
                     lockfile.retain_skills(|n, _| n != name);
@@ -449,25 +493,34 @@ fn is_shared(config: &Config, path: &Path) -> bool {
 pub type LockTargets = IndexMap<PathBuf, Vec<PathBuf>>;
 
 /// What `mise lock` does for `[skills]` in one of its targets.
-struct Target<'a> {
-    lockfile: &'a Path,
+struct Target {
+    lockfile: PathBuf,
+    /// The skills this run locks.
     declarations: Vec<Declaration>,
-    /// Whether an entry for a name this run sees no declaration of belongs to
-    /// a sibling project of a monorepo.
-    shared: bool,
+    /// Every declaration that writes the lockfile, which for a monorepo's may
+    /// be more than the run locks.
+    writers: Vec<Declaration>,
 }
 
-impl Target<'_> {
+impl Target {
     /// Whether `entry`, locked for `name`, still has a declaration to answer.
     fn wants(&self, name: &str, entry: &LockedSkill) -> bool {
-        match self.declarations.iter().find(|d| d.name == name) {
-            Some(d) => entry.answers(&d.decl.source, &d.path(), d.decl.git_ref.as_deref()),
-            None => self.shared,
-        }
+        self.declarations
+            .iter()
+            .chain(&self.writers)
+            .filter(|d| d.name == name)
+            .any(|d| entry.answers(&d.decl.source, &d.path(), d.decl.git_ref.as_deref()))
+    }
+
+    /// The declarations to lock, the same one in two projects only once.
+    fn distinct(&self) -> impl Iterator<Item = &Declaration> {
+        self.declarations
+            .iter()
+            .unique_by(|d| (&d.name, &d.decl.source, d.path(), &d.decl.git_ref))
     }
 
     fn stale(&self) -> Result<BTreeSet<String>> {
-        Ok(Lockfile::read(self.lockfile)?
+        Ok(Lockfile::read(&self.lockfile)?
             .locked_skills()
             .filter(|(name, entry)| !self.wants(name, entry))
             .map(|(name, _)| name.to_string())
@@ -475,11 +528,11 @@ impl Target<'_> {
     }
 }
 
-fn targets<'a>(
+fn targets(
     config: &Config,
     config_files: &ConfigMap,
-    lockfiles: &'a LockTargets,
-) -> Result<Vec<Target<'a>>> {
+    lockfiles: &LockTargets,
+) -> Result<Vec<Target>> {
     // Safe mode and a missing `experimental` hide declarations, which must not
     // read as their removal.
     let settings = Settings::get();
@@ -488,52 +541,107 @@ fn targets<'a>(
     }
     let mut targets = vec![];
     for (lockfile, config_paths) in lockfiles {
-        let declarations = collect(config, config_files, |path| {
+        let shared = is_shared(config, lockfile);
+        let declarations = collect(config, config_files, shared, |path| {
             config_paths.iter().any(|p| p == path)
         })?;
+        let writers = if shared {
+            collect(config, config_files, true, |path| {
+                writes(config, path, lockfile)
+            })?
+        } else {
+            vec![]
+        };
         if declarations.is_empty()
             && !settings.experimental_enabled(&mise_config::experimental::SKILLS)
         {
             continue;
         }
         targets.push(Target {
-            lockfile,
+            lockfile: lockfile.clone(),
             declarations,
-            shared: is_shared(config, lockfile),
+            writers,
         });
     }
     Ok(targets)
 }
 
-/// Whether `mise lock` has a skill to lock in any of these lockfiles.
-pub fn declares_skills(
-    config: &Config,
-    config_files: &ConfigMap,
-    lockfiles: &LockTargets,
-) -> Result<bool> {
-    Ok(targets(config, config_files, lockfiles)?
-        .iter()
-        .any(|target| !target.declarations.is_empty()))
+/// Whether the config file at `path` pins its skills in `lockfile`.
+fn writes(config: &Config, path: &Path, lockfile: &Path) -> bool {
+    lockfile::lockfile_path_for_tool_source(config, &ToolSource::MiseToml(path.to_path_buf()))
+        .is_some_and(|(own, _)| lockfile::same_file_path(&own, lockfile))
 }
 
-/// Lock the declared skills of each target, fetching the ones with no entry,
-/// or all of them with `bump`.
+/// What `mise lock` will write for `[skills]`, with every skill it needs
+/// already fetched.
+#[derive(Default)]
+pub struct SkillLocks {
+    declares: bool,
+    writes: Vec<SkillWrite>,
+}
+
+struct SkillWrite {
+    target: Target,
+    /// The entries to write, by skill name.
+    fetched: Vec<(String, LockedSkill)>,
+    /// What `--bump` moved, to be remembered once it is locked.
+    bumped: Vec<(PathBuf, String)>,
+    prune: bool,
+}
+
+impl SkillLocks {
+    /// Whether there is a skill to lock at all.
+    pub fn declares(&self) -> bool {
+        self.declares
+    }
+
+    pub fn write(self) -> Result<()> {
+        for write in self.writes {
+            let SkillWrite {
+                target,
+                fetched,
+                bumped,
+                prune,
+            } = write;
+            update_skills(&target.lockfile, |lockfile| {
+                if prune {
+                    lockfile.retain_skills(|name, entry| target.wants(name, entry));
+                }
+                for (name, entry) in fetched {
+                    lockfile.lock_skill(&name, entry);
+                }
+            })?;
+            for (resolution, commit) in bumped {
+                file::write_atomic(resolution, commit)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fetch what locking the declared skills of each target takes: the ones with
+/// no entry, or all of them with `bump`. Nothing is written until
+/// [`SkillLocks::write`], so a skill that cannot be fetched leaves every
+/// lockfile as it was.
 pub async fn lock_declared(
     config: &Arc<Config>,
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
     bump: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<SkillLocks> {
     let prune = Settings::get().lockfile_auto_prune;
+    let mut locks = SkillLocks::default();
     for target in targets(config, config_files, lockfiles)? {
+        locks.declares |= !target.declarations.is_empty();
         let stale = if prune {
             target.stale()?
         } else {
             BTreeSet::new()
         };
-        let mut entries = vec![];
-        for declaration in &target.declarations {
+        let mut fetched = vec![];
+        let mut bumped = vec![];
+        for declaration in target.distinct() {
             if declaration.locked.is_some() && !bump {
                 continue;
             }
@@ -545,7 +653,7 @@ pub async fn lock_declared(
             if dry_run {
                 info!(
                     "would lock skill {name} in {}",
-                    display_path(target.lockfile)
+                    display_path(&target.lockfile)
                 );
                 continue;
             }
@@ -555,35 +663,36 @@ pub async fn lock_declared(
                 declaration.resolved_commit()
             };
             let pr = MultiProgressReport::get().add(&format!("skill {name}"));
-            let fetched = fetch(declaration, commit, None, pr.as_ref())
+            let skill = fetch(declaration, commit, None, pr.as_ref())
                 .await
                 .inspect_err(|_| pr.finish_with_message("not locked".into()))
                 .wrap_err_with(|| format!("could not lock skill {name}"))?;
-            pr.finish_with_message(format!("locked {}", short(&fetched.commit)));
-            entries.push((name.as_str(), declaration.lock_entry(&fetched)));
+            pr.finish_with_message(format!("locked {}", short(&skill.commit)));
+            if bump && declaration.pins_a_name() {
+                bumped.push((declaration.resolution_file(), skill.commit.clone()));
+            }
+            fetched.push((name.clone(), declaration.lock_entry(&skill)));
         }
         if dry_run {
             for name in &stale {
                 info!(
                     "would remove skill {name} from {}",
-                    display_path(target.lockfile)
+                    display_path(&target.lockfile)
                 );
             }
             continue;
         }
-        if entries.is_empty() && stale.is_empty() {
+        if fetched.is_empty() && stale.is_empty() {
             continue;
         }
-        update_skills(target.lockfile, |lockfile| {
-            if prune {
-                lockfile.retain_skills(|name, entry| target.wants(name, entry));
-            }
-            for (name, entry) in entries {
-                lockfile.lock_skill(name, entry);
-            }
-        })?;
+        locks.writes.push(SkillWrite {
+            target,
+            fetched,
+            bumped,
+            prune,
+        });
     }
-    Ok(())
+    Ok(locks)
 }
 
 /// What `mise lock --check` finds wrong with the locked skills.
@@ -594,8 +703,8 @@ pub fn check_declared(
 ) -> Result<Vec<String>> {
     let mut problems = vec![];
     for target in targets(config, config_files, lockfiles)? {
-        let lockfile = display_path(target.lockfile);
-        for declaration in &target.declarations {
+        let lockfile = display_path(&target.lockfile);
+        for declaration in target.distinct() {
             if declaration.locked.is_none() {
                 problems.push(format!(
                     "skill {} is not locked in {lockfile}",
@@ -652,7 +761,18 @@ async fn fetch(
                         staging.join("SKILL.md").is_file(),
                         "{path} in {repo} at {commit} holds no SKILL.md"
                     );
-                    tree_digest(&staging)
+                    let checksum = tree_digest(&staging)?;
+                    // checked here, so that refused files never reach a
+                    // directory a link may name
+                    if let Some(expected) = expected.filter(|e| *e != checksum) {
+                        return Err(Mismatch {
+                            commit: commit.clone(),
+                            found: checksum,
+                            expected: expected.to_string(),
+                        }
+                        .into());
+                    }
+                    Ok(checksum)
                 }
                 .await;
                 let (built, checksum) = match built {
@@ -672,18 +792,8 @@ async fn fetch(
     // Remembered only once the skill is there, so a branch that did not hold
     // it yet is asked again. A lockfile's commit says nothing about where the
     // branch is, so it is not remembered.
-    if resolves
-        && !declaration
-            .decl
-            .git_ref
-            .as_deref()
-            .is_some_and(github::is_full_commit_sha)
-    {
-        let resolution = declaration.resolution_file();
-        if let Some(parent) = resolution.parent() {
-            file::create_dir_all(parent)?;
-        }
-        file::write_atomic(&resolution, &commit)?;
+    if resolves {
+        declaration.remember(&commit, false)?;
     }
     Ok(fetched)
 }

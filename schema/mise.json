@@ -12038,12 +12038,12 @@
           "path": {
             "type": "string",
             "description": "the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted",
-            "pattern": "^(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:]+$"
+            "pattern": "^(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:\\x00-\\x1f\\x7f-\\x9f]+$"
           },
           "ref": {
             "type": "string",
             "description": "a branch, tag or commit; the repository's default branch when omitted",
-            "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))\\S+$"
+            "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))[^\\s\\x00-\\x1f\\x7f-\\x9f]+$"
           }
         },
         "required": ["source"]
