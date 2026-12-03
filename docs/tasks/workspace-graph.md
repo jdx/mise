@@ -347,6 +347,8 @@ included, gets these variables:
 
 ```mise-toml
 [tasks.test]
+outputs = [] # never skip the task as up to date
+cache = { enabled = false }
 run = '''
 if [ "${MISE_AFFECTED:-}" = 1 ]; then
   exec vitest run --changed="$MISE_AFFECTED_BASE"
@@ -368,12 +370,14 @@ A `mise run` that one of these tasks starts inherits the variables, and if it
 passes `--affected` it compares the same base and head by default.
 
 ::: warning
-[`sources`](/tasks/caching.html) and the artifact cache cannot tell that a
-script narrowed its work: a successful narrowed run counts as a full one, so a
-later full run can be skipped. Leave `sources` and the artifact cache off a task
-that narrows its work. Listing these variables in `cache.env` is not enough: it
-keys on a name such as `origin/main`, which stays the same when the commit it
-points to changes.
+mise cannot tell that a script narrowed its work: a successful narrowed run
+counts as a full one, so [`sources`](/tasks/caching.html) or the artifact cache
+can skip a later full run. Keep `outputs = []` and `cache = { enabled = false }`
+on a task that narrows its work. Leaving `sources` out is not enough, because
+[`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs)
+adds them to every task. Listing these variables in `cache.env` is not enough
+either: it keys on a name such as `origin/main`, which stays the same when the
+commit it points to changes.
 :::
 
 ### Files that select no project {#affected-ignore}
