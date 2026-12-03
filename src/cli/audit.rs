@@ -33,7 +33,9 @@ use crate::ui::table::MiseTable;
 /// `--monorepo` checks the monorepo root and every directory in
 /// `[monorepo].config_roots` in one run, each with the configs it would see if
 /// mise ran there. The table and `--json` list a tool version once however many
-/// of them ask for it, while SARIF has a result for each file that asks.
+/// of them ask for it, while SARIF has a result for each file that asks. A
+/// `[tool_alias]` that gives a tool another backend has to be the same in all
+/// of these directories and in the current one, or the audit fails.
 ///
 /// `--no-global` leaves out the tools that only global and system configs or
 /// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
@@ -123,14 +125,9 @@ impl Audit {
         let config = Config::get().await?;
         // One config per directory to audit.
         let configs = if self.monorepo {
-            config
-                .monorepo_config_hierarchies()
-                .await?
-                .into_iter()
-                .map(|files| config.with_config_files(files))
-                .collect()
+            config.monorepo_config_hierarchies().await?
         } else {
-            vec![config]
+            vec![config.clone()]
         };
         let scope = if self.no_global {
             ConfigScope::LocalOnly
@@ -145,12 +142,28 @@ impl Audit {
         let mut configured = HashSet::new();
         let mut items = vec![];
         let mut unresolved = IndexSet::new();
-        for config in &configs {
+        for dir_config in &configs {
             let ts = ToolsetBuilder::new()
                 .with_args(&self.tool)
                 .with_scope(scope)
-                .build(config)
+                .build(dir_config)
                 .await?;
+            // Which backend a tool name stands for is read from the config of
+            // the current directory, so a directory that disagrees would be
+            // checked as the wrong tool.
+            for ba in ts
+                .versions
+                .keys()
+                .filter(|ba| tool_set.is_empty() || tool_set.contains(*ba))
+            {
+                ensure!(
+                    dir_config.aliased_backend(&ba.short) == config.aliased_backend(&ba.short),
+                    "not checked: [tool_alias] gives {} another backend in some directories of the \
+                     monorepo. Define it in the monorepo root's config, or run `mise audit` in each \
+                     directory.",
+                    ba.short
+                );
+            }
             configured.extend(
                 ts.versions
                     .iter()
@@ -184,10 +197,15 @@ impl Audit {
             );
         }
         for t in &self.tool {
+            let hint = if self.monorepo {
+                String::new()
+            } else {
+                format!(" Pass {}@VERSION to check one.", t.ba)
+            };
             ensure!(
                 configured.contains(&t.ba),
-                "no version of {ba} is configured. Pass {ba}@VERSION to check one.",
-                ba = t.ba
+                "no version of {} is configured.{hint}",
+                t.ba
             );
         }
         let report = audit::scan(items).await?;

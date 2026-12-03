@@ -804,6 +804,11 @@ impl Config {
             .await
     }
 
+    /// The backend a `[tool_alias]` gives the tool `short`.
+    pub fn aliased_backend(&self, short: &str) -> Option<&str> {
+        self.all_aliases.get(short)?.backend.as_deref()
+    }
+
     fn has_tool_alias(&self, short: &str) -> bool {
         self.all_aliases
             .get(short)
@@ -1229,22 +1234,24 @@ impl Config {
         monorepo_config_root_dirs_for(&self.config_files, filenames)
     }
 
-    /// The config files in effect in the monorepo root and in each of
-    /// `[monorepo].config_roots`, one map per directory, as if mise ran there.
+    /// The config of the monorepo root and of each of `[monorepo].config_roots`,
+    /// with that directory's config files and aliases, as if mise ran there.
     /// Unlike [`Self::monorepo_union`], a request stays with the directory
     /// that sees it. The result does not depend on which directory of the
     /// monorepo mise runs in.
-    pub async fn monorepo_config_hierarchies(&self) -> Result<Vec<ConfigMap>> {
+    pub async fn monorepo_config_hierarchies(&self) -> Result<Vec<Arc<Self>>> {
         let idiomatic_filenames = load_idiomatic_filenames().await;
-        let config_filenames = idiomatic_filenames
-            .keys()
-            .chain(DEFAULT_CONFIG_FILENAMES.iter())
-            .cloned()
-            .collect_vec();
-        let roots = self.monorepo_config_root_dirs_with_filenames(&config_filenames)?;
+        // Every declared directory, whatever files it holds: which idiomatic
+        // version files count is up to each directory's own settings.
+        let roots = self.monorepo_config_root_dirs(None)?;
         let mut hierarchies = vec![];
         for dir in self.monorepo_root().into_iter().chain(roots).unique() {
-            hierarchies.push(load_config_hierarchy(&dir, &idiomatic_filenames).await?);
+            let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
+            let mut config = self.with_config_files(config_files);
+            let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+            own.aliases = load_aliases(&own.config_files)?;
+            own.all_aliases = own.load_all_aliases();
+            hierarchies.push(config);
         }
         Ok(hierarchies)
     }

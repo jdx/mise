@@ -1,6 +1,5 @@
 //! A [`Report`] as a SARIF 2.1.0 log, the format GitHub code scanning takes.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -32,9 +31,13 @@ pub fn log(report: &Report, root: &Path) -> Value {
     let mut notifications = vec![];
     let mut files = HashMap::new();
     let root = file::desymlink_path(root);
-    for finding in report.findings.iter().flat_map(per_source) {
-        let finding = &*finding;
-        let Some(path) = finding.source.path() else {
+    // One result for each source that asks for the finding's version.
+    let asked = report
+        .findings
+        .iter()
+        .flat_map(|f| askers(f).map(move |asker| (f, asker)));
+    for (finding, asker) in asked {
+        let Some(path) = asker.0.path() else {
             // A result needs a location, and code scanning rejects a whole
             // upload over one without.
             let text = format!("{} No file asks for this version.", message(finding));
@@ -45,7 +48,7 @@ pub fn log(report: &Report, root: &Path) -> Value {
         let text = files
             .entry(path.to_path_buf())
             .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
-        let line = source_line(finding, text);
+        let line = source_line(finding, asker, text);
         let rule = rules
             .entry(finding.id.clone())
             .or_insert_with(|| rule(finding));
@@ -101,19 +104,19 @@ pub fn log(report: &Report, root: &Path) -> Value {
     })
 }
 
-/// `finding` once for each source that asks for its version, so that each of
-/// them gets a result.
-fn per_source(finding: &Finding) -> impl Iterator<Item = Cow<'_, Finding>> {
-    let others = finding.also_asked_by.iter().map(|asked| {
-        Cow::Owned(Finding {
-            source: asked.source.clone(),
-            requested: asked.requested.clone(),
-            requested_version: asked.requested_version.clone(),
-            also_asked_by: vec![],
-            ..finding.clone()
-        })
-    });
-    std::iter::once(Cow::Borrowed(finding)).chain(others)
+/// A source that asks for a version, the tool as it names it and the version as
+/// it asks for it.
+type Asker<'a> = (&'a ToolSource, &'a BackendArg, &'a str);
+
+fn askers(finding: &Finding) -> impl Iterator<Item = Asker<'_>> {
+    let first = (
+        &finding.source,
+        &*finding.requested,
+        finding.requested_version.as_str(),
+    );
+    let others = finding.also_asked_by.iter();
+    std::iter::once(first)
+        .chain(others.map(|a| (&a.source, &*a.requested, a.requested_version.as_str())))
 }
 
 fn notification(level: &str, text: String) -> Value {
@@ -198,11 +201,10 @@ fn artifact_location(path: &Path, root: &Path) -> Value {
     }
 }
 
-/// The line, counted from 1, of the file `text` where the finding's source
-/// asks for its tool. The first line when there is no telling.
-fn source_line(finding: &Finding, text: &str) -> usize {
-    let tool = &*finding.requested;
-    let line = match &finding.source {
+/// The line, counted from 1, of the file `text` where the asker asks for the
+/// finding's tool. The first line when there is no telling.
+fn source_line(finding: &Finding, (source, tool, requested_version): Asker, text: &str) -> usize {
+    let line = match source {
         ToolSource::MiseToml(_) => mise_toml_line(text, tool),
         ToolSource::MiseTomlDaemon(_) => daemon_line(text, tool),
         ToolSource::ToolVersions(_) => text.lines().position(|line| {
@@ -218,7 +220,7 @@ fn source_line(finding: &Finding, text: &str) -> usize {
             go_directive_line(text)
         }
         ToolSource::IdiomaticVersionFile(_) => {
-            idiomatic_line(text, &[&finding.requested_version, &finding.version])
+            idiomatic_line(text, &[requested_version, &finding.version])
         }
         _ => None,
     };
@@ -328,7 +330,10 @@ mod tests {
     }
 
     fn line(source: ToolSource, text: &str, tool: &str) -> usize {
-        source_line(&finding("X", tool, source), text)
+        {
+            let finding = finding("X", tool, source);
+            source_line(&finding, askers(&finding).next().unwrap(), text)
+        }
     }
 
     #[test]

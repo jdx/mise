@@ -492,7 +492,9 @@ vector and its base score.
 `--monorepo` checks the monorepo root and every directory in
 `[monorepo].config_roots` in one run, each with the configs it would see if
 mise ran there. The table and `--json` list a tool version once however many
-of them ask for it, while SARIF has a result for each file that asks.
+of them ask for it, while SARIF has a result for each file that asks. A
+`[tool_alias]` that gives a tool another backend has to be the same in all
+of these directories and in the current one, or the audit fails.
 
 `--no-global` leaves out the tools that only global and system configs or
 `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
