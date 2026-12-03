@@ -1,5 +1,6 @@
 use crate::cmd::cmd;
 use crate::config::{Config, Settings, SettingsExt, config_file};
+use crate::env_diff::EnvMap;
 use crate::shell::Shell;
 use crate::toolset::{ResolveOptions, ToolVersion, Toolset};
 use crate::{dirs, hook_env};
@@ -361,13 +362,7 @@ pub async fn run_uninstall_hooks(
     let ts = if dry_run {
         Toolset::default()
     } else {
-        match toolset_for_uninstall_hooks(config).await {
-            Ok(ts) => ts,
-            Err(err) => {
-                warn!("failed to resolve tools for {hook} hooks: {err:#}");
-                return;
-            }
-        }
+        toolset_for_uninstall_hooks(config).await
     };
     run_one_hook_with_context(
         config,
@@ -381,20 +376,26 @@ pub async fn run_uninstall_hooks(
     .await;
 }
 
-/// The environment of an uninstall hook. Resolved here rather than through `get_toolset`,
-/// which caches on the config a toolset that would still list the versions being removed,
-/// and offline, since removing a tool should not wait on version lookups.
-async fn toolset_for_uninstall_hooks(config: &Arc<Config>) -> Result<Toolset> {
-    let mut ts = Toolset::from(config.get_tool_request_set().await?.clone());
-    ts.resolve_with_opts(
-        config,
-        &ResolveOptions {
-            offline: true,
-            ..ResolveOptions::without_lockfile_warnings()
-        },
-    )
-    .await?;
-    Ok(ts)
+/// The tools of an uninstall hook's environment. Resolved here rather than through
+/// `get_toolset`, which caches on the config a toolset that would still list the versions
+/// being removed, and offline, since removing a tool should not wait on version lookups.
+/// A failure costs the hook some of its environment, never its run.
+async fn toolset_for_uninstall_hooks(config: &Arc<Config>) -> Toolset {
+    let mut ts = match config.get_tool_request_set().await {
+        Ok(requests) => Toolset::from(requests.clone()),
+        Err(err) => {
+            warn!("failed to load tools for uninstall hooks: {err:#}");
+            return Toolset::default();
+        }
+    };
+    let opts = ResolveOptions {
+        offline: true,
+        ..ResolveOptions::without_lockfile_warnings()
+    };
+    if let Err(err) = ts.resolve_with_opts(config, &opts).await {
+        warn!("failed to resolve tools for uninstall hooks: {err:#}");
+    }
+    ts
 }
 
 /// Run a hook with optional context about the tools being installed or removed
@@ -694,6 +695,25 @@ fn matches_shell(hook: &Hook, shell_name: &str) -> bool {
     }
 }
 
+/// The environment a hook starts from, before its own `MISE_*` variables.
+async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
+    match hook {
+        // Preinstall hooks skip `tools=true` env directives since the tools
+        // providing those env vars aren't installed yet (fixes #6162)
+        Hooks::Preinstall => ts.full_env_without_tools(config).await,
+        // Those directives can also need a version being removed. The cleanup must still
+        // run, since there is no second chance at it.
+        Hooks::Preuninstall | Hooks::Postuninstall => match ts.full_env(config).await {
+            Ok(env) => Ok(env),
+            Err(err) => {
+                warn!("running {hook} hook without `tools = true` env: {err:#}");
+                ts.full_env_without_tools(config).await
+            }
+        },
+        _ => ts.full_env(config).await,
+    }
+}
+
 async fn execute(
     config: &Arc<Config>,
     ts: &Toolset,
@@ -737,13 +757,7 @@ async fn execute(
         .unwrap_or(Settings::get().default_inline_shell()?);
     Settings::get().maybe_no_profile(&mut shell);
 
-    // Preinstall hooks skip `tools=true` env directives since the tools
-    // providing those env vars aren't installed yet (fixes #6162)
-    let mut env = if hook.hook == Hooks::Preinstall {
-        ts.full_env_without_tools(config).await?
-    } else {
-        ts.full_env(config).await?
-    };
+    let mut env = base_hook_env(config, ts, hook.hook).await?;
 
     // `run` was rendered once, when the hook was loaded from its config file.
     // Do not render it again: what that pass substituted (cwd, env values,
@@ -868,11 +882,7 @@ async fn execute_task(
     } = roots;
     let mise_bin = crate::shims::running_mise_bin();
 
-    let mut env = if hook.hook == Hooks::Preinstall {
-        ts.full_env_without_tools(config).await?
-    } else {
-        ts.full_env(config).await?
-    };
+    let mut env = base_hook_env(config, ts, hook.hook).await?;
     if let Some(cwd) = dirs::CWD.as_ref() {
         env.insert(
             "MISE_ORIGINAL_CWD".to_string(),

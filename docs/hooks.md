@@ -255,13 +255,18 @@ Removing a tool from a config file while its version stays installed does not
 run them. Neither does a reinstall such as `mise install --force`, nor
 `mise plugins uninstall --purge`.
 
-Each hook runs once per command, with every version being removed in
-[`MISE_UNINSTALLED_TOOLS`](#mise-uninstalled-tools). A removal can happen from
+Each hook runs once for a batch of removals, with every version in the batch in
+[`MISE_UNINSTALLED_TOOLS`](#mise-uninstalled-tools). A command that first
+removes versions whose `upgrade.prune_after` has passed runs a separate pair of
+hooks for those. A removal can happen from
 any directory, so put cleanup that must always run in the global config: as with
 install hooks, a project's uninstall hooks run only when the current directory
 is inside that project. They also run in the project root.
 
 A failing `preuninstall` hook prints a warning and does not stop the removal.
+If an [`[env]`](/environments/#lazy-eval) entry with `tools = true` fails, for
+example because it needs a removed tool, these hooks warn and run without those
+entries.
 When a removal fails, `postuninstall` still runs for the versions removed before
 it. As a task, these hooks run without installing the task's missing tools.
 `--dry-run` prints the hooks it would run.

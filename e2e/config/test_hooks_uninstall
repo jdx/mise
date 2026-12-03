@@ -57,6 +57,22 @@ assert_succeed "mise install dummy@1.0.0"
 assert_contains "mise upgrade --prune --dry-run dummy 2>&1" "Would run postuninstall hook"
 assert_contains "mise upgrade --prune dummy 2>&1" 'TASK [{"name":"dummy","version":"1.0.0"'
 
+# a `tools = true` env entry that needs the removed version does not stop the cleanup
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1.0.0"
+
+[env]
+NEEDS_DUMMY = { value = "{{ exec(command='test -d $MISE_DATA_DIR/installs/dummy/1.0.0') }}", tools = true }
+
+[hooks]
+postuninstall = 'echo "CLEANUP $MISE_UNINSTALLED_TOOLS"'
+EOF
+assert_succeed "mise install"
+mise uninstall dummy@1.0.0 >cleanup.log 2>&1
+assert_contains "cat cleanup.log" 'CLEANUP [{"name":"dummy","version":"1.0.0"'
+assert_contains "cat cleanup.log" "running Postuninstall hook without"
+
 # deferred pruning runs the hooks from whichever command removes the version
 cat <<'EOF' >mise.toml
 [tools]
