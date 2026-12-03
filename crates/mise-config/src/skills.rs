@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer};
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo`
     #[serde(deserialize_with = "deserialize_source")]
-    #[schemars(regex(pattern = r"^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))]
+    #[schemars(regex(pattern = r"^github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$"))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted
     #[serde(default, deserialize_with = "deserialize_path")]
@@ -47,9 +47,24 @@ impl SkillDecl {
 
 const GITHUB_PREFIX: &str = "github:";
 
+/// The names of [`is_skill_name`], for the schema.
+pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
+
+/// A device name Windows keeps for itself, with or without an extension.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+}
+
 /// A name that is safe as one file name in a skills directory on every platform.
 fn is_skill_name(name: &str) -> bool {
     !name.is_empty()
+        && !is_windows_device(name)
         && !name.starts_with('.')
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -162,6 +177,14 @@ mod tests {
     }
 
     #[test]
+    fn names_close_to_a_device_are_skills() {
+        for name in ["console", "com10", "com", "a.con"] {
+            let body = format!("[skills.\"{name}\"]\nsource = \"github:o/r\"\n");
+            assert!(parse(&body).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     fn values_that_would_escape_are_refused() {
         for body in [
             "[skills.web]\nsource = \"o/r\"\n",
@@ -179,6 +202,9 @@ mod tests {
             "[skills.\".hidden\"]\nsource = \"github:o/r\"\n",
             "[skills.\"web?\"]\nsource = \"github:o/r\"\n",
             "[skills.\"web.\"]\nsource = \"github:o/r\"\n",
+            "[skills.CON]\nsource = \"github:o/r\"\n",
+            "[skills.\"aux.md\"]\nsource = \"github:o/r\"\n",
+            "[skills.lpt1]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
         ] {
             assert!(parse(body).is_err(), "{body}");
