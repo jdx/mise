@@ -1,7 +1,7 @@
 //! The skills `[skills]` declares: where mise keeps them, fetching them, and
 //! listing them beside the ones tools ship.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Result, bail, ensure};
@@ -222,7 +222,7 @@ async fn fetch(declaration: &Declaration, pr: &dyn SingleReport) -> Result<Strin
     };
     let dest = declaration.skill_dir(&commit);
     {
-        let _lock = LockFile::new(&dest).lock()?;
+        let _lock = store_lock(&dest).lock()?;
         if !dest.join("SKILL.md").is_file() {
             // Built beside its final place and moved there whole, so a
             // half-fetched skill never passes for a finished one.
@@ -246,13 +246,34 @@ async fn fetch(declaration: &Declaration, pr: &dyn SingleReport) -> Result<Strin
         file::create_dir_all(parent)?;
     }
     // Of two runs resolving at once, the first to finish is the one kept.
-    let _lock = LockFile::new(&resolution).lock()?;
+    let _lock = store_lock(&resolution).lock()?;
     if declaration.known_commit().is_none() {
         file::write_atomic(&resolution, &commit)?;
     }
     Ok(commit)
 }
 
+/// The lock on `path` in the store, kept beside it: runs that share the data
+/// directory need not share a cache directory.
+fn store_lock(path: &Path) -> LockFile {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    LockFile::at(&path.with_file_name(format!(".{name}.lock")))
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_store_is_locked_beside_what_it_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = dir.path().join("refs");
+        let _held = store_lock(&refs.join("0123")).lock().unwrap();
+        let beside = refs.join(".0123.lock");
+        assert!(LockFile::at(&beside).try_lock().unwrap().is_none());
+    }
 }
