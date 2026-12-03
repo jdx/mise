@@ -880,8 +880,9 @@ impl ToolVersion {
         if self.locked {
             return self.install_path();
         }
-        // Inside a Windows app package each trip through a link under
-        // `%LOCALAPPDATA%` leaks kernel memory, so name the installation itself.
+        // In a Windows app package's process tree each trip through a link
+        // under `%LOCALAPPDATA%` leaks kernel memory, and mise cannot tell that
+        // it is in one, so name the installation itself there.
         if mise_util::windows_package::links_leak_under(self.ba().installs_path()) {
             return self.install_path();
         }

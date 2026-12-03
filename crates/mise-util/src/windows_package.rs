@@ -1,41 +1,28 @@
 //! Windows app packages (MSIX).
 //!
 //! In the process tree of a packaged app, `bindflt.sys` virtualizes `%LOCALAPPDATA%` and leaks
-//! kernel pool each time a path there goes through a junction or symlink. The memory is only
-//! returned by a reboot (<https://github.com/jdx/mise/issues/16387>).
+//! kernel pool each time a path there goes through a junction or symlink, or opens one. The memory
+//! is only returned by a reboot (<https://github.com/jdx/mise/issues/16387>).
+//!
+//! A process cannot tell whether it is affected. Package identity does not show it: the Claude
+//! desktop app starts commands with Node's `child_process.spawn`, whose children have no package
+//! identity but sit in a job object, and they leak like a process inside the package. So mise
+//! stays off links under `%LOCALAPPDATA%` wherever it runs on Windows.
 
 use std::path::Path;
 
-/// Whether this process should keep from going through links under `dir`: it runs inside an app
-/// package and `dir` is in `%LOCALAPPDATA%`. Always false off Windows.
+/// Whether this process should keep from going through links under `dir`: on Windows, whenever
+/// `dir` is in `%LOCALAPPDATA%`. Always false off Windows.
 pub fn links_leak_under(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        in_package() && is_below(dir, &crate::env::LOCAL_APPDATA)
+        is_below(dir, &crate::env::LOCAL_APPDATA)
     }
     #[cfg(not(windows))]
     {
         let _ = dir;
         false
     }
-}
-
-/// Whether the process has a package identity, which the processes a packaged desktop app starts
-/// inherit unless they leave the package.
-#[cfg(windows)]
-fn in_package() -> bool {
-    use std::sync::LazyLock;
-    use windows_sys::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
-    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-
-    static IN_PACKAGE: LazyLock<bool> = LazyLock::new(|| {
-        let mut len = 0;
-        // SAFETY: with a length of zero nothing is written to the null buffer; the call only
-        // reports the length a package name needs, or that there is no package.
-        let status = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
-        status != APPMODEL_ERROR_NO_PACKAGE
-    });
-    *IN_PACKAGE
 }
 
 /// Whether `path` is `root` or inside it, comparing Windows spellings: either separator, any case,
