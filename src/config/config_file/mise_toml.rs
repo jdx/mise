@@ -21,6 +21,7 @@ use toml_edit::{
 
 use crate::args::BackendArg;
 use crate::backend::unalias_backend;
+use crate::config::EnvResults;
 use crate::config::config_file::config_root;
 use crate::config::config_file::{
     ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, config_trust_root,
@@ -809,6 +810,8 @@ pub struct MiseToml {
     context: TeraContext,
     /// See [`ConfigFile::set_template_vars`].
     template_vars: std::sync::OnceLock<IndexMap<String, String>>,
+    /// See [`ConfigFile::set_template_env`].
+    template_env: std::sync::OnceLock<EnvResults>,
     path: PathBuf,
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
@@ -1810,9 +1813,17 @@ impl MiseToml {
     /// The context a tool's version and options are rendered with.
     fn tool_template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        if let Some(config) = Config::maybe_get()
-            && let Some(env_results) = config.env_results_cached()
-        {
+        // A file that sees another directory's config takes that directory's
+        // env, never the current one's.
+        let current = Config::maybe_get();
+        let env_results = if self.template_vars.get().is_some() {
+            self.template_env.get()
+        } else {
+            current
+                .as_ref()
+                .and_then(|config| config.env_results_cached())
+        };
+        if let Some(env_results) = env_results {
             let mut env_vars: EnvMap =
                 if let Some(existing_env) = context.get("env").and_then(|v| v.as_map()) {
                     existing_env
@@ -2740,6 +2751,10 @@ impl ConfigFile for MiseToml {
         let _ = self.template_vars.set(vars.clone());
     }
 
+    fn set_template_env(&self, env: &EnvResults) {
+        let _ = self.template_env.set(env.clone());
+    }
+
     fn loaded_hash(&self) -> Option<String> {
         (!self.loaded_hash.is_empty()).then(|| self.loaded_hash.clone())
     }
@@ -3496,6 +3511,7 @@ impl Clone for MiseToml {
     fn clone(&self) -> Self {
         Self {
             template_vars: self.template_vars.clone(),
+            template_env: self.template_env.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),
             context: self.context.clone(),

@@ -1235,7 +1235,7 @@ impl Config {
     }
 
     /// The config of the monorepo root and of each of `[monorepo].config_roots`,
-    /// with that directory's config files, vars and aliases.
+    /// with that directory's config files, vars, env and aliases.
     /// Unlike [`Self::monorepo_union`], a request stays with the directory
     /// that sees it. The result does not depend on which directory of the
     /// monorepo mise runs in.
@@ -1267,6 +1267,10 @@ impl Config {
             own.vars = vars;
             own.aliases = load_aliases(&own.config_files)?;
             own.all_aliases = own.load_all_aliases();
+            let env = config.env_results().await?;
+            for cf in config.config_files.values() {
+                cf.set_template_env(env);
+            }
             hierarchies.push(config);
         }
         Ok(hierarchies)
