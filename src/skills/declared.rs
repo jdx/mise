@@ -9,12 +9,15 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr, bail, ensure};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
 use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
+use crate::args::BackendArg;
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::file::{self, display_path};
+use crate::install_before::resolve_before_date_for_tool;
 use crate::lock_file::LockFile;
 use crate::lockfile::skills::{LockedSkill, update_skills};
 use crate::lockfile::{self, Lockfile};
@@ -173,6 +176,62 @@ impl Declaration {
         }
     }
 
+    /// Whether a `ref` names one commit for good.
+    fn pinned_by_ref(&self) -> bool {
+        self.decl
+            .git_ref
+            .as_deref()
+            .is_some_and(github::is_full_commit_sha)
+    }
+
+    /// The lockfile that commands other than `mise lock` keep this skill in:
+    /// an existing one, or a project's that `lockfile = true` asks for.
+    fn maintained_lockfile(&self, config: &Config) -> Option<&Path> {
+        let path = self.lockfile.as_deref()?;
+        let maintained =
+            path.exists() || config.lockfile_creation_enabled() && !is_global_config(&self.config);
+        maintained.then_some(path)
+    }
+
+    fn locked_by_config(&self, config: &Config) -> bool {
+        lockfile::locked_by_tool_config(&config.config_files, std::slice::from_ref(&self.config))
+    }
+
+    /// The commit `ref` names now, held back by `minimum_release_age` as a
+    /// tool's versions are: `cutoff` is the command line's, and `keep` the
+    /// commit in use, which a cutoff never moves back past.
+    async fn resolve(
+        &self,
+        cutoff: Option<Timestamp>,
+        keep: Option<&str>,
+        pr: Option<&dyn SingleReport>,
+    ) -> Result<String> {
+        let git_ref = self.decl.git_ref.as_deref().unwrap_or("HEAD");
+        if let Some(pr) = pr {
+            pr.set_message(format!("resolve {git_ref}"));
+        }
+        let source = BackendArg::from(self.decl.source.as_str());
+        match resolve_before_date_for_tool(&source, cutoff, None)? {
+            Some(cutoff) => {
+                github::resolve_commit_before(self.decl.repo(), git_ref, cutoff, keep).await
+            }
+            None => github::resolve_commit(self.decl.repo(), git_ref).await,
+        }
+    }
+
+    /// Remember what `ref` resolved to, for when no lockfile says.
+    fn remember(&self, commit: &str) -> Result<()> {
+        if self.pinned_by_ref() {
+            return Ok(());
+        }
+        let resolution = self.resolution_file();
+        if let Some(parent) = resolution.parent() {
+            file::create_dir_all(parent)?;
+        }
+        file::write_atomic(&resolution, commit)?;
+        Ok(())
+    }
+
     fn lock_entry(&self, fetched: &Fetched) -> LockedSkill {
         LockedSkill {
             source: self.decl.source.clone(),
@@ -271,6 +330,17 @@ fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>>
     })
 }
 
+/// Every declaration `scope` has a link for. A project and the global config
+/// may declare one name, and each links its own.
+fn every_declaration(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
+    if scope != SkillsScope::Active {
+        return declarations(config, scope);
+    }
+    let mut wanted = declarations(config, SkillsScope::Project)?;
+    wanted.extend(declarations(config, SkillsScope::Global)?);
+    Ok(wanted)
+}
+
 /// The declared skills in `scope`: the fetched ones, and the ones still to be
 /// fetched.
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
@@ -311,11 +381,12 @@ pub struct DeclaredFetch {
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and left for the next run; one that is not what a lockfile says
 /// is an error.
-pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<DeclaredFetch> {
-    // A project and the global config may declare one name, and each links its own.
-    let mut wanted = declarations(config, SkillsScope::Project)?;
-    wanted.extend(declarations(config, SkillsScope::Global)?);
-    let declarations = wanted;
+pub async fn fetch_declared(
+    config: &Arc<Config>,
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredFetch> {
+    let declarations = every_declaration(config, SkillsScope::Active)?;
     let mut outcome = DeclaredFetch {
         declared: !declarations.is_empty(),
         pending: false,
@@ -350,6 +421,7 @@ pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<Decla
         match fetch(
             declaration,
             declaration.known_commit(),
+            cutoff,
             expected,
             pr.as_ref(),
         )
@@ -397,18 +469,10 @@ fn record(config: &Config, declarations: &[Declaration]) {
     }
     let mut additions: IndexMap<&Path, Vec<(&str, LockedSkill)>> = IndexMap::new();
     for declaration in declarations {
-        let Some(path) = &declaration.lockfile else {
+        let Some(path) = declaration.maintained_lockfile(config) else {
             continue;
         };
-        let maintained = path.exists()
-            || config.lockfile_creation_enabled() && !is_global_config(&declaration.config);
-        if declaration.locked.is_some()
-            || !maintained
-            || lockfile::locked_by_tool_config(
-                &config.config_files,
-                std::slice::from_ref(&declaration.config),
-            )
-        {
+        if declaration.locked.is_some() || declaration.locked_by_config(config) {
             continue;
         }
         if let Some(fetched) = declaration.fetched() {
@@ -419,20 +483,133 @@ fn record(config: &Config, declarations: &[Declaration]) {
         }
     }
     for (path, entries) in additions {
-        let replaces = Settings::get().lockfile_auto_prune && !is_shared(config, path);
-        let written = update_skills(path, |lockfile| {
-            for (name, entry) in entries {
-                // what the name was locked to before its declaration changed
-                if replaces {
-                    lockfile.retain_skills(|n, _| n != name);
-                }
-                lockfile.lock_skill(name, entry);
-            }
-        });
-        if let Err(err) = written {
+        if let Err(err) = write_entries(config, path, entries) {
             warn!("could not lock skills in {}: {err:#}", display_path(path));
         }
     }
+}
+
+/// Put `entries` into the lockfile at `path`, dropping what their names were
+/// locked to before.
+fn write_entries(config: &Config, path: &Path, entries: Vec<(&str, LockedSkill)>) -> Result<bool> {
+    let replaces = Settings::get().lockfile_auto_prune && !is_shared(config, path);
+    update_skills(path, |lockfile| {
+        for (name, entry) in entries {
+            if replaces {
+                lockfile.retain_skills(|n, _| n != name);
+            }
+            lockfile.lock_skill(name, entry);
+        }
+    })
+}
+
+/// What [`upgrade_declared`] did, or would do.
+#[derive(Debug, Default)]
+pub struct DeclaredUpgrade {
+    /// How many skills `[skills]` declares in the scope.
+    pub declared: usize,
+    /// The skills that moved to another commit, or would.
+    pub upgraded: usize,
+    /// The skills that could not be moved, each already reported.
+    pub failed: Vec<String>,
+}
+
+/// Move the declared skills in `scope`, or the ones in `names`, to the commit
+/// their `ref` names now, in the store and in their lockfiles.
+pub async fn upgrade_declared(
+    config: &Arc<Config>,
+    scope: SkillsScope,
+    names: &[String],
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<DeclaredUpgrade> {
+    let mut declarations = every_declaration(config, scope)?;
+    if let Some(unknown) = names
+        .iter()
+        .find(|name| !declarations.iter().any(|d| &d.name == *name))
+    {
+        bail!("no skill {unknown} is declared in [skills]");
+    }
+    if !names.is_empty() {
+        declarations.retain(|d| names.contains(&d.name));
+    }
+    let mut outcome = DeclaredUpgrade {
+        declared: declarations.len(),
+        ..Default::default()
+    };
+    if declarations.is_empty() {
+        return Ok(outcome);
+    }
+    let settings = Settings::get();
+    if !settings.skills.fetch {
+        warn!("skills.fetch is off, so declared skills are not upgraded");
+        return Ok(outcome);
+    }
+    if settings.locked {
+        warn!("`locked` is on, so declared skills stay at their locked commits");
+        return Ok(outcome);
+    }
+    for declaration in &declarations {
+        // nothing to move to
+        if declaration.pinned_by_ref() {
+            continue;
+        }
+        let name = &declaration.name;
+        match upgrade(config, declaration, cutoff, dry_run).await {
+            Ok(true) => outcome.upgraded += 1,
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    "could not upgrade skill {name} from {}: {err:#}",
+                    declaration.decl.source
+                );
+                outcome.failed.push(name.clone());
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Move one skill, returning whether it moved, or would.
+async fn upgrade(
+    config: &Config,
+    declaration: &Declaration,
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<bool> {
+    let name = &declaration.name;
+    let current = declaration.known_commit();
+    let commit = declaration
+        .resolve(cutoff, current.as_deref(), None)
+        .await?;
+    if current.as_deref() == Some(commit.as_str()) {
+        return Ok(false);
+    }
+    if declaration.locked.is_some() && declaration.locked_by_config(config) {
+        warn!("skill {name} is locked by its config file's tool settings, so it is not upgraded");
+        return Ok(false);
+    }
+    let change = format!(
+        "{}..{}",
+        current.as_deref().map_or("none", short),
+        short(&commit)
+    );
+    if dry_run {
+        miseprintln!("Would upgrade skill {name} {change}");
+        return Ok(true);
+    }
+    let pr = MultiProgressReport::get().add(&format!("skill {name}"));
+    let fetched = fetch(declaration, Some(commit), None, None, pr.as_ref())
+        .await
+        .inspect_err(|_| pr.finish_with_message("not upgraded".into()))?;
+    declaration.remember(&fetched.commit)?;
+    if !declaration.locked_by_config(config)
+        && let Some(path) = declaration.maintained_lockfile(config)
+    {
+        write_entries(config, path, vec![(name, declaration.lock_entry(&fetched))])?;
+    }
+    pr.finish_with_message(format!("upgraded {change}"));
+    Ok(true)
 }
 
 /// Whether the subprojects of a monorepo all write the lockfile at `path`, so
@@ -523,6 +700,7 @@ pub async fn lock_declared(
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
     bump: bool,
+    cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<()> {
     let prune = Settings::get().lockfile_auto_prune;
@@ -549,16 +727,26 @@ pub async fn lock_declared(
                 );
                 continue;
             }
-            let commit = if bump {
-                None
-            } else {
-                declaration.resolved_commit()
-            };
             let pr = MultiProgressReport::get().add(&format!("skill {name}"));
-            let fetched = fetch(declaration, commit, None, pr.as_ref())
-                .await
-                .inspect_err(|_| pr.finish_with_message("not locked".into()))
-                .wrap_err_with(|| format!("could not lock skill {name}"))?;
+            let fetched = async {
+                let commit = if bump {
+                    let current = declaration.known_commit();
+                    let commit = declaration
+                        .resolve(cutoff, current.as_deref(), Some(pr.as_ref()))
+                        .await?;
+                    Some(commit)
+                } else {
+                    declaration.resolved_commit()
+                };
+                let fetched = fetch(declaration, commit, cutoff, None, pr.as_ref()).await?;
+                if bump {
+                    declaration.remember(&fetched.commit)?;
+                }
+                Ok::<_, eyre::Report>(fetched)
+            }
+            .await
+            .inspect_err(|_| pr.finish_with_message("not locked".into()))
+            .wrap_err_with(|| format!("could not lock skill {name}"))?;
             pr.finish_with_message(format!("locked {}", short(&fetched.commit)));
             entries.push((name.as_str(), declaration.lock_entry(&fetched)));
         }
@@ -620,6 +808,7 @@ pub fn check_declared(
 async fn fetch(
     declaration: &Declaration,
     commit: Option<String>,
+    cutoff: Option<Timestamp>,
     expected: Option<&str>,
     pr: &dyn SingleReport,
 ) -> Result<Fetched> {
@@ -628,11 +817,7 @@ async fn fetch(
     let resolves = commit.is_none();
     let commit = match commit {
         Some(commit) => commit,
-        None => {
-            let git_ref = declaration.decl.git_ref.as_deref().unwrap_or("HEAD");
-            pr.set_message(format!("resolve {git_ref}"));
-            github::resolve_commit(repo, git_ref).await?
-        }
+        None => declaration.resolve(cutoff, None, Some(pr)).await?,
     };
     let dest = declaration.skill_dir(&commit);
     let fetched = {
@@ -672,18 +857,8 @@ async fn fetch(
     // Remembered only once the skill is there, so a branch that did not hold
     // it yet is asked again. A lockfile's commit says nothing about where the
     // branch is, so it is not remembered.
-    if resolves
-        && !declaration
-            .decl
-            .git_ref
-            .as_deref()
-            .is_some_and(github::is_full_commit_sha)
-    {
-        let resolution = declaration.resolution_file();
-        if let Some(parent) = resolution.parent() {
-            file::create_dir_all(parent)?;
-        }
-        file::write_atomic(&resolution, &commit)?;
+    if resolves {
+        declaration.remember(&commit)?;
     }
     Ok(fetched)
 }

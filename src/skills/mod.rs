@@ -16,7 +16,8 @@ use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
 pub use declared::{
-    DeclaredFetch, LockTargets, check_declared, declares_skills, fetch_declared, lock_declared,
+    DeclaredFetch, DeclaredUpgrade, LockTargets, check_declared, declares_skills, fetch_declared,
+    lock_declared, upgrade_declared,
 };
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
@@ -290,7 +291,7 @@ pub async fn auto_sync_skills(config: &Arc<Config>) {
 
 /// Which tools a sync links the skills of.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SkillsScope {
+pub enum SkillsScope {
     /// Every tool active in the directory, global ones included.
     Active,
     /// Only the tools a project config file selects.

@@ -15,6 +15,7 @@ use crate::install_before::{
 };
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
+use crate::skills::SkillsScope;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
@@ -53,6 +54,9 @@ struct ExplicitConfigBump {
 /// newest 20.x release. Use `--bump` to upgrade to the newest release overall
 /// and update the version in mise.toml. Also updates mise.lock when lockfiles
 /// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
+///
+/// A run that names no tools also moves the skills `[skills]` declares to what
+/// their `ref` names now, unless it is `--interactive` or `--vulnerable`.
 ///
 /// The version you upgraded from is removed after the `upgrade.prune_after`
 /// setting's grace period unless a tracked config or tool stub still uses it.
@@ -364,6 +368,29 @@ impl Upgrade {
         (checked, unrun)
     }
 
+    /// Move the skills `[skills]` declares, when every tool is being upgraded:
+    /// naming tools, or choosing among them, leaves skills alone. Returns how
+    /// many moved, or would.
+    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<usize> {
+        if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
+            return Ok(0);
+        }
+        let scope = match self.scope() {
+            ConfigScope::GlobalOnly | ConfigScope::SystemOnly => SkillsScope::Global,
+            ConfigScope::LocalOnly => SkillsScope::Project,
+            ConfigScope::All => SkillsScope::Active,
+        };
+        let upgrade = crate::skills::upgrade_declared(
+            config,
+            scope,
+            &[],
+            self.get_before_date()?,
+            self.is_dry_run(),
+        )
+        .await?;
+        Ok(upgrade.upgraded)
+    }
+
     fn scope(&self) -> ConfigScope {
         if self.for_auto_update || self.global {
             ConfigScope::GlobalOnly
@@ -493,6 +520,7 @@ impl Upgrade {
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
+        let skills = self.upgrade_skills(&config).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())
@@ -875,6 +903,17 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
+        if skills > 0 {
+            if self.dry_run_code {
+                return Err(exit::request(1));
+            }
+            if !self.dry_run {
+                crate::skills::auto_sync_skills(&config).await;
+                if !Settings::get().skills.auto_sync {
+                    info!("run `mise skills sync` to link the upgraded skills");
+                }
+            }
+        }
 
         Ok(())
     }

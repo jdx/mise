@@ -17,6 +17,9 @@ newest 20.x release. Use `--bump` to upgrade to the newest release overall
 and update the version in mise.toml. Also updates mise.lock when lockfiles
 are enabled; see <https://mise.jdx.dev/dev-tools/mise-lock.html>
 
+A run that names no tools also moves the skills `[skills]` declares to what
+their `ref` names now, unless it is `--interactive` or `--vulnerable`.
+
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.
 Pass `--prune` to remove it now or `--no-prune` to keep it.

@@ -378,3 +378,75 @@ async fn test_resolve_commit_asks_github_only_for_a_name() {
     );
     mock.assert_async().await;
 }
+
+fn sha(digit: char) -> String {
+    std::iter::repeat_n(digit, 40).collect()
+}
+
+/// `a` is the tip, merged an hour before the cutoff's day; `s` is a side commit
+/// of that merge, older than the cutoff but never the branch's own.
+fn history() -> String {
+    let commit = |id: char, date: &str, parents: &[char]| {
+        serde_json::json!({
+            "sha": sha(id),
+            "commit": {"committer": {"date": date}},
+            "parents": parents.iter().map(|p| serde_json::json!({"sha": sha(*p)})).collect::<Vec<_>>(),
+        })
+    };
+    serde_json::json!([
+        commit('a', "2026-06-10T00:00:00Z", &['b', 'e']),
+        commit('e', "2026-06-01T00:00:00Z", &['c']),
+        commit('b', "2026-06-09T00:00:00Z", &['c']),
+        commit('c', "2026-05-01T00:00:00Z", &[]),
+    ])
+    .to_string()
+}
+
+#[tokio::test]
+async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
+    let mut server = mockito::Server::new_async().await;
+    let _history = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(history())
+        .create_async()
+        .await;
+    let _branches = server
+        .mock("GET", "/repos/o/r/git/matching-refs/heads/main")
+        .with_header("content-type", "application/json")
+        .with_body(r#"[{"ref": "refs/heads/main"}]"#)
+        .create_async()
+        .await;
+    let _tags = server
+        .mock("GET", "/repos/o/r/git/matching-refs/heads/v1")
+        .with_header("content-type", "application/json")
+        .with_body(r#"[{"ref": "refs/heads/v1-next"}]"#)
+        .create_async()
+        .await;
+    let url = server.url();
+    let resolve = async |git_ref: &str, cutoff: &str, keep: Option<char>| {
+        let keep = keep.map(sha);
+        resolve_commit_before_from(
+            &url,
+            "o/r",
+            git_ref,
+            cutoff.parse().unwrap(),
+            keep.as_deref(),
+        )
+        .await
+    };
+    let june = "2026-06-05T00:00:00Z";
+    // along the first parents, past the older commit a merge brought in
+    assert_eq!(resolve("main", june, None).await.unwrap(), sha('c'));
+    assert_eq!(resolve("HEAD", june, None).await.unwrap(), sha('c'));
+    // the commit in use is not left for an older one
+    assert_eq!(resolve("main", june, Some('b')).await.unwrap(), sha('b'));
+    // a tag names its commit
+    assert_eq!(resolve("v1", june, None).await.unwrap(), sha('a'));
+    assert_eq!(
+        resolve("main", "2026-07-01T00:00:00Z", None).await.unwrap(),
+        sha('a')
+    );
+    assert!(resolve("main", "2026-01-01T00:00:00Z", None).await.is_err());
+}

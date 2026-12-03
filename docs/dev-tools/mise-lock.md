@@ -293,7 +293,8 @@ depends on the [`lockfile` setting](#enabling-lockfiles).
 
 The same file pins [declared skills](/dev-tools/packslip-resources.html#locking-declared-skills):
 `mise install` without a tool argument records them, and so do `mise lock` and
-`mise lock --bump` without one.
+`mise lock --bump` without one. `mise upgrade` without a tool argument, and
+`mise skills upgrade`, move them.
 
 ### Switching to a new registry backend {#registry-backend-changes}
 

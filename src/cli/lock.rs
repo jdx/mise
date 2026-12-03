@@ -1155,6 +1155,7 @@ impl Lock {
                 effective_config_files,
                 &run.inputs.lockfile_targets,
                 self.bump,
+                self.get_before_date()?,
                 self.dry_run,
             )
             .await?;
