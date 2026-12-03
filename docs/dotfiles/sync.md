@@ -289,8 +289,18 @@ mise dot save ~/.zshrc
 mise dot pull --keep-local ~/.zshrc
 ```
 
-mise records each decision and applies the incoming files only once every
-conflict is resolved. It checks the plan again before it continues, and a
+The path given to `--take-remote` or `--keep-local` says which conflict to
+decide, not which files to write. While another conflict is undecided, mise only
+records the decision. The command that decides the last one applies every
+incoming change, including other conflicts you decided earlier and files that
+never conflicted. To see what it would write without recording anything, add
+`--dry-run`:
+
+```sh
+mise dot pull --dry-run --take-remote ~/.zshrc
+```
+
+mise checks the plan again before it continues, and a
 newer local or remote edit can cancel a decision, in which case you choose
 again.
 

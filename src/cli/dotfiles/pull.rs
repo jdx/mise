@@ -16,7 +16,10 @@ use crate::system::history::sync::apply::{self, ApplyRequest};
 /// `[history.reload]` commands after writing.
 ///
 /// A pull applies every incoming change together, including config files and
-/// the files they reference; it does not take paths. Nothing is written if an
+/// the files they reference; it does not take paths. The path given to
+/// `--take-remote` or `--keep-local` says which conflict to decide, not which
+/// files to write: once no conflict is left undecided, the same command writes
+/// every incoming change. Add `--dry-run` to see them first. Nothing is written if an
 /// incoming config file does not parse, a file has unsaved local edits, your
 /// own checkout has staged Git changes, or a file changed on both sides. A file
 /// that changed on both sides is a conflict: compare the two versions with
