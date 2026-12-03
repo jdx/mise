@@ -38,6 +38,11 @@
 #                        also compares the runs)
 #   --attempts N         tries per run before giving up (default 2); each try
 #                        starts from fresh containers
+#   --machine-timeout S  stop a machine that runs longer than S seconds
+#                        (default 900; SHOWREEL_MACHINE_TIMEOUT also sets it):
+#                        its try fails with its log's tail and is tried again,
+#                        where a hung off-camera step would otherwise use up
+#                        the caller's whole time limit with nothing to show
 #   --cutoff ISO8601     the release-age cutoff (default: 24 hours before now,
 #                        rounded down to the hour); SHOWREEL_CUTOFF also sets it
 #   --out DIR            write the capture set here (default: the rig's out/);
@@ -86,6 +91,7 @@ mise_bin=${SHOWREEL_MISE_BIN:-}
 cutoff=${SHOWREEL_CUTOFF:-}
 runs=1
 attempts=2
+machine_timeout=${SHOWREEL_MACHINE_TIMEOUT:-900}
 until=""
 mode=record
 keep=false
@@ -103,6 +109,7 @@ while [ $# -gt 0 ]; do
 	--mise-version) mise_version=${2:?} && shift 2 ;;
 	--runs) runs=${2:?} && shift 2 ;;
 	--attempts) attempts=${2:?} && shift 2 ;;
+	--machine-timeout) machine_timeout=${2:?} && shift 2 ;;
 	--cutoff) cutoff=${2:?} && shift 2 ;;
 	--out) out=${2:?} && shift 2 ;;
 	--until) until=${2:?} && shift 2 ;;
@@ -121,6 +128,7 @@ done
 case "$machine2" in auto | systemd | plain) ;; *) usage "--machine2 must be auto, systemd or plain" ;; esac
 [[ $runs =~ ^[1-8]$ ]] || usage "--runs must be 1 to 8"
 [[ $attempts =~ ^[1-9]$ ]] || usage "--attempts must be 1 to 9"
+[[ $machine_timeout =~ ^[1-9][0-9]*$ ]] || usage "--machine-timeout must be a whole number of seconds"
 if [ -n "$cutoff" ] && ! [[ $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
 	usage "--cutoff must look like 2026-09-27T01:00:00Z"
 fi
@@ -131,11 +139,13 @@ out=$(cd "$out" && pwd)
 cache=${SHOWREEL_CAPTURE_CACHE:-$rig/out/.cache}
 
 say() { echo "showreel-capture: $*" >&2; }
-# a failure a CI job shows as an annotation, as well as in its log
+# a failure a CI job shows as an annotation, as well as in its log; on
+# stderr, which the runner reads too, because xtasks/docs/showreel takes
+# this script's stdout as part of the capture set's key
 annotate() {
 	if [ "${GITHUB_ACTIONS:-}" = true ]; then
 		local msg=${2//$'\n'/%0A}
-		echo "::$1 title=showreel capture::$msg"
+		echo "::$1 title=showreel capture::$msg" >&2
 	fi
 }
 die() {
@@ -147,7 +157,9 @@ die() {
 started=$(date +%s)
 work=$(mktemp -d "${TMPDIR:-/tmp}/showreel-capture.XXXXXX")
 containers=()
+watchdog=
 cleanup() {
+	if [ -n "$watchdog" ]; then kill "$watchdog" 2>/dev/null || true; fi
 	if ! $keep; then
 		# ${a[@]+...}: an empty array under `set -u` aborts bash before 4.4 (macOS's 3.2).
 		for c in ${containers[@]+"${containers[@]}"}; do docker rm -f "$c" >/dev/null 2>&1 || true; done
@@ -426,6 +438,41 @@ elif $want_m2 && [ "$machine2" != plain ]; then
 	docker rm -f "$probe" >/dev/null 2>&1 || true
 fi
 
+# bounded CONTAINER CMD...: CMD, which runs a machine in CONTAINER (docker
+# start -a, docker exec), with CONTAINER killed once it has run for
+# $machine_timeout seconds; 124 then. An off-camera step runs with no time
+# limit of its own (record.py Machine.sh), so one that never returns (a
+# daemon start that hangs) would otherwise hold the run until the caller's
+# limit stops everything, with neither the machine's log nor another try.
+# A watchdog, not timeout(1): macOS has none.
+bounded() {
+	local name=$1 status=0 pid dog flag="$work/timed-out-$1"
+	shift
+	rm -f "$flag"
+	"$@" &
+	pid=$!
+	(
+		exec >/dev/null 2>&1
+		sleep "$machine_timeout" &
+		s=$!
+		trap 'kill "$s"; exit 0' TERM
+		wait "$s"
+		touch "$flag"
+		docker kill "$name"
+	) &
+	dog=$!
+	watchdog=$dog
+	wait "$pid" || status=$?
+	kill "$dog" 2>/dev/null || true
+	wait "$dog" 2>/dev/null || true
+	watchdog=
+	if [ -f "$flag" ]; then
+		rm -f "$flag"
+		return 124
+	fi
+	return "$status"
+}
+
 # record_run RUN: one cold try at run RUN, into $next/runs/RUN. 0 when it
 # recorded, 1 when something failed on the way.
 record_run() {
@@ -455,11 +502,16 @@ record_run() {
 		# the Docker daemon may not see this filesystem, so files go in with docker cp
 		put_rig "$m1"
 		say "run $run: machine 1 (log: ${next#"$out/"}/runs/$run.log)"
-		docker start -a "$m1" >"$next/runs/$run.log" 2>&1 || status=$?
+		bounded "$m1" docker start -a "$m1" >"$next/runs/$run.log" 2>&1 || status=$?
 		docker cp "$m1:/out/$run/." "$rd" >/dev/null 2>&1 || true
 		if [ "$status" -ne 0 ]; then
 			tail -30 "$next/runs/$run.log" >&2
-			say "run $run: machine 1 failed ($status)"
+			if [ "$status" -eq 124 ]; then
+				say "run $run: machine 1 stopped after $machine_timeout s (--machine-timeout); the log above is where it was"
+				annotate warning "run $run: machine 1 ran past $machine_timeout s and was stopped"
+			else
+				say "run $run: machine 1 failed ($status)"
+			fi
 			return 1
 		fi
 		# what machine 1 pushed to you/api and you/setup
@@ -474,13 +526,18 @@ record_run() {
 		put_rig "$m2"
 		say "run $run: machine 2, $variant (log: ${next#"$out/"}/runs/$run-machine2.log)"
 		status=0
-		docker exec -e CAPTURE_MISE_VERSION="$mise_version" "$m2" \
+		bounded "$m2" docker exec -e CAPTURE_MISE_VERSION="$mise_version" "$m2" \
 			bash /rig/entry.sh machine2 "$run" "$cutoff" "$variant" "$until" \
 			>"$next/runs/$run-machine2.log" 2>&1 || status=$?
 		docker cp "$m2:/out/$run/." "$rd" >/dev/null 2>&1 || true
 		if [ "$status" -ne 0 ]; then
 			tail -30 "$next/runs/$run-machine2.log" >&2
-			say "run $run: machine 2 failed ($status)"
+			if [ "$status" -eq 124 ]; then
+				say "run $run: machine 2 stopped after $machine_timeout s (--machine-timeout); the log above is where it was"
+				annotate warning "run $run: machine 2 ran past $machine_timeout s and was stopped"
+			else
+				say "run $run: machine 2 failed ($status)"
+			fi
 			return 1
 		fi
 		$keep || docker rm -f "$m2" >/dev/null
