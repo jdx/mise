@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::args::{BackendArg, ToolArg};
+use crate::config::EnvResults;
 use crate::config::config_file::min_version::MinVersionSpec;
 use crate::config::config_file::mise_toml::{MiseToml, MonorepoConfig};
 use crate::config::env_directive::EnvDirective;
@@ -252,6 +253,13 @@ pub struct ToolOptionTemplate {
 
 pub trait ConfigFile: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
+    /// The `cwd` and `vars` this file's templates render with, instead of those
+    /// of the current directory. For a file loaded to see another directory's
+    /// config. Only the first call takes effect.
+    fn set_template_view(&self, _cwd: &Path, _vars: &IndexMap<String, String>) {}
+    /// The resolved `[env]` that the tool templates of a file given
+    /// [`Self::set_template_view`] render with. Only the first call takes effect.
+    fn set_template_env(&self, _env: &EnvResults) {}
     fn provenance(&self) -> ConfigProvenance {
         ConfigProvenance::from_path(self.get_path())
     }
