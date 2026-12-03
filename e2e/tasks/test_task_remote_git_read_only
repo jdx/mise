@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# e2e:non-root
 # A sandbox may only let mise read its state and cache directories. A trusted project whose
 # git:: tasks are already cached must still run there: nothing needs to be written.
 # https://github.com/jdx/mise/issues/16421
@@ -50,10 +51,12 @@ export MISE_OFFLINE=1
 export MISE_TASK_HISTORY=0
 
 chmod -R a-w "$MISE_STATE_DIR"
+assert_fail "touch '$MISE_STATE_DIR/probe'" # root would write anyway and prove nothing
 assert "mise run remote-task" "remote task executed"
 chmod -R u+w "$MISE_STATE_DIR"
 
 chmod -R a-w "$MISE_CACHE_DIR"
+assert_fail "touch '$MISE_CACHE_DIR/probe'"
 assert_contains "mise tasks ls" "remote-task"
 assert "mise run remote-task" "remote task executed"
 
