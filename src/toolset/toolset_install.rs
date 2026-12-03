@@ -30,6 +30,19 @@ use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progres
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{backend, config, hooks, runtime_symlinks, shims};
 
+/// What `request` asks for, with any alias that needs no network expanded.
+fn static_selector(
+    config: &Config,
+    backend: &crate::backend::ABackend,
+    request: &ToolRequest,
+) -> String {
+    let version = request.version();
+    match config.resolve_static_alias(backend, &version) {
+        Ok(Some(alias)) => alias,
+        _ => version,
+    }
+}
+
 impl Toolset {
     async fn missing_lazy_bin_provider(
         &self,
@@ -1134,23 +1147,39 @@ impl Toolset {
             return true;
         };
         for (backend, tvl) in self.list_versions_by_plugin() {
-            let installed = installed
+            let requests = tvl
+                .requests
                 .iter()
-                .filter(|(p, _)| p.ba() == backend.ba())
+                .map(|request| (request, static_selector(config, &backend, request)))
                 .collect_vec();
-            // One of several requests for a tool can be installed while another is missing.
-            // Where the installed one is a `path:` outside the installs directory, or has
-            // options (`bin_path`, say) that the listing above lacks, only resolving finds it.
-            if tvl.requests.len() > 1
-                && tvl.requests.iter().any(|request| {
-                    matches!(request, ToolRequest::Path { .. })
-                        || (!installed.is_empty() && !request.options().is_empty())
-                })
-            {
-                return true;
+            // A `path:` version lives outside the installs directory, so nothing lists it.
+            let linked = requests.iter().filter_map(|(request, selector)| {
+                selector.strip_prefix("path:")?;
+                let path =
+                    ToolRequest::new(request.ba().clone(), selector, request.source().clone())
+                        .ok()?;
+                Some(ToolVersion::new(path, selector.clone()))
+            });
+            let mut candidates = linked.collect_vec();
+            for (_, tv) in installed.iter().filter(|(p, _)| p.ba() == backend.ba()) {
+                candidates.push(tv.clone());
+                // Read it with the options (`bin_path`, say) of the requests that select it
+                // too, which the listing above lacks.
+                for (request, selector) in &requests {
+                    let query = selector.strip_prefix("prefix:").unwrap_or(selector);
+                    if tv.version == query
+                        || backend
+                            .list_installed_versions_matching(query)
+                            .contains(&tv.version)
+                    {
+                        let mut selected = ToolVersion::new((*request).clone(), tv.version.clone());
+                        selected.install_path = tv.install_path.clone();
+                        candidates.push(selected);
+                    }
+                }
             }
-            for (_, tv) in installed {
-                if let Ok(Some(_bin)) = backend.which(config, tv, bin_name).await {
+            for tv in candidates {
+                if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
                     return true;
                 }
             }

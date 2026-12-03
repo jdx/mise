@@ -32,3 +32,13 @@ status=0
 output="$(mise hook-not-found -s bash -- node 2>&1)" || status=$?
 assert "echo $status" "127"
 assert_not_contains_text "$output" "node@latest"
+
+# Several versions of a tool, with options and one of them installed, still cost a typo
+# no lookup.
+unset MISE_NOT_FOUND_AUTO_INSTALL_REGISTRY
+mkdir -p "$MISE_DATA_DIR/installs/node/1.0.0/bin"
+cat >mise.toml <<EOF
+[tools]
+node = [{ version = "1.0.0", postinstall = "true" }, "lts"]
+EOF
+assert_empty 'mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || [ $? -eq 127 ]'
