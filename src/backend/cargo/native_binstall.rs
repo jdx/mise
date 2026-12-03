@@ -9,7 +9,6 @@ use crate::Result;
 use crate::backend::cargo::CargoOptions;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{get_filename_from_url, read_archive_metadata};
-use crate::config::Settings;
 use crate::file::{self, ExtractBudget, ExtractOptions, ExtractionFormat};
 use crate::hash;
 use crate::http::{HTTP, HTTP_FETCH};
@@ -38,7 +37,7 @@ pub(super) async fn install(
     let opts = CargoOptions::new(&request_options);
     let version = tv.version.as_str();
     let crate_name = opts.crate_arg().unwrap_or_else(|| tool_name.to_string());
-    if Settings::get().cargo.registry_name.is_some() {
+    if super::registry::alternate(&request_options).is_some() {
         return Ok(false);
     }
     // This installer only reads crates.io, while the `cargo install` it stands

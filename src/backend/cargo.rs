@@ -4,12 +4,13 @@ use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
 use color_eyre::Section;
-use eyre::{bail, eyre};
+use eyre::{WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use url::Url;
 
 mod native_binstall;
+mod registry;
 
 use native_binstall::NativeBinstallAction;
 
@@ -26,7 +27,8 @@ use crate::config::{Config, Settings};
 use crate::env::GITHUB_TOKEN;
 use crate::errors::Error;
 use crate::file;
-use crate::http::HTTP_FETCH;
+use crate::hash;
+use crate::http::{HTTP_FETCH, error_code};
 use crate::install_context::InstallContext;
 use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
 
@@ -50,6 +52,8 @@ struct CargoInstallState {
     #[serde(rename = "crate")]
     crate_name: Option<String>,
     locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,7 +140,12 @@ impl<'a> CargoOptions<'a> {
             rename_exe: self.rename_exe().map(ToString::to_string),
             crate_name: self.crate_arg(),
             locked: self.locked(),
+            registry: self.registry(),
         }
+    }
+
+    fn registry(&self) -> Option<String> {
+        registry::option_registry(self.values.raw())
     }
 
     fn lockfile_options(&self, target: &PlatformTarget) -> BTreeMap<String, String> {
@@ -144,7 +153,7 @@ impl<'a> CargoOptions<'a> {
         if let Some(features) = self.features() {
             result.insert("features".to_string(), features);
         }
-        for key in ["default-features", "crate", "locked"] {
+        for key in ["default-features", "crate", "locked", "registry"] {
             if let Some(value) = self.values.raw().get_string(key) {
                 result.insert(key.to_string(), value.to_string());
             }
@@ -210,19 +219,38 @@ impl Backend for CargoBackend {
         Ok(self.install_state_matches(tv))
     }
 
-    /// `cargo.registry_name` installs from another registry, so the crates.io
-    /// list the shared versions host publishes does not describe it.
-    async fn remote_version_cache_context(&self, _config: &Arc<Config>) -> Result<Option<String>> {
-        Ok(Settings::get().cargo.registry_name.clone())
+    fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
+        &["registry"]
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    /// A crate from another registry is not described by the list the shared
+    /// versions host publishes. The index is part of the key because a
+    /// registry name can point somewhere else from one project to the next.
+    async fn remote_version_cache_context(&self, config: &Arc<Config>) -> Result<Option<String>> {
+        let opts = self.listing_options(config).await?;
+        let Some(selected) = registry::alternate(&opts) else {
+            return Ok(None);
+        };
+        let env = self.listing_env(config, &opts).await?;
+        let index = registry::index(&selected.name, &env, self.ba.installs_path())?;
+        Ok(Some(hash::hash_to_str(&(selected.name, index))))
+    }
+
+    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
         if self.git_url().is_some() {
             // TODO: maybe fetch tags/branches from git?
             return Ok(vec![VersionInfo {
                 version: "HEAD".into(),
                 ..Default::default()
             }]);
+        }
+
+        let opts = self.listing_options(config).await?;
+        if let Some(selected) = registry::alternate(&opts) {
+            let env = self.listing_env(config, &opts).await?;
+            if let Some(versions) = self.list_registry_versions(&selected, &env).await? {
+                return Ok(versions);
+            }
         }
 
         let response = HTTP_FETCH
@@ -265,21 +293,27 @@ impl Backend for CargoBackend {
         Ok(CargoOptions::new(&opts).lockfile_options(target))
     }
 
-    /// A crate from the `cargo.registry_name` registry is not the crates.io
-    /// crate of the same name, so it has no known advisory source. A git
-    /// install is looked up by its repository either way.
+    /// A crate from another registry is not the crates.io crate of the same
+    /// name, so it has no known advisory source. A git install is looked up by
+    /// its repository either way.
     async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
-        if self.git_url().is_none() && Settings::get().cargo.registry_name.is_some() {
+        if self.git_url().is_none()
+            && registry::alternate(&tv.request.options().literal()).is_some()
+        {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
     }
 
-    /// `cargo.registry_name` makes `cargo install` take the crate from another registry,
-    /// where the same name and version can be different code.
+    /// Another registry can hold different code under the same name and version.
+    /// A `registry` option is already part of the identity.
     fn install_identity_options(&self, tv: &ToolVersion) -> BTreeMap<String, String> {
         let mut options = super::static_helpers::request_identity_options(self, tv);
-        if let Some(registry) = &Settings::get().cargo.registry_name {
+        if CargoOptions::new(&tv.request.options().literal())
+            .registry()
+            .is_none()
+            && let Some(registry) = &Settings::get().cargo.registry_name
+        {
             options.insert("cargo.registry".to_string(), registry.clone());
         }
         options
@@ -295,6 +329,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "rename_exe".into(),
         "crate".into(),
         "locked".into(),
+        "registry".into(),
     ]
 }
 
@@ -431,6 +466,81 @@ impl CargoBackend {
         Self { ba: Arc::new(ba) }
     }
 
+    /// The options version listing follows. Read from the config because a
+    /// backend built from a command-line argument carries none of them.
+    async fn listing_options(&self, config: &Arc<Config>) -> Result<ToolVersionOptions> {
+        Ok(config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal())
+    }
+
+    /// The environment that names registries and holds their tokens, as
+    /// `cargo install` would see it.
+    async fn listing_env(
+        &self,
+        config: &Arc<Config>,
+        opts: &ToolVersionOptions,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut env: BTreeMap<String, String> = crate::env::vars_safe().collect();
+        env.extend(self.dependency_env(config).await?);
+        for (key, value) in opts.core.install_env.clone() {
+            match value.into_string() {
+                Some(value) => env.insert(key, value),
+                None => env.remove(&key),
+            };
+        }
+        Ok(env)
+    }
+
+    /// Versions from the sparse index of `selected`. `None` means crates.io's
+    /// list stands in: `cargo.registry_name` has long been used for crates.io
+    /// mirrors, including ones whose index mise cannot read.
+    async fn list_registry_versions(
+        &self,
+        selected: &registry::SelectedRegistry,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<Vec<VersionInfo>>> {
+        let name = &selected.name;
+        let cwd = self.ba.installs_path();
+        let index = registry::index(name, env, cwd)?;
+        let base = match &index {
+            Some(index) => registry::sparse_url(index)?,
+            None => None,
+        };
+        let Some(base) = base else {
+            if !selected.from_option {
+                debug!(
+                    "cargo registry {name} has no sparse index, listing versions from crates.io"
+                );
+                return Ok(None);
+            }
+            if index.is_none() {
+                bail!(
+                    "cargo registry {name} is not defined: add `[registries.{name}]` to your Cargo configuration"
+                );
+            }
+            bail!(
+                "mise can only list versions from a sparse (`sparse+https://`) index, which cargo registry {name} does not have: request an exact version"
+            );
+        };
+        let url = base.join(&crate_index_path(&self.tool_name())?)?;
+        let response = match HTTP_FETCH.get_text_request(url.clone()).send().await {
+            Err(err) if error_code(&err) == Some(401) => {
+                let headers = registry::auth_headers(name, &url, env, cwd)?;
+                HTTP_FETCH
+                    .get_text_request(url)
+                    .headers(&headers)
+                    .send()
+                    .await
+            }
+            response => response,
+        };
+        let response = response
+            .wrap_err_with(|| format!("failed to list versions from cargo registry {name}"))?;
+        parse_crate_versions(&response).map(Some)
+    }
+
     fn requested_install_state(&self, tv: &ToolVersion) -> CargoInstallState {
         CargoOptions::new(&tv.request.options().literal()).install_state()
     }
@@ -492,8 +602,11 @@ impl CargoBackend {
         if let Some(c) = opts.crate_arg() {
             cmd = cmd.arg(c);
         }
-        if let Some(registry_name) = &Settings::get().cargo.registry_name {
-            cmd = cmd.arg(format!("--registry={registry_name}"));
+        // `cargo install` rejects `--registry` together with `--git`.
+        if self.git_url().is_none()
+            && let Some(selected) = registry::selected(&request_options)
+        {
+            cmd = cmd.arg(format!("--registry={}", selected.name));
         }
 
         cmd.arg("--root")
@@ -582,21 +695,21 @@ fn format_tool_options(options: &[&'static str]) -> String {
 }
 
 fn get_crate_url(name: &str) -> eyre::Result<Url> {
+    Ok(Url::parse("https://index.crates.io/")?.join(&crate_index_path(name)?)?)
+}
+
+/// Where a crate's entry sits within a registry index.
+fn crate_index_path(name: &str) -> eyre::Result<String> {
     if name.is_empty() || !name.is_ascii() {
         bail!("invalid Cargo crate name: {name:?}");
     }
     let name = name.to_lowercase();
-    let url = match name.len() {
-        1 => format!("https://index.crates.io/1/{name}"),
-        2 => format!("https://index.crates.io/2/{name}"),
-        3 => format!("https://index.crates.io/3/{}/{name}", &name[..1]),
-        _ => format!(
-            "https://index.crates.io/{}/{}/{name}",
-            &name[..2],
-            &name[2..4]
-        ),
-    };
-    Ok(url.parse()?)
+    Ok(match name.len() {
+        1 => format!("1/{name}"),
+        2 => format!("2/{name}"),
+        3 => format!("3/{}/{name}", &name[..1]),
+        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
+    })
 }
 
 fn parse_crate_versions(response: &str) -> eyre::Result<Vec<VersionInfo>> {

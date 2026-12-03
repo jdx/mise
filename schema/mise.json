@@ -5158,6 +5158,10 @@
         "locked": {
           "description": "pass --locked to cargo install (default true)",
           "$ref": "#/$defs/tool_bool"
+        },
+        "registry": {
+          "type": "string",
+          "description": "name of a Cargo registry to install from, overriding cargo.registry_name; \"crates-io\" for crates.io"
         }
       }
     },

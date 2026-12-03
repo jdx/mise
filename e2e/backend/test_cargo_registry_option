@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# A `registry` tool option picks the Cargo registry for one tool, over
+# `cargo.registry_name`. Versions come from that registry's sparse index.
+
+mkdir -p server
+start_http_server --dir server --handler - <<'PY'
+class Handler(TestHandler):
+    def do_GET(self):
+        indexes = {
+            "/mirror/de/mo/demo-tool": ["0.1.0", "0.1.1"],
+            "/corp/de/mo/demo-tool": ["0.2.0", "0.2.5", "0.3.0"],
+        }
+        if self.path.startswith("/corp/") and self.headers.get("Authorization") != "corp-secret":
+            self.send_response(401)
+            self.end_headers()
+            return
+        versions = indexes.get(self.path)
+        if versions is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = "".join('{"vers":"%s","yanked":false}\n' % v for v in versions).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+PY
+
+cat >~/bin/cargo <<'EOF2'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$HOME/cargo-install.log"
+while (($#)); do
+  if [[ $1 == "--root" ]]; then
+    mkdir -p "$2/bin"
+    exit 0
+  fi
+  shift
+done
+EOF2
+chmod u+x ~/bin/cargo
+export PATH="$HOME/bin:$PATH"
+export MISE_CARGO_BINSTALL=0
+export CARGO_HOME="$HOME/cargo-home"
+mkdir -p "$CARGO_HOME"
+
+cat >"$CARGO_HOME/config.toml" <<EOF2
+[registries.mirror]
+index = "sparse+http://127.0.0.1:$HTTP_PORT/mirror/"
+
+[registries.corp]
+index = "sparse+http://127.0.0.1:$HTTP_PORT/corp/"
+
+[registries.gitreg]
+index = "https://git.example.invalid/index.git"
+EOF2
+
+cat >mise.toml <<'EOF2'
+[settings]
+cargo.registry_name = "mirror"
+
+[tools]
+"cargo:demo-tool" = "0.1"
+EOF2
+
+assert "mise latest cargo:demo-tool" "0.1.1"
+mise install
+assert_contains "cat ~/cargo-install.log" "demo-tool@0.1.1 --locked --registry=mirror"
+
+cat >mise.toml <<'EOF2'
+[settings]
+cargo.registry_name = "mirror"
+
+[tools]
+"cargo:demo-tool" = { version = "0.2", registry = "corp" }
+EOF2
+
+# the registry wants a token, and there is none yet
+assert_fail "mise ls-remote cargo:demo-tool" "CARGO_REGISTRIES_CORP_TOKEN"
+cat >"$CARGO_HOME/credentials.toml" <<'EOF2'
+[registries.corp]
+token = "corp-secret"
+EOF2
+assert "mise ls-remote cargo:demo-tool" "0.2.0
+0.2.5
+0.3.0"
+mise install
+assert_contains "cat ~/cargo-install.log" "demo-tool@0.2.5 --locked --registry=corp"
+
+# `crates-io` opts one tool out of the setting
+cat >mise.toml <<'EOF2'
+[settings]
+cargo.registry_name = "mirror"
+
+[tools]
+"cargo:demo-tool" = { version = "1.0.0", registry = "crates-io" }
+EOF2
+mise install
+assert_contains "cat ~/cargo-install.log" "demo-tool@1.0.0 --locked --registry=crates-io"
+
+# a git index cannot be listed, so only exact versions work
+cat >mise.toml <<'EOF2'
+[tools]
+"cargo:demo-tool" = { version = "0.4", registry = "gitreg" }
+EOF2
+assert_fail "mise ls-remote cargo:demo-tool" "request an exact version"
+cat >mise.toml <<'EOF2'
+[tools]
+"cargo:demo-tool" = { version = "0.4.0", registry = "gitreg" }
+EOF2
+mise install
+assert_contains "cat ~/cargo-install.log" "demo-tool@0.4.0 --locked --registry=gitreg"
