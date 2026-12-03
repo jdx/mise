@@ -1395,6 +1395,20 @@ covered. Other tools are listed as not checked.
 Severity is the rating the advisory database gives, or else the one the
 advisory's CVSS vector (v4, v3 or v2) scores. `\-\-json` also gives that
 vector and its base score.
+
+`\-\-json` prints an object with two lists. Each entry of `vulnerabilities`
+has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
+`fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
+`version` and `source`. `source` says what asked for the version: its
+`type`, and the `path` of the file when it is one.
+
+`\-\-format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
+accepts. Each result points at the line of the config file that asks for
+the tool, relative to the root of the git repository. An advisory for a
+version that no file asks for, such as one named on the command line, has
+no location to report, so it is listed as a notification instead of a
+result. Nothing is printed when a version does not resolve, so a partial
+report cannot close alerts.
 .PP
 \fBUsage:\fR mise audit [OPTIONS] [<TOOL@VERSION>] ...
 .PP
@@ -1402,7 +1416,10 @@ vector and its base score.
 .PP
 .TP
 \fB\-J, \-\-json\fR
-Output in JSON format
+Output in JSON format, the same as `\-\-format json`
+.TP
+\fB\-\-format\fR \fI<FORMAT>\fR
+Output format [default: table]
 .TP
 \fB\-\-no\-header\fR
 Do not print the table header
@@ -1437,6 +1454,12 @@ Print the advisories as JSON
 .PP
 .RS 4
 mise audit \-\-json
+.RE
+.PP
+Write a report for GitHub code scanning
+.PP
+.RS 4
+mise audit \-\-format sarif > mise\-audit.sarif
 .RE
 .SH "MISE BACKENDS"
 Manage backends

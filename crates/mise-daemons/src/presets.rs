@@ -343,6 +343,11 @@ pub fn default_port(name: &str) -> Result<u16> {
     Ok(preset(name)?.port)
 }
 
+/// The tool a preset runs, unless a daemon names another.
+pub fn default_tool(name: &str) -> Result<String> {
+    Ok(preset(name)?.tool)
+}
+
 pub fn quote(value: impl AsRef<str>) -> String {
     format!("'{}'", value.as_ref().replace('\'', "'\\''"))
 }

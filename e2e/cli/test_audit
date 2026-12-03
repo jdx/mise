@@ -26,10 +26,36 @@ assert_contains "mise audit zig 2>&1" "not checked, no known advisory source: zi
 assert_contains "mise audit zig --json" '"unchecked": [
     {
       "tool": "zig",
-      "version": "0.13.0"
+      "version": "0.13.0",
+      "source": {
+        "type": "mise.toml",
+        "path": "'"$PWD"'/mise.toml"
+      }
     }
   ]'
 assert_fail_contains "mise audit" "known vulnerabilities in 2 tools"
+
+# SARIF points each advisory at the config line that asks for the tool,
+# relative to the root of the repository.
+mkdir -p .git sub
+# The summaries have quotes in them, so the log is read from a file.
+(cd sub && mise audit --format sarif >../audit.sarif 2>/dev/null) || true
+cat <<'EOF' >location.jq
+.runs[0].results[] | select(.properties.tool == $tool)
+| .locations[0].physicalLocation
+| "\(.artifactLocation.uri):\(.region.startLine)"
+EOF
+assert "jq -r --arg tool npm:lodash -f location.jq audit.sarif | sort -u" "mise.toml:2"
+assert "jq -r --arg tool go -f location.jq audit.sarif | sort -u" "mise.toml:3"
+assert "jq -r .version audit.sarif" "2.1.0"
+assert "jq '[.runs[0].results[].ruleId] - [.runs[0].tool.driver.rules[].id] | length' audit.sarif" "0"
+assert_contains "cat audit.sarif" '"security-severity"'
+# No file asks for a version named on the command line, so there is no result.
+mise audit npm:lodash@4.17.15 --format sarif >audit.sarif 2>/dev/null || true
+assert "jq '.runs[0].results | length' audit.sarif" "0"
+assert_contains "cat audit.sarif" "GHSA-35jh-r3h4-6jhm"
+assert_fail_contains "mise audit npm:lodash --format json" '"vulnerabilities"'
+rm -r .git sub audit.sarif location.jq
 
 assert_fail_contains "MISE_OFFLINE=1 mise audit" "offline mode is enabled"
 # A tool named without a version must have one configured.
@@ -90,6 +116,7 @@ cat <<EOF >mise.toml
 "npm:mise-no-such-package-xyz" = "latest"
 EOF
 assert_fail_contains "mise audit 2>&1" "not checked, the version did not resolve: npm:mise-no-such-package-xyz@latest"
+assert_not_contains "mise audit --format sarif 2>/dev/null || true" '"runs"'
 
 # A config bump is kept when the version it replaces is affected, even with
 # its clean target already installed.
