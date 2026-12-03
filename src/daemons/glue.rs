@@ -457,8 +457,16 @@ async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<boo
     if !tasks.get_matching(&name)?.is_empty() {
         return Ok(true);
     }
-    // A bare name with no match in the project can still be a global task.
-    Ok(name != task && !task.starts_with(':') && !tasks.get_matching(task)?.is_empty())
+    if name == task || task.starts_with(':') {
+        return Ok(false);
+    }
+    // A bare name with no match in the project can still be a global task. Leave other
+    // projects' tasks out, or `a:b` would be found as task `b` of project `//a`, which
+    // is loaded here only if the current directory happens to be in it.
+    let unscoped = crate::task::build_task_ref_map(
+        all_tasks.iter().filter(|(name, _)| !name.starts_with("//")),
+    );
+    Ok(!unscoped.get_matching(task)?.is_empty())
 }
 
 /// A loaded config file, seen through the narrow interface the daemon modules use.

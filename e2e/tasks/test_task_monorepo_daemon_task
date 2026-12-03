@@ -43,3 +43,7 @@ done
 # a task that only another project defines is not found by its bare name
 write_child elsewhere
 assert_fail "mise run --dry-run //child:client" 'daemon server runs unknown task "elsewhere"'
+
+# nor is a name with a colon read as another project's path, even where that project is loaded
+write_child other:elsewhere
+assert_fail "mise -C other run --dry-run //child:client" 'daemon server runs unknown task "other:elsewhere"'
