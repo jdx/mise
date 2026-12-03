@@ -48,7 +48,7 @@ impl SkillDecl {
 const GITHUB_PREFIX: &str = "github:";
 
 /// The names of [`is_skill_name`], for the schema.
-pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
+pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
 
 /// A device name Windows keeps for itself, with or without an extension.
 fn is_windows_device(name: &str) -> bool {
@@ -58,7 +58,13 @@ fn is_windows_device(name: &str) -> bool {
         || stem
             .strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+            // the superscripts count as digits too
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
 }
 
 /// A name that is safe as one file name in a skills directory on every platform.
@@ -139,7 +145,7 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     let skills = IndexMap::<String, SkillDecl>::deserialize(deserializer)?;
     if let Some(name) = skills.keys().find(|name| !is_skill_name(name)) {
         return Err(D::Error::custom(format!(
-            "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, or hold any of `/ \\ : < > \" | ? *`"
+            "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, be a Windows device name such as `CON` or `COM1`, or hold control characters or any of `/ \\ : < > \" | ? *`"
         )));
     }
     Ok(skills)
@@ -205,6 +211,7 @@ mod tests {
             "[skills.CON]\nsource = \"github:o/r\"\n",
             "[skills.\"aux.md\"]\nsource = \"github:o/r\"\n",
             "[skills.lpt1]\nsource = \"github:o/r\"\n",
+            "[skills.\"COM¹\"]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
         ] {
             assert!(parse(body).is_err(), "{body}");
