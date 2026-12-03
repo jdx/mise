@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock as Lazy, Mutex};
+use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 use path_absolutize::Absolutize;
 use xx::regex;
@@ -22,9 +22,25 @@ static CONFIG_ROOT_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> =
 static LINKED_PROJECT_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+/// Every way of writing the global and system task directories, which [`linked_project`] holds
+/// each path against. They depend on the links above the user's own config directories and not
+/// on the path asked about, and working them out reads each directory above the two as a link,
+/// so they are remembered and cleared with [`LINKED_PROJECT_CACHE`]. [`linked_project_uncached`]
+/// works them out afresh, as it does everything else.
+static GLOBAL_TASK_DIR_SPELLINGS: Mutex<Option<Arc<Vec<PathBuf>>>> = Mutex::new(None);
+
+fn global_task_dir_spellings() -> Arc<Vec<PathBuf>> {
+    GLOBAL_TASK_DIR_SPELLINGS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| Arc::new(crate::config::global_task_include_dir_spellings()))
+        .clone()
+}
+
 pub(crate) fn reset() {
     CONFIG_ROOT_CACHE.lock().unwrap().clear();
     LINKED_PROJECT_CACHE.lock().unwrap().clear();
+    *GLOBAL_TASK_DIR_SPELLINGS.lock().unwrap() = None;
 }
 
 /// The config file a template is being rendered for, made absolute but not
@@ -174,7 +190,9 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
     if let Some(cached) = LINKED_PROJECT_CACHE.lock().unwrap().get(path) {
         return cached.clone();
     }
-    let project = linked_project_uncached(path);
+    let project = linked_project_with(path, |path| {
+        crate::config::path_is_spelled_among(path, &global_task_dir_spellings())
+    });
     LINKED_PROJECT_CACHE
         .lock()
         .unwrap()
@@ -185,7 +203,14 @@ pub fn linked_project(path: &Path) -> Option<PathBuf> {
 /// [`linked_project`], worked out afresh from the disk as it is now, for a check that guards a
 /// write or a trust approval.
 pub(crate) fn linked_project_uncached(path: &Path) -> Option<PathBuf> {
-    if is_global_config(path) || crate::config::is_global_task_include_path(path) {
+    linked_project_with(path, crate::config::is_global_task_include_path)
+}
+
+fn linked_project_with(
+    path: &Path,
+    is_global_task_include_path: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if is_global_config(path) || is_global_task_include_path(path) {
         return None;
     }
     if let Some((_, project)) = link_left_through_parent_dir(path) {

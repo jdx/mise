@@ -231,6 +231,11 @@ async fn usage_spec(config: &Arc<Config>, task: &Task) -> Result<usage::Spec> {
 /// Looks a task up the way `mise tasks info <name>` does, including colon
 /// expansion and monorepo patterns.
 pub(super) async fn find_task(config: &Arc<Config>, name: &str) -> Result<Option<Task>> {
+    Ok(matching_tasks(config, name).await?.into_iter().next())
+}
+
+/// Every task `name` refers to, looked up as [`find_task`] does.
+pub(super) async fn matching_tasks(config: &Arc<Config>, name: &str) -> Result<Vec<Task>> {
     let task_name = crate::task::expand_colon_task_syntax(name, config)?;
 
     let tasks = if task_name.starts_with("//") {
@@ -246,6 +251,13 @@ pub(super) async fn find_task(config: &Arc<Config>, name: &str) -> Result<Option
     let tasks_with_aliases = crate::task::build_task_ref_map(tasks.iter());
 
     use crate::task::GetMatchingExt;
-    let matching = tasks_with_aliases.get_matching(&task_name).ok();
-    Ok(matching.and_then(|m| m.first().cloned().cloned()).cloned())
+    let mut matching = tasks_with_aliases
+        .get_matching(&task_name)
+        .unwrap_or_default();
+    // A bare name that a monorepo scoped to this directory may still be one that is not
+    // scoped, such as another project's alias or a global task, which `mise run` falls back to.
+    if matching.is_empty() && task_name != name && !name.starts_with(':') {
+        matching = tasks_with_aliases.get_matching(name).unwrap_or_default();
+    }
+    Ok(matching.into_iter().map(|t| Task::clone(t)).collect())
 }

@@ -1,9 +1,10 @@
 use crate::config::{Config, config_file};
 use crate::task::Task;
 use crate::{dirs, file};
-use eyre::Result;
+use eyre::{Result, bail};
 use indoc::formatdoc;
-use std::path::MAIN_SEPARATOR_STR;
+use itertools::Itertools;
+use std::path::{MAIN_SEPARATOR_STR, Path};
 
 /// Open a task in your editor
 ///
@@ -35,12 +36,31 @@ impl TasksEdit {
         let config = Config::get().await?;
         let cwd = dirs::CWD.clone().unwrap_or_default();
         let project_root = config.project_root.clone().unwrap_or(cwd);
-        let task = if let Some(task) = config.tasks_with_aliases().await?.get(&self.task).cloned() {
+        let mut matching = super::info::matching_tasks(&config, &self.task).await?;
+        if matching.len() > 1 {
+            bail!(
+                "'{}' matches more than one task, give the full name of one: {}",
+                self.task,
+                matching.iter().map(|t| &t.name).sorted().join(", ")
+            );
+        }
+        let task = if let Some(task) = matching.pop() {
             task
         } else {
-            let path = Task::task_dir()
-                .await?
-                .join(self.task.replace(':', MAIN_SEPARATOR_STR));
+            // `:build` and `//project:build` name a task in a monorepo, not a path below the
+            // task directory: joined to it, their leading separator would replace it.
+            let relative = self.task.replace(':', MAIN_SEPARATOR_STR);
+            if Path::new(&relative).has_root() {
+                bail!(
+                    "task not found: {}, give a name without a leading ':' or '/' to create one",
+                    self.task
+                );
+            }
+            let path = Task::task_dir().await?.join(relative);
+            // A pattern that matched nothing is not the name of a task to create.
+            if !path.exists() && self.task.contains(['*', '?', '[', '{']) {
+                bail!("no task matches the pattern: {}", self.task);
+            }
             // Only the file's path is needed. A file discovery skipped (not executable, a dotfile)
             // was never trust-checked, so its `#MISE` headers are not parsed or rendered here.
             Task::new(&path, path.parent().unwrap(), &project_root)?
