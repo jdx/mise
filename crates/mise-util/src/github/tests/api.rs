@@ -386,20 +386,53 @@ fn sha(digit: char) -> String {
 /// `a` is the tip, merged after the cutoff; `e` is a side commit of that merge,
 /// older than the cutoff but never the branch's own.
 fn history() -> String {
-    let commit = |id: char, date: &str, parents: &[char]| {
+    listed(&[
+        ('a', "2026-06-10T00:00:00Z", &['b', 'e']),
+        ('e', "2026-06-01T00:00:00Z", &['c']),
+        ('b', "2026-06-09T00:00:00Z", &['c']),
+        ('c', "2026-05-01T00:00:00Z", &[]),
+    ])
+}
+
+/// A page of commits as GitHub lists them: id, committer date and parents.
+fn listed(commits: &[(char, &str, &[char])]) -> String {
+    let commits = commits.iter().map(|(id, date, parents)| {
         serde_json::json!({
-            "sha": sha(id),
+            "sha": sha(*id),
             "commit": {"committer": {"date": date}},
             "parents": parents.iter().map(|p| serde_json::json!({"sha": sha(*p)})).collect::<Vec<_>>(),
         })
+    });
+    serde_json::Value::Array(commits.collect()).to_string()
+}
+
+#[tokio::test]
+async fn test_resolve_commit_before_keeps_a_commit_by_ancestry_not_date() {
+    // `c`, the first commit, is dated after its descendants
+    let mut server = mockito::Server::new_async().await;
+    let _history = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(listed(&[
+            ('a', "2026-06-10T00:00:00Z", &['b', 'e']),
+            ('c', "2026-06-01T00:00:00Z", &[]),
+            ('b', "2026-05-01T00:00:00Z", &['c']),
+            ('e', "2026-04-01T00:00:00Z", &['c']),
+        ]))
+        .create_async()
+        .await;
+    let url = server.url();
+    let resolve = async |keep: char| {
+        let cutoff = "2026-06-05T00:00:00Z".parse().unwrap();
+        resolve_commit_before_from(&url, "o/r", "HEAD", cutoff, Some(&sha(keep)))
+            .await
+            .unwrap()
     };
-    serde_json::json!([
-        commit('a', "2026-06-10T00:00:00Z", &['b', 'e']),
-        commit('e', "2026-06-01T00:00:00Z", &['c']),
-        commit('b', "2026-06-09T00:00:00Z", &['c']),
-        commit('c', "2026-05-01T00:00:00Z", &[]),
-    ])
-    .to_string()
+    // an eligible descendant is taken, though it is dated before the one in use
+    assert_eq!(resolve('c').await, sha('b'));
+    // and a commit that does not hold the one in use is not, whatever the dates
+    assert_eq!(resolve('e').await, sha('e'));
 }
 
 #[tokio::test]

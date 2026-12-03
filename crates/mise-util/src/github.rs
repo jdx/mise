@@ -8,7 +8,7 @@ use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock as Lazy, Mutex};
@@ -1255,24 +1255,43 @@ struct MatchingRef {
 }
 
 impl ListedCommit {
-    fn date(&self) -> Result<jiff::Timestamp> {
-        self.commit
+    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
+        let date: jiff::Timestamp = self
+            .commit
             .committer
             .date
             .parse()
-            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))
+            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))?;
+        Ok(date <= cutoff)
     }
+}
 
-    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
-        Ok(self.date()? <= cutoff)
+/// Whether `ancestor` is a parent of `commit`, a parent of one of those, and so
+/// on, as far as the commits read tell.
+fn descends(commits: &HashMap<String, ListedCommit>, commit: &str, ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![commit];
+    while let Some(sha) = pending.pop() {
+        let Some(commit) = commits.get(sha) else {
+            continue;
+        };
+        for parent in &commit.parents {
+            if parent.sha == ancestor {
+                return true;
+            }
+            if seen.insert(parent.sha.as_str()) {
+                pending.push(&parent.sha);
+            }
+        }
     }
+    false
 }
 
 /// [`resolve_commit`] under a release-age cutoff. A tag or a SHA names its
 /// commit, which is answered however new it is. A branch, `HEAD` for the default
 /// one, or any other ref is followed back along its first parents to the newest
-/// commit made by `cutoff`. A cutoff never moves anyone back from `keep`, the
-/// commit already in use, to an older one while the ref still holds it.
+/// commit made by `cutoff`. While the ref still holds `keep`, the commit already
+/// in use, a cutoff only moves anyone from it to a commit that descends from it.
 pub async fn resolve_commit_before(
     repo: &str,
     git_ref: &str,
@@ -1316,12 +1335,14 @@ async fn resolve_commit_before_from(
         while let Some(commit) = commits.get(&current) {
             if wanted(commit)? {
                 // `keep` may have come in through a merge, off the first
-                // parents. The history is listed newest first, so were it newer
-                // than this commit it would have been read by now.
-                if let Some(kept) = keep.and_then(|keep| commits.get(&keep.to_ascii_lowercase()))
-                    && kept.date()? > commit.date()?
+                // parents. It is only left for a commit that holds it, which
+                // dates, set by whoever commits, cannot tell.
+                if let Some(keep) = keep.map(str::to_ascii_lowercase)
+                    && commits.contains_key(&keep)
+                    && current != keep
+                    && !descends(&commits, &current, &keep)
                 {
-                    return Ok(kept.sha.to_ascii_lowercase());
+                    return Ok(keep);
                 }
                 return Ok(current.to_ascii_lowercase());
             }
