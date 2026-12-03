@@ -15,9 +15,20 @@ pub(crate) fn extract_zip<R: std::io::Read + std::io::Seek>(
 ) -> zip::result::ZipResult<()> {
     #[cfg(unix)]
     let dirs = new_dirs_without_mode(zip, dest)?;
-    zip.extract(dest)?;
+    // Asked before extracting, while the archive has not yet made any existing
+    // directory read-only.
     #[cfg(unix)]
-    set_default_dir_modes(dest, &dirs)?;
+    let mut defaults = std::collections::HashMap::new();
+    #[cfg(unix)]
+    sample_default_modes(dest, &dirs, &mut defaults)?;
+    zip.extract(dest)?;
+    // And after, for `dest` if it was not there and for directories that
+    // extracting made writable.
+    #[cfg(unix)]
+    {
+        sample_default_modes(dest, &dirs, &mut defaults)?;
+        set_default_dir_modes(dest, &dirs, &defaults)?;
+    }
     Ok(())
 }
 
@@ -74,40 +85,55 @@ fn new_dirs_without_mode<R: std::io::Read + std::io::Seek>(
         .collect())
 }
 
-/// Gives each of `dirs` that `extract` left owner-only the permissions of a new
-/// directory: 0777 masked by the umask, or by the default ACL it inherits.
+/// Adds the permissions of a new directory under each of the existing
+/// directories in `dirs` that `defaults` lacks: 0777 masked by the umask, or by
+/// the default ACL, which differs from directory to directory and is inherited
+/// by everything created below. One that cannot be written to is left out.
 #[cfg(unix)]
-fn set_default_dir_modes(
+fn sample_default_modes(
     dest: &Path,
     dirs: &std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    defaults: &mut std::collections::HashMap<std::path::PathBuf, u32>,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    // A default ACL differs from directory to directory, and new directories
-    // inherit it from the one they were created under, so ask each of those.
-    // Read from a probe directory, because the umask cannot be read without
-    // changing it for every thread.
-    let probe = |parent: &Path| -> std::io::Result<u32> {
+    for existing in dirs.values() {
+        // Not there yet, or behind a link that could lead out of `dest`.
+        let below_dest = existing
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .all(|a| dest.join(a).symlink_metadata().is_ok_and(|m| m.is_dir()));
+        if defaults.contains_key(existing) || !dest.is_dir() || !below_dest {
+            continue;
+        }
+        // Read from a probe directory, because the umask cannot be read without
+        // changing it for every thread.
         let probe = tempfile::Builder::new()
             .prefix(".zip-mode-")
             .permissions(std::fs::Permissions::from_mode(0o777))
-            .tempdir_in(parent)?;
-        Ok(probe.path().symlink_metadata()?.permissions().mode() & 0o777)
-    };
-    let mut defaults = std::collections::HashMap::new();
-    for existing in dirs.values() {
-        if defaults.contains_key(existing) {
-            continue;
-        }
-        match probe(&dest.join(existing)) {
-            Ok(mode) => {
-                defaults.insert(existing, mode);
+            .tempdir_in(dest.join(existing));
+        match probe {
+            Ok(probe) => {
+                let mode = probe.path().symlink_metadata()?.permissions().mode();
+                defaults.insert(existing.clone(), mode & 0o777);
             }
-            // The archive made it read-only: what is below stays owner-only.
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(err) => return Err(err),
         }
     }
+    Ok(())
+}
+
+/// Gives each of `dirs` that `extract` left owner-only the mode `defaults` has
+/// for the existing directory above it.
+#[cfg(unix)]
+fn set_default_dir_modes(
+    dest: &Path,
+    dirs: &std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    defaults: &std::collections::HashMap<std::path::PathBuf, u32>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     // Children before parents.
     for (dir, existing) in dirs.iter().rev() {
         let Some(default) = defaults.get(existing) else {

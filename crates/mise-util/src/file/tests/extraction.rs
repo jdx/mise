@@ -291,6 +291,37 @@ fn test_unzip_directories_without_entries_are_not_owner_only() {
     );
 }
 
+/// An existing directory that the archive makes read-only does not keep what is
+/// created below it owner-only.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_below_one_the_archive_makes_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("parent", options.unix_permissions(0o555))
+        .unwrap();
+    zip.start_file("parent/child/file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let parent = dest.join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    assert_eq!(mode(&parent.join("child")), mode(&reference));
+    assert_eq!(mode(&parent), 0o555);
+    // So the temporary directory can be removed.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A new directory takes the default ACL of the directory it is created under,
 /// which can be stricter than the destination's.
 #[test]
