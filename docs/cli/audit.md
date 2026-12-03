@@ -29,9 +29,10 @@ vector and its base score.
 `--monorepo` checks the monorepo root and every directory in
 `[monorepo].config_roots` in one run, each with the configs it would see if
 mise ran there. The table and `--json` list a tool version once however many
-of them ask for it, while SARIF has a result for each file that asks. A
-`[tool_alias]` that gives a tool another backend has to be the same in all
-of these directories and in the current one, or the audit fails.
+of them ask for it, while SARIF has a result for each line that asks for it,
+so projects that include the same file share one. A `[tool_alias]` that
+gives a tool another backend has to be the same in all of these directories
+and in the current one, or the audit fails.
 
 `--no-global` leaves out the tools that only global and system configs or
 `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
@@ -45,7 +46,9 @@ has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 
 `--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 accepts. Each result points at the line of the config file that asks for
-the tool, relative to the root of the git repository. An advisory for a
+the tool, relative to the root of the git repository. For a tool a config
+gets from a local file in its `include`, that is the line of the included
+file. An advisory for a
 version that no file asks for, such as one named on the command line, has
 no location to report, so it is listed as a notification instead of a
 result. Nothing is printed when a version does not resolve, so a partial

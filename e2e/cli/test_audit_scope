@@ -40,7 +40,8 @@ assert_contains "mise audit --monorepo zig 2>&1" "not checked, no known advisory
 assert_fail_contains "cd b && mise audit --monorepo" "GHSA-35jh-r3h4-6jhm"
 assert_fail_contains "MISE_MONOREPO=1 mise audit npm:lodash" "GHSA-35jh-r3h4-6jhm"
 
-# A version two projects ask for is listed once, and SARIF has a result for each.
+# A version two projects ask for is listed once, and SARIF has a result for each
+# line that asks.
 assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq '[.vulnerabilities[] | select(.id == \"GHSA-35jh-r3h4-6jhm\")] | length'" "1"
 mise audit --monorepo --format sarif >../audit.sarif 2>/dev/null || true
 cat <<'EOF' >../location.jq
@@ -49,6 +50,19 @@ cat <<'EOF' >../location.jq
 | "\(.artifactLocation.uri):\(.region.startLine)"
 EOF
 assert "jq -r -f ../location.jq ../audit.sarif | sort | paste -sd, -" "a/mise.toml:2,b/mise.toml:3"
+
+# A version the projects get from a file they include is reported where that
+# file asks for it, once.
+mkdir toolsets
+cat <<EOF >toolsets/lodash.toml
+# shared by every project
+[tools]
+"npm:lodash" = "4.17.15"
+EOF
+echo 'include = ["../toolsets/lodash.toml"]' >a/mise.toml
+echo 'include = ["../toolsets/lodash.toml"]' >b/mise.toml
+mise audit --monorepo --format sarif >../audit.sarif 2>/dev/null || true
+assert "jq -r -f ../location.jq ../audit.sarif | paste -sd, -" "toolsets/lodash.toml:3"
 
 # The global go is checked unless --no-global leaves it out.
 assert_fail_contains "mise audit --monorepo" "GO-2024-2887"

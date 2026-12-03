@@ -1,6 +1,6 @@
 //! A [`Report`] as a SARIF 2.1.0 log, the format GitHub code scanning takes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eyre::Result;
@@ -24,14 +24,23 @@ pub fn source_root() -> Result<PathBuf> {
     Ok(root.unwrap_or(&cwd).to_path_buf())
 }
 
-/// The log for `report`, with paths relative to `root`.
-pub fn log(report: &Report, root: &Path) -> Value {
+/// A file a config includes, as it was read.
+pub struct Include {
+    pub path: PathBuf,
+    /// A remote include is a cached copy, which is no file of the repository.
+    pub remote: bool,
+}
+
+/// The log for `report`, with paths relative to `root`. `includes` has the
+/// files each config includes, the one that wins first.
+pub fn log(report: &Report, root: &Path, includes: &HashMap<PathBuf, Vec<Include>>) -> Value {
     let mut rules: IndexMap<String, Value> = IndexMap::new();
     let mut results = vec![];
     let mut notifications = vec![];
-    let mut files = HashMap::new();
+    let mut files = Files::default();
+    let mut located = HashSet::new();
     let root = file::desymlink_path(root);
-    // One result for each source that asks for the finding's version.
+    // Each source that asks for the finding's version.
     let asked = report
         .findings
         .iter()
@@ -45,10 +54,19 @@ pub fn log(report: &Report, root: &Path) -> Value {
             notifications.push(notification("warning", text));
             continue;
         };
-        let text = files
-            .entry(path.to_path_buf())
-            .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
-        let line = source_line(finding, asker, text);
+        let (path, line) = location(finding, asker, path, includes, &mut files);
+        // Projects that include the same file ask for the version on the same line.
+        // Code scanning has one alert for that line, so the log has one result.
+        let path = file::desymlink_path(&path);
+        if !located.insert((
+            &finding.id,
+            &finding.tool,
+            &finding.version,
+            path.clone(),
+            line,
+        )) {
+            continue;
+        }
         let rule = rules
             .entry(finding.id.clone())
             .or_insert_with(|| rule(finding));
@@ -62,7 +80,7 @@ pub fn log(report: &Report, root: &Path) -> Value {
             "locations": [{
                 "physicalLocation": {
                     // Code scanning shows nothing on a symlink.
-                    "artifactLocation": artifact_location(&file::desymlink_path(path), &root),
+                    "artifactLocation": artifact_location(&path, &root),
                     "region": { "startLine": line },
                 },
             }],
@@ -107,6 +125,56 @@ pub fn log(report: &Report, root: &Path) -> Value {
 /// A source that asks for a version, the tool as it names it and the version as
 /// it asks for it.
 type Asker<'a> = (&'a ToolSource, &'a BackendArg, &'a str);
+
+/// The text of each file read so far, empty for one that cannot be read.
+#[derive(Default)]
+struct Files(HashMap<PathBuf, String>);
+
+impl Files {
+    fn text(&mut self, path: &Path) -> &str {
+        self.0
+            .entry(path.to_path_buf())
+            .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default())
+    }
+}
+
+/// The file and line, counted from 1, where the asker asks for the finding's
+/// tool. A tool that a `mise.toml` gets from a file it includes is found in that
+/// file, since that is where a bump is made. One that comes from a remote
+/// include, which has no file in the repository, is reported at the `include`.
+fn location(
+    finding: &Finding,
+    asker: Asker,
+    path: &Path,
+    includes: &HashMap<PathBuf, Vec<Include>>,
+    files: &mut Files,
+) -> (PathBuf, usize) {
+    let (source, tool, _) = asker;
+    if let ToolSource::MiseToml(_) = source {
+        let text = files.text(path);
+        if let Some(line) = mise_toml_line(text, tool) {
+            return (path.to_path_buf(), line + 1);
+        }
+        let include_line = key_line(text, "include");
+        // The first include that sets the tool is the one in effect, so a remote
+        // one ends the search too.
+        let winner = includes
+            .get(path)
+            .into_iter()
+            .flatten()
+            .find_map(|include| {
+                mise_toml_line(files.text(&include.path), tool).map(|line| (include, line))
+            });
+        return match winner {
+            Some((include, line)) if !include.remote => (include.path.clone(), line + 1),
+            _ => (path.to_path_buf(), include_line.map_or(1, |line| line + 1)),
+        };
+    }
+    (
+        path.to_path_buf(),
+        source_line(finding, asker, files.text(path)),
+    )
+}
 
 fn askers(finding: &Finding) -> impl Iterator<Item = Asker<'_>> {
     let first = (
@@ -304,6 +372,14 @@ fn entry_line(text: &str, section: &str, matches: impl Fn(&str, &Item) -> bool) 
     Some(text.get(..start)?.matches('\n').count())
 }
 
+/// The index of the line of the top-level key `key`.
+fn key_line(text: &str, key: &str) -> Option<usize> {
+    let doc = toml_edit::Document::parse(text).ok()?;
+    let (key, item) = doc.as_table().get_key_value(key)?;
+    let start = key.span().or_else(|| item.span())?.start;
+    Some(text.get(..start)?.matches('\n').count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,10 +480,104 @@ tool = "conda:postgresql"
             ..Default::default()
         };
         let location =
-            log(&report, root.path())["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+            log(&report, root.path(), &HashMap::new())["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
                 .clone();
         assert_eq!(location["artifactLocation"]["uri"], "shared/mise.toml");
         assert_eq!(location["region"]["startLine"], 2);
+    }
+
+    #[test]
+    fn a_tool_from_an_include_is_reported_where_the_include_sets_it() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let shared = write("toolsets/node.toml", "# shared\n[tools]\nnode = \"20\"\n");
+        let lower = write("toolsets/old.toml", "[tools]\nnode = \"18\"\ngo = \"1\"\n");
+        let a = write(
+            "a/mise.toml",
+            "include = [\"../toolsets/old.toml\", \"../toolsets/node.toml\"]\n",
+        );
+        let b = write(
+            "b/mise.toml",
+            "include = [\"../toolsets/node.toml\"]\n\n[tools]\nzig = \"0.13\"\n",
+        );
+        let remote = write(
+            "c/mise.toml",
+            "# shared tools\ninclude = [\"git::x\"]\n\n[tools]\nzig = \"0.13\"\n",
+        );
+        // The cached copy of a remote include.
+        let cached = write("cache/fragment.toml", "[tools]\nnode = \"20\"\n");
+        let local = |path: &PathBuf| Include {
+            path: path.clone(),
+            remote: false,
+        };
+        let fragment = Include {
+            path: cached,
+            remote: true,
+        };
+        let includes = HashMap::from([
+            (a.clone(), vec![local(&shared), local(&lower)]),
+            (b.clone(), vec![local(&shared)]),
+            (remote.clone(), vec![fragment, local(&shared)]),
+        ]);
+        let mut node = finding("A", "node", ToolSource::MiseToml(a.clone()));
+        node.also_asked_by = [b, remote.clone()]
+            .into_iter()
+            .map(|path| crate::audit::Asked {
+                source: ToolSource::MiseToml(path),
+                requested: node.requested.clone(),
+                requested_version: node.requested_version.clone(),
+            })
+            .collect();
+        let go = finding("B", "go", ToolSource::MiseToml(a));
+        let report = Report {
+            findings: vec![node, go],
+            ..Default::default()
+        };
+        let log = log(&report, root.path(), &includes);
+        let locations = log["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let location = &r["locations"][0]["physicalLocation"];
+                format!(
+                    "{} {}:{}",
+                    r["ruleId"].as_str().unwrap(),
+                    location["artifactLocation"]["uri"].as_str().unwrap(),
+                    location["region"]["startLine"]
+                )
+            })
+            .collect_vec();
+        // Both projects get node from the same line, which is one result. A
+        // remote include has no file to point at, also when it overrides a
+        // local one.
+        assert_eq!(
+            locations,
+            vec![
+                "A toolsets/node.toml:3",
+                "A c/mise.toml:2",
+                "B toolsets/old.toml:3",
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_on_one_line_each_have_a_result() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mise.toml");
+        std::fs::write(&path, "tools = { node = \"20\", go = \"20\" }\n").unwrap();
+        let file = || ToolSource::MiseToml(path.clone());
+        let report = Report {
+            findings: vec![finding("A", "node", file()), finding("A", "go", file())],
+            ..Default::default()
+        };
+        let log = log(&report, root.path(), &HashMap::new());
+        assert_eq!(log["runs"][0]["results"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -463,7 +633,7 @@ tool = "conda:postgresql"
             ..Default::default()
         };
 
-        let log = log(&report, root.path());
+        let log = log(&report, root.path(), &HashMap::new());
         let run = &log["runs"][0];
         let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
         let rule = |r: &Value| {

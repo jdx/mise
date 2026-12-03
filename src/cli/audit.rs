@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use console::style;
 use eyre::{Result, ensure};
@@ -9,9 +9,9 @@ use serde::Serialize;
 use crate::args::ToolArg;
 use crate::audit::{self, Finding, Severity, Unchecked, sarif};
 use crate::config::Config;
-use crate::exit;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 use crate::ui::table::MiseTable;
+use crate::{dirs, exit};
 
 /// Check tool versions for known vulnerabilities
 ///
@@ -33,9 +33,10 @@ use crate::ui::table::MiseTable;
 /// `--monorepo` checks the monorepo root and every directory in
 /// `[monorepo].config_roots` in one run, each with the configs it would see if
 /// mise ran there. The table and `--json` list a tool version once however many
-/// of them ask for it, while SARIF has a result for each file that asks. A
-/// `[tool_alias]` that gives a tool another backend has to be the same in all
-/// of these directories and in the current one, or the audit fails.
+/// of them ask for it, while SARIF has a result for each line that asks for it,
+/// so projects that include the same file share one. A `[tool_alias]` that
+/// gives a tool another backend has to be the same in all of these directories
+/// and in the current one, or the audit fails.
 ///
 /// `--no-global` leaves out the tools that only global and system configs or
 /// `MISE_<TOOL>_VERSION` environment variables ask for, so that the result
@@ -49,7 +50,9 @@ use crate::ui::table::MiseTable;
 ///
 /// `--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 /// accepts. Each result points at the line of the config file that asks for
-/// the tool, relative to the root of the git repository. An advisory for a
+/// the tool, relative to the root of the git repository. For a tool a config
+/// gets from a local file in its `include`, that is the line of the included
+/// file. An advisory for a
 /// version that no file asks for, such as one named on the command line, has
 /// no location to report, so it is listed as a notification instead of a
 /// result. Nothing is printed when a version does not resolve, so a partial
@@ -139,6 +142,19 @@ impl Audit {
             .iter()
             .map(|t| t.ba.clone())
             .collect::<HashSet<_>>();
+        // The files each config includes, for SARIF to find a tool in.
+        let mut includes = HashMap::new();
+        for (path, cf) in configs.iter().flat_map(|c| &c.config_files) {
+            includes.entry(path.clone()).or_insert_with(|| {
+                cf.included_paths()
+                    .into_iter()
+                    .map(|path| sarif::Include {
+                        remote: path.starts_with(*dirs::CACHE),
+                        path,
+                    })
+                    .collect_vec()
+            });
+        }
         let mut configured = HashSet::new();
         let mut items = vec![];
         let mut unresolved = IndexSet::new();
@@ -227,7 +243,7 @@ impl Audit {
             // Code scanning closes the alerts a report no longer has, so an
             // incomplete one is not printed.
             AuditFormat::Sarif if unresolved.is_empty() => {
-                let log = sarif::log(&report, &sarif::source_root()?);
+                let log = sarif::log(&report, &sarif::source_root()?, &includes);
                 miseprintln!("{}", serde_json::to_string_pretty(&log)?);
             }
             AuditFormat::Sarif => {}
