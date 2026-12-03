@@ -10,6 +10,11 @@ repository = "https://github.com/jdx/mise"
 log = "0.4"
 reqwest = { version = "0.13", default-features = false }
 
+# `build_client` always uses rustls on Apple platforms, whatever the features:
+# native-tls is Secure Transport there, which stops at TLS 1.2.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
 # The bundled-roots fallback (`with_bundled_roots`) only exists on these targets.
 [target.'cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))'.dependencies]
 webpki-root-certs = { version = "1", optional = true }
