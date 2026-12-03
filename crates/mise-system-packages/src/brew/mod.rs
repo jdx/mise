@@ -188,7 +188,10 @@ impl BrewManager {
                 .await?;
         }
         // only once every dependent is in place, and after ld.so has moved
-        maintenance::remove_superseded_kegs(&poured, &QuietReport::new());
+        // waits for the commit lock and walks the prefix
+        mise_util::file::run_blocking(|| {
+            maintenance::remove_superseded_kegs(&poured, &QuietReport::new())
+        });
         Ok(())
     }
 
