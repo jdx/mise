@@ -17,7 +17,7 @@ import {
 import { beatOf, type Play } from "../kit/grey";
 import type { Pace } from "../kit/pace";
 import { GAP } from "../kit/pace";
-import { loadFacts } from "../load";
+import { loadFacts, referenceDir } from "../load";
 import * as backends from "../scenes/backends";
 import * as open from "../scenes/open";
 import * as packslip from "../scenes/packslip";
@@ -85,14 +85,17 @@ function waiting(c: Capture, name: string, wait: number): Capture {
   };
 }
 
-test("acts 0-II: a recording whose commands wait longer than the plan's takes still fits its sections", (t) => {
-  const f = needFacts(t);
-  if (!f) return;
-  // As recorded on 2026-12-03: `mise use github:cli/cli` looked its version
-  // up for half a second longer than the reference take, which ran backends
-  // to 36 beats of 34 in every recording. packslip's `mise use hk@…` waits
-  // on the same lookup; a check, and a command that only prints, wait on a
-  // busy runner.
+test("acts 0-II: a recording whose commands wait longer than the plan's takes still fits its sections", () => {
+  // The committed reference takes, whatever set the other tests read: the
+  // waits below are added to known timings, not to a recording that may
+  // already be a slow one.
+  const ref = loadFacts(REPO, { dir: referenceDir(REPO), run: "a" });
+  const f = ref.facts as ReelData | null;
+  assert.ok(f, ref.report.join("; "));
+  // On 2026-12-03 `mise use github:cli/cli` looked its version up for 0.5
+  // to 1.1 s longer than the reference take did, which ran backends to 36
+  // beats of 34. packslip's `mise use hk@…` waits on the same lookup; a
+  // check, and a command that only prints, wait on a busy runner.
   const waits: [CaptureId, string, number][] = [
     ["C3", "jq", 0.2],
     ["C5", "check", 0.3],
