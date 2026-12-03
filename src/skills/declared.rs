@@ -360,10 +360,17 @@ pub struct DeclaredFetch {
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
 /// is reported and left for the next run; one that is not what a lockfile says
-/// is an error.
-pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<DeclaredFetch> {
-    // A project and the global config may declare one name, and each links its own.
-    let mut wanted = declarations(config, SkillsScope::Project)?;
+/// is an error. With `monorepo`, `config` covers every project of one.
+pub async fn fetch_declared(
+    config: &Arc<Config>,
+    monorepo: bool,
+    dry_run: bool,
+) -> Result<DeclaredFetch> {
+    // A project and the global config may declare one name, and each links its
+    // own. So does each project of a monorepo, whichever of them ranks higher.
+    let mut wanted = collect(config, &config.config_files, monorepo, |path| {
+        !is_global_config(path)
+    })?;
     wanted.extend(declarations(config, SkillsScope::Global)?);
     let declarations = wanted;
     let mut outcome = DeclaredFetch {
