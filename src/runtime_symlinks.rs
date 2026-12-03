@@ -705,10 +705,26 @@ pub fn is_runtime_symlink(path: &Path) -> bool {
     runtime_symlink_target(path).is_some()
 }
 
+/// [`is_runtime_symlink`] for a directory entry whose own file type already
+/// says it is a link (a symlink or, on Windows, a junction), so its target is
+/// read once without looking at the path first.
+pub fn is_runtime_link_entry(path: &Path) -> bool {
+    std::fs::read_link(path)
+        .ok()
+        .and_then(|link| runtime_target_of(path, link))
+        .is_some()
+}
+
 /// Returns the (relative) target a runtime symlink points to, or None if
 /// `path` is not a runtime symlink.
 fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
     let link = file::resolve_symlink(path).ok().flatten()?;
+    runtime_target_of(path, link)
+}
+
+/// The runtime link `path`, read as `link`, written as `./name`; None when
+/// `link` leads somewhere other than a sibling of `path`.
+fn runtime_target_of(path: &Path, link: PathBuf) -> Option<PathBuf> {
     if link.starts_with("./") {
         return Some(link);
     }
@@ -718,8 +734,19 @@ fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let (parent, name) = (link.parent()?, link.file_name()?);
-    (std::fs::canonicalize(parent).ok()? == std::fs::canonicalize(path.parent()?).ok()?)
-        .then(|| Path::new(".").join(name))
+    let dir = path.parent()?;
+    // mise writes a junction's target with the spelling of the directory the
+    // junction is in, so comparing as written settles nearly every one.
+    // Canonicalizing opens both directories, for every alias of every tool each
+    // time mise lists what is installed, and inside a packaged app's process
+    // tree Windows leaks kernel memory for opens there (#16387). It is left for
+    // a target spelled another way (a data directory reached through a link).
+    let same = crate::install_layout::resolver::same_path(parent, dir)
+        || std::fs::canonicalize(parent)
+            .ok()
+            .zip(std::fs::canonicalize(dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    same.then(|| Path::new(".").join(name))
 }
 
 /// A pre-junction Windows alias: a regular file holding the target path.
