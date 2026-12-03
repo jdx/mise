@@ -392,21 +392,23 @@ fn latest_candidates(
     versions
 }
 
-/// `catalog` with the versions only `listing` has, both oldest first. Each of
-/// those goes after the version it follows in `listing`, so no order between
-/// versions is guessed at; one that follows none `catalog` has goes first.
-fn merge_listings(mut catalog: Vec<VersionInfo>, listing: Vec<VersionInfo>) -> Vec<VersionInfo> {
+/// `listing` with the versions only `catalog` has, both oldest first. Each of
+/// those goes after the version it follows in `catalog`, so no order between
+/// versions is guessed at; one that follows none `listing` has goes first.
+/// A version both have keeps the entry of `listing`, whose release is the one
+/// known to carry the packslip.
+fn merge_listings(mut listing: Vec<VersionInfo>, catalog: Vec<VersionInfo>) -> Vec<VersionInfo> {
     let mut next = 0;
-    for info in listing {
-        match catalog.iter().position(|v| v.version == info.version) {
+    for info in catalog {
+        match listing.iter().position(|v| v.version == info.version) {
             Some(index) => next = index + 1,
             None => {
-                catalog.insert(next, info);
+                listing.insert(next, info);
                 next += 1;
             }
         }
     }
-    catalog
+    listing
 }
 
 /// Why `latest` passes over the release its vendor recommends, when that is
@@ -1656,7 +1658,7 @@ impl PackslipBackend {
             .collect();
         versions.reverse();
         Ok(match catalog {
-            Some(catalog) => merge_listings(catalog, versions),
+            Some(catalog) => merge_listings(versions, catalog),
             None => versions,
         })
     }
@@ -3590,7 +3592,6 @@ mod tests {
                 r#"
 [versions."1.50.0"]
 created_at = 2026-11-20T00:00:00Z
-release_url = "https://github.com/jdx/fnox/releases/tag/v1.50.0"
 
 [versions."1.51.0"]
 created_at = 2026-12-02T16:14:00Z
@@ -3599,8 +3600,9 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             )
             .create_async()
             .await;
-        // Read from GitHub before 1.51.0 was published, and it reaches further
-        // back than the catalog does.
+        // Read from GitHub before 1.51.0 was published. It reaches further back
+        // than the catalog does, and has the release of 1.50.0, which the
+        // catalog does not name.
         let asset_listing = server
             .mock(
                 "GET",
@@ -3631,21 +3633,35 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         ));
         let _cache_cleanup = RetryLifecycleCacheCleanup(ba.cache_path().to_path_buf());
         let backend = PackslipBackend::from_arg((*ba).clone());
-        let versions =
-            |listing: Vec<VersionInfo>| listing.into_iter().map(|v| v.version).collect::<Vec<_>>();
+        let releases = |listing: Vec<VersionInfo>| {
+            listing
+                .into_iter()
+                .map(|v| {
+                    (
+                        v.version,
+                        v.release_url.as_deref().and_then(release_url_tag),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("1.49.0".to_string(), Some("v1.49.0".to_string())),
+            ("1.50.0".to_string(), Some("v1.50.0".to_string())),
+            ("1.51.0".to_string(), Some("v1.51.0".to_string())),
+        ];
 
         let refreshed = backend
             .vendor_listing(&project, "jdx/fnox", true)
             .await
             .unwrap();
-        assert_eq!(versions(refreshed), ["1.49.0", "1.50.0", "1.51.0"]);
+        assert_eq!(releases(refreshed), expected);
         asset_listing.assert_async().await;
         // which is what a plain read is then served from the cache
         let cached = backend
             .vendor_listing(&project, "jdx/fnox", false)
             .await
             .unwrap();
-        assert_eq!(versions(cached), ["1.49.0", "1.50.0", "1.51.0"]);
+        assert_eq!(releases(cached), expected);
     }
 
     #[tokio::test]
@@ -4847,18 +4863,18 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
                 .map(|v| version_info(Some(v.to_string()), None, None).unwrap())
                 .collect()
         };
-        let merged = |catalog: &[&str], other: &[&str]| -> Vec<String> {
-            merge_listings(listing(catalog), listing(other))
+        let merged = |asset_listing: &[&str], catalog: &[&str]| -> Vec<String> {
+            merge_listings(listing(asset_listing), listing(catalog))
                 .into_iter()
                 .map(|v| v.version)
                 .collect()
         };
         // the catalog is ahead, the usual case right after a release
         assert_eq!(
-            merged(&["1.0.0", "1.1.0", "1.2.0"], &["1.0.0", "1.1.0"]),
+            merged(&["1.0.0", "1.1.0"], &["1.0.0", "1.1.0", "1.2.0"]),
             ["1.0.0", "1.1.0", "1.2.0"]
         );
-        // the other listing is ahead, reaches further back, and fills a gap
+        // the catalog is ahead, reaches further back, and fills a gap
         assert_eq!(
             merged(
                 &["1.0.0", "1.2.0"],
@@ -4866,15 +4882,23 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             ),
             ["0.9.0", "1.0.0", "1.1.0", "1.2.0", "1.3.0"]
         );
+        // the asset listing is ahead, and the catalog adds nothing
+        assert_eq!(
+            merged(&["1.0.0", "1.1.0", "1.2.0"], &["1.0.0", "1.1.0"]),
+            ["1.0.0", "1.1.0", "1.2.0"]
+        );
         assert_eq!(merged(&[], &["1.0.0", "1.1.0"]), ["1.0.0", "1.1.0"]);
-        // a version both have is the catalog's entry
-        let catalog = vec![VersionInfo {
-            release_url: Some("catalog".into()),
+        // a version both have keeps the asset listing's entry, and with it the
+        // release that carries the packslip, whatever the catalog says of it
+        let entry = |release_url: Option<&str>| VersionInfo {
+            release_url: release_url.map(str::to_string),
             ..version_info(Some("1.0.0".into()), None, None).unwrap()
-        }];
-        let merged = merge_listings(catalog, listing(&["1.0.0"]));
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].release_url.as_deref(), Some("catalog"));
+        };
+        for catalog in [entry(None), entry(Some("catalog"))] {
+            let merged = merge_listings(vec![entry(Some("asset listing"))], vec![catalog]);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].release_url.as_deref(), Some("asset listing"));
+        }
     }
 
     #[test]
