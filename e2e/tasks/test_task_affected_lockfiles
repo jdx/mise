@@ -65,6 +65,9 @@ EOF2
 cat <<'EOF2' >pyproject.toml
 [tool.uv.workspace]
 members = ["py/*"]
+
+[dependency-groups]
+dev = ["ruff"]
 EOF2
 mkdir -p py/web py/cli
 cat <<'EOF2' >py/web/pyproject.toml
@@ -89,6 +92,9 @@ requires-python = ">=3.12"
 [manifest]
 members = ["cli", "web"]
 
+[manifest.dependency-groups]
+dev = [{ name = "ruff" }]
+
 [[package]]
 name = "cli"
 version = "0.1.0"
@@ -97,6 +103,11 @@ source = { editable = "py/cli" }
 [[package]]
 name = "pytest"
 version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "ruff"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 
 [[package]]
@@ -127,6 +138,14 @@ git commit -qam bump-pytest
 output=$(mise run --affected --affected-explain --jobs 1 build)
 assert_contains "echo \"$output\"" "lockfile change: uv.lock"
 assert "cat affected.log" "py/web"
+
+# The root has no [project], so uv installs its dependency groups for every
+# member: bumping a package only they lock selects every Python project.
+sed -i 's/0\.5\.0/0.6.0/' uv.lock
+git commit -qam bump-ruff
+: >affected.log
+mise run --affected --jobs 1 build
+assert "sort affected.log" $'py/cli\npy/web'
 
 # Bumping a crate selects the member that locks it and its dependents.
 sed -i 's/version = "1\.0\.0"/version = "1.0.1"/' Cargo.lock
