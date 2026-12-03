@@ -50,7 +50,8 @@ struct ExtraCaCerts {
     #[cfg(any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     ))]
     certs: Vec<reqwest::Certificate>,
 }
@@ -97,7 +98,8 @@ pub fn set_extra_ca_certs(path: Option<&Path>) {
     any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     )
 ))]
 fn extra_ca_certs_error() -> Option<String> {
@@ -121,7 +123,8 @@ fn warn_unusable_extra_ca_certs(extra: &mut ExtraCaCerts) {
 #[cfg(any(
     feature = "native-tls",
     feature = "rustls",
-    feature = "rustls-native-roots"
+    feature = "rustls-native-roots",
+    target_vendor = "apple"
 ))]
 fn load_extra_ca_certs(extra: &mut ExtraCaCerts, path: &Path) -> Result<(), String> {
     let pem = std::fs::read(path).map_err(|err| err.to_string())?;
@@ -136,7 +139,8 @@ fn load_extra_ca_certs(extra: &mut ExtraCaCerts, path: &Path) -> Result<(), Stri
 #[cfg(not(any(
     feature = "native-tls",
     feature = "rustls",
-    feature = "rustls-native-roots"
+    feature = "rustls-native-roots",
+    target_vendor = "apple"
 )))]
 fn load_extra_ca_certs(_extra: &mut ExtraCaCerts, _path: &Path) -> Result<(), String> {
     Err("this build of mise has no TLS support".to_string())
@@ -146,7 +150,8 @@ fn load_extra_ca_certs(_extra: &mut ExtraCaCerts, _path: &Path) -> Result<(), St
 #[cfg(any(
     feature = "native-tls",
     feature = "rustls",
-    feature = "rustls-native-roots"
+    feature = "rustls-native-roots",
+    target_vendor = "apple"
 ))]
 fn with_extra_ca_certs(builder: ClientBuilder) -> ClientBuilder {
     let mut extra = EXTRA_CA_CERTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,7 +169,8 @@ fn with_extra_ca_certs(builder: ClientBuilder) -> ClientBuilder {
 #[cfg(not(any(
     feature = "native-tls",
     feature = "rustls",
-    feature = "rustls-native-roots"
+    feature = "rustls-native-roots",
+    target_vendor = "apple"
 )))]
 fn with_extra_ca_certs(builder: ClientBuilder) -> ClientBuilder {
     let mut extra = EXTRA_CA_CERTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,7 +248,8 @@ fn has_extra_ca_certs() -> bool {
     #[cfg(any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     ))]
     {
         let extra = EXTRA_CA_CERTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,7 +258,8 @@ fn has_extra_ca_certs() -> bool {
     #[cfg(not(any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     )))]
     false
 }
@@ -267,7 +275,8 @@ fn discard_extra_ca_certs(err: &reqwest::Error) {
     #[cfg(any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     ))]
     extra.certs.clear();
     let mut message = err.to_string();
@@ -363,7 +372,8 @@ mod tests {
     any(
         feature = "native-tls",
         feature = "rustls",
-        feature = "rustls-native-roots"
+        feature = "rustls-native-roots",
+        target_vendor = "apple"
     )
 ))]
 mod extra_ca_certs_tests {
@@ -461,7 +471,11 @@ mod extra_ca_certs_tests {
         backends.push(("native-tls", || {
             Client::builder().no_proxy().tls_backend_native()
         }));
-        #[cfg(any(feature = "rustls", feature = "rustls-native-roots"))]
+        #[cfg(any(
+            feature = "rustls",
+            feature = "rustls-native-roots",
+            target_vendor = "apple"
+        ))]
         backends.push(("rustls", || {
             Client::builder().no_proxy().tls_backend_rustls()
         }));
