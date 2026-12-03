@@ -1326,25 +1326,18 @@ async fn resolve_commit_before_from(
     if let Some(fixed) = fixed_commit(api_url, repo, git_ref, &tip).await? {
         return Ok(fixed.to_ascii_lowercase());
     }
+    let keep = keep.map(str::to_ascii_lowercase);
     let mut current = tip.clone();
     let mut page = 1;
     let mut more = history.len() == HISTORY_PAGE;
     let mut commits: HashMap<String, ListedCommit> = HashMap::new();
     loop {
         commits.extend(history.drain(..).map(|c| (c.sha.clone(), c)));
+        let mut found = false;
         while let Some(commit) = commits.get(&current) {
             if wanted(commit)? {
-                // `keep` may have come in through a merge, off the first
-                // parents. It is only left for a commit that holds it, which
-                // dates, set by whoever commits, cannot tell.
-                if let Some(keep) = keep.map(str::to_ascii_lowercase)
-                    && commits.contains_key(&keep)
-                    && current != keep
-                    && !descends(&commits, &current, &keep)
-                {
-                    return Ok(keep);
-                }
-                return Ok(current.to_ascii_lowercase());
+                found = true;
+                break;
             }
             match commit.parents.first() {
                 Some(parent) => current = parent.sha.clone(),
@@ -1353,7 +1346,24 @@ async fn resolve_commit_before_from(
                 ),
             }
         }
-        if !more || page == HISTORY_PAGES {
+        let readable = more && page < HISTORY_PAGES;
+        if found {
+            // `keep` may have come in through a merge, off the first parents. It
+            // is only left for a commit that holds it, which dates, set by
+            // whoever commits, cannot tell.
+            let Some(keep) = keep
+                .as_deref()
+                .filter(|keep| current != *keep && !descends(&commits, &current, keep))
+            else {
+                return Ok(current.to_ascii_lowercase());
+            };
+            // until the history read runs out, an older page may still show
+            // that it does, or that the ref holds `keep` at all
+            if !readable {
+                let held = commits.contains_key(keep);
+                return Ok(if held { keep } else { &current }.to_ascii_lowercase());
+            }
+        } else if !readable {
             bail!(
                 "found no commit of {git_ref} of {repo} older than the minimum_release_age cutoff {cutoff} in its recent history"
             );

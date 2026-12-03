@@ -394,6 +394,55 @@ fn history() -> String {
     ])
 }
 
+#[tokio::test]
+async fn test_resolve_commit_before_reads_on_for_the_commit_in_use() {
+    // a full first page: `a`, the merge, `b` before it, and unrelated filler
+    let mut first: Vec<serde_json::Value> = serde_json::from_str(&listed(&[
+        ('a', "2026-06-10T00:00:00Z", &['b', 'e']),
+        ('b', "2026-06-01T00:00:00Z", &['c']),
+    ]))
+    .unwrap();
+    first.extend((first.len()..HISTORY_PAGE).map(|i| {
+        serde_json::json!({
+            "sha": format!("{i:040}"),
+            "commit": {"committer": {"date": "2026-05-20T00:00:00Z"}},
+            "parents": [],
+        })
+    }));
+    let mut server = mockito::Server::new_async().await;
+    let _first = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::UrlEncoded("page".into(), "1".into()))
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::Value::Array(first).to_string())
+        .create_async()
+        .await;
+    let _second = server
+        .mock("GET", "/repos/o/r/commits")
+        .match_query(mockito::Matcher::UrlEncoded("page".into(), "2".into()))
+        .with_header("content-type", "application/json")
+        .with_body(listed(&[
+            ('e', "2026-05-10T00:00:00Z", &['c']),
+            ('c', "2026-05-02T00:00:00Z", &['d']),
+            ('d', "2026-05-01T00:00:00Z", &[]),
+        ]))
+        .create_async()
+        .await;
+    let url = server.url();
+    let resolve = async |keep: char| {
+        let cutoff = "2026-06-05T00:00:00Z".parse().unwrap();
+        resolve_commit_before_from(&url, "o/r", "HEAD", cutoff, Some(&sha(keep)))
+            .await
+            .unwrap()
+    };
+    // a merge brought it in, which only the second page shows
+    assert_eq!(resolve('e').await, sha('e'));
+    // further back than the first page, but `b` descends from it
+    assert_eq!(resolve('d').await, sha('b'));
+    // nowhere in the history, so it holds nothing back
+    assert_eq!(resolve('f').await, sha('b'));
+}
+
 /// A page of commits as GitHub lists them: id, committer date and parents.
 fn listed(commits: &[(char, &str, &[char])]) -> String {
     let commits = commits.iter().map(|(id, date, parents)| {
