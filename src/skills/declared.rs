@@ -682,6 +682,21 @@ async fn upgrade(
         current.as_deref().map_or("none", short),
         short(&commit)
     );
+    // moved without an entry, the skill could be neither linked nor installed
+    if declaration.in_locked_root && declaration.maintained_lockfile(config).is_none() {
+        if !Settings::get().lockfile_enabled() {
+            bail!("`tool_config.locked` requires lockfile to be enabled");
+        }
+        let flag = if is_global_config(&declaration.config) {
+            " --global"
+        } else {
+            ""
+        };
+        bail!(
+            "`tool_config.locked` needs a lock entry, and there is no lockfile to keep one in. \
+             Run `mise lock{flag}` first"
+        );
+    }
     if dry_run {
         miseprintln!("Would upgrade skill {name} {change}");
         return Ok(true);

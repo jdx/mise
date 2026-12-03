@@ -82,6 +82,16 @@ printf '\n[tool_config]\nlocked = true\n' >>mise.toml
 assert_succeed "mise upgrade"
 assert_contains "cat mise.lock" "commit = \"$new\""
 
+# with no lockfile to record the move in, such a root cannot take it
+cp mise.toml mise.toml.locked
+mv mise.lock mise.lock.locked
+sed -i.bak 's/^ref = .*/ref = "main"/' mise.toml
+assert_fail "mise skills upgrade" "could not upgrade skills: registry-submission"
+assert_contains "mise skills upgrade --dry-run 2>&1 || true" "there is no lockfile to keep one in"
+assert_fail "test -e mise.lock"
+mv mise.toml.locked mise.toml
+mv mise.lock.locked mise.lock
+
 # upgrading only the global skills leaves the project's links alone
 mkdir -p "$MISE_CONFIG_DIR"
 cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
