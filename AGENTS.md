@@ -231,6 +231,15 @@ If a compatibility window is required, removal remains 12 months after `warn_at`
 
 For temporary code with no user-facing deprecation, such as a migration or a fallback that reads what an older mise wrote, use `remove_by!("2027.1.0", "id")` from `src/output.rs`. It is a compile-time assertion, so the build fails once the version reaches `remove_at`; remove every `remove_by!` with that id and the code it guards.
 
+## Experimental Features
+
+Every experimental feature has a version to revisit it by: the mise version at which someone decides whether it becomes stable, is removed, or stays experimental.
+
+- A new experimental feature needs one before it merges. Use mise version format, 12 months out unless jdx asks for something else.
+- Config the schema describes is a constant in `crates/mise-config/src/experimental.rs`: `NAME = "what it is", revisit "2027.12.0";`.
+- A feature with no schema key of its own goes in `OTHERS` in that file. An `[experimental]` setting or an `ensure_experimental` call that uses no constant is listed in the tests there under the feature it belongs to, and they fail until it is.
+- Once mise reaches the version, `no_experimental_feature_is_past_its_revisit_version` fails. Make the feature stable or remove it; do not move the date later without jdx's agreement.
+
 ## Important Implementation Notes
 
 ### Backend System
