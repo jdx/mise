@@ -1115,6 +1115,39 @@ impl Toolset {
         installed_version_ships_bin(config, &installed, tv, bin_name).await
     }
 
+    /// Whether [`Self::install_missing_bin`] could find a provider of `bin_name` among these
+    /// tools. It reads only the registry and what is installed, so a toolset resolved offline
+    /// answers it, and a command nothing configured provides (a typo, usually) costs no
+    /// version lookup. `false` means there is nothing to install; `true` is no promise that
+    /// there is.
+    pub async fn may_provide_bin(&self, config: &Arc<Config>, bin_name: &str) -> bool {
+        let registry_provides = self.versions.keys().any(|ba| {
+            REGISTRY
+                .get(&ba.short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        });
+        if registry_provides {
+            return true;
+        }
+        for (backend, tv) in self.list_current_installed_versions(config) {
+            if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
+                return true;
+            }
+        }
+        let Ok(installed) = self.list_installed_versions(config).await else {
+            // Unknown is not "no": let the caller resolve and report the error.
+            return true;
+        };
+        for (backend, _) in self.list_versions_by_plugin() {
+            for (_, tv) in installed.iter().filter(|(p, _)| p.ba() == backend.ba()) {
+                if let Ok(Some(_bin)) = backend.which(config, tv, bin_name).await {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Installs the missing configured versions of the tools that provide `bin_name`. `typed`
     /// says whether the user typed the command that wants the bin, as with a shim, rather than
     /// the shell asking after a mistyped command: without a typed command, a tool an untrusted

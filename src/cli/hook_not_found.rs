@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use crate::request_exit;
 
 use eyre::Result;
@@ -6,7 +8,7 @@ use crate::config::config_file::is_path_trusted;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::registry::{REGISTRY, tool_enabled};
 use crate::shell::ShellType;
-use crate::toolset::ToolsetBuilder;
+use crate::toolset::{ResolveOptions, ToolsetBuilder};
 
 use super::r#use::Use;
 
@@ -41,25 +43,46 @@ impl HookNotFound {
                 .filter(|(path, _)| is_global_config(path) || is_path_trusted(path))
                 .map(|(path, cf)| (path.clone(), cf.clone()))
                 .collect();
-            let mut ts = ToolsetBuilder::new()
-                .with_config_files(trusted)
+            // Most commands that reach here are typos. Resolving versions can wait on the
+            // network for every configured tool that is not installed, so the first look
+            // is offline, and only a possible provider is worth a full resolve (#16420).
+            let may_provide = ToolsetBuilder::new()
+                .with_config_files(trusted.clone())
+                .with_resolve_options(ResolveOptions {
+                    offline: true,
+                    ..ResolveOptions::without_lockfile_warnings()
+                })
                 .build(&config)
-                .await?;
-            if ts
-                .install_missing_bin(&mut config, &self.bin, false)
                 .await?
-                .is_some()
-            {
-                return Ok(());
+                .may_provide_bin(&config, &self.bin)
+                .await;
+            let mut configured = vec![];
+            if may_provide {
+                let mut ts = ToolsetBuilder::new()
+                    .with_config_files(trusted)
+                    .build(&config)
+                    .await?;
+                if ts
+                    .install_missing_bin(&mut config, &self.bin, false)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                configured = ts
+                    .list_current_versions()
+                    .into_iter()
+                    .map(|(_, version)| version.ba().short.clone())
+                    .collect();
             }
             if settings.not_found_auto_install_registry
                 && let Some(tool) = registry_bin_provider(&self.bin, &settings)
-                && !ts
-                    .list_current_versions()
-                    .into_iter()
-                    .any(|(_, version)| version.ba().short == tool)
+                && !configured.iter().any(|short| short == tool)
                 && !untrusted_config_may_request(&config, tool)
             {
+                // The user asked for this install, so it gets the network budget of
+                // `mise use`, not the one this command has for answering a typo.
+                crate::env::PREFER_OFFLINE.store(false, Ordering::Relaxed);
                 Use::use_global_registry_tool(tool).await?;
                 return Ok(());
             }

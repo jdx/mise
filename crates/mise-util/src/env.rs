@@ -1519,7 +1519,18 @@ fn prefer_offline(args: &[String]) -> bool {
 
 /// Commands that should not fetch remote versions.
 const PREFER_OFFLINE_COMMANDS: &[&str] = &[
-    "activate", "current", "direnv", "env", "exec", "hook-env", "ls", "where", "which", "x",
+    "activate",
+    "current",
+    "direnv",
+    "env",
+    "exec",
+    "hook-env",
+    // The shell waits on this for every command it cannot find, typos included.
+    "hook-not-found",
+    "ls",
+    "where",
+    "which",
+    "x",
 ];
 
 /// Commands whose whole purpose is to enumerate remote versions, or to report
@@ -2516,6 +2527,14 @@ mod tests {
             "hook-env",
         ])));
         assert!(prefer_offline_command(&args(&["mise", "-C/tmp", "env",])));
+        assert!(prefer_offline_command(&args(&[
+            "mise",
+            "hook-not-found",
+            "-s",
+            "bash",
+            "--",
+            "typo",
+        ])));
         assert!(!prefer_offline_command(&args(&[
             "mise", "--cd", "/tmp", "lock"
         ])));

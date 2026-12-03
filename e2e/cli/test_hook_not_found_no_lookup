@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+# A command that no configured tool provides must not wait on version lookups for
+# the configured tools that are not installed.
+# https://github.com/jdx/mise/issues/16420
+
+cat >mise.toml <<EOF
+[tools]
+node = "lts"
+python = "3.12"
+jq = "latest"
+"github:cli/cli" = "latest"
+EOF
+
+# Stands in for a network that hangs: any lookup fails at once, and says so.
+export HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1
+export https_proxy=$HTTPS_PROXY http_proxy=$HTTP_PROXY
+
+# A typo resolves nothing, so there is no failed lookup to report.
+assert "mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || true" ""
+
+# A command the uninstalled tool provides is still looked up, once and without retries.
+output="$(mise hook-not-found -s bash -- node 2>&1 || true)"
+assert_contains_text "$output" "node@lts"
+assert_not_contains_text "$output" "retrying"
