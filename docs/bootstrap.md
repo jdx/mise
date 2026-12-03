@@ -326,6 +326,10 @@ Otherwise it goes to `$MISE_STATE_DIR/bootstrap/last-applied.json`, normally
 `~/.local/state/mise/bootstrap/last-applied.json`. Readers show whichever is
 newer.
 
+Writing the record prints nothing, also when sudo refuses the write and the
+record goes to the per-user file. `MISE_DEBUG=1` shows the command mise ran
+with `sudo -n` and what sudo answered.
+
 ### Follow-up items
 
 If a run leaves something for you to do, such as starting a new login session

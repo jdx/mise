@@ -1724,8 +1724,16 @@ fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
 /// Write `content` to `path` as a root-owned file, creating `directories`
 /// (root-owned, mode 0755) first. Runs the writes directly as root, and
 /// otherwise through the `__apply-system-plan` helper, which elevates.
+///
+/// For a file mise keeps for itself rather than a change the user asked for:
+/// the helper never prompts, and neither its command line nor a refusal
+/// reaches the terminal. A refusal is in the error.
 #[cfg(unix)]
-pub fn write_root_owned_file(directories: &[PathBuf], path: &Path, content: &str) -> Result<()> {
+pub fn write_root_owned_file_quietly(
+    directories: &[PathBuf],
+    path: &Path,
+    content: &str,
+) -> Result<()> {
     let mut actions = directories
         .iter()
         .map(|directory| PrivilegedAction::CreateDirectory {
@@ -1752,7 +1760,7 @@ pub fn write_root_owned_file(directories: &[PathBuf], path: &Path, content: &str
     }
     let input = serde_json::to_vec(&PrivilegedPlan { actions })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    crate::sudo::run_with_input(
+    crate::sudo::run_with_input_quietly(
         &executable,
         &[
             "--no-config".to_string(),

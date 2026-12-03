@@ -1,10 +1,11 @@
 //! The single place in mise that may elevate privileges.
 //!
 //! System package managers and declarative system mutations that require
-//! root use this. Every elevated command logs its full argv before running,
-//! never prompts for a password without a TTY, suspends the progress display
-//! while it owns the terminal, and can be disabled entirely with
-//! `system_packages.sudo = false`.
+//! root use this. Every elevated command logs its full argv before running
+//! (at debug level for a write nobody asked for, see
+//! [`run_with_input_quietly`]), never prompts for a password without a TTY,
+//! suspends the progress display while it owns the terminal, and can be
+//! disabled entirely with `system_packages.sudo = false`.
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -462,6 +463,53 @@ pub fn run_with_reader(
     Ok(())
 }
 
+/// Run one elevated helper with its private payload on stdin, for a write
+/// nobody asked for, such as the record of a bootstrap run.
+///
+/// It never prompts, and nothing reaches the terminal. The argv is logged at
+/// debug level: printed after the run's own output, a bare helper command
+/// line reads as a second apply nobody confirmed. The elevator's output is
+/// kept for the error instead of being shown, because a rule may allow
+/// `sudo -n true` without allowing the helper, and the caller then goes
+/// without the write.
+pub fn run_with_input_quietly(program: &str, args: &[String], input: &[u8]) -> Result<()> {
+    without_prompt(|| {
+        let argv = argv(program, args);
+        ensure_stdin_elevation_available()?;
+        log::debug!("$ {}", argv.join(" "));
+        run_captured(&argv, input)
+    })
+}
+
+/// Run `argv` with `input` on stdin and nothing on the terminal. A failure
+/// carries what the command wrote to stderr.
+fn run_captured(argv: &[String], input: &[u8]) -> Result<()> {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // an elevator that refuses exits without reading stdin, so the write can
+    // fail with a broken pipe; wait for it first and report its status
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin is available")
+        .write_all(input);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "`{}` failed with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    written?;
+    Ok(())
+}
+
 /// Run one elevated helper with a private stdin payload and capture stdout.
 /// Stderr remains attached to the terminal for sudo prompts and diagnostics.
 pub fn run_with_input_output(program: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>> {
@@ -720,6 +768,21 @@ mod tests {
         assert_eq!(noninteractive_flag("pkexec"), None);
         assert!(is_sudo("/usr/bin/sudo"));
         assert!(!is_sudo("run0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_keeps_a_refusal_for_the_error() {
+        let sh = |script: &str| {
+            let argv = ["sh", "-c", script].map(str::to_string);
+            // larger than a pipe, so a command that never reads it shows up
+            run_captured(&argv, &vec![b'x'; 1 << 20])
+        };
+        sh("cat >/dev/null").unwrap();
+        let error = sh("echo 'sudo: a password is required' >&2; exit 1").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(error.contains("sudo: a password is required"), "{error}");
     }
 
     /// Each elevated helper binds the guard for the rest of its body, so the

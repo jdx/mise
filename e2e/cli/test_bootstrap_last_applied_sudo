@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# The last-applied record goes to the root-owned location when sudo needs no
+# password. Nobody asked for that write, so it shows nothing on the terminal:
+# not the helper's command line after the run's own output, and not sudo's
+# refusal when a rule allows `sudo -n true` but not the helper.
+
+if [[ $(id -u) == 0 ]]; then
+  echo "skipping: root writes the record without sudo"
+  exit 0
+fi
+
+mkdir managed bin
+managed="$PWD/managed/example.conf"
+export __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR="$PWD/system-record"
+export SUDO_LOG="$PWD/sudo.log"
+export SUDO_STDIN="$PWD/sudo.stdin"
+export PATH="$PWD/bin:$PATH"
+
+# a sudo whose `sudo -n true` always works; it keeps the helper's command line
+# and plan instead of running it, or refuses it like a rule that allows less
+cat <<'EOF' >bin/sudo
+#!/usr/bin/env bash
+echo "$*" >>"$SUDO_LOG"
+if [[ $* == "-n true" ]]; then
+  exit 0
+fi
+if [[ -n ${SUDO_REFUSES:-} ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+cat >"$SUDO_STDIN"
+EOF
+chmod +x bin/sudo
+
+cat <<EOF >mise.toml
+[bootstrap.files."$managed"]
+content = "first"
+EOF
+
+bootstrap="MISE_DEBUG=0 MISE_TRACE=0 MISE_LOG_LEVEL=info mise bootstrap --yes --only files"
+
+# the helper runs without a prompt, and its command line is not printed
+out="$(bash -c "$bootstrap" 2>&1)"
+assert_not_contains_text "$out" "__apply-system-plan"
+assert_contains "cat '$SUDO_LOG'" "--no-config --no-env --no-hooks bootstrap __apply-system-plan"
+assert_succeed "grep -q '^-n .*__apply-system-plan\$' '$SUDO_LOG'"
+assert_contains "cat '$SUDO_STDIN'" "$__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR/last-applied.json"
+assert_fail "test -e '$MISE_STATE_DIR/bootstrap/last-applied.json'"
+
+# a refused helper falls back to the per-user record, without sudo's error
+out="$(SUDO_REFUSES=1 bash -c "$bootstrap" 2>&1)"
+assert_not_contains_text "$out" "__apply-system-plan"
+assert_not_contains_text "$out" "a password is required"
+assert_succeed "jq -e '.steps.file.unchanged == 1' '$MISE_STATE_DIR/bootstrap/last-applied.json'"
+
+# debug output says what ran and why the record went elsewhere
+out="$(SUDO_REFUSES=1 MISE_DEBUG=1 bash -c "mise bootstrap --yes --only files" 2>&1)"
+assert_contains_text "$out" "bootstrap __apply-system-plan"
+assert_contains_text "$out" "sudo: a password is required"
+assert_contains_text "$out" "writing the per-user record"
