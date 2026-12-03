@@ -3296,23 +3296,15 @@ fn new_dirs_without_mode<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     dest: &Path,
 ) -> zip::result::ZipResult<std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>> {
-    use std::path::{Component, PathBuf};
-
     let mut dirs = std::collections::BTreeSet::new();
     let mut with_mode = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i)?;
-        // Where `extract` writes the entry: a leading `/` is dropped.
-        let mut path = PathBuf::new();
-        for component in Path::new(entry.name()?.as_ref()).components() {
-            match component {
-                Component::Normal(name) => path.push(name),
-                Component::ParentDir => {
-                    path.pop();
-                }
-                _ => {}
-            }
-        }
+        // Where `extract` writes the entry. It reads names with Windows rules
+        // on every host, so `\` separates directories too.
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
         let parents = path.ancestors().skip(1);
         dirs.extend(
             parents

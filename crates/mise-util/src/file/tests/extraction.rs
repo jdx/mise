@@ -265,6 +265,7 @@ fn test_unzip_directories_without_entries_are_not_owner_only() {
     zip.start_file("lib/app/ebin/mod.beam", options).unwrap();
     zip.start_file("share/doc/README", options).unwrap();
     zip.start_file("kept/file", options).unwrap();
+    zip.start_file("win\\sub\\file", options).unwrap();
     zip.finish().unwrap();
 
     let dest = dir.path().join("out");
@@ -277,7 +278,7 @@ fn test_unzip_directories_without_entries_are_not_owner_only() {
     let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
     let reference = dir.path().join("reference");
     std::fs::create_dir(&reference).unwrap();
-    for implicit in ["lib", "lib/app", "share", "share/doc"] {
+    for implicit in ["lib", "lib/app", "share", "share/doc", "win", "win/sub"] {
         assert_eq!(mode(&dest.join(implicit)), mode(&reference), "{implicit}");
     }
     // Stored modes and directories that were already there are left alone.
@@ -285,7 +286,7 @@ fn test_unzip_directories_without_entries_are_not_owner_only() {
     assert_eq!(mode(&kept), 0o700);
     assert_eq!(
         ls(&dest).unwrap().len(),
-        3,
+        4,
         "the probe directory is removed"
     );
 }
