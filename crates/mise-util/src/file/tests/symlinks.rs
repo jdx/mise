@@ -881,6 +881,87 @@ fn canonicalize_cached_remembers_the_ancestors_of_a_resolved_path() {
     assert_eq!(canonicalize_cached(&link), None);
 }
 
+/// A path below a directory resolved earlier resolves to what the system gives,
+/// whatever lies below that directory: a plain name, a link, a `..` that leaves
+/// a link's target, or a spelling only a directory can have.
+#[cfg(unix)]
+#[test]
+fn canonicalize_cached_resolves_below_a_resolved_directory_as_the_system_does() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::create_dir_all(root.join("a/c/d")).unwrap();
+    fs::create_dir_all(root.join("elsewhere/target/e")).unwrap();
+    fs::write(root.join("a/file"), "").unwrap();
+    fs::write(root.join("a/other-file"), "").unwrap();
+    symlink(root.join("elsewhere/target"), root.join("a/link")).unwrap();
+    assert_eq!(
+        canonicalize_cached(&root.join("a/b")),
+        Some(root.join("a/b"))
+    );
+
+    for below in [
+        "a/c/d",
+        "a/file",
+        "a/link",
+        "a/link/e",
+        "a/link/..",
+        "a/link/../target/e",
+        "a/c/../b",
+        "a/./c",
+        "a//c",
+        "a/c/",
+        // Not `a/file/`: the answer for `a/file` is remembered under a key that
+        // compares equal to it.
+        "a/other-file/",
+        "a/file/x",
+        "a/missing",
+        "a/missing/x",
+    ] {
+        let path = PathBuf::from(format!("{}/{below}", root.display()));
+        assert_eq!(
+            canonicalize_cached(&path),
+            path.canonicalize().ok(),
+            "{below}"
+        );
+    }
+
+    // A name that was missing is asked about again once it exists.
+    fs::create_dir(root.join("a/missing")).unwrap();
+    assert_eq!(
+        canonicalize_cached(&root.join("a/missing")),
+        Some(root.join("a/missing"))
+    );
+}
+
+/// On Linux a resolved directory answers for the names below it, as it already
+/// does for itself, so only those names are looked at.
+#[cfg(target_os = "linux")]
+#[test]
+fn canonicalize_cached_resolves_only_the_names_below_a_resolved_directory() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("real/a")).unwrap();
+    fs::create_dir_all(root.join("real/b")).unwrap();
+    assert_eq!(
+        canonicalize_cached(&root.join("real/a")),
+        Some(root.join("real/a"))
+    );
+
+    // `real` becomes a link. It was resolved while it was a directory, and that
+    // answer stands, so `b` is looked up below it and `real` is not read again.
+    fs::rename(root.join("real"), root.join("moved")).unwrap();
+    symlink(root.join("moved"), root.join("real")).unwrap();
+    assert_eq!(
+        canonicalize_cached(&root.join("real/b")),
+        Some(root.join("real/b"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_ensure_symlinks_stay_within_refuses_a_chain_of_more_than_40_links() {
