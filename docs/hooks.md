@@ -1,13 +1,12 @@
 ---
-description: "Run commands when an activated shell changes directory or sees a watched file change, or when mise installs tools."
+description: "Run commands when an activated shell changes directory or sees a watched file change, or when mise installs or removes tools."
 ---
 
 # Hooks
 
 Hooks run commands when something happens: a shell with `mise activate` changes
-directory (including entering or leaving a project) or detects a change to a
-watched file, or mise installs tools. Define them under `[hooks]` in
-`mise.toml`; file-change hooks use a separate `[[watch_files]]` table.
+directory or detects a change to a watched file, or mise installs or removes
+tools. Define them under `[hooks]` in `mise.toml`; file-change hooks use a separate `[[watch_files]]` table.
 
 ```toml [mise.toml]
 [hooks]
@@ -22,6 +21,8 @@ postinstall = "npm install"
 | `cd`              | The shell changes to a directory inside the project      | Yes                   |
 | `preinstall`      | mise is about to install tools                           | No                    |
 | `postinstall`     | mise has installed tools                                 | No                    |
+| `preuninstall`    | mise is about to remove installed tool versions          | No                    |
+| `postuninstall`   | mise has removed installed tool versions                 | No                    |
 | `[[watch_files]]` | The shell sees a change to a file that matches a pattern | Yes                   |
 
 Use [tasks](/tasks/) for commands you run on demand, and
@@ -227,6 +228,50 @@ To run a command after one specific tool installs, use that tool's
 as that tool finishes, while `[hooks].postinstall` runs once for the whole
 install.
 
+## Uninstall hooks {#preuninstall-postuninstall-hook}
+
+`preuninstall` and `postuninstall` run when mise removes installed versions, so
+you can clean up files that a `postinstall` created outside the install
+directory:
+
+```toml [~/.config/mise/config.toml]
+[hooks]
+postuninstall = '''
+echo "$MISE_UNINSTALLED_TOOLS" | jq -r '.[] | "\(.name)-\(.version)"' |
+  while read -r id; do rm -f "$HOME/.local/share/bash-completion/completions/$id"; done
+'''
+```
+
+They run for:
+
+- [`mise uninstall`](/cli/uninstall.html)
+- [`mise prune`](/cli/prune.html), and
+  [`mise unuse`](/cli/unuse.html) when it removes a version
+- the versions `mise upgrade` replaces: right away with `--prune`, otherwise
+  when a later mise command removes them after
+  [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after)
+
+Removing a tool from a config file while its version stays installed does not
+run them. Neither does a reinstall such as `mise install --force`, nor
+`mise plugins uninstall --purge`.
+
+Each hook runs once for a batch of removals, with every version in the batch in
+[`MISE_UNINSTALLED_TOOLS`](#mise-uninstalled-tools). A command that first
+removes versions whose `upgrade.prune_after` has passed runs a separate pair of
+hooks for those. A removal can happen from
+any directory, so put cleanup that must always run in the global config: as with
+install hooks, a project's uninstall hooks run only when the current directory
+is inside that project. They also run in the project root.
+
+A failing `preuninstall` hook prints a warning and does not stop the removal.
+If an [`[env]`](/environments/#lazy-eval) entry with `tools = true` fails, for
+example because it needs a removed tool, these hooks warn and run without those
+entries.
+When a removal fails, `postuninstall` still runs for the versions whose
+installation was removed, including one whose download or cache could not be
+cleaned up. As a task, these hooks run without installing the task's missing tools.
+`--dry-run` prints the hooks it would run.
+
 ## Watch files {#watch-files-hook}
 
 With mise activated, a `[[watch_files]]` entry runs a command or task when a
@@ -282,6 +327,7 @@ leaves it in place, so they are not detected.
 | `MISE_ORIGINAL_CWD`              | All hooks and `watch_files`                                 | The directory you were in when mise ran                                     |
 | `MISE_PREVIOUS_DIR`              | `enter`, `leave`, `cd`                                      | The directory before the change                                             |
 | `MISE_INSTALLED_TOOLS`           | `postinstall`                                               | A JSON array of the installed tools; see [below](#mise-installed-tools)     |
+| `MISE_UNINSTALLED_TOOLS`         | `preuninstall`, `postuninstall`                             | A JSON array of the removed versions; see [below](#mise-uninstalled-tools)  |
 | `MISE_WATCH_FILES_MODIFIED`      | `watch_files`                                               | The changed files, separated by `:`, with any `:` in a name escaped as `\:` |
 | `MISE_WATCH_FILES_GIT_REWRITTEN` | `watch_files`                                               | `1` when git rewrote all the changed files; unset otherwise                 |
 | `MISE_NO_HOOKS`                  | Spawned `[hooks]` commands, task hooks, `watch_files` tasks | `1`, so a `mise` command run from the hook does not run hooks again         |
@@ -307,8 +353,8 @@ precedence. Put hooks that depend on each other's order in one array.
 
 Pass `--no-hooks`, set `MISE_NO_HOOKS=1`, or set
 [`no_hooks = true`](/configuration/settings.html#no_hooks) to skip the
-`[hooks]` entries (`enter`, `leave`, `cd`, `preinstall` and `postinstall`) and
-the commands and tasks of `[[watch_files]]` entries.
+`[hooks]` entries (`enter`, `leave`, `cd` and the install and uninstall hooks)
+and the commands and tasks of `[[watch_files]]` entries.
 [Safe mode](/security.html#safe-mode) (`MISE_SAFE=1`) skips them too. A file
 change that happens while hooks are off does not run its entry later.
 
@@ -356,14 +402,28 @@ To act only on real installs, check for `[]` first. When some installs fail,
 the array lists the tools that did install, and mise reports the failure after
 the hook runs.
 
+## `MISE_UNINSTALLED_TOOLS` {#mise-uninstalled-tools}
+
+`preuninstall` and `postuninstall` hooks receive `MISE_UNINSTALLED_TOOLS`, a JSON
+array with one entry per version. `preuninstall` lists what mise is about to
+remove, and `postuninstall` lists what it removed:
+
+```text
+[{"name":"node","version":"24.4.1","backend":"core:node","install_path":"/home/user/.local/share/mise/installs/node/24.4.1"}]
+```
+
+The fields mean the same as in
+[`MISE_INSTALLED_TOOLS`](#mise-installed-tools). `install_path` no longer exists
+when `postuninstall` runs.
+
 ## Deprecated syntax {#deprecated-syntax}
 
 A `script` or `scripts` table runs as a spawned command, the same as `run`, on
-`preinstall` and `postinstall`, and on `enter`, `leave` or `cd` when no `shell`
+the install and uninstall hooks, and on `enter`, `leave` or `cd` when no `shell`
 is set. That form is deprecated: use `run`. It will be removed in mise
 2027.3.0.
 
-On `preinstall` and `postinstall`, a `shell` set next to `script` or `scripts`
+On the install and uninstall hooks, a `shell` set next to `script` or `scripts`
 is ignored, and mise warns. `script` or `scripts` with `shell` (for example
 `shell = "bash"`) on `enter`, `leave` or `cd` is the
 [current-shell form](#shell-hooks) and is not deprecated.

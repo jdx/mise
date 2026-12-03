@@ -738,6 +738,15 @@ pub(crate) enum ToolsFilter {
     ToolsOnlyVals,
 }
 
+/// Set on an uninstall hook whose `tools = true` env directives could not be evaluated, so a
+/// `mise` it starts, such as the `mise run` of a task hook, leaves them out too instead of
+/// failing before the cleanup.
+pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
+
+static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os(SKIP_TOOLS_ENV_ENV).is_some_and(|v| !v.is_empty())
+});
+
 static OCI_ENV_SATISFIES_REQUIRED: AtomicBool = AtomicBool::new(false);
 
 /// Let `[oci.env]` satisfy `required` env vars for the rest of this process.
@@ -876,7 +885,7 @@ impl EnvResults {
                     }
                 };
 
-                if !should_include {
+                if !should_include || (*SKIP_TOOLS_ENV && directive.options().tools) {
                     return acc;
                 }
 

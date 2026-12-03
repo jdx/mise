@@ -6,6 +6,7 @@ use crate::args::{BackendArg, ToolArg};
 use crate::config::tracking::Tracker;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
 use crate::toolset::{
     NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, needed_key,
@@ -258,6 +259,11 @@ async fn delete(
 ) -> Result<Vec<PathBuf>> {
     let mpr = MultiProgressReport::get();
     if dry_run {
+        let uninstalling = to_delete
+            .iter()
+            .map(|(_, tv)| UninstalledToolInfo::from(tv))
+            .collect::<Vec<_>>();
+        hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
         for (p, tv) in to_delete {
             if let Some(needed) = explain {
                 explain_removal(&tv, needed);
@@ -267,6 +273,7 @@ async fn delete(
             p.uninstall_version(config, &tv, pr.as_ref(), true).await?;
             pr.finish();
         }
+        hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
         return Ok(vec![]);
     }
 
@@ -291,14 +298,22 @@ async fn delete(
         }
     }
 
+    let uninstalling = confirmed
+        .iter()
+        .map(|(_, tv)| UninstalledToolInfo::from(tv))
+        .collect::<Vec<_>>();
+    hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
+
     let mut removed = Vec::with_capacity(confirmed.len());
+    let mut uninstalled = Vec::with_capacity(confirmed.len());
+    let mut failure = None;
     let mut progress = removal_progress(
         &mpr,
         confirmed
             .iter()
             .map(|(_, tv)| (removal_key(tv), tv.style())),
     );
-    for (p, tv) in confirmed {
+    for ((p, tv), info) in confirmed.into_iter().zip(uninstalling) {
         let tool = progress
             .as_ref()
             .and_then(|progress| progress.start_tool(&removal_key(&tv)));
@@ -312,7 +327,14 @@ async fn delete(
         if let Some(tool) = &tool {
             tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
         }
-        result?;
+        if let Err(err) = result {
+            failure = Some(err);
+            if info.is_removed() {
+                uninstalled.push(info);
+            }
+            break;
+        }
+        uninstalled.push(info);
         removed.push(tv.install_path());
         if let Err(err) = crate::tool_purgatory::forget_path(&tv.install_path()) {
             warn!("failed to clear tool purgatory entry: {err:#}");
@@ -320,8 +342,9 @@ async fn delete(
         // In a root-owned system installs directory the privileged helper has
         // already dropped the links the removal left dangling, and this user
         // cannot. The system links are rebuilt after the loop.
-        if !removed_with_sudo {
-            runtime_symlinks::remove_missing_symlinks(p)?;
+        if !removed_with_sudo && let Err(err) = runtime_symlinks::remove_missing_symlinks(p) {
+            failure = Some(err);
+            break;
         }
         if tool.is_none() {
             pr.finish();
@@ -329,6 +352,11 @@ async fn delete(
     }
     if let Some(progress) = progress.as_mut() {
         progress.finish(vec![]);
+    }
+    // Runs for what was removed even when a later removal failed.
+    hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
+    if let Some(err) = failure {
+        return Err(err);
     }
     Ok(removed)
 }
