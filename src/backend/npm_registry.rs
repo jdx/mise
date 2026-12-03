@@ -219,22 +219,15 @@ fn is_listed_registry(registry: &str, listed: &[String]) -> bool {
 /// [`reqwest::Error`] that carries it.
 pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String> {
     eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
-    let mut response = client()?
+    let response = client()?
         .authed_request_for_package(reqwest::Method::GET, url, CONFIG.registry_for(name), name)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
         .error_for_status()?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        body.extend_from_slice(&chunk);
-        eyre::ensure!(
-            body.len() <= mise_util::http::MAX_BODY_BYTES,
-            "the response from {url} is larger than {} bytes",
-            mise_util::http::MAX_BODY_BYTES
-        );
-    }
-    Ok(String::from_utf8(body)?)
+    // Bounded in size and by `http_download_timeout`, as mise's own requests
+    // are, so a mirror that stalls mid-body cannot hold the install.
+    Ok(mise_util::http::buffer_body(response).await?.text().await?)
 }
 
 /// Download the exact npm registry tarball for a package version, honoring
