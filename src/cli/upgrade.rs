@@ -390,7 +390,7 @@ impl Upgrade {
         )
         .await?;
         if upgrade.upgraded > 0 && !self.is_dry_run() {
-            crate::skills::sync_upgraded_skills(config, scope).await;
+            crate::skills::sync_upgraded_skills(config, &upgrade).await;
         }
         Ok(upgrade)
     }

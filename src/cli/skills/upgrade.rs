@@ -58,7 +58,7 @@ impl SkillsUpgrade {
             info!("declared skills are up to date");
         }
         if upgrade.upgraded > 0 && !self.dry_run {
-            crate::skills::sync_upgraded_skills(&config, scope).await;
+            crate::skills::sync_upgraded_skills(&config, &upgrade).await;
         }
         if !upgrade.failed.is_empty() {
             bail!("could not upgrade skills: {}", upgrade.failed.join(", "));

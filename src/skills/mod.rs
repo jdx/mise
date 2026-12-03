@@ -275,32 +275,44 @@ pub async fn auto_sync_skills(config: &Arc<Config>) {
     // project and the home directory share one skills directory (a project
     // rooted at home, or an absolute `skills.dir`), one pass writes there with
     // the tools of both, and a second would undo or prune it.
-    let shared = project_shares_home_dir(config);
+    auto_sync_project_skills(config).await;
+    if !project_shares_home_dir(config) {
+        auto_sync_global_skills(config).await;
+    }
+}
+
+/// The project's part of [`auto_sync_skills`].
+async fn auto_sync_project_skills(config: &Arc<Config>) {
     if let Some(root) = &config.project_root {
-        let scope = if shared {
+        let scope = if project_shares_home_dir(config) {
             SkillsScope::Active
         } else {
             SkillsScope::Project
         };
         auto_sync_skills_into(config, root, scope).await;
     }
-    if !shared {
-        auto_sync_global_skills(config).await;
-    }
 }
 
-/// Link what an upgrade of the declared skills in `scope` moved. A global-only
-/// one leaves the project's links alone.
-pub async fn sync_upgraded_skills(config: &Arc<Config>, scope: SkillsScope) {
-    let global = scope == SkillsScope::Global;
-    if global {
-        auto_sync_global_skills(config).await;
-    } else {
-        auto_sync_skills(config).await;
+/// Link what an upgrade of the declared skills moved: in the project for its
+/// own, and under home for the global config's.
+pub async fn sync_upgraded_skills(config: &Arc<Config>, upgrade: &DeclaredUpgrade) {
+    match (upgrade.project_moved, upgrade.global_moved) {
+        (true, true) => auto_sync_skills(config).await,
+        (true, false) => auto_sync_project_skills(config).await,
+        (false, true) => auto_sync_global_skills(config).await,
+        (false, false) => return,
     }
     if !Settings::get().skills.auto_sync {
-        let flag = if global { " --global" } else { "" };
-        info!("run `mise skills sync{flag}` to link the upgraded skills");
+        // one directory for both takes both without a flag
+        let shared = project_shares_home_dir(config);
+        let mut commands = vec![];
+        if upgrade.project_moved || shared {
+            commands.push("`mise skills sync`");
+        }
+        if upgrade.global_moved && !shared {
+            commands.push("`mise skills sync --global`");
+        }
+        info!("run {} to link the upgraded skills", commands.join(" and "));
     }
 }
 

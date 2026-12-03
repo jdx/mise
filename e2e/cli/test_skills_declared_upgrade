@@ -100,3 +100,22 @@ assert_succeed "MISE_LOCKED=1 MISE_LOCKED_SCOPES=project mise skills upgrade --g
 assert_contains "cat $MISE_CONFIG_DIR/mise.lock" "commit = \"$new\""
 assert_contains "readlink $HOME/.agents/skills/global-submission" "$new"
 assert_fail "test -e .agents/skills/registry-submission"
+
+# Put the skill that the config $1 declares back on the old commit, with a tag
+# that has moved since. The rest are arguments to `mise lock`.
+stage_old() {
+  sed -i.bak "s/^ref = \".*\"/ref = \"$old\"/" "$1"
+  mise lock "${@:2}"
+  sed -i.bak "s/^ref = \"$old\"/ref = \"v2026.12.2\"/" "$1" "$(dirname "$1")/mise.lock"
+}
+
+# the hint names the sync that links what moved
+stage_old "$MISE_CONFIG_DIR/config.toml" --global
+assert_contains "MISE_SKILLS_AUTO_SYNC=0 mise skills upgrade 2>&1" "mise skills sync --global"
+
+# upgrading only the project's skills leaves the links under home alone
+stage_old ./mise.toml
+rm -f "$HOME/.agents/skills/global-submission"
+assert_succeed "mise upgrade --no-global"
+assert_contains "readlink .agents/skills/registry-submission" "$new"
+assert_fail "test -e $HOME/.agents/skills/global-submission"

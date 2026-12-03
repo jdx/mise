@@ -578,6 +578,10 @@ pub struct DeclaredUpgrade {
     pub upgraded: usize,
     /// The skills that could not be moved, each already reported.
     pub failed: Vec<String>,
+    /// Whether one of a project's moved, or would.
+    pub project_moved: bool,
+    /// Whether one of the global config's moved, or would.
+    pub global_moved: bool,
 }
 
 /// Move the declared skills in `scope`, or the ones in `names`, to the commit
@@ -623,7 +627,14 @@ pub async fn upgrade_declared(
             continue;
         }
         match upgrade(config, declaration, cutoff, dry_run).await {
-            Ok(true) => outcome.upgraded += 1,
+            Ok(true) => {
+                outcome.upgraded += 1;
+                if is_global_config(&declaration.config) {
+                    outcome.global_moved = true;
+                } else {
+                    outcome.project_moved = true;
+                }
+            }
             Ok(false) => {}
             Err(err) => {
                 warn!(
