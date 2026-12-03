@@ -470,7 +470,7 @@ impl Pull<'_> {
             );
         }
         info!(
-            "sync paused: {} conflict(s) remain; no files applied or published",
+            "sync paused: {} conflict(s) remain; no files applied or published. Once all are decided, a pull applies every incoming change, not only the paths you named",
             status.conflicts.len()
         );
         Ok(ApplyOutcome {
@@ -1687,6 +1687,12 @@ pub fn resolution_advice(path: &str, reason: &str) -> String {
         // resolution can be applied: the path itself is what has to change.
         format!(
             "move {path} away or make it a readable file, then run `mise dot pull`; --take-remote and --keep-local cannot decide it"
+        )
+    } else if reason == super::reconcile::ConflictKind::InvalidIncoming.describe() {
+        // The setup is validated as a whole, so taking the repository's
+        // version of any member leaves it as invalid as before.
+        format!(
+            "`mise dot status` shows the error; fix it on the machine that saved it and run `mise dot sync`. --take-remote cannot apply an invalid setup; `mise dot pull --keep-local {path}` keeps this machine's version if {path} is the cause"
         )
     } else {
         format!(
