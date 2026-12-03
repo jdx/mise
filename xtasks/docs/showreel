@@ -283,7 +283,11 @@ captures() {
 		local try=1 tries=3
 		while :; do
 			say "recording the captures (try $try of $tries)"
-			limit "${SHOWREEL_CAPTURE_TIMEOUT:-45m}" "$capture"
+			# Each machine of a try is stopped after 10 minutes (about three
+			# times machine 1's usual time), so a hung one prints its log and
+			# is tried again: two tries of both machines fit in the 45.
+			limit "${SHOWREEL_CAPTURE_TIMEOUT:-45m}" "$capture" \
+				--machine-timeout "${SHOWREEL_MACHINE_TIMEOUT:-600}"
 			if test_reel >&2; then break; fi
 			# Left in out/, the rejected set would be taken for the one for its key,
 			# even when a later recording fails before it replaces the set.

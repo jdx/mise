@@ -38,11 +38,13 @@
 #                        also compares the runs)
 #   --attempts N         tries per run before giving up (default 2); each try
 #                        starts from fresh containers
-#   --machine-timeout S  stop a machine that runs longer than S seconds
-#                        (default 900; SHOWREEL_MACHINE_TIMEOUT also sets it):
-#                        its try fails with its log's tail and is tried again,
+#   --machine-timeout S  stop a machine that runs longer than S seconds: its
+#                        try fails with its log's tail and is tried again,
 #                        where a hung off-camera step would otherwise use up
-#                        the caller's whole time limit with nothing to show
+#                        the caller's whole time limit with nothing to show.
+#                        Default 0, no limit (an emulated laptop run can take
+#                        long); SHOWREEL_MACHINE_TIMEOUT also sets it, and
+#                        xtasks/docs/showreel sets it in CI
 #   --cutoff ISO8601     the release-age cutoff (default: 24 hours before now,
 #                        rounded down to the hour); SHOWREEL_CUTOFF also sets it
 #   --out DIR            write the capture set here (default: the rig's out/);
@@ -91,7 +93,7 @@ mise_bin=${SHOWREEL_MISE_BIN:-}
 cutoff=${SHOWREEL_CUTOFF:-}
 runs=1
 attempts=2
-machine_timeout=${SHOWREEL_MACHINE_TIMEOUT:-900}
+machine_timeout=${SHOWREEL_MACHINE_TIMEOUT:-0}
 until=""
 mode=record
 keep=false
@@ -128,7 +130,7 @@ done
 case "$machine2" in auto | systemd | plain) ;; *) usage "--machine2 must be auto, systemd or plain" ;; esac
 [[ $runs =~ ^[1-8]$ ]] || usage "--runs must be 1 to 8"
 [[ $attempts =~ ^[1-9]$ ]] || usage "--attempts must be 1 to 9"
-[[ $machine_timeout =~ ^[1-9][0-9]*$ ]] || usage "--machine-timeout must be a whole number of seconds"
+[[ $machine_timeout =~ ^(0|[1-9][0-9]*)$ ]] || usage "--machine-timeout must be a whole number of seconds"
 if [ -n "$cutoff" ] && ! [[ $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
 	usage "--cutoff must look like 2026-09-27T01:00:00Z"
 fi
@@ -440,7 +442,7 @@ fi
 
 # bounded CONTAINER CMD...: CMD, which runs a machine in CONTAINER (docker
 # start -a, docker exec), with CONTAINER killed once it has run for
-# $machine_timeout seconds; 124 then. An off-camera step runs with no time
+# $machine_timeout seconds (0: never); 124 then. An off-camera step runs with no time
 # limit of its own (record.py Machine.sh), so one that never returns (a
 # daemon start that hangs) would otherwise hold the run until the caller's
 # limit stops everything, with neither the machine's log nor another try.
@@ -448,6 +450,10 @@ fi
 bounded() {
 	local name=$1 status=0 pid dog flag="$work/timed-out-$1"
 	shift
+	if [ "$machine_timeout" -eq 0 ]; then
+		"$@"
+		return
+	fi
 	rm -f "$flag"
 	"$@" &
 	pid=$!
@@ -466,9 +472,10 @@ bounded() {
 	kill "$dog" 2>/dev/null || true
 	wait "$dog" 2>/dev/null || true
 	watchdog=
+	# A machine that finished as the watchdog fired keeps its result.
 	if [ -f "$flag" ]; then
 		rm -f "$flag"
-		return 124
+		[ "$status" -eq 0 ] || return 124
 	fi
 	return "$status"
 }
