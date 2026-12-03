@@ -103,7 +103,12 @@ esac
         )?;
     }
 
-    un_dmg(&tmp.path().join(archive), &dest)?;
+    let report = crate::testing::RecordingReport::default();
+    un_dmg(&tmp.path().join(archive), &dest, Some(&report))?;
+    assert_eq!(
+        *report.0.lock().unwrap(),
+        ["open disk image", "copy 11 B from disk image"]
+    );
 
     assert_eq!(
         read_to_string(dest.join("Example.app/Contents/payload"))?,

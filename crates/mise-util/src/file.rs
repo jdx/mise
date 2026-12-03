@@ -544,7 +544,7 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
@@ -554,23 +554,36 @@ fn copy_dir_all_preserve_symlinks_skipping(
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
+    progress: Option<(&dyn SingleReport, &str)>,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
     create_dir_all(to)?;
     let mut directory_permissions = vec![(to.to_path_buf(), permissions)];
-    let entries = WalkDir::new(from)
-        .follow_links(false)
-        .min_depth(1)
-        .into_iter()
-        .filter_entry(|entry| {
-            entry.depth() != 1
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| skip_top_level.contains(&name))
-        });
-    for entry in entries {
+    let entries = || {
+        WalkDir::new(from)
+            .follow_links(false)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() != 1
+                    || !entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| skip_top_level.contains(&name))
+            })
+    };
+    if let Some((pr, label)) = progress {
+        let total = regular_file_bytes(entries());
+        // The row counts the bytes copied so far, so the label carries the total.
+        let size = bytesize::ByteSize::b(total).display().iec();
+        pr.set_message(format!("copy {size} {label}"));
+        // Position first: a reporter may refuse a total below the position the
+        // previous step ended at.
+        pr.set_position(0);
+        pr.set_length(total);
+    }
+    for entry in entries() {
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
@@ -592,6 +605,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
             copy(entry.path(), &dest)?;
+            if let Some((pr, _)) = progress {
+                pr.inc(entry.metadata()?.len());
+            }
         }
     }
     // Apply directory permissions after copying children so read-only source
@@ -600,6 +616,17 @@ fn copy_dir_all_preserve_symlinks_skipping(
         fs::set_permissions(path, permissions)?;
     }
     Ok(())
+}
+
+/// The total size of the regular files in `entries`. Only sizes a progress bar, so
+/// an entry that cannot be read counts as empty and is left for the copy to report.
+fn regular_file_bytes(entries: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>) -> u64 {
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
@@ -3554,9 +3581,10 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path) -> Result<()> {
+fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true)
+    let progress = pr.map(|pr| (pr, "from disk image"));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
 }
 
 #[cfg(target_os = "macos")]
@@ -3623,7 +3651,7 @@ fn detach_stale_dmg(archive: &Path) {
     }
 }
 
-pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
+pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
         dest.display(),
@@ -3639,6 +3667,10 @@ pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
         lock_path.push(".lock");
         let _lock = crate::lock_file::LockFile::at(Path::new(&lock_path)).lock()?;
         detach_stale_dmg(archive);
+        if let Some(pr) = pr {
+            // macOS verifies the image while attaching it, which takes a while for a big one.
+            pr.set_message("open disk image".to_string());
+        }
         let tmp = tempfile::TempDir::new()?;
         cmd!(
             "hdiutil",
@@ -3655,7 +3687,7 @@ pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest);
+        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
         let detach_result = cmd!("hdiutil", "detach", tmp.path()).run();
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)

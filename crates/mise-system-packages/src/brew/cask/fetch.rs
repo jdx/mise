@@ -344,6 +344,9 @@ pub(super) async fn fetch_archive(cask: &Cask, pr: Option<&dyn SingleReport>) ->
         cask.token, cask.version
     ));
     if !archive.exists() {
+        if let Some(pr) = pr {
+            pr.set_message(format!("download {filename}"));
+        }
         HTTP.download_file(&cask.url, &archive, pr).await?;
         // Strip macOS quarantine so it doesn't propagate into extracted/copied artifacts.
         let _ = std::process::Command::new("xattr")
@@ -355,7 +358,14 @@ pub(super) async fn fetch_archive(cask: &Cask, pr: Option<&dyn SingleReport>) ->
     }
     match cask.sha256.as_deref() {
         Some("no_check") => {}
-        Some(sha256) => hash::ensure_checksum(&archive, sha256, pr, "sha256")?,
+        Some(sha256) => {
+            if let Some(pr) = pr {
+                pr.set_message(format!("checksum {filename}"));
+                // The download left the position at the full size.
+                pr.set_position(0);
+            }
+            hash::ensure_checksum(&archive, sha256, pr, "sha256")?
+        }
         None => bail!(
             "{}:{}: no sha256 to verify the download against",
             cask.label(),
@@ -378,7 +388,7 @@ pub(super) fn extract_archive(
         .and_then(|f| f.to_str())
         .unwrap_or_default();
     if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, &extract_dir)?;
+        file::un_dmg(archive, &extract_dir, pr)?;
     } else {
         let format = ExtractionFormat::detect(archive, filename)?;
         if format == ExtractionFormat::Raw {
@@ -527,7 +537,7 @@ pub(super) fn extract_nested_cask_archive(
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
     if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, extract_dir)
+        file::un_dmg(archive, extract_dir, pr)
     } else {
         file::extract_archive(
             archive,
