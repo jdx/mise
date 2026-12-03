@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use eyre::WrapErr;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
@@ -29,6 +29,20 @@ use crate::toolset::tool_version::{ResolveOptions, ToolVersion};
 use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progress};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{backend, config, hooks, runtime_symlinks, shims};
+
+/// The options of `request` that can change where its commands are found, such as `bin_path`,
+/// `filter_bins` or a `platforms` table.
+fn bin_layout_options(request: &ToolRequest) -> IndexMap<String, toml::Value> {
+    request
+        .options()
+        .opts
+        .iter()
+        .filter(|(key, _)| {
+            key.contains("bin") || key.starts_with("platforms") || *key == "rename_exe"
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
 
 /// What `request` asks for, with any alias that needs no network expanded.
 fn static_selector(
@@ -1164,18 +1178,25 @@ impl Toolset {
                 Some(ToolVersion::new(path, selector))
             });
             let mut candidates = linked.collect_vec();
-            for (_, tv) in installed.iter().filter(|(p, _)| p.ba() == backend.ba()) {
-                candidates.push(tv.clone());
-                // And with each request's options (`bin_path`, say), which the listing above
-                // lacks. Which version a request selects can take resolving (`sub-1:2`), so
-                // every pairing is tried: no options lead to a command that isn't there.
-                for request in &tvl.requests {
-                    let mut selected = tv.clone();
-                    selected.install_path = Some(tv.install_path());
-                    *selected.request.options_mut() = request.options();
-                    candidates.push(selected);
-                }
+            let listed = installed
+                .iter()
+                .filter(|(p, _)| p.ba() == backend.ba())
+                .map(|(_, tv)| tv);
+            // With several requests, one that selects an installed version may lend it options
+            // (`bin_path`, say) the listing lacks. Which version that is takes resolving, and
+            // `which` under any other request's options can rewrite an install's links
+            // (`filter_bins`), so that case is left to resolution.
+            if tvl.requests.len() > 1
+                && listed.clone().any(|tv| {
+                    let listed_layout = bin_layout_options(&tv.request);
+                    tvl.requests
+                        .iter()
+                        .any(|request| bin_layout_options(request) != listed_layout)
+                })
+            {
+                return true;
             }
+            candidates.extend(listed.cloned());
             for tv in candidates {
                 if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
                     return true;
