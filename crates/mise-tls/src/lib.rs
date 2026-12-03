@@ -1,4 +1,10 @@
-//! Trust roots for HTTPS clients.
+//! TLS setup for HTTPS clients.
+//!
+//! On Apple platforms [`build_client`] always uses rustls, including in builds
+//! with the `native-tls` feature. native-tls is Secure Transport there, which
+//! stops at TLS 1.2, so it cannot reach a server that requires TLS 1.3, such as
+//! Sigstore's TUF repository. rustls verifies certificates against the same
+//! keychain.
 //!
 //! With rustls, reqwest verifies certificates against the operating system's
 //! trust store and refuses to build a client when that store has no roots, for
@@ -179,11 +185,13 @@ fn with_extra_ca_certs(builder: ClientBuilder) -> ClientBuilder {
 /// (`?private_token=`, a signed URL), to every host a request is redirected
 /// to, and mise has no use for the header.
 ///
+/// On Apple platforms the client uses rustls, whatever backend `make` chose.
+///
 /// With [`set_ipv4_only`] on, the client connects over IPv4 only, and it trusts
 /// the certificates [`set_extra_ca_certs`] read as well as its usual roots.
 pub fn build_client(make: impl Fn() -> ClientBuilder) -> reqwest::Result<Client> {
     let make = |extra_ca_certs: bool| {
-        let builder = make().referer(false);
+        let builder = with_tls_backend(make().referer(false));
         let builder = if extra_ca_certs {
             with_extra_ca_certs(builder)
         } else {
@@ -215,6 +223,18 @@ pub fn build_client(make: impl Fn() -> ClientBuilder) -> reqwest::Result<Client>
         },
         result => result,
     }
+}
+
+/// Replaces Secure Transport, which cannot speak TLS 1.3, with rustls.
+#[cfg(target_vendor = "apple")]
+fn with_tls_backend(builder: ClientBuilder) -> ClientBuilder {
+    builder.tls_backend_rustls()
+}
+
+/// Elsewhere the backend reqwest or the caller picked stays.
+#[cfg(not(target_vendor = "apple"))]
+fn with_tls_backend(builder: ClientBuilder) -> ClientBuilder {
+    builder
 }
 
 /// Whether [`set_extra_ca_certs`] loaded certificates that clients still add.
@@ -362,6 +382,13 @@ mod extra_ca_certs_tests {
     /// Serves HTTPS on a loopback port with a certificate signed by a new CA
     /// that nothing trusts. Returns that CA as PEM and the server's URL.
     fn serve_https() -> (String, String) {
+        serve_https_with(rustls::DEFAULT_VERSIONS)
+    }
+
+    /// [`serve_https`] for a server that speaks only `versions`.
+    fn serve_https_with(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (String, String) {
         let now = time::OffsetDateTime::now_utc();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::default();
@@ -392,7 +419,7 @@ mod extra_ca_certs_tests {
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
@@ -475,6 +502,25 @@ mod extra_ca_certs_tests {
                 response.err()
             );
         }
+    }
+
+    /// Asking for native-tls still gets a client that speaks TLS 1.3. Holds
+    /// `CLIENT_BUILD_LOCK`, so no other test builds a client while the extra CA
+    /// certificates are set.
+    #[cfg(all(target_vendor = "apple", feature = "native-tls"))]
+    #[tokio::test]
+    async fn reaches_a_server_that_requires_tls_1_3() {
+        let (ca, url) = serve_https_with(&[&rustls::version::TLS13]);
+        let ca = temp_file("tls13-ca.pem", ca.as_bytes());
+        let client = {
+            let _lock = CLIENT_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_extra_ca_certs(Some(&ca));
+            let client = build_client(|| Client::builder().no_proxy().tls_backend_native());
+            set_extra_ca_certs(None);
+            client.unwrap()
+        };
+        let response = client.get(&url).send().await;
+        assert!(response.is_ok(), "{:?}", response.err());
     }
 
     /// A client that fails to build for a reason of its own leaves the bundle

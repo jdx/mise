@@ -246,7 +246,7 @@ traffic-inspecting proxy CA, is trusted. That holds for the official release
 binaries, including the deb and rpm packages built from them. They use rustls
 with the platform's certificate verifier. A build from source with default
 Cargo features, such as `cargo install`, uses the platform TLS library instead
-(OpenSSL on Linux). See [build features](/packaging.html#build-features).
+(OpenSSL on Linux), except on macOS, where it uses rustls too. See [build features](/packaging.html#build-features).
 
 On Linux, the release binaries also honor `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 Setting either one **replaces** the system store rather than adding to it, so a
