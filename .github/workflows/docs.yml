@@ -71,6 +71,11 @@ jobs:
     if: ${{ github.event_name != 'release' && ((github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev')))) }}
     permissions:
       contents: read
+      # GitHub checks every called job's permissions before it skips any, so this
+      # caller has to allow the showreel job's actions: read, though that job
+      # never runs untrusted. It only lists and downloads this public repository's
+      # workflow artifacts.
+      actions: read
     uses: $/.github/workflows/docs-impl.yml
     with:
       trusted: false
