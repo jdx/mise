@@ -9,12 +9,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BEAT, SECTIONS, type SectionId, sec } from "../bible";
-import { stepOf } from "../captures";
+import { type Capture, stepOf } from "../captures";
 import {
   beatOf,
   clipTime,
+  cut,
   ENTER_PAUSE,
+  endBy,
+  lapseBy,
   play,
+  playLen,
   playsEnd,
   step,
   TYPE_RATE,
@@ -100,6 +104,124 @@ test("Pace: one focal motion at a time, half a beat apart; Enter waits out the l
   assert.ok(p.need({ half: true }) >= t2.held);
   assert.ok(p.need({ half: true }) >= t2.end + restOut());
   assert.equal(p.need({ half: true }) % 2, 0);
+});
+
+/** A take with a new frame at each of `times` and nothing else. */
+const takeWith = (...times: number[]): Capture => ({
+  id: "C5",
+  width: 80,
+  height: 24,
+  styles: [],
+  rows: [],
+  frames: times.map((t) => ({ t, rows: [], cursor: [0, 0], hidden: false })),
+  marks: [],
+  keys: [],
+});
+
+test("endBy: a play gives up the quiet after its last frame, and nothing it shows", () => {
+  // Typed from 1, Enter at 2, the last output frame at 2.1, the mark at 2.5.
+  const c = takeWith(0, 1, 2, 2.1);
+  const p = typed(4, 1, 2, 2.5);
+  const end = playsEnd([p]);
+  // In time already: as it was.
+  assert.deepEqual(endBy(c, [p], end), [p]);
+  assert.deepEqual(endBy(c, [p], end + 1), [p]);
+  // A quarter beat over: a quarter beat of quiet goes, and it stops on the beat.
+  const [a] = endBy(c, [p], end - 0.25);
+  assert.ok(Math.abs(playsEnd([a]) - (end - 0.25)) < 1e-9);
+  assert.equal(a.at, p.at);
+  assert.deepEqual(a.typed, p.typed);
+  // Further over than its quiet: it keeps every frame, and stops on the last.
+  const [b] = endBy(c, [p], end - 2);
+  assert.equal(b.to, 2.1);
+  assert.ok(Math.abs(clipTime([b], playsEnd([b])).ct - 2.1) < 1e-9);
+  // With no frame after Enter, it still plays its Enter.
+  const [e] = endBy(takeWith(0, 1), [p], 0);
+  assert.equal(e.to, 2);
+});
+
+test("endBy: a cut lands sooner, and never before the play before it has run out", () => {
+  const c = takeWith(0, 1, 2, 2.6);
+  // The entered command holds 0.6 beats, then the cut to the output.
+  const t = typed(4, 1, 2, 2.005);
+  const shown = t.at + playLen(t);
+  const plays = [t, cut(shown + 0.6, 2.6)];
+  assert.deepEqual(endBy(c, plays, shown + 0.6), plays);
+  const sooner = endBy(c, plays, shown + 0.2);
+  assert.deepEqual(sooner[0], t);
+  assert.ok(Math.abs(sooner[1].at - (shown + 0.2)) < 1e-9);
+  assert.equal(sooner[1].from, 2.6);
+  // No room at all: the output lands as the typed command's Enter does.
+  assert.ok(Math.abs(endBy(c, plays, 0)[1].at - shown) < 1e-9);
+  // A cut with nothing before it has nowhere to go.
+  assert.deepEqual(endBy(c, [cut(3, 1)], 0), [cut(3, 1)]);
+});
+
+test("lapseBy: install rows play faster to be over in time, and never slower", () => {
+  // Typed, then 6 s of rows at 3x: 2 beats.
+  const t = typed(4, 1, 2, 2.02);
+  const rows = play(t.at + playLen(t), 2.02, 8.02, 3);
+  const end = playsEnd([t, rows]);
+  assert.deepEqual(lapseBy([t, rows], end), [t, rows]);
+  assert.deepEqual(lapseBy([t, rows], end + 1), [t, rows]);
+  const fast = lapseBy([t, rows], end - 0.5);
+  assert.deepEqual(fast[0], t);
+  assert.ok(Math.abs(playsEnd(fast) - (end - 0.5)) < 1e-9);
+  assert.ok(Math.abs(fast[1].rate - 4) < 1e-9);
+  assert.equal(fast[1].to, rows.to);
+  assert.equal(clipTime(fast, fast[1].at + 0.1).lapse, true);
+  // No beat left for the rows: as they were, for the section's check to report.
+  assert.deepEqual(lapseBy([t, rows], rows.at), [t, rows]);
+});
+
+test("Pace: with `fit`, a terminal act stops on the beat the plan stops it on", () => {
+  const plan = boardOf("backends").plan ?? [];
+  const gh = plan.find((e) => e.name === "gh");
+  assert.ok(gh, "backends plans gh");
+  const p = new Pace("backends", { from: 0 });
+  assert.equal(p.planned("gh"), gh.end);
+  assert.equal(p.planned("nothing by that name"), Infinity);
+  p.wait(gh.at);
+  // An entered command that holds two beats longer than the plan has room for.
+  const typing = 1 / (BEAT * TYPE_RATE);
+  const len = gh.end - gh.at;
+  const c = takeWith(0, 1, 2, 9);
+  const slow = (at: number) => {
+    const t = typed(at, 1, 2, 2.005);
+    return [t, cut(at + len + 2, 9)];
+  };
+  const loose = new Pace("backends", { from: 0 }).wait(gh.at);
+  assert.ok(loose.term("gh", slow).end > gh.end + 1);
+  const act = p.term("gh", slow, { lines: 1, fit: c });
+  assert.ok(Math.abs(act.at - gh.at) < 1e-9);
+  assert.ok(act.end <= gh.end + 1e-9, `${act.end} of ${gh.end}`);
+  assert.ok(act.end >= act.at + typing + ENTER_PAUSE - 1e-9);
+  assert.equal(act.held, act.end + readHold(1));
+  // An act the plan does not name is left as it is.
+  const q = new Pace("backends", { from: 0 });
+  const free = q.term("unplanned", slow, { fit: c });
+  assert.ok(Math.abs(free.end - (free.at + len + 2)) < 1e-9);
+});
+
+test("Pace: with `fit`, install rows are over by the plan's beat, or once they have been up lapseUp", () => {
+  const install = boardOf("backends").plan?.find((e) => e.name === "install");
+  assert.ok(install, "backends plans install");
+  // Entered, then 30 s of rows at 3x: ten beats, far past the plan.
+  const slow = (at: number) => {
+    const t = typed(at, 1.95, 2, 2.02);
+    return [t, play(at + playLen(t), 2.02, 32.02, 3)];
+  };
+  const p = new Pace("backends", { from: 0 }).wait(install.at);
+  const act = p.lapse("install", slow, (ps) => ps[1].at, { fit: true });
+  const rows = act.plays[1];
+  assert.ok(rows.rate > 3);
+  assert.ok(
+    Math.abs(act.end - Math.max(install.end, rows.at + PACE.lapseUp / BEAT)) <
+      1e-9,
+    `${act.end}`,
+  );
+  const loose = new Pace("backends", { from: 0 }).wait(install.at);
+  assert.ok(loose.lapse("install", slow, (ps) => ps[1].at).end > act.end + 5);
 });
 
 test("Pace.caption anchors a caption half a beat after its `after` event, as captionsFor does", () => {

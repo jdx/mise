@@ -81,8 +81,9 @@ mise uses the first method that applies:
 4. If cargo-binstall is not installed and
    [`cargo.binstall_native = true`](/dev-tools/backends/cargo.html#cargo.binstall_native), mise tries its own
    prebuilt-binary installer and runs `cargo install` when it finds no binary.
-   That installer only reads crates.io, so mise skips it when
-   [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name) is set, or when your Cargo
+   That installer only reads crates.io, so mise skips it when the tool's
+   [`registry`](#registry) option or
+   [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name) names another registry, or when your Cargo
    configuration sets `registry.default` (or `CARGO_REGISTRY_DEFAULT`) to a
    registry other than `crates-io` or replaces the crates.io source. A crate's
    `pkg-url` must be an `https` URL: a crate whose `pkg-url` gives another
@@ -205,6 +206,57 @@ default; set `false` to let Cargo resolve dependencies again:
 
 This is the crate's `Cargo.lock`, not [`mise.lock`](/dev-tools/mise-lock.html),
 which records the version of the tool mise installed.
+
+### `registry`
+
+Install a crate from a different registry than the rest. The value is the name of
+an [alternate registry](https://doc.rust-lang.org/cargo/reference/registries.html#using-an-alternate-registry)
+in your Cargo configuration, and it overrides
+[`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name). Use `crates-io` to take one tool
+from crates.io while that setting names another registry.
+
+```toml
+[settings]
+cargo.registry_name = "mirror"
+
+[tools]
+"cargo:ripgrep" = "latest"                                # from mirror
+"cargo:my-tool" = { version = "0.2", registry = "corp" }  # from corp
+"cargo:eza" = { version = "latest", registry = "crates-io" }
+```
+
+Define each registry in `$CARGO_HOME/config.toml`, or with
+`CARGO_REGISTRIES_<NAME>_INDEX`:
+
+<!-- schema: skip -->
+
+```toml
+[registries.corp]
+index = "sparse+https://cargo.example.com/index/"
+```
+
+mise lists versions from a sparse index. If the registry requires authentication,
+mise sends the token from `CARGO_REGISTRIES_<NAME>_TOKEN` or from
+`$CARGO_HOME/credentials.toml` (written by `cargo login --registry <name>`). It
+does not run other Cargo credential providers. With a git index, or when it finds
+no token for a registry that requires one, mise cannot list the versions of a tool
+that has the `registry` option, so request an exact version such as `"0.2.1"`. For
+a registry selected by `cargo.registry_name`, it lists them from crates.io in
+both cases.
+
+If projects point the same registry name at different indexes, set the index in
+the tool's [`install_env`](/dev-tools/backends/cargo.html#install-env), or give each index its own name:
+
+```toml
+[tools]
+"cargo:my-tool" = { version = "0.2.1", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://a.example.com/index/" } }
+```
+
+With [`install_layout = "identity"`](/configuration/settings.html#install_layout),
+`install_env` is part of what identifies an install, so each index gets its own.
+An index set in `[env]`, the shell or Cargo's config files is not, and projects
+that differ only there share one install. The default `legacy` layout keeps one
+install per tool version either way.
 
 ## Settings
 
