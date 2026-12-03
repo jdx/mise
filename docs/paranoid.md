@@ -201,7 +201,8 @@ config trust, `--yes`, `MISE_YES=1`, CI and `--force` still allow the install.
 
 A short name counts as trusted when its URL matches an asdf or vfox plugin in
 mise's registry, or when the plugin is in the `mise-plugins` GitHub
-organization. To install any other plugin, give its full Git URL to
+organization. The registry lists only asdf plugins hosted under `jdx` or
+`mise-plugins`, so a third-party asdf plugin is never trusted this way. To install any other plugin, give its full Git URL to
 `mise plugins install`, or list it in `[plugins]` and run `mise install`.
 Naming the URL is your decision to trust that source:
 

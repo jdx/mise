@@ -665,10 +665,19 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
     }
 }
 
+/// A backend as the baked registry stores it: build.rs writes `pipx:` as
+/// `pypi:`, the name registry filtering looks for.
+fn registry_backend_full(full: &str) -> &'static str {
+    match full.strip_prefix("pipx:") {
+        Some(name) => leak_string(format!("pypi:{name}")),
+        None => leak_string(full.to_string()),
+    }
+}
+
 fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
     match value {
         toml::Value::String(full) => Ok(RegistryBackend {
-            full: leak_string(full.clone()),
+            full: registry_backend_full(full),
             platforms: &[],
             min_version: None,
             max_version: None,
@@ -736,7 +745,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                 .transpose()?
                 .unwrap_or_default();
             Ok(RegistryBackend {
-                full: leak_string(full.to_string()),
+                full: registry_backend_full(full),
                 platforms: leak_vec(platforms),
                 min_version,
                 max_version,
@@ -1945,6 +1954,27 @@ version_order = "source"
         .unwrap();
 
         assert_eq!(registry.get("jq").unwrap().bins, &["jq"]);
+    }
+
+    /// The floating registry keeps a pipx-only tool such as copier: it names
+    /// the backend `pypi:` as the baked registry does, which is the name the
+    /// backend filter knows.
+    #[test]
+    fn floating_registry_names_pipx_backends_pypi() {
+        let registry = registry_from_sources(BTreeMap::from([(
+            "copier".to_string(),
+            r#"
+backends = ["pipx:copier", { full = "pipx:copier-cli", platforms = ["linux"] }]
+version_order = "source"
+"#
+            .to_string(),
+        )]))
+        .unwrap();
+
+        let tool = registry.get("copier").unwrap();
+        let fulls: Vec<_> = tool.backends.iter().map(|b| b.full).collect();
+        assert_eq!(fulls, ["pypi:copier", "pypi:copier-cli"]);
+        assert_eq!(tool.backends().first().copied(), Some("pypi:copier"));
     }
 
     fn registry_archive(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
