@@ -289,6 +289,21 @@ pub async fn auto_sync_skills(config: &Arc<Config>) {
     }
 }
 
+/// Link what an upgrade of the declared skills in `scope` moved. A global-only
+/// one leaves the project's links alone.
+pub async fn sync_upgraded_skills(config: &Arc<Config>, scope: SkillsScope) {
+    let global = scope == SkillsScope::Global;
+    if global {
+        auto_sync_global_skills(config).await;
+    } else {
+        auto_sync_skills(config).await;
+    }
+    if !Settings::get().skills.auto_sync {
+        let flag = if global { " --global" } else { "" };
+        info!("run `mise skills sync{flag}` to link the upgraded skills");
+    }
+}
+
 /// Which tools a sync links the skills of.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SkillsScope {

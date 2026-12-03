@@ -390,10 +390,7 @@ impl Upgrade {
         )
         .await?;
         if upgrade.upgraded > 0 && !self.is_dry_run() {
-            crate::skills::auto_sync_skills(config).await;
-            if !Settings::get().skills.auto_sync {
-                info!("run `mise skills sync` to link the upgraded skills");
-            }
+            crate::skills::sync_upgraded_skills(config, scope).await;
         }
         Ok(upgrade)
     }

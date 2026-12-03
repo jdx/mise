@@ -154,9 +154,10 @@ impl Declaration {
         })
     }
 
-    /// `locked = true` takes nothing a lockfile does not name.
+    /// `locked = true` takes nothing a lockfile does not name, which with
+    /// lockfiles off is every skill.
     fn needs_lock(&self) -> bool {
-        Settings::get().locked && self.lockfile.is_some() && self.locked.is_none()
+        Settings::get().locked && self.locked.is_none()
     }
 
     /// The skill to link, if it is in the store and is what is locked.
@@ -172,7 +173,9 @@ impl Declaration {
     }
 
     fn why_missing(&self) -> String {
-        if self.needs_lock() {
+        if self.needs_lock() && !Settings::get().lockfile_enabled() {
+            "locked mode requires lockfile to be enabled".into()
+        } else if self.needs_lock() {
             "it is not in mise.lock; run `mise lock`".into()
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
@@ -434,6 +437,12 @@ pub async fn fetch_declared(
         return Ok(outcome);
     }
     if let Some(unlocked) = declarations.iter().find(|d| d.needs_lock()) {
+        if !Settings::get().lockfile_enabled() {
+            bail!(
+                "locked mode requires lockfile to be enabled\n\
+                hint: Remove `lockfile = false` or set `lockfile = true`, or disable locked mode"
+            );
+        }
         bail!(
             "skill {} is not in the lockfile, and `locked` is on. Run `mise lock`{} to add it",
             unlocked.name,

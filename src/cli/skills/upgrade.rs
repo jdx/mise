@@ -1,6 +1,6 @@
 use eyre::{Result, bail};
 
-use crate::config::{Config, Settings};
+use crate::config::Config;
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::skills::SkillsScope;
 
@@ -58,10 +58,7 @@ impl SkillsUpgrade {
             info!("declared skills are up to date");
         }
         if upgrade.upgraded > 0 && !self.dry_run {
-            crate::skills::auto_sync_skills(&config).await;
-            if !Settings::get().skills.auto_sync {
-                info!("run `mise skills sync` to link the upgraded skills");
-            }
+            crate::skills::sync_upgraded_skills(&config, scope).await;
         }
         if !upgrade.failed.is_empty() {
             bail!("could not upgrade skills: {}", upgrade.failed.join(", "));
