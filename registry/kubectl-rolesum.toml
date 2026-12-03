@@ -1,7 +1,4 @@
 aliases = ["kubectl-bindrole"]
-backends = [
-  "aqua:Ladicle/kubectl-rolesum",
-  "asdf:looztra/asdf-kubectl-bindrole",
-]
+backends = ["aqua:Ladicle/kubectl-rolesum"]
 description = "Summarize Kubernetes RBAC roles for the specified subjects"
 version_order = "semver"

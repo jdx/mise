@@ -6,6 +6,3 @@ bins = ["gam"]
 [[backends]]
 attestations_since = "7.34.10"
 full = "github:GAM-team/GAM"
-
-[[backends]]
-full = "asdf:offbyone/asdf-gam"

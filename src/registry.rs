@@ -2658,6 +2658,30 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
         ));
     }
 
+    /// The registry trusts every asdf plugin it lists, even in paranoid mode, so it
+    /// lists only plugins hosted by jdx or mise-plugins. A third-party owner can rename
+    /// their account, and whoever registers the old name then serves the plugin.
+    #[test]
+    fn test_registry_asdf_plugins_are_first_party() {
+        use super::*;
+
+        let third_party: Vec<_> = REGISTRY
+            .values()
+            .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
+            .filter(|full| full.starts_with("asdf:"))
+            .filter(|full| {
+                !normalize_remote(&full_to_url(full)).is_ok_and(|remote| {
+                    remote.starts_with("github.com/jdx/")
+                        || remote.starts_with("github.com/mise-plugins/")
+                })
+            })
+            .collect();
+        assert!(
+            third_party.is_empty(),
+            "registry lists third-party asdf plugins: {third_party:?}"
+        );
+    }
+
     #[test]
     fn test_is_trusted_plugin_rejects_shorthand_mismatch() {
         use super::*;

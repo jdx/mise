@@ -1,6 +1,3 @@
-backends = [
-  "aqua:juliosueiras/terraform-lsp",
-  "asdf:bartlomiejdanek/asdf-terraform-lsp",
-]
+backends = ["aqua:juliosueiras/terraform-lsp"]
 description = "Language Server Protocol for Terraform"
 version_order = "semver"

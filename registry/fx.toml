@@ -1,3 +1,3 @@
-backends = ["aqua:antonmedv/fx", "asdf:https://gitlab.com/wt0f/asdf-fx"]
+backends = ["aqua:antonmedv/fx"]
 description = "Command-line tool and terminal JSON viewer"
 version_order = "semver"

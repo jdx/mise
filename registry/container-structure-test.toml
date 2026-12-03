@@ -1,6 +1,3 @@
-backends = [
-  "aqua:GoogleContainerTools/container-structure-test",
-  "asdf:FeryET/asdf-container-structure-test",
-]
+backends = ["aqua:GoogleContainerTools/container-structure-test"]
 description = "validate the structure of your container images"
 version_order = "semver"

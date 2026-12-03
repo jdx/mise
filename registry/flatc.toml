@@ -5,6 +5,3 @@ version_order = "semver"
 bins = ["flatc"]
 [[backends]]
 full = "github:google/flatbuffers"
-
-[[backends]]
-full = "asdf:TheOpenDictionary/asdf-flatc"

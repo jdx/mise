@@ -1,4 +1,4 @@
-backends = ["github:FairwindsOps/reckoner", "asdf:FairwindsOps/asdf-reckoner"]
+backends = ["github:FairwindsOps/reckoner"]
 bins = ["reckoner"]
 description = "Declaratively install and manage multiple Helm chart releases"
 version_order = "semver"

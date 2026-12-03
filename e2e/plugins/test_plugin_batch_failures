@@ -18,20 +18,20 @@ create_plugin_repo "$PWD/sources/install-good"
 
 git config --global \
   url."file://$PWD/sources/missing-alpha".insteadOf \
-  "https://github.com/gr1m0h/asdf-act.git"
+  "https://github.com/mise-plugins/asdf-jq.git"
 git config --global \
   url."file://$PWD/sources/install-good".insteadOf \
-  "https://github.com/mpalmer/action-validator.git"
+  "https://github.com/mise-plugins/mise-sops.git"
 git config --global \
   url."file://$PWD/sources/missing-zeta".insteadOf \
-  "https://gitlab.com/td7x/asdf/adr-tools"
+  "https://github.com/mise-plugins/mise-tmux.git"
 
-if output="$(mise plugins install adr-tools action-validator act --jobs 0 2>&1)"; then
+if output="$(mise plugins install tmux sops jq --jobs 0 2>&1)"; then
   fail "expected batch plugin install to fail"
 fi
 assert_contains_text "$output" \
-  "Failed to install plugins: act, adr-tools"
-[[ -d $MISE_DATA_DIR/plugins/action-validator/.git ]] ||
+  "Failed to install plugins: jq, tmux"
+[[ -d $MISE_DATA_DIR/plugins/sops/.git ]] ||
   fail "expected successful plugin install to complete"
 
 create_plugin_repo "$PWD/sources/update-bad"

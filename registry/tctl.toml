@@ -1,4 +1,4 @@
-backends = ["aqua:temporalio/tctl", "asdf:eko/asdf-tctl"]
+backends = ["aqua:temporalio/tctl"]
 bins = ["tctl", "tctl-authorization-plugin"]
 description = "Temporal CLI"
 version_order = "semver"

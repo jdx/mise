@@ -1,3 +1,3 @@
-backends = ["aqua:helm/helm", "asdf:Antiarchitect/asdf-helm"]
+backends = ["aqua:helm/helm"]
 description = "The Kubernetes Package Manager"
 version_order = "semver"

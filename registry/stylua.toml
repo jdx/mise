@@ -1,8 +1,4 @@
-backends = [
-  "aqua:JohnnyMorganz/StyLua",
-  "asdf:jc00ke/asdf-stylua",
-  "cargo:stylua",
-]
+backends = ["aqua:JohnnyMorganz/StyLua", "cargo:stylua"]
 description = "A Lua code formatter"
 test = { cmd = "stylua --version", expected = "stylua {{version}}" }
 version_order = "semver"

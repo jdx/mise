@@ -1,7 +1,4 @@
-backends = [
-  "aqua:npryce/adr-tools",
-  "asdf:https://gitlab.com/td7x/asdf/adr-tools",
-]
+backends = ["aqua:npryce/adr-tools"]
 bins = [
   "adr",
   "adr-config",

@@ -1,4 +1,4 @@
-backends = ["aqua:golangci/golangci-lint", "asdf:hypnoglow/asdf-golangci-lint"]
+backends = ["aqua:golangci/golangci-lint"]
 description = "Fast linters Runner for Go"
 idiomatic_files = [
   { path = ".golangci.yml", version_regex = '''(?m)^\s*version\s*:\s*["']?v?([0-9]+)''' },

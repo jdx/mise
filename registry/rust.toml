@@ -1,4 +1,4 @@
-backends = ["core:rust", "asdf:code-lever/asdf-rust"]
+backends = ["core:rust"]
 bins = [
   "cargo",
   "cargo-clippy",

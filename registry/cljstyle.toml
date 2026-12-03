@@ -1,4 +1,4 @@
-backends = ["github:greglook/cljstyle", "asdf:abogoyavlensky/asdf-cljstyle"]
+backends = ["github:greglook/cljstyle"]
 bins = ["cljstyle"]
 description = "A tool for formatting Clojure code"
 os = ["linux", "macos"]
