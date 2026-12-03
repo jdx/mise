@@ -159,6 +159,9 @@ mockito = "1"
 insta = { version = "1", features = ["filters", "json"] }
 pretty_assertions = "1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+xattr = "1"
+
 [features]
 default = ["native-tls"]
 native-tls = [

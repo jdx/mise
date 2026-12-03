@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::unzip::extract_zip;
 use mlua::{ExternalResult, Lua, MultiValue, Table, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,7 @@ fn decompress_archive(archive: &Path, destination: &Path) -> mlua::Result<()> {
         std::fs::File::open(archive)
             .map_err(zip::result::ZipError::from)
             .and_then(zip::ZipArchive::new)
-            .and_then(|mut zip| zip.extract(destination))
+            .and_then(|mut zip| extract_zip(&mut zip, destination))
             .map_err(|err| {
                 mlua::Error::runtime(format!(
                     "failed to extract {} into {}: {err}",
