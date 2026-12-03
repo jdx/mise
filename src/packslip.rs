@@ -734,6 +734,10 @@ pub(crate) async fn fetch_repo_dir(
 /// keeps answering. A genuine skill is a handful of files.
 const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
+/// The most entries GitHub's contents API lists for one directory. It leaves
+/// out the rest without saying so.
+const CONTENTS_API_LIMIT: usize = 1000;
+
 /// One directory of [`fetch_repo_dir`]: its files are downloaded into
 /// `dest`, and its subdirectories added to `dirs`. `listed` counts the
 /// entries of every directory listed so far.
@@ -747,6 +751,12 @@ async fn fetch_repo_dir_entries(
     listed: &mut usize,
 ) -> Result<()> {
     let listing = github::list_repo_dir(repo, commit, rel).await?;
+    if listing.entries.len() >= CONTENTS_API_LIMIT {
+        bail!(
+            "{rel} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+            listing.entries.len()
+        );
+    }
     *listed += listing.entries.len();
     if *listed > MAX_REPO_DIR_ENTRIES {
         bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");

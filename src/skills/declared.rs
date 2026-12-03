@@ -231,11 +231,13 @@ async fn fetch(declaration: &Declaration, pr: &dyn SingleReport) -> Result<Strin
     }
     // Remembered only once the skill is there, so a branch that did not hold
     // it yet is asked again.
+    let resolution = declaration.resolution_file();
+    if let Some(parent) = resolution.parent() {
+        file::create_dir_all(parent)?;
+    }
+    // Of two runs resolving at once, the first to finish is the one kept.
+    let _lock = LockFile::new(&resolution).lock()?;
     if declaration.known_commit().is_none() {
-        let resolution = declaration.resolution_file();
-        if let Some(parent) = resolution.parent() {
-            file::create_dir_all(parent)?;
-        }
         file::write_atomic(&resolution, &commit)?;
     }
     Ok(commit)
