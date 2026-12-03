@@ -162,7 +162,10 @@ pub struct DeclaredFetch {
 /// Fetch the declared skills that mise does not hold yet. One that cannot be
 /// fetched is reported and left for the next run.
 pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<DeclaredFetch> {
-    let declarations = declarations(config, SkillsScope::Active)?;
+    // A project and the global config may declare one name, and each links its own.
+    let mut wanted = declarations(config, SkillsScope::Project)?;
+    wanted.extend(declarations(config, SkillsScope::Global)?);
+    let declarations = wanted;
     let mut outcome = DeclaredFetch {
         declared: !declarations.is_empty(),
         pending: false,

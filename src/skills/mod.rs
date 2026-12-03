@@ -68,6 +68,14 @@ pub struct DeclaredSkills {
 
 impl DeclaredSkills {
     fn append(&mut self, mut other: DeclaredSkills) {
+        // A skill `[skills]` declares keeps its name while it is missing:
+        // another of that name is not what the config asked for.
+        other.found.retain(|skill| {
+            !self
+                .missing
+                .iter()
+                .any(|missing| missing.from_config && missing.name == skill.name)
+        });
         self.found.append(&mut other.found);
         self.missing.append(&mut other.missing);
     }
@@ -553,6 +561,31 @@ pub fn sync_skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_declared_skill_keeps_its_name() {
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: PathBuf::from(name),
+        };
+        let mut skills = DeclaredSkills {
+            found: vec![],
+            missing: vec![MissingSkill {
+                name: "web".into(),
+                tool: "github:o/r".into(),
+                version: "main".into(),
+                why: "not fetched".into(),
+                from_config: true,
+            }],
+        };
+        skills.append(DeclaredSkills {
+            found: vec![skill("web"), skill("other")],
+            missing: vec![],
+        });
+        assert_eq!(skills.found, vec![skill("other")]);
+    }
 
     #[test]
     fn sync_links_only_what_mise_made() {

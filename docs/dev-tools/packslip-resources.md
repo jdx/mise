@@ -244,7 +244,8 @@ The table's key is the name the skill is linked under. A skill in your project's
 config links into the project, and one in your global config links under your
 home directory, the same as tool skills with
 [`skills.auto_sync`](#keep-project-links-up-to-date) or `mise skills sync`. Where
-a tool ships a skill of the same name, the declared one is linked.
+a tool ships a skill of the same name, the declared one is linked, and the
+tool's is not linked in its place while the declared one cannot be fetched.
 
 `mise install` without a tool argument fetches the skills. mise remembers the
 commit a branch or tag first resolved to and keeps using it, with no network

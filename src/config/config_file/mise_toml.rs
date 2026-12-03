@@ -3087,7 +3087,16 @@ impl ConfigFile for MiseToml {
     }
 
     fn skills_config(&self) -> IndexMap<String, mise_config::skills::SkillDecl> {
-        if self.skills.is_empty() || self.ignored_in_safe_mode("[skills]") {
+        if self.skills.is_empty() {
+            return Default::default();
+        }
+        // Stricter than `[bootstrap]`: a root that global config selected for
+        // bootstrapping is still a project as far as its skills go.
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            debug!(
+                "ignoring [skills] in {}: safe mode (MISE_SAFE=1)",
+                display_path(&self.path)
+            );
             return Default::default();
         }
         self.skills.clone()
