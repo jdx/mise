@@ -58,7 +58,13 @@ pub fn log(report: &Report, root: &Path, includes: &HashMap<PathBuf, Vec<Include
         // Projects that include the same file ask for the version on the same line.
         // Code scanning has one alert for that line, so the log has one result.
         let path = file::desymlink_path(&path);
-        if !located.insert((&finding.id, &finding.version, path.clone(), line)) {
+        if !located.insert((
+            &finding.id,
+            &finding.tool,
+            &finding.version,
+            path.clone(),
+            line,
+        )) {
             continue;
         }
         let rule = rules
@@ -558,6 +564,20 @@ tool = "conda:postgresql"
                 "B toolsets/old.toml:3",
             ]
         );
+    }
+
+    #[test]
+    fn tools_on_one_line_each_have_a_result() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mise.toml");
+        std::fs::write(&path, "tools = { node = \"20\", go = \"20\" }\n").unwrap();
+        let file = || ToolSource::MiseToml(path.clone());
+        let report = Report {
+            findings: vec![finding("A", "node", file()), finding("A", "go", file())],
+            ..Default::default()
+        };
+        let log = log(&report, root.path(), &HashMap::new());
+        assert_eq!(log["runs"][0]["results"].as_array().unwrap().len(), 2);
     }
 
     #[test]
