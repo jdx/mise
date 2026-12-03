@@ -106,7 +106,7 @@ const schedule = perFacts((d: ReelData | null) => {
   const term = (i: number, dur: number) => {
     const [name, st, lines] = STEPS[i];
     return c
-      ? p.term(name, (at) => [step(c, st, at)], { lines })
+      ? p.term(name, (at) => [step(c, st, at)], { lines, fit: c })
       : { ...p.move(name, dur), plays: [] as Play[] };
   };
   const cdDashboard = term(0, 2.23);

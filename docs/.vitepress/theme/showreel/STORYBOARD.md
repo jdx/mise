@@ -79,6 +79,7 @@ jdx on the 3:26 cut at 75 BPM: "it's good but it goes WAY too fast, i can hardly
 7. **Kinetic slams** hold at full size at least 1 s (`DUR.bigHold` 1.25 beats; `slamHold`) before they shrink into place.
 8. The opening (`open`) is brisker (its name card holds 2 s) but keeps rules 2-5.
 9. The length is what the rules need: every section's beats come from its event plan (`Pace.need`).
+10. **A take keeps to its section's plan:** the plan was made from one recording, and every recording times its keys and its commands a little differently (a `mise use` that looks a version up waits on the network). In `use`, `backends`, `switch` and `packslip`, a terminal act that would stop after the beat the plan stops it on gives up still time to stop there: the entered command holds for less than its real time, or the quiet after its last output line is cut short (`Pace.term` `fit`, `endBy`); install rows play faster under the time-lapse badge (`Pace.lapse` `fit`, `lapseBy`). No frame is dropped or reordered, and a take faster than the plan plays as recorded. A take that still cannot fit fails `test/pacing-acts-0-2.test.ts` and is recorded again. A retime builds its plans without `fit`, from the takes alone.
 
 Footnotes (40 px) are desktop detail the story never depends on: they take their turn as a motion but get no reading hold.
 

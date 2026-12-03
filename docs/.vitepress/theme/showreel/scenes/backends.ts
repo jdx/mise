@@ -224,8 +224,9 @@ function typingPlays(c: Capture): Play[] {
 /**
  * C6's `mise use github:cli/cli` from beat `at`: typed at TYPE_RATE, a
  * beat of anticipation, Enter; the progress header it flashes is cut (the
- * entered command holds for its real time), and its tools line prints with
- * the prompt after it.
+ * entered command holds for its real time, or for less where the section's
+ * plan has no room for a slow version lookup: Pace.term `fit`), and its
+ * tools line prints with the prompt after it.
  */
 function ghUsePlays(c: Capture, at: number): Play[] {
   const u = stepOf(c, "use");
@@ -252,6 +253,7 @@ const schedule = perFacts((d: ReelData | null) => {
         "install",
         (at) => enteredInstall(c5, "use", at),
         (ps) => ps[1].at,
+        { fit: true },
       )
     : { ...p.move("install", 1.875), ...none };
   const seat = p.move("seat", DUR.seatGap + DUR.seat);
@@ -259,20 +261,20 @@ const schedule = perFacts((d: ReelData | null) => {
   const clear = p.move("clear", CLEAR_DUR, { after: p.termReady });
   const press = clear.at + DUR.keycapLead;
   const check = c5
-    ? p.term("check", (at) => [step(c5, "check", at)], { lines: 2 })
+    ? p.term("check", (at) => [step(c5, "check", at)], { lines: 2, fit: c5 })
     : { ...p.move("check", 4.02), ...none };
   const verdictS = p.move("verdict", DUR.zoom);
   const chipsS = p.move("chips", 3 * DUR.tick);
   const foot1 = p.move("foot1", DUR.enter);
   const toTools = p.move("toTools", OFF + WIDEN);
   const gh = c6
-    ? p.term("gh", (at) => ghUsePlays(c6, at), { lines: 1 })
+    ? p.term("gh", (at) => ghUsePlays(c6, at), { lines: 1, fit: c6 })
     : { ...p.move("gh", 2.7), ...none };
   const ghVersion = c6
     ? p.term(
         "ghVersion",
         (at) => [step(c6, "gh", at, { until: HOLDS.C6!(c6) })],
-        { lines: 2 },
+        { lines: 2, fit: c6 },
       )
     : { ...p.move("ghVersion", 1.98), ...none };
   const backendChips = p.move("backendChips", 3 * DUR.tick);
