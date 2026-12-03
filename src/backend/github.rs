@@ -1007,6 +1007,38 @@ fn slsa_signer_missing_error(tv: &ToolVersion) -> eyre::Report {
     )
 }
 
+/// The name a GitLab release link is downloaded as, which decides how it is
+/// installed. A link's name is free text, such as `for Linux x86_64`, so when it
+/// does not say what kind of file the link is and the file name in its URL does,
+/// the URL's is used. Assets are still matched by the link's name.
+fn gitlab_download_name(link_name: &str, url: &str) -> String {
+    if names_file_type(link_name) {
+        return link_name.to_string();
+    }
+    let url_name = get_filename_from_url(url);
+    if names_file_type(&url_name) {
+        url_name
+    } else {
+        link_name.to_string()
+    }
+}
+
+/// Whether the extension of `name` is an archive, a compressed file, or an
+/// executable that needs its extension to run.
+fn names_file_type(name: &str) -> bool {
+    if file::ExtractionFormat::from_file_name(name) != file::ExtractionFormat::Raw {
+        return true;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["exe", "bat", "cmd", "ps1", "sh", "appimage"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 /// A tool that names its SLSA signer has asked for that check, so a release
 /// without provenance it can verify is refused rather than installed unchecked:
 /// replacing the binary and deleting (or emptying) its provenance is exactly
@@ -3329,7 +3361,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: asset.name,
+                name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
                 url: asset.direct_asset_url.clone(),
                 url_api: asset.url,
                 digest,
@@ -3367,7 +3399,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: asset.name.clone(),
+            name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
             url: asset.direct_asset_url.clone(),
             url_api: asset.url.clone(),
             digest,
@@ -6695,6 +6727,36 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         let moved_url = has_url(mirrored.effective());
         assert!(moved_url);
         assert_eq!(direct_url_cache_context(moved_url, baseline), None);
+    }
+
+    #[test]
+    fn test_gitlab_download_name_follows_url_when_link_name_has_no_file_type() {
+        let base = "https://gitlab.com/o/r/-/releases/1.0/downloads";
+        for (link_name, file, expected) in [
+            ("for Linux x86_64", "tool-linux.tar.gz", "tool-linux.tar.gz"),
+            (
+                "for MacOS x86_64 (tar.gz)",
+                "tool-macos.tar.gz",
+                "tool-macos.tar.gz",
+            ),
+            ("for Windows x86_64", "tool.EXE", "tool.EXE"),
+            ("tool 1.2", "tool-1.2.zip", "tool-1.2.zip"),
+            // the link name already says what the file is
+            ("tool.zip", "download.tar.gz", "tool.zip"),
+            // neither does: the link name stays
+            (
+                "binary: Linux amd64",
+                "tool-linux-amd64",
+                "binary: Linux amd64",
+            ),
+            ("for MacOS x86_64", "tool.dmg", "for MacOS x86_64"),
+        ] {
+            assert_eq!(
+                gitlab_download_name(link_name, &format!("{base}/{file}")),
+                expected,
+                "{link_name}"
+            );
+        }
     }
 
     #[test]
