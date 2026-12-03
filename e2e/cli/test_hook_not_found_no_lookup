@@ -7,6 +7,7 @@
 cat >mise.toml <<EOF
 [tools]
 node = "lts"
+dotnet = "lts"
 python = "3.12"
 jq = "latest"
 "github:cli/cli" = "latest"
@@ -17,7 +18,7 @@ export HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1
 export https_proxy=$HTTPS_PROXY http_proxy=$HTTP_PROXY
 
 # A typo resolves nothing, so there is no failed lookup to report.
-assert "mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || true" ""
+assert_empty 'mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || [ $? -eq 127 ]'
 
 # A command the uninstalled tool provides is still looked up, once and without retries.
 output="$(mise hook-not-found -s bash -- node 2>&1 || true)"

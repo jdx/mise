@@ -1115,11 +1115,11 @@ impl Toolset {
         installed_version_ships_bin(config, &installed, tv, bin_name).await
     }
 
-    /// Whether [`Self::install_missing_bin`] could find a provider of `bin_name` among these
-    /// tools. It reads only the registry and what is installed, so a toolset resolved offline
-    /// answers it, and a command nothing configured provides (a typo, usually) costs no
-    /// version lookup. `false` means there is nothing to install; `true` is no promise that
-    /// there is.
+    /// Whether [`Self::install_missing_bin`] could find a provider of `bin_name` once these
+    /// tools are resolved. It reads only the registry and what is installed, so it answers for
+    /// an unresolved toolset, and a command nothing configured provides (a typo, usually)
+    /// costs no version lookup. `false` means there is nothing to install; `true` is no
+    /// promise that there is.
     pub async fn may_provide_bin(&self, config: &Arc<Config>, bin_name: &str) -> bool {
         let registry_provides = self.versions.keys().any(|ba| {
             REGISTRY
@@ -1129,17 +1129,27 @@ impl Toolset {
         if registry_provides {
             return true;
         }
-        for (backend, tv) in self.list_current_installed_versions(config) {
-            if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
-                return true;
-            }
-        }
         let Ok(installed) = self.list_installed_versions(config).await else {
             // Unknown is not "no": let the caller resolve and report the error.
             return true;
         };
-        for (backend, _) in self.list_versions_by_plugin() {
-            for (_, tv) in installed.iter().filter(|(p, _)| p.ba() == backend.ba()) {
+        for (backend, tvl) in self.list_versions_by_plugin() {
+            let installed = installed
+                .iter()
+                .filter(|(p, _)| p.ba() == backend.ba())
+                .collect_vec();
+            // One of several requests for a tool can be installed while another is missing.
+            // Where the installed one is a `path:` outside the installs directory, or has
+            // options (`bin_path`, say) that the listing above lacks, only resolving finds it.
+            if tvl.requests.len() > 1
+                && tvl.requests.iter().any(|request| {
+                    matches!(request, ToolRequest::Path { .. })
+                        || (!installed.is_empty() && !request.options().is_empty())
+                })
+            {
+                return true;
+            }
+            for (_, tv) in installed {
                 if let Ok(Some(_bin)) = backend.which(config, tv, bin_name).await {
                     return true;
                 }

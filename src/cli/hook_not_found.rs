@@ -8,7 +8,7 @@ use crate::config::config_file::is_path_trusted;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
 use crate::registry::{REGISTRY, tool_enabled};
 use crate::shell::ShellType;
-use crate::toolset::{ResolveOptions, ToolsetBuilder};
+use crate::toolset::ToolsetBuilder;
 
 use super::r#use::Use;
 
@@ -44,16 +44,11 @@ impl HookNotFound {
                 .map(|(path, cf)| (path.clone(), cf.clone()))
                 .collect();
             // Most commands that reach here are typos. Resolving versions can wait on the
-            // network for every configured tool that is not installed, so the first look
-            // is offline, and only a possible provider is worth a full resolve (#16420).
+            // network, even offline resolution for aliases such as `dotnet@lts`, so nothing
+            // is resolved unless a configured tool could provide the command (#16420).
             let may_provide = ToolsetBuilder::new()
                 .with_config_files(trusted.clone())
-                .with_resolve_options(ResolveOptions {
-                    offline: true,
-                    ..ResolveOptions::without_lockfile_warnings()
-                })
-                .build(&config)
-                .await?
+                .build_unresolved(&config)?
                 .may_provide_bin(&config, &self.bin)
                 .await;
             let mut configured = vec![];
