@@ -342,10 +342,23 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsS
     let target = skills_target(root);
     let dir = target.dir.clone();
     let result = async {
-        let skills = match scope {
-            SkillsScope::Global => global_skills(config).await?,
-            SkillsScope::Project => project_skills(config).await?,
-            SkillsScope::Active => active_skills(config).await?,
+        let collected = match scope {
+            SkillsScope::Global => global_skills(config).await,
+            SkillsScope::Project => project_skills(config).await,
+            SkillsScope::Active => active_skills(config).await,
+        };
+        let (skills, prune) = match collected {
+            Ok(skills) => (skills, settings.skills.prune),
+            // Declared skills depend on no tool, so they are linked even when
+            // the tools' cannot be listed. Nothing is pruned then.
+            Err(err) => {
+                let declared = declared::skills(config, scope)?;
+                if declared.found.is_empty() {
+                    return Err(err);
+                }
+                warn!("could not list the skills of the tools: {err:#}");
+                (declared, false)
+            }
         };
         // Reported, not warned: this runs after every install, and a skill
         // that is missing on purpose must not nag on each one. `mise skills
@@ -353,10 +366,10 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsS
         for missing in &skills.missing {
             debug!("{missing}");
         }
-        if skills.found.is_empty() && !settings.skills.prune {
+        if skills.found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(&dir, &skills.found, &link_roots(), settings.skills.prune)
+        sync_skills(&dir, &skills.found, &link_roots(), prune)
     }
     .await;
     match result {
